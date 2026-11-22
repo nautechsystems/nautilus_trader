@@ -5393,6 +5393,92 @@ async fn test_spot_unrestored_open_order_is_imported_only_from_a_reconnect_snaps
     }
 }
 
+/// An open order whose entry in the open-orders snapshot echoes a `cl_ord_id` that is not a valid
+/// client order ID, which another tool on the account may send, names no order: at connect it stays
+/// with startup reconciliation while the restored order's entry restates that order, and a
+/// reconnect's snapshot imports it as an external order with no client order ID.
+#[rstest]
+#[case::empty_at_connect("", false)]
+#[case::blank_at_connect("   ", false)]
+#[case::non_ascii_at_connect("ordre-\u{e9}t\u{e9}", false)]
+#[case::blank_after_reconnect("   ", true)]
+#[case::non_ascii_after_reconnect("ordre-\u{e9}t\u{e9}", true)]
+#[tokio::test]
+async fn test_spot_snapshot_entry_echoing_an_invalid_cl_ord_id_names_no_order(
+    #[case] cl_ord_id: &str,
+    #[case] reconnect: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let client_order_id = ClientOrderId::from(RESTORED_CLIENT_ORDER_ID);
+    add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        CachedSpotOrder::Accepted,
+        client_order_id,
+    );
+    *state.ws_executions_snapshot.lock().await = Some(unrestored_and_restored_snapshot(
+        &instrument,
+        Some(cl_ord_id),
+    ));
+    let (handler, reports) = get_any_saving_handler::<OrderStatusReport>(None);
+    let topic = MessagingSwitchboard::reconciliation_raw_order_status_report_topic();
+    msgbus::subscribe_any(topic.into(), handler.clone(), None);
+    let unrestored_venue_order_id = VenueOrderId::from(UNRESTORED_VENUE_ORDER_ID);
+
+    connect_restarted_spot_client(&harness, addr, false).await;
+    let restated = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.quantity().as_decimal() == dec!(2.0))
+        })
+        .await;
+
+    if reconnect {
+        state.ws_message_tx.send(WS_DROP.to_string()).unwrap();
+        wait_for_executions_subscriptions(&state, 2).await;
+        harness
+            .pump_until(Duration::from_secs(5), |cache| {
+                cache.client_order_id(&unrestored_venue_order_id).is_some()
+            })
+            .await;
+    }
+    harness.pump_for(Duration::from_millis(300)).await;
+    msgbus::unsubscribe_any(topic.into(), &handler);
+
+    assert!(
+        restated,
+        "restored order not restated: {:?}",
+        harness.routed()
+    );
+    let unrestored_reports: Vec<Option<ClientOrderId>> = reports
+        .get_messages()
+        .iter()
+        .filter(|report| report.venue_order_id == unrestored_venue_order_id)
+        .map(|report| report.client_order_id)
+        .collect();
+    let cache = harness.cache().borrow();
+
+    if reconnect {
+        assert!(!unrestored_reports.is_empty(), "{:?}", harness.routed());
+        assert!(
+            unrestored_reports.iter().all(Option::is_none),
+            "{unrestored_reports:?}"
+        );
+        let unrestored = cache
+            .client_order_id(&unrestored_venue_order_id)
+            .and_then(|id| cache.order(id))
+            .unwrap();
+        assert_eq!(unrestored.strategy_id(), StrategyId::from("EXTERNAL"));
+    } else {
+        assert_eq!(unrestored_reports, []);
+        assert!(cache.client_order_id(&unrestored_venue_order_id).is_none());
+        assert_eq!(cache.orders(None, None, None, None, None).len(), 1);
+    }
+}
+
 /// Kraken's documented `pending_new` frame, echoing `cl_ord_id`, then its `new` frame, for the
 /// placement of `RESTORED_VENUE_ORDER_ID` on `instrument`.
 fn restored_order_placement_frames(instrument: &InstrumentAny, cl_ord_id: &str) -> [String; 2] {
@@ -7648,6 +7734,38 @@ async fn test_spot_mass_status_skips_a_fill_with_an_invalid_order_id_as_incomple
     assert!(!mass_status.reports_complete());
 }
 
+/// A spot trade whose history key is not a valid trade id is skipped and leaves the set incomplete,
+/// and its sibling on the page still reports.
+#[rstest]
+#[case::blank("   ")]
+#[case::non_ascii("TTRADE-\u{e9}")]
+#[tokio::test]
+async fn test_spot_mass_status_skips_a_fill_with_an_invalid_trade_id_as_incomplete(
+    #[case] trade_id: &str,
+) {
+    let (client, _rx, _cache, state) =
+        connected_spot_client_with_command_responses(CommandResponses::default()).await;
+    *state.trades_history_json.lock().await = Some(
+        spot_trades_json(&["XBTUSDT", "XBTUSDT"])
+            .replace("\"TTRADE-0\"", &format!("\"{trade_id}\"")),
+    );
+
+    let mass_status = client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .expect("mass status available");
+
+    let trade_ids: Vec<TradeId> = mass_status
+        .fill_reports()
+        .values()
+        .flatten()
+        .map(|report| report.trade_id)
+        .collect();
+    assert_eq!(trade_ids, [TradeId::from("TTRADE-1")]);
+    assert!(!mass_status.reports_complete());
+}
+
 /// What a single-order lookup answers for an order its read did not return.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LookupAnswer {
@@ -8346,6 +8464,37 @@ async fn test_futures_mass_status_skips_a_fill_with_an_invalid_order_id_as_incom
         VenueOrderId::from("V-SIBLING")
     );
     assert_eq!(sibling_reports[0].trade_id, TradeId::from("f-sibling"));
+    assert!(!mass_status.reports_complete());
+}
+
+/// A futures fill whose fill id is not a valid trade id is skipped and leaves the set incomplete,
+/// and its sibling on the page still reports.
+#[rstest]
+#[case::blank("   ")]
+#[case::non_ascii("f-\u{e9}")]
+#[tokio::test]
+async fn test_futures_mass_status_skips_a_fill_with_an_invalid_fill_id_as_incomplete(
+    #[case] fill_id: &str,
+) {
+    let (client, _rx, _cache, state) =
+        connected_client_with_command_responses(CommandResponses::default()).await;
+    *state.fills_response.lock().await = Some(futures_fills_json(&[
+        (fill_id, "V-INVALID-FILL", "5", "27000.0"),
+        ("f-sibling", "V-SIBLING", "5", "27000.0"),
+    ]));
+
+    let mass_status = client
+        .generate_mass_status(None)
+        .await
+        .unwrap()
+        .expect("mass status available");
+
+    let fill_reports = mass_status.fill_reports();
+    assert_eq!(fill_reports.len(), 1);
+    assert_eq!(
+        fill_reports[&VenueOrderId::from("V-SIBLING")][0].trade_id,
+        TradeId::from("f-sibling")
+    );
     assert!(!mass_status.reports_complete());
 }
 

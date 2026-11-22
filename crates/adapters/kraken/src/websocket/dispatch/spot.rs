@@ -110,7 +110,7 @@ pub(crate) fn resolves_to_tracked_order(
         .or_else(|| {
             exec.cl_ord_id
                 .as_deref()
-                .map(|id| resolve_client_order_id(id, truncated_id_map))
+                .and_then(|id| resolve_client_order_id(id, truncated_id_map))
                 .filter(|cid| !state.is_restored_at_other_venue_order(cid, &exec.order_id))
         })
         .is_some_and(|cid| state.order_identities.contains_key(&cid))
@@ -159,55 +159,49 @@ fn execution_inner(
         return;
     };
 
+    let echoed_id = exec
+        .cl_ord_id
+        .as_deref()
+        .and_then(|id| resolve_client_order_id(id, truncated_id_map));
+
     // Kraken keeps an order's venue order ID through an amend, so another venue order echoing a
     // restored order's `cl_ord_id` is a new order reusing it, which dispatches by its own venue
     // order ID alone
     let unlinked;
-    let exec = match exec.cl_ord_id.as_deref() {
-        Some(id) => {
-            let cid = resolve_client_order_id(id, truncated_id_map);
-
-            if state.is_restored_at_other_venue_order(&cid, &exec.order_id) {
-                log::warn!(
-                    "Kraken Spot order {} echoes cl_ord_id {id} of restored order {cid}, \
-                     dispatching it without the client order ID",
-                    exec.order_id,
-                );
-                unlinked = KrakenWsExecutionData {
-                    cl_ord_id: None,
-                    ..exec.clone()
-                };
-                &unlinked
-            } else {
-                exec
-            }
+    let (exec, echoed_id) = match exec.cl_ord_id.as_deref().zip(echoed_id) {
+        Some((id, cid)) if state.is_restored_at_other_venue_order(&cid, &exec.order_id) => {
+            log::warn!(
+                "Kraken Spot order {} echoes cl_ord_id {id} of restored order {cid}, \
+                 dispatching it without the client order ID",
+                exec.order_id,
+            );
+            unlinked = KrakenWsExecutionData {
+                cl_ord_id: None,
+                ..exec.clone()
+            };
+            (&unlinked, None)
         }
-        None => exec,
+        _ => (exec, echoed_id),
     };
 
     // Mirror the existing behavior: cache the order quantity by truncated cli
-    // ord id so the parser can fall back to it for quote-quantity orders.
-    let cached_qty = exec
-        .cl_ord_id
-        .as_ref()
-        .and_then(|id| order_qty_cache.load().get(id).copied());
-    if let (Some(qty), Some(cl_ord_id)) = (exec.order_qty, &exec.cl_ord_id) {
+    // ord id so the parser can fall back to it for quote-quantity orders. An
+    // echo that names no order keys nothing, since unrelated orders can share it.
+    let qty_key = exec.cl_ord_id.as_ref().filter(|_| echoed_id.is_some());
+    let cached_qty = qty_key.and_then(|id| order_qty_cache.load().get(id).copied());
+    if let (Some(qty), Some(cl_ord_id)) = (exec.order_qty, qty_key) {
         order_qty_cache.insert(cl_ord_id.clone(), qty);
     }
 
     // Resolve the `ClientOrderId`. The venue-id cache answers first, so a venue order bound to a
-    // client order ID keeps it whatever `cl_ord_id` its frames echo. Otherwise a frame's
+    // client order ID keeps it whatever `cl_ord_id` its frames echo. Otherwise a frame's valid
     // `cl_ord_id` resolves through the truncation map and seeds the cache so later delta frames
     // (which routinely omit `cl_ord_id`) can recover it; without the cache a tracked order's delta
     // `new` would fall through to the untracked report path and the strategy would never see
     // `OrderAccepted` (issue #4051).
-    let resolved_id = state.lookup_order_client_id(&exec.order_id).or_else(|| {
-        exec.cl_ord_id.as_ref().map(|id| {
-            let cid = resolve_client_order_id(id, truncated_id_map);
-            state.cache_order_client_id(&exec.order_id, cid);
-            cid
-        })
-    });
+    let resolved_id = state
+        .lookup_order_client_id(&exec.order_id)
+        .or_else(|| echoed_id.inspect(|&cid| state.cache_order_client_id(&exec.order_id, cid)));
 
     // Stale-report suppression for previously-tracked orders that already
     // reached the filled terminal state.
