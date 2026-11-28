@@ -1502,6 +1502,31 @@ fn test_run_with_empty_data_does_not_advance_recurring_timer() {
 }
 
 #[rstest]
+fn test_add_data_reregisters_deregistered_venue_on_next_batch() {
+    let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+    let first = InstrumentId::from("A.FIRST");
+    let second = InstrumentId::from("B.SECOND");
+    let first_client = ClientId::from("FIRST");
+    let second_client = ClientId::from("SECOND");
+    let data = vec![
+        quote(first, "11.00", "11.10", 1),
+        quote(second, "20.00", "20.10", 2),
+    ];
+    engine.add_data(data, None, false, true).unwrap();
+    engine
+        .kernel()
+        .data_engine
+        .borrow_mut()
+        .deregister_client(&second_client);
+
+    let data = vec![quote(second, "21.00", "21.10", 3)];
+    engine.add_data(data, None, false, true).unwrap();
+
+    let clients = engine.kernel().data_engine.borrow().registered_clients();
+    assert_eq!(clients, [first_client, second_client]);
+}
+
+#[rstest]
 fn test_add_data_rejects_empty(crypto_perpetual_ethusdt: CryptoPerpetual) {
     let mut engine = create_engine();
     engine
@@ -1753,14 +1778,15 @@ fn test_run_with_depth_venue_and_book_data_succeeds(crypto_perpetual_ethusdt: Cr
     let instrument_id = instrument.id();
     engine.add_instrument(&instrument).unwrap();
 
-    let deltas = vec![
+    let data = vec![
+        quote(instrument_id, "999.90", "1000.10", 900_000_000),
         bid_delta(instrument_id, "1000.00", 1, 1_000_000_000),
         bid_delta(instrument_id, "1000.50", 2, 2_000_000_000),
     ];
-    engine.add_data(deltas, None, true, true).unwrap();
+    engine.add_data(data, None, true, true).unwrap();
 
     engine.run(None, None, None, false).unwrap();
-    assert_eq!(engine.get_result().iterations, 2);
+    assert_eq!(engine.get_result().iterations, 3);
 }
 
 #[rstest]

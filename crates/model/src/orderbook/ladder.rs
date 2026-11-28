@@ -116,14 +116,14 @@ enum L1BatchState {
 }
 
 /// Represents a ladder of price levels for one side of an order book.
+///
+/// The standard hasher was faster than ahash for the L1 cache's clear-and-insert workload
+/// measured on 2026-11-02. See `crates/backtest/benches/BENCHMARKS.md`.
 #[derive(Clone, Debug)]
 pub(crate) struct BookLadder {
     pub side: OrderSide,
     pub book_type: BookType,
     pub levels: BTreeMap<BookPrice, BookLevel>,
-    // The standard hasher measured faster than ahash for this map's steady-state
-    // clear-and-insert pattern; see the 2026-11-02 rejection record in
-    // `crates/backtest/benches/BENCHMARKS.md` before changing hashers.
     pub cache: HashMap<u64, BookPrice>,
     batch_state: L1BatchState,
 }
@@ -215,11 +215,18 @@ impl BookLadder {
             self.levels.clear();
         }
 
-        self.cache.clear();
         self.batch_state = L1BatchState::None;
 
         let book_price = order.to_book_price();
-        self.cache.insert(order.order_id, book_price);
+        if self.cache.len() == 1
+            && let Some((id, price)) = self.cache.iter_mut().next()
+            && *id == order.order_id
+        {
+            *price = book_price;
+        } else {
+            self.cache.clear();
+            self.cache.insert(order.order_id, book_price);
+        }
 
         if let Some(mut level) = reusable_level {
             level.price = book_price;

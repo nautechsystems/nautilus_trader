@@ -6,10 +6,9 @@ measurements, and the benchmark's CI role.
 Use the native sections to reproduce a workload or evaluate an optimization under equivalent controls.
 Use the version comparison to inspect the released Cython and Rust/PyO3 results and their raw evidence.
 
-The November 28 profile found that L1 replacement accounted for 32.35% of CPU time during
-canonical replay. Reusing the B-tree root allocation and skipping L1 queue-position updates
-when no orders were tracked helped reduce preloaded replay time by 18.08% with legacy inputs and
-19.44% with typed inputs. See the [profile and measurements](#2026-11-28-l1-replacement-depth-snapshots-and-queue-position-updates).
+The November 29 changes reduced preloaded replay time by 28.13% with legacy inputs and 27.07% with typed inputs.
+The full legacy workload, including data loading and setup, took 21.47% less time.
+See the [idle matching, L1 cache, and batch registration measurements](#2026-11-29-idle-matching-l1-order-cache-and-batch-registration).
 
 ## Native canonical benchmark
 
@@ -198,6 +197,7 @@ artifact identity. A profile share selects a target; it never establishes an ela
 | 2026-11-02 | L1 cache map ahash swap                 |             3.241947562% | 4.27% median regression                | Removed                |
 | 2026-11-02 | Empty command-queue fast path           |            13.510776671% | 0.932517798% estimated removable share | Not implemented        |
 | 2026-11-28 | L1, depth, and queue-position updates   |   Disjoint session bands | 18.08% less preloaded replay time      | Retained               |
+| 2026-11-29 | Idle matching, L1 cache, and data setup |   Disjoint session bands | 28.13% less preloaded replay time      | Retained               |
 
 ### 2026-08-29: L1 replacement
 
@@ -1039,6 +1039,62 @@ cases+='|run/(market_data_replay(_4_streams_2_instruments)?|passive_limit_orders
 RAYON_NUM_THREADS=1 taskset -c 40 setarch "$(uname -m)" -R "$ENGINE" --bench "$cases" \
     --warm-up-time 1 --measurement-time 2 --sample-size 15 --noplot
 ```
+
+### 2026-11-29: Idle matching, L1 order cache, and batch registration
+
+The baseline revision was `159a0510f8a71c1beb4843a0fc03e43f5fee406c`.
+One-millisecond GNU `gprofng` samples under the canonical benchmark's timed `BacktestEngine::run` calls attributed
+24.02% of CPU to `BookLadder::replace_l1`, 16.46% to `OrderMatchingEngine::iterate_with_mode`,
+and 7.85% to `BacktestDataIterator::peek`.
+
+Each isolated comparison used three pairs of runs against the preceding implementation.
+
+- **Idle matching.** The matcher skips order maintenance and matching when there are no orders, pending state,
+  price overrides, or expirations to process. It still processes trade queues and synchronizes both book prices.
+  The first idle check probed the price-time order iterator and slowed passive-order replay by 6.94%. Checking the
+  six order collections directly removed that regression and cut preloaded replay time by 20.48% against the baseline.
+- **L1 order cache.** After the matching change, inserting the order ID into the ladder cache consumed 6.87% of replay
+  CPU. Updating the sole entry in place when its ID matches cut a further 8.12% from preloaded replay time.
+- **Batch registration.** With both replay changes, market-data client registration checks accounted for 0.184 of the
+  0.317 seconds sampled in engine construction during full typed replay. Reusing the previous instrument within each
+  batch cut 6.16% from full legacy replay, against a 0.67% baseline spread. Full typed replay improved 4.56% at the
+  median, with one slower pair.
+
+Each time below is the median of three session medians, in milliseconds. For all 16 canonical cases, the slowest
+candidate session finished ahead of the fastest baseline session. The baseline and candidate produced byte-identical
+[result and reference exports](../../../docs/developer_guide/benchmarking.md#canonical-backtest-workloads)
+for all 13 exported workloads.
+
+| Scenario                | Input  | Preloaded baseline | Candidate | Reduction | Full baseline | Candidate | Reduction |
+| ----------------------- | ------ | -----------------: | --------: | --------: | ------------: | --------: | --------: |
+| Replay only             | Legacy |              9.339 |     6.712 |    28.13% |        14.503 |    11.389 |    21.47% |
+| Replay only             | Typed  |              9.952 |     7.258 |    27.07% |        14.875 |    11.577 |    22.17% |
+| Scheduled market orders | Legacy |             10.420 |     7.990 |    23.32% |        15.902 |    12.683 |    20.24% |
+| Scheduled market orders | Typed  |             11.144 |     8.544 |    23.33% |        15.974 |    12.821 |    19.73% |
+| Passive limit orders    | Legacy |             18.729 |    17.507 |     6.52% |        24.056 |    22.284 |     7.36% |
+| Passive limit orders    | Typed  |             19.332 |    17.870 |     7.56% |        24.240 |    23.032 |     4.99% |
+| Bar EMA cross           | Legacy |             16.986 |    14.380 |    15.35% |        22.898 |    19.987 |    12.71% |
+| Bar EMA cross           | Typed  |             17.388 |    15.019 |    13.63% |        23.021 |    20.231 |    12.12% |
+
+In the 20,000-event controls, single-stream replay took 22.91% less time, four-stream replay across two instruments
+took 22.45% less, and alternating market orders took 10.24% less. The reductions were 16.28% for 1,000 L2 deltas and
+2.83% for 4,000 accumulating market orders. Session ranges overlapped for 1,000 depth snapshots and 20,000-event
+passive orders. In the latter control, `OrderMatchingEngine::queue_order_side` consumed 36.13% of baseline run CPU.
+Its callers use the order side and remove stale queue entries for missing or closed orders.
+
+| Executable identity | Baseline                                                           | Combined candidate                                                 |
+| ------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------ |
+| Source tree         | `f0e5713c59802f45615bbd3f06d568ea1373ccd6`                         | `6bb8afe66f0d3679bdfe8d9c79299b898052a4e3`                         |
+| SHA-256             | `43f92673f62ba49ffa5cb6770ba97ff07057b680db5b52885e75ab41e16f1f36` | `9241ba298e0313b3754deb5177daf9211588c15fa76b65b237b195cbfcb9616a` |
+| ELF build ID        | `aef020a6fe73fb333334d6cbc9220653d2d7e19c`                         | `a4b80d40982730542a15c6647d2aad9217af81af`                         |
+
+Rust 1.100.0 built all six executables with standard precision and `bench-lto`. The Threadripper 9980X ran Linux
+7.0.0-43-generic. Each session switched CPU 16 from `powersave` to `performance` and restored it afterward.
+Five-second samples across the six combined sessions recorded 98.26% average host idle time and 99.32% idle time
+on CPU 16's SMT sibling. No sample recorded a Cargo, rustc, rust-lld, or Clang process.
+
+To repeat the comparison, use the [November 28 procedure](#2026-11-28-l1-replacement-depth-snapshots-and-queue-position-updates)
+with `taskset -c 16` and the `performance` governor on that CPU.
 
 ## v1.231.0 and v2 comparison
 

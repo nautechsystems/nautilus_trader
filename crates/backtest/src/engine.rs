@@ -478,6 +478,7 @@ impl BacktestEngine {
         let mut count = 0;
         let mut batch_min_ts: Option<UnixNanos> = None;
         let mut batch_max_ts: Option<UnixNanos> = None;
+        let mut last_instrument = None;
 
         #[cfg(feature = "defi")]
         if items.clone().any(is_defi) {
@@ -490,7 +491,7 @@ impl BacktestEngine {
             batch_min_ts = Some(batch_min_ts.map_or(ts, |cur| cur.min(ts)));
             batch_max_ts = Some(batch_max_ts.map_or(ts, |cur| cur.max(ts)));
 
-            self.register_data_instrument(item);
+            self.register_data_instrument(item, &mut last_instrument);
         }
 
         if let Some(ts) = batch_min_ts
@@ -561,7 +562,11 @@ impl BacktestEngine {
         Ok(())
     }
 
-    fn register_data_instrument(&mut self, item: DataRef<'_>) {
+    fn register_data_instrument(
+        &mut self,
+        item: DataRef<'_>,
+        last_instrument: &mut Option<InstrumentId>,
+    ) {
         if is_defi(item) {
             return;
         }
@@ -572,12 +577,15 @@ impl BacktestEngine {
         }
 
         let instr_id = item.instrument_id();
-        self.has_data.insert(instr_id);
+        if *last_instrument != Some(instr_id) {
+            self.has_data.insert(instr_id);
+            self.add_market_data_client_if_not_exists(instr_id.venue);
+            *last_instrument = Some(instr_id);
+        }
+
         if item.is_order_book_data() {
             self.has_book_data.insert(instr_id);
         }
-
-        self.add_market_data_client_if_not_exists(instr_id.venue);
     }
 
     /// Adds an actor to the backtest engine.

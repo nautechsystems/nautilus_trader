@@ -214,6 +214,16 @@ impl OrderMatchingCore {
         self.iter_bid_orders().chain(self.iter_ask_orders())
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        // Duplicate inserts can leave matchable orders outside the ID index
+        self.bid_limits.is_empty()
+            && self.ask_limits.is_empty()
+            && self.bid_stops.is_empty()
+            && self.ask_stops.is_empty()
+            && self.pending_bid.is_empty()
+            && self.pending_ask.is_empty()
+    }
+
     /// Returns the bid-side orders in price-time priority: limits best
     /// (highest) first, then stops nearest-trigger (lowest) first, then
     /// pending unkeyed orders. Allocates an owned snapshot; for borrowed
@@ -767,6 +777,22 @@ mod tests {
         assert_eq!(matching_core.get_orders_bid(), expected_bids);
         assert_eq!(matching_core.get_orders_ask(), expected_asks);
         assert!(matching_core.order_exists(match_info.client_order_id));
+    }
+
+    #[rstest]
+    #[case::bid_limit(limit_order(OrderSide::Buy, "100.00", "BID"))]
+    #[case::ask_limit(limit_order(OrderSide::Sell, "102.00", "ASK"))]
+    #[case::bid_stop(stop_order(OrderSide::Buy, "104.00", "BID-STOP"))]
+    #[case::ask_stop(stop_order(OrderSide::Sell, "98.00", "ASK-STOP"))]
+    #[case::pending_bid(pending_order(OrderSide::Buy, "PENDING-BID"))]
+    #[case::pending_ask(pending_order(OrderSide::Sell, "PENDING-ASK"))]
+    fn test_is_empty_tracks_each_order_bucket(#[case] order: RestingOrder) {
+        let mut core = create_matching_core(InstrumentId::from("AAPL.XNAS"), Price::from("0.01"));
+        core.add_order(order);
+        assert!(!core.is_empty());
+
+        core.delete_order(order.client_order_id).unwrap();
+        assert!(core.is_empty());
     }
 
     #[cfg(debug_assertions)]

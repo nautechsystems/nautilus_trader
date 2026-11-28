@@ -4242,7 +4242,8 @@ fn test_queue_refresh_removes_missing_or_closed_orders(
     let (mut engine, cache) = get_queue_engine(instrument, BookType::L1_MBP);
     let order = post_match_closed_limit_order();
     let id = order.client_order_id();
-    let price_raw = order.price().unwrap().raw();
+    let price = order.price().unwrap();
+    let price_raw = price.raw();
     let ahead_raw = Quantity::from("3.000").raw();
 
     if !missing {
@@ -4268,7 +4269,15 @@ fn test_queue_refresh_removes_missing_or_closed_orders(
         "size_cap" => engine.cap_queue_ahead(price_raw, 0, Some(OrderSide::Buy)),
         "price_move" => engine.adjust_l1_queue_on_price_move(price_raw, 0, OrderSide::Buy),
         "quote" => engine.resolve_pending_l1_snapshots(price_raw, 0, price_raw, 0),
-        "trade" => engine.resolve_pending_on_trade(price_raw),
+        "trade" => engine.process_trade_tick(&TradeTick::new(
+            engine.instrument.id(),
+            price,
+            Quantity::from("1.000"),
+            AggressorSide::Sell,
+            TradeId::from("REFRESH"),
+            1.into(),
+            1.into(),
+        )),
         _ => unreachable!("Unknown queue refresh"),
     }
 
