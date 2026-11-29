@@ -498,10 +498,23 @@ impl HandlerPeer {
         listener: &tokio::net::TcpListener,
         raw_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     ) -> (WebSocketReconnectHandle, Peer) {
-        let config = WebSocketConfig::builder()
+        let (client, peer) = self.connect(listener, raw_tx, None).await;
+        let reconnect = client.reconnect_handle();
+        self.commands.send(Command::SetClient(client)).unwrap();
+        (reconnect, peer)
+    }
+
+    async fn connect(
+        &self,
+        listener: &tokio::net::TcpListener,
+        raw_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        capacity: Option<usize>,
+    ) -> (WebSocketClient, Peer) {
+        let mut config = WebSocketConfig::builder()
             .url(format!("ws://{}", listener.local_addr().unwrap()))
             .build()
             .unwrap();
+        config.writer_capacity = capacity;
         let connect = WebSocketClient::builder()
             .config(config)
             .message_handler(Arc::new(move |msg| {
@@ -510,10 +523,7 @@ impl HandlerPeer {
             .rate_limiter(self.limiter.clone())
             .connect();
         let (client, peer) = tokio::join!(connect, accept_peer(listener));
-        let client = client.unwrap();
-        let reconnect = client.reconnect_handle();
-        self.commands.send(Command::SetClient(client)).unwrap();
-        (reconnect, peer)
+        (client.unwrap(), peer)
     }
 
     async fn command(&mut self, peer: &mut Peer, event: &str) -> serde_json::Value {
@@ -820,6 +830,109 @@ async fn test_replacement_topics_after_set_client() {
     .unwrap();
     assert!(
         matches!(within("B's unsubscribe confirmation", feed.handler.next()).await, Some(BinanceFuturesWsStreamsMessage::Unsubscribed { correlation: Some(7), streams }) if streams == [btc])
+    );
+}
+
+#[tokio::test]
+async fn test_replacement_topics_after_busy_control() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut feed = HandlerPeer::new(*BINANCE_WS_SUBSCRIPTION_QUOTA);
+    let (client, mut peer) = feed.connect(&listener, feed.raw.clone(), Some(1)).await;
+    tokio::time::pause();
+    // No yield between filling the only control slot and polling the first subscription.
+    client
+        .send_pong_on_connection(vec![1], client.connection_epoch())
+        .await
+        .unwrap();
+    feed.commands.send(Command::SetClient(client)).unwrap();
+    let btc = "btcusdt@trade";
+    let ada = "adausdt@trade";
+    for topic in [btc, ada] {
+        feed.commands
+            .send(Command::Subscribe {
+                streams: vec![topic.into()],
+            })
+            .unwrap();
+    }
+    assert!(feed.handler.next().now_or_never().is_none());
+    assert_eq!(
+        within("queued pong", peer.next()).await.unwrap().unwrap(),
+        WireMessage::Pong(vec![1].into())
+    );
+    let trade = include_str!("../../../test_data/futures/market_data_json/trade_stream.json");
+    within("trade write", peer.send(WireMessage::text(trade)))
+        .await
+        .unwrap();
+    assert!(matches!(
+        within("trade during writer admission wait", feed.handler.next()).await,
+        Some(BinanceFuturesWsStreamsMessage::Trade(_))
+    ));
+    tokio::time::resume();
+
+    for topic in [btc, ada] {
+        let cmd = feed
+            .command(&mut peer, "subscription after busy writer")
+            .await;
+        assert_eq!(cmd["method"], "SUBSCRIBE");
+        assert_eq!(cmd["params"], json!([topic]));
+    }
+}
+
+#[tokio::test]
+async fn test_replacement_topics_after_disconnect_then_set_client() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut feed = HandlerPeer::new(*BINANCE_WS_SUBSCRIPTION_QUOTA);
+    let (_, mut first) = feed.attach(&listener, feed.raw.clone()).await;
+    let btc = "btcusdt@trade";
+    let eth = "ethusdt@trade";
+    let ada = "adausdt@trade";
+    feed.commands
+        .send(Command::Subscribe {
+            streams: vec![btc.into(), eth.into()],
+        })
+        .unwrap();
+    let initial = feed.command(&mut first, "initial topics").await;
+    assert_eq!(initial["params"], json!([btc, eth]));
+    feed.commands
+        .send(Command::Unsubscribe {
+            streams: vec![eth.into()],
+            correlation: Some(41),
+        })
+        .unwrap();
+    let removed = feed
+        .command(&mut first, "unacknowledged ETH unsubscribe")
+        .await;
+    assert_eq!(removed["method"], "UNSUBSCRIBE");
+    assert_eq!(removed["params"], json!([eth]));
+    feed.commands.send(Command::Disconnect).unwrap();
+    let (_, mut last) = feed.attach(&listener, feed.raw.clone()).await;
+    feed.commands
+        .send(Command::Subscribe {
+            streams: vec![ada.into()],
+        })
+        .unwrap();
+    let mut abandoned = Vec::new();
+    let topics = within("ADA on the replacement socket", async {
+        let barrier = topics_at_barrier(&mut last, ada);
+        pin_mut!(barrier);
+
+        loop {
+            tokio::select! {
+                result = &mut barrier => break result,
+                msg = feed.handler.next() => match msg {
+                    Some(BinanceFuturesWsStreamsMessage::Reconnected(ids)) => abandoned.extend(ids),
+                    other => panic!("Unexpected handler message: {other:?}"),
+                }
+            }
+        }
+    })
+    .await;
+    assert_eq!(topics, BTreeSet::from([btc.into(), ada.into()]));
+    assert_eq!(abandoned, [41]);
+    assert!(
+        feed.deliver_marker(RECONNECTED.as_bytes().to_vec())
+            .await
+            .is_empty()
     );
 }
 

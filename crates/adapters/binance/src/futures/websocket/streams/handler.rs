@@ -52,7 +52,7 @@ use super::{
     parse_data::extract_event_type,
 };
 use crate::common::{
-    consts::BINANCE_RATE_LIMIT_KEY_SUBSCRIPTION,
+    consts::{BINANCE_RATE_LIMIT_KEY_SUBSCRIPTION, BINANCE_WS_SUBSCRIPTION_QUOTA},
     enums::{BinanceWsEventType, BinanceWsMethod},
     websocket::{PendingSubscriptionRequest, PendingSubscriptionRequests, json_field_present},
 };
@@ -66,14 +66,23 @@ fn subscription_send(
     json: String,
 ) -> SubscriptionSend {
     Box::pin(async move {
-        let result = client
-            .send_text_on_connection(
-                json,
-                Some(BINANCE_RATE_LIMIT_KEY_SUBSCRIPTION.as_slice()),
-                epoch,
-            )
-            .await;
-        (id, result)
+        loop {
+            let result = client
+                .send_text_on_connection(
+                    json.clone(),
+                    Some(BINANCE_RATE_LIMIT_KEY_SUBSCRIPTION.as_slice()),
+                    epoch,
+                )
+                .await;
+
+            if !matches!(result, Err(SendError::BufferFull)) {
+                return (id, result);
+            }
+
+            // BufferFull is rejected before enqueue. Keep this request at the head
+            // of the queue and give the writer time to drain, even without a limiter.
+            tokio::time::sleep(BINANCE_WS_SUBSCRIPTION_QUOTA.replenish_interval()).await;
+        }
     })
 }
 
@@ -227,11 +236,11 @@ impl BinanceFuturesDataWsFeedHandler {
             self.connection_epoch = client.connection_epoch();
         }
 
-        if self.inner.replace(client).is_some() {
-            let abandoned = self.restore_subscriptions();
-            if !abandoned.is_empty() {
-                return Some(BinanceFuturesWsStreamsMessage::Reconnected(abandoned));
-            }
+        self.inner = Some(client);
+        // Disconnect drops the transport, not the handler's subscription intent.
+        let abandoned = self.restore_subscriptions();
+        if !abandoned.is_empty() {
+            return Some(BinanceFuturesWsStreamsMessage::Reconnected(abandoned));
         }
         None
     }
@@ -334,6 +343,7 @@ impl BinanceFuturesDataWsFeedHandler {
                 }
                 self.connection_epoch = current;
             }
+            log::info!("WebSocket reconnected, restoring subscriptions");
             return Some(BinanceFuturesWsStreamsMessage::Reconnected(
                 self.restore_subscriptions(),
             ));
@@ -386,7 +396,6 @@ impl BinanceFuturesDataWsFeedHandler {
             self.send_subscribe(streams);
         }
 
-        log::info!("WebSocket reconnected, restoring subscriptions");
         abandoned
     }
 
