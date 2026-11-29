@@ -8,6 +8,10 @@ export PYTHONWARNINGS="${PYTHONWARNINGS:+$PYTHONWARNINGS,}error::EncodingWarning
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/../native-path.bash"
 
+checking() {
+  printf '%bChecking %s ...%b\n' "${CHECKING_COLOR:-}" "$1" "${CHECKING_RESET:-}"
+}
+
 project_dir="${1:?Expected isolated Python project directory}"
 pkg_dir="${2:?Expected source Python project directory}"
 project_dir="$(cd "$project_dir" && pwd -P)"
@@ -44,10 +48,13 @@ if not package_dir.is_relative_to(environment_dir):
 if [ "$#" -eq 0 ]; then
   set -- "$pkg_dir_native/tests/"
 fi
+checking 'isolated Python tests'
 uv run --project "$project_dir_native" --no-sync python -m pytest \
   --import-mode=importlib --rootdir="$pkg_dir_native" -n logical "$@" -qq -rfE
 
+checking 'isolated Python doctests'
 bash "$pkg_dir/../scripts/ci/test-python-doctests.bash" "$project_dir"
+checking 'isolated Python example types'
 cp -R "$pkg_dir/../examples" "$neutral_dir/examples"
 bash "$pkg_dir/../scripts/ci/check-python-types.bash" \
   "$pkg_dir" "$neutral_dir/examples" "$project_dir"

@@ -74,7 +74,6 @@ run_make() (
     make -C "$REPO_ROOT" --no-print-directory -o check-cargo-cooldown \
     TARGET_DIR="$TARGET_DIR" \
     CARGO_CI_PROFILE=nextest \
-    PY_STUB_INPUTS="$inputs" \
     PY_STUB_INPUT_LIST_COMMAND="$input_list_command" \
     PYTHON_EXTENSION_PATH="$SOURCE_DIR/_libnautilus.so" \
     "$@" > /dev/null
@@ -83,6 +82,15 @@ run_make() (
 stub_generation_count() {
   grep -Fc "run --no-sync python generate_stubs.py" "$UV_LOG" || true
 }
+
+unrelated_output=$(make -C "$REPO_ROOT" -n --no-print-directory \
+  'PY_STUB_INPUT_LIST_COMMAND=printf "stub input scan\n" >&2' ruff 2>&1)
+[[ "$unrelated_output" != *'stub input scan'* ]] ||
+  fail "An unrelated Make target scanned the stub input tree"
+relative_stamp_output=$(make -C "$REPO_ROOT" -n --no-print-directory -o check-cargo-cooldown -o sync-python-dev \
+  'PY_STUB_INPUT_LIST_COMMAND=printf "stub input scan\n" >&2' TARGET_DIR=./target ./target/.py-stubs.stamp 2>&1)
+grep -Fxq 'stub input scan' <<< "$relative_stamp_output" ||
+  fail "Invoking the stub stamp through a relative path did not scan its inputs"
 
 source_inputs="$SOURCE_DIR $SOURCE_DIR/input.rs"
 run_make "$source_inputs" py-stubs
@@ -195,7 +203,10 @@ docs_commands=$(make -C "$REPO_ROOT" -n --no-print-directory UV_SYNC_FLAGS= docs
 [[ "$docs_commands" == *"uv sync --locked --group docs --no-install-project --inexact"* ]] ||
   fail "The Python docs build did not preserve the existing installation"
 isolated_existing_commands=$(make -C "$REPO_ROOT" -n --no-print-directory -o sync pytest-isolated)
-[[ "$isolated_existing_commands" == "bash \"$REPO_ROOT/scripts/strip-adapter-env.bash\" bash scripts/test-python-isolation.bash" ]] ||
+expected_isolation_heading='printf "\033[0;34m> Checking %s ...\033[0m\n" "Python package isolation"'
+expected_isolation_env='CHECKING_COLOR="\033[0;34m" CHECKING_RESET="\033[0m"'
+expected_isolation_command="bash \"$REPO_ROOT/scripts/strip-adapter-env.bash\" bash scripts/test-python-isolation.bash"
+[[ "$isolated_existing_commands" == "$expected_isolation_heading"$'\n'"$expected_isolation_env $expected_isolation_command" ]] ||
   fail "Python isolation must only check the existing build with adapter variables unset"
 [[ "$pre_flight_recipe" != *'cargo-test-doc'* ]] ||
   fail "Pre-flight still runs Rust doctests"
@@ -270,7 +281,9 @@ PATH="$MOCK_BIN:$PATH" \
   "$MAKE_BIN" -C "$REPO_ROOT" --no-print-directory -o check-cargo-cooldown \
   CARGO_CI_PROFILE=nextest \
   NEXTEST_PROFILE=ci \
-  cargo-test-sim > /dev/null
+  cargo-test-sim > "$CASE_ROOT/sim.log"
+[[ "$(grep -o 'Checking .* \.\.\.' "$CASE_ROOT/sim.log")" == $'Checking Rust DST tests ...\nChecking Rust adapter DST integration tests ...\nChecking Rust high-precision DST tests ...' ]] ||
+  fail "DST tests did not report progress for each simulation leg"
 [[ "$(grep -Fc 'args=nextest run ' "$CARGO_LOG")" -eq 3 ]] ||
   fail "DST smoke tests did not use three feature-coherent nextest runs"
 if grep -Eq 'args=build( |$)' "$CARGO_LOG"; then
@@ -597,6 +610,73 @@ printf '%s\n' \
   'fi' > "$MOCK_BIN/make"
 chmod +x "$MOCK_BIN/git" "$MOCK_BIN/make"
 
+script_test_bin="$CASE_ROOT/script-test-bin"
+script_test_log="$CASE_ROOT/script-test.log"
+mkdir -p "$script_test_bin"
+cat > "$script_test_bin/bash" << 'SCRIPT_TEST'
+#!/bin/sh
+script=${1:-}
+if [ "$script" = '-B' ]; then
+  script=${2:-}
+fi
+case "$script" in
+  .pre-commit-hooks/test_* | scripts/test-* | scripts/ci/test-* | scripts/ci/test_* | scripts/ci/check_test_network.py)
+    if [ -n "$SCRIPT_TEST_RELEASE" ] && [ "$script" = .pre-commit-hooks/test_check_cargo_conventions.sh ]; then
+      attempts=0
+      until [ -f "$SCRIPT_TEST_RELEASE" ]; do
+        [ "$attempts" -lt 150 ] || exit 1
+        attempts=$((attempts + 1))
+        sleep 0.1
+      done
+    fi
+    printf '%s\n' "$script" >> "$SCRIPT_TEST_LOG"
+    printf 'Mock script-test output: %s\n' "$script"
+    [ "$script" != "$FAIL_SCRIPT" ]
+    ;;
+  *)
+    if [ "${0##*/}" = python3 ]; then
+      exec "$REAL_PYTHON" "$@"
+    fi
+    exec "$REAL_BASH" "$@"
+    ;;
+esac
+SCRIPT_TEST
+cp "$script_test_bin/bash" "$script_test_bin/python3"
+chmod +x "$script_test_bin/bash" "$script_test_bin/python3"
+real_bash=$(command -v bash)
+real_python=$(command -v python3)
+
+run_quiet_script_tests() (
+  : > "$script_test_log"
+  unset MAKEFLAGS MFLAGS
+  PATH="$script_test_bin:$PATH" REAL_BASH="$real_bash" REAL_PYTHON="$real_python" \
+    SCRIPT_TEST_LOG="$script_test_log" FAIL_SCRIPT="${1:-}" SCRIPT_TEST_RELEASE="${2:-}" \
+    "$MAKE_BIN" -C "$REPO_ROOT" --no-print-directory test-scripts-quiet 2>&1
+)
+
+script_test_heading=$'\033[0;34m> Checking repository scripts ...\033[0m'
+script_test_output=$(run_quiet_script_tests)
+expected_dots=$(sed 's/.*/./' "$script_test_log" | tr -d '\n')
+[[ "$expected_dots" == ...* && "$script_test_output" == *"$script_test_heading"$'\n'"$expected_dots" ]] ||
+  fail "Quiet script tests did not print one dot per check on a separate line"
+
+script_test_release="$CASE_ROOT/script-test.release"
+{
+  first_dot=
+  if IFS= read -r -t 10 heading && [[ "$heading" == "$script_test_heading" ]]; then
+    IFS= read -r -n 1 -t 10 first_dot || first_dot=
+  fi
+  : > "$script_test_release"
+  cat > /dev/null
+  [[ "$first_dot" == . ]] || fail "The first dot was not visible while a later script waited"
+} < <(run_quiet_script_tests '' "$script_test_release")
+
+if script_test_output=$(run_quiet_script_tests .pre-commit-hooks/test_check_cargo_conventions.sh); then
+  fail "Quiet script tests did not propagate failure"
+fi
+[[ "$script_test_output" == *"$script_test_heading"$'\n.\n'*'Mock script-test output: .pre-commit-hooks/test_check_cargo_conventions.sh'* ]] ||
+  fail "Quiet script tests did not finish the progress line before displaying a failure"
+
 run_pre_flight() {
   : > "$MAKE_LOG"
   MAKE_LOG="$MAKE_LOG" MAKE_FAIL_TARGET="${2:-}" \
@@ -605,7 +685,7 @@ run_pre_flight() {
 }
 
 pre_flight_lint_steps() {
-  sed -n '/^--no-print-directory check-cargo-cooldown$/,/^--no-print-directory check-code-sim$/p' \
+  sed -n '/^--no-print-directory check-all-targets /,/^--no-print-directory check-code-sim$/p' \
     "$MAKE_LOG" | awk '{print $2}'
 }
 
@@ -624,13 +704,16 @@ PYTHON_STEPS
 )
 [[ "$(grep -E 'py-stubs|check-generated-drift|build-debug|pytest' "$MAKE_LOG")" == "$expected_python_steps" ]] ||
   fail "Pre-flight must check generated files and reuse its debug extension for Python checks"
-[[ "$(pre_flight_lint_steps)" == $'check-cargo-cooldown\ncheck-all-targets\nruff\ncheck-all-targets-macos\ncheck-code-sim' ]] ||
+[[ "$(pre_flight_lint_steps)" == $'check-all-targets\nruff\ncheck-all-targets-macos\ncheck-code-sim' ]] ||
   fail "Linux pre-flight does not run the host and macOS checks in order before DST linting"
+if grep -Fxq -- '--no-print-directory check-cargo-cooldown' "$MAKE_LOG"; then
+  fail "Pre-flight repeated the host Clippy cooldown prerequisite"
+fi
 grep -Fxq -- '--no-print-directory check-all-targets CARGO_BUILD_TARGET=host-tuple EXTRA_FEATURES=hypersync,nautilus-common/sbe' "$MAKE_LOG" ||
   fail "Pre-flight did not check all host targets with HyperSync and SBE"
 
 run_pre_flight Darwin
-[[ "$(pre_flight_lint_steps)" == $'check-cargo-cooldown\ncheck-all-targets\nruff\ncheck-code-sim' ]] ||
+[[ "$(pre_flight_lint_steps)" == $'check-all-targets\nruff\ncheck-code-sim' ]] ||
   fail "macOS pre-flight did not run a single native all-targets check before DST linting"
 
 for target in check-jiff-features check-all-targets ruff check-all-targets-macos; do
