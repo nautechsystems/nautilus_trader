@@ -10,6 +10,10 @@ NautilusTrader uses a three-branch model:
 - **`nightly`**: pre-release testing. Publishes all supported pre-release wheels and CLI binaries.
 - **`master`**: stable releases. Triggers the full release pipeline.
 
+The `nightly` macOS ARM64 wheel jobs set `CARGO_PROFILE_RELEASE_LTO=thin` on
+`macos-latest` to reduce build time. The stable macOS ARM64 wheel jobs use
+`depot-macos-26` and the workspace release profile's fat LTO.
+
 When a release commit merges to `master`, the pipeline automatically:
 
 - Tags the version from `python/pyproject.toml`.

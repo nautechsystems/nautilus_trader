@@ -757,7 +757,7 @@ jobs:
           - "3.13"
           - "3.14"
           - "3.15"
-    runs-on: macos-latest
+    runs-on: ${{ github.ref_name == 'master' && 'depot-macos-26' || 'macos-latest' }}
     defaults:
       run:
         shell: bash
@@ -772,12 +772,17 @@ jobs:
           allowed-endpoints: >-
             ${{ vars.COMMON_ALLOWED_ENDPOINTS }}
             ${{ vars.CI_ALLOWED_ENDPOINTS }}
+            ${{ github.ref_name == 'master' && 'cache.depot.dev:443' || '' }}
 
       - name: Checkout repository
         # https://github.com/actions/checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Use ThinLTO for nightly wheels
+        if: github.ref_name == 'nightly'
+        run: echo "CARGO_PROFILE_RELEASE_LTO=thin" >> "$GITHUB_ENV"
 
       - name: Common setup
         uses: $/.github/actions/common-setup
