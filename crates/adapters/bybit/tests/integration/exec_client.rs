@@ -719,6 +719,97 @@ async fn test_exec_client_connect_disconnect(
 }
 
 #[rstest]
+#[case::stop(ExecutionClient::stop)]
+#[case::reset(ExecutionClient::reset)]
+#[case::dispose(ExecutionClient::dispose)]
+#[tokio::test]
+async fn test_exec_client_shutdown_after_direct_connect(
+    #[case] shutdown: fn(&mut BybitExecutionClient) -> anyhow::Result<()>,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+    client.connect().await.unwrap();
+
+    shutdown(&mut client).unwrap();
+    shutdown(&mut client).unwrap();
+
+    assert!(!client.is_connected());
+    assert!(!client.pending_tasks.is_open());
+    assert!(!client.session_tasks.is_open());
+    assert!(!client.ws_private.is_active());
+    assert!(!client.ws_trade.is_active());
+    client.disconnect().await.unwrap();
+    wait_until_async(
+        || async { *state.ws_connection_count.lock().await == 0 },
+        Duration::from_secs(2),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_exec_client_restart_reloads_instruments() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut config = create_test_exec_config(addr);
+    config.product_types = vec![BybitProductType::Spot, BybitProductType::Linear];
+    let (mut client, mut rx, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+    state.instruments_empty.store(true, Ordering::Relaxed);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    assert!(client.http_client.instruments_cache.is_empty());
+
+    client.stop().unwrap();
+    client.disconnect().await.unwrap();
+    state.instruments_empty.store(false, Ordering::Relaxed);
+    let execution = load_test_data("ws_account_execution.json");
+    *state.subscription_execution.lock().await = Some(execution);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let fill = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = rx.recv().await.unwrap() {
+                break fill;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let instruments = client.http_client.instruments_cache.load();
+    let mut symbols: Vec<_> = instruments.keys().map(Ustr::as_str).collect();
+    symbols.sort_unstable();
+    assert_eq!(
+        state
+            .private_connections_at_instrument_request
+            .lock()
+            .await
+            .as_slice(),
+        [0, 0, 1, 1]
+    );
+    assert_eq!(
+        fill.instrument_id,
+        InstrumentId::from("BTCUSDT-LINEAR.BYBIT")
+    );
+    assert_eq!(
+        fill.trade_id,
+        TradeId::from("0ab1bdf7-4219-438b-b30a-32ec863018f7")
+    );
+    assert_eq!(
+        symbols,
+        [
+            "BTCUSDT-LINEAR",
+            "BTCUSDT-SPOT",
+            "ETHUSDT-LINEAR",
+            "ETHUSDT-SPOT",
+            "SOLUSDT-LINEAR"
+        ]
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
 #[tokio::test]
 async fn test_exec_client_reconnect_installs_repay_sender_before_execution_subscription() {
     let _capture = client_logging::capture_logs().await;

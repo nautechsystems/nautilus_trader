@@ -57,6 +57,8 @@ pub(super) struct TestServerState {
     pub(super) subscriptions: Arc<tokio::sync::Mutex<Vec<String>>>,
     pub(super) disconnect_trigger: Arc<AtomicBool>,
     pub(super) reject_trade_websocket: Arc<AtomicBool>,
+    pub(super) private_connections_at_instrument_request: Arc<tokio::sync::Mutex<Vec<usize>>>,
+    pub(super) instruments_empty: Arc<AtomicBool>,
     pub(super) empty_orders_realtime: Arc<AtomicBool>,
     pub(super) rejected_orders_realtime: Arc<AtomicBool>,
     pub(super) cancel_all_delayed_reports: Arc<AtomicBool>,
@@ -100,6 +102,8 @@ impl Default for TestServerState {
             subscriptions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             disconnect_trigger: Arc::new(AtomicBool::new(false)),
             reject_trade_websocket: Arc::new(AtomicBool::new(false)),
+            private_connections_at_instrument_request: Arc::default(),
+            instruments_empty: Arc::default(),
             empty_orders_realtime: Arc::new(AtomicBool::new(false)),
             rejected_orders_realtime: Arc::new(AtomicBool::new(false)),
             cancel_all_delayed_reports: Arc::new(AtomicBool::new(false)),
@@ -139,7 +143,10 @@ fn has_auth_headers(headers: &HeaderMap) -> bool {
         && headers.contains_key("x-bapi-timestamp")
 }
 
-async fn handle_get_instruments(query: Query<HashMap<String, String>>) -> impl IntoResponse {
+async fn handle_get_instruments(
+    State(state): State<TestServerState>,
+    query: Query<HashMap<String, String>>,
+) -> impl IntoResponse {
     let category = query.get("category").map(String::as_str);
 
     let filename = match category {
@@ -162,7 +169,9 @@ async fn handle_get_instruments(query: Query<HashMap<String, String>>) -> impl I
     };
 
     let mut instruments = load_test_data(filename);
-    if category == Some("linear") {
+    if state.instruments_empty.load(Ordering::Relaxed) {
+        instruments["result"]["list"] = json!([]);
+    } else if category == Some("linear") {
         let list = instruments["result"]["list"].as_array_mut().unwrap();
         let mut sol = list[1].clone();
         sol["symbol"] = json!("SOLUSDT");
@@ -170,6 +179,12 @@ async fn handle_get_instruments(query: Query<HashMap<String, String>>) -> impl I
         list.push(sol);
     }
 
+    let private_connections = state.private_ws_connections.load(Ordering::Relaxed);
+    state
+        .private_connections_at_instrument_request
+        .lock()
+        .await
+        .push(private_connections);
     Json(instruments).into_response()
 }
 

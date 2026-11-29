@@ -291,25 +291,21 @@ impl BybitExecutionClient {
         &self,
         product_types: Vec<BybitProductType>,
     ) -> anyhow::Result<()> {
-        if !self.core.instruments_initialized() {
-            for product_type in &product_types {
-                let instruments = self
-                    .http_client
-                    .request_instruments(*product_type, None, None)
-                    .await
-                    .with_context(|| {
-                        format!("failed to request Bybit instruments for {product_type:?}")
-                    })?;
+        for product_type in &product_types {
+            let instruments = self
+                .http_client
+                .request_instruments(*product_type, None, None)
+                .await
+                .with_context(|| {
+                    format!("failed to request Bybit instruments for {product_type:?}")
+                })?;
 
-                if instruments.is_empty() {
-                    log::warn!("No instruments returned for {product_type:?}");
-                    continue;
-                }
-
-                log::debug!("Loaded {} {product_type:?} instruments", instruments.len());
+            if instruments.is_empty() {
+                log::warn!("No instruments returned for {product_type:?}");
+                continue;
             }
 
-            self.core.set_instruments_initialized();
+            log::debug!("Loaded {} {product_type:?} instruments", instruments.len());
         }
 
         // Fast fills need these rates, so load them before the private stream connects
@@ -1440,40 +1436,6 @@ impl ExecutionClient for BybitExecutionClient {
         self.emitter.set_sender(sender);
         self.core.set_started();
 
-        let http_client = self.http_client.clone();
-        let product_types = self.config.product_types.clone();
-
-        self.session_tasks.spawn(async move {
-            let mut count = 0;
-
-            for product_type in product_types {
-                match http_client
-                    .request_instruments(product_type, None, None)
-                    .await
-                {
-                    Ok(instruments) => {
-                        if instruments.is_empty() {
-                            log::warn!("No instruments returned for {product_type:?}");
-                            continue;
-                        }
-
-                        count += instruments.len();
-                    }
-                    Err(e) => {
-                        log::error!("Failed to request instruments for {product_type:?}: {e}");
-                    }
-                }
-            }
-
-            if count == 0 {
-                log::warn!(
-                    "Instrument bootstrap yielded no instruments; WebSocket submissions may fail"
-                );
-            } else {
-                log::debug!("Instruments initialized: count={count}");
-            }
-        })?;
-
         log::info!(
             "Started: client_id={}, account_id={}, account_type={:?}, product_types={:?}, environment={:?}, proxy_url={:?}",
             self.core.client_id,
@@ -1489,9 +1451,7 @@ impl ExecutionClient for BybitExecutionClient {
     fn stop(&mut self) -> anyhow::Result<()> {
         self.instrument_subscription.take();
 
-        if self.core.is_stopped() {
-            return Ok(());
-        }
+        let was_active = self.core.is_started() || self.core.is_connected();
 
         self.core.set_stopped();
         self.core.set_disconnected();
@@ -1501,8 +1461,20 @@ impl ExecutionClient for BybitExecutionClient {
         self.http_client.cancel_all_requests();
         self.ws_private.begin_shutdown();
         self.ws_trade.begin_shutdown();
-        log::info!("Stopped: client_id={}", self.core.client_id);
+
+        if was_active {
+            log::info!("Stopped: client_id={}", self.core.client_id);
+        }
+
         Ok(())
+    }
+
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.stop()
+    }
+
+    fn dispose(&mut self) -> anyhow::Result<()> {
+        self.stop()
     }
 
     fn generate_order_status_report_task(

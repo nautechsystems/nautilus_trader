@@ -1044,6 +1044,7 @@ impl DataClient for BybitDataClient {
         self.quote_subs.store(AHashSet::new());
         self.last_quotes.clear();
         self.ticker_subs.store(AHashMap::new());
+        self.trade_subs.store(AHashSet::new());
         self.option_greeks_subs.store(AHashSet::new());
         self.liquidation_subs.store(AHashMap::new());
         self.instrument_status_subs.store(AHashSet::new());
@@ -1273,9 +1274,6 @@ impl DataClient for BybitDataClient {
                 self.shutdown_errors.push(e.to_string());
             }
         }
-
-        // Allow time for unsubscribe confirmations
-        tokio::time::sleep(Duration::from_millis(500)).await;
 
         if let Err(e) = self.finish_tasks().await {
             self.shutdown_errors.push(e.to_string());
@@ -3850,6 +3848,20 @@ pub(crate) mod tests {
 
         assert!(recovery.cancellation.is_cancelled());
         assert!(!client.book_depths.contains_key(&instrument_id));
+    }
+
+    #[tokio::test]
+    async fn test_reset_clears_trade_subscriptions() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        set_data_event_sender(tx);
+        let mut client =
+            BybitDataClient::new(*BYBIT_CLIENT_ID, BybitDataClientConfig::default()).unwrap();
+        let instrument_id = InstrumentId::from("ETH-26JUN26-16000-P-OPTION.BYBIT");
+        client.trade_subs.insert(instrument_id);
+
+        client.reset().unwrap();
+
+        assert!(!client.trade_subs.contains(&instrument_id));
     }
 
     #[rstest]
