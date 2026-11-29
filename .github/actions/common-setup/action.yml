@@ -125,8 +125,9 @@ runs:
       shell: bash
       run: bash scripts/ci/configure-linux-swap.bash
 
+    # Managed runners get these packages during host bootstrap
     - name: Install runner dependencies
-      if: runner.os == 'Linux'
+      if: runner.os == 'Linux' && !startsWith(runner.name, 'nautilus-ci-runner-')
       shell: bash
       run: |
         sudo apt-get update -o Acquire::Retries=5

@@ -176,8 +176,10 @@ jobs:
 
       - name: Install ripgrep
         run: |
-          sudo apt-get update -o Acquire::Retries=5
-          sudo apt-get install -y ripgrep -o Acquire::Retries=5
+          if ! command -v rg >/dev/null; then
+            sudo apt-get update -o Acquire::Retries=5
+            sudo apt-get install -y ripgrep -o Acquire::Retries=5
+          fi
 
       - name: Check GitHub Action pins
         # One network round trip per pinned reference, so only when they changed
