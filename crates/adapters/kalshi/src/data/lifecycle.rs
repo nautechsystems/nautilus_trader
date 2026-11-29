@@ -32,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
 use crate::{
-    common::enums::{MarketLifecycleEvent, MarketStatus},
+    common::enums::{MarketLifecycleEvent, MarketResult, MarketStatus},
     http::{
         models::{DecimalNumber, Event, Field, Market},
         parse::{parse_instrument, parse_instrument_close},
@@ -40,9 +40,32 @@ use crate::{
     websocket::messages::KalshiDataMessage,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ApplyOutcome {
+    Applied,
+    StaleMarket,
+    Stopped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Accept {
+    Reject,
+    CloseOnly,
+    Full,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct LifecycleTracker {
     state: Mutex<State>,
+    #[cfg(test)]
+    apply_pause: Mutex<Option<ApplyPause>>,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+struct ApplyPause {
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
 }
 
 impl LifecycleTracker {
@@ -51,6 +74,41 @@ impl LifecycleTracker {
             .lock()
             .expect("lifecycle lock is not poisoned")
             .epoch += 1;
+    }
+
+    pub(super) fn stop_session(&self, cancel: impl FnOnce()) {
+        let mut state = self.state.lock().expect("lifecycle lock is not poisoned");
+        cancel();
+        state.epoch += 1;
+    }
+
+    #[cfg(test)]
+    pub(super) fn epoch(&self) -> u64 {
+        self.state
+            .lock()
+            .expect("lifecycle lock is not poisoned")
+            .epoch
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_state_locked(&self) -> bool {
+        self.state.try_lock().is_err()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_apply_pause(
+        &self,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *self
+            .apply_pause
+            .lock()
+            .expect("apply_pause lock is not poisoned") = Some(ApplyPause {
+            entered: entered_tx,
+            release: release_rx,
+        });
+        (entered_rx, release_tx)
     }
 
     pub(super) fn begin_read(&self) -> ReadStamp {
@@ -129,7 +187,7 @@ impl LifecycleTracker {
         context: &Mutex<HashMap<InstrumentId, BinaryOption>>,
         sender: &EventSender<DataEvent>,
         cancellation: &CancellationToken,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<ApplyOutcome> {
         self.apply_inner(instrument, stamp, context, sender, Some(cancellation))
     }
 
@@ -140,7 +198,18 @@ impl LifecycleTracker {
         context: &Mutex<HashMap<InstrumentId, BinaryOption>>,
         sender: &EventSender<DataEvent>,
         cancellation: Option<&CancellationToken>,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<ApplyOutcome> {
+        #[cfg(test)]
+        if let Some(pause) = self
+            .apply_pause
+            .lock()
+            .expect("apply_pause lock is not poisoned")
+            .take()
+        {
+            let _ = pause.entered.send(());
+            let _ = pause.release.recv();
+        }
+
         let (mut market, event) = metadata(&instrument)?;
 
         let source_time = match market.updated_time {
@@ -151,20 +220,49 @@ impl LifecycleTracker {
         let final_close = parse_instrument_close(&market, &event, instrument.ts_init)?;
         let mut state = self.state.lock().expect("lifecycle lock is not poisoned");
         if stamp.epoch != state.epoch || cancellation.is_some_and(CancellationToken::is_cancelled) {
-            return Ok(false);
+            return Ok(ApplyOutcome::Stopped);
         }
 
         let entry = state.entries.entry(instrument.id).or_default();
 
-        if !entry.accepts(&instrument, source_time, final_close, stamp.serial)? {
-            anyhow::ensure!(
-                context
-                    .lock()
-                    .expect("context lock is not poisoned")
-                    .contains_key(&instrument.id),
-                "fresh instrument metadata is unavailable during recovery"
-            );
-            return Ok(false);
+        match entry.accepts(&instrument, source_time, final_close, stamp.serial)? {
+            Accept::Reject => {
+                anyhow::ensure!(
+                    context
+                        .lock()
+                        .expect("context lock is not poisoned")
+                        .contains_key(&instrument.id),
+                    "fresh instrument metadata is unavailable during recovery"
+                );
+                return Ok(ApplyOutcome::StaleMarket);
+            }
+            Accept::CloseOnly => {
+                let mut context = context.lock().expect("context lock is not poisoned");
+
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    return Ok(ApplyOutcome::Stopped);
+                }
+
+                if let Some(cached) = context.get(&instrument.id).cloned() {
+                    let (mut cached_market, cached_event) = metadata(&cached)?;
+                    cached_market.status = market.status;
+                    cached_market.settlement_value_dollars = market.settlement_value_dollars;
+                    cached_market.settlement_ts = market.settlement_ts;
+
+                    if cached_market.result == MarketResult::Unsettled {
+                        cached_market.result = market.result;
+                    }
+
+                    let mut updated = rebuild(&cached, &cached_market, &cached_event)?;
+                    updated.ts_event = updated.ts_event.max(cached.ts_event);
+                    updated.ts_init = instrument.ts_init;
+                    entry.commit(updated, &cached_market, &cached_event, &mut context, sender)?;
+                    entry.serial = entry.serial.max(stamp.serial);
+                    entry.overlay.remove("status");
+                    return Ok(ApplyOutcome::Applied);
+                }
+            }
+            Accept::Full => {}
         }
 
         let mut value = serde_json::to_value(&market)?;
@@ -187,11 +285,15 @@ impl LifecycleTracker {
 
         market = serde_json::from_value(value)?;
         instrument = rebuild(&instrument, &market, &event)?;
+
         for (timestamp, _) in entry.overlay.values() {
             instrument.ts_event = instrument.ts_event.max(*timestamp);
         }
 
-        entry.publish(instrument, &market, &event, context, sender)?;
+        if !entry.publish(instrument, &market, &event, context, sender, cancellation)? {
+            return Ok(ApplyOutcome::Stopped);
+        }
+
         entry.serial = entry.serial.max(stamp.serial);
         entry.version = source_time.or(entry.version);
         entry.overlay.retain(|field, (timestamp, _)| {
@@ -199,7 +301,7 @@ impl LifecycleTracker {
                 && source_time.is_none_or(|time| time <= *timestamp)
         });
 
-        Ok(true)
+        Ok(ApplyOutcome::Applied)
     }
 
     pub(super) fn response_guard<'a>(
@@ -233,11 +335,28 @@ impl LifecycleTracker {
             return Ok(());
         };
 
+        let mut state = self.state.lock().expect("lifecycle lock is not poisoned");
+        let result = Self::observe_locked(&mut state, id, data, context, sender, now, millis);
+        if result.is_err() {
+            state.epoch += 1;
+        }
+        result
+    }
+
+    fn observe_locked(
+        state: &mut State,
+        id: InstrumentId,
+        data: &KalshiDataMessage,
+        context: &Mutex<HashMap<InstrumentId, BinaryOption>>,
+        sender: &EventSender<DataEvent>,
+        now: UnixNanos,
+        millis: u64,
+    ) -> anyhow::Result<()> {
         let timestamp = millis
             .checked_mul(1_000_000)
             .context("lifecycle timestamp overflow")?;
         let timestamp = UnixNanos::from(timestamp);
-        let mut state = self.state.lock().expect("lifecycle lock is not poisoned");
+
         if state.entries.get(&id).is_some_and(|entry| {
             entry.close.is_some()
                 || entry.version.is_some_and(|time| timestamp < time)
@@ -299,6 +418,7 @@ impl LifecycleTracker {
         let entry = state.entries.entry(id).or_default();
         entry.commit(instrument, &market, &event, &mut context, sender)?;
         entry.observed_serial = observed_serial;
+
         for (field, value) in patch {
             entry.overlay.insert(field, (timestamp, value));
         }
@@ -313,6 +433,19 @@ impl LifecycleTracker {
         now: UnixNanos,
     ) -> anyhow::Result<()> {
         let mut state = self.state.lock().expect("lifecycle lock is not poisoned");
+        let result = Self::tick_locked(&mut state, context, sender, now);
+        if result.is_err() {
+            state.epoch += 1;
+        }
+        result
+    }
+
+    fn tick_locked(
+        state: &mut State,
+        context: &Mutex<HashMap<InstrumentId, BinaryOption>>,
+        sender: &EventSender<DataEvent>,
+        now: UnixNanos,
+    ) -> anyhow::Result<()> {
         let context = context.lock().expect("context lock is not poisoned");
 
         for (id, entry) in &mut state.entries {
@@ -398,11 +531,36 @@ impl Entry {
         source_time: Option<UnixNanos>,
         final_close: Option<InstrumentClose>,
         serial: u64,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Accept> {
         let prior_to_observe = source_time.is_none() && serial < self.observed_serial;
+        let ordered = match (source_time, self.version) {
+            (Some(incoming), Some(previous)) => {
+                incoming > previous
+                    || (incoming == previous && serial >= self.serial.max(self.observed_serial))
+            }
+            _ => serial >= self.serial && !prior_to_observe,
+        };
 
-        if !prior_to_observe
-            && source_time.is_none()
+        if final_close.is_none() && !ordered {
+            return Ok(Accept::Reject);
+        }
+
+        if let (Some(previous), Some(current)) = (self.close, final_close) {
+            anyhow::ensure!(
+                same_close(previous, current),
+                "conflicting final settlement evidence"
+            );
+
+            if !ordered {
+                return Ok(Accept::Reject);
+            }
+        }
+
+        if final_close.is_some() && self.close.is_none() && !ordered {
+            return Ok(Accept::CloseOnly);
+        }
+
+        if source_time.is_none()
             && self.version.is_some()
             && (final_close.is_none() || self.close.is_some())
             && let Some(previous) = &self.definition
@@ -414,32 +572,26 @@ impl Entry {
         }
 
         if !self.accepts_revisions(instrument)? {
-            return Ok(false);
-        }
-
-        if let Some(previous) = self.close {
-            if let Some(current) = final_close {
-                anyhow::ensure!(
-                    same_close(previous, current),
-                    "conflicting final settlement evidence"
-                );
-            } else {
-                return Ok(false);
+            if final_close.is_some() && self.close.is_none() {
+                return Ok(Accept::CloseOnly);
             }
+
+            return Ok(Accept::Reject);
         }
 
-        if prior_to_observe && final_close.is_none() {
-            return Ok(false);
+        if self.close.is_some() && final_close.is_none() {
+            return Ok(Accept::Reject);
         }
 
-        let accepted = match (source_time, self.version) {
-            (Some(incoming), Some(previous)) => {
-                incoming > previous || (incoming == previous && serial >= self.serial)
-            }
-            _ => serial >= self.serial,
-        };
+        if final_close.is_some()
+            && self.close.is_none()
+            && source_time.is_none()
+            && self.version.is_some()
+        {
+            return Ok(Accept::CloseOnly);
+        }
 
-        Ok(accepted)
+        Ok(Accept::Full)
     }
 
     fn accepts_revisions(&self, instrument: &BinaryOption) -> anyhow::Result<bool> {
@@ -477,9 +629,16 @@ impl Entry {
         event: &Event,
         context: &Mutex<HashMap<InstrumentId, BinaryOption>>,
         sender: &EventSender<DataEvent>,
-    ) -> anyhow::Result<()> {
+        cancellation: Option<&CancellationToken>,
+    ) -> anyhow::Result<bool> {
         let mut context = context.lock().expect("context lock is not poisoned");
-        self.commit(instrument, market, event, &mut context, sender)
+
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Ok(false);
+        }
+
+        self.commit(instrument, market, event, &mut context, sender)?;
+        Ok(true)
     }
 
     fn commit(
@@ -1935,8 +2094,290 @@ mod tests {
         let applied = tracker
             .apply_active(instrument, stamp, &context, &sender, &cancellation)
             .unwrap();
-        assert!(!applied);
+        assert_eq!(applied, ApplyOutcome::Stopped);
         assert!(events.try_recv().is_err());
         assert!(context.lock().unwrap().is_empty());
+    }
+
+    #[rstest]
+    #[case::newer_rest_first(true)]
+    #[case::ws_update_first(false)]
+    fn obsolete_non_final_snapshots_discarded_before_contradiction_or_revision_checks(
+        #[case] newer_rest_first: bool,
+    ) {
+        let tracker = LifecycleTracker::default();
+        let (mut market, mut event) = source("live");
+        let t0 = market.open_time;
+        let t1 = t0.checked_add(jiff::SignedDuration::from_secs(10)).unwrap();
+        let now = nanos(t0);
+        market.updated_time = Field::Value(t0);
+        market.yes_sub_title = "initial".into();
+        event.last_updated_ts = Field::Value(t0);
+        let initial = parse_instrument(&market, &event, now).unwrap();
+        let id = initial.id;
+        let context = Mutex::new(HashMap::new());
+        let (sender, _events) = tokio::sync::mpsc::unbounded_channel();
+        let sender = sender.into();
+
+        tracker
+            .apply(initial, tracker.begin_read(), &context, &sender)
+            .unwrap();
+
+        let obsolete_stamp = tracker.begin_read();
+
+        if newer_rest_first {
+            let mut newer_market = Clone::clone(&market);
+            newer_market.updated_time = Field::Value(t1);
+            newer_market.yes_sub_title = "newer-rest".into();
+            let mut newer_event = Clone::clone(&event);
+            newer_event.last_updated_ts = Field::Value(t1);
+            tracker
+                .apply(
+                    parse_instrument(&newer_market, &newer_event, now).unwrap(),
+                    tracker.begin_read(),
+                    &context,
+                    &sender,
+                )
+                .unwrap();
+        } else {
+            let mut ws_frame = frames()[5].clone();
+            ws_frame.msg["yes_sub_title"] = "ws-updated".into();
+            tracker
+                .observe(id, &ws_frame, &context, &sender, now)
+                .unwrap();
+        }
+
+        // Obsolete unversioned non-final snapshot with contradictory subtitle and missing event revision
+        let mut stale_unversioned = market.clone();
+        stale_unversioned.updated_time = Field::Missing;
+        stale_unversioned.yes_sub_title = "stale-contradiction".into();
+        let mut stale_event = event.clone();
+        stale_event.last_updated_ts = Field::Missing;
+        tracker
+            .apply(
+                parse_instrument(&stale_unversioned, &stale_event, now).unwrap(),
+                obsolete_stamp,
+                &context,
+                &sender,
+            )
+            .unwrap();
+
+        // Obsolete versioned non-final snapshot with missing event revision
+        let mut stale_versioned = market.clone();
+        stale_versioned.updated_time = Field::Value(t0);
+        stale_versioned.yes_sub_title = "stale-versioned".into();
+        tracker
+            .apply(
+                parse_instrument(&stale_versioned, &stale_event, now).unwrap(),
+                obsolete_stamp,
+                &context,
+                &sender,
+            )
+            .unwrap();
+
+        let expected_title = if newer_rest_first {
+            "newer-rest"
+        } else {
+            "ws-updated"
+        };
+        assert_eq!(
+            context.lock().unwrap()[&id].info.as_ref().unwrap()["market"]["yes_sub_title"],
+            expected_title
+        );
+
+        // Fresh contradictory unversioned non-final snapshot must still fail
+        let mut fresh_contradiction = market;
+        fresh_contradiction.updated_time = Field::Missing;
+        fresh_contradiction.yes_sub_title = "fresh-contradiction".into();
+        let err = tracker
+            .apply(
+                parse_instrument(&fresh_contradiction, &event, now).unwrap(),
+                tracker.begin_read(),
+                &context,
+                &sender,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "cannot order contradictory unversioned REST metadata after lifecycle evidence"
+        );
+    }
+
+    #[rstest]
+    fn first_final_payout_preserved_when_lifecycle_rest_finishes_first_non_final() {
+        let tracker = LifecycleTracker::default();
+        let (mut market, mut event) = source("live");
+        let t0 = market.open_time;
+        let t1 = t0.checked_add(jiff::SignedDuration::from_secs(5)).unwrap();
+        let t2 = t0.checked_add(jiff::SignedDuration::from_secs(10)).unwrap();
+        let now = nanos(t0);
+        market.updated_time = Field::Value(t0);
+        market.yes_sub_title = "initial".into();
+        event.last_updated_ts = Field::Value(t0);
+        let initial = parse_instrument(&market, &event, now).unwrap();
+        let id = initial.id;
+        let context = Mutex::new(HashMap::new());
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let sender = sender.into();
+
+        tracker
+            .subscribe(id, true, true, &context, &sender, now)
+            .unwrap();
+        tracker
+            .apply(initial, tracker.begin_read(), &context, &sender)
+            .unwrap();
+
+        while events.try_recv().is_ok() {}
+
+        // Periodic read starts before WS settled notification and lifecycle REST refresh
+        let periodic_stamp = tracker.begin_read();
+
+        let mut ws_frame = frames()[5].clone();
+        ws_frame.msg["event_type"] = "settled".into();
+        ws_frame.msg["yes_sub_title"] = "ws-settled".into();
+        tracker
+            .observe(id, &ws_frame, &context, &sender, now)
+            .unwrap();
+
+        // Lifecycle REST read finishes first with a non-final snapshot carrying newer metadata
+        let lifecycle_stamp = tracker.begin_read();
+        let mut newer_non_final = market.clone();
+        newer_non_final.status = MarketStatus::Determined;
+        newer_non_final.updated_time = Field::Value(t2);
+        newer_non_final.yes_sub_title = "rest-newer".into();
+        newer_non_final.price_ranges =
+            serde_json::from_value(frames()[5].msg["price_ranges"].clone()).unwrap();
+        let mut newer_event = event.clone();
+        newer_event.title = "Newer Event Title".into();
+        newer_event.last_updated_ts = Field::Value(t2);
+        tracker
+            .apply(
+                parse_instrument(&newer_non_final, &newer_event, now).unwrap(),
+                lifecycle_stamp,
+                &context,
+                &sender,
+            )
+            .unwrap();
+
+        // Now the earlier periodic read arrives with older metadata and the first valid final payout
+        let mut earlier_final = market;
+        earlier_final.status = MarketStatus::Finalized;
+        earlier_final.updated_time = Field::Value(t1);
+        earlier_final.yes_sub_title = "stale-periodic".into();
+        earlier_final.settlement_value_dollars =
+            Field::Value(crate::http::models::FixedPoint("0.65".parse().unwrap()));
+        earlier_final.settlement_ts = Field::Value(
+            earlier_final
+                .close_time
+                .checked_add(jiff::SignedDuration::from_secs(60))
+                .unwrap(),
+        );
+        event.title = "Older Event Title".into();
+        tracker
+            .apply(
+                parse_instrument(&earlier_final, &event, now).unwrap(),
+                periodic_stamp,
+                &context,
+                &sender,
+            )
+            .unwrap();
+
+        let output: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        let closes: Vec<_> = output
+            .iter()
+            .filter_map(|event| match event {
+                DataEvent::Data(Data::InstrumentClose(close)) => Some(*close),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(closes.len(), 1);
+        assert_eq!(
+            closes[0].close_price.as_decimal(),
+            "0.65".parse::<Decimal>().unwrap()
+        );
+
+        let cached = context.lock().unwrap()[&id].clone();
+        let (cached_market, cached_event) = metadata(&cached).unwrap();
+        assert_eq!(cached_market.status, MarketStatus::Finalized);
+        assert_eq!(cached_market.yes_sub_title, "rest-newer");
+        assert_eq!(cached_market.updated_time, Field::Value(t2));
+        assert_eq!(cached_event.title, "Newer Event Title");
+        assert_eq!(
+            cached.price_increment.as_decimal(),
+            "0.001".parse::<Decimal>().unwrap()
+        );
+    }
+
+    #[rstest]
+    fn apply_active_does_not_publish_when_canceled_after_passing_initial_check() {
+        let tracker = std::sync::Arc::new(LifecycleTracker::default());
+        let (market, event) = source("live");
+        let now = nanos(market.open_time);
+        let instrument = parse_instrument(&market, &event, now).unwrap();
+        let context = std::sync::Arc::new(Mutex::new(HashMap::new()));
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let sender: EventSender<DataEvent> = sender.into();
+        let cancellation = CancellationToken::new();
+        let stamp = tracker.begin_read();
+
+        let held_context = context.lock().unwrap();
+
+        let worker = std::thread::spawn({
+            let tracker = std::sync::Arc::clone(&tracker);
+            let context = std::sync::Arc::clone(&context);
+            let cancellation = cancellation.clone();
+            move || tracker.apply_active(instrument, stamp, &context, &sender, &cancellation)
+        });
+
+        while !tracker.is_state_locked() {
+            std::thread::yield_now();
+        }
+
+        cancellation.cancel();
+        drop(held_context);
+
+        let outcome = worker.join().unwrap().unwrap();
+        assert_eq!(outcome, ApplyOutcome::Stopped);
+        assert!(events.try_recv().is_err());
+        assert!(context.lock().unwrap().is_empty());
+    }
+
+    #[rstest]
+    fn observe_error_invalidates_pending_apply_active() {
+        let tracker = LifecycleTracker::default();
+        let (mut market, event) = source("live");
+        let now = nanos(market.open_time);
+        let initial = parse_instrument(&market, &event, now).unwrap();
+        let id = initial.id;
+        let context = Mutex::new(HashMap::new());
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let sender = sender.into();
+        let cancellation = CancellationToken::new();
+
+        tracker
+            .apply(initial, tracker.begin_read(), &context, &sender)
+            .unwrap();
+
+        while events.try_recv().is_ok() {}
+
+        let pending_stamp = tracker.begin_read();
+        let mut bad_frame = frames()[2].clone();
+        bad_frame.msg["open_ts"] = "bad".into();
+        tracker
+            .observe(id, &bad_frame, &context, &sender, now)
+            .unwrap_err();
+
+        market.yes_sub_title = "should-not-publish".into();
+        let outcome = tracker
+            .apply_active(
+                parse_instrument(&market, &event, now).unwrap(),
+                pending_stamp,
+                &context,
+                &sender,
+                &cancellation,
+            )
+            .unwrap();
+        assert_eq!(outcome, ApplyOutcome::Stopped);
+        assert!(events.try_recv().is_err());
     }
 }
