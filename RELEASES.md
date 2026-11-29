@@ -307,7 +307,8 @@ Released on TBD (UTC).
 - Fixed Lighter reissuing a transaction nonce after rollback and acknowledgement
 - Fixed Lighter assigning the reserved client order index zero during order submission
 - Fixed Lighter briefly losing order identity while retiring a terminal order
-- Fixed Lighter bounded reconciliation omitting orders updated in the same second as the lookback start
+- Fixed Lighter bounded reconciliation omitting orders updated in the first or last second of the window
+- Fixed Lighter fill reconciliation failing on out-of-window trades with unmapped markets or invalid commissions
 - Fixed OKX balances not refreshing after a WebSocket reconnect
 - Fixed OKX denying `TRAILING_STOP_LIMIT` orders only after `OrderSubmitted`
 - Fixed OKX execution clients not subscribing to venue position updates

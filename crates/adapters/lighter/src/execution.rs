@@ -112,7 +112,10 @@ use crate::{
             LighterSelfTradeBehaviorMode, LighterSelfTradeEqualityMode, LighterTxStatus,
             LighterTxType,
         },
-        parse::{parse_price_from_ticks, parse_quantity_from_ticks, quantity_from_decimal},
+        parse::{
+            parse_optional_millis_to_nanos, parse_price_from_ticks, parse_quantity_from_ticks,
+            quantity_from_decimal,
+        },
         rate_limit::{LighterTxRateLimiter, await_tx_quota, build_tx_rate_limiter, resolve_quota},
         symbol::{
             MARKET_ID_INFO_KEY, MarketRegistry, format_venue_symbol,
@@ -6592,9 +6595,8 @@ fn is_unicode_format_control(ch: char) -> bool {
 }
 
 /// Format a `start_secs-end_secs` window for Lighter's `between_timestamps`
-/// query parameter. Returns `None` when neither bound is set; an unset end
-/// defaults to the current time so the venue scopes pagination to the
-/// half-open window.
+/// query parameter. The venue excludes the upper second, while the report
+/// command includes its end timestamp.
 fn format_between_timestamps(
     start: Option<UnixNanos>,
     end: Option<UnixNanos>,
@@ -6606,9 +6608,18 @@ fn format_between_timestamps(
         (Some(s), None) => (s, ts_now),
         (None, Some(e)) => (UnixNanos::from(0), e),
     };
-    let start_secs = start.as_u64() / 1_000_000_000;
-    let end_secs = end.as_u64() / 1_000_000_000;
+
+    let start_secs = start.as_seconds();
+    let end_secs = end.as_seconds() + 1;
     Some(format!("{start_secs}-{end_secs}"))
+}
+
+fn outside_report_window(
+    timestamp: UnixNanos,
+    start: Option<UnixNanos>,
+    end: Option<UnixNanos>,
+) -> bool {
+    start.is_some_and(|start| timestamp < start) || end.is_some_and(|end| timestamp > end)
 }
 
 impl LighterExecutionClient {
@@ -8408,7 +8419,8 @@ impl LighterReportClient {
                 &mut sweep.markets,
                 credential,
                 &auth,
-                format_between_timestamps(cmd.start, cmd.end, ts_init),
+                cmd,
+                ts_init,
             )
             .await?;
         }
@@ -8614,10 +8626,16 @@ impl LighterReportClient {
         let mut inactive_errors = Vec::new();
 
         for order in orders {
-            let report = match validate_order_report_owner(order, credential).and_then(|()| {
-                record_child_order_fills(&self.dispatch, &self.registry, credential, order);
-                self.parse_sweep_order(order, ts_init, "inactive", market_index)
-            }) {
+            record_child_order_fills(&self.dispatch, &self.registry, credential, order);
+            if parse_optional_order_timestamp(order.updated_at)
+                .is_ok_and(|ts| outside_report_window(ts, cmd.start, cmd.end))
+            {
+                continue;
+            }
+
+            let report = match validate_order_report_owner(order, credential)
+                .and_then(|()| self.parse_sweep_order(order, ts_init, "inactive", market_index))
+            {
                 Ok(report) => report,
                 Err(e) => {
                     log::warn!("Skipping Lighter inactive order: {e:#}");
@@ -8625,12 +8643,6 @@ impl LighterReportClient {
                     continue;
                 }
             };
-
-            if cmd.start.is_some_and(|start| report.ts_last < start)
-                || cmd.end.is_some_and(|end| report.ts_last > end)
-            {
-                continue;
-            }
 
             refresh_swept_terminal(&self.dispatch, order);
             sweep.markets.insert(order.market_index);
@@ -8774,6 +8786,11 @@ async fn collect_fill_reports(
         };
 
         for trade in &response.trades {
+            let outside_window = parse_optional_millis_to_nanos(trade.timestamp)
+                .ok()
+                .flatten()
+                .is_some_and(|ts| outside_report_window(ts, cmd.start, cmd.end));
+
             let Some(report) = collect_scoped_fill_report(
                 trade,
                 registry,
@@ -8782,16 +8799,11 @@ async fn collect_fill_reports(
                 credential.account_index(),
                 account_id,
                 ts_init,
+                outside_window,
             )?
             else {
                 continue;
             };
-
-            if cmd.start.is_some_and(|start| report.ts_event < start)
-                || cmd.end.is_some_and(|end| report.ts_event > end)
-            {
-                continue;
-            }
 
             if !seen_in_call.insert(report.trade_id) {
                 log::debug!(
@@ -8860,6 +8872,10 @@ async fn collect_fill_reports(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "observe child fills independently of the report window"
+)]
 fn collect_scoped_fill_report(
     trade: &LighterTrade,
     registry: &MarketRegistry,
@@ -8868,16 +8884,13 @@ fn collect_scoped_fill_report(
     account_index: i64,
     account_id: AccountId,
     ts_init: UnixNanos,
+    outside_window: bool,
 ) -> anyhow::Result<Option<FillReport>> {
-    let instrument_id = registry.instrument_id(trade.market_id).with_context(|| {
-        format!(
-            "no Lighter instrument registered for fill market_index={}",
-            trade.market_id
-        )
-    })?;
+    let instrument_id = registry.instrument_id(trade.market_id);
 
     let user_is_bidder = trade.bid_account_id == account_index;
-    if trade.size > Decimal::ZERO
+    if let Some(instrument_id) = instrument_id
+        && trade.size > Decimal::ZERO
         && (user_is_bidder || trade.ask_account_id == account_index)
         && let Ok(trade_id) = parse_lighter_trade_id(trade)
     {
@@ -8894,6 +8907,17 @@ fn collect_scoped_fill_report(
             ObservedChildFill::Trade(trade_id),
         );
     }
+
+    if outside_window {
+        return Ok(None);
+    }
+
+    let instrument_id = instrument_id.with_context(|| {
+        format!(
+            "no Lighter instrument registered for fill market_index={}",
+            trade.market_id
+        )
+    })?;
 
     let instrument = instruments
         .get(&instrument_id)
@@ -10126,8 +10150,10 @@ async fn collect_active_markets_from_inactive_orders(
     markets: &mut BTreeSet<i64>,
     credential: &Credential,
     auth: &SecretString,
-    between_timestamps: Option<String>,
+    cmd: &GenerateOrderStatusReports,
+    ts_init: UnixNanos,
 ) -> anyhow::Result<()> {
+    let between_timestamps = format_between_timestamps(cmd.start, cmd.end, ts_init);
     let mut cursor: Option<String> = None;
     let mut seen_cursors = AHashSet::new();
     let mut orders_seen = 0_usize;
@@ -10158,6 +10184,13 @@ async fn collect_active_markets_from_inactive_orders(
 
         for order in &response.orders {
             record_child_order_fills(&client.dispatch, &client.registry, credential, order);
+
+            if cmd.end.is_some_and(|end| {
+                parse_optional_order_timestamp(order.updated_at).is_ok_and(|ts| ts > end)
+            }) {
+                continue;
+            }
+
             markets.insert(order.market_index);
             orders_seen += 1;
         }
@@ -12664,15 +12697,15 @@ mod tests {
 
         assert_eq!(
             format_between_timestamps(Some(start), Some(end), now),
-            Some("1700000000-1700003600".to_string()),
+            Some("1700000000-1700003601".to_string()),
         );
         assert_eq!(
             format_between_timestamps(Some(start), None, now),
-            Some("1700000000-1700007200".to_string()),
+            Some("1700000000-1700007201".to_string()),
         );
         assert_eq!(
             format_between_timestamps(None, Some(end), now),
-            Some("0-1700003600".to_string()),
+            Some("0-1700003601".to_string()),
         );
         assert_eq!(format_between_timestamps(None, None, now), None);
     }
@@ -32368,6 +32401,7 @@ mod tests {
                 TEST_ACCOUNT_INDEX_I64,
                 account_id(),
                 UnixNanos::from(4),
+                false,
             );
             assert_eq!(
                 result.unwrap_err().to_string(),

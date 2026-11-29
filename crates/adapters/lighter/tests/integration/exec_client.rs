@@ -7267,6 +7267,39 @@ async fn test_generate_mass_status_seeds_market_fanout_from_inactive_orders() {
 }
 
 #[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_order_reports_do_not_seed_market_after_end() {
+    let (addr, state) = start_server().await;
+    let (mut client, _rx, _cache) = build_client(addr);
+    client.connect().await.unwrap();
+
+    let end_ms = 1_700_000_001_500;
+    let mut order = http_order_fixture("281476929510201", "1002", "canceled", "0.0000");
+    order["updated_at"] = json!(end_ms + 1);
+    *state.inactive_orders_unscoped_response.lock().await =
+        Some(http_orders_payload(&[order], None));
+
+    let reports = client
+        .generate_order_status_reports(&GenerateOrderStatusReports::new(
+            UUID4::new(),
+            UnixNanos::default(),
+            false,
+            None,
+            None,
+            Some(UnixNanos::from_millis(end_ms)),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    client.disconnect().await.unwrap();
+
+    assert!(reports.is_empty());
+    assert_eq!(state.active_orders_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(state.inactive_orders_calls.load(Ordering::Relaxed), 1);
+}
+
+#[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_generate_mass_status_restores_filled_orders_from_trade_market() {
     let (addr, state) = start_server().await;
@@ -7926,8 +7959,15 @@ async fn test_generate_bounded_mass_status_marks_unmapped_fill_incomplete() {
     client.connect().await.expect("connect");
 
     let mut trade = http_trade_fixture(19_209_006_930, 50);
+    let now_ms = client.clock.get_time_ns().as_millis() as i64;
+    trade["timestamp"] = json!(now_ms);
+    trade["transaction_time"] = json!(now_ms * 1_000);
     trade["market_id"] = json!(999);
-    *state.trades_response.lock().await = Some(json!({"code":200,"trades":[trade]}));
+    let prior_ms = now_ms - 2 * 60 * 60 * 1_000;
+    let mut prior = http_trade_fixture(19_209_006_929, 49);
+    prior["timestamp"] = json!(prior_ms);
+    prior["transaction_time"] = json!(prior_ms * 1_000);
+    *state.trades_response.lock().await = Some(json!({"code":200,"trades":[trade,prior]}));
 
     let mass_status = client
         .generate_mass_status(Some(60))
@@ -7943,6 +7983,49 @@ async fn test_generate_bounded_mass_status_marks_unmapped_fill_incomplete() {
     assert_eq!(state.trades_calls.load(Ordering::Relaxed), 1);
 
     client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[case::unmapped_market(true)]
+#[case::commission_overflow(false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_bounded_mass_status_keeps_current_fill_with_invalid_prior_trade(
+    #[case] unmapped_market: bool,
+) {
+    let (addr, state) = start_server().await;
+    let (mut client, _rx, _cache) = build_client(addr);
+    client.connect().await.unwrap();
+
+    let now_ms = client.clock.get_time_ns().as_millis() as i64;
+    let mut current = http_trade_fixture(19_209_006_908, 43);
+    current["timestamp"] = json!(now_ms);
+    current["transaction_time"] = json!(now_ms * 1_000);
+    let prior_ms = now_ms - 2 * 60 * 60 * 1_000;
+    let mut prior = http_trade_fixture(19_209_006_907, 42);
+    prior["timestamp"] = json!(prior_ms);
+    prior["transaction_time"] = json!(prior_ms * 1_000);
+    if unmapped_market {
+        prior["market_id"] = json!(999);
+    } else {
+        prior = http_trade_with_commission_failure(&prior);
+    }
+
+    *state.trades_response.lock().await = Some(json!({"code":200,"trades":[current,prior]}));
+
+    let mass = client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .unwrap();
+    client.disconnect().await.unwrap();
+
+    let ids: Vec<_> = mass
+        .fill_reports()
+        .values()
+        .flatten()
+        .map(|fill| fill.trade_id)
+        .collect();
+    assert_eq!(ids, [TradeId::from("19209006908")]);
 }
 
 #[rstest]
@@ -8139,23 +8222,33 @@ async fn test_account_all_trades_dedupes_across_reconnect(#[case] shutdown: bool
 #[rstest]
 #[case::inside(
     1_700_000_000_000,
+    None,
     vec!["562947905631051", "562947905631052"],
     vec!["19209006921", "19209006922"],
 )]
-#[case::outside(1_700_000_003_000, vec![], vec![])]
+#[case::outside(1_700_000_003_000, None, vec![], vec![])]
 #[case::split(
     1_700_000_001_500,
+    None,
     vec!["562947905631052"],
     vec!["19209006922"],
 )]
 #[case::opening_on_boundary(
     1_700_000_001_000,
+    None,
     vec!["562947905631051", "562947905631052"],
     vec!["19209006921", "19209006922"],
+)]
+#[case::ending_on_boundary(
+    1_700_000_000_000,
+    Some(1_700_000_001_000),
+    vec!["562947905631051"],
+    vec!["19209006921"],
 )]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_generate_reports_fixed_lifecycle_cutoff(
     #[case] start_ms: u64,
+    #[case] end_ms: Option<u64>,
     #[case] expected_order_ids: Vec<&str>,
     #[case] expected_trade_ids: Vec<&str>,
     #[values(false, true)] worker: bool,
@@ -8203,6 +8296,7 @@ async fn test_generate_reports_fixed_lifecycle_cutoff(
         Some(json!({"code":200,"trades":[opening_trade, closing_trade]}));
 
     let start = Some(UnixNanos::from(start_ms * 1_000_000));
+    let end = end_ms.map(UnixNanos::from_millis);
     let order_reports = generate_order_status_reports(
         &client,
         &GenerateOrderStatusReports::new(
@@ -8211,7 +8305,7 @@ async fn test_generate_reports_fixed_lifecycle_cutoff(
             false,
             Some(eth_perp_id()),
             start,
-            None,
+            end,
             None,
             None,
         ),
@@ -8227,7 +8321,7 @@ async fn test_generate_reports_fixed_lifecycle_cutoff(
             Some(eth_perp_id()),
             None,
             start,
-            None,
+            end,
             None,
             None,
         ),
@@ -8525,8 +8619,15 @@ async fn test_failed_fill_sweep_does_not_poison_live_replay() {
     client.connect().await.expect("connect");
     await_subscribe_count(&state, 4).await;
 
-    let valid_trade = http_trade_fixture(19_209_006_935, 55);
+    let mut valid_trade = http_trade_fixture(19_209_006_935, 55);
     let mut invalid_trade = http_trade_fixture(19_209_006_936, 56);
+    let now_ms = client.clock.get_time_ns().as_millis() as i64;
+
+    for trade in [&mut valid_trade, &mut invalid_trade] {
+        trade["timestamp"] = json!(now_ms);
+        trade["transaction_time"] = json!(now_ms * 1_000);
+    }
+
     invalid_trade["market_id"] = json!(999);
     *state.inactive_orders_unscoped_response.lock().await = Some(http_orders_payload(&[], None));
     *state.trades_response.lock().await = Some(json!({
@@ -9098,8 +9199,13 @@ async fn test_single_order_report_fails_when_matching_row_cannot_be_parsed(
 }
 
 #[rstest]
+#[case::before_start(true, "good-till-time")]
+#[case::after_end(false, "good-till-time")]
+#[case::after_end_unmapped(false, "future-tif")]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_generate_order_status_reports_excludes_order_before_identity_restore(
+    #[case] before_start: bool,
+    #[case] time_in_force: &str,
     #[values(false, true)] worker: bool,
 ) {
     let (addr, state) = start_server().await;
@@ -9124,9 +9230,16 @@ async fn test_generate_order_status_reports_excludes_order_before_identity_resto
         .expect("system time after epoch")
         .as_millis() as i64;
     let second_ms = now_ms / 1_000 * 1_000;
-    let start_ms = second_ms + 500;
-    let excluded_ms = start_ms - 1;
+    let bound_ms = second_ms + 500;
+    let bound = UnixNanos::from_millis(bound_ms as u64);
+    let excluded_ms = if before_start {
+        bound_ms - 1
+    } else {
+        bound_ms + 1
+    };
+
     let mut excluded_order = http_order_fixture(venue_order_id.as_str(), "42", "filled", "0.1336");
+    excluded_order["time_in_force"] = json!(time_in_force);
     excluded_order["timestamp"] = json!(excluded_ms);
     excluded_order["created_at"] = json!(excluded_ms);
     excluded_order["updated_at"] = json!(excluded_ms);
@@ -9140,8 +9253,8 @@ async fn test_generate_order_status_reports_excludes_order_before_identity_resto
             UnixNanos::default(),
             false,
             Some(eth_perp_id()),
-            Some(UnixNanos::from(start_ms as u64 * 1_000_000)),
-            None,
+            before_start.then_some(bound),
+            (!before_start).then_some(bound),
             None,
             None,
         ),

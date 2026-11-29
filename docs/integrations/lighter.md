@@ -1069,12 +1069,13 @@ indexes from merging unrelated lifecycles.
 
 Bounded mass status rounds the lookback start down to a whole second so that fills pair with Lighter's
 whole-second order updates. Orders, fills, and the reported `lookback_start` use this boundary, which
-can extend the window by less than one second. Separate order and fill queries keep their requested start.
+can extend the window by less than one second. Separate inactive-order and fill queries keep the requested start and end,
+both inclusive.
 
 A complete result requires:
 
 - All required order, fill, and position sources to succeed.
-- Every historical fill to map to its order.
+- Every fill in the window to map to its order.
 
 Held events, unresolved modifications, or updates awaiting cache application make withheld order, fill,
 and position sources incomplete.
