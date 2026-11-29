@@ -592,6 +592,37 @@ impl BinanceFuturesWebSocketClient {
     }
 
     async fn create_connection(&self, slot_index: usize) -> BinanceWsResult<ConnectionSlot> {
+        let (mut slot, feed, transport) = self.prepare_connection(slot_index).await?;
+        if let Err(e) = slot.handler_task.spawn(feed) {
+            slot.cancellation_token.cancel();
+
+            let error = match finish_slot_task(&mut slot.handler_task, "Binance futures WS handler")
+                .await
+            {
+                Some(error) => format!(
+                    "Failed to start futures WS handler task: {e}; startup rollback failed: {error}"
+                ),
+                None => format!("Failed to start futures WS handler task: {e}"),
+            };
+            return Err(BinanceWsError::ClientError(error));
+        }
+
+        if let Some(control) = &slot.socket_control {
+            let reconnect_handle = transport.reconnect_handle();
+            control.register(move || reconnect_handle.request_reconnect());
+        }
+
+        Ok(slot)
+    }
+
+    async fn prepare_connection(
+        &self,
+        slot_index: usize,
+    ) -> BinanceWsResult<(
+        ConnectionSlot,
+        impl Future<Output = ()> + Send + 'static + use<>,
+        Arc<WebSocketClient>,
+    )> {
         let out_tx = self.out_tx.lock().clone().ok_or_else(|| {
             BinanceWsError::ClientError("Output channel not initialized".to_string())
         })?;
@@ -660,7 +691,7 @@ impl BinanceFuturesWebSocketClient {
             .map_err(|e| BinanceWsError::NetworkError(e.to_string()))?;
 
         let connection_mode = client.connection_mode_atomic();
-        let reconnect_handle = client.reconnect_handle();
+        let transport = Arc::new(client);
         let subscriptions_state = SubscriptionState::new('@');
         let cancellation_token = CancellationToken::new();
 
@@ -675,15 +706,12 @@ impl BinanceFuturesWebSocketClient {
             self.request_id_counter.clone(),
         );
 
-        cmd_tx
-            .send(BinanceFuturesWsStreamsCommand::SetClient(client))
-            .map_err(|e| BinanceWsError::ClientError(format!("Failed to set client: {e}")))?;
+        handler.set_client(transport.clone());
 
         let signal = self.signal.clone();
         let token = cancellation_token.clone();
 
-        let mut handler_task = TaskSlot::new();
-        if let Err(e) = handler_task.spawn(async move {
+        let feed = async move {
             loop {
                 tokio::select! {
                     () = token.cancelled() => {
@@ -710,35 +738,22 @@ impl BinanceFuturesWebSocketClient {
                     }
                 }
             }
-        }) {
-            cancellation_token.cancel();
+        };
 
-            let error = match finish_slot_task(&mut handler_task, "Binance futures WS handler")
-                .await
-            {
-                Some(error) => format!(
-                    "Failed to start futures WS handler task: {e}; startup rollback failed: {error}"
-                ),
-                None => format!("Failed to start futures WS handler task: {e}"),
-            };
-
-            return Err(BinanceWsError::ClientError(error));
-        }
-
-        if let Some(control) = &socket_control {
-            control.register(move || reconnect_handle.request_reconnect());
-        }
-
-        Ok(ConnectionSlot {
-            cmd_tx,
-            streams: Vec::new(),
-            subscriptions_state,
-            handler_task,
-            cancellation_token,
-            connection_mode,
-            socket_control,
-            shutdown_errors: Vec::new(),
-        })
+        Ok((
+            ConnectionSlot {
+                cmd_tx,
+                streams: Vec::new(),
+                subscriptions_state,
+                handler_task: TaskSlot::new(),
+                cancellation_token,
+                connection_mode,
+                socket_control,
+                shutdown_errors: Vec::new(),
+            },
+            feed,
+            transport,
+        ))
     }
 }
 
@@ -799,6 +814,10 @@ async fn finish_slot_task(slot: &mut TaskSlot<()>, owner: &str) -> Option<String
         TaskJoinOutcome::Incomplete => Some(format!("{owner} task did not stop after abort")),
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/integration/futures/stream_pool.rs"]
+mod stream_pool;
 
 #[cfg(test)]
 mod tests {

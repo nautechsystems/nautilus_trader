@@ -169,7 +169,9 @@ impl BinanceFuturesDataWsFeedHandler {
                     }
                 }
                 Some(cmd) = self.cmd_rx.recv(), if self.sending.is_none() => {
-                    self.handle_command(cmd).await;
+                    if let Some(msg) = self.handle_command(cmd).await {
+                        return Some(msg);
+                    }
                 }
                 Some((epoch, raw)) = self.raw_rx.recv() => {
                     let data = match &raw {
@@ -190,13 +192,13 @@ impl BinanceFuturesDataWsFeedHandler {
         }
     }
 
-    async fn handle_command(&mut self, cmd: BinanceFuturesWsStreamsCommand) {
+    async fn handle_command(
+        &mut self,
+        cmd: BinanceFuturesWsStreamsCommand,
+    ) -> Option<BinanceFuturesWsStreamsMessage> {
         match cmd {
             BinanceFuturesWsStreamsCommand::SetClient(client) => {
-                if matches!(self.raw_rx, RawFrames::Payloads(_)) {
-                    self.connection_epoch = client.connection_epoch();
-                }
-                self.inner = Some(Arc::new(client));
+                return self.set_client(Arc::new(client));
             }
             BinanceFuturesWsStreamsCommand::Disconnect => {
                 if let Some(client) = &self.inner {
@@ -214,6 +216,24 @@ impl BinanceFuturesDataWsFeedHandler {
                 self.send_unsubscribe(streams, correlation);
             }
         }
+        None
+    }
+
+    pub(super) fn set_client(
+        &mut self,
+        client: Arc<WebSocketClient>,
+    ) -> Option<BinanceFuturesWsStreamsMessage> {
+        if matches!(self.raw_rx, RawFrames::Payloads(_)) {
+            self.connection_epoch = client.connection_epoch();
+        }
+
+        if self.inner.replace(client).is_some() {
+            let abandoned = self.restore_subscriptions();
+            if !abandoned.is_empty() {
+                return Some(BinanceFuturesWsStreamsMessage::Reconnected(abandoned));
+            }
+        }
+        None
     }
 
     fn send_subscribe(&mut self, streams: Vec<String>) {
@@ -314,23 +334,9 @@ impl BinanceFuturesDataWsFeedHandler {
                 }
                 self.connection_epoch = current;
             }
-            self.sending = None;
-            let abandoned = self
-                .unsubscribe_correlations
-                .values()
-                .map(|(correlation, _)| *correlation)
-                .collect();
-            self.unsubscribe_correlations.clear();
-            self.pending_requests.clear();
-            let streams = self.subscriptions_state.reset_after_reconnect();
-
-            // Replay already processed intent before dequeuing newer subscription changes
-            if !streams.is_empty() {
-                self.send_subscribe(streams);
-            }
-
-            log::info!("WebSocket reconnected, restoring subscriptions");
-            return Some(BinanceFuturesWsStreamsMessage::Reconnected(abandoned));
+            return Some(BinanceFuturesWsStreamsMessage::Reconnected(
+                self.restore_subscriptions(),
+            ));
         }
 
         if let Some(message) = decode_market_data(raw) {
@@ -363,6 +369,25 @@ impl BinanceFuturesDataWsFeedHandler {
         }
 
         self.handle_stream_data(json)
+    }
+
+    fn restore_subscriptions(&mut self) -> Vec<u64> {
+        self.sending = None;
+        let abandoned = self
+            .unsubscribe_correlations
+            .drain()
+            .map(|(_, (id, _))| id)
+            .collect();
+        self.pending_requests.clear();
+        let streams = self.subscriptions_state.reset_after_reconnect();
+
+        // Replay already processed intent before dequeuing newer subscription changes
+        if !streams.is_empty() {
+            self.send_subscribe(streams);
+        }
+
+        log::info!("WebSocket reconnected, restoring subscriptions");
+        abandoned
     }
 
     fn handle_subscription_response(

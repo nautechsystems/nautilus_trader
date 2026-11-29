@@ -526,13 +526,14 @@ impl HandlerPeer {
         .await
     }
 
-    async fn deliver_marker(&mut self, marker: Vec<u8>) {
+    async fn deliver_marker(&mut self, marker: Vec<u8>) -> Vec<u64> {
         assert_eq!(marker, RECONNECTED.as_bytes());
         self.raw.send(marker).unwrap();
-        assert!(matches!(
-            within("handler reconnect notification", self.handler.next()).await,
-            Some(BinanceFuturesWsStreamsMessage::Reconnected(_))
-        ));
+
+        match within("handler reconnect notification", self.handler.next()).await {
+            Some(BinanceFuturesWsStreamsMessage::Reconnected(ids)) => ids,
+            other => panic!("Expected reconnect notification, received {other:?}"),
+        }
     }
 
     async fn paced_command(
@@ -709,7 +710,7 @@ async fn test_replacement_topics_after_delayed_markers() {
     let later = within("second transport marker", held.recv())
         .await
         .unwrap();
-    feed.deliver_marker(earlier).await;
+    assert!(feed.deliver_marker(earlier).await.is_empty());
     let eth = "ethusdt@trade";
     let btc = "btcusdt@trade";
     tokio::time::pause();
@@ -737,7 +738,7 @@ async fn test_replacement_topics_after_delayed_markers() {
         }
     })
     .await;
-    feed.deliver_marker(later).await;
+    assert!(feed.deliver_marker(later).await.is_empty());
     tokio::time::resume();
     feed.commands
         .send(Command::Subscribe {
@@ -762,9 +763,24 @@ async fn test_replacement_topics_after_set_client() {
         reconnect.request_reconnect(),
         ReconnectRequestOutcome::Accepted
     );
-    let _second = accept_peer(&listener).await;
-    feed.deliver_marker(within("A's reconnect marker", held.recv()).await.unwrap())
+    let mut second = accept_peer(&listener).await;
+    assert!(
+        feed.deliver_marker(within("A's reconnect marker", held.recv()).await.unwrap())
+            .await
+            .is_empty()
+    );
+    let eth = "ethusdt@trade";
+    feed.commands
+        .send(Command::Unsubscribe {
+            streams: vec![eth.into()],
+            correlation: Some(41),
+        })
+        .unwrap();
+    let old_request = feed
+        .command(&mut second, "A's unacknowledged unsubscribe")
         .await;
+    assert_eq!(old_request["method"], "UNSUBSCRIBE");
+    assert_eq!(old_request["params"], json!([eth]));
     assert_eq!(
         reconnect.request_reconnect(),
         ReconnectRequestOutcome::Accepted
@@ -773,6 +789,9 @@ async fn test_replacement_topics_after_set_client() {
     let late = within("A's delayed marker", held.recv()).await.unwrap();
     let (_, mut peer) = feed.attach(&listener, feed.raw.clone()).await;
     let btc = "btcusdt@trade";
+    assert!(
+        matches!(within("A's abandoned unsubscribe on client replacement", feed.handler.next()).await, Some(BinanceFuturesWsStreamsMessage::Reconnected(ids)) if ids == [41])
+    );
     feed.commands
         .send(Command::Subscribe {
             streams: vec![btc.into()],
@@ -788,12 +807,20 @@ async fn test_replacement_topics_after_set_client() {
         })
         .unwrap();
     assert!(feed.handler.next().now_or_never().is_none());
-    feed.deliver_marker(late).await;
+    assert!(feed.deliver_marker(late).await.is_empty());
     let next = feed
         .command(&mut peer, "B's unsubscribe after A's delayed marker")
         .await;
     assert_eq!(next["method"], "UNSUBSCRIBE");
     assert_eq!(next["params"], json!([btc]));
+    peer.send(WireMessage::text(
+        json!({"result": null, "id": next["id"]}).to_string(),
+    ))
+    .await
+    .unwrap();
+    assert!(
+        matches!(within("B's unsubscribe confirmation", feed.handler.next()).await, Some(BinanceFuturesWsStreamsMessage::Unsubscribed { correlation: Some(7), streams }) if streams == [btc])
+    );
 }
 
 #[tokio::test]
