@@ -59,8 +59,9 @@ use nautilus_common::{
 };
 use nautilus_live::{SocketControlFactory, SocketReconnectRegistry, SocketReconnectRequestOutcome};
 use nautilus_network::{
+    RECONNECTED,
     mode::ReconnectRequestOutcome,
-    ratelimiter::quota::Quota,
+    ratelimiter::{RateLimiter, clock::MonotonicClock, quota::Quota},
     websocket::{
         SubscriptionState, TransportBackend, WebSocketClient, WebSocketConfig,
         WebSocketReconnectHandle,
@@ -433,9 +434,23 @@ fn test_stream_handler_is_sync() {
 
 type Peer = WebSocketStream<tokio::net::TcpStream>;
 
+// A real deadline also inhibits Tokio's automatic time jumps while awaiting socket I/O
+async fn within<T>(event: &str, future: impl Future<Output = T>) -> T {
+    let (stop, guard) = std::sync::mpsc::channel::<()>();
+    let deadline = tokio::task::spawn_blocking(move || guard.recv_timeout(Duration::from_secs(5)));
+    tokio::select! {
+        biased;
+        _ = deadline => panic!("Timed out waiting for {event}"),
+        value = future => { drop(stop); value }
+    }
+}
+
 async fn accept_peer(listener: &tokio::net::TcpListener) -> Peer {
-    let (socket, _) = listener.accept().await.unwrap();
-    tokio_tungstenite::accept_async(socket).await.unwrap()
+    within("WebSocket handshake", async {
+        let (socket, _) = listener.accept().await.unwrap();
+        tokio_tungstenite::accept_async(socket).await.unwrap()
+    })
+    .await
 }
 
 async fn read_command(peer: &mut Peer) -> serde_json::Value {
@@ -447,15 +462,42 @@ struct HandlerPeer {
     handler: BinanceFuturesDataWsFeedHandler,
     commands: tokio::sync::mpsc::UnboundedSender<Command>,
     subscriptions: SubscriptionState,
-    reconnect: WebSocketReconnectHandle,
+    raw: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    limiter: Arc<RateLimiter<ustr::Ustr, MonotonicClock>>,
 }
 
 impl HandlerPeer {
-    async fn connect(listener: &tokio::net::TcpListener, quota: Quota) -> (Self, Peer) {
+    fn new(quota: Quota) -> Self {
         let (commands, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
         let (out_tx, _) = tokio::sync::mpsc::unbounded_channel();
         let subscriptions = SubscriptionState::new('@');
+        let handler = BinanceFuturesDataWsFeedHandler::new(
+            Arc::default(),
+            cmd_rx,
+            raw_rx,
+            out_tx,
+            subscriptions.clone(),
+            Arc::default(),
+        );
+        let limiter = Arc::new(RateLimiter::new_with_quota(
+            None,
+            vec![(BINANCE_RATE_LIMIT_KEY_SUBSCRIPTION[0], quota)],
+        ));
+        Self {
+            handler,
+            commands,
+            subscriptions,
+            raw: raw_tx,
+            limiter,
+        }
+    }
+
+    async fn attach(
+        &self,
+        listener: &tokio::net::TcpListener,
+        raw_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    ) -> (WebSocketReconnectHandle, Peer) {
         let config = WebSocketConfig::builder()
             .url(format!("ws://{}", listener.local_addr().unwrap()))
             .build()
@@ -465,39 +507,49 @@ impl HandlerPeer {
             .message_handler(Arc::new(move |msg| {
                 let _ = raw_tx.send(msg.as_bytes().to_vec());
             }))
-            .keyed_quotas(vec![(
-                BINANCE_RATE_LIMIT_KEY_SUBSCRIPTION[0].to_string(),
-                quota,
-            )])
+            .rate_limiter(self.limiter.clone())
             .connect();
         let (client, peer) = tokio::join!(connect, accept_peer(listener));
         let client = client.unwrap();
         let reconnect = client.reconnect_handle();
-        commands.send(Command::SetClient(client)).unwrap();
-        let handler = BinanceFuturesDataWsFeedHandler::new(
-            Arc::default(),
-            cmd_rx,
-            raw_rx,
-            out_tx,
-            subscriptions.clone(),
-            Arc::default(),
-        );
-        (
-            Self {
-                handler,
-                commands,
-                subscriptions,
-                reconnect,
-            },
-            peer,
-        )
+        self.commands.send(Command::SetClient(client)).unwrap();
+        (reconnect, peer)
     }
 
-    async fn command(&mut self, peer: &mut Peer) -> serde_json::Value {
-        tokio::select! {
-            msg = self.handler.next() => panic!("Unexpected handler message: {msg:?}"),
-            cmd = read_command(peer) => cmd,
-        }
+    async fn command(&mut self, peer: &mut Peer, event: &str) -> serde_json::Value {
+        within(event, async {
+            tokio::select! {
+                msg = self.handler.next() => panic!("Unexpected handler message: {msg:?}"),
+                cmd = read_command(peer) => cmd,
+            }
+        })
+        .await
+    }
+
+    async fn deliver_marker(&mut self, marker: Vec<u8>) {
+        assert_eq!(marker, RECONNECTED.as_bytes());
+        self.raw.send(marker).unwrap();
+        assert!(matches!(
+            within("handler reconnect notification", self.handler.next()).await,
+            Some(BinanceFuturesWsStreamsMessage::Reconnected(_))
+        ));
+    }
+
+    async fn paced_command(
+        &mut self,
+        peer: &mut Peer,
+        event: &str,
+    ) -> (tokio::time::Instant, serde_json::Value) {
+        let cmd = self.command(peer, event).await;
+        // A fresh token must have been consumed by the write, even if the peer
+        // was scheduled late. An unpaced frame buffered before release fails here.
+        assert!(
+            self.limiter
+                .check_key(&BINANCE_RATE_LIMIT_KEY_SUBSCRIPTION[0])
+                .is_err(),
+            "{event} did not consume its quota"
+        );
+        (tokio::time::Instant::now(), cmd)
     }
 }
 
@@ -508,13 +560,10 @@ impl HandlerPeer {
 #[tokio::test]
 async fn test_trade_delivery_during_subscription_changes(#[case] inject_after: Option<usize>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (mut feed, mut peer) =
-        HandlerPeer::connect(&listener, *BINANCE_WS_SUBSCRIPTION_QUOTA).await;
-    let (release, gate) = std::sync::mpsc::channel::<()>();
-
-    // A running blocking task prevents Tokio from auto-advancing the paused clock during I/O
-    let clock_guard =
-        tokio::task::spawn_blocking(move || gate.recv_timeout(Duration::from_secs(5)));
+    let mut feed = HandlerPeer::new(*BINANCE_WS_SUBSCRIPTION_QUOTA);
+    let (_, mut peer) = feed.attach(&listener, feed.raw.clone()).await;
+    let interval = BINANCE_WS_SUBSCRIPTION_QUOTA.replenish_interval();
+    let tick = interval + Duration::from_millis(1);
     tokio::time::pause();
     let btc = "btcusdt@trade";
     let eth = "ethusdt@trade";
@@ -530,19 +579,23 @@ async fn test_trade_delivery_during_subscription_changes(#[case] inject_after: O
                 streams: vec![eth.into()],
             })
             .unwrap();
-        feed.commands
-            .send(Command::Unsubscribe {
-                streams: vec![eth.into()],
-                correlation: None,
-            })
-            .unwrap();
+
+        if inject_after == Some(2) {
+            feed.commands
+                .send(Command::Unsubscribe {
+                    streams: vec![eth.into()],
+                    correlation: None,
+                })
+                .unwrap();
+        }
     }
 
-    let mut commands = vec![feed.command(&mut peer).await];
+    let initial = feed.command(&mut peer, "initial BTC SUBSCRIBE").await;
+    let mut commands = vec![(tokio::time::Instant::now(), initial)];
 
     if inject_after == Some(2) {
-        tokio::time::advance(Duration::from_secs(1)).await;
-        commands.push(feed.command(&mut peer).await);
+        tokio::time::advance(tick).await;
+        commands.push(feed.paced_command(&mut peer, "ETH SUBSCRIBE").await);
     }
 
     let before_trade = tokio::time::Instant::now();
@@ -560,23 +613,43 @@ async fn test_trade_delivery_during_subscription_changes(#[case] inject_after: O
     }
 
     let trade = include_str!("../../../test_data/futures/market_data_json/trade_stream.json");
-    peer.send(WireMessage::text(trade)).await.unwrap();
-    let msg = receive.await.unwrap();
+    within("trade write", peer.send(WireMessage::text(trade)))
+        .await
+        .unwrap();
+    let msg = within("inbound trade", receive).await.unwrap();
     assert!(matches!(msg, BinanceFuturesWsStreamsMessage::Trade(_)));
     assert_eq!(before_trade.elapsed(), Duration::ZERO);
-    tokio::time::resume();
-    release.send(()).unwrap();
-    clock_guard.await.unwrap().unwrap();
 
     if inject_after.is_some() {
-        while commands.len() < 3 {
-            commands.push(feed.command(&mut peer).await);
+        tokio::time::advance(tick).await;
+        let event = if inject_after == Some(1) {
+            "released ETH SUBSCRIBE"
+        } else {
+            "released ETH UNSUBSCRIBE"
+        };
+        commands.push(feed.paced_command(&mut peer, event).await);
+
+        if inject_after == Some(1) {
+            feed.commands
+                .send(Command::Unsubscribe {
+                    streams: vec![eth.into()],
+                    correlation: None,
+                })
+                .unwrap();
+            assert!(feed.handler.next().now_or_never().is_none());
+            tokio::time::advance(tick).await;
+            commands.push(feed.paced_command(&mut peer, "final ETH UNSUBSCRIBE").await);
         }
+        assert!(
+            commands
+                .windows(2)
+                .all(|pair| pair[1].0 - pair[0].0 >= interval)
+        );
     }
 
     let observed: Vec<_> = commands
         .iter()
-        .map(|cmd| json!([cmd["method"], cmd["params"]]))
+        .map(|(_, cmd)| json!([cmd["method"], cmd["params"]]))
         .collect();
     let expected = [
         json!(["SUBSCRIBE", [btc]]),
@@ -616,11 +689,119 @@ async fn topics_at_barrier(peer: &mut Peer, barrier: &str) -> BTreeSet<String> {
 }
 
 #[tokio::test]
+async fn test_replacement_topics_after_delayed_markers() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut feed = HandlerPeer::new(*BINANCE_WS_SUBSCRIPTION_QUOTA);
+    let (hold, mut held) = tokio::sync::mpsc::unbounded_channel();
+    let (reconnect, _first) = feed.attach(&listener, hold).await;
+    assert!(feed.handler.next().now_or_never().is_none());
+    assert_eq!(
+        reconnect.request_reconnect(),
+        ReconnectRequestOutcome::Accepted
+    );
+    let _second = accept_peer(&listener).await;
+    let earlier = within("first transport marker", held.recv()).await.unwrap();
+    assert_eq!(
+        reconnect.request_reconnect(),
+        ReconnectRequestOutcome::Accepted
+    );
+    let mut last = accept_peer(&listener).await;
+    let later = within("second transport marker", held.recv())
+        .await
+        .unwrap();
+    feed.deliver_marker(earlier).await;
+    let eth = "ethusdt@trade";
+    let btc = "btcusdt@trade";
+    tokio::time::pause();
+    feed.commands
+        .send(Command::Subscribe {
+            streams: vec![eth.into()],
+        })
+        .unwrap();
+    feed.commands
+        .send(Command::Unsubscribe {
+            streams: vec![eth.into()],
+            correlation: None,
+        })
+        .unwrap();
+    let state = feed.subscriptions.clone();
+    let unsubscribe_pending = async {
+        while state.pending_unsubscribe_topics() != [eth] {
+            tokio::task::yield_now().await;
+        }
+    };
+    within("ETH unsubscribe to enter the handler", async {
+        tokio::select! {
+            msg = feed.handler.next() => panic!("Unexpected handler message: {msg:?}"),
+            () = unsubscribe_pending => {}
+        }
+    })
+    .await;
+    feed.deliver_marker(later).await;
+    tokio::time::resume();
+    feed.commands
+        .send(Command::Subscribe {
+            streams: vec![btc.into()],
+        })
+        .unwrap();
+    let topics = tokio::select! {
+        msg = feed.handler.next() => panic!("Unexpected handler message: {msg:?}"),
+        topics = within("BTC wire barrier", topics_at_barrier(&mut last, btc)) => topics,
+    };
+    assert_eq!(topics, BTreeSet::from([btc.into()]));
+}
+
+#[tokio::test]
+async fn test_replacement_topics_after_set_client() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut feed = HandlerPeer::new(*BINANCE_WS_SUBSCRIPTION_QUOTA);
+    let (hold, mut held) = tokio::sync::mpsc::unbounded_channel();
+    let (reconnect, _first) = feed.attach(&listener, hold).await;
+    assert!(feed.handler.next().now_or_never().is_none());
+    assert_eq!(
+        reconnect.request_reconnect(),
+        ReconnectRequestOutcome::Accepted
+    );
+    let _second = accept_peer(&listener).await;
+    feed.deliver_marker(within("A's reconnect marker", held.recv()).await.unwrap())
+        .await;
+    assert_eq!(
+        reconnect.request_reconnect(),
+        ReconnectRequestOutcome::Accepted
+    );
+    let _third = accept_peer(&listener).await;
+    let late = within("A's delayed marker", held.recv()).await.unwrap();
+    let (_, mut peer) = feed.attach(&listener, feed.raw.clone()).await;
+    let btc = "btcusdt@trade";
+    feed.commands
+        .send(Command::Subscribe {
+            streams: vec![btc.into()],
+        })
+        .unwrap();
+    let first = feed.command(&mut peer, "B's first subscribe").await;
+    assert_eq!(first["method"], "SUBSCRIBE");
+    assert_eq!(first["params"], json!([btc]));
+    feed.commands
+        .send(Command::Unsubscribe {
+            streams: vec![btc.into()],
+            correlation: Some(7),
+        })
+        .unwrap();
+    assert!(feed.handler.next().now_or_never().is_none());
+    feed.deliver_marker(late).await;
+    let next = feed
+        .command(&mut peer, "B's unsubscribe after A's delayed marker")
+        .await;
+    assert_eq!(next["method"], "UNSUBSCRIBE");
+    assert_eq!(next["params"], json!([btc]));
+}
+
+#[tokio::test]
 async fn test_replacement_topics_after_buffered_subscribe() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let period = Duration::from_secs(60);
-    let (mut feed, _old) =
-        HandlerPeer::connect(&listener, Quota::with_period(period).unwrap()).await;
+    let mut feed = HandlerPeer::new(Quota::with_period(period).unwrap());
+    let (reconnect, _old) = feed.attach(&listener, feed.raw.clone()).await;
     let dropped = "ethusdt@trade";
     let barrier = "btcusdt@trade";
     feed.commands
@@ -638,7 +819,7 @@ async fn test_replacement_topics_after_buffered_subscribe() {
     // Enqueue the subscribe, then switch modes before the writer gets a turn
     assert!(feed.handler.next().now_or_never().is_none());
     assert_eq!(
-        feed.reconnect.request_reconnect(),
+        reconnect.request_reconnect(),
         ReconnectRequestOutcome::Accepted
     );
     let limit = Duration::from_secs(5);
@@ -688,7 +869,7 @@ async fn test_replacement_topics_after_queued_unsubscribe() {
         .subscribe(vec![keep.into(), dropped.into()])
         .await
         .unwrap();
-    let initial = read_command(&mut old).await;
+    let initial = within("initial pooled subscribe", read_command(&mut old)).await;
     old.send(WireMessage::text(
         json!({"id": initial["id"], "result": null}).to_string(),
     ))

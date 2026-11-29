@@ -193,6 +193,9 @@ impl BinanceFuturesDataWsFeedHandler {
     async fn handle_command(&mut self, cmd: BinanceFuturesWsStreamsCommand) {
         match cmd {
             BinanceFuturesWsStreamsCommand::SetClient(client) => {
+                if matches!(self.raw_rx, RawFrames::Payloads(_)) {
+                    self.connection_epoch = client.connection_epoch();
+                }
                 self.inner = Some(Arc::new(client));
             }
             BinanceFuturesWsStreamsCommand::Disconnect => {
@@ -300,12 +303,18 @@ impl BinanceFuturesDataWsFeedHandler {
         epoch: Option<u64>,
     ) -> Option<BinanceFuturesWsStreamsMessage> {
         if raw == RECONNECTED.as_bytes() {
+            if let Some(epoch) = epoch {
+                self.connection_epoch = epoch;
+            } else if let Some(client) = &self.inner {
+                // Byte-only notifications have no owner. Recover the installed transport
+                // once per observed epoch, even if several old notifications arrive late.
+                let current = client.connection_epoch();
+                if self.connection_epoch == current {
+                    return Some(BinanceFuturesWsStreamsMessage::Reconnected(Vec::new()));
+                }
+                self.connection_epoch = current;
+            }
             self.sending = None;
-            self.connection_epoch = epoch.unwrap_or_else(|| {
-                self.inner
-                    .as_ref()
-                    .map_or(0, |client| client.connection_epoch())
-            });
             let abandoned = self
                 .unsubscribe_correlations
                 .values()
