@@ -4187,6 +4187,8 @@ async fn test_handle_spread_execution_resolves_tracked_leg_after_alias_remap() {
     let context = create_tracked_order_context(client_order_id, spread_instrument_id);
     insert_tracked_order(&orders, exec_data.execution.order_id, context.clone());
     let fill = SpreadFillContext {
+        order_id: exec_data.execution.order_id,
+        venue_order_id: VenueOrderId::from("213"),
         client_order_id,
         spread_instrument_id,
         commission: 1.0,
@@ -4239,6 +4241,8 @@ async fn test_handle_spread_execution_emits_only_leg_fill_event() {
     insert_tracked_order(&orders, exec_data.execution.order_id, context.clone());
 
     let fill = SpreadFillContext {
+        order_id: exec_data.execution.order_id,
+        venue_order_id: VenueOrderId::from("213"),
         client_order_id,
         spread_instrument_id,
         commission: 1.0,
@@ -4314,6 +4318,8 @@ async fn test_handle_spread_execution_rejects_non_leg_execution() {
     insert_tracked_order(&orders, exec_data.execution.order_id, context.clone());
 
     let fill = SpreadFillContext {
+        order_id: exec_data.execution.order_id,
+        venue_order_id: VenueOrderId::from("213"),
         client_order_id,
         spread_instrument_id,
         commission: 1.0,
@@ -4365,6 +4371,8 @@ async fn test_handle_spread_execution_duplicate_detection() {
     }
 
     let fill = SpreadFillContext {
+        order_id: exec_data.execution.order_id,
+        venue_order_id: VenueOrderId::from("213"),
         client_order_id,
         spread_instrument_id,
         commission: 1.0,
@@ -4385,6 +4393,74 @@ async fn test_handle_spread_execution_duplicate_detection() {
 
     // Should return Ok(()) immediately without processing duplicate
     assert!(result.is_ok());
+}
+
+#[rstest]
+#[case::by_perm_id(0, 0, 9001, "")]
+#[case::by_order_ref(NATIVE_CLIENT_ID, 214, 0, "O-001")]
+#[tokio::test]
+async fn test_spread_leg_execution_correlated_to_tracked_order_fills_the_leg(
+    #[case] client_id: i32,
+    #[case] order_id: i32,
+    #[case] perm_id: i64,
+    #[case] order_ref: &str,
+) {
+    let instrument_provider = create_test_instrument_provider();
+    let mut leg = equity_aapl();
+    leg.id = create_test_leg_instrument();
+    let leg_id = leg.id;
+    let spread = create_test_option_spread();
+    let spread_instrument_id = spread.id;
+    instrument_provider.insert_test_instrument(InstrumentAny::from(leg), 12345, 1);
+    instrument_provider.insert_test_instrument(InstrumentAny::from(spread), 54321, 1);
+    let orders = OrderTracker::new(NATIVE_CLIENT_ID);
+    let client_order_id = ClientOrderId::from("O-001");
+    let mut context = create_tracked_order_context(client_order_id, spread_instrument_id);
+    context.accepted = true;
+    context.perm_id = 9001;
+    insert_tracked_order(&orders, 213, context);
+    let mut exec_data = create_test_execution_data(order_id, "exec-001", 3.0, 5.25, "BOT");
+    exec_data.execution.client_id = client_id;
+    exec_data.execution.perm_id = perm_id;
+    exec_data.execution.order_reference = order_ref.to_string();
+    let commission_cache = Arc::new(Mutex::new(CommissionCache::new()));
+    commission_cache
+        .lock()
+        .insert(String::from("exec-001"), (1.0, String::from("USD")));
+    let (exec_sender, mut exec_receiver) = tokio::sync::mpsc::unbounded_channel();
+
+    InteractiveBrokersExecutionClient::handle_execution_data(
+        &exec_data,
+        &orders,
+        &instrument_provider,
+        &exec_sender.into(),
+        UnixNanos::new(31),
+        AccountId::from("IB-001"),
+        Ustr::from("001"),
+        &commission_cache,
+        None,
+        &create_position_tracker(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let ExecutionEvent::Order(OrderEventAny::Filled(fill)) = exec_receiver.try_recv().unwrap()
+    else {
+        panic!("expected a leg fill");
+    };
+
+    assert_eq!(fill.instrument_id, leg_id);
+    assert_eq!(
+        fill.client_order_id,
+        ClientOrderId::from("O-001-LEG-SPY C400")
+    );
+    assert_eq!(fill.venue_order_id, VenueOrderId::from("PERM-9001-LEG-0"));
+    assert!(exec_receiver.try_recv().is_err());
+    assert_eq!(
+        orders.lock().unwrap().order(213).unwrap().spread_fill_ids,
+        AHashSet::from([String::from("exec-001")])
+    );
 }
 
 #[rstest]

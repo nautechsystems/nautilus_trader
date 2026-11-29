@@ -14,7 +14,7 @@ use nautilus_common::live::sender::EventSender;
 use super::core::*;
 use crate::{
     common::{enums::IbAction, spreads::parse_spread_instrument_id_to_legs},
-    execution::{parse, transform::from_ib_price},
+    execution::transform::from_ib_price,
 };
 
 const SPREAD_LEG_FILLS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -35,10 +35,10 @@ impl InteractiveBrokersExecutionClient {
         {
             let mut state = orders.lock()?;
 
-            let Some(order) = state.order_mut(exec_data.execution.order_id) else {
+            let Some(order) = state.order_mut(fill.order_id) else {
                 anyhow::bail!(
                     "Tracked state not found for Interactive Brokers order {}",
-                    exec_data.execution.order_id,
+                    fill.order_id,
                 );
             };
 
@@ -268,10 +268,11 @@ impl InteractiveBrokersExecutionClient {
             "{}-{}",
             exec_data.execution.execution_id, leg_position
         ));
-        let venue_order_id =
-            parse::ib_venue_order_id(exec_data.execution.order_id, exec_data.execution.perm_id);
-        let leg_venue_order_id =
-            VenueOrderId::new(format!("{}-LEG-{}", venue_order_id.as_str(), leg_position));
+        let leg_venue_order_id = VenueOrderId::new(format!(
+            "{}-LEG-{}",
+            fill.venue_order_id.as_str(),
+            leg_position
+        ));
 
         let ts_event = parse_execution_time(&exec_data.execution.time)?;
 
