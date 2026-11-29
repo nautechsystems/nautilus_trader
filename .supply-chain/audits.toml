@@ -2656,6 +2656,12 @@ criteria = "safe-to-deploy"
 delta = "4.1.3 -> 5.0.0"
 notes = "Reviewed the v5 cryptographic implementation and dependency delta with ed25519-dalek v3, including scalar, point, backend, feature, and build-script changes. No new network fetch, external binary, credential, or data-exfiltration behavior."
 
+[[audits.curve25519-dalek]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "5.0.0 -> 5.1.0"
+notes = "Reviewed the checksum-verified crates.io delta. Fixes RUSTSEC-2026-0620 in AVX-512 field negation and adds point validation and variable-time triple scalar multiplication. Serial field squaring reuses the existing limb arithmetic. Build script and production dependency requirements are unchanged."
+
 [[audits.darling]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"

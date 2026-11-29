@@ -152,6 +152,7 @@ Released on TBD (UTC).
 
 - Fixed cross-origin HTTP redirects leaking venue API keys and other custom credential headers
 - Fixed failed blockchain pool snapshot writes leaving inconsistent snapshots that pool profiler restores could load
+- Fixed incorrect AVX-512 scalar multiplication on attacker-chosen points in `curve25519-dalek` (RUSTSEC-2026-0620)
 - Fixed Bybit diagnostics exposing endpoint credentials, API keys, and authentication frames
 - Fixed Coinbase authentication errors exposing private key data from malformed PEM credentials
 - Hardened Lighter signing with uniform nonzero OS nonces; no specific NautilusTrader vulnerability was fixed
@@ -396,6 +397,7 @@ Released on TBD (UTC).
 - Upgraded `arrow` and `parquet` crates to v60.2.0
 - Upgraded `bytes` crate to v1.12.2
 - Upgraded `clap` crate to v4.6.10
+- Upgraded `curve25519-dalek` crate to v5.1.0
 - Upgraded `databento` crate to v0.65.0
 - Upgraded `datafusion` crate to v56.0.0
 - Upgraded `flate2` crate to v1.1.11
