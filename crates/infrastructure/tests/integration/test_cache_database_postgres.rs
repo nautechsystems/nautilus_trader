@@ -22,7 +22,6 @@ mod serial_tests {
         collections::HashSet,
         io::ErrorKind,
         panic::{AssertUnwindSafe, catch_unwind},
-        process::Command,
         rc::Rc,
         str::FromStr,
         time::Duration,
@@ -100,7 +99,8 @@ mod serial_tests {
     use rstest::rstest;
     use rust_decimal::Decimal;
     use serde::Serialize;
-    use sqlx::{AssertSqlSafe, FromRow, PgPool, postgres::PgConnectOptions};
+    use sqlx::{AssertSqlSafe, FromRow, PgPool, Postgres, Transaction, postgres::PgConnectOptions};
+    use tokio::process::Command;
     use ustr::Ustr;
 
     use crate::position_reopen::{ReplayMode, check_netting_position_reopen};
@@ -134,12 +134,32 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_cache_factory_connects_with_postgres_config() {
+        const EXPLICIT_PORT: &str = "NAUTILUS_POSTGRES_TEST_EXPLICIT_PORT";
+
+        let Ok(port) = std::env::var(EXPLICIT_PORT) else {
+            let options = get_postgres_connect_options(None, None, None, None, None);
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .env(EXPLICIT_PORT, options.port.to_string())
+                .env("POSTGRES_PORT", "0");
+            run_postgres_test_child(
+                command,
+                stringify!(test_cache_factory_connects_with_postgres_config),
+            )
+            .await
+            .unwrap();
+            return;
+        };
+
+        let options =
+            get_postgres_connect_options(None, Some(port.parse().unwrap()), None, None, None);
+
         let config = PostgresCacheConfig {
-            host: Some("127.0.0.1".to_string()),
-            port: Some(5432),
-            username: Some("nautilus".to_string()),
-            password: Some("pass".to_string()),
-            database: Some("nautilus".to_string()),
+            host: Some(options.host),
+            port: Some(options.port),
+            username: Some(options.username),
+            password: Some(options.password),
+            database: Some(options.database),
         };
 
         let trader_id = TraderId::from(format!("TESTER-PG-{}", UUID4::new()));
@@ -180,49 +200,14 @@ mod serial_tests {
             return;
         }
 
-        let test = "test_cache_database_postgres::serial_tests::test_live_node_recovers_postgres_cache_on_current_thread";
-        let executable = std::env::current_exe().unwrap();
-        let selection = Command::new(&executable)
-            .args(["--list", "--exact", test])
-            .output()
-            .unwrap();
-        assert!(selection.status.success());
-        assert!(
-            String::from_utf8_lossy(&selection.stdout)
-                .lines()
-                .any(|line| line.strip_suffix(": test") == Some(test)),
-            "PostgreSQL recovery child test is missing: {test}"
-        );
-
-        let mut child = Command::new(executable)
-            .args(["--exact", test, "--nocapture"])
-            .env(CHILD, "1")
-            .env("NAUTILUS_WORKER_THREADS", "1")
-            .spawn()
-            .unwrap();
-
-        let status = tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                if let Some(status) = child.try_wait().unwrap() {
-                    break status;
-                }
-
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await;
-
-        match status {
-            Ok(status) => assert!(
-                status.success(),
-                "PostgreSQL recovery child exited with {status}"
-            ),
-            Err(_) => {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("PostgreSQL recovery exceeded the process deadline");
-            }
-        }
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.env(CHILD, "1").env("NAUTILUS_WORKER_THREADS", "1");
+        run_postgres_test_in_schema(
+            command,
+            stringify!(test_live_node_recovers_postgres_cache_on_current_thread),
+        )
+        .await
+        .unwrap();
     }
 
     async fn recover_postgres_cache_on_current_thread() {
@@ -271,6 +256,7 @@ mod serial_tests {
             .execute(&mut *lock)
             .await
             .unwrap();
+        let lock_pid = backend_pid(&mut lock).await;
 
         let mut node = LiveNode::builder(trader_id, Environment::Live)
             .unwrap()
@@ -293,8 +279,10 @@ mod serial_tests {
                     sqlx::query_scalar::<_, bool>(
                         "SELECT EXISTS (SELECT 1 FROM pg_locks
                          WHERE relation = 'order_position_index'::regclass
-                            AND mode = 'AccessShareLock' AND NOT granted)",
+                            AND mode = 'AccessShareLock' AND NOT granted
+                            AND $1 = ANY(pg_blocking_pids(pid)))",
                     )
+                    .bind(lock_pid)
                     .fetch_one(&pool)
                     .await
                     .unwrap()
@@ -370,10 +358,6 @@ mod serial_tests {
         assert_eq!(general.get(key), Some(&value));
         assert_eq!(position_index, AHashMap::from([(order_id, position_id)]));
         assert_eq!(client_index, AHashMap::from([(order_id, client_id)]));
-
-        DatabaseQueries::delete_trader(&pool, &trader_id)
-            .await
-            .unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -411,6 +395,24 @@ mod serial_tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn test_cache_factory_reports_postgres_writer_connection_failure() {
+        const CHILD: &str = "NAUTILUS_POSTGRES_WRITER_FAILURE_CHILD";
+
+        if std::env::var_os(CHILD).is_some() {
+            check_cache_factory_writer_connection_failure().await;
+            return;
+        }
+
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.env(CHILD, "1");
+        run_postgres_test_in_schema(
+            command,
+            stringify!(test_cache_factory_reports_postgres_writer_connection_failure),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn check_cache_factory_writer_connection_failure() {
         let options = get_postgres_connect_options(None, None, None, None, None);
         let pool = connect_test_pg(options.clone().into()).await.unwrap();
         let mut lock = pool.begin().await.unwrap();
@@ -418,6 +420,7 @@ mod serial_tests {
             .execute(&mut *lock)
             .await
             .unwrap();
+        let lock_pid = backend_pid(&mut lock).await;
 
         let proxy = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -466,9 +469,11 @@ mod serial_tests {
                     sqlx::query_scalar::<_, bool>(
                         "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
                          WHERE datname = current_database() AND wait_event_type = 'Lock'
+                            AND $1 = ANY(pg_blocking_pids(pid))
                             AND query LIKE '%FROM \"account_event\"%'
                             AND query LIKE '%trader_id IS NULL%')",
                     )
+                    .bind(lock_pid)
                     .fetch_one(&pool)
                     .await
                     .unwrap()
@@ -516,6 +521,24 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_account_event_purge_preserves_incremental_replay() {
+        const CHILD: &str = "NAUTILUS_POSTGRES_ACCOUNT_PURGE_CHILD";
+
+        if std::env::var_os(CHILD).is_some() {
+            check_account_event_purge_replay().await;
+            return;
+        }
+
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.env(CHILD, "1");
+        run_postgres_test_in_schema(
+            command,
+            stringify!(test_account_event_purge_preserves_incremental_replay),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn check_account_event_purge_replay() {
         let trader_id = TraderId::from(format!("ACCOUNT-PURGE-{}", UUID4::new()));
         let mut adapter = get_test_pg_cache_database_for_trader(trader_id)
             .await
@@ -539,6 +562,15 @@ mod serial_tests {
         let adapter = get_test_pg_cache_database_for_trader(trader_id)
             .await
             .unwrap();
+        assert_eq!(
+            adapter
+                .load_account(&account.id())
+                .await
+                .unwrap()
+                .expect("account must be persisted before purge")
+                .events(),
+            account.events(),
+        );
         let mut cache = Cache::default();
         cache.add_account(account.clone()).unwrap();
         cache.set_database(Box::new(adapter));
@@ -556,13 +588,79 @@ mod serial_tests {
             .load_account(&account.id())
             .await
             .unwrap()
-            .unwrap();
+            .expect("persisted account must survive purge");
         assert_eq!(
             serde_json::to_value(loaded).unwrap(),
             serde_json::to_value(account).unwrap()
         );
-        restarted.flush().unwrap();
         restarted.close().unwrap();
+    }
+
+    async fn run_postgres_test_in_schema(
+        mut command: Command,
+        test_name: &str,
+    ) -> anyhow::Result<()> {
+        let schema = format!("cache_test_{}", UUID4::new()).replace('-', "_");
+
+        // Both adapter pools must use a schema that another test's TRUNCATE cannot reach
+        command.env("PGOPTIONS", format!("-c search_path={schema}"));
+        let options: PgConnectOptions =
+            get_postgres_connect_options(None, None, None, None, None).into();
+        let pool = connect_test_pg(options.options([("search_path", &schema)])).await?;
+        let mut setup = pool.begin().await?;
+        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&mut *setup)
+            .await?;
+
+        for sql in [
+            include_str!("../../../../schema/sql/types.sql"),
+            include_str!("../../../../schema/sql/tables.sql"),
+        ] {
+            sqlx::raw_sql(sql).execute(&mut *setup).await?;
+        }
+
+        setup.commit().await?;
+
+        let result = run_postgres_test_child(command, test_name).await;
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&pool)
+            .await?;
+        result
+    }
+
+    async fn run_postgres_test_child(mut command: Command, test_name: &str) -> anyhow::Result<()> {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let test = format!("{module}::{test_name}");
+        let selection = Command::new(command.as_std().get_program())
+            .args(["--list", "--exact", &test])
+            .output()
+            .await?;
+        anyhow::ensure!(
+            selection.status.success()
+                && String::from_utf8_lossy(&selection.stdout)
+                    .lines()
+                    .any(|line| line.strip_suffix(": test") == Some(&test)),
+            "PostgreSQL child test is missing: {test}"
+        );
+
+        let mut child = command
+            .args(["--exact", &test, "--nocapture"])
+            .kill_on_drop(true)
+            .spawn()?;
+
+        let status = match tokio::time::timeout(Duration::from_secs(20), child.wait()).await {
+            Ok(status) => status?,
+            Err(_) => {
+                child.kill().await?;
+                anyhow::bail!("PostgreSQL child test {test} exceeded the process deadline");
+            }
+        };
+
+        anyhow::ensure!(
+            status.success(),
+            "PostgreSQL child test {test} exited with {status}"
+        );
+        Ok(())
     }
 
     #[rstest]
@@ -1234,30 +1332,26 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_add_general_object_adds_to_cache() {
-        let mut pg_cache = get_test_pg_cache_database().await.unwrap();
+        let trader_id = TraderId::from(format!("GENERAL-ADD-{}", UUID4::new()));
+        let mut pg_cache = get_test_pg_cache_database_for_trader(trader_id)
+            .await
+            .unwrap();
 
+        let key = "test_id";
         let test_id_value = Bytes::from("test_value");
         pg_cache
-            .add(String::from("test_id"), test_id_value.clone())
+            .add(key.to_string(), test_id_value.clone())
             .unwrap();
         wait_until_async(
-            || async {
-                let result = pg_cache.load().unwrap();
-                result.keys().len() > 0
-            },
+            || async { pg_cache.load().unwrap().get(key) == Some(&test_id_value) },
             Duration::from_secs(5),
         )
         .await;
 
         let result = pg_cache.load().unwrap();
-        assert_eq!(result.keys().len(), 1);
-        assert_eq!(
-            result.keys().cloned().collect::<Vec<String>>(),
-            vec![String::from("test_id")]
-        );
-        assert_eq!(result.get("test_id").unwrap().to_owned(), test_id_value);
+        assert_eq!(result, AHashMap::from([(key.to_string(), test_id_value)]));
 
-        reset_test_database(&pg_cache).await;
+        pg_cache.flush().unwrap();
         pg_cache.close().unwrap();
     }
 
@@ -1858,10 +1952,7 @@ mod serial_tests {
         }
 
         let mut transaction = database.pool.begin().await.unwrap();
-        let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *transaction)
-            .await
-            .unwrap();
+        let writer_pid = backend_pid(&mut transaction).await;
 
         // The uncommitted insert is invisible to the DeFi writer's preliminary row lookup
         sqlx::query(
@@ -3469,7 +3560,10 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_add_and_update_account() {
-        let pg_cache = get_test_pg_cache_database().await.unwrap();
+        let trader_id = TraderId::from(format!("ACCOUNT-UPDATE-{}", UUID4::new()));
+        let mut pg_cache = get_test_pg_cache_database_for_trader(trader_id)
+            .await
+            .unwrap();
 
         let mut account = AccountAny::Cash(CashAccount::new(
             cash_account_state_million_usd("1000000 USD", "0 USD", "1000000 USD"),
@@ -3487,7 +3581,8 @@ mod serial_tests {
                     .load_account(&account.id())
                     .await
                     .unwrap()
-                    .is_some()
+                    .and_then(|loaded| loaded.last_event())
+                    .is_some_and(|event| event.event_id == last_event.event_id)
             },
             Duration::from_secs(5),
         )
@@ -3498,17 +3593,24 @@ mod serial_tests {
         // Update account
         let new_account_state_event =
             cash_account_state_million_usd("1000000 USD", "100000 USD", "900000 USD");
+        let update_event_id = new_account_state_event.event_id;
         account.apply(new_account_state_event).unwrap();
         pg_cache.update_account(&account).unwrap();
         wait_until_async(
             || async {
-                let result = pg_cache.load_account(&account.id()).await.unwrap();
-                result.is_some() && result.unwrap().events().len() >= 2
+                pg_cache
+                    .load_account(&account.id())
+                    .await
+                    .unwrap()
+                    .and_then(|loaded| loaded.last_event())
+                    .is_some_and(|event| event.event_id == update_event_id)
             },
             Duration::from_secs(5),
         )
         .await;
         let account_result = pg_cache.load_account(&account.id()).await.unwrap();
+        pg_cache.flush().unwrap();
+        pg_cache.close().unwrap();
         assert_entirely_equal(account_result.unwrap(), account);
     }
 
@@ -5792,6 +5894,7 @@ mod serial_tests {
             .execute(&mut *transaction)
             .await
             .unwrap();
+        let lock_pid = backend_pid(&mut transaction).await;
 
         let writer_pool = pool.clone();
 
@@ -5803,8 +5906,10 @@ mod serial_tests {
                     sqlx::query_scalar::<_, bool>(
                         "SELECT EXISTS (SELECT 1 FROM pg_locks
                          WHERE relation = 'position'::regclass
-                         AND mode = 'AccessShareLock' AND NOT granted)",
+                         AND mode = 'AccessShareLock' AND NOT granted
+                         AND $1 = ANY(pg_blocking_pids(pid)))",
                     )
+                    .bind(lock_pid)
                     .fetch_one(&writer_pool)
                     .await
                     .unwrap()
@@ -5849,6 +5954,13 @@ mod serial_tests {
 
         DatabaseQueries::truncate(&pool).await.unwrap();
         cache.dispose();
+    }
+
+    async fn backend_pid(transaction: &mut Transaction<'_, Postgres>) -> i32 {
+        sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut **transaction)
+            .await
+            .unwrap()
     }
 
     #[rstest]

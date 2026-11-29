@@ -3072,7 +3072,15 @@ mod tests {
             TransportBackend::default(),
             None,
         );
-        let handle = client.execution_handle();
+
+        let mut handle = client.execution_handle();
+        tokio::time::pause();
+
+        handle.rate_limiter = Arc::new(RequestLimiter::new(
+            RateLimits::new(None, None),
+            MonotonicClock,
+        ));
+
         let quota = handle
             .rate_limiter
             .reserve_matching_ready(&Ustr::from("ETH-PERP"))

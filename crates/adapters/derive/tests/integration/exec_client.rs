@@ -130,6 +130,7 @@ struct RestState {
     get_account_calls: Arc<tokio::sync::Mutex<Vec<Value>>>,
     cancel_on_disconnect: Arc<AtomicBool>,
     get_account_reply: Arc<tokio::sync::Mutex<Option<Value>>>,
+    get_account_reply_at: Arc<tokio::sync::Mutex<Option<tokio::time::Instant>>>,
     get_account_lag_reads: Arc<AtomicUsize>,
     get_subaccount_calls: Arc<tokio::sync::Mutex<Vec<Value>>>,
     get_order_calls: Arc<tokio::sync::Mutex<Vec<Value>>>,
@@ -515,6 +516,7 @@ async fn handle_get_account(State(state): State<RestState>, body: axum::body::By
         reply
     });
 
+    *state.get_account_reply_at.lock().await = Some(tokio::time::Instant::now());
     (StatusCode::OK, Json(reply)).into_response()
 }
 
@@ -2214,8 +2216,31 @@ async fn test_cancel_on_disconnect_confirmation_timeout_never_opens_execution_so
         })
         .await;
 
-    let error = tokio::time::timeout(Duration::from_secs(35), tc.client.connect())
-        .await
+    let result = {
+        let startup = tokio::time::timeout(Duration::from_secs(35), tc.client.connect());
+        tokio::pin!(startup);
+        let retry_interval = Duration::from_millis(250);
+        let mut observations = tokio::time::interval(Duration::from_millis(10));
+        observations.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            tokio::select! {
+                result = &mut startup => break result,
+                _ = observations.tick() => {}
+            }
+
+            let Some(reply_at) = rest_state.get_account_reply_at.lock().await.take() else {
+                continue;
+            };
+
+            // Count time since the mock prepared the reply toward the retry interval
+            tokio::time::pause();
+            tokio::time::advance(retry_interval.saturating_sub(reply_at.elapsed())).await;
+            tokio::time::resume();
+        }
+    };
+
+    let error = result
         .expect("confirmation deadline must bound startup")
         .unwrap_err();
     wait_until(
