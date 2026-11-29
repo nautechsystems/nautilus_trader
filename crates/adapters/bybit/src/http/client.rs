@@ -24,7 +24,7 @@ use std::{
     num::NonZeroU32,
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -53,7 +53,7 @@ use nautilus_network::{
     retry::{RetryConfig, RetryError, RetryManager},
 };
 use rust_decimal::Decimal;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
@@ -199,6 +199,63 @@ pub static BYBIT_REPAY_QUOTA: LazyLock<Quota> = LazyLock::new(|| {
     Quota::per_second(NonZeroU32::new(1).expect("non-zero")).expect("valid constant")
 });
 
+#[derive(Clone, Debug, Default)]
+struct MakerRebates {
+    requested: bool,
+    symbols: AHashSet<&'static str>,
+    filtered_times: AHashMap<&'static str, i64>,
+    category_time: Option<i64>,
+}
+
+impl MakerRebates {
+    fn update(
+        &mut self,
+        key: Option<&str>,
+        mut negative: AHashSet<&'static str>,
+        time: Option<i64>,
+    ) {
+        if time < self.category_time {
+            return;
+        }
+
+        if let Some(key) = key {
+            let key = Ustr::from(key).as_str();
+            if time < self.filtered_times.get(key).copied() {
+                return;
+            }
+
+            if let Some(time) = time {
+                self.filtered_times.insert(key, time);
+            }
+
+            if negative.contains(key) {
+                self.symbols.insert(key);
+            } else {
+                self.symbols.remove(key);
+            }
+        } else {
+            // Preserve filtered observations newer than this category snapshot.
+            self.filtered_times.retain(|key, last| {
+                if Some(*last) <= time {
+                    return false;
+                }
+
+                if self.symbols.contains(key) {
+                    negative.insert(*key);
+                } else {
+                    negative.remove(key);
+                }
+
+                true
+            });
+
+            self.symbols = negative;
+            self.requested = true;
+            self.category_time = time;
+        }
+    }
+}
+
 /// Raw HTTP client for low-level Bybit API operations.
 ///
 /// This client handles request/response operations with the Bybit API,
@@ -218,8 +275,7 @@ pub struct BybitRawHttpClient {
     client: Arc<ArcSwap<HttpClient>>,
     rate_limiter: BybitRateLimiter,
     credential: Option<Credential>,
-    mm_level: Arc<AtomicU8>,
-    mm_detection: Arc<AtomicBool>,
+    maker_rebates: Arc<AtomicMap<BybitProductType, Arc<MakerRebates>>>,
     recv_window_ms: u64,
     timeout_secs: u64,
     proxy_url: Option<String>,
@@ -255,6 +311,14 @@ impl BybitRawHttpClient {
     /// requests are not immediately short-circuited.
     pub fn reset_cancellation_token(&self) {
         let mut guard = self.cancellation_token.lock();
+        if guard.is_cancelled() {
+            self.maker_rebates.rcu(|products| {
+                for rates in products.values_mut() {
+                    Arc::make_mut(rates).requested = false;
+                }
+            });
+        }
+
         *guard = CancellationToken::new();
     }
 
@@ -302,8 +366,7 @@ impl BybitRawHttpClient {
             client: Arc::new(ArcSwap::from_pointee(client)),
             rate_limiter,
             credential: None,
-            mm_level: Arc::new(AtomicU8::new(0)),
-            mm_detection: Arc::new(AtomicBool::new(false)),
+            maker_rebates: Arc::default(),
             recv_window_ms,
             timeout_secs,
             proxy_url,
@@ -361,8 +424,7 @@ impl BybitRawHttpClient {
             client: Arc::new(ArcSwap::from_pointee(client)),
             rate_limiter,
             credential: Some(credential),
-            mm_level: Arc::new(AtomicU8::new(0)),
-            mm_detection: Arc::new(AtomicBool::new(false)),
+            maker_rebates: Arc::default(),
             recv_window_ms,
             timeout_secs,
             proxy_url,
@@ -674,19 +736,15 @@ impl BybitRawHttpClient {
                 self.refresh_http_session(generation)?;
 
                 let mut headers = Self::default_headers();
-
-                if endpoint == "/v5/order/create" {
-                    self.start_mm_detection();
-                    let mm_level = self.mm_level();
-                    if mm_level > 0
-                        && body.as_ref().is_some_and(|body| {
-                            serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|value| {
-                                value["timeInForce"].as_str() == Some("PostOnly")
-                            })
-                        })
-                    {
-                        headers.remove("X-Referer");
-                    }
+                if endpoint == "/v5/order/create"
+                    && let Some(body) = body.as_deref()
+                    && let Ok(order) = serde_json::from_slice::<serde_json::Value>(body)
+                    && order["orderType"] == "Limit"
+                    && let Ok(category) = BybitProductType::deserialize(&order["category"])
+                    && let Some(symbol) = order["symbol"].as_str()
+                    && self.has_maker_rebate(category, symbol)
+                {
+                    headers.remove("X-Referer");
                 }
 
                 if authenticate {
@@ -1102,34 +1160,61 @@ impl BybitRawHttpClient {
     ///
     /// - <https://bybit-exchange.github.io/docs/v5/user/apikey-info>
     pub async fn get_account_details(&self) -> Result<BybitAccountDetailsResponse, BybitHttpError> {
-        let response: BybitAccountDetailsResponse = self
-            .send_request::<_, ()>(Method::GET, "/v5/user/query-api", None, None, true)
-            .await?;
-        self.mm_level
-            .store(response.result.mkt_maker_level, Ordering::Release);
-        self.mm_detection.store(true, Ordering::Release);
-        Ok(response)
+        self.send_request::<_, ()>(Method::GET, "/v5/user/query-api", None, None, true)
+            .await
     }
 
-    fn start_mm_detection(&self) {
-        if self
-            .mm_detection
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            let client = self.clone();
-            get_runtime().spawn(async move {
-                if let Err(e) = client.get_account_details().await {
-                    log::debug!(
-                        "Failed to detect market-maker level; retaining broker attribution: {e}"
-                    );
-                }
+    fn has_maker_rebate(&self, category: BybitProductType, symbol: &str) -> bool {
+        let snapshot = self.maker_rebates.load();
+        let rates = snapshot.get(&category);
+        if !rates.is_some_and(|rates| rates.requested) {
+            self.start_fee_rate_request(category);
+        }
+
+        let key = if category == BybitProductType::Option {
+            symbol.split_once('-').map_or(symbol, |(base, _)| base)
+        } else {
+            symbol
+        };
+
+        rates.is_some_and(|rates| rates.symbols.contains(key))
+    }
+
+    fn start_fee_rate_request(&self, category: BybitProductType) {
+        let (token, first_request) = self.fee_rate_session(category);
+        if !first_request {
+            return;
+        }
+
+        let client = self.clone();
+
+        get_runtime().spawn(async move {
+            let params = BybitFeeRateParams {
+                category,
+                ..Default::default()
+            };
+
+            if let Err(e) = client.get_fee_rate_for_session(&params, &token).await {
+                log::debug!("Failed to load {category:?} maker fees: {e}");
+            }
+        });
+    }
+
+    fn fee_rate_session(&self, category: BybitProductType) -> (CancellationToken, bool) {
+        let session = self.cancellation_token.lock();
+        let first_request = !self
+            .maker_rebates
+            .load()
+            .get(&category)
+            .is_some_and(|rates| rates.requested);
+
+        if first_request {
+            self.maker_rebates.rcu(|products| {
+                Arc::make_mut(products.entry(category).or_default()).requested = true;
             });
         }
-    }
 
-    fn mm_level(&self) -> u8 {
-        self.mm_level.load(Ordering::Acquire)
+        (session.clone(), first_request)
     }
 
     /// Modifies a sub-account API key (requires authentication).
@@ -1362,14 +1447,57 @@ impl BybitRawHttpClient {
         &self,
         params: &BybitFeeRateParams,
     ) -> Result<BybitFeeRateResponse, BybitHttpError> {
-        self.send_request(
-            Method::GET,
-            "/v5/account/fee-rate",
-            Some(params),
-            None,
-            true,
-        )
-        .await
+        self.get_fee_rate_for_session(params, &self.cancellation_token())
+            .await
+    }
+
+    async fn get_fee_rate_for_session(
+        &self,
+        params: &BybitFeeRateParams,
+        token: &CancellationToken,
+    ) -> Result<BybitFeeRateResponse, BybitHttpError> {
+        let response: BybitFeeRateResponse = tokio::select! {
+            biased;
+            () = token.cancelled() => return Err(BybitHttpError::Canceled("Bybit fee lookup canceled".to_string())),
+            response = self.send_request(Method::GET, "/v5/account/fee-rate", Some(params), None, true) => response?,
+        };
+
+        let negative: AHashSet<_> = response
+            .result
+            .list
+            .iter()
+            .filter_map(|row| {
+                let key = if params.category == BybitProductType::Option {
+                    row.base_coin?
+                } else {
+                    row.symbol
+                };
+
+                (!key.is_empty()
+                    && row
+                        .maker_fee_rate
+                        .parse::<Decimal>()
+                        .is_ok_and(|rate| rate < Decimal::ZERO))
+                .then_some(key.as_str())
+            })
+            .collect();
+
+        let _session = self.cancellation_token.lock();
+
+        if token.is_cancelled() {
+            return Err(BybitHttpError::Canceled(
+                "Bybit fee lookup canceled".to_string(),
+            ));
+        }
+
+        let key = params.symbol.as_deref().or(params.base_coin.as_deref());
+        // The session lock serializes publication with resets and other fee requests.
+        let mut products = (**self.maker_rebates.load()).clone();
+        let rebates = Arc::make_mut(products.entry(params.category).or_default());
+        rebates.update(key, negative, response.time);
+        self.maker_rebates.store(products);
+
+        Ok(response)
     }
 
     /// Sets the margin mode for the account.
@@ -1881,12 +2009,26 @@ impl Debug for BybitHttpClient {
 }
 
 impl BybitHttpClient {
-    pub(crate) fn start_mm_detection(&self) {
-        self.inner.start_mm_detection();
+    pub(crate) fn initialize_fee_rates(
+        &self,
+        category: BybitProductType,
+    ) -> impl Future<Output = anyhow::Result<Vec<BybitFeeRate>>> + Send + 'static {
+        let inner = self.inner.clone();
+        let (token, _) = inner.fee_rate_session(category);
+
+        async move {
+            let params = BybitFeeRateParams {
+                category,
+                ..Default::default()
+            };
+
+            let response = inner.get_fee_rate_for_session(&params, &token).await?;
+            Ok(response.result.list)
+        }
     }
 
-    pub(crate) fn mm_level(&self) -> u8 {
-        self.inner.mm_level()
+    pub(crate) fn has_maker_rebate(&self, category: BybitProductType, symbol: &str) -> bool {
+        self.inner.has_maker_rebate(category, symbol)
     }
 
     /// Creates a new [`BybitHttpClient`] using the default Bybit HTTP URL.
@@ -5242,6 +5384,50 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    fn test_fee_cache_merges_out_of_order_category_and_filtered_responses() {
+        let btc = "BTCUSDT";
+        let eth = "ETHUSDT";
+        let sol = "SOLUSDT";
+        let mut rates = MakerRebates::default();
+        rates.update(Some("BTCUSDT"), AHashSet::from_iter([btc]), Some(12));
+        rates.update(Some("ETHUSDT"), AHashSet::default(), Some(13));
+        rates.update(None, AHashSet::from_iter([eth, sol]), Some(10));
+        assert_eq!(rates.symbols, AHashSet::from_iter([btc, sol]));
+
+        rates.update(Some("BTCUSDT"), AHashSet::default(), Some(11));
+        rates.update(Some("SOLUSDT"), AHashSet::default(), Some(9));
+        rates.update(None, AHashSet::default(), Some(8));
+        assert_eq!(rates.symbols, AHashSet::from_iter([btc, sol]));
+
+        rates.update(None, AHashSet::from_iter([eth]), Some(14));
+        assert_eq!(rates.symbols, AHashSet::from_iter([eth]));
+    }
+
+    #[tokio::test]
+    async fn test_queued_fee_lookup_uses_scheduling_session() {
+        let client = BybitHttpClient::new(
+            Some("http://127.0.0.1:1".to_string()),
+            1,
+            0,
+            1,
+            1,
+            5_000,
+            None,
+        )
+        .unwrap();
+        let request = client.initialize_fee_rates(BybitProductType::Linear);
+        client.cancel_all_requests();
+        client.reset_cancellation_token();
+
+        let error = request.await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(BybitHttpError::Canceled(_))
+        ));
+        assert!(!client.inner.cancellation_token().is_cancelled());
+    }
 
     #[tokio::test]
     async fn test_authenticated_client_rejects_redirects() {

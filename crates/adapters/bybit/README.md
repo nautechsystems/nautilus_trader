@@ -41,7 +41,7 @@ Feature flags control code inclusion for Rust builds and Python bindings:
 ## Integrator attribution
 
 HTTP requests use `X-Referer`, and WebSocket orders use `Referer`, for NautilusTrader's integration ID.
-Post-only orders omit attribution when background detection identifies the account as a market maker.
+Limit orders omit attribution when the instrument's cached maker fee is negative. Market orders retain attribution.
 
 ## Documentation
 
