@@ -3262,6 +3262,7 @@ Class/struct: `PolymarketDataClientConfig`.
 | `api_key`, `api_secret`, `passphrase` | `None`    | CLOB L2 credentials for PolyBolt price channels; fall back to `POLYMARKET_*` variables.       |
 | `proxy_url`                           | `None`    | HTTP or HTTPS proxy for every data transport.                                                 |
 | `http_timeout_secs`                   | `60`      | HTTP timeout in seconds.                                                                      |
+| `gamma_http_max_retries`              | `3`       | Retries per Gamma HTTP request. `0` makes one attempt.                                        |
 | `ws_timeout_secs`                     | `30`      | Positive WebSocket timeout in seconds per connection attempt, including reconnects.           |
 | `ws_max_subscriptions`                | `200`     | Per-connection subscription cap; the market pool shards across connections at this bound.     |
 | `update_instruments_interval_mins`    | `60`      | Interval (minutes) between instrument catalog refreshes. `None` disables periodic refresh.    |

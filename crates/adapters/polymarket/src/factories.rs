@@ -370,30 +370,41 @@ mod tests {
     }
 
     #[rstest]
+    #[case::default(None, 4)]
+    #[case::disabled(Some(0), 1)]
+    #[case::one_retry(Some(1), 2)]
     #[tokio::test]
-    async fn data_factory_propagates_configured_proxy() {
+    async fn data_factory_configures_proxy_and_gamma_retries(
+        #[case] max_retries: Option<u32>,
+        #[case] gamma_attempts: usize,
+    ) {
         const USERNAME: &str = "proxytest";
         const SECRET: &str = "http-client-proxy-secret";
-        let (proxy_addr, requests) = spawn_rejecting_proxy(6).await;
+        let (proxy_addr, requests) = spawn_rejecting_proxy(gamma_attempts + 2).await;
         let proxy_url = format!("http://{USERNAME}:{SECRET}@{proxy_addr}");
         let (data_tx, _data_rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
         replace_data_event_sender(data_tx);
+        let default = PolymarketDataClientConfig::default();
         let config = PolymarketDataClientConfig {
             base_url_http: Some("https://clob-public.fixture".to_string()),
             base_url_ws: Some("wss://market.fixture/ws".to_string()),
             base_url_gamma: Some("https://gamma.fixture".to_string()),
             base_url_data_api: Some("https://data.fixture".to_string()),
             base_url_reference_prices: Some("wss://polybolt.fixture/ws".to_string()),
+            api_key: Some("fixture-key".into()),
+            api_secret: Some("Zml4dHVyZQ==".into()),
+            passphrase: Some("fixture-passphrase".into()),
             proxy_url: Some(proxy_url.clone().into()),
             http_timeout_secs: 2,
-            ..PolymarketDataClientConfig::default()
+            gamma_http_max_retries: max_retries.unwrap_or(default.gamma_http_max_retries),
+            ..default
         };
         let client = PolymarketDataClientFactory::create_client(POLYMARKET, &config).unwrap();
 
         let mut gamma = Box::pin(client.provider().http_client().request_tags());
 
         // Advance backoff after completed CONNECT attempts; keep socket I/O on the real clock
-        for completed in 1..=3 {
+        for completed in 1..gamma_attempts {
             tokio::select! {
                 biased;
                 result = &mut gamma => panic!("Gamma retries ended early: {result:?}"),
@@ -445,7 +456,7 @@ mod tests {
 
         assert_eq!(
             request_lines,
-            std::iter::repeat_n("CONNECT gamma.fixture:443 HTTP/1.1", 4)
+            std::iter::repeat_n("CONNECT gamma.fixture:443 HTTP/1.1", gamma_attempts)
                 .chain([
                     "CONNECT clob-public.fixture:443 HTTP/1.1",
                     "CONNECT data.fixture:443 HTTP/1.1",
