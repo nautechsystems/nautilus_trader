@@ -261,6 +261,7 @@ Released on TBD (UTC).
 - Fixed stale Bybit option trade subscriptions after a data client reset
 - Fixed failed Bybit instrument list, recent trade, and option reference price requests reporting success
 - Fixed Databento OPRA option multipliers defaulting to 1 when unset (#5672), thanks @madebymlai
+- Fixed Deribit option positions staying open after confirmed delivery (#5332), thanks for reporting @cd158
 - Fixed Derive reconnect ignoring the startup reconciliation lookback (#5709), thanks for reporting @Aviksaikat
 - Fixed Derive execution staying offline after transient WebSocket failures (#5759), thanks for reporting @Aviksaikat
 - Fixed Derive startup timing out on orders or positions in instruments not yet in the cache

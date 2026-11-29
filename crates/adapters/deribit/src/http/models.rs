@@ -19,7 +19,9 @@
 //! such as `serde_json::from_str` or `serde_json::from_slice`.
 
 use ahash::AHashMap;
-use nautilus_core::serialization::{decimal, deserialize_optional_decimal_token_borrowed};
+use nautilus_core::serialization::{
+    decimal, deserialize_decimal_token_borrowed, deserialize_optional_decimal_token_borrowed,
+};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use ustr::Ustr;
@@ -132,6 +134,56 @@ pub struct DeribitInstrument {
     /// Alias for the Coinbase Exchange routing flag.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_csr: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct DeribitDeliveryInstrument {
+    pub instrument_name: Ustr,
+    pub kind: DeribitProductType,
+    pub base_currency: Ustr,
+    pub settlement_currency: Option<Ustr>,
+    pub expiration_timestamp: Option<i64>,
+    pub state: Option<String>,
+    pub option_type: Option<DeribitOptionType>,
+    pub instrument_type: Option<String>,
+    pub price_index: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_decimal_token_borrowed"
+    )]
+    pub strike: Option<Decimal>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct DeribitDeliveryPrices {
+    pub data: Vec<DeribitDeliveryPrice>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct DeribitDeliveryPrice {
+    pub date: String,
+    #[serde(deserialize_with = "deserialize_decimal_token_borrowed")]
+    pub delivery_price: Decimal,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct DeribitTransactionLog {
+    pub logs: Vec<DeribitTransaction>,
+    pub continuation: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct DeribitTransaction {
+    pub timestamp: u64,
+    pub instrument_name: Option<Ustr>,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub side: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_decimal_token_borrowed"
+    )]
+    pub amount: Option<Decimal>,
 }
 
 /// Tick size step definition for price-dependent tick sizes.

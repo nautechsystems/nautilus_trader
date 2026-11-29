@@ -17,12 +17,23 @@ use std::fmt::{Debug, Display};
 
 use indexmap::IndexMap;
 use nautilus_core::{UUID4, UnixNanos};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    data::InstrumentClose,
     identifiers::{AccountId, ClientId, InstrumentId, Venue, VenueOrderId},
     reports::{fill::FillReport, order::OrderStatusReport, position::PositionStatusReport},
 };
+
+/// Venue evidence for the delivery of a dated option in one account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptionDelivery {
+    /// Contract expiration and payout per unit, in settlement currency.
+    pub close: InstrumentClose,
+    /// Signed position quantity that the venue delivered.
+    pub signed_qty: Decimal,
+}
 
 /// Represents an execution mass status report for an execution client - including
 /// status of all orders, trades for those orders and open positions.
@@ -59,6 +70,9 @@ pub struct ExecutionMassStatus {
     fill_reports: IndexMap<VenueOrderId, Vec<FillReport>>,
     /// The position status reports.
     position_reports: IndexMap<InstrumentId, Vec<PositionStatusReport>>,
+    /// Authoritative option deliveries for this account.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    option_deliveries: Vec<OptionDelivery>,
 }
 
 impl ExecutionMassStatus {
@@ -82,6 +96,7 @@ impl ExecutionMassStatus {
             order_reports: IndexMap::new(),
             fill_reports: IndexMap::new(),
             position_reports: IndexMap::new(),
+            option_deliveries: Vec::new(),
         }
     }
 
@@ -101,6 +116,17 @@ impl ExecutionMassStatus {
     #[must_use]
     pub fn position_reports(&self) -> IndexMap<InstrumentId, Vec<PositionStatusReport>> {
         self.position_reports.clone()
+    }
+
+    /// Returns the confirmed option deliveries for this account.
+    #[must_use]
+    pub fn option_deliveries(&self) -> &[OptionDelivery] {
+        &self.option_deliveries
+    }
+
+    /// Attaches confirmed option delivery evidence.
+    pub fn set_option_deliveries(&mut self, deliveries: Vec<OptionDelivery>) {
+        self.option_deliveries = deliveries;
     }
 
     /// Returns the lower timestamp bound applied to historical reports.

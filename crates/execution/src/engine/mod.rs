@@ -2024,6 +2024,7 @@ impl ExecutionEngine {
             }
         }
 
+        self.reconcile_option_deliveries(mass_status);
         for position_reports in mass_status.position_reports().values() {
             for position_report in position_reports {
                 self.reconcile_position_report(position_report);
@@ -3474,6 +3475,7 @@ impl ExecutionEngine {
                         .is_some_and(|fill| fill.position_id.is_some())
                     && !self.skips_settled_position_change(
                         "Fill void",
+                        voided.account_id,
                         voided.instrument_id,
                         voided.trade_id,
                     ) {
@@ -4856,7 +4858,12 @@ impl ExecutionEngine {
             return Vec::new();
         };
 
-        if self.skips_settled_position_change("Fill", fill.instrument_id, fill.trade_id) {
+        if self.skips_settled_position_change(
+            "Fill",
+            fill.account_id,
+            fill.instrument_id,
+            fill.trade_id,
+        ) {
             return Vec::new();
         }
 
@@ -5220,6 +5227,29 @@ impl ExecutionEngine {
             return;
         };
 
+        self.publish_settled_positions(&close, settled);
+    }
+
+    fn reconcile_option_deliveries(&self, status: &ExecutionMassStatus) {
+        for delivery in status
+            .option_deliveries()
+            .iter()
+            .filter(|delivery| delivery.close.instrument_id.venue == status.venue)
+        {
+            let settled = settlement::settle_option_delivery(
+                &mut self.cache.borrow_mut(),
+                status.account_id,
+                delivery,
+            );
+            self.publish_settled_positions(&delivery.close, settled);
+        }
+    }
+
+    fn publish_settled_positions(
+        &self,
+        close: &InstrumentClose,
+        settled: Vec<(Position, Quantity)>,
+    ) {
         let mut position_events = Vec::with_capacity(settled.len());
 
         for (position, last_qty) in settled {
@@ -5240,7 +5270,7 @@ impl ExecutionEngine {
             let ts_init = self.clock.borrow().timestamp_ns();
             let event = PositionClosed::create_from_instrument_close(
                 &position,
-                &close,
+                close,
                 last_qty,
                 UUID4::new(),
                 ts_init,
@@ -5256,15 +5286,14 @@ impl ExecutionEngine {
     fn skips_settled_position_change(
         &self,
         kind: &str,
+        account_id: AccountId,
         instrument_id: InstrumentId,
         trade_id: TradeId,
     ) -> bool {
-        if !self.instrument_close_venues.contains(&instrument_id.venue) {
-            return false;
-        }
-
-        let is_settled =
-            settlement::settlement_close(&self.cache.borrow(), &instrument_id).is_some();
+        let cache = self.cache.borrow();
+        let is_settled = (self.instrument_close_venues.contains(&instrument_id.venue)
+            && settlement::settlement_close(&cache, &instrument_id).is_some())
+            || settlement::option_is_settled(&cache, account_id, instrument_id);
 
         if is_settled {
             log::warn!(

@@ -13,20 +13,23 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Binary-option settlement from authoritative contract-expiration closes.
+//! Position settlement from authoritative contract-expiration closes.
 //!
 //! The [`ExecutionEngine`](super::ExecutionEngine) applies these rules to closes it receives, and
 //! event-store cache replay applies the same rules to captured closes.
 
 use nautilus_common::cache::Cache;
+use nautilus_core::UnixNanos;
 use nautilus_model::{
     data::InstrumentClose,
     enums::InstrumentCloseType,
-    identifiers::{InstrumentId, PositionId},
+    identifiers::{AccountId, InstrumentId, PositionId},
     instruments::InstrumentAny,
     position::Position,
+    reports::mass_status::OptionDelivery,
     types::Quantity,
 };
+use rust_decimal::Decimal;
 
 /// Settles every open position in the binary option named by a contract-expiration `close`.
 ///
@@ -69,8 +72,89 @@ pub fn settle_instrument_close(
         close
     };
 
+    Ok(settle_positions(cache, None, close))
+}
+
+/// Returns the expiration of a Deribit option, which requires authoritative delivery evidence.
+#[must_use]
+pub fn option_expiration(cache: &Cache, instrument_id: InstrumentId) -> Option<UnixNanos> {
+    if instrument_id.venue.as_str() == "DERIBIT"
+        && let Some(InstrumentAny::CryptoOption(option)) = cache.instrument(&instrument_id)
+    {
+        return Some(option.expiration_ns);
+    }
+
+    None
+}
+
+pub(super) fn settle_option_delivery(
+    cache: &mut Cache,
+    account_id: AccountId,
+    delivery: &OptionDelivery,
+) -> Vec<(Position, Quantity)> {
+    let close = delivery.close;
+    let instrument_id = close.instrument_id;
+    if close.close_type != InstrumentCloseType::ContractExpired
+        || close.close_price.as_decimal() < Decimal::ZERO
+        || option_expiration(cache, instrument_id) != Some(close.ts_event)
+    {
+        return Vec::new();
+    }
+
+    let open = cache.positions_open_refs(None, Some(&instrument_id), None, Some(&account_id), None);
+    if open.is_empty() {
+        return Vec::new();
+    }
+
+    let signed_qty = open.iter().try_fold(Decimal::ZERO, |total, position| {
+        total.checked_add(position.signed_decimal_qty())
+    });
+
+    if signed_qty != Some(delivery.signed_qty)
+        || open
+            .iter()
+            .any(|position| position.ts_last > close.ts_event)
+    {
+        log::warn!(
+            "Cannot settle {instrument_id}/{account_id}: cached exposure {signed_qty:?} or position timestamp disagrees with delivery qty {} at {}",
+            delivery.signed_qty,
+            close.ts_event
+        );
+        return Vec::new();
+    }
+
+    drop(open);
+
+    settle_positions(cache, Some(account_id), close)
+}
+
+/// Returns whether delivery already settled exposure in the account for this option.
+#[must_use]
+pub fn option_is_settled(
+    cache: &Cache,
+    account_id: AccountId,
+    instrument_id: InstrumentId,
+) -> bool {
+    option_expiration(cache, instrument_id).is_some()
+        && cache
+            .positions_closed_refs(None, Some(&instrument_id), None, Some(&account_id), None)
+            .iter()
+            .any(|position| position.is_settled())
+}
+
+fn settle_positions(
+    cache: &mut Cache,
+    account_id: Option<AccountId>,
+    close: InstrumentClose,
+) -> Vec<(Position, Quantity)> {
     let positions: Vec<(PositionId, Quantity)> = cache
-        .positions_open(None, Some(&instrument_id), None, None, None)
+        .positions_open_refs(
+            None,
+            Some(&close.instrument_id),
+            None,
+            account_id.as_ref(),
+            None,
+        )
         .iter()
         .map(|position| (position.id, position.quantity))
         .collect();
@@ -83,7 +167,7 @@ pub fn settle_instrument_close(
         }
     }
 
-    Ok(settled)
+    settled
 }
 
 /// Returns the contract-expiration close that settled binary option `instrument_id`, if any.
