@@ -908,10 +908,10 @@ The initial connection omits the snapshot and clears terms from any prior sessio
 
 Each frame reports alone, and a trade's fill arrives as its own report, for an order the adapter
 keeps nothing of or one the engine cannot rebuild from its `pending_new` frame or snapshot entry.
-That covers orders open before the node connected, including orders resting across a restart,
-until a reconnect restates them, orders whose trigger `price_type` is not `static`,
-take-profit-limit orders whose trigger sits above a buy limit or below a sell limit, and GTD
-orders whose expiry is absent.
+That covers orders open before the node connected that the Spot client does not restore (see
+[Orders open across a restart](#orders-open-across-a-restart)), until a reconnect restates them,
+orders whose trigger `price_type` is not `static`, take-profit-limit orders whose trigger sits
+above a buy limit or below a sell limit, and GTD orders whose expiry is absent.
 
 #### Fill reports
 
@@ -923,23 +923,25 @@ orders whose expiry is absent.
 
 Before subscribing to executions, the Spot execution client restores the orders it submitted that the
 cache holds open or in flight. Their stream updates then apply as order events, and a fill carries the
-venue trade ID and fee. The restore seeds no symbol, so a frame that omits `symbol` is dropped until a
-frame for the order names it. Fills made while the node was down reach the engine only through
-reconciliation: startup reconciliation applies them, and the stream's later fills apply on top. With
-startup reconciliation off, or the instrument outside `reconciliation_instrument_ids`, the order lacks
-them until another reconciliation check reads it.
+venue trade ID and fee. For an order Kraken had accepted, the restore also seeds its symbol, so a frame
+that omits `symbol` still applies. It marks a triggered order, so a reconnect's open-orders snapshot does
+not trigger it again, and a frame that omits `order_qty` keeps the order's quantity. Fills made while the
+node was down reach the engine only through reconciliation: startup reconciliation applies them, and the
+stream's later fills apply on top. With startup reconciliation off, or the instrument outside
+`reconciliation_instrument_ids`, the order lacks them until another reconciliation check reads it.
 
-Stream updates for other orders reach the engine as reports. A report takes its order quantity from the
-frame's `order_qty`, which Kraken's documented `trade` frame omits. Without it, the report can carry the
-filled quantity instead, so reconciliation can reduce the order to what has filled. These orders are not
-restored:
+These orders are not restored, and until a reconnect restates them each of their frames reports alone,
+as described under [Orders placed outside the node](#orders-placed-outside-the-node). Kraken's documented
+`trade` frame omits `order_qty`, so such a report can carry the filled quantity as the order quantity, and
+reconciliation can reduce the order to what has filled:
 
 - Quote-quantity orders.
 - Orders of the `EXTERNAL` strategy or of another execution client.
 - Orders the engine rebuilt from reports.
 
-An order not yet accepted at the restart has no venue order ID, so its frames that omit `cl_ord_id` are
-reported until one that carries it arrives. Kraken Futures does not restore orders.
+An order not yet accepted at the restart has no venue order ID, so until a frame that carries its
+`cl_ord_id` and `symbol` arrives, its frames that omit `symbol` are dropped and those that omit only
+`cl_ord_id` are reported. Kraken Futures does not restore orders.
 
 #### Pair spelling
 

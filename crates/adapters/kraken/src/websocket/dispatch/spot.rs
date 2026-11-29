@@ -190,14 +190,19 @@ fn execution_inner(
         return;
     }
 
-    // Status update. A tracked order's frame can omit its type, which the client submitted.
+    // Status update. A tracked order's frame can omit its type and quantity, which its identity
+    // holds.
     match parse_ws_retained_order_status_report(
         exec,
         None,
         identity.as_ref().map(|identity| identity.order_type),
         instrument,
         account_id,
-        cached_qty,
+        cached_qty.or_else(|| {
+            identity
+                .as_ref()
+                .map(|identity| identity.quantity.as_decimal())
+        }),
         ts_init,
     ) {
         Ok(mut report) => {

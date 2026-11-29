@@ -149,7 +149,8 @@ pub struct WsDispatchState {
     /// Client order IDs for which an `OrderAccepted` event has been emitted,
     /// including restored orders the cache holds as accepted.
     pub emitted_accepted: DashSet<ClientOrderId>,
-    /// Client order IDs for which an `OrderTriggered` event has been emitted.
+    /// Client order IDs for which an `OrderTriggered` event has been emitted,
+    /// including restored orders the cache holds as triggered.
     emitted_triggered: DashSet<ClientOrderId>,
     /// Client order IDs that have reached the filled terminal state.
     pub filled_orders: DashSet<ClientOrderId>,
@@ -168,9 +169,11 @@ pub struct WsDispatchState {
     /// subscription replayed after a reconnect asks for the open-orders
     /// snapshot. Orders that were already open at the venue before this
     /// process connected therefore do not receive an in-session
-    /// `pending_new`, and until a reconnect restates them, a delta frame
-    /// that omits `symbol` is dropped at symbol resolution. State for such
-    /// orders is recovered via REST reconciliation
+    /// `pending_new`. An active order the Spot client restores with a venue
+    /// order id the cache holds is seeded with its symbol (`restore_order`);
+    /// for any other, until a
+    /// reconnect restates it, a delta frame that omits `symbol` is dropped at
+    /// symbol resolution and its state is recovered via REST reconciliation
     /// (`request_order_status_reports`).
     ///
     /// Steady-state eviction happens on terminal exec types
@@ -265,7 +268,9 @@ impl WsDispatchState {
     }
 
     /// Restores the dispatch context of an active cached order, so its stream
-    /// updates dispatch as a tracked order.
+    /// updates dispatch as a tracked order: its identity, accepted and triggered
+    /// state and filled quantity, and the client order ID and symbol of its
+    /// venue order ID, which a sparse frame omits.
     ///
     /// Leaves an identity already registered in this session in place, and
     /// skips an order this dispatch has already filled.
@@ -283,10 +288,19 @@ impl WsDispatchState {
         if order.ts_accepted().is_some() {
             self.insert_accepted(client_order_id);
         }
+
+        // A reconnect's open-orders snapshot restates a triggered order
+        if order.is_triggered() == Some(true) {
+            self.insert_triggered(client_order_id);
+        }
         self.record_filled_qty(client_order_id, order.filled_qty());
 
         if let Some(venue_order_id) = order.venue_order_id() {
             self.cache_order_client_id(venue_order_id.as_str(), client_order_id);
+            self.cache_order_symbol(
+                venue_order_id.as_str(),
+                order.instrument_id().symbol.as_str(),
+            );
         }
 
         entry.insert(OrderIdentity {
@@ -924,6 +938,14 @@ mod tests {
         assert_eq!(
             state.lookup_order_client_id(RESTORED_VENUE_ORDER_ID),
             accepted.then_some(cid),
+        );
+        assert_eq!(
+            state.lookup_order_symbol(RESTORED_VENUE_ORDER_ID),
+            accepted.then(|| order.instrument_id().symbol.to_string()),
+        );
+        assert!(
+            state.insert_triggered(cid),
+            "an untriggered order is not seeded as triggered",
         );
     }
 

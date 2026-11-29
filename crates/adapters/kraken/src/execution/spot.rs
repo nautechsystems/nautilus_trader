@@ -262,7 +262,8 @@ impl KrakenSpotExecutionClient {
     }
 
     /// Restores dispatch context for the active orders this client submitted, so their stream
-    /// updates after a restart dispatch as tracked orders rather than as reports.
+    /// updates after a restart dispatch as tracked orders rather than as reports. A quote-quantity
+    /// order gets back only its shortened client order ID and still reports, as at submission.
     fn restore_active_orders(&self) {
         for order in active_orders(&self.core) {
             let client_order_id = order.client_order_id();
