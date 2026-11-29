@@ -376,7 +376,7 @@ Released on TBD (UTC).
 - Upgraded `typos` pre-commit hook to v1.52.2
 - Upgraded `uv` pre-commit hook to v0.13.9
 - Upgraded `zizmor` pre-commit hook to v1.32.0
-- Upgraded `ahash` crate to v0.8.13
+- Upgraded `ahash` crate to v0.8.14
 - Upgraded `alloy` crate to v2.6.1
 - Upgraded `anyhow` crate to v1.0.105
 - Upgraded `arc-swap` crate to v1.9.5

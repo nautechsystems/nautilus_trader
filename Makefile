@@ -1006,6 +1006,7 @@ test-scripts:  #-- Run repository script tests
 
 .PHONY: test-scripts-quiet
 test-scripts-quiet:
+	$(info $(M) Checking scripts...)
 	@test_scripts_log="$$(mktemp "$${TMPDIR:-/tmp}/nautilus-script-tests.XXXXXX")"; \
 	trap 'rm -f "$$test_scripts_log"' EXIT; \
 	if $(MAKE) --no-print-directory test-scripts > "$$test_scripts_log" 2>&1; then \

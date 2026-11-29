@@ -8,6 +8,13 @@ delta = "0.8.12 -> 0.8.13"
 importable = false
 notes = "Reviewed published hashing and seed changes, including length bounds on slice reads and target-feature gating of AES intrinsics. The build probe reads the compiler version and target features. Hash values can change across versions."
 
+[[audits.ahash]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.8.13 -> 0.8.14"
+importable = false
+notes = "Reviewed the published delta. Reverts reference specialization that broke borrowed string lookups. Reviewed the AES finalization, SIMD intrinsics, and build-time compiler and target-feature checks. The runtime dependency graph is unchanged."
+
 [[audits.aho-corasick]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
