@@ -770,8 +770,8 @@ mod tests {
         LighterDeployment::Lighter,
         LighterEnvironment::Testnet,
         ExpectedDeploymentSettings {
-            http_url: "https://testnet.zklighter.elliot.ai",
-            data_ws_url: "wss://testnet.zklighter.elliot.ai/stream?readonly=true",
+            http_url: "https://api.testnet.lighter.xyz",
+            data_ws_url: "wss://api.testnet.lighter.xyz/stream?readonly=true",
             chain_id: 300,
             venue: "LIGHTER",
             currency: "USDC",

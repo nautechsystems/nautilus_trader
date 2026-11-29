@@ -29,8 +29,8 @@ use super::{
 
 const LIGHTER_MAINNET_HTTP_URL: &str = "https://mainnet.zklighter.elliot.ai";
 const LIGHTER_MAINNET_WS_URL: &str = "wss://mainnet.zklighter.elliot.ai/stream";
-const LIGHTER_TESTNET_HTTP_URL: &str = "https://testnet.zklighter.elliot.ai";
-const LIGHTER_TESTNET_WS_URL: &str = "wss://testnet.zklighter.elliot.ai/stream";
+const LIGHTER_TESTNET_HTTP_URL: &str = "https://api.testnet.lighter.xyz";
+const LIGHTER_TESTNET_WS_URL: &str = "wss://api.testnet.lighter.xyz/stream";
 const ROBINHOOD_MAINNET_HTTP_URL: &str = "https://api.rh.lighter.xyz";
 const ROBINHOOD_MAINNET_WS_URL: &str = "wss://api.rh.lighter.xyz/stream";
 const ROBINHOOD_TESTNET_HTTP_URL: &str = "https://api.rh-testnet.lighter.xyz";

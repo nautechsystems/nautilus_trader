@@ -1297,6 +1297,7 @@ Test order cancellation workflows.
 **Considerations**:
 
 - `cancel_orders_on_stop=True` (default) triggers cancellation when the strategy stops.
+- Set `use_individual_cancels_on_stop=True` to send a `CancelOrder` for the open order.
 - Verify the `OrderCanceled` event contains the correct `venue_order_id`.
 
 **Python config**:
@@ -1308,6 +1309,7 @@ ExecTesterConfig(
     enable_limit_buys=True,
     enable_limit_sells=False,
     cancel_orders_on_stop=True,
+    use_individual_cancels_on_stop=True,
 )
 ```
 
@@ -1325,6 +1327,7 @@ ExecTesterConfig::builder()
     .enable_limit_buys(true)
     .enable_limit_sells(false)
     .cancel_orders_on_stop(true)
+    .use_individual_cancels_on_stop(true)
     .build()?
 ```
 
@@ -1334,14 +1337,15 @@ ExecTesterConfig::builder()
 | ------------------ | -------------------------------------------------------------- |
 | **Prerequisite**   | Multiple open orders (limit buy + limit sell from TC-E12).     |
 | **Action**         | Stop the strategy with `cancel_orders_on_stop=True` (default). |
-| **Event sequence** | For each order: `OrderPendingCancel` -> `OrderCanceled`.       |
+| **Event sequence** | Each open order emits `OrderCanceled`.                         |
 | **Pass criteria**  | All open orders canceled. No open orders remaining.            |
 | **Skip when**      | Never.                                                         |
 
 **Considerations**:
 
-- Default stop uses `cancel_all`. Some venues implement that as account-wide. Confirm
-  the adapter's `CancelAllOrders` scope before running beside other open orders.
+- The default stop sends `CancelAllOrders`. `OrderPendingCancel` is optional on this path.
+  Some venues implement cancel-all as account-wide. Confirm the adapter's `CancelAllOrders` scope
+  before running beside other open orders.
   Use `use_individual_cancels_on_stop` or `use_batch_cancel_on_stop` to isolate.
 
 **Python config**:
@@ -1969,9 +1973,12 @@ ExecTesterConfig::builder()
 | ------------------ | -------------------------------------------------------------- |
 | **Prerequisite**   | Open limit orders from the strategy session.                   |
 | **Action**         | Stop the strategy with `cancel_orders_on_stop=True` (default). |
-| **Event sequence** | For each open order: `OrderPendingCancel` -> `OrderCanceled`.  |
+| **Event sequence** | Each open order emits `OrderCanceled`.                         |
 | **Pass criteria**  | All strategy-owned open orders canceled on stop.               |
 | **Skip when**      | Never.                                                         |
+
+The default cancel-all path may emit `OrderCanceled` directly. See [TC-E41](#tc-e41-cancel-all-on-stop)
+for cancellation scope.
 
 ### TC-E82: Close positions on stop
 
