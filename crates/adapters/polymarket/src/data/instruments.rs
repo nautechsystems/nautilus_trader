@@ -223,21 +223,33 @@ pub(super) fn select_current_instrument<'a>(
             return Err(InstrumentSelectionError::Unavailable);
         };
 
+        // Accept the definition that will be published, not a tick Gamma has only proposed
+        let (revision, effective) = {
+            let state = update_state.lock();
+            let effective = state
+                .compose_instrument(instrument, cached.get(&id))
+                .map_err(|e| {
+                    log::error!("Failed to compose instrument {id}: {e}");
+                    InstrumentSelectionError::Unavailable
+                })?;
+            (state.tick_revision, effective)
+        };
+
         // Predicates can inspect the cache, so evaluate outside the publication guard
-        let accepted = accept(instrument);
+        let accepted = accept(&effective);
         let update_state = update_state.lock();
         if update_state.retired || cancellation.is_cancelled() {
             return Err(InstrumentSelectionError::Unavailable);
         }
 
-        if !Arc::ptr_eq(&cached, &instruments.load()) {
+        if update_state.tick_revision != revision || !Arc::ptr_eq(&cached, &instruments.load()) {
             continue;
         }
 
         return if accepted {
             Ok(SelectedInstrument {
                 update_state,
-                instrument: instrument.clone(),
+                instrument: effective,
                 replace,
             })
         } else {
@@ -1332,9 +1344,22 @@ fn publish_market_closure_updates(
 
 impl PolymarketDataClient {
     pub(super) async fn bootstrap_instruments(&mut self) -> anyhow::Result<()> {
-        let snapshot =
-            (!self.provider.store().is_initialized()).then(|| Arc::clone(&self.instruments.load()));
+        let reload = self.reload_instruments && self.provider.store().is_initialized();
+        let snapshot = (reload || !self.provider.store().is_initialized())
+            .then(|| Arc::clone(&self.instruments.load()));
         self.provider.initialize(false).await?;
+
+        // The store keeps the original load, so fetch the current Gamma definitions again
+        if reload {
+            let fresh = crate::providers::fetch_configured_instruments(
+                self.provider.http_client(),
+                self.provider.config(),
+                &self.provider.filters(),
+            )
+            .await?;
+            self.provider.add_instruments(fresh);
+        }
+        self.reload_instruments = false;
 
         let definitions = self.provider.store().list_all();
 
@@ -2484,6 +2509,46 @@ mod tests {
     }
 
     #[rstest]
+    #[case::filter_for_cached_tick("0.01", true)]
+    #[case::filter_for_gamma_tick("0.001", false)]
+    fn selection_applies_predicate_to_effective_tick(#[case] wanted: &str, #[case] accepted: bool) {
+        let client = make_client(PolymarketDataClientConfig::default());
+        let ctx = client.resolution_context();
+        let market = tracked_market("2099-01-01T00:00:00Z", "0.03", false);
+        let cached =
+            parse_markets_with_transient(std::slice::from_ref(&market), UnixNanos::from(1))
+                .0
+                .remove(0);
+        cache_instrument_unchecked(&ctx.instruments, &ctx.subscriptions.token_meta, &cached);
+        let snapshot = Arc::clone(&ctx.instruments.load());
+        let mut raw: Value = from_str(&market.raw).unwrap();
+        raw["orderPriceMinTickSize"] = serde_json::json!(0.001);
+        let fetched = parse_markets_with_transient(&[from_value(raw).unwrap()], UnixNanos::from(2))
+            .0
+            .remove(0);
+        assert_eq!(fetched.price_increment(), Price::from("0.001"));
+
+        let wanted = Price::from(wanted);
+        let selected = select_current_instrument(
+            &client.instrument_update_state,
+            &ctx.instruments,
+            &snapshot,
+            &fetched,
+            |instrument| instrument.price_increment() == wanted,
+            &ctx.cancellation_token,
+        );
+
+        match selected {
+            Ok(selected) => {
+                assert!(accepted);
+                assert_eq!(selected.instrument.price_increment(), Price::from("0.01"));
+            }
+            Err(InstrumentSelectionError::Filtered) => assert!(!accepted),
+            Err(InstrumentSelectionError::Unavailable) => panic!("expected a selection"),
+        }
+    }
+
+    #[rstest]
     fn discovery_preserves_context_when_owner_arrives_before_commit() {
         let client = make_client(PolymarketDataClientConfig::default());
         let ctx = client.resolution_context();
@@ -2855,6 +2920,67 @@ mod tests {
 
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         addr
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn reset_bootstrap_reloads_current_tick() {
+        let market = tracked_market("2099-01-01T00:00:00Z", "0.03", false);
+        let id = parse_markets_with_transient(std::slice::from_ref(&market), UnixNanos::default())
+            .0[0]
+            .id();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        let app = Router::new().route(
+            "/markets/keyset",
+            get(move || {
+                let mut raw: Value = from_str(&market.raw).unwrap();
+                let tick = if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    0.01
+                } else {
+                    0.001
+                };
+                raw["orderPriceMinTickSize"] = serde_json::json!(tick);
+                async move { Json(serde_json::json!({"markets": [raw]})) }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { serve(listener, app).await.unwrap() });
+        let http = PolymarketGammaHttpClient::new(
+            Some(format!("http://{addr}")),
+            1,
+            RetryConfig::default(),
+        )
+        .unwrap();
+        let config = crate::config::PolymarketInstrumentProviderConfig {
+            load_ids: Some(vec![id]),
+            ..Default::default()
+        };
+        let mut client = make_client(PolymarketDataClientConfig::default());
+        client.provider =
+            crate::providers::PolymarketInstrumentProvider::new(http, Some(config)).unwrap();
+
+        client.bootstrap_instruments().await.unwrap();
+        assert_eq!(
+            client.instruments.load()[&id].price_increment(),
+            Price::from("0.01")
+        );
+
+        client.reset_client();
+        client
+            .await_tasks_with_timeout(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        client.tasks.start_generation().unwrap();
+        client.cancellation_token = client.tasks.cancellation_token();
+        client.bootstrap_instruments().await.unwrap();
+
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            client.instruments.load()[&id].price_increment(),
+            Price::from("0.001")
+        );
     }
 
     #[rstest]

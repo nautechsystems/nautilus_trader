@@ -69,7 +69,7 @@ use nautilus_model::{
     identifiers::InstrumentId,
     instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
-    types::Quantity,
+    types::{Price, Quantity},
 };
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -428,10 +428,9 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                 return;
             }
 
-            if state
-                .as_ref()
-                .is_some_and(|state| state.snapshot_tick_mismatch(snap.tick_size.as_deref()))
-            {
+            if state.as_ref().is_some_and(|state| {
+                state.snapshot_tick_mismatch(snap.tick_size.as_deref(), ts_event)
+            }) {
                 drop(integrity);
                 reject_book_snapshot(
                     ctx,
@@ -656,13 +655,10 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                 }
 
                 if ctx.subscriptions.active_quote_subs.contains(&instrument_id) {
-                    let price_increment = {
-                        let instruments = ctx.instruments.load();
-                        let Some(instrument) = instruments.get(&instrument_id) else {
-                            log::error!("No instrument for {instrument_id}");
-                            continue;
-                        };
-                        instrument.price_increment()
+                    let _publication = ctx.subscriptions.book_integrity.lock();
+                    let Some(grid) = quote_grid(ctx, instrument_id) else {
+                        log::error!("No instrument for {instrument_id}");
+                        continue;
                     };
 
                     // Clone and drop guard before emit to avoid DashMap deadlock
@@ -675,9 +671,9 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                     match parse_quote_from_price_change(
                         change,
                         instrument_id,
-                        meta.price_precision,
-                        meta.size_precision,
-                        price_increment,
+                        grid.price_precision,
+                        grid.size_precision,
+                        grid.price_increment,
                         ctx.drop_quotes_missing_side,
                         last_quote.as_ref(),
                         ts_event,
@@ -846,7 +842,7 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
             ctx.subscriptions.reset_tick_book(
                 meta.instrument_id,
                 token_id.as_str(),
-                tick_size,
+                BookIntegrity::expect_tick(tick_size, ts_event),
                 ctx.book_snapshot_timeout,
                 &ctx.tasks,
                 ctx.subscriptions.book_integrity.lock(),
@@ -1124,19 +1120,16 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                 }
             };
 
+            let _publication = ctx.subscriptions.book_integrity.lock();
             let last_quote = ctx
                 .subscriptions
                 .last_quotes
                 .get(&instrument_id)
                 .map(|quote| *quote);
 
-            let price_increment = {
-                let instruments = ctx.instruments.load();
-                let Some(instrument) = instruments.get(&instrument_id) else {
-                    log::error!("No instrument for {instrument_id}");
-                    return;
-                };
-                instrument.price_increment()
+            let Some(grid) = quote_grid(ctx, instrument_id) else {
+                log::error!("No instrument for {instrument_id}");
+                return;
             };
 
             let last_tops = last_quote.map_or((None, None), |quote| {
@@ -1161,9 +1154,9 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
             match parse_quote_from_best_bid_ask(
                 &bba,
                 instrument_id,
-                meta.price_precision,
-                meta.size_precision,
-                price_increment,
+                grid.price_precision,
+                grid.size_precision,
+                grid.price_increment,
                 ctx.drop_quotes_missing_side,
                 bid_top,
                 ask_top,
@@ -1577,6 +1570,25 @@ fn apply_book_changes(
 }
 
 // Effective-delta paths compare against the local book only when that mode is enabled
+struct QuoteGrid {
+    price_precision: u8,
+    size_precision: u8,
+    price_increment: Price,
+}
+
+// Callers hold the book integrity lock, which a confirmed tick holds while it updates the cache
+// and publishes the instrument. Reading every grid field from one definition keeps the quote
+// bounds, precision and the published instrument in step.
+fn quote_grid(ctx: &WsMessageContext, instrument_id: InstrumentId) -> Option<QuoteGrid> {
+    let instruments = ctx.instruments.load();
+    let instrument = instruments.get(&instrument_id)?;
+    Some(QuoteGrid {
+        price_precision: instrument.price_precision(),
+        size_precision: instrument.size_precision(),
+        price_increment: instrument.price_increment(),
+    })
+}
+
 fn comparison_book(
     ctx: &WsMessageContext,
     instrument_id: InstrumentId,
@@ -3572,6 +3584,67 @@ mod tests {
     }
 
     #[rstest]
+    #[tokio::test]
+    async fn gamma_recovery_rejects_buffered_snapshot_without_tick() {
+        let router = Router::new().route(
+            "/tick-size",
+            get(|| async { Json(serde_json::json!({"minimum_tick_size": 0.001})) }),
+        );
+        let (client, mut rx) = gamma_recovery_client(&[0.01, 0.001, 0.001], router).await;
+        let clock = client.clock;
+        let id = fixture_yes_instrument_id();
+        let mut ctx = make_client_ws_ctx(&client);
+        ctx.compute_effective_deltas = true;
+        assert_eq!(
+            request_fixture_tick(&client, &mut rx).await,
+            Price::from("0.01")
+        );
+
+        let snapshot_at = |timestamp: UnixNanos| {
+            let MarketWsMessage::Book(mut snapshot) = make_snapshot(
+                TEST_CONDITION_ID,
+                TEST_TOKEN_ID_YES,
+                &[("0.50", "10"), ("0.54", "5"), ("0.56", "8"), ("0.59", "12")],
+            ) else {
+                panic!("expected snapshot");
+            };
+            snapshot.timestamp = (timestamp.as_u64() / 1_000_000).to_string();
+            MarketWsMessage::Book(snapshot)
+        };
+        let buffered = snapshot_at(clock.get_time_ns());
+        ctx.subscriptions.active_delta_subs.insert(id);
+        handle_market_message(snapshot_at(clock.get_time_ns()), &ctx);
+        assert!(ctx.subscriptions.order_books.contains_key(&id));
+
+        assert_eq!(
+            request_fixture_tick(&client, &mut rx).await,
+            Price::from("0.01")
+        );
+        // Own the recovery episode so the test controls when the replacement snapshot arrives
+        ctx.subscriptions
+            .book_sync
+            .claim_recovery_if_subscribed(&ctx.subscriptions.active_delta_subs, id)
+            .expect("pre-claim recovery");
+        clock.increment_time(DurationNanos::from_secs(601)).unwrap();
+        assert_eq!(
+            request_fixture_tick(&client, &mut rx).await,
+            Price::from("0.001")
+        );
+        assert!(!ctx.subscriptions.order_books.contains_key(&id));
+        assert!(ctx.subscriptions.book_sync.book_gated(id));
+
+        // Sent before the confirmation, so it can carry levels from the previous grid
+        handle_market_message(buffered, &ctx);
+        assert!(!ctx.subscriptions.order_books.contains_key(&id));
+        assert!(ctx.subscriptions.book_sync.book_gated(id));
+
+        clock.increment_time(DurationNanos::from_secs(1)).unwrap();
+        handle_market_message(snapshot_at(clock.get_time_ns()), &ctx);
+        assert!(ctx.subscriptions.order_books.contains_key(&id));
+        assert!(!ctx.subscriptions.book_sync.book_gated(id));
+    }
+
+    #[rstest]
     #[case::websocket_duplicate(true)]
     #[case::gamma_agreement(false)]
     #[tokio::test]
@@ -3649,6 +3722,145 @@ mod tests {
             Price::from("0.001")
         );
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn gamma_recovery_superseded_response_invalidates_lookup() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let router = {
+            let started = started.clone();
+            let release = release.clone();
+            Router::new().route(
+                "/tick-size",
+                get(move || {
+                    let release = release.clone();
+                    started.notify_one();
+                    async move {
+                        release.notified().await;
+                        Json(serde_json::json!({"minimum_tick_size": 0.001}))
+                    }
+                }),
+            )
+        };
+        let (client, mut rx) = gamma_recovery_client(&[0.01, 0.001, 0.001], router).await;
+        let coarse = Price::from("0.01");
+        let id = fixture_yes_instrument_id();
+        assert_eq!(request_fixture_tick(&client, &mut rx).await, coarse);
+        assert_eq!(request_fixture_tick(&client, &mut rx).await, coarse);
+        client
+            .clock
+            .increment_time(DurationNanos::from_secs(601))
+            .unwrap();
+        let request_id = request_fixture_instrument(&client, id);
+        started.notified().await;
+
+        // A response fetched before another refresh changed the metadata reports the cached tick
+        let snapshot = client.instruments.load().as_ref().clone();
+        let gamma = gamma_market_recheck_fixture_value();
+        let mut refreshed = gamma.clone();
+        refreshed["question"] = serde_json::json!("Refreshed question");
+        let refreshed =
+            parse_markets_with_transient(&[from_value(refreshed).unwrap()], UnixNanos::default()).0;
+        super::super::instruments::cache_instruments_unchecked(
+            &client.instruments,
+            &client.subscriptions.token_meta,
+            &refreshed,
+        );
+        let overlapping =
+            parse_markets_with_transient(&[from_value(gamma).unwrap()], UnixNanos::default()).0;
+        let recovery = client.tick_recovery().unwrap();
+        assert!(recovery.observe_batch(&snapshot, &overlapping).is_empty());
+
+        release.notify_one();
+        let events =
+            collect_data_events_until_response(&mut rx, request_id, StdDuration::from_secs(3))
+                .await;
+        let Some(DataEvent::Response(DataResponse::Instrument(response))) = events.last() else {
+            panic!("expected instrument response")
+        };
+        assert_eq!(response.data.price_increment(), coarse);
+        assert_eq!(client.instruments.load()[&id].price_increment(), coarse);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn gamma_recovery_keeps_fresh_metadata_after_confirmation_publishes_first() {
+        let router = Router::new().route(
+            "/tick-size",
+            get(|| async { Json(serde_json::json!({"minimum_tick_size": 0.001})) }),
+        );
+        let market = |tick: f64| {
+            let mut market = gamma_market_recheck_fixture_value();
+            market["orderPriceMinTickSize"] = serde_json::json!(tick);
+            market
+        };
+        let mut refreshed = market(0.001);
+        refreshed["question"] = serde_json::json!("Refreshed question");
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let state = ScriptedAutoLoadServerState::new(
+            vec![
+                ScriptedAutoLoadReply::ok(serde_json::json!([market(0.01)])),
+                ScriptedAutoLoadReply::ok(serde_json::json!([market(0.001)])),
+                ScriptedAutoLoadReply::gated(serde_json::json!([refreshed]), gate.clone()),
+                ScriptedAutoLoadReply::ok(serde_json::json!([market(0.001)])),
+            ],
+            vec![],
+        );
+        let queries = state.queries.clone();
+        let addr = start_scripted_auto_load_test_server(state).await;
+        let (mut client, mut rx) = create_test_client(addr);
+        client.clock = Box::leak(Box::new(AtomicTime::new(
+            false,
+            UnixNanos::from(1_800_000_000_000_000_000),
+        )));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let clob_addr = listener.local_addr().unwrap();
+        client.clob_public_client =
+            PolymarketClobPublicClient::new(Some(format!("http://{clob_addr}")), 2).unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let id = fixture_yes_instrument_id();
+        assert_eq!(
+            request_fixture_tick(&client, &mut rx).await,
+            Price::from("0.01")
+        );
+        assert_eq!(
+            request_fixture_tick(&client, &mut rx).await,
+            Price::from("0.01")
+        );
+        client
+            .clock
+            .increment_time(DurationNanos::from_secs(601))
+            .unwrap();
+
+        // This fetch starts first but returns after the overdue check publishes
+        let fresh_request = request_fixture_instrument(&client, id);
+        while queries.lock().len() < 3 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            request_fixture_tick(&client, &mut rx).await,
+            Price::from("0.001")
+        );
+
+        gate.add_permits(1);
+        let events =
+            collect_data_events_until_response(&mut rx, fresh_request, StdDuration::from_secs(3))
+                .await;
+        let Some(DataEvent::Response(DataResponse::Instrument(response))) = events.last() else {
+            panic!("expected instrument response")
+        };
+        let cached = client.instruments.load()[&id].clone();
+        assert_eq!(response.data.price_increment(), Price::from("0.001"));
+        assert_eq!(cached.price_increment(), Price::from("0.001"));
+        assert!(
+            cached.info().unwrap()["gamma_market"]
+                .as_str()
+                .unwrap()
+                .contains("Refreshed question")
+        );
     }
 
     #[rstest]
@@ -13721,8 +13933,11 @@ mod tests {
             let state = &integrity[&instrument_id];
             assert!(!state.is_stale_snapshot(UnixNanos::default(), None));
             assert!(!state.snapshot_verified());
-            assert!(state.snapshot_tick_mismatch(Some("0.001")));
-            assert!(!state.snapshot_tick_mismatch(Some("0.01")));
+            let ts = UnixNanos::from(1_700_000_001_000_000_000);
+            assert!(state.snapshot_tick_mismatch(Some("0.001"), ts));
+            assert!(!state.snapshot_tick_mismatch(Some("0.01"), ts));
+            assert!(state.snapshot_tick_mismatch(None, UnixNanos::from(ts.as_u64() - 1)));
+            assert!(!state.snapshot_tick_mismatch(None, ts));
         }
 
         assert!(ctx.subscriptions.last_quotes.contains_key(&instrument_id));
@@ -16347,6 +16562,61 @@ mod tests {
     }
 
     #[rstest]
+    #[case::best_bid_ask(true)]
+    #[case::price_change(false)]
+    fn quote_waits_for_confirmed_tick_publication(#[case] best_bid_ask: bool) {
+        let asset_id_str = "0xTOKEN-GRID";
+        let market = "0xMARKET";
+
+        let (mut ctx, mut data_rx) = make_ws_ctx();
+        ctx.drop_quotes_missing_side = false;
+        let coarse = seed_instrument(
+            &ctx,
+            asset_id_str,
+            Price::from("0.01"),
+            Quantity::from("0.01"),
+        );
+        let id = coarse.id();
+        ctx.subscriptions.active_quote_subs.insert(id);
+        let message = if best_bid_ask {
+            make_best_bid_ask(market, asset_id_str, "0.5", "")
+        } else {
+            make_price_change(market, asset_id_str, "0.5", "20")
+        };
+
+        // A confirmed CLOB tick updates the cache and publishes under this lock
+        let publication = ctx.subscriptions.book_integrity.lock();
+        std::thread::scope(|scope| {
+            let handler = scope.spawn(|| handle_market_message(message, &ctx));
+            std::thread::sleep(StdDuration::from_millis(50));
+            assert!(
+                data_rx.try_recv().is_err(),
+                "quote published before the tick"
+            );
+
+            let fine = rebuild_instrument_with_tick_size(
+                &coarse,
+                "0.001",
+                UnixNanos::default(),
+                UnixNanos::default(),
+            )
+            .unwrap();
+            cache_instrument_unchecked(&ctx.instruments, &ctx.subscriptions.token_meta, &fine);
+            ctx.data_sender.send(DataEvent::Data(fine.into())).unwrap();
+            drop(publication);
+            handler.join().unwrap();
+        });
+
+        let Ok(DataEvent::Data(NautilusData::Instrument(updated))) = data_rx.try_recv() else {
+            panic!("expected instrument before quote");
+        };
+        assert_eq!(updated.price_increment(), Price::from("0.001"));
+        let quotes = emitted_quotes(&mut data_rx);
+        assert_eq!(quotes.len(), 1);
+        assert_eq!(quotes[0].ask_price, Price::from("0.999"));
+    }
+
+    #[rstest]
     #[case::invalid_price("abc", "1700000000000", "Book snapshot could not be applied")]
     #[case::invalid_timestamp(
         "0.50",
@@ -17987,10 +18257,13 @@ mod tests {
 
         while data_rx.try_recv().is_ok() {}
 
-        handle_market_message(
-            make_snapshot(market, asset_id_str, &[("0.45", "5"), ("0.51", "8")]),
-            &ctx,
-        );
+        let MarketWsMessage::Book(mut reseed) =
+            make_snapshot(market, asset_id_str, &[("0.45", "5"), ("0.51", "8")])
+        else {
+            panic!("expected snapshot");
+        };
+        reseed.timestamp = "1700000002000".to_string();
+        handle_market_message(MarketWsMessage::Book(reseed), &ctx);
 
         let batches = collect_delta_batches(&mut data_rx);
         assert_eq!(batches.len(), 1);

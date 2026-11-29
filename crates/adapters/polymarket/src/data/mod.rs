@@ -144,6 +144,8 @@ pub struct PolymarketDataClient {
     polybolt_credential: Option<Credential>,
     proxy_url: Option<ProxyUrl>,
     reset_pending: bool,
+    // A reset discards live ticks, so the next bootstrap must not replay the original provider load
+    reload_instruments: bool,
     shutdown_errors: Vec<String>,
 }
 
@@ -275,6 +277,7 @@ impl PolymarketDataClient {
             polybolt_credential,
             proxy_url,
             reset_pending: false,
+            reload_instruments: false,
             shutdown_errors: Vec::new(),
         })
     }

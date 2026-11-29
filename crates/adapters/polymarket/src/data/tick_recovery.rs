@@ -37,6 +37,7 @@ use super::{
     instruments::{InstrumentUpdateState, cache_instrument_unchecked, definition_superseded},
 };
 use crate::{
+    book::integrity::BookIntegrity,
     filters::market_closed,
     http::{clob::PolymarketClobPublicClient, parse::rebuild_instrument_with_tick_size},
     providers::extract_condition_id,
@@ -131,9 +132,23 @@ impl TickRecovery {
             .into_iter()
             .filter_map(|(gamma, reported)| {
                 let id = gamma.id();
-                if definition_superseded(snapshot, &cache, id)
-                    || extract_condition_id(&id).is_ok_and(|id| terminal.contains(&id))
-                {
+                if extract_condition_id(&id).is_ok_and(|id| terminal.contains(&id)) {
+                    return None;
+                }
+
+                // A superseded row cannot start a check, but its tick still contradicts a
+                // pending proposal, so it invalidates the lookup rather than letting it apply.
+                if definition_superseded(snapshot, &cache, id) {
+                    let token = gamma.raw_symbol().inner();
+                    let proposed = gamma.price_increment().as_decimal();
+                    if reported
+                        && state
+                            .disagreements
+                            .get(&token)
+                            .is_some_and(|pending| pending.proposed != proposed)
+                    {
+                        state.disagreements.remove(&token);
+                    }
                     return None;
                 }
 
@@ -311,7 +326,7 @@ impl TickRecovery {
         self.ctx.subscriptions.reset_tick_book(
             id,
             token.as_str(),
-            proposed,
+            BookIntegrity::expect_tick(proposed, now),
             self.book_timeout,
             &self.tasks,
             integrity,

@@ -31,7 +31,6 @@ use nautilus_model::{
     orderbook::OrderBook,
 };
 use parking_lot::{Mutex, MutexGuard};
-use rust_decimal::Decimal;
 use ustr::Ustr;
 
 use super::instruments::{InstrumentUpdateState, TokenMeta};
@@ -108,14 +107,14 @@ impl DataSubscriptions {
         &self,
         id: InstrumentId,
         token: &str,
-        tick: Decimal,
+        expected: BookIntegrity,
         timeout: Duration,
         tasks: &TaskSpawner,
         mut integrity: MutexGuard<'_, AHashMap<InstrumentId, BookIntegrity>>,
     ) {
         self.order_books.remove(&id);
         if self.active_delta_subs.contains(&id) {
-            integrity.insert(id, BookIntegrity::expect_tick(tick));
+            integrity.insert(id, expected);
         } else {
             integrity.remove(&id);
         }

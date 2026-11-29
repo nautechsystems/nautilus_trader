@@ -27,7 +27,7 @@ pub(crate) struct BookIntegrity {
     published_timestamp: UnixNanos,
     withheld_hash: Option<String>,
     snapshot_verified: bool,
-    expected_tick: Option<Decimal>,
+    expected_tick: Option<(Decimal, UnixNanos)>,
 }
 
 impl BookIntegrity {
@@ -60,17 +60,21 @@ impl BookIntegrity {
         self.latest_timestamp = self.latest_timestamp.max(timestamp);
     }
 
-    pub(crate) fn expect_tick(tick: Decimal) -> Self {
+    /// Requires the next accepted snapshot to be on `tick`. A snapshot without a tick field
+    /// qualifies only when it is no older than `since`, the earliest time the new grid is known.
+    pub(crate) fn expect_tick(tick: Decimal, since: UnixNanos) -> Self {
         Self {
-            expected_tick: Some(tick),
+            expected_tick: Some((tick, since)),
             ..Self::default()
         }
     }
 
-    pub(crate) fn snapshot_tick_mismatch(&self, tick: Option<&str>) -> bool {
+    pub(crate) fn snapshot_tick_mismatch(&self, tick: Option<&str>, timestamp: UnixNanos) -> bool {
         self.expected_tick
-            .zip(tick)
-            .is_some_and(|(expected, reported)| reported.parse::<Decimal>() != Ok(expected))
+            .is_some_and(|(expected, since)| match tick {
+                Some(reported) => reported.parse::<Decimal>() != Ok(expected),
+                None => timestamp < since,
+            })
     }
 
     pub(crate) fn accept_snapshot(&mut self, verified: bool) {
