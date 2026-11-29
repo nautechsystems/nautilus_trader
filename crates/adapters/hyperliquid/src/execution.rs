@@ -513,9 +513,10 @@ impl HyperliquidExecutionClient {
         let requested_at = self.clock.get_time_ns();
         let instruments = self
             .http_client
-            .request_instruments()
+            .request_instruments_with_statuses()
             .await
-            .context("failed to request Hyperliquid instruments")?;
+            .context("failed to request Hyperliquid instruments")?
+            .instruments;
 
         if instruments.is_empty() {
             log::warn!(
@@ -982,9 +983,14 @@ impl ExecutionClient for HyperliquidExecutionClient {
     }
 
     fn stop(&mut self) -> anyhow::Result<()> {
-        self.instrument_subscription.take();
+        if self.instrument_subscription.take().is_some() {
+            // The subscription can miss instrument updates until the next bootstrap
+            self.instruments_pending
+                .borrow_mut()
+                .get_or_insert_default();
+        }
 
-        if self.core.is_stopped() {
+        if self.core.is_stopped() && self.core.is_disconnected() {
             return Ok(());
         }
 
@@ -5394,10 +5400,14 @@ mod tests {
     }
 
     #[rstest]
+    #[case::healthy(false, None)]
+    #[case::invalid_collateral(false, Some("failed to resolve perp collateral currency"))]
+    #[case::no_metadata(true, Some("no usable metadata"))]
     #[tokio::test]
     async fn test_bootstrap_merges_buffered_instruments(
         #[values(false, true)] empty_universe: bool,
-        #[values(false, true)] fail_initial: bool,
+        #[case] reject_metadata: bool,
+        #[case] initial_error: Option<&str>,
     ) {
         let meta: PerpMeta = load_test_data("http_meta_perp_sample.json");
         let buffered_meta: PerpMeta = serde_json::from_value(json!({"universe": [
@@ -5412,14 +5422,19 @@ mod tests {
             .iter()
             .map(|def| create_instrument_from_def(def, UnixNanos::from(123)).unwrap())
             .collect();
-        let failing = Arc::new(std::sync::atomic::AtomicBool::new(fail_initial));
+        let failing = Arc::new(std::sync::atomic::AtomicBool::new(initial_error.is_some()));
         let failing_request = failing.clone();
         let app = Router::new().route(
             "/info",
             post(move |Json(request): Json<Value>| {
                 let failing = failing_request.clone();
                 let meta = serde_json::to_value(&meta).unwrap();
+
                 async move {
+                    if reject_metadata && failing.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Json(Value::Null);
+                    }
+
                     Json(match request["type"].as_str().unwrap() {
                         "spotMeta" => json!({"universe": [], "tokens": []}),
                         "allPerpMetas" if failing.load(std::sync::atomic::Ordering::Relaxed) => {
@@ -5440,12 +5455,13 @@ mod tests {
         client
             .http_client
             .set_base_info_url(format!("http://{address}/info"));
+        client.subscribe_instruments();
         client.on_instrument(buffered[0].clone());
         client.on_instrument(buffered[1].clone());
         let refreshed =
             create_instrument_from_def(&buffered_defs[0], UnixNanos::from(456)).unwrap();
         client.on_instrument(refreshed.clone());
-        if fail_initial {
+        if let Some(reason) = initial_error {
             let error = client
                 .ensure_instruments_initialized_async()
                 .await
@@ -5454,11 +5470,18 @@ mod tests {
                 error.to_string(),
                 "failed to request Hyperliquid instruments"
             );
+            assert!(format!("{error:#}").contains(reason));
             assert_eq!(
                 client.instruments_pending.borrow().as_ref().unwrap().len(),
                 3
             );
             assert!(client.ws_client.instruments_cache().is_empty());
+
+            if reject_metadata {
+                client.stop().unwrap();
+                client.subscribe_instruments();
+            }
+
             failing.store(false, std::sync::atomic::Ordering::Relaxed);
         }
 
@@ -5613,8 +5636,8 @@ mod tests {
         client.subscribe_instruments();
         publish_instrument(topic, &instrument);
         assert_eq!(
-            client.http_client.get_asset_index(other.symbol.as_str()),
-            Some(other.asset_index),
+            client.instruments_pending.borrow().as_deref(),
+            Some(std::slice::from_ref(&instrument)),
         );
     }
 

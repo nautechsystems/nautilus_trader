@@ -2001,12 +2001,6 @@ async fn refresh_instruments(
         .await
         .context("failed to fetch Hyperliquid instruments")?;
 
-    // The standard perp fallback can supply definitions without full product coverage
-    anyhow::ensure!(
-        !snapshot.instruments.is_empty() || !snapshot.loaded.is_empty(),
-        "failed to fetch Hyperliquid instruments: no usable metadata"
-    );
-
     // emit statuses after definitions, so a subscriber never sees a status for an
     // instrument it has not received
     let refresh = reconcile_instruments(

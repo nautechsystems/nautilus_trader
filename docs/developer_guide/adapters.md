@@ -930,10 +930,11 @@ accepted definitions on the message bus. Use `get_instruments_pattern(venue)` fo
 Multi-venue clients filter updates using their configured routes. Capture the adapter caches or
 stream state in the handler so delivery can proceed while the client is busy. Subscribe before data
 bootstrap or seed local state from the shared cache when subscribing later. Keep the
-`InstrumentSubscription` guard on the adapter and drop it on teardown. Apply updates to private-stream,
-order-handling, and report-parsing lookups independently of strategy subscriptions. When recovery
-waits for registration, let a newer accepted definition satisfy the wait if it provides the
-required metadata.
+`InstrumentSubscription` guard on the adapter and drop it on teardown. If an execution client retains
+instrument definitions after dropping its update subscription, refresh or reconcile those definitions
+before reporting ready on restart. Apply updates to private-stream, order-handling, and report-parsing
+lookups independently of strategy subscriptions. When recovery waits for registration, let a newer
+accepted definition satisfy the wait if it provides the required metadata.
 
 **Reply to requests.** Apply a definition fetched for live use only if it passes the freshness
 checks above. Apply any accepted change before sending the correlated response. When the request

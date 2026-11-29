@@ -1846,6 +1846,11 @@ impl HyperliquidHttpClient {
             .collect();
         let instruments = self.convert_defs(defs);
 
+        // The standard perp fallback can supply instruments without full product coverage
+        if instruments.is_empty() && loaded.is_empty() {
+            return Err(Error::exchange("no usable metadata"));
+        }
+
         // Defs that fail conversion yield no instrument, so they get no status
         let statuses = instruments
             .iter()
