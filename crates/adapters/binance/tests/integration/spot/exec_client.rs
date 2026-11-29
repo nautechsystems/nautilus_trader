@@ -66,8 +66,8 @@ use nautilus_common::{
         ExecutionEvent, ExecutionReport, SystemEvent,
         execution::{
             BatchCancelOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
-            GenerateOrderStatusReportBuilder, ModifyOrder, QueryAccount, QueryOrder, SubmitOrder,
-            SubmitOrderList,
+            GenerateOrderStatusReportBuilder, GenerateOrderStatusReports, ModifyOrder,
+            QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
         },
         system::SocketState,
     },
@@ -109,6 +109,9 @@ use nautilus_model::{
 use nautilus_network::http::HttpClient;
 use rstest::rstest;
 use serde_json::json;
+
+use super::http::build_single_order_response;
+use crate::run_report_task;
 
 const SEED_CLIENT_ORDER_ID: &str = "completed-seed";
 const ORDER_RATE_LIMIT_CODE: i64 = -1015;
@@ -649,6 +652,7 @@ enum FillFixtureMode {
 struct FillFixtureState {
     mode: FillFixtureMode,
     captured_queries: Option<CapturedQueries>,
+    trade_time_micros: i64,
 }
 
 #[derive(Clone)]
@@ -712,9 +716,16 @@ fn create_exec_test_router_with_fill_fixture(
     captured_queries: Option<CapturedQueries>,
 ) -> Router {
     let order_query_received_for_order_route = order_query_received;
+    let trade_time_micros = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as i64
+        - 30_000_000;
+
     let state = FillFixtureState {
         mode,
         captured_queries,
+        trade_time_micros,
     };
 
     Router::new()
@@ -847,20 +858,38 @@ fn create_exec_test_router_with_fill_fixture(
                     .into_response()
                 },
             )
-            .get(move |headers: HeaderMap| {
-                let order_query_received = order_query_received_for_order_route.clone();
-                async move {
-                    if !has_auth_headers(&headers) {
-                        return unauthorized_response().into_response();
-                    }
+            .get(
+                move |State(state): State<FillFixtureState>,
+                      headers: HeaderMap,
+                      Query(query): Query<HashMap<String, String>>| {
+                    let order_query_received = order_query_received_for_order_route.clone();
 
-                    if let Some(received) = order_query_received {
-                        received.notify_one();
-                    }
+                    async move {
+                        if !has_auth_headers(&headers) {
+                            return unauthorized_response().into_response();
+                        }
 
-                    no_such_order_response().into_response()
-                }
-            })
+                        if let Some(received) = order_query_received {
+                            received.notify_one();
+                        }
+
+                        if matches!(state.mode, FillFixtureMode::StableWithOpenOrder)
+                            && query.get("orderId").map(String::as_str) == Some("12345")
+                        {
+                            let response = build_single_order_response(
+                                12345,
+                                "BTCUSDT",
+                                "venue-open-order",
+                                100_000_000_000,
+                                10_000_000,
+                            );
+                            return sbe_response(response).into_response();
+                        }
+
+                        no_such_order_response().into_response()
+                    }
+                },
+            )
             .delete(
                 |headers: HeaderMap, Query(params): Query<HashMap<String, String>>| async move {
                     if !has_auth_headers(&headers) {
@@ -1006,11 +1035,8 @@ async fn handle_account_trades(
             query,
         });
     }
-    let time_micros = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_micros() as i64
-        - 30_000_000;
+
+    let time_micros = state.trade_time_micros;
     let trades = match state.mode {
         FillFixtureMode::Empty => Vec::new(),
         FillFixtureMode::Invalid => {
@@ -3018,10 +3044,16 @@ async fn test_single_order_probe_rejects_excluded_instrument() {
         .build()
         .unwrap();
 
-    let result = client.generate_order_status_report(&cmd).await;
+    let inline = client.generate_order_status_report(&cmd).await;
+    let task = client.generate_order_status_report_task(&cmd).unwrap();
+    let worker = run_report_task(task).await;
 
     assert_eq!(
-        result.unwrap_err().to_string(),
+        inline.unwrap_err().to_string(),
+        "Cannot query Binance Spot order for excluded instrument BTCUSDT.BINANCE"
+    );
+    assert_eq!(
+        worker.unwrap_err().to_string(),
         "Cannot query Binance Spot order for excluded instrument BTCUSDT.BINANCE"
     );
 }
@@ -3523,6 +3555,61 @@ async fn test_generate_mass_status_rejects_overflowing_lookback() {
 
 #[rstest]
 #[tokio::test]
+async fn test_spot_order_report_tasks_match_inline() {
+    let (addr, _) =
+        start_exec_test_server_with_fill_fixture(FillFixtureMode::StableWithOpenOrder).await;
+    let (mut client, _rx, cache) = create_test_execution_client(format!("http://{addr}"));
+    add_test_account_to_cache(&cache, AccountId::from("BINANCE-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let single = GenerateOrderStatusReportBuilder::default()
+        .ts_init(UnixNanos::default())
+        .instrument_id(Some(test_instrument_id()))
+        .venue_order_id(Some(VenueOrderId::new("12345")))
+        .build()
+        .unwrap();
+    let inline = client
+        .generate_order_status_report(&single)
+        .await
+        .unwrap()
+        .unwrap();
+    let task = client.generate_order_status_report_task(&single).unwrap();
+    let mut worker = run_report_task(task).await.unwrap().unwrap();
+
+    assert_eq!(inline.venue_order_id, VenueOrderId::new("12345"));
+    worker.report_id = inline.report_id;
+    worker.ts_init = inline.ts_init;
+    assert_eq!(worker, inline);
+
+    let open = GenerateOrderStatusReports::new(
+        nautilus_core::UUID4::new(),
+        UnixNanos::default(),
+        true,
+        Some(test_instrument_id()),
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let inline = client.generate_order_status_reports(&open).await.unwrap();
+    let task = client.generate_order_status_reports_task(&open).unwrap();
+    let mut worker = run_report_task(task).await.unwrap();
+
+    assert_eq!(inline.len(), 1);
+    assert_eq!(inline[0].venue_order_id, VenueOrderId::new("12345"));
+
+    for (actual, expected) in worker.iter_mut().zip(&inline) {
+        actual.report_id = expected.report_id;
+        actual.ts_init = expected.ts_init;
+    }
+
+    assert_eq!(worker, inline);
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_generate_fill_reports_uses_supported_order_cursor_query() {
     let (addr, captured_queries) =
         start_exec_test_server_with_fill_fixture(FillFixtureMode::Paginated).await;
@@ -3548,7 +3635,9 @@ async fn test_generate_fill_reports_uses_supported_order_cursor_query() {
         None,
     );
 
-    let reports = client.generate_fill_reports(command).await.unwrap();
+    let reports = client.generate_fill_reports(command.clone()).await.unwrap();
+    let task = client.generate_fill_reports_task(&command).unwrap();
+    let mut worker = run_report_task(task).await.unwrap();
     let queries = captured_queries.lock();
 
     assert_eq!(reports.len(), 1_001);
@@ -3556,7 +3645,22 @@ async fn test_generate_fill_reports_uses_supported_order_cursor_query() {
     assert_eq!(reports[998].trade_id, TradeId::new("999"));
     assert_eq!(reports[999].trade_id, TradeId::new("1000"));
     assert_eq!(reports[1_000].trade_id, TradeId::new("1001"));
-    assert_eq!(queries.len(), 2);
+
+    for (actual, expected) in worker.iter_mut().zip(&reports) {
+        actual.report_id = expected.report_id;
+        actual.ts_init = expected.ts_init;
+    }
+
+    assert_eq!(worker, reports);
+    assert_eq!(queries.len(), 4);
+
+    for (inline, task) in queries[..2].iter().zip(&queries[2..]) {
+        assert_eq!(inline.query.get("orderId"), task.query.get("orderId"));
+        assert_eq!(inline.query.get("fromId"), task.query.get("fromId"));
+        assert_eq!(inline.query.get("startTime"), task.query.get("startTime"));
+        assert_eq!(inline.query.get("endTime"), task.query.get("endTime"));
+    }
+
     assert_eq!(
         queries[0].query.get("orderId").map(String::as_str),
         Some("12345")
@@ -3600,12 +3704,18 @@ async fn test_generate_fill_reports_rejects_reversed_time_range() {
         None,
     );
 
-    let error = client.generate_fill_reports(command).await.unwrap_err();
+    let inline = client
+        .generate_fill_reports(command.clone())
+        .await
+        .unwrap_err();
+    let task = client.generate_fill_reports_task(&command).unwrap();
+    let worker = run_report_task(task).await.unwrap_err();
 
     assert_eq!(
-        error.to_string(),
+        inline.to_string(),
         "fill report start time must not exceed end time"
     );
+    assert_eq!(worker.to_string(), inline.to_string());
     assert!(captured_queries.lock().is_empty());
 }
 

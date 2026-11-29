@@ -28,7 +28,7 @@ use std::{
 };
 
 use axum::{
-    Router,
+    Extension, Router,
     extract::{
         Query, Request, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -60,7 +60,10 @@ use nautilus_common::{
     clients::ExecutionClient,
     clock::VirtualClock,
     enums::LogLevel,
-    live::runner::{replace_system_event_sender, set_exec_event_sender},
+    live::{
+        get_runtime,
+        runner::{replace_system_event_sender, set_exec_event_sender},
+    },
     messages::{
         ExecutionEvent, SystemEvent,
         execution::{
@@ -72,7 +75,7 @@ use nautilus_common::{
     },
     testing::wait_until_async,
 };
-use nautilus_core::{DurationNanos, Params, UnixNanos};
+use nautilus_core::{DurationNanos, Params, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_execution::engine::ExecutionEngine;
 use nautilus_live::{
     ExecutionClientCore, SocketReconnectRegistry, SocketReconnectRequestOutcome,
@@ -108,6 +111,8 @@ use parking_lot::Mutex;
 use rstest::rstest;
 use rust_decimal_macros::dec;
 use serde_json::json;
+
+use crate::run_report_task;
 
 const SEED_CLIENT_ORDER_ID: &str = "completed-seed";
 
@@ -378,6 +383,12 @@ fn create_exec_test_router() -> Router {
 }
 
 fn create_exec_test_router_with_command_responses(state: CommandResponseState) -> Router {
+    let trade_time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        - 30_000;
+
     Router::new()
         .route("/fapi/v1/cooldown", post(handle_cooldown))
         .route("/fapi/v1/ping", get(|| async { json_response(&json!({})) }))
@@ -458,8 +469,14 @@ fn create_exec_test_router_with_command_responses(state: CommandResponseState) -
         )
         .route("/fapi/v1/allOrders", get(handle_all_orders_query))
         .route("/fapi/v1/allAlgoOrders", get(handle_all_algo_orders_query))
-        .route("/fapi/v1/userTrades", get(handle_user_trades_query))
-        .route("/dapi/v1/userTrades", get(handle_user_trades_query))
+        .route(
+            "/fapi/v1/userTrades",
+            get(handle_user_trades_query).layer(Extension(trade_time)),
+        )
+        .route(
+            "/dapi/v1/userTrades",
+            get(handle_user_trades_query).layer(Extension(trade_time)),
+        )
         .route("/ws", get(handle_ws))
         .route("/ws/{listen_key}", get(handle_ws))
         .route("/ws-fapi/v1", get(handle_ws_trading))
@@ -972,6 +989,7 @@ async fn handle_all_orders_query(
 async fn handle_user_trades_query(
     State(state): State<CommandResponseState>,
     headers: HeaderMap,
+    Extension(trade_time): Extension<i64>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     if !has_auth_headers(&headers) {
@@ -980,13 +998,7 @@ async fn handle_user_trades_query(
     let from_id = query
         .get("fromId")
         .and_then(|value| value.parse::<i64>().ok());
-    let trade_time = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64
-        - 30_000;
     record_query(&state, "userTrades", query);
-
     match state.report_fixture_mode {
         ReportFixtureMode::Completed
         | ReportFixtureMode::CompletedAlgo
@@ -6597,7 +6609,9 @@ async fn test_position_reconciliation_rejects_unresolved_instrument_before_query
 
 #[rstest]
 #[tokio::test]
-async fn test_historical_algo_report_bypasses_regular_order_id_collision() {
+async fn test_historical_algo_report_bypasses_regular_order_id_collision(
+    #[values(false, true)] task_path: bool,
+) {
     let (addr, captured_queries) = start_exec_test_server_with_query_capture_and_responses(
         CommandResponses::default(),
         ReportFixtureMode::Populated,
@@ -6623,11 +6637,14 @@ async fn test_historical_algo_report_bypasses_regular_order_id_collision() {
         None,
     );
 
-    let result = client
-        .generate_order_status_report(&report)
-        .await
-        .unwrap()
-        .unwrap();
+    let result = if task_path {
+        let task = client.generate_order_status_report_task(&report).unwrap();
+        run_report_task(task).await
+    } else {
+        client.generate_order_status_report(&report).await
+    }
+    .unwrap()
+    .unwrap();
 
     assert_eq!(result.venue_order_id, VenueOrderId::from("22542179"));
     assert_eq!(result.order_status, OrderStatus::Filled);
@@ -7349,10 +7366,11 @@ async fn test_report_generation_uses_binance_symbol_for_futures_symbol() {
         None,
     );
 
-    client
-        .generate_order_status_reports(&all_orders)
-        .await
+    let task = client
+        .generate_order_status_reports_task(&all_orders)
         .unwrap();
+    let reports = run_report_task(task).await.unwrap();
+    assert_eq!(reports, Vec::new());
     assert_query_symbol(&wait_for_query(&captured_queries, "allOrders").await.query);
 
     let fills = GenerateFillReports::new(
@@ -7912,6 +7930,14 @@ async fn test_generate_open_order_reports_restores_close_position_quantities() {
     cmd.log_receipt_level = LogLevel::Off;
     logger.take_records();
     let reports = client.generate_order_status_reports(&cmd).await.unwrap();
+    let task = client.generate_order_status_reports_task(&cmd).unwrap();
+    let mut worker = run_report_task(task).await.unwrap();
+    for (actual, expected) in worker.iter_mut().zip(&reports) {
+        actual.report_id = expected.report_id;
+        actual.ts_init = expected.ts_init;
+    }
+
+    assert_eq!(worker, reports);
     let receipt_logs: Vec<_> = logger
         .take_records()
         .into_iter()
@@ -8067,30 +8093,46 @@ async fn test_generate_fill_reports_filters_venue_order_id(
             .unwrap()
             .as_nanos() as u64,
     );
-    let reports = client
-        .generate_fill_reports(GenerateFillReports::new(
-            nautilus_core::UUID4::new(),
-            now,
-            Some(instrument_id),
-            Some(VenueOrderId::from("8886775")),
-            bounded.then(|| now.saturating_sub(DurationNanos::from_secs(60))),
-            bounded.then_some(now),
-            None,
-            None,
-        ))
-        .await
-        .unwrap();
+
+    let command = GenerateFillReports::new(
+        nautilus_core::UUID4::new(),
+        now,
+        Some(instrument_id),
+        Some(VenueOrderId::from("8886775")),
+        bounded.then(|| now.saturating_sub(DurationNanos::from_secs(60))),
+        bounded.then_some(now),
+        None,
+        None,
+    );
+
+    let reports = client.generate_fill_reports(command.clone()).await.unwrap();
+    let task = client.generate_fill_reports_task(&command).unwrap();
+    let mut worker = run_report_task(task).await.unwrap();
     let queries = captured_queries.lock();
 
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].venue_order_id, VenueOrderId::from("8886775"));
     assert_eq!(reports[0].trade_id, TradeId::from("12345679"));
-    assert_eq!(queries.len(), 1);
-    assert_eq!(queries[0].path, "userTrades");
-    assert_eq!(
-        queries[0].query.get("orderId").map(String::as_str),
-        Some("8886775")
-    );
+
+    for (actual, expected) in worker.iter_mut().zip(&reports) {
+        actual.report_id = expected.report_id;
+        actual.ts_init = expected.ts_init;
+    }
+
+    assert_eq!(worker, reports);
+    assert_eq!(queries.len(), 2);
+
+    for query in queries.iter() {
+        assert_eq!(query.path, "userTrades");
+        assert_eq!(
+            query.query.get("orderId").map(String::as_str),
+            Some("8886775")
+        );
+    }
+
+    for key in ["symbol", "startTime", "endTime", "fromId"] {
+        assert_eq!(queries[0].query.get(key), queries[1].query.get(key));
+    }
 }
 
 #[rstest]
@@ -8797,6 +8839,153 @@ async fn test_startup_reconciliation_preserves_both_hedge_legs(
 
 #[rstest]
 #[tokio::test]
+async fn test_position_report_task_uses_instrument_update_during_collection() {
+    let request_started = Arc::new(tokio::sync::Notify::new());
+    let release_response = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::clone(&request_started);
+    let release = Arc::clone(&release_response);
+
+    let router = create_exec_test_router_with_command_responses(CommandResponseState {
+        responses: CommandResponses::default(),
+        request_count: Arc::new(AtomicUsize::new(0)),
+        captured_queries: None,
+        captured_ws_trading_messages: None,
+        report_fixture_mode: ReportFixtureMode::HedgePositions,
+        hedge_mode: false,
+    })
+    .layer(middleware::from_fn(move |request: Request, next: Next| {
+        let started = Arc::clone(&started);
+        let release = Arc::clone(&release);
+
+        async move {
+            if request.uri().path().ends_with("/positionRisk") {
+                started.notify_one();
+                release.notified().await;
+            }
+
+            next.run(request).await
+        }
+    }));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let (mut client, _rx, cache) =
+        create_test_execution_client(format!("http://{addr}"), format!("ws://{addr}/ws"));
+    add_test_account_to_cache(&cache, AccountId::from("BINANCE-001"));
+    add_test_instrument_to_cache(&cache);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let instrument_id = test_instrument_id();
+
+    let command = GeneratePositionStatusReports::new(
+        nautilus_core::UUID4::new(),
+        UnixNanos::default(),
+        Some(instrument_id),
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let task = client
+        .generate_position_status_reports_task(&command)
+        .unwrap();
+
+    let collection = get_runtime().spawn(task.collection);
+
+    tokio::time::timeout(Duration::from_secs(5), request_started.notified())
+        .await
+        .unwrap();
+
+    let InstrumentAny::CryptoPerpetual(mut instrument) =
+        cache.borrow().instrument(&instrument_id).unwrap().clone()
+    else {
+        panic!("Expected a Binance perpetual instrument");
+    };
+
+    instrument.size_precision = 5;
+    instrument.size_increment = Quantity::from("0.00001");
+    instrument.ts_init = get_atomic_clock_realtime().get_time_ns();
+    client.on_instrument(InstrumentAny::CryptoPerpetual(instrument));
+    release_response.notify_one();
+    collection.await.unwrap();
+    let reports = (task.finish)().unwrap();
+
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports[0].quantity, Quantity::from("0.00500"));
+    assert_eq!(reports[0].quantity.precision, 5);
+    assert_eq!(reports[1].quantity, Quantity::from("0.00200"));
+    assert_eq!(reports[1].quantity.precision, 5);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_position_report_task_matches_inline_and_checks_cache_at_finish() {
+    let (addr, _) = start_exec_test_server_with_query_capture_and_responses(
+        CommandResponses::default(),
+        ReportFixtureMode::HedgePositions,
+    )
+    .await;
+    let (mut client, _rx, cache) =
+        create_test_execution_client(format!("http://{addr}"), format!("ws://{addr}/ws"));
+    add_test_account_to_cache(&cache, AccountId::from("BINANCE-001"));
+    add_test_instrument_to_cache(&cache);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let command = GeneratePositionStatusReports::new(
+        nautilus_core::UUID4::new(),
+        UnixNanos::default(),
+        Some(test_instrument_id()),
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let inline = client
+        .generate_position_status_reports(&command)
+        .await
+        .unwrap();
+    let task = client
+        .generate_position_status_reports_task(&command)
+        .unwrap();
+    let mut worker = run_report_task(task).await.unwrap();
+    assert_eq!(inline.len(), 2);
+
+    for (actual, expected) in worker.iter_mut().zip(&inline) {
+        assert_eq!(actual.ts_last, actual.ts_init);
+        actual.report_id = expected.report_id;
+        actual.ts_init = expected.ts_init;
+        actual.ts_last = expected.ts_last;
+    }
+
+    assert_eq!(worker, inline);
+
+    let task = client
+        .generate_position_status_reports_task(&command)
+        .unwrap();
+
+    get_runtime().spawn(task.collection).await.unwrap();
+    add_legacy_hedge_position_to_cache(&cache);
+    let worker = (task.finish)().unwrap_err();
+    let inline = client
+        .generate_position_status_reports(&command)
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        worker.to_string(),
+        "Failed to process 1 Binance Futures position reports"
+    );
+    assert_eq!(worker.to_string(), inline.to_string());
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_position_report_failures_warn_with_count_and_mass_status_counts_hedge_legs() {
     let logger = install_position_log_capture();
     let (addr, _captured_queries) = start_exec_test_server_with_query_capture_and_responses(
@@ -8864,6 +9053,32 @@ async fn test_position_report_failures_warn_with_count_and_mass_status_counts_he
         message
             == "Failed to create Futures position report for symbol=BTCUSDT: position_side LONG conflicts with negative position_amt"
     }));
+
+    let command = GeneratePositionStatusReports::new(
+        nautilus_core::UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let task = client
+        .generate_position_status_reports_task(&command)
+        .unwrap();
+    let worker = run_report_task(task).await.unwrap_err();
+    let worker_records = logger.take_records();
+    let mut worker_warnings: Vec<_> = worker_records
+        .iter()
+        .filter(|(level, message)| *level == Level::Warn && message.contains("Futures position"))
+        .collect();
+    let mut inline_warnings = position_warnings;
+    worker_warnings.sort_unstable();
+    inline_warnings.sort_unstable();
+
+    assert_eq!(worker.to_string(), error.to_string());
+    assert_eq!(worker_warnings, inline_warnings);
 
     let ts_init = UnixNanos::default();
     let mut mass_status = ExecutionMassStatus::new(

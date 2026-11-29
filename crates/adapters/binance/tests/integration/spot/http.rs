@@ -246,7 +246,7 @@ fn build_klines_response(klines: &[(i64, i64, i64, i64, i64, i64, i64)]) -> Vec<
     buf
 }
 
-fn build_single_order_response(
+pub(super) fn build_single_order_response(
     order_id: i64,
     symbol: &str,
     client_order_id: &str,

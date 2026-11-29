@@ -359,6 +359,7 @@ Released on TBD (UTC).
 - Optimized duplicate-fill and price-restatement lookups in carried position history (#5551), thanks @Milchstrassse
 - Optimized Feather schema metadata serialization to avoid redundant allocations (#5658), thanks @imbolc
 - Optimized Binance Spot and Futures WebSocket JSON market data decoding to reduce allocations
+- Optimized worker collection of Binance Spot and Futures order and fill reports and Futures position reports (#5216)
 - Optimized OKX public WebSocket decoding for quotes, trades, and index prices
 - Optimized memory used by pending Polymarket subscription changes (#5657), thanks @imbolc
 - Upgraded Rust (MSRV) to 1.100.0
