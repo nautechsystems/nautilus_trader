@@ -319,6 +319,8 @@ impl OrderTracker {
 
 #[derive(Clone, Copy)]
 pub(super) struct SpreadFillContext<'a> {
+    pub(super) order_id: i32,
+    pub(super) venue_order_id: VenueOrderId,
     pub(super) client_order_id: ClientOrderId,
     pub(super) spread_instrument_id: InstrumentId,
     pub(super) commission: f64,
