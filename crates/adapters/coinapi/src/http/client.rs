@@ -33,7 +33,8 @@ use nautilus_network::{
     backoff::ExponentialBackoff,
     dst::time,
     http::{
-        HttpClient, HttpRedirectPolicy, HttpResponse, RETRY_AFTER, StatusCode, parse_retry_after,
+        HttpClient, HttpRedirectPolicy, HttpResponse, RETRY_AFTER, StatusCode,
+        create_standard_nautilus_headers, parse_retry_after,
     },
     retry::{RetryConfig, RetryError, RetryManager},
 };
@@ -944,12 +945,15 @@ fn build_client(
     config: &CoinApiHttpConfig,
     accept: &str,
 ) -> Result<HttpClient, Error> {
+    let mut headers: HashMap<_, _> = create_standard_nautilus_headers().into_iter().collect();
+    headers.extend([
+        ("X-CoinAPI-Key".into(), api_key.expose_secret().to_owned()),
+        ("X-Referrer".into(), COINAPI_NAUTILUS_REFERRER.into()),
+        ("Accept".into(), accept.to_owned()),
+    ]);
+
     HttpClient::builder()
-        .headers(HashMap::from([
-            ("X-CoinAPI-Key".into(), api_key.expose_secret().to_owned()),
-            ("X-Referrer".into(), COINAPI_NAUTILUS_REFERRER.into()),
-            ("Accept".into(), accept.to_owned()),
-        ]))
+        .headers(headers)
         .redirect_policy(HttpRedirectPolicy::Reject)
         .use_system_proxy(false)
         .maybe_proxy_url(
@@ -1024,6 +1028,7 @@ mod tests {
         serve,
     };
     use nautilus_common::testing::wait_until_async;
+    use nautilus_core::consts::NAUTILUS_USER_AGENT;
     use parking_lot::Mutex;
     use rstest::rstest;
     use tempfile::TempDir;
@@ -1121,6 +1126,7 @@ mod tests {
                 ("x-coinapi-key", "test-api-key"),
                 ("x-referrer", "nautilus"),
                 ("accept", "application/xml"),
+                ("user-agent", NAUTILUS_USER_AGENT),
             ] {
                 let values: Vec<_> = request
                     .lines()

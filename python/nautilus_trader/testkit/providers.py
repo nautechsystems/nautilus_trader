@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING
 from typing import Any
 
 from nautilus_trader import __version__
+from nautilus_trader.core import NAUTILUS_USER_AGENT
 from nautilus_trader.model import AggressorSide
 from nautilus_trader.model import Bar
 from nautilus_trader.model import BarType
@@ -126,7 +127,9 @@ def _read_test_data(path: str, branch: str | None = None) -> bytes:
 
 def _download_test_data(path: str, branch: str) -> bytes:
     url = _GITHUB_RAW_URL.format(branch=branch, path=path)
-    with urllib.request.urlopen(url) as response:  # noqa: S310  # Fixed https scheme
+    headers = {"User-Agent": NAUTILUS_USER_AGENT}
+    request = urllib.request.Request(url, headers=headers)  # noqa: S310  # Fixed https scheme
+    with urllib.request.urlopen(request) as response:  # noqa: S310
         return response.read()
 
 

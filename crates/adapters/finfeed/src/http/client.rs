@@ -30,7 +30,10 @@ use nautilus_network::{
     ConnectionUrl,
     backoff::ExponentialBackoff,
     dst::time,
-    http::{HttpClient, HttpRedirectPolicy, RETRY_AFTER, StatusCode, parse_retry_after},
+    http::{
+        HttpClient, HttpRedirectPolicy, RETRY_AFTER, StatusCode, create_standard_nautilus_headers,
+        parse_retry_after,
+    },
     retry::{RetryConfig, RetryError, RetryManager},
 };
 use parking_lot::Mutex;
@@ -189,6 +192,7 @@ impl FinFeedHttpClient {
         })?;
 
         let client = HttpClient::builder()
+            .headers(create_standard_nautilus_headers().into_iter().collect())
             .timeout_secs(config.timeout_secs)
             .redact_url(true)
             .redirect_policy(HttpRedirectPolicy::Reject)

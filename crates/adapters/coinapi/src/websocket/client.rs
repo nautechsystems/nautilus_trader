@@ -36,6 +36,7 @@ use nautilus_core::string::secret::SecretString;
 use nautilus_live::book::snapshot::SnapshotGate;
 use nautilus_network::{
     Message, RECONNECTED, dst,
+    http::create_standard_nautilus_headers,
     websocket::{
         AuthTracker, MessageHandler, SubscriptionState, TransportBackend, WebSocketClient,
         WebSocketConfig, proxy::ProxyTarget, split_topic,
@@ -371,15 +372,18 @@ impl CoinApiWebSocketClient {
     }
 
     async fn connect(&self) -> Result<Connection, Error> {
+        let mut headers = create_standard_nautilus_headers();
+        headers.extend([
+            (
+                "X-CoinAPI-Key".into(),
+                self.api_key.expose_secret().to_owned(),
+            ),
+            ("X-Referrer".into(), COINAPI_NAUTILUS_REFERRER.into()),
+        ]);
+
         let config = WebSocketConfig::builder()
             .url(self.config.url.clone())
-            .headers(vec![
-                (
-                    "X-CoinAPI-Key".into(),
-                    self.api_key.expose_secret().to_owned(),
-                ),
-                ("X-Referrer".into(), COINAPI_NAUTILUS_REFERRER.into()),
-            ])
+            .headers(headers)
             .idle_timeout_ms(IDLE_TIMEOUT_MS)
             .reconnect_delay_initial_ms(RECONNECT_DELAY_INITIAL_MS)
             .reconnect_delay_max_ms(RECONNECT_DELAY_MAX_MS)

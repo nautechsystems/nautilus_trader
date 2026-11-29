@@ -29,7 +29,7 @@ use anyhow::Context;
 use aws_lc_rs::digest;
 use nautilus_core::hex;
 use nautilus_network::{
-    http::{HttpClient, HttpResponseStream},
+    http::{HttpClient, HttpResponseStream, create_standard_nautilus_headers},
     retry::{RetryConfig, RetryManager},
 };
 use parking_lot::Mutex;
@@ -272,7 +272,9 @@ fn download_file(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let client = HttpClient::builder().build()?;
+    let client = HttpClient::builder()
+        .headers(create_standard_nautilus_headers().into_iter().collect())
+        .build()?;
     let timeout = Duration::from_secs(timeout_secs);
 
     let cfg = retry_config.unwrap_or(RetryConfig {
@@ -572,7 +574,13 @@ mod tests {
         },
     };
 
-    use axum::{Router, http::StatusCode, routing::get, serve};
+    use axum::{
+        Router,
+        http::{HeaderMap, StatusCode},
+        routing::get,
+        serve,
+    };
+    use nautilus_core::consts::NAUTILUS_USER_AGENT;
     use rstest::*;
     use serde_json::{json, to_writer};
     use tempfile::TempDir;
@@ -1021,7 +1029,8 @@ mod tests {
 
         let app = Router::new().route(
             "/testfile.txt",
-            get(move || {
+            get(move |headers: HeaderMap| {
+                assert_eq!(headers["user-agent"], NAUTILUS_USER_AGENT);
                 let c = counter_clone.clone();
                 async move {
                     c.fetch_add(1, Ordering::SeqCst);

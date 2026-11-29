@@ -26,7 +26,9 @@ use std::{
 
 use jiff::{Timestamp, fmt::rfc2822::DateTimePrinter};
 use nautilus_common::{clients::DataClient, live::dst::task::JoinError};
-use nautilus_core::{UnixNanos, string::secret::SecretString, time::wall_clock_now};
+use nautilus_core::{
+    UnixNanos, consts::NAUTILUS_USER_AGENT, string::secret::SecretString, time::wall_clock_now,
+};
 use nautilus_finfeed::{
     common::symbol::to_instrument_id,
     config::FinFeedDataClientConfig,
@@ -101,6 +103,7 @@ pub(super) fn assert_request(request: &str, target: &str, config: &FinFeedHttpCo
             "accept: application/json",
             "authorization: test-api-key",
             &host,
+            &format!("user-agent: {NAUTILUS_USER_AGENT}"),
             "x-referrer: nautilus"
         ]
     );
@@ -108,7 +111,7 @@ pub(super) fn assert_request(request: &str, target: &str, config: &FinFeedHttpCo
     assert_eq!(
         request,
         format!(
-            "GET {target} HTTP/1.1\r\naccept: application/json\r\naccept-encoding: gzip\r\nauthorization: test-api-key\r\n{host}\r\nx-referrer: nautilus\r\n\r\n"
+            "GET {target} HTTP/1.1\r\naccept: application/json\r\naccept-encoding: gzip\r\nauthorization: test-api-key\r\n{host}\r\nuser-agent: {NAUTILUS_USER_AGENT}\r\nx-referrer: nautilus\r\n\r\n"
         )
     );
 }

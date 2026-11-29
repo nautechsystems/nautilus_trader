@@ -28,8 +28,14 @@ use arrow::{
     datatypes::{Metadata, Schema},
     record_batch::RecordBatch,
 };
+#[cfg(feature = "cloud")]
+use nautilus_core::consts::NAUTILUS_USER_AGENT;
 use nautilus_serialization::arrow::{
     KEY_IDENTIFIER, KEY_PRICE_PRECISION, KEY_SIZE_PRECISION, U64ColumnRef,
+};
+#[cfg(feature = "cloud")]
+use object_store::{
+    ClientConfigKey, aws::AmazonS3ConfigKey, azure::AzureConfigKey, gcp::GoogleConfigKey,
 };
 use object_store::{
     ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, buffered::BufReader,
@@ -897,15 +903,20 @@ fn create_s3_store(
     let (url, path) = parse_url_and_path(uri)?;
     let bucket = extract_host(&url, "Invalid S3 URI: missing bucket")?;
 
-    let mut builder = object_store::aws::AmazonS3Builder::new().with_bucket_name(&bucket);
+    let mut builder = object_store::aws::AmazonS3Builder::new()
+        .with_bucket_name(&bucket)
+        .with_config(
+            AmazonS3ConfigKey::Client(ClientConfigKey::UserAgent),
+            NAUTILUS_USER_AGENT,
+        );
 
     // Apply storage options if provided
     if let Some(options) = storage_options {
         for (key, value) in options {
             // The `object_store` parser lacks the legacy fsspec `key` and `secret` names
             let config_key = match key.as_str() {
-                "key" => object_store::aws::AmazonS3ConfigKey::AccessKeyId,
-                "secret" => object_store::aws::AmazonS3ConfigKey::SecretAccessKey,
+                "key" => AmazonS3ConfigKey::AccessKeyId,
+                "secret" => AmazonS3ConfigKey::SecretAccessKey,
                 _ => key.parse()?,
             };
             builder = builder.with_config(config_key, value);
@@ -925,13 +936,17 @@ fn create_gcs_store(
     let (url, path) = parse_url_and_path(uri)?;
     let bucket = extract_host(&url, "Invalid GCS URI: missing bucket")?;
 
-    let mut builder = object_store::gcp::GoogleCloudStorageBuilder::new().with_bucket_name(&bucket);
+    let mut builder = object_store::gcp::GoogleCloudStorageBuilder::new()
+        .with_bucket_name(&bucket)
+        .with_config(
+            GoogleConfigKey::Client(ClientConfigKey::UserAgent),
+            NAUTILUS_USER_AGENT,
+        );
 
     // Apply storage options if provided
     if let Some(options) = storage_options {
         for (key, value) in options {
-            builder =
-                builder.with_config(key.parse::<object_store::gcp::GoogleConfigKey>()?, value);
+            builder = builder.with_config(key.parse::<GoogleConfigKey>()?, value);
         }
     }
 
@@ -948,8 +963,12 @@ fn create_azure_store(
     let (url, path) = parse_url_and_path(uri)?;
     let container = extract_host(&url, "Invalid Azure URI: missing container")?;
 
-    let mut builder =
-        object_store::azure::MicrosoftAzureBuilder::new().with_container_name(container);
+    let mut builder = object_store::azure::MicrosoftAzureBuilder::new()
+        .with_container_name(container)
+        .with_config(
+            AzureConfigKey::Client(ClientConfigKey::UserAgent),
+            NAUTILUS_USER_AGENT,
+        );
 
     // Apply storage options if provided
     if let Some(options) = storage_options {
@@ -984,7 +1003,11 @@ fn create_abfs_store(
 
     let mut builder = object_store::azure::MicrosoftAzureBuilder::new()
         .with_account(account)
-        .with_container_name(container);
+        .with_container_name(container)
+        .with_config(
+            AzureConfigKey::Client(ClientConfigKey::UserAgent),
+            NAUTILUS_USER_AGENT,
+        );
 
     // Apply storage options if provided (same as Azure store)
     if let Some(options) = storage_options {
@@ -1002,7 +1025,7 @@ fn apply_azure_storage_options(
     options: AHashMap<String, String>,
 ) -> anyhow::Result<object_store::azure::MicrosoftAzureBuilder> {
     for (key, value) in options {
-        builder = builder.with_config(key.parse::<object_store::azure::AzureConfigKey>()?, value);
+        builder = builder.with_config(key.parse::<AzureConfigKey>()?, value);
     }
 
     Ok(builder)
@@ -1020,12 +1043,14 @@ fn create_http_store(
         .trim_end_matches('/')
         .to_string();
 
-    let mut builder = object_store::http::HttpBuilder::new().with_url(base_url);
+    let mut builder = object_store::http::HttpBuilder::new()
+        .with_url(base_url)
+        .with_config(ClientConfigKey::UserAgent, NAUTILUS_USER_AGENT);
 
     // Apply storage options if provided
     if let Some(options) = storage_options {
         for (key, value) in options {
-            builder = builder.with_config(key.parse::<object_store::ClientConfigKey>()?, value);
+            builder = builder.with_config(key.parse::<ClientConfigKey>()?, value);
         }
     }
 
@@ -1909,19 +1934,24 @@ mod tests {
             head.contains("authorization: AWS4-HMAC-SHA256 Credential=TESTKEYID/"),
             "{head}"
         );
+        assert!(head.contains(&format!("\r\nuser-agent: {NAUTILUS_USER_AGENT}\r\n")));
     }
 
+    #[rstest]
+    #[case::default(None, NAUTILUS_USER_AGENT)]
+    #[case::caller_override(Some("nautilus-catalog-test"), "nautilus-catalog-test")]
     #[tokio::test]
     #[cfg(feature = "cloud")]
-    async fn test_create_object_store_http_applies_client_option() {
+    async fn test_create_object_store_http_user_agent(
+        #[case] user_agent: Option<&str>,
+        #[case] expected: &str,
+    ) {
         let (endpoint, server) = capture_request_head();
-        let options = AHashMap::from([
-            ("allow_http".to_string(), "true".to_string()),
-            (
-                "user_agent".to_string(),
-                "nautilus-catalog-test".to_string(),
-            ),
-        ]);
+        let mut options = AHashMap::from([("allow_http".to_string(), "true".to_string())]);
+        if let Some(user_agent) = user_agent {
+            options.insert("user_agent".to_string(), user_agent.to_string());
+        }
+
         let (store, base_path, _) =
             create_object_store_from_path(&format!("{endpoint}/path"), Some(options)).unwrap();
 
@@ -1936,14 +1966,43 @@ mod tests {
         let head = server.join().unwrap();
         assert_eq!(head.lines().next(), Some("HEAD /path/probe HTTP/1.1"));
         assert!(
-            head.contains("user-agent: nautilus-catalog-test\r\n"),
+            head.contains(&format!("\r\nuser-agent: {expected}\r\n")),
             "{head}"
         );
     }
 
     #[tokio::test]
     #[cfg(feature = "cloud")]
-    async fn test_create_object_store_azure_sends_sas_token_signature_encoded_once() {
+    async fn test_create_object_store_gcs_user_agent() {
+        let (endpoint, server) = capture_request_head();
+        let options = AHashMap::from([
+            ("base_url".to_string(), endpoint),
+            ("bearer_token".to_string(), "test-token".to_string()),
+        ]);
+        let (store, base_path, _) =
+            create_object_store_from_path("gs://bucket/path", Some(options)).unwrap();
+
+        let result = store
+            .head(&ObjectPath::from(format!("{base_path}/probe")))
+            .await;
+
+        assert!(matches!(result, Err(object_store::Error::NotFound { .. })));
+        let head = server.join().unwrap();
+        assert_eq!(
+            head.lines().next(),
+            Some("HEAD /bucket/path%2Fprobe HTTP/1.1")
+        );
+        assert!(head.contains(&format!("\r\nuser-agent: {NAUTILUS_USER_AGENT}\r\n")));
+    }
+
+    #[rstest]
+    #[case::az("az://container/path")]
+    #[case::abfs("abfs://container@account.dfs.core.windows.net/path")]
+    #[tokio::test]
+    #[cfg(feature = "cloud")]
+    async fn test_create_object_store_azure_sends_sas_token_signature_encoded_once(
+        #[case] uri: &str,
+    ) {
         let (endpoint, server) = capture_request_head();
         let options = AHashMap::from([
             ("account_name".to_string(), "account".to_string()),
@@ -1954,8 +2013,7 @@ mod tests {
                 "sv=2022-11-02&se=2030-01-01T00:00:00Z&sig=abc%2Bdef%3D".to_string(),
             ),
         ]);
-        let (store, base_path, _) =
-            create_object_store_from_path("az://container/path", Some(options)).unwrap();
+        let (store, base_path, _) = create_object_store_from_path(uri, Some(options)).unwrap();
 
         let result = store
             .head(&ObjectPath::from(format!("{base_path}/probe")))
@@ -1973,6 +2031,7 @@ mod tests {
                  &sig=abc%2Bdef%3D HTTP/1.1"
             )
         );
+        assert!(head.contains(&format!("\r\nuser-agent: {NAUTILUS_USER_AGENT}\r\n")));
     }
 
     #[rstest]

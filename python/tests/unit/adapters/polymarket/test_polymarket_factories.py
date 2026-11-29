@@ -17,8 +17,10 @@ Test polymarket factories behavior.
 """
 
 import base64
+import io
 from decimal import Decimal
 from types import ModuleType
+from urllib.request import Request
 
 import pytest
 from unit.adapters.example_modules import capture_data_tester_main
@@ -33,6 +35,7 @@ from nautilus_trader.adapters.polymarket import PolymarketInstrumentProviderConf
 from nautilus_trader.adapters.polymarket import PolymarketPositionClient
 from nautilus_trader.adapters.polymarket import PolymarketSignatureType
 from nautilus_trader.common import Environment
+from nautilus_trader.core import NAUTILUS_USER_AGENT
 from nautilus_trader.live import LiveNode
 from nautilus_trader.live import LiveRiskEngineConfig
 from nautilus_trader.model import InstrumentId
@@ -220,6 +223,28 @@ def test_polymarket_updown_smoke_tester_defaults_to_dry_run(
     assert exec_kwargs["close_positions_qty_precision"] == 2
     assert exec_kwargs["close_positions_time_in_force"] == TimeInForce.IOC
     assert captured["run_called"] is True
+
+
+def test_polymarket_updown_smoke_tester_sends_user_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Test the Gamma lookup sends the versioned User-Agent.
+    """
+
+    def fake_urlopen(request: Request, *, timeout: int) -> io.BytesIO:
+        assert request.full_url == "https://gamma.example/events?slug=btc-updown"
+        assert request.get_header("User-agent") == NAUTILUS_USER_AGENT
+        assert timeout == 5
+        return io.BytesIO(b'[{"slug": "btc-updown"}]')
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+
+    events = polymarket_updown_smoke_tester.request_gamma_events_by_slug(
+        "https://gamma.example",
+        "btc-updown",
+        5,
+    )
+
+    assert events == [{"slug": "btc-updown"}]
 
 
 def test_polymarket_updown_smoke_tester_builds_aligned_slugs() -> None:

@@ -43,6 +43,7 @@ from nautilus_trader.adapters.polymarket import PolymarketInstrumentProviderConf
 from nautilus_trader.adapters.polymarket import PolymarketSignatureType
 from nautilus_trader.adapters.polymarket import PolymarketUpDownEventSlugConfig
 from nautilus_trader.common import Environment
+from nautilus_trader.core import NAUTILUS_USER_AGENT
 from nautilus_trader.live import LiveNode
 from nautilus_trader.model import ClientId
 from nautilus_trader.model import InstrumentId
@@ -244,7 +245,7 @@ def request_gamma_events_by_slug(
 
     query = urllib.parse.urlencode({"slug": slug})
     url = f"{base_url_gamma.rstrip('/')}/events?{query}"
-    request = urllib.request.Request(url, headers={"User-Agent": "nautilus-trader"})  # noqa: S310
+    request = urllib.request.Request(url, headers={"User-Agent": NAUTILUS_USER_AGENT})  # noqa: S310
 
     try:
         with urllib.request.urlopen(request, timeout=timeout_secs) as response:  # noqa: S310

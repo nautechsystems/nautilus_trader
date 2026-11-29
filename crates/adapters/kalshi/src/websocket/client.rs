@@ -28,8 +28,9 @@ use std::{
 use nautilus_common::live::dst::time;
 use nautilus_core::{string::secret::SecretString, time::get_atomic_clock_realtime};
 use nautilus_live::task::TaskGroup;
-use nautilus_network::websocket::{
-    AuthTracker, MessageHandler, SubscriptionState, WebSocketClient, WebSocketConfig,
+use nautilus_network::{
+    http::create_standard_nautilus_headers,
+    websocket::{AuthTracker, MessageHandler, SubscriptionState, WebSocketClient, WebSocketConfig},
 };
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -610,7 +611,7 @@ fn connection_config(config: &KalshiDataClientConfig) -> anyhow::Result<WebSocke
     let path = SecretString::from(endpoint.path());
     let endpoint = SecretString::from(String::from(endpoint));
 
-    let headers = credential
+    let auth_headers = credential
         .headers(
             get_atomic_clock_realtime().get_time_ms(),
             "GET",
@@ -618,10 +619,14 @@ fn connection_config(config: &KalshiDataClientConfig) -> anyhow::Result<WebSocke
         )
         .map_err(|_| {
             anyhow::anyhow!("Kalshi WebSocket connection failed: I/O error: InvalidInput")
-        })?
-        .into_iter()
-        .map(|(name, value)| (name, value.into_inner()))
-        .collect();
+        })?;
+
+    let mut headers = create_standard_nautilus_headers();
+    headers.extend(
+        auth_headers
+            .into_iter()
+            .map(|(name, value)| (name, value.into_inner())),
+    );
 
     let transport = WebSocketConfig::builder()
         .url(endpoint.into_inner())
