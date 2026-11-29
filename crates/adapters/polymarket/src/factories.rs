@@ -370,35 +370,29 @@ mod tests {
     }
 
     #[rstest]
-    #[case::default(None, 4)]
-    #[case::disabled(Some(0), 1)]
-    #[case::one_retry(Some(1), 2)]
+    #[case::default(None)]
+    #[case::disabled(Some(0))]
+    #[case::one_retry(Some(1))]
     #[tokio::test]
-    async fn data_factory_configures_proxy_and_gamma_retries(
-        #[case] max_retries: Option<u32>,
-        #[case] gamma_attempts: usize,
-    ) {
+    async fn data_factory_configures_proxy_and_gamma_retries(#[case] max_retries: Option<u32>) {
         const USERNAME: &str = "proxytest";
         const SECRET: &str = "http-client-proxy-secret";
+        let gamma_attempts = usize::try_from(max_retries.unwrap_or(3)).unwrap() + 1;
         let (proxy_addr, requests) = spawn_rejecting_proxy(gamma_attempts + 2).await;
         let proxy_url = format!("http://{USERNAME}:{SECRET}@{proxy_addr}");
         let (data_tx, _data_rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
         replace_data_event_sender(data_tx);
-        let default = PolymarketDataClientConfig::default();
-        let config = PolymarketDataClientConfig {
+        let mut config = PolymarketDataClientConfig {
             base_url_http: Some("https://clob-public.fixture".to_string()),
             base_url_ws: Some("wss://market.fixture/ws".to_string()),
             base_url_gamma: Some("https://gamma.fixture".to_string()),
             base_url_data_api: Some("https://data.fixture".to_string()),
             base_url_reference_prices: Some("wss://polybolt.fixture/ws".to_string()),
-            api_key: Some("fixture-key".into()),
-            api_secret: Some("Zml4dHVyZQ==".into()),
-            passphrase: Some("fixture-passphrase".into()),
             proxy_url: Some(proxy_url.clone().into()),
             http_timeout_secs: 2,
-            gamma_http_max_retries: max_retries.unwrap_or(default.gamma_http_max_retries),
-            ..default
+            ..PolymarketDataClientConfig::default()
         };
+        config.gamma_http_max_retries = max_retries.unwrap_or(config.gamma_http_max_retries);
         let client = PolymarketDataClientFactory::create_client(POLYMARKET, &config).unwrap();
 
         let mut gamma = Box::pin(client.provider().http_client().request_tags());
