@@ -701,6 +701,7 @@ jobs:
           allowed-endpoints: >-
             ${{ vars.COMMON_ALLOWED_ENDPOINTS }}
             ${{ vars.CI_ALLOWED_ENDPOINTS }}
+            cache.depot.dev:443
 
       - name: Checkout repository
         # https://github.com/actions/checkout
