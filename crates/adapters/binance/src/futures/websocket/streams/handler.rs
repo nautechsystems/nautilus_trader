@@ -54,18 +54,24 @@ use super::{
 use crate::common::{
     consts::BINANCE_RATE_LIMIT_KEY_SUBSCRIPTION,
     enums::{BinanceWsEventType, BinanceWsMethod},
-    websocket::{
-        PendingSubscriptionRequest, PendingSubscriptionRequests, json_field_present,
-        reset_requests_after_reconnect,
-    },
+    websocket::{PendingSubscriptionRequest, PendingSubscriptionRequests, json_field_present},
 };
 
 type SubscriptionSend = Pin<Box<dyn Future<Output = (u64, Result<(), SendError>)> + Send + Sync>>;
 
-fn subscription_send(client: Arc<WebSocketClient>, id: u64, json: String) -> SubscriptionSend {
+fn subscription_send(
+    client: Arc<WebSocketClient>,
+    epoch: u64,
+    id: u64,
+    json: String,
+) -> SubscriptionSend {
     Box::pin(async move {
         let result = client
-            .send_text(json, Some(BINANCE_RATE_LIMIT_KEY_SUBSCRIPTION.as_slice()))
+            .send_text_on_connection(
+                json,
+                Some(BINANCE_RATE_LIMIT_KEY_SUBSCRIPTION.as_slice()),
+                epoch,
+            )
             .await;
         (id, result)
     })
@@ -84,6 +90,7 @@ pub struct BinanceFuturesDataWsFeedHandler {
     #[allow(dead_code)]
     out_tx: tokio::sync::mpsc::UnboundedSender<BinanceFuturesWsStreamsMessage>,
     inner: Option<Arc<WebSocketClient>>,
+    connection_epoch: u64,
     sending: Option<SubscriptionSend>,
     subscriptions_state: SubscriptionState,
     request_id_counter: Arc<AtomicU64>,
@@ -133,6 +140,7 @@ impl BinanceFuturesDataWsFeedHandler {
             raw_rx,
             out_tx,
             inner: None,
+            connection_epoch: 0,
             sending: None,
             subscriptions_state,
             request_id_counter,
@@ -163,7 +171,7 @@ impl BinanceFuturesDataWsFeedHandler {
                 Some(cmd) = self.cmd_rx.recv(), if self.sending.is_none() => {
                     self.handle_command(cmd).await;
                 }
-                Some(raw) = self.raw_rx.recv() => {
+                Some((epoch, raw)) = self.raw_rx.recv() => {
                     let data = match &raw {
                         Message::Binary(data) => data.as_ref(),
                         Message::Text(text) => text.as_bytes(),
@@ -171,7 +179,7 @@ impl BinanceFuturesDataWsFeedHandler {
                         Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => continue,
                     };
 
-                    if let Some(msg) = self.handle_raw_message(data) {
+                    if let Some(msg) = self.handle_raw_message(data, epoch) {
                         return Some(msg);
                     }
                 }
@@ -234,7 +242,12 @@ impl BinanceFuturesDataWsFeedHandler {
         self.pending_requests
             .insert(request_id, PendingSubscriptionRequest::subscribe(streams));
 
-        self.sending = Some(subscription_send(Arc::clone(client), request_id, json));
+        self.sending = Some(subscription_send(
+            Arc::clone(client),
+            self.connection_epoch,
+            request_id,
+            json,
+        ));
     }
 
     fn send_unsubscribe(&mut self, streams: Vec<String>, correlation: Option<u64>) {
@@ -273,20 +286,41 @@ impl BinanceFuturesDataWsFeedHandler {
         self.pending_requests
             .insert(request_id, PendingSubscriptionRequest::unsubscribe(streams));
 
-        self.sending = Some(subscription_send(Arc::clone(client), request_id, json));
+        self.sending = Some(subscription_send(
+            Arc::clone(client),
+            self.connection_epoch,
+            request_id,
+            json,
+        ));
     }
 
-    fn handle_raw_message(&mut self, raw: &[u8]) -> Option<BinanceFuturesWsStreamsMessage> {
+    fn handle_raw_message(
+        &mut self,
+        raw: &[u8],
+        epoch: Option<u64>,
+    ) -> Option<BinanceFuturesWsStreamsMessage> {
         if raw == RECONNECTED.as_bytes() {
             self.sending = None;
+            self.connection_epoch = epoch.unwrap_or_else(|| {
+                self.inner
+                    .as_ref()
+                    .map_or(0, |client| client.connection_epoch())
+            });
             let abandoned = self
                 .unsubscribe_correlations
                 .values()
                 .map(|(correlation, _)| *correlation)
                 .collect();
             self.unsubscribe_correlations.clear();
-            reset_requests_after_reconnect(&mut self.pending_requests, &self.subscriptions_state);
-            log::debug!("WebSocket reconnected signal received");
+            self.pending_requests.clear();
+            let streams = self.subscriptions_state.reset_after_reconnect();
+
+            // Replay already processed intent before dequeuing newer subscription changes
+            if !streams.is_empty() {
+                self.send_subscribe(streams);
+            }
+
+            log::info!("WebSocket reconnected, restoring subscriptions");
             return Some(BinanceFuturesWsStreamsMessage::Reconnected(abandoned));
         }
 
@@ -528,17 +562,17 @@ impl BinanceFuturesDataWsFeedHandler {
 
 pub(super) enum RawFrames {
     Payloads(tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>),
-    WebSocket(tokio::sync::mpsc::UnboundedReceiver<Message>),
+    WebSocket(tokio::sync::mpsc::UnboundedReceiver<(u64, Message)>),
 }
 
 impl RawFrames {
-    async fn recv(&mut self) -> Option<Message> {
+    async fn recv(&mut self) -> Option<(Option<u64>, Message)> {
         match self {
             Self::Payloads(rx) => rx
                 .recv()
                 .await
-                .map(|payload| Message::Binary(payload.into())),
-            Self::WebSocket(rx) => rx.recv().await,
+                .map(|payload| (None, Message::Binary(payload.into()))),
+            Self::WebSocket(rx) => rx.recv().await.map(|(epoch, msg)| (Some(epoch), msg)),
         }
     }
 }
@@ -722,7 +756,7 @@ mod tests {
         // must survive so the reconnect abandons the drain it protects
         handler.send_unsubscribe(vec!["btcusdt@depth5@100ms".to_string()], Some(7));
 
-        let msg = handler.handle_raw_message(RECONNECTED.as_bytes());
+        let msg = handler.handle_raw_message(RECONNECTED.as_bytes(), None);
 
         let Some(BinanceFuturesWsStreamsMessage::Reconnected(abandoned)) = msg else {
             panic!("expected Reconnected");

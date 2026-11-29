@@ -47,7 +47,7 @@ use nautilus_network::{
     mode::ConnectionMode,
     websocket::{
         PingHandler, SubscriptionState, TransportBackend, WebSocketClient, WebSocketConfig,
-        channel_message_handler,
+        channel_epoch_message_handler,
     },
 };
 use parking_lot::Mutex;
@@ -596,7 +596,7 @@ impl BinanceFuturesWebSocketClient {
             BinanceWsError::ClientError("Output channel not initialized".to_string())
         })?;
 
-        let (raw_handler, raw_rx) = channel_message_handler();
+        let (raw_handler, raw_rx) = channel_epoch_message_handler();
         let ping_handler: PingHandler = Arc::new(move |_| {});
 
         let mut headers = create_standard_nautilus_headers();
@@ -648,9 +648,9 @@ impl BinanceFuturesWebSocketClient {
                 };
                 factory.control(endpoint)
             });
-        let client = WebSocketClient::builder()
+        let client = WebSocketClient::epoch_builder()
             .config(config)
-            .message_handler(raw_handler)
+            .epoch_handler(raw_handler)
             .ping_handler(ping_handler)
             .keyed_quotas(keyed_quotas)
             .default_quota(*BINANCE_WS_CONNECTION_QUOTA)
@@ -681,8 +681,6 @@ impl BinanceFuturesWebSocketClient {
 
         let signal = self.signal.clone();
         let token = cancellation_token.clone();
-        let subs = subscriptions_state.clone();
-        let resubscribe_tx = cmd_tx.clone();
 
         let mut handler_task = TaskSlot::new();
         if let Err(e) = handler_task.spawn(async move {
@@ -694,27 +692,6 @@ impl BinanceFuturesWebSocketClient {
                     }
                     result = handler.next() => {
                         match result {
-                            Some(BinanceFuturesWsStreamsMessage::Reconnected(abandoned)) => {
-                                log::info!("WebSocket reconnected, restoring subscriptions");
-                                let all_topics = subs.all_topics();
-                                for topic in &all_topics {
-                                    subs.mark_failure(topic);
-                                }
-
-                                let streams = subs.all_topics();
-                                if !streams.is_empty()
-                                    && let Err(e) = resubscribe_tx.send(BinanceFuturesWsStreamsCommand::Subscribe { streams }) {
-                                        log::error!("Failed to resubscribe after reconnect: {e}");
-                                    }
-
-                                if out_tx
-                                    .send(BinanceFuturesWsStreamsMessage::Reconnected(abandoned))
-                                    .is_err()
-                                {
-                                    log::debug!("Output channel closed");
-                                    break;
-                                }
-                            }
                             Some(msg) => {
                                 if out_tx.send(msg).is_err() {
                                     log::debug!("Output channel closed");
@@ -736,7 +713,9 @@ impl BinanceFuturesWebSocketClient {
         }) {
             cancellation_token.cancel();
 
-            let error = match finish_slot_task(&mut handler_task, "Binance futures WS handler").await {
+            let error = match finish_slot_task(&mut handler_task, "Binance futures WS handler")
+                .await
+            {
                 Some(error) => format!(
                     "Failed to start futures WS handler task: {e}; startup rollback failed: {error}"
                 ),

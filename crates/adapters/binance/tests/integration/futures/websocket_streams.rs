@@ -16,6 +16,7 @@
 //! Integration tests for the Binance Futures WebSocket client using a mock server.
 
 use std::{
+    collections::BTreeSet,
     net::SocketAddr,
     sync::{
         Arc,
@@ -33,16 +34,22 @@ use axum::{
     response::Response,
     routing::get,
 };
-use futures_util::{StreamExt, pin_mut};
+use futures_util::{FutureExt, SinkExt, StreamExt, pin_mut, poll};
 use nautilus_binance::{
     common::{
-        consts::{BINANCE_CLIENT_ID, BINANCE_VENUE},
+        consts::{
+            BINANCE_CLIENT_ID, BINANCE_RATE_LIMIT_KEY_SUBSCRIPTION, BINANCE_VENUE,
+            BINANCE_WS_SUBSCRIPTION_QUOTA,
+        },
         enums::{BinanceEnvironment, BinanceProductType},
     },
     futures::websocket::streams::{
         client::BinanceFuturesWebSocketClient,
         handler::BinanceFuturesDataWsFeedHandler,
-        messages::{AccountUpdateReason, BinanceFuturesWsStreamsMessage},
+        messages::{
+            AccountUpdateReason, BinanceFuturesWsStreamsCommand as Command,
+            BinanceFuturesWsStreamsMessage,
+        },
     },
 };
 use nautilus_common::{
@@ -51,9 +58,17 @@ use nautilus_common::{
     testing::wait_until_async,
 };
 use nautilus_live::{SocketControlFactory, SocketReconnectRegistry, SocketReconnectRequestOutcome};
-use nautilus_network::websocket::TransportBackend;
+use nautilus_network::{
+    mode::ReconnectRequestOutcome,
+    ratelimiter::quota::Quota,
+    websocket::{
+        SubscriptionState, TransportBackend, WebSocketClient, WebSocketConfig,
+        WebSocketReconnectHandle,
+    },
+};
 use rstest::rstest;
 use serde_json::json;
+use tokio_tungstenite::{WebSocketStream, tungstenite::Message as WireMessage};
 
 #[derive(Clone)]
 struct TestServerState {
@@ -416,100 +431,304 @@ fn test_stream_handler_is_sync() {
     require_sync::<BinanceFuturesDataWsFeedHandler>();
 }
 
+type Peer = WebSocketStream<tokio::net::TcpStream>;
+
+async fn accept_peer(listener: &tokio::net::TcpListener) -> Peer {
+    let (socket, _) = listener.accept().await.unwrap();
+    tokio_tungstenite::accept_async(socket).await.unwrap()
+}
+
+async fn read_command(peer: &mut Peer) -> serde_json::Value {
+    let frame = peer.next().await.unwrap().unwrap();
+    serde_json::from_str(frame.to_text().unwrap()).unwrap()
+}
+
+struct HandlerPeer {
+    handler: BinanceFuturesDataWsFeedHandler,
+    commands: tokio::sync::mpsc::UnboundedSender<Command>,
+    subscriptions: SubscriptionState,
+    reconnect: WebSocketReconnectHandle,
+}
+
+impl HandlerPeer {
+    async fn connect(listener: &tokio::net::TcpListener, quota: Quota) -> (Self, Peer) {
+        let (commands, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let subscriptions = SubscriptionState::new('@');
+        let config = WebSocketConfig::builder()
+            .url(format!("ws://{}", listener.local_addr().unwrap()))
+            .build()
+            .unwrap();
+        let connect = WebSocketClient::builder()
+            .config(config)
+            .message_handler(Arc::new(move |msg| {
+                let _ = raw_tx.send(msg.as_bytes().to_vec());
+            }))
+            .keyed_quotas(vec![(
+                BINANCE_RATE_LIMIT_KEY_SUBSCRIPTION[0].to_string(),
+                quota,
+            )])
+            .connect();
+        let (client, peer) = tokio::join!(connect, accept_peer(listener));
+        let client = client.unwrap();
+        let reconnect = client.reconnect_handle();
+        commands.send(Command::SetClient(client)).unwrap();
+        let handler = BinanceFuturesDataWsFeedHandler::new(
+            Arc::default(),
+            cmd_rx,
+            raw_rx,
+            out_tx,
+            subscriptions.clone(),
+            Arc::default(),
+        );
+        (
+            Self {
+                handler,
+                commands,
+                subscriptions,
+                reconnect,
+            },
+            peer,
+        )
+    }
+
+    async fn command(&mut self, peer: &mut Peer) -> serde_json::Value {
+        tokio::select! {
+            msg = self.handler.next() => panic!("Unexpected handler message: {msg:?}"),
+            cmd = read_command(peer) => cmd,
+        }
+    }
+}
+
 #[rstest]
 #[case::idle(None)]
 #[case::subscribe_wait(Some(1))]
 #[case::unsubscribe_wait(Some(2))]
 #[tokio::test]
 async fn test_trade_delivery_during_subscription_changes(#[case] inject_after: Option<usize>) {
-    use futures_util::SinkExt;
-    use tokio_tungstenite::tungstenite::Message as WireMessage;
-
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let queued = inject_after.is_some();
-    let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+    let (mut feed, mut peer) =
+        HandlerPeer::connect(&listener, *BINANCE_WS_SUBSCRIPTION_QUOTA).await;
+    let (release, gate) = std::sync::mpsc::channel::<()>();
 
-    let peer = tokio::spawn(async move {
-        let (socket, _) = listener.accept().await.unwrap();
-        let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
-        let mut commands = Vec::new();
-        let mut sent_tx = Some(sent_tx);
+    // A running blocking task prevents Tokio from auto-advancing the paused clock during I/O
+    let clock_guard =
+        tokio::task::spawn_blocking(move || gate.recv_timeout(Duration::from_secs(5)));
+    tokio::time::pause();
+    let btc = "btcusdt@trade";
+    let eth = "ethusdt@trade";
+    feed.commands
+        .send(Command::Subscribe {
+            streams: vec![btc.into()],
+        })
+        .unwrap();
 
-        while let Some(Ok(frame)) = socket.next().await {
-            let WireMessage::Text(text) = frame else {
-                continue;
-            };
-            let command: serde_json::Value = serde_json::from_str(&text).unwrap();
-            let ack = json!({"id": command["id"], "result": null});
-            commands.push((tokio::time::Instant::now(), command));
-            socket
-                .send(WireMessage::text(ack.to_string()))
-                .await
-                .unwrap();
+    if inject_after.is_some() {
+        feed.commands
+            .send(Command::Subscribe {
+                streams: vec![eth.into()],
+            })
+            .unwrap();
+        feed.commands
+            .send(Command::Unsubscribe {
+                streams: vec![eth.into()],
+                correlation: None,
+            })
+            .unwrap();
+    }
 
-            if commands.len() == inject_after.unwrap_or(1) {
-                // Allow the next command to enter its quota wait
-                tokio::time::sleep(Duration::from_millis(30)).await;
-                let trade =
-                    include_str!("../../../test_data/futures/market_data_json/trade_stream.json");
-                let sent = tokio::time::Instant::now();
-                socket.send(WireMessage::text(trade)).await.unwrap();
-                sent_tx.take().unwrap().send(sent).unwrap();
-            }
+    let mut commands = vec![feed.command(&mut peer).await];
 
-            if commands.len() == if queued { 3 } else { 1 } {
-                break;
+    if inject_after == Some(2) {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        commands.push(feed.command(&mut peer).await);
+    }
+
+    let before_trade = tokio::time::Instant::now();
+    let mut receive = Box::pin(feed.handler.next());
+    assert!(poll!(&mut receive).is_pending());
+
+    match inject_after {
+        Some(1) => assert!(
+            feed.subscriptions
+                .pending_subscribe_topics()
+                .contains(&eth.into())
+        ),
+        Some(2) => assert_eq!(feed.subscriptions.pending_unsubscribe_topics(), [eth]),
+        _ => {}
+    }
+
+    let trade = include_str!("../../../test_data/futures/market_data_json/trade_stream.json");
+    peer.send(WireMessage::text(trade)).await.unwrap();
+    let msg = receive.await.unwrap();
+    assert!(matches!(msg, BinanceFuturesWsStreamsMessage::Trade(_)));
+    assert_eq!(before_trade.elapsed(), Duration::ZERO);
+    tokio::time::resume();
+    release.send(()).unwrap();
+    clock_guard.await.unwrap().unwrap();
+
+    if inject_after.is_some() {
+        while commands.len() < 3 {
+            commands.push(feed.command(&mut peer).await);
+        }
+    }
+
+    let observed: Vec<_> = commands
+        .iter()
+        .map(|cmd| json!([cmd["method"], cmd["params"]]))
+        .collect();
+    let expected = [
+        json!(["SUBSCRIBE", [btc]]),
+        json!(["SUBSCRIBE", [eth]]),
+        json!(["UNSUBSCRIBE", [eth]]),
+    ];
+    assert_eq!(
+        observed,
+        expected[..if inject_after.is_some() { 3 } else { 1 }]
+    );
+}
+
+async fn topics_at_barrier(peer: &mut Peer, barrier: &str) -> BTreeSet<String> {
+    let mut topics = BTreeSet::new();
+
+    loop {
+        let cmd = read_command(peer).await;
+
+        for topic in cmd["params"].as_array().unwrap() {
+            let topic = topic.as_str().unwrap();
+
+            match cmd["method"].as_str().unwrap() {
+                "SUBSCRIBE" => {
+                    topics.insert(topic.to_owned());
+                }
+                "UNSUBSCRIBE" => {
+                    topics.remove(topic);
+                }
+                method => panic!("Unexpected method: {method}"),
             }
         }
-        (socket, commands)
-    });
 
-    let mut client = create_test_client(&addr);
-    client.connect().await.unwrap();
+        if topics.contains(barrier) {
+            return topics;
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_replacement_topics_after_buffered_subscribe() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let period = Duration::from_secs(60);
+    let (mut feed, _old) =
+        HandlerPeer::connect(&listener, Quota::with_period(period).unwrap()).await;
+    let dropped = "ethusdt@trade";
+    let barrier = "btcusdt@trade";
+    feed.commands
+        .send(Command::Subscribe {
+            streams: vec![dropped.into()],
+        })
+        .unwrap();
+    feed.commands
+        .send(Command::Unsubscribe {
+            streams: vec![dropped.into()],
+            correlation: Some(7),
+        })
+        .unwrap();
+
+    // Enqueue the subscribe, then switch modes before the writer gets a turn
+    assert!(feed.handler.next().now_or_never().is_none());
+    assert_eq!(
+        feed.reconnect.request_reconnect(),
+        ReconnectRequestOutcome::Accepted
+    );
+    let limit = Duration::from_secs(5);
+    let subscriptions = feed.subscriptions.clone();
+    tokio::select! {
+        msg = feed.handler.next() => panic!("Unexpected handler message: {msg:?}"),
+        () = wait_until_async(|| async { subscriptions.pending_unsubscribe_topics() == [dropped] }, limit) => {}
+    }
+
+    let mut replacement = accept_peer(&listener).await;
+    let marker = tokio::time::timeout(limit, feed.handler.next())
+        .await
+        .unwrap();
+    assert!(matches!(marker, Some(BinanceFuturesWsStreamsMessage::Reconnected(ids)) if ids == [7]));
+    feed.commands
+        .send(Command::Subscribe {
+            streams: vec![barrier.into()],
+        })
+        .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(period).await;
+    tokio::time::resume();
+    let topics = tokio::select! {
+        msg = feed.handler.next() => panic!("Unexpected handler message: {msg:?}"),
+        result = tokio::time::timeout(limit, topics_at_barrier(&mut replacement, barrier)) => result.unwrap(),
+    };
+    assert_eq!(topics, BTreeSet::from([barrier.into()]));
+}
+
+#[tokio::test]
+async fn test_replacement_topics_after_queued_unsubscribe() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let registry = SocketReconnectRegistry::default();
+    let endpoint = ustr::Ustr::from("queued-unsubscribe");
+    let factory =
+        SocketControlFactory::with_registry(*BINANCE_CLIENT_ID, Some(*BINANCE_VENUE), &registry);
+    let mut client = create_test_client(&listener.local_addr().unwrap())
+        .with_socket_control(factory, endpoint.as_str());
+    let (connected, mut old) = tokio::join!(client.connect(), accept_peer(&listener));
+    connected.unwrap();
     let stream = client.stream();
     pin_mut!(stream);
+    let keep = "btcusdt@trade";
+    let dropped = "ethusdt@trade";
+    let barrier = "bnbusdt@trade";
     client
-        .subscribe(vec!["btcusdt@trade".into()])
+        .subscribe(vec![keep.into(), dropped.into()])
         .await
         .unwrap();
-
-    if queued {
-        client
-            .subscribe(vec!["ethusdt@trade".into()])
-            .await
-            .unwrap();
-        client
-            .unsubscribe(vec!["ethusdt@trade".into()])
-            .await
-            .unwrap();
-    }
-
+    let initial = read_command(&mut old).await;
+    old.send(WireMessage::text(
+        json!({"id": initial["id"], "result": null}).to_string(),
+    ))
+    .await
+    .unwrap();
     let limit = Duration::from_secs(5);
-    let sent = tokio::time::timeout(limit, sent_rx).await.unwrap().unwrap();
-    let msg = tokio::time::timeout(limit, stream.next())
-        .await
-        .unwrap()
-        .unwrap();
-    let latency = sent.elapsed();
-    assert!(matches!(msg, BinanceFuturesWsStreamsMessage::Trade(_)));
-    let (_socket, commands) = tokio::time::timeout(limit, peer).await.unwrap().unwrap();
-    assert_eq!(commands[0].1["params"], json!(["btcusdt@trade"]));
-    assert_eq!(commands[0].1["method"], "SUBSCRIBE");
-    if queued {
-        assert_eq!(commands[1].1["method"], "SUBSCRIBE");
-        assert_eq!(commands[2].1["method"], "UNSUBSCRIBE");
-        for (_, cmd) in &commands[1..] {
-            assert_eq!(cmd["params"], json!(["ethusdt@trade"]));
-        }
+    wait_until_async(|| async { client.subscription_count() == 2 }, limit).await;
 
-        for pair in commands.windows(2) {
-            assert!(pair[1].0 - pair[0].0 >= Duration::from_millis(250));
-        }
+    let control = registry.handle(*BINANCE_CLIENT_ID, endpoint).unwrap();
+    assert_eq!(
+        control.request_reconnect(),
+        SocketReconnectRequestOutcome::Accepted
+    );
+
+    // Withhold the replacement handshake while queuing changes behind the blocked send
+    let queued = ["adausdt@trade", "ltcusdt@trade"];
+
+    for topic in queued {
+        client.subscribe(vec![topic.into()]).await.unwrap();
     }
-    assert!(
-        latency < Duration::from_millis(200),
-        "Trade latency: {latency:?}"
+
+    client.unsubscribe(vec![dropped.into()]).await.unwrap();
+    let mut replacement = accept_peer(&listener).await;
+    let marker = tokio::time::timeout(limit, stream.next()).await.unwrap();
+    assert!(matches!(
+        marker,
+        Some(BinanceFuturesWsStreamsMessage::Reconnected(_))
+    ));
+    client.subscribe(vec![barrier.into()]).await.unwrap();
+    let topics = tokio::time::timeout(limit, topics_at_barrier(&mut replacement, barrier))
+        .await
+        .unwrap();
+    assert_eq!(
+        topics,
+        BTreeSet::from([
+            keep.into(),
+            queued[0].into(),
+            queued[1].into(),
+            barrier.into()
+        ])
     );
     client.close().await.unwrap();
 }
