@@ -961,7 +961,11 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   require explicit matching identity: REST records without it fail collection, and private notices
   without it are ignored.
 - **Incomplete recovery**: Missing identities, fees, pagination, or conflicting evidence keep
-  recovery incomplete.
+  recovery incomplete. Conflicting order terms remain pending across retries until REST covers
+  them. After cash is initialized, recovery can complete if REST covers the notices received
+  during the pass. If the balance changes between reads, the ending balance must match the cash
+  projected from fills and settlements. During cold startup, new private evidence or differing
+  balances force another pass.
 
 #### Recovered orders
 
