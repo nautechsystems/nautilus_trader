@@ -613,8 +613,9 @@ submission. Non-default modes require zero integrator fees, which the adapter us
 
 Robinhood Mainnet can still reject non-default modes with `21159` (nonzero fees), even with zero integrator
 fees. Use the default modes unless the venue permits the requested settings for the account.
-Rejections without a transaction hash can leave concurrent or batched submissions unresolved. Restart
-and reconcile venue state before managing affected orders again.
+A rejection that echoes the request ID rejects that request's orders. Rejections with neither a request
+ID nor a transaction hash can leave concurrent or batched submissions unresolved. Restart and reconcile
+venue state before managing affected orders again.
 
 **Reduction**: `reduce` nets overlapping quantities without a fill. Working-order quantities and
 reports show the remainder plus actual fills; price-only amendments preserve this quantity.
@@ -845,7 +846,9 @@ The local window permits 16 unconfirmed allocations per key, never out-of-order 
 Unsigned children wait for capacity or nonce recovery without being discarded. Shutdown stops dispatch
 and drops queued work.
 
-Batch responses correlate by request ID and signed transaction hash.
+Batch responses correlate by request ID and signed transaction hash. A single `sendTx` request ID
+carries its signed transaction hash, which correlates rejections: the venue echoes the request ID in
+them, but not the hash.
 
 Acknowledgement confirms transaction admission, not order acceptance, modification, or cancellation:
 
@@ -1318,6 +1321,7 @@ for bursts and other clients sharing the L1 address.
 For bounded Standard testing, 15 transaction requests and 5 REST calls/minute leave room for
 independent account checks.
 
+A `23000` response that echoes a `sendTx` or `sendTxBatch` request ID rejects that request's orders.
 Uncorrelated WebSocket `23000` responses log without rejecting an order or batch because they can concern
 non-transaction traffic. Reconcile pending outcomes; do not resend blindly.
 

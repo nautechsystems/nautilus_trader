@@ -49,6 +49,9 @@ use crate::{
 
 pub(crate) const TX_BATCH_ID_PREFIX: &str = "tx-batch:";
 
+/// Request ID prefix of a single `jsonapi/sendtx`, followed by the signed transaction hash.
+pub(crate) const TX_ID_PREFIX: &str = "tx:";
+
 /// Inbound message produced by the Lighter feed handler and consumed by the
 /// data and execution clients.
 ///
@@ -170,11 +173,11 @@ pub enum AccountStream {
 /// Origin of a Lighter `sendTx` rejection signal.
 ///
 /// `Ack` is a direct non-200 response to our own `jsonapi/sendtx` request,
-/// attributable via the echoed `tx_hash` when present and the FIFO head
-/// otherwise. `BareError` is a standalone error frame that carries no
-/// correlation field, so attribution relies on the FIFO pending queue plus a
-/// short attribution window; only codes in the venue's transaction range are
-/// routed here at all.
+/// attributable via the transaction hash it echoes, as `tx_hash` or in our
+/// request ID, when present and the FIFO head otherwise. `BareError` is a
+/// standalone error frame that carries no correlation field, so attribution
+/// relies on the FIFO pending queue plus a short attribution window; only
+/// codes in the venue's transaction range are routed here at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendTxRejectionSource {
     Ack,
@@ -259,8 +262,13 @@ impl LighterWsRequest {
 /// exec command. The outer [`LighterWsRequest`] serialization emits the raw
 /// source bytes inline. `PartialEq` is not derived because [`RawValue`]
 /// doesn't implement it.
+///
+/// `id` correlates the response: the venue echoes it in acknowledgements and
+/// rejections alike.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LighterWsSendTx {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub tx_type: u8,
     pub tx_info: Box<RawValue>,
 }

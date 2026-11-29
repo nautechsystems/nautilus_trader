@@ -60,7 +60,7 @@ use super::{
         AccountStream, ExecutionReport, LighterAsset, LighterPosition, LighterUserStats,
         LighterWsCandle, LighterWsChannel, LighterWsChannelKind, LighterWsFrame,
         LighterWsOrderBook, LighterWsRequest, LighterWsTx, NautilusWsMessage,
-        SendTxRejectionSource, TX_BATCH_ID_PREFIX,
+        SendTxRejectionSource, TX_BATCH_ID_PREFIX, TX_ID_PREFIX,
     },
     parse::{
         parse_ws_bar, parse_ws_funding_rate_update, parse_ws_index_price_update,
@@ -157,8 +157,9 @@ pub enum HandlerCommand {
     ///
     /// The handler serializes a [`LighterWsRequest::SendTx`] frame; the venue
     /// confirms acceptance via the `account_*` streams (and reports any
-    /// rejection via a control-plane `error` frame).
+    /// rejection via a control-plane `error` frame, which echoes `id`).
     SendTx {
+        id: Option<String>,
         tx_type: u8,
         tx_info: Box<serde_json::value::RawValue>,
         connection_epoch: u64,
@@ -471,12 +472,17 @@ impl FeedHandler {
 
     async fn dispatch_send_tx(
         &self,
+        id: Option<String>,
         tx_type: u8,
         tx_info: Box<serde_json::value::RawValue>,
         connection_epoch: u64,
     ) -> Result<(), LighterWsError> {
         let request = LighterWsRequest::SendTx {
-            data: super::messages::LighterWsSendTx { tx_type, tx_info },
+            data: super::messages::LighterWsSendTx {
+                id,
+                tx_type,
+                tx_info,
+            },
         };
 
         match serde_json::to_string(&request) {
@@ -632,13 +638,14 @@ impl FeedHandler {
                             let _ = response_tx.send(result);
                         }
                         HandlerCommand::SendTx {
+                            id,
                             tx_type,
                             tx_info,
                             connection_epoch,
                             response_tx,
                         } => {
                             let result = self
-                                .dispatch_send_tx(tx_type, tx_info, connection_epoch)
+                                .dispatch_send_tx(id, tx_type, tx_info, connection_epoch)
                                 .await;
 
                             if response_tx.send(result).is_err() {
@@ -1147,6 +1154,26 @@ impl FeedHandler {
             );
         }
 
+        // A rejection of our own sendTx echoes its request ID, which carries the signed
+        // transaction hash, so it names the rejected transaction whatever its code
+        if let Some(tx_hash) = request_tx_hash(value)
+            && let Some(error) = value.get("error")
+        {
+            if error.get("code").and_then(|v| v.as_u64())
+                == Some(LIGHTER_ERROR_CODE_INTEGRATOR_NOT_APPROVED)
+            {
+                log_integrator_not_approved();
+            }
+            return (
+                true,
+                Some(send_tx_rejected_from_nested_error(
+                    error,
+                    SendTxRejectionSource::Ack,
+                    Some(tx_hash),
+                )),
+            );
+        }
+
         if let Some(error) = already_subscribed_error(value) {
             self.confirm_already_subscribed(error);
             return (true, None);
@@ -1189,10 +1216,7 @@ impl FeedHandler {
                     }
                     Some(200) => {
                         log::debug!("Lighter WebSocket sendTx ack: {value}");
-                        let tx_hash = value
-                            .get("tx_hash")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
+                        let tx_hash = response_tx_hash(value);
                         (
                             true,
                             Some(NautilusWsMessage::SendTxAck {
@@ -1272,7 +1296,11 @@ impl FeedHandler {
                         log::warn!("Lighter WebSocket error frame: {value}");
                     }
                     let rejected = is_sendtx_error_code(nested_code).then(|| {
-                        send_tx_rejected_from_nested_error(error, SendTxRejectionSource::BareError)
+                        send_tx_rejected_from_nested_error(
+                            error,
+                            SendTxRejectionSource::BareError,
+                            None,
+                        )
                     });
                     return (true, rejected);
                 }
@@ -2301,24 +2329,21 @@ fn send_tx_rejected_from_value(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let tx_hash = value
-        .get("tx_hash")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
     NautilusWsMessage::SendTxRejected {
         connection_epoch: 0,
         source,
         code,
         message,
-        tx_hash,
+        tx_hash: response_tx_hash(value),
     }
 }
 
 // SendTxRejected from a nested `{"error":{"code":N,"message":...}}` frame;
-// these frames never carry a `tx_hash`.
+// these frames carry no `tx_hash`, only the request ID when one was sent.
 fn send_tx_rejected_from_nested_error(
     error: &serde_json::Value,
     source: SendTxRejectionSource,
+    tx_hash: Option<String>,
 ) -> NautilusWsMessage {
     let code = error.get("code").and_then(|v| v.as_i64());
     let message = error
@@ -2331,8 +2356,26 @@ fn send_tx_rejected_from_nested_error(
         source,
         code,
         message,
-        tx_hash: None,
+        tx_hash,
     }
+}
+
+// The transaction hash a sendTx response names: its `tx_hash`, or the hash in
+// our request ID, which the venue echoes in every response to the request.
+fn response_tx_hash(value: &serde_json::Value) -> Option<String> {
+    value
+        .get("tx_hash")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or_else(|| request_tx_hash(value))
+}
+
+fn request_tx_hash(value: &serde_json::Value) -> Option<String> {
+    value
+        .get("id")
+        .and_then(|v| v.as_str())
+        .and_then(|id| id.strip_prefix(TX_ID_PREFIX))
+        .map(str::to_string)
 }
 
 fn log_integrator_not_approved() {
@@ -4001,6 +4044,107 @@ mod tests {
         }
     }
 
+    // Venue rejections of a sendTx carry no `tx_hash`; with a request ID they
+    // echo it, so the hash in our ID names the transaction whatever the code.
+    #[rstest]
+    #[case::rate_limited(
+        23000,
+        "Too Many Requests!: L1Address ratelimit reached 0x0000000000000000000000000000000000000000. 40 requests per 60 second is allowed"
+    )]
+    #[case::invalid_nonce(21104, "invalid nonce")]
+    #[case::integrator_not_approved(21149, "integrator is not approved")]
+    fn handle_control_text_error_echoing_send_tx_id_rejects_its_transaction(
+        #[case] code: i64,
+        #[case] message: &str,
+    ) {
+        let mut handler = make_handler_with_account();
+        let payload = serde_json::json!({
+            "error": {"code": code, "message": message},
+            "id": "tx:0000abcd",
+        })
+        .to_string();
+
+        let (matched, msg) = handle_control_text(&mut handler, &payload);
+
+        assert!(matched);
+
+        match msg.expect("SendTxRejected emitted") {
+            NautilusWsMessage::SendTxRejected {
+                source,
+                code: rejected_code,
+                message: rejected_message,
+                tx_hash,
+                ..
+            } => {
+                assert_eq!(source, SendTxRejectionSource::Ack);
+                assert_eq!(rejected_code, Some(code));
+                assert_eq!(rejected_message, message);
+                assert_eq!(tx_hash.as_deref(), Some("0000abcd"));
+            }
+            other => panic!("expected SendTxRejected, was {other:?}"),
+        }
+    }
+
+    #[rstest]
+    #[case::foreign_id(serde_json::json!({
+        "error": {"code": 23000, "message": "Too Many Requests!"},
+        "id": "client-request-1",
+    }))]
+    #[case::other_prefix(serde_json::json!({
+        "error": {"code": 23000, "message": "Too Many Requests!"},
+        "id": "tx-other",
+    }))]
+    fn handle_control_text_error_without_send_tx_id_rejects_nothing(
+        #[case] value: serde_json::Value,
+    ) {
+        let mut handler = make_handler_with_account();
+
+        let (matched, msg) = handle_control_text(&mut handler, &value.to_string());
+
+        assert!(matched);
+        assert!(msg.is_none(), "expected no rejection, was {msg:?}");
+    }
+
+    #[rstest]
+    fn handle_control_text_sendtx_ack_without_hash_uses_request_id() {
+        let mut handler = make_handler_with_account();
+        let payload = serde_json::json!({
+            "type": "jsonapi/sendtx",
+            "code": 200,
+            "id": "tx:0000abcd",
+        })
+        .to_string();
+
+        let (_, msg) = handle_control_text(&mut handler, &payload);
+
+        match msg.expect("SendTxAck emitted") {
+            NautilusWsMessage::SendTxAck { tx_hash, code, .. } => {
+                assert_eq!(code, 200);
+                assert_eq!(tx_hash.as_deref(), Some("0000abcd"));
+            }
+            other => panic!("expected SendTxAck, was {other:?}"),
+        }
+    }
+
+    #[rstest]
+    #[case::with_id(Some("tx:0000abcd".to_string()), r#"{"type":"jsonapi/sendtx","data":{"id":"tx:0000abcd","tx_type":14,"tx_info":{"Nonce":42}}}"#)]
+    #[case::without_id(
+        None,
+        r#"{"type":"jsonapi/sendtx","data":{"tx_type":14,"tx_info":{"Nonce":42}}}"#
+    )]
+    fn send_tx_request_serializes_optional_id(#[case] id: Option<String>, #[case] expected: &str) {
+        let request = LighterWsRequest::SendTx {
+            data: crate::websocket::messages::LighterWsSendTx {
+                id,
+                tx_type: LighterTxType::CreateOrder as u8,
+                tx_info: serde_json::value::RawValue::from_string(r#"{"Nonce":42}"#.to_string())
+                    .unwrap(),
+            },
+        };
+
+        assert_eq!(serde_json::to_string(&request).unwrap(), expected);
+    }
+
     #[rstest]
     fn handle_frame_emits_no_account_state_until_both_streams_seen() {
         // Reconciler refuses to emit until both `account_all_assets` and
@@ -4665,6 +4809,7 @@ mod tests {
 
         cmd_tx
             .send(HandlerCommand::SendTx {
+                id: None,
                 tx_type: LighterTxType::CreateOrder as u8,
                 tx_info: serde_json::value::RawValue::from_string(
                     r#"{"AccountIndex":12345,"Nonce":42}"#.to_string(),
