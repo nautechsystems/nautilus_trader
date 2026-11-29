@@ -3837,6 +3837,7 @@ mod tests {
 
         // This fetch starts first but returns after the overdue check publishes
         let fresh_request = request_fixture_instrument(&client, id);
+
         while queries.lock().len() < 3 {
             tokio::task::yield_now().await;
         }

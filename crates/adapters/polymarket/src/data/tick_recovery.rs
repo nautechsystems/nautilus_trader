@@ -141,6 +141,7 @@ impl TickRecovery {
                 if definition_superseded(snapshot, &cache, id) {
                     let token = gamma.raw_symbol().inner();
                     let proposed = gamma.price_increment().as_decimal();
+
                     if reported
                         && state
                             .disagreements
