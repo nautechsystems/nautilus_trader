@@ -182,6 +182,7 @@ pub struct DataEngine {
     msgbus_priority: u32,
     subscriptions_external: SubscriptionRegistry<(ClientId, SubscriptionKey), SubscribeCommand>,
     clients: IndexMap<ClientId, DataClientAdapter>,
+    connection_failures: Vec<ClientId>,
     default_client_id: Option<ClientId>,
     routing_map: IndexMap<Venue, ClientId>,
     book_intervals: AHashMap<NonZeroUsize, BookSnapshotInfos>,
@@ -266,6 +267,7 @@ impl DataEngine {
             msgbus_priority: 10, // High-priority for built-in component
             subscriptions_external: SubscriptionRegistry::default(),
             clients: IndexMap::new(),
+            connection_failures: Vec::new(),
             default_client_id: None,
             routing_map: IndexMap::new(),
             book_intervals: AHashMap::new(),
@@ -652,14 +654,17 @@ impl DataEngine {
     /// Returns an error if any client fails to connect, listing failed client IDs without provider
     /// error text.
     pub async fn connect(&mut self) -> anyhow::Result<()> {
-        let futures: Vec<_> = self
-            .get_clients_mut()
-            .into_iter()
-            .map(|client| async move {
-                let client_id = client.client_id();
-                (client_id, client.connect().await)
-            })
-            .collect();
+        self.connection_failures.clear();
+        let failures = &RefCell::new(&mut self.connection_failures);
+
+        let futures = self.clients.values_mut().map(|client| async move {
+            let client_id = client.client_id();
+            let result = client
+                .connect()
+                .await
+                .inspect_err(|_| failures.borrow_mut().push(client_id));
+            (client_id, result)
+        });
 
         let results = join_all(futures).await;
         let mut failed_clients = Vec::new();
@@ -679,6 +684,13 @@ impl DataEngine {
                 failed_clients.join(", ")
             )
         }
+    }
+
+    /// Returns the failed client IDs from the most recent connection batch, including a batch
+    /// that was cancelled before all attempts finished.
+    #[must_use]
+    pub fn client_connection_failures(&self) -> &[ClientId] {
+        &self.connection_failures
     }
 
     /// Releases all option chains, then disconnects registered data clients concurrently.

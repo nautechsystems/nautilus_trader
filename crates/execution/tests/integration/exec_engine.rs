@@ -26754,6 +26754,10 @@ fn test_connect_reports_all_failed_clients_without_provider_errors(
     );
     assert_eq!(e.chain().count(), 1);
     assert_eq!(
+        execution_engine.client_connection_failures(),
+        [ClientId::from("SECOND"), ClientId::from("FIRST")]
+    );
+    assert_eq!(
         *calls.borrow(),
         vec![
             (ClientId::from("SECOND"), "connect"),
@@ -26780,6 +26784,16 @@ fn test_connect_reports_all_failed_clients_without_provider_errors(
             .unwrap()
             .is_connected()
     );
+
+    execution_engine
+        .deregister_client(ClientId::from("SECOND"))
+        .unwrap();
+    execution_engine
+        .deregister_client(ClientId::from("FIRST"))
+        .unwrap();
+    poll_to_completion(execution_engine.connect()).unwrap();
+
+    assert!(execution_engine.client_connection_failures().is_empty());
 }
 
 #[rstest]

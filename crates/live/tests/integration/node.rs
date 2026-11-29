@@ -346,12 +346,14 @@ pub(crate) mod serial_tests {
     }
 
     struct LifecycleDataClient {
+        client_id: ClientId,
         state: LifecycleClientState,
         behavior: LifecycleClientBehavior,
         stop_on_connect: Option<LiveNodeHandle>,
     }
 
     struct LifecycleExecutionClient {
+        client_id: ClientId,
         state: LifecycleClientState,
         behavior: LifecycleClientBehavior,
     }
@@ -457,6 +459,7 @@ pub(crate) mod serial_tests {
             _clock: Rc<RefCell<dyn Clock>>,
         ) -> anyhow::Result<Box<dyn DataClient>> {
             Ok(Box::new(LifecycleDataClient {
+                client_id: ClientId::from("LIFECYCLE-DATA"),
                 state: self.state.clone(),
                 behavior: self.behavior,
                 stop_on_connect: None,
@@ -482,6 +485,7 @@ pub(crate) mod serial_tests {
             _clock: Rc<RefCell<dyn Clock>>,
         ) -> anyhow::Result<Box<dyn ExecutionClient>> {
             Ok(Box::new(LifecycleExecutionClient {
+                client_id: ClientId::from("LIFECYCLE-EXEC"),
                 state: self.state.clone(),
                 behavior: self.behavior,
             }))
@@ -541,7 +545,7 @@ pub(crate) mod serial_tests {
     #[async_trait(?Send)]
     impl DataClient for LifecycleDataClient {
         fn client_id(&self) -> ClientId {
-            ClientId::from("LIFECYCLE-DATA")
+            self.client_id
         }
 
         fn venue(&self) -> Option<Venue> {
@@ -678,7 +682,7 @@ pub(crate) mod serial_tests {
         }
 
         fn client_id(&self) -> ClientId {
-            ClientId::from("LIFECYCLE-EXEC")
+            self.client_id
         }
 
         fn account_id(&self) -> AccountId {

@@ -132,6 +132,7 @@ pub struct ExecutionEngine {
     clock: Rc<RefCell<dyn Clock>>,
     cache: Rc<RefCell<Cache>>,
     clients: IndexMap<ClientId, ExecutionClientAdapter>,
+    connection_failures: Vec<ClientId>,
     default_client_id: Option<ClientId>,
     routing_map: AHashMap<Venue, ClientId>,
     instrument_close_venues: AHashSet<Venue>,
@@ -192,6 +193,7 @@ impl ExecutionEngine {
             clock: clock.clone(),
             cache,
             clients: IndexMap::new(),
+            connection_failures: Vec::new(),
             default_client_id: None,
             routing_map: AHashMap::new(),
             instrument_close_venues: AHashSet::new(),
@@ -698,14 +700,17 @@ impl ExecutionEngine {
     /// Returns an error if any client fails to connect, listing failed client IDs without provider
     /// error text.
     pub async fn connect(&mut self) -> anyhow::Result<()> {
-        let futures: Vec<_> = self
-            .get_clients_mut()
-            .into_iter()
-            .map(|client| async move {
-                let client_id = client.client_id;
-                (client_id, client.connect().await)
-            })
-            .collect();
+        self.connection_failures.clear();
+        let failures = &RefCell::new(&mut self.connection_failures);
+
+        let futures = self.clients.values_mut().map(|client| async move {
+            let client_id = client.client_id;
+            let result = client
+                .connect()
+                .await
+                .inspect_err(|_| failures.borrow_mut().push(client_id));
+            (client_id, result)
+        });
 
         let results = join_all(futures).await;
         let mut failed_clients = Vec::new();
@@ -725,6 +730,13 @@ impl ExecutionEngine {
                 failed_clients.join(", ")
             )
         }
+    }
+
+    /// Returns the failed client IDs from the most recent connection batch, including a batch
+    /// that was cancelled before all attempts finished.
+    #[must_use]
+    pub fn client_connection_failures(&self) -> &[ClientId] {
+        &self.connection_failures
     }
 
     /// Disconnects all registered execution clients concurrently.

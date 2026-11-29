@@ -48,7 +48,8 @@
 //!
 //! Both `run()` (integrated event loop) and `start()` (manual lifecycle)
 //! follow this sequence.
-//! Startup aborts if a data or execution client returns a connection error.
+//! Startup aborts on a client connection error or if the shared `timeout_connection` deadline
+//! expires. A connection timeout error lists the IDs of clients that already failed in that phase.
 //!
 //! # Reconciliation
 //!
@@ -2211,7 +2212,11 @@ impl LiveNode {
         // A zero budget still admits immediately-ready clients
         live_timeout_at(deadline, self.kernel.connect_data_clients())
             .await
-            .map_err(|_| anyhow::anyhow!("data-connect timeout"))??;
+            .map_err(|_| {
+                let engine = self.kernel.data_engine();
+                client_connect_timeout("data-connect", engine.client_connection_failures())
+            })??;
+
         Ok(deadline)
     }
 
@@ -2230,7 +2235,10 @@ impl LiveNode {
             None => connect.await,
         };
 
-        result.map_err(|_| anyhow::anyhow!("exec-connect timeout"))?
+        result.map_err(|_| {
+            let engine = self.kernel.exec_engine().borrow();
+            client_connect_timeout("exec-connect", engine.client_connection_failures())
+        })?
     }
 
     /// Connects execution clients and checks all engines are connected.
@@ -3252,6 +3260,19 @@ async fn live_timeout_at<F: std::future::Future>(
     {
         tokio::time::timeout_at(deadline, future).await
     }
+}
+
+fn client_connect_timeout(phase: &str, failed_clients: &[ClientId]) -> anyhow::Error {
+    if failed_clients.is_empty() {
+        return anyhow::anyhow!("{phase} timeout");
+    }
+
+    let clients = failed_clients
+        .iter()
+        .map(ClientId::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    anyhow::anyhow!("{phase} timeout; failed clients: {clients}")
 }
 
 async fn drive_with_external_ingress<F, T>(
