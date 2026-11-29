@@ -169,7 +169,6 @@ jobs:
             codspeed.io:443
             gql.codspeed.io:443
             api.codspeed.io:443
-            *.s3.eu-west-1.amazonaws.com:443
 
       - name: Checkout repository
         # https://github.com/actions/checkout

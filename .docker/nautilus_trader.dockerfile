@@ -46,6 +46,7 @@ COPY scripts/package-version.sh ./scripts/
 COPY python/LICENSE ./python/
 COPY python/nautilus_trader ./python/nautilus_trader
 ARG CARGO_BUILD_JOBS=2
+ARG CARGO_PROFILE_RELEASE_LTO
 ARG TARGETARCH
 ARG TARGETVARIANT
 RUN --mount=type=cache,id=nautilus-registry-$TARGETARCH$TARGETVARIANT,target=/usr/local/cargo/registry,sharing=locked \

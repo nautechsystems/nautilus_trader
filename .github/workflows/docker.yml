@@ -31,7 +31,8 @@ jobs:
             runner: [self-hosted, Linux, X64, self-hosted-linux-x86]
             cache-scope: nautilus_trader-linux-amd64
           - platform: linux/arm64
-            runner: depot-ubuntu-22.04-arm-8
+            runner: ${{ github.ref_name == 'nightly' && 'ubuntu-22.04-arm' || 'depot-ubuntu-22.04-arm-8' }}
+            build-args: ${{ github.ref_name == 'nightly' && 'CARGO_PROFILE_RELEASE_LTO=thin' || '' }}
     steps:
       # https://github.com/step-security/harden-runner
       - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
@@ -122,7 +123,8 @@ jobs:
           platforms: ${{ matrix.platform }}
           pull: false
           labels: ${{ steps.meta.outputs.labels }}
-          # Depot spends minutes exporting layers that ARM64 nightlies rarely reuse
+          build-args: ${{ matrix.build-args }}
+          # ARM64 builds rarely reuse cached layers across runs
           cache-from: >-
             ${{ matrix.cache-scope && format('type=gha,scope={0}', matrix.cache-scope) || '' }}
           cache-to: >-
