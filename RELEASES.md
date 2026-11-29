@@ -276,6 +276,7 @@ Released on TBD (UTC).
 - Fixed Interactive Brokers stop orders refusing repeat edits (#5678), thanks @programskillforverification
 - Fixed Interactive Brokers historical tick requests skipping ticks at page boundaries (#5684), thanks @faysou
 - Fixed Kalshi trading with subaccount-restricted API keys (#5654), thanks for reporting @wangschien
+- Fixed Kalshi data startup reporting success after the session stopped
 - Fixed Kraken Futures order reports missing post-only and IOC flags (#5628), thanks @zhaow-de
 - Fixed Kraken Futures edit refusals causing local cancels of resting orders (#5614), thanks @zhaow-de
 - Fixed Kraken Futures snapshot flags and stalled buffered book updates (#5688), thanks @alex09x

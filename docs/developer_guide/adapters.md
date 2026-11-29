@@ -805,6 +805,14 @@ is observable. Reconciliation and strategy startup treat **connected as a readin
 - When transport connection completes before the socket becomes active, use a bounded
   `wait_until_active` step before subscribing or reporting readiness.
 
+If a background task clears a readiness flag when it stops, order startup so a later write cannot
+restore that flag for a stopped session. A startup acknowledgment describes the session at the time
+it was sent. Before returning success, check that the same session still owns live resources and
+that its transport and required bootstrap state are ready.
+
+Apply the same readiness checks to repeated `connect()` calls. If the current session is recovering,
+wait for it within the connection deadline or return an error.
+
 If connection fails after some resources start, clean up those resources. Leave the state consistent for retry
 or disposal.
 
@@ -2418,6 +2426,10 @@ when no test code is shared.
 
 Drive public client methods through mock HTTP or WebSocket servers. Assert emitted events,
 requests, connection state, subscription state, retry count, and shutdown behavior.
+
+For clients with background sessions, test that startup rolls back if the session stops before
+`connect()` returns. Test repeated `connect()` while the session is recovering and verify that
+a later retry can become ready.
 
 Prefer a notification owned by the test or mock when the operation exposes one. Subscribe before
 reading authoritative state, then recheck it after every notification so a transition between the
