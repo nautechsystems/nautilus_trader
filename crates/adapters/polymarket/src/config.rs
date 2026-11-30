@@ -394,7 +394,8 @@ pub struct PolymarketDataClientConfig {
     /// HTTP timeout in seconds.
     #[builder(default = 60)]
     pub http_timeout_secs: u64,
-    /// Maximum HTTP retries per Gamma request. `0` makes one attempt.
+    /// Maximum retries by the Gamma client per HTTP request. `0` disables these retries.
+    /// The HTTP transport can still replay a request after certain HTTP/2 errors.
     #[builder(default = RetryConfig::default().max_retries)]
     pub gamma_http_max_retries: u32,
     /// Timeout in seconds per market and reference-price WebSocket connection attempt,
