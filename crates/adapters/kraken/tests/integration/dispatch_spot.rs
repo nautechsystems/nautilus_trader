@@ -421,9 +421,10 @@ fn test_spot_execution_triggered_emits_order_triggered() {
 }
 
 /// A tracked order already reported triggered emits no second `OrderTriggered` when a later frame,
-/// such as its entry in a reconnect's open-orders snapshot, restates it triggered.
+/// such as its entry in a reconnect's open-orders snapshot, restates it triggered: the entry
+/// reaches the engine only as a report stating the order triggered.
 #[rstest]
-fn test_spot_execution_triggered_again_emits_nothing() {
+fn test_spot_execution_triggered_again_emits_no_second_trigger() {
     let state = WsDispatchState::new();
     let cid = ClientOrderId::new("uuid-spot-retrig");
     state.register_identity(
@@ -447,7 +448,15 @@ fn test_spot_execution_triggered_again_emits_nothing() {
             ExecutionEvent::Order(OrderEventAny::Triggered(_)),
         ]
     ));
-    assert!(events[1].is_empty(), "{:?}", events[1]);
+    assert!(
+        matches!(
+            events[1].as_slice(),
+            [ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills))]
+                if report.order_status == OrderStatus::Triggered && fills.is_empty()
+        ),
+        "{:?}",
+        events[1]
+    );
 }
 
 #[rstest]

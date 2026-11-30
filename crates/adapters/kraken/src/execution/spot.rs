@@ -48,8 +48,8 @@ use nautilus_live::{
 use nautilus_model::{
     accounts::AccountAny,
     enums::{
-        AccountType, OmsType, OrderSide, OrderType, PositionSide, TimeInForce, TrailingOffsetType,
-        TriggerType,
+        AccountType, OmsType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce,
+        TrailingOffsetType, TriggerType,
     },
     events::{OrderDeniedReason, OrderEventAny},
     identifiers::{
@@ -263,7 +263,8 @@ impl KrakenSpotExecutionClient {
 
     /// Restores dispatch context for the active orders this client submitted, so their stream
     /// updates after a restart dispatch as tracked orders rather than as reports. A quote-quantity
-    /// order gets back only its shortened client order ID and still reports, as at submission.
+    /// order gets back only its shortened client order ID and venue order ID and still reports, as
+    /// at submission.
     fn restore_active_orders(&self) {
         for order in active_orders(&self.core) {
             let client_order_id = order.client_order_id();
@@ -272,6 +273,11 @@ impl KrakenSpotExecutionClient {
             if kraken_cl_ord_id != client_order_id.as_str() {
                 self.truncated_id_map
                     .insert(kraken_cl_ord_id, client_order_id);
+            }
+
+            if let Some(venue_order_id) = order.venue_order_id() {
+                self.ws_dispatch_state
+                    .record_restored_venue_order_id(client_order_id, venue_order_id);
             }
 
             // Untracked as at submission, see `register_order_identity`
@@ -1517,7 +1523,12 @@ impl ExecutionClient for KrakenSpotExecutionClient {
             ts_init,
             None,
         );
-        mass_status.add_order_reports(order_reports);
+        mass_status.add_order_reports(
+            order_reports
+                .into_iter()
+                .map(with_startup_fill_status)
+                .collect(),
+        );
         mass_status.add_fill_reports(fill_reports);
         mass_status.add_position_reports(position_reports);
         // One cutoff covers every historical query above, so record it with the completeness of
@@ -2066,6 +2077,18 @@ fn handle_cancel_failure(
             );
         }
     }
+}
+
+/// Returns an open order report with a fill as partially filled. A Spot order row states no
+/// partial fill. The mass status reads the order's trades with it, so reconciliation infers only
+/// what they leave unexplained, such as a fill older than the lookback. Periodic checks and lookups
+/// read no trades, and the stream delivers the trade they would infer, so they keep the row's
+/// status.
+fn with_startup_fill_status(mut report: OrderStatusReport) -> OrderStatusReport {
+    if report.order_status == OrderStatus::Accepted && report.filled_qty.is_positive() {
+        report.order_status = OrderStatus::PartiallyFilled;
+    }
+    report
 }
 
 /// Returns the open or in-flight cached orders that this client submitted on its account.

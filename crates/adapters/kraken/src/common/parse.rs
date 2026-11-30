@@ -44,8 +44,8 @@ use crate::{
         },
         enums::{
             KrakenFuturesOrderEventType, KrakenFuturesOrderLifecycleStatus, KrakenFuturesOrderType,
-            KrakenInstrumentType, KrakenOrderSide, KrakenOrderStatus, KrakenOrderType,
-            KrakenPositionSide, KrakenSpotTrigger, KrakenTriggerSignal,
+            KrakenInstrumentType, KrakenOrderSide, KrakenOrderType, KrakenPositionSide,
+            KrakenSpotTrigger, KrakenTriggerSignal,
         },
     },
     http::models::{
@@ -770,6 +770,7 @@ pub fn parse_order_status_report(
 
     let order_side = OrderSide::from(order.descr.order_side).into();
     let order_type = order.descr.ordertype.into();
+    let order_status = order.status.into();
 
     // Kraken returns expiretm=0 for GTC orders, so check for actual expiration value
     let has_expiration = order.expiretm.is_some_and(|t| t > 0.0);
@@ -789,13 +790,6 @@ pub fn parse_order_status_report(
         instrument.size_precision(),
         "order.vol_exec",
     )?;
-
-    // A Spot order row has no partially filled status, so an open order with a fill reports one,
-    // as a Futures order does, and reconciliation can infer a fill it does not read
-    let order_status = match order.status {
-        KrakenOrderStatus::Open if filled_qty.is_positive() => OrderStatus::PartiallyFilled,
-        status => status.into(),
-    };
 
     let ts_accepted = parse_millis_timestamp(order.opentm, "order.opentm")?;
 
@@ -2304,17 +2298,18 @@ mod tests {
         assert_eq!(report.trigger_price, None);
     }
 
-    /// An open row with a filled quantity reports partially filled, since an order row states no
-    /// such status, and a row in any other status keeps the status Kraken states. The input is
-    /// synthetic: a captured open limit row of 5 with its status and filled quantity replaced.
+    /// A row reports the status Kraken states with its filled quantity, so an open row with a fill
+    /// reports accepted: only the startup mass status, which reads the order's trades with it,
+    /// reports such an order partially filled. The input is synthetic: a captured open limit row of
+    /// 5 with its status and filled quantity replaced.
     #[rstest]
     #[case::open_unfilled("open", "0.00000000", OrderStatus::Accepted)]
-    #[case::open_partially_filled("open", "2.00000000", OrderStatus::PartiallyFilled)]
+    #[case::open_partially_filled("open", "2.00000000", OrderStatus::Accepted)]
     #[case::pending("pending", "0.00000000", OrderStatus::Initialized)]
     #[case::closed("closed", "5.00000000", OrderStatus::Filled)]
     #[case::canceled_partially_filled("canceled", "2.00000000", OrderStatus::Canceled)]
     #[case::expired_partially_filled("expired", "2.00000000", OrderStatus::Expired)]
-    fn test_parse_order_status_report_reads_an_open_row_with_a_fill_as_partially_filled(
+    fn test_parse_order_status_report_keeps_the_status_kraken_states(
         #[case] status: &str,
         #[case] vol_exec: &str,
         #[case] expected: OrderStatus,

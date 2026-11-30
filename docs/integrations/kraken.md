@@ -856,9 +856,11 @@ page, with a cap of 500 pages per read. Reaching the cap logs a warning:
 - Startup mass status reads closed orders alongside open ones, so an order that reached a terminal
   state while the node was down is reconciled. The reconciliation lookback bounds the read, and a
   closed-order read cut short by the page cap leaves the mass status incomplete.
-- A Spot order row has no partially filled status, so an open order with a filled quantity reports
-  `PARTIALLY_FILLED`, as a Futures order does. Reconciliation can then infer a fill the trade history
-  read does not return, such as one older than the lookback.
+- A Spot order row has no partially filled status. Startup mass status reports an open order with a
+  filled quantity as `PARTIALLY_FILLED`, since it reads the order's trades with it, so reconciliation
+  infers only a fill they leave unexplained, such as one older than the lookback. Open-order checks
+  and single-order lookups read no trades: they report the row `ACCEPTED` with its filled quantity
+  and infer no fill, since the executions stream delivers the trade.
 - A report carries the order's own prices, not the row's top-level `price`. That field is the average fill
   price and reads zero on an unfilled order. The report's `avg_px` comes from `cost` and `vol_exec`.
 
@@ -925,10 +927,19 @@ Before subscribing to executions, the Spot execution client restores the orders 
 cache holds open or in flight. Their stream updates then apply as order events, and a fill carries the
 venue trade ID and fee. For an order Kraken had accepted, the restore also seeds its symbol, so a frame
 that omits `symbol` still applies. It marks a triggered order, so a reconnect's open-orders snapshot does
-not trigger it again, and a frame that omits `order_qty` keeps the order's quantity. Fills made while the
-node was down reach the engine only through reconciliation: startup reconciliation applies them, and the
-stream's later fills apply on top. With startup reconciliation off, or the instrument outside
-`reconciliation_instrument_ids`, the order lacks them until another reconciliation check reads it.
+not trigger it again, and a frame that omits `order_qty` keeps the latest quantity Kraken confirmed, even
+when it echoes the order's `cl_ord_id`. As for an order submitted in the session, a reconnect's
+open-orders snapshot applies terms changed while the stream was down, such as a resize, before the
+order's next fill, and a triggered stop-limit whose limit the snapshot states as resting stays
+triggered. Fills made while the node was down reach the engine only through reconciliation: startup
+reconciliation applies them, and the stream's later fills apply on top. With startup reconciliation
+off, or the instrument outside `reconciliation_instrument_ids`, the order lacks them until a
+reconciliation check reads it closed.
+
+Kraken keeps an order's venue order ID through an amend, so another venue order whose frames echo the
+`cl_ord_id` of an order restored with a venue order ID is a new order reusing that ID, shortened or
+not. Its frames report without the client order ID, so they apply to the order holding their own venue
+order ID and leave the restored order alone. This covers a quote-quantity order's ID as well.
 
 These orders are not restored, and until a reconnect restates them each of their frames reports alone,
 as described under [Orders placed outside the node](#orders-placed-outside-the-node). Kraken's documented

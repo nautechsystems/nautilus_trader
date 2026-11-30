@@ -136,6 +136,32 @@ fn execution_inner(
         return;
     };
 
+    // Kraken keeps an order's venue order ID through an amend, so another venue order echoing a
+    // restored order's `cl_ord_id` is a new order reusing it, which dispatches by its own venue
+    // order ID alone
+    let unlinked;
+    let exec = match exec.cl_ord_id.as_deref() {
+        Some(id) => {
+            let cid = resolve_client_order_id(id, truncated_id_map);
+
+            if state.is_restored_at_other_venue_order(&cid, &exec.order_id) {
+                log::warn!(
+                    "Kraken Spot order {} echoes cl_ord_id {id} of restored order {cid}, \
+                     dispatching it without the client order ID",
+                    exec.order_id,
+                );
+                unlinked = KrakenWsExecutionData {
+                    cl_ord_id: None,
+                    ..exec.clone()
+                };
+                &unlinked
+            } else {
+                exec
+            }
+        }
+        None => exec,
+    };
+
     // Mirror the existing behavior: cache the order quantity by truncated cli
     // ord id so the parser can fall back to it for quote-quantity orders.
     let cached_qty = exec
@@ -146,20 +172,19 @@ fn execution_inner(
         order_qty_cache.insert(cl_ord_id.clone(), qty);
     }
 
-    // Resolve the `ClientOrderId`. When the frame carries `cl_ord_id` we
-    // resolve it through the truncation map and seed the venue-id cache so
-    // later delta frames (which routinely omit `cl_ord_id`) can recover it.
-    // When `cl_ord_id` is absent we consult the cache; without this lookup a
-    // tracked order's delta `new` would fall through to the untracked report
-    // path and the strategy would never see `OrderAccepted` (issue #4051).
-    let resolved_id = match exec.cl_ord_id.as_ref() {
-        Some(id) => {
+    // Resolve the `ClientOrderId`. The venue-id cache answers first, so a venue order bound to a
+    // client order ID keeps it whatever `cl_ord_id` its frames echo. Otherwise a frame's
+    // `cl_ord_id` resolves through the truncation map and seeds the cache so later delta frames
+    // (which routinely omit `cl_ord_id`) can recover it; without the cache a tracked order's delta
+    // `new` would fall through to the untracked report path and the strategy would never see
+    // `OrderAccepted` (issue #4051).
+    let resolved_id = state.lookup_order_client_id(&exec.order_id).or_else(|| {
+        exec.cl_ord_id.as_ref().map(|id| {
             let cid = resolve_client_order_id(id, truncated_id_map);
             state.cache_order_client_id(&exec.order_id, cid);
-            Some(cid)
-        }
-        None => state.lookup_order_client_id(&exec.order_id),
-    };
+            cid
+        })
+    });
 
     // Stale-report suppression for previously-tracked orders that already
     // reached the filled terminal state.
@@ -191,18 +216,18 @@ fn execution_inner(
     }
 
     // Status update. A tracked order's frame can omit its type and quantity, which its identity
-    // holds.
+    // holds. The identity carries the latest quantity the venue confirmed, which a `cl_ord_id` the
+    // frame echoes can predate.
     match parse_ws_retained_order_status_report(
         exec,
         None,
         identity.as_ref().map(|identity| identity.order_type),
         instrument,
         account_id,
-        cached_qty.or_else(|| {
-            identity
-                .as_ref()
-                .map(|identity| identity.quantity.as_decimal())
-        }),
+        identity
+            .as_ref()
+            .map(|identity| identity.quantity.as_decimal())
+            .or(cached_qty),
         ts_init,
     ) {
         Ok(mut report) => {
@@ -215,6 +240,7 @@ fn execution_inner(
                     &report,
                     exec.exec_type,
                     exec.exec_id.is_some(),
+                    exec.order_qty.is_some(),
                     client_order_id,
                     identity,
                     state,
@@ -446,6 +472,7 @@ fn status_tracked(
     report: &OrderStatusReport,
     exec_type: KrakenExecType,
     has_fill: bool,
+    states_order_qty: bool,
     client_order_id: ClientOrderId,
     identity: &OrderIdentity,
     state: &WsDispatchState,
@@ -456,6 +483,15 @@ fn status_tracked(
     let venue_order_id = report.venue_order_id;
     let ts_event = report.ts_last;
     let trader_id = emitter.trader_id();
+
+    // A reconnect's open-orders snapshot states an order whole as `new`, with any terms that
+    // changed while the stream was down
+    if exec_type == KrakenExecType::New
+        && states_order_qty
+        && state.emitted_accepted.contains(&client_order_id)
+    {
+        restate_tracked(report, client_order_id, identity, state, emitter);
+    }
 
     // Amended (user modify) and Restated (engine adjustment) both surface
     // post-modify state. Refresh tracked quantity (size may have changed) and
@@ -604,6 +640,53 @@ fn status_tracked(
             state.cleanup_terminal(&client_order_id);
         }
         _ => {}
+    }
+}
+
+/// Sends a tracked order's restated terms as a report, so the engine applies a change made while
+/// the stream was down before the order's next fill, then takes the stated quantity.
+///
+/// The report states the fills this stream has counted, so the engine infers none from it. A
+/// trailing stop's report states no price or trigger, since its frames can state them as offsets.
+fn restate_tracked(
+    report: &OrderStatusReport,
+    client_order_id: ClientOrderId,
+    identity: &OrderIdentity,
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+) {
+    let mut restated = report.clone();
+    if let Some(filled_qty) = state.previous_filled_qty(&client_order_id) {
+        restated.filled_qty = filled_qty;
+    }
+
+    // A triggered stop-limit's limit resting on the book restates as `new`
+    if restated.order_status == OrderStatus::Accepted
+        && restated.filled_qty.is_zero()
+        && state.is_triggered(&client_order_id)
+    {
+        restated.order_status = OrderStatus::Triggered;
+    }
+
+    if matches!(
+        identity.order_type,
+        OrderType::TrailingStopMarket | OrderType::TrailingStopLimit
+    ) {
+        restated.price = None;
+        restated.trigger_price = None;
+    }
+
+    let restatement = ExecutionReport::OrderWithFills(Box::new(restated), Vec::new());
+    match emitter.try_send_execution_report(restatement) {
+        Ok(()) => {
+            state.update_identity_quantity(&client_order_id, report.quantity);
+
+            // The engine triggers the order from the report
+            if report.order_status == OrderStatus::Triggered {
+                state.insert_triggered(client_order_id);
+            }
+        }
+        Err(e) => log::warn!("Failed to restate Kraken Spot order {client_order_id}: {e}"),
     }
 }
 

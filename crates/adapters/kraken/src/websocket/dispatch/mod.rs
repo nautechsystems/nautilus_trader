@@ -192,12 +192,17 @@ pub struct WsDispatchState {
     ///
     /// Populated whenever a frame resolves a `cl_ord_id`, and for a restored
     /// order whose venue order id the cache holds (first writer wins, keyed
-    /// by venue `order_id`). Consulted when `exec.cl_ord_id` is `None`.
-    /// Mirrors the `venue_client_map` used by the futures dispatch path.
+    /// by venue `order_id`). Consulted before a frame's `cl_ord_id`, so a
+    /// venue order keeps the client order ID it is bound to. Mirrors the
+    /// `venue_client_map` used by the futures dispatch path.
     ///
     /// Eviction policy matches `order_symbol_cache`: cleared on terminal
     /// exec types and bounded by `DEDUP_CAPACITY` as a safety net.
     pub order_client_id_cache: DashMap<String, ClientOrderId>,
+    /// Venue order ID of each active order the Spot client restored with one, keyed by client
+    /// order ID, so a frame of another venue order that echoes the order's `cl_ord_id` is told
+    /// apart from the order's own. Bounded by `DEDUP_CAPACITY` as a safety net.
+    restored_venue_order_ids: DashMap<ClientOrderId, VenueOrderId>,
     /// Last snapshot of qty / filled / price / `trigger_price` seen on a
     /// tracked `OpenOrdersDelta`.
     ///
@@ -244,6 +249,7 @@ impl Default for WsDispatchState {
             filled_orders: DashSet::default(),
             order_symbol_cache: DashMap::new(),
             order_client_id_cache: DashMap::new(),
+            restored_venue_order_ids: DashMap::new(),
             delta_snapshots: DashMap::new(),
             order_filled_qty: DashMap::new(),
             pending_removals: DashMap::new(),
@@ -339,6 +345,11 @@ impl WsDispatchState {
         self.emitted_triggered.insert(cid)
     }
 
+    /// Returns whether an `OrderTriggered` was emitted for the order.
+    pub(crate) fn is_triggered(&self, cid: &ClientOrderId) -> bool {
+        self.emitted_triggered.contains(cid)
+    }
+
     /// Marks an order as having reached the filled terminal state.
     pub fn insert_filled(&self, cid: ClientOrderId) {
         self.evict_if_full(&self.filled_orders);
@@ -403,6 +414,28 @@ impl WsDispatchState {
     /// the order reaches a terminal state on the executions stream.
     pub fn forget_order_client_id(&self, order_id: &str) {
         self.order_client_id_cache.remove(order_id);
+    }
+
+    /// Records the venue order ID of an active order the Spot client restores.
+    pub(crate) fn record_restored_venue_order_id(
+        &self,
+        client_order_id: ClientOrderId,
+        venue_order_id: VenueOrderId,
+    ) {
+        self.evict_map_if_full(&self.restored_venue_order_ids);
+        self.restored_venue_order_ids
+            .insert(client_order_id, venue_order_id);
+    }
+
+    /// Returns whether `cid` names a restored order whose venue order ID is not `order_id`.
+    pub(crate) fn is_restored_at_other_venue_order(
+        &self,
+        cid: &ClientOrderId,
+        order_id: &str,
+    ) -> bool {
+        self.restored_venue_order_ids
+            .get(cid)
+            .is_some_and(|venue_order_id| venue_order_id.as_str() != order_id)
     }
 
     /// Atomically inserts a trade id into the dedup set.
@@ -993,6 +1026,29 @@ mod tests {
             state
                 .lookup_order_client_id(RESTORED_VENUE_ORDER_ID)
                 .is_none()
+        );
+    }
+
+    /// Only a venue order other than the one a restored order holds is told apart from it.
+    #[rstest]
+    #[case::own_venue_order(RESTORED_VENUE_ORDER_ID, true, false)]
+    #[case::other_venue_order("ONEWVO-BBBBB-BBBBBB", true, true)]
+    #[case::not_restored("ONEWVO-BBBBB-BBBBBB", false, false)]
+    fn test_is_restored_at_other_venue_order(
+        #[case] order_id: &str,
+        #[case] restored: bool,
+        #[case] expected: bool,
+    ) {
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-20260515-120000-001-001-1");
+
+        if restored {
+            state.record_restored_venue_order_id(cid, VenueOrderId::from(RESTORED_VENUE_ORDER_ID));
+        }
+
+        assert_eq!(
+            state.is_restored_at_other_venue_order(&cid, order_id),
+            expected
         );
     }
 
