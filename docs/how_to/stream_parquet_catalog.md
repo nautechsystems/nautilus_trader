@@ -77,11 +77,17 @@ This holds only while each staged type's `ts_init` does not decrease, across all
 Rotation compares a row with the open file alone, so a late row at or before a sealed file's last
 `ts_init` lands in a later file, which can then overlap the sealed file's interval and fail promotion.
 
-Interval-based promotion and explicit seals, such as the Rust `FeatherWriter::seal`, do not follow
-`ts_init`: they seal every open file when they run, so a row written afterward with the same
-`ts_init` as a sealed file's last row starts the next file. Unless the later rows are exact bar
-replays, promotion rejects the overlapping catalog interval and sets that source aside. Leave
-`promotion_interval_ms` unset when rows sharing a `ts_init` must stay in one file.
+Interval-based promotion follows `ts_init` as well. It seals each open file except the rows at the
+file's latest `ts_init`, which a later row can still share: they move to the next file and stay
+staged until a row with a later `ts_init` arrives or the writer closes, so rows sharing a `ts_init`
+reach the catalog together. A file holding only such rows stays open. This also holds only while
+each staged type's `ts_init` does not decrease: after a late row, promotion seals the whole file until
+a row with a later `ts_init` arrives.
+
+Close and explicit seals, such as the Rust `FeatherWriter::seal`, seal every open file, so a row
+written afterward with the same `ts_init` as a sealed file's last row starts the next file. Unless
+the later rows are exact bar replays, promotion rejects the overlapping catalog interval and sets
+that source aside.
 
 ## Understand query visibility
 
@@ -147,6 +153,11 @@ crashed process leaves its open files unlocked. Recovery seals each unlocked reg
 the complete record batches, drops any bytes after them with a warning, and renames the file to
 `.feather`. It removes a partial file that has no complete record batch and leaves an empty one in
 place. A read error other than a write cut short leaves the file for a later recovery pass.
+
+To move a file's latest rows to the next file, promotion first copies them to a `.feather.held` file
+named after it, then cuts them off the file and seals it. A crash in between leaves the copy:
+recovery removes it while its file still ends at the copied rows' `ts_init`, and otherwise recovers
+it as a `-held.feather` file of its own, so the rows reach the catalog once.
 
 Recovery runs when a streaming writer starts on the run folder, and when
 `ParquetDataCatalog.read_backtest()`, `read_live_run()`, or `convert_stream_to_data()` reads the

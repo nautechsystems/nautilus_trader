@@ -228,7 +228,7 @@ fn run_staging_worker(
             }
             StagingMessage::Seal(reply) => {
                 let result = writer
-                    .seal()
+                    .seal_for_promotion()
                     .map(|()| sealed_rx.try_iter().collect())
                     .map_err(|e| e.to_string());
                 let _ = reply.send(StagingReply::SealedPaths(result));
@@ -816,6 +816,9 @@ mod tests {
             .unwrap();
         let mut promoted = Vec::new();
 
+        // Each write rotates the previous quote's file, the newest staying staged
+        writer.write_data(Data::Quote(quote_at(0))).unwrap();
+
         for timestamp in 1..=32 {
             writer.write_data(Data::Quote(quote_at(timestamp))).unwrap();
             promoted.push(files_rx.recv_timeout(Duration::from_secs(5)).unwrap());
@@ -928,6 +931,7 @@ mod tests {
         let (files_tx, files_rx) = mpsc::channel();
         writer.write_data(Data::Quote(quote_at(1))).unwrap();
         writer.write_data(Data::Quote(quote_at(2))).unwrap();
+        writer.write_data(Data::Quote(quote_at(3))).unwrap();
         let backend = RecordingBackend {
             files: files_tx,
             fail: true,
@@ -1041,6 +1045,7 @@ mod tests {
         )
         .unwrap();
         writer.write_data(Data::Quote(quote_at(1))).unwrap();
+        writer.write_data(Data::Quote(quote_at(2))).unwrap();
 
         let error = writer
             .prepare_promotion(
@@ -1087,6 +1092,7 @@ mod tests {
             .write_any(Box::new(FeatherWriter::seal))
             .unwrap();
         worker.client.write_data(Data::Quote(quote_at(2))).unwrap();
+        worker.client.write_data(Data::Quote(quote_at(3))).unwrap();
         std::fs::remove_file(directory.path().join("quotes/quotes_0-1.feather.partial")).unwrap();
 
         assert_eq!(
