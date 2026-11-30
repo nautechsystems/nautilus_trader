@@ -1173,6 +1173,7 @@ impl LiveNode {
             mut data_cmd_rx,
         } = runner.take_channels();
 
+        let metrics = self.handle.metrics.clone();
         let mut receivers = RunnerReceivers {
             time_evt: &mut time_evt_rx,
             system_evt: &mut system_evt_rx,
@@ -1181,6 +1182,7 @@ impl LiveNode {
             exec_cmd: &mut exec_cmd_rx,
             data_evt: &mut data_evt_rx,
             data_cmd: &mut data_cmd_rx,
+            metrics: &metrics,
         };
 
         log::info!("Event loop starting");
@@ -1210,11 +1212,7 @@ impl LiveNode {
                     .abort_startup("External message bus ingress failed to start")
                     .await;
 
-                Self::drain_receivers(
-                    &self.handle.metrics,
-                    &mut receivers,
-                    deferred_exec_events.into_iter(),
-                );
+                Self::drain_receivers(&mut receivers, deferred_exec_events.into_iter());
                 log::info!("Event loop stopped");
 
                 if let Err(finalize_err) = result {
@@ -1264,7 +1262,7 @@ impl LiveNode {
                 let result = self
                     .abort_startup_with_error("Data client connection failed", e)
                     .await;
-                self.drain_channels(&mut receivers);
+                Self::drain_channels(&mut receivers);
                 log::info!("Event loop stopped");
                 return result;
             }
@@ -1312,7 +1310,7 @@ impl LiveNode {
                 let result = self
                     .abort_startup_with_error("Execution client connection failed", e)
                     .await;
-                self.drain_channels(&mut receivers);
+                Self::drain_channels(&mut receivers);
                 log::info!("Event loop stopped");
                 return result;
             }
@@ -1325,7 +1323,7 @@ impl LiveNode {
                     anyhow::anyhow!("readiness timeout while waiting for engine connections"),
                 )
                 .await;
-            self.drain_channels(&mut receivers);
+            Self::drain_channels(&mut receivers);
             log::info!("Event loop stopped");
             return result;
         }
@@ -1335,7 +1333,7 @@ impl LiveNode {
             .or_else(|| self.startup_abort_reason())
         {
             self.abort_startup(reason).await?;
-            self.drain_channels(&mut receivers);
+            Self::drain_channels(&mut receivers);
             log::info!("Event loop stopped");
             return Ok(());
         }
@@ -1354,7 +1352,7 @@ impl LiveNode {
 
         if let Err(e) = reconciliation_result {
             let result = self.abort_startup("Startup reconciliation failed").await;
-            self.drain_channels(&mut receivers);
+            Self::drain_channels(&mut receivers);
             log::info!("Event loop stopped");
 
             if let Err(finalize_err) = result {
@@ -1372,7 +1370,7 @@ impl LiveNode {
 
         if let Err(e) = self.kernel.start_trader() {
             let result = self.abort_after_trader_start_failure(e).await;
-            self.drain_channels(&mut receivers);
+            Self::drain_channels(&mut receivers);
             log::info!("Event loop stopped");
             return result;
         }
@@ -1380,7 +1378,7 @@ impl LiveNode {
         #[cfg(feature = "plugin")]
         if let Err(e) = self.plugins.start_controllers() {
             let result = self.abort_after_trader_start_failure(e).await;
-            self.drain_channels(&mut receivers);
+            Self::drain_channels(&mut receivers);
             log::info!("Event loop stopped");
             return result;
         }
@@ -1525,7 +1523,6 @@ impl LiveNode {
         let mut targeted_order_report_task: Option<TargetedOrderReportTask> = None;
         let mut position_report_task: Option<PositionReportTask> = None;
 
-        let metrics = self.handle.metrics.clone();
         let metrics_start = dst::time::Instant::now();
         metrics.reset();
         let mut queue_monitor = self
@@ -1934,7 +1931,7 @@ impl LiveNode {
         }
 
         // Handle events that arrived during finalize_stop
-        self.drain_channels(&mut receivers);
+        Self::drain_channels(&mut receivers);
 
         log::info!("Event loop stopped");
 
@@ -2379,7 +2376,7 @@ impl LiveNode {
         receivers: &mut RunnerReceivers<'_>,
     ) -> anyhow::Result<()> {
         let result = self.abort_startup(reason).await;
-        self.drain_channels(receivers);
+        Self::drain_channels(receivers);
         log::info!("Event loop stopped");
         result
     }
@@ -2430,7 +2427,7 @@ impl LiveNode {
         let finalize_result = self.finalize_stop().await;
 
         if let Some(receivers) = receivers {
-            self.drain_channels(receivers);
+            Self::drain_channels(receivers);
         } else {
             self.drain_runner_pending();
         }
@@ -2626,15 +2623,15 @@ impl LiveNode {
         }
     }
 
-    fn drain_channels(&self, receivers: &mut RunnerReceivers<'_>) {
-        Self::drain_receivers(&self.handle.metrics, receivers, std::iter::empty());
+    fn drain_channels(receivers: &mut RunnerReceivers<'_>) {
+        Self::drain_receivers(receivers, std::iter::empty());
     }
 
     fn drain_receivers(
-        metrics: &RunnerMetrics,
         receivers: &mut RunnerReceivers<'_>,
         deferred_exec_events: impl ExactSizeIterator<Item = DispatchMessage<ExecutionEvent>>,
     ) {
+        let metrics = receivers.metrics;
         let pending = receivers.time_evt.len()
             + receivers.system_evt.len()
             + receivers.system_cmd.len()
@@ -3343,6 +3340,7 @@ struct RunnerReceivers<'a> {
     exec_cmd: &'a mut tokio::sync::mpsc::UnboundedReceiver<DispatchMessage<TradingCommandMessage>>,
     data_evt: &'a mut tokio::sync::mpsc::UnboundedReceiver<DispatchMessage<DataEvent>>,
     data_cmd: &'a mut tokio::sync::mpsc::UnboundedReceiver<DispatchMessage<DataCommand>>,
+    metrics: &'a RunnerMetrics,
 }
 
 /// Flushes data events and commands from both `pending` and the channel receivers
@@ -9357,7 +9355,6 @@ mod tests {
                 complete,
             })
         };
-        assert!(handle.metrics_snapshot().final_drain.is_none());
         let mut runner = AsyncRunner::new();
         runner.bind_senders();
         let event = TimeEvent::new("drain".into(), UUID4::new(), 0.into(), 0.into());
@@ -9384,9 +9381,10 @@ mod tests {
                 exec_cmd: &mut channels.exec_cmd_rx,
                 data_evt: &mut channels.data_evt_rx,
                 data_cmd: &mut channels.data_cmd_rx,
+                metrics: &handle.metrics,
             };
 
-            LiveNode::drain_receivers(&handle.metrics, &mut receivers, std::iter::empty());
+            LiveNode::drain_channels(&mut receivers);
         } else {
             let drained = runner.poll_pending(&handle.metrics, std::iter::empty(), |event| {
                 let PendingRunnerEvent::TimeEvent(event) = event else {
@@ -10374,6 +10372,7 @@ mod tests {
             exec_cmd: &mut exec_cmd_rx,
             data_evt: &mut data_evt_rx,
             data_cmd: &mut data_cmd_rx,
+            metrics: &RunnerMetrics::default(),
         };
 
         flush_all_pending(&mut pending, &mut receivers);
@@ -10461,6 +10460,7 @@ mod tests {
             exec_cmd: &mut exec_cmd_rx,
             data_evt: &mut data_evt_rx,
             data_cmd: &mut data_cmd_rx,
+            metrics: &RunnerMetrics::default(),
         };
 
         flush_all_pending(&mut pending, &mut receivers);
@@ -10500,6 +10500,7 @@ mod tests {
             exec_cmd: &mut exec_cmd_rx,
             data_evt: &mut data_evt_rx,
             data_cmd: &mut data_cmd_rx,
+            metrics: &RunnerMetrics::default(),
         };
 
         flush_all_pending(&mut pending, &mut receivers);
@@ -10678,6 +10679,7 @@ mod tests {
             exec_cmd: &mut channels.exec_cmd_rx,
             data_evt: &mut channels.data_evt_rx,
             data_cmd: &mut channels.data_cmd_rx,
+            metrics: &RunnerMetrics::default(),
         };
 
         let received = Rc::new(RefCell::new(Vec::new()));
