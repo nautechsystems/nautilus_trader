@@ -89,7 +89,7 @@ use nautilus_model::events::OrderEventAny;
 
 use crate::dispatch::drain_callbacks;
 #[cfg(feature = "node")]
-use crate::node::{LiveNodeHandle, NodeState};
+use crate::node::{LiveNodeHandle, NodeState, RunnerMetrics};
 
 /// Asynchronous implementation of `DataCommandSender` for live environments.
 #[derive(Debug)]
@@ -676,6 +676,7 @@ impl AsyncRunner {
 
     pub(crate) fn poll_pending(
         &mut self,
+        metrics: &RunnerMetrics,
         deferred_exec_events: impl ExactSizeIterator<Item = DispatchMessage<ExecutionEvent>>,
         mut process: impl FnMut(PendingRunnerEvent),
     ) -> usize {
@@ -699,6 +700,7 @@ impl AsyncRunner {
             + pending.5
             + pending.6
             + deferred_exec_events.len();
+        metrics.record_final_drain(total, 0, false);
         log::debug!("Draining shutdown queues ({total} events initially pending)");
         let mut progress = 0_usize;
 
@@ -706,6 +708,7 @@ impl AsyncRunner {
             process(event);
             progress += 1;
             if progress.is_multiple_of(10_000) {
+                metrics.record_final_drain(total, progress, false);
                 log::debug!("Processed {progress} events during shutdown drain");
             }
         };
@@ -759,6 +762,7 @@ impl AsyncRunner {
             PendingRunnerEvent::DataCommand,
             &mut process,
         );
+        metrics.record_final_drain(total, processed, true);
         log::debug!("Drained {processed} remaining events during shutdown");
         processed
     }
@@ -1180,6 +1184,7 @@ mod tests {
     #[tokio::test]
     async fn test_startup_deferred_execution_events_drain_in_order(#[case] recv: bool) {
         let mut runner = AsyncRunner::new();
+        let metrics = RunnerMetrics::default();
         let expected = ["O-DURING-CONNECT", "O-AFTER-CONNECT"].map(ClientOrderId::from);
 
         let [deferred, queued] = expected.map(|id| {
@@ -1217,10 +1222,10 @@ mod tests {
                 record(event);
             }
 
-            assert_eq!(runner.poll_pending(std::iter::empty(), record), 0);
+            assert_eq!(runner.poll_pending(&metrics, std::iter::empty(), record), 0);
         } else {
             assert_eq!(
-                runner.poll_pending(std::iter::once(deferred), record),
+                runner.poll_pending(&metrics, std::iter::once(deferred), record),
                 expected.len()
             );
         }
@@ -1232,6 +1237,7 @@ mod tests {
     #[rstest]
     fn test_poll_pending_processes_entry_snapshot_across_channels() {
         let mut runner = AsyncRunner::new();
+        let metrics = RunnerMetrics::default();
         let time_evt_tx = runner.time_evt_tx.clone();
         let data_evt_tx = runner.data_evt_tx.clone();
         let data_cmd_tx = runner.data_cmd_tx.clone();
@@ -1307,7 +1313,7 @@ mod tests {
         let mut processed_by_channel = [0; 7];
         let mut processed_order = Vec::new();
 
-        let first = runner.poll_pending(std::iter::empty(), |event| match event {
+        let first = runner.poll_pending(&metrics, std::iter::empty(), |event| match event {
             PendingRunnerEvent::TimeEvent(_) => {
                 processed_by_channel[0] += 1;
                 processed_order.push("time");
@@ -1341,7 +1347,7 @@ mod tests {
             }
         });
 
-        let second = runner.poll_pending(std::iter::empty(), |event| match event {
+        let second = runner.poll_pending(&metrics, std::iter::empty(), |event| match event {
             PendingRunnerEvent::DataEvent(_) => {
                 processed_by_channel[5] += 1;
                 processed_order.push("data_event");
