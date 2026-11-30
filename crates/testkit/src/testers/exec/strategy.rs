@@ -2162,8 +2162,11 @@ impl ExecTester {
         strategy_id: StrategyId,
         client_id: Option<ClientId>,
     ) {
-        // Reach INITIALIZED contingent legs that the open/emulated/inflight indexes
-        // miss. Skip non-bracket lists so the configured cancel mode owns them.
+        let venue_wide =
+            !self.config.use_individual_cancels_on_stop && !self.config.use_batch_cancel_on_stop;
+
+        // The venue-wide cancel covers open plain orders. Staged children and
+        // algorithmic orders still need their individual cancel route.
         let bracket_targets: Vec<ClientOrderId> = {
             let cache = self.cache();
             let mut targets = Vec::new();
@@ -2185,6 +2188,7 @@ impl ExecTester {
                     if let Some(order) = cache.order(cid)
                         && !order.is_closed()
                         && !order.is_pending_cancel()
+                        && (!venue_wide || !order.is_open() || order.exec_algorithm_id().is_some())
                     {
                         targets.push(*cid);
                     }

@@ -3828,10 +3828,19 @@ fn rejected_event_for(order: &OrderAny) -> OrderRejected {
 // Bracket TP/SL legs stay INITIALIZED until the entry fills; on_stop must reach
 // them via cache.order_lists() since no live index covers them.
 #[rstest]
-fn test_on_stop_cancels_initialized_bracket_legs(
+#[case::initialized(false, false, false)]
+#[case::resting_default(true, false, false)]
+#[case::resting_individual(true, true, false)]
+#[case::resting_batch(true, false, true)]
+fn test_on_stop_cancels_bracket_legs_once(
+    #[case] resting: bool,
+    #[case] individual: bool,
+    #[case] batch: bool,
     mut config: ExecTesterConfig,
     instrument: InstrumentAny,
 ) {
+    config.use_individual_cancels_on_stop = individual;
+    config.use_batch_cancel_on_stop = batch;
     config.enable_brackets = true;
     config.bracket_offset_ticks = 100;
     config.close_positions_on_stop = false;
@@ -3853,26 +3862,44 @@ fn test_on_stop_cancels_initialized_bracket_legs(
     }
     .expect("order list cached");
 
-    let expected_ids: AHashSet<ClientOrderId> =
-        order_list.client_order_ids.iter().copied().collect();
+    let parent_id = entry.client_order_id();
+    if resting {
+        ack_order_in_cache(&cache, parent_id, "V-ENTRY");
+    }
 
     let saver = capture_exec_cancels();
 
     tester.on_stop().unwrap();
 
-    let canceled_list = cancel_order_ids(&saver);
-    let canceled: AHashSet<ClientOrderId> = canceled_list.iter().copied().collect();
-    assert!(
-        expected_ids.is_subset(&canceled),
-        "expected all bracket legs to be canceled; expected {expected_ids:?}, canceled {canceled:?}",
-    );
-    // Each leg cancelled exactly once: guards the contingency filter on the
-    // bracket sweep + active-local supplement against regression.
-    assert_eq!(
-        canceled_list.len(),
-        canceled.len(),
-        "expected no duplicate cancels, saw {canceled_list:?}",
-    );
+    let mut targets = cancel_order_ids(&saver);
+    let commands = saver.get_messages();
+    let mut venue_wide = 0;
+
+    for command in &commands {
+        if let TradingCommand::CancelAllOrders(cancel) = command {
+            venue_wide += 1;
+            let cache = cache.borrow();
+            targets.extend(
+                cache
+                    .orders_open(
+                        Some(&entry.instrument_id().venue),
+                        Some(&cancel.instrument_id),
+                        None,
+                        None,
+                        cancel.order_side,
+                    )
+                    .into_iter()
+                    .map(|order| order.client_order_id()),
+            );
+        }
+    }
+
+    let mut expected = order_list.client_order_ids;
+    targets.sort();
+    expected.sort();
+    assert_eq!(targets, expected);
+    assert_eq!(venue_wide, usize::from(!individual && !batch));
+    assert_eq!(commands.len(), cancel_order_ids(&saver).len() + venue_wide);
 }
 
 // PENDING_CANCEL sits in both open and inflight indexes; the candidate sweep
