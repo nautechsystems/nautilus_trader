@@ -18,6 +18,7 @@
 
 use std::cmp::Ordering;
 
+use indexmap::IndexMap;
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     enums::{
@@ -60,17 +61,14 @@ use uuid::Uuid;
 
 use super::{ids::*, orders::*, positions::*, types::*};
 
-/// Returns the timestamps where the fills replayed from flat cross zero, fill by fill.
-pub(super) fn detect_zero_crossings(fills: &[FillSnapshot]) -> Vec<u64> {
-    fill_zero_crossings(fills)
-        .into_iter()
-        .map(|crossing| crossing.ts_event)
-        .collect()
-}
-
 #[fixture]
 fn instrument() -> InstrumentAny {
     InstrumentAny::CurrencyPair(audusd_sim())
+}
+
+#[fixture]
+fn ethusdt_perpetual() -> InstrumentAny {
+    InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt())
 }
 
 #[rstest]
@@ -1139,198 +1137,6 @@ fn test_adjust_fills_partial_window_inverse_opening_before_reduction(
     } else {
         assert_eq!(result, FillAdjustmentResult::NoAdjustment);
     }
-}
-
-#[rstest]
-#[case::short_increase_then_reduction(
-    &[
-        (OrderSide::Sell, dec!(8000), dec!(0.05000), 2000),
-        (OrderSide::Buy, dec!(1500), dec!(0.05010), 3000),
-    ],
-    dec!(-7500),
-    dec!(0.05050),
-    Some((OrderSide::Sell, dec!(1000), dec!(0.05450))),
-)]
-#[case::long_reduction_then_increase(
-    &[
-        (OrderSide::Sell, dec!(50), dec!(110), 2000),
-        (OrderSide::Buy, dec!(20), dec!(125), 3000),
-    ],
-    dec!(50),
-    dec!(110),
-    Some((OrderSide::Buy, dec!(80), dec!(100))),
-)]
-#[case::unreachable_non_positive_opening_price(
-    &[
-        (OrderSide::Buy, dec!(10), dec!(100), 2000),
-        (OrderSide::Sell, dec!(5), dec!(110), 3000),
-    ],
-    dec!(10),
-    dec!(40),
-    None,
-)]
-fn test_adjust_fills_partial_window_linear_opening_with_reduction(
-    #[case] window: &[(OrderSide, Decimal, Decimal, u64)],
-    #[case] venue_signed_qty: Decimal,
-    #[case] venue_avg_px: Decimal,
-    #[case] expected_opening: Option<(OrderSide, Decimal, Decimal)>,
-) {
-    let venue_order_id = create_test_venue_order_id("ORDER1");
-    let fills: Vec<FillSnapshot> = window
-        .iter()
-        .map(|&(side, qty, px, ts)| FillSnapshot::new(venue_order_id, side, qty, px, ts))
-        .collect();
-    let venue_position = venue_position_snapshot(venue_signed_qty, venue_avg_px);
-
-    let result =
-        adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001), false, None);
-
-    if let Some((expected_side, expected_qty, expected_px)) = expected_opening {
-        let FillAdjustmentResult::AddSyntheticOpening {
-            synthetic_fill,
-            existing_fills,
-        } = result
-        else {
-            panic!("expected a synthetic opening, was {result:?}");
-        };
-
-        assert_eq!(
-            synthetic_fill,
-            FillSnapshot::new(
-                venue_order_id,
-                expected_side,
-                expected_qty,
-                expected_px,
-                1999,
-            )
-        );
-        assert_eq!(existing_fills, fills);
-        let replay = std::iter::once(&synthetic_fill).chain(&fills);
-        let (qty, value) = simulate_position(replay, false);
-        assert!(check_position_match(
-            qty,
-            value,
-            &venue_position,
-            dec!(0.0001)
-        ));
-    } else {
-        assert_eq!(result, FillAdjustmentResult::NoAdjustment);
-    }
-}
-
-#[rstest]
-fn test_adjust_linear_partial_window_reprices_when_window_average_misses() {
-    let venue_order_id = create_test_venue_order_id("ORDER1");
-    let fills = [
-        FillSnapshot::new(venue_order_id, OrderSide::Buy, dec!(100), dec!(50), 2000),
-        FillSnapshot::new(venue_order_id, OrderSide::Sell, dec!(50), dec!(55), 3000),
-        FillSnapshot::new(venue_order_id, OrderSide::Buy, dec!(50), dec!(60), 4000),
-    ];
-    let venue = VenuePositionSnapshot {
-        avg_px_precision: Some(2),
-        ..venue_position_snapshot(dec!(150), dec!(55))
-    };
-
-    let result = adjust_fills_for_partial_window(&fills, &venue, dec!(0.0001), false, None);
-
-    let FillAdjustmentResult::AddSyntheticOpening {
-        synthetic_fill,
-        existing_fills,
-    } = result
-    else {
-        panic!("expected a synthetic opening, was {result:?}");
-    };
-
-    assert_eq!(synthetic_fill.qty, dec!(50));
-    assert_eq!(synthetic_fill.px, dec!(57.5));
-    assert_eq!(existing_fills, fills);
-    let replay = std::iter::once(&synthetic_fill).chain(&fills);
-    let (qty, value) = simulate_position(replay, false);
-    assert!(check_position_match(qty, value, &venue, dec!(0.0001)));
-}
-
-#[rstest]
-#[case::matching_post_flip_average(dec!(62), true)]
-#[case::mismatched_post_flip_average(dec!(65), false)]
-fn test_adjust_fills_partial_window_linear_opening_erased_by_window_flip(
-    #[case] venue_avg_px: Decimal,
-    #[case] expect_opening: bool,
-) {
-    let venue_order_id = create_test_venue_order_id("ORDER1");
-    let fills = [
-        FillSnapshot::new(venue_order_id, OrderSide::Sell, dec!(150), dec!(60), 2000),
-        FillSnapshot::new(venue_order_id, OrderSide::Sell, dec!(50), dec!(64), 3000),
-    ];
-    let venue_position = venue_position_snapshot(dec!(-100), venue_avg_px);
-
-    let result =
-        adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001), false, None);
-
-    if expect_opening {
-        let FillAdjustmentResult::AddSyntheticOpening {
-            synthetic_fill,
-            existing_fills,
-        } = result
-        else {
-            panic!("expected a synthetic opening, was {result:?}");
-        };
-
-        assert_eq!(
-            synthetic_fill,
-            FillSnapshot::new(
-                venue_order_id,
-                OrderSide::Buy,
-                dec!(100),
-                venue_avg_px,
-                1999,
-            )
-        );
-        assert_eq!(existing_fills, fills);
-        let replay = std::iter::once(&synthetic_fill).chain(&fills);
-        let (qty, value) = simulate_position(replay, false);
-        assert!(check_position_match(
-            qty,
-            value,
-            &venue_position,
-            dec!(0.0001)
-        ));
-    } else {
-        assert_eq!(result, FillAdjustmentResult::NoAdjustment);
-    }
-}
-
-#[rstest]
-fn test_adjust_fills_partial_window_inverse_opening_erased_by_window_flip() {
-    let venue_order_id = create_test_venue_order_id("ORDER1");
-    let fills = [
-        FillSnapshot::new(venue_order_id, OrderSide::Sell, dec!(150), dec!(60), 2000),
-        FillSnapshot::new(venue_order_id, OrderSide::Sell, dec!(50), dec!(60), 3000),
-    ];
-    let venue_position = venue_position_snapshot(dec!(-100), dec!(60));
-
-    let result = adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001), true, None);
-
-    let FillAdjustmentResult::AddSyntheticOpening {
-        synthetic_fill,
-        existing_fills,
-    } = result
-    else {
-        panic!("expected a synthetic opening, was {result:?}");
-    };
-
-    assert_eq!(
-        synthetic_fill,
-        FillSnapshot::new(venue_order_id, OrderSide::Buy, dec!(100), dec!(60), 1999)
-    );
-    assert_eq!(existing_fills, fills);
-    let replay = std::iter::once(&synthetic_fill).chain(&fills);
-    let (qty, value) = simulate_position(replay, true);
-    assert!(check_position_match(
-        qty,
-        value,
-        &venue_position,
-        dec!(0.0001)
-    ));
 }
 
 #[rstest]
@@ -9867,4 +9673,628 @@ fn test_market_report_reconciles_matched_quantity_with_report_price(instrument: 
     assert_eq!(after.filled_qty(), Quantity::from(10));
     assert_eq!(after.leaves_qty(), Quantity::from(0));
     assert_eq!(after.price(), None);
+}
+
+fn create_startup_fill_reports(
+    instrument: &InstrumentAny,
+    fills: &[(&str, OrderSide, &str, &str, u64)],
+) -> Vec<FillReport> {
+    fills
+        .iter()
+        .enumerate()
+        .map(|(index, &(venue_order_id, side, qty, px, ts))| {
+            let mut fill = create_test_fill_report(
+                instrument.id(),
+                VenueOrderId::from(venue_order_id),
+                TradeId::from(format!("T-{index}").as_str()),
+                Quantity::from(qty),
+                Price::from(px),
+            );
+            fill.order_side = side;
+            fill.ts_event = UnixNanos::from(ts);
+            fill.ts_init = UnixNanos::from(ts);
+            fill
+        })
+        .collect()
+}
+
+/// Builds filled order reports, in `order_ids` order, covering exactly the given fills.
+fn create_startup_order_reports(
+    instrument: &InstrumentAny,
+    order_ids: &[&str],
+    fills: &[FillReport],
+) -> Vec<OrderStatusReport> {
+    order_ids
+        .iter()
+        .map(|id| {
+            let venue_order_id = VenueOrderId::from(*id);
+            let own: Vec<_> = fills
+                .iter()
+                .filter(|fill| fill.venue_order_id == venue_order_id)
+                .collect();
+            let filled_qty = Quantity::from_decimal_dp(
+                own.iter().map(|fill| fill.last_qty.as_decimal()).sum(),
+                instrument.size_precision(),
+            )
+            .unwrap();
+
+            let mut report = create_limit_order_report(instrument, id, OrderStatus::Filled, "0");
+            report.order_side = Some(own.first().map_or(OrderSide::Buy, |fill| fill.order_side));
+            report.quantity = filled_qty;
+            report.filled_qty = filled_qty;
+            report
+        })
+        .collect()
+}
+
+fn create_startup_mass_status(
+    instrument: &InstrumentAny,
+    orders: Vec<OrderStatusReport>,
+    fills: Vec<FillReport>,
+    position: (PositionSide, &str, Decimal, Option<u8>),
+) -> ExecutionMassStatus {
+    let (side, qty, avg_px, precision) = position;
+    let report = PositionStatusReport::new(
+        AccountId::from("TEST-001"),
+        instrument.id(),
+        side,
+        Quantity::from(qty),
+        UnixNanos::from(9_000_000),
+        UnixNanos::from(9_000_000),
+        None,
+        None,
+        Some(avg_px),
+    );
+    let report = match precision {
+        Some(precision) => report.with_avg_px_open_precision(precision),
+        None => report,
+    };
+
+    let mut mass_status = ExecutionMassStatus::new(
+        ClientId::from("TEST"),
+        AccountId::from("TEST-001"),
+        instrument.id().venue,
+        UnixNanos::default(),
+        None,
+    );
+    mass_status.add_order_reports(orders);
+    mass_status.add_fill_reports(fills);
+    mass_status.add_position_reports(vec![report]);
+    mass_status
+}
+
+fn process_startup_mass_status(
+    mass_status: &ExecutionMassStatus,
+    instrument: &InstrumentAny,
+    tolerance: Option<Decimal>,
+) -> ReconciliationResult {
+    process_mass_status_for_reconciliation_with_venue_order_ids(
+        mass_status,
+        instrument,
+        tolerance,
+        &IndexMap::new(),
+    )
+    .unwrap()
+}
+
+/// Returns the synthetic fill the result adds to the reported fills, asserting it is the only one.
+fn find_synthetic_fill(
+    result: &ReconciliationResult,
+    mass_status: &ExecutionMassStatus,
+) -> FillReport {
+    let reported = mass_status.fill_reports();
+    let mut synthetic: Vec<_> = result
+        .fills
+        .iter()
+        .filter(|(id, _)| !reported.contains_key(*id))
+        .flat_map(|(_, fills)| fills.iter().cloned())
+        .collect();
+
+    assert_eq!(synthetic.len(), 1, "expected one synthetic fill");
+    assert_eq!(result.orders.len(), mass_status.order_reports().len() + 1);
+    synthetic.remove(0)
+}
+
+/// Replays the result as startup does, returning the signed quantity and average price.
+fn replay_startup_position(result: &ReconciliationResult) -> (Decimal, Decimal) {
+    let mut snapshots: Vec<FillSnapshot> =
+        mass_status_replay_fills(&result.orders, &result.fills, None)
+            .into_iter()
+            .flat_map(|(order, fills)| {
+                fills.into_iter().map(move |fill| {
+                    FillSnapshot::new(
+                        fill.venue_order_id,
+                        order.order_side.unwrap_or(fill.order_side),
+                        fill.last_qty.into(),
+                        fill.last_px.into(),
+                        fill.ts_event.as_u64(),
+                    )
+                })
+            })
+            .collect();
+    snapshots.sort_by_key(|fill| fill.ts_event);
+
+    let (qty, value) = simulate_position(&snapshots, false);
+    (qty, value / qty.abs())
+}
+
+fn assert_startup_replay_restores(
+    result: &ReconciliationResult,
+    qty: Decimal,
+    avg_px: Decimal,
+    precision: Option<u8>,
+) {
+    let (replayed_qty, replayed_avg_px) = replay_startup_position(result);
+    assert_eq!(replayed_qty, qty);
+    assert!(
+        position_prices_match(replayed_avg_px, avg_px, None, precision),
+        "replayed avg {replayed_avg_px} does not restore {avg_px}",
+    );
+}
+
+/// An opening of 1.000 @ 54.50 precedes the window, which is 8.000 @ 50.00 and then a 1.500 @
+/// 50.10 reduction. The report holds 7.500 @ (54.50 + 8 * 50.00) / 9 = 50.50. Pricing the opening
+/// from the net window value, (7.5 * 50.5 - 6.5 * 50) / 1 = 53.75, replays to 50.4167.
+#[rstest]
+#[case::long(OrderSide::Buy, OrderSide::Sell, PositionSide::Long)]
+#[case::short(OrderSide::Sell, OrderSide::Buy, PositionSide::Short)]
+fn test_process_mass_status_reprices_linear_opening_for_window_reduction(
+    ethusdt_perpetual: InstrumentAny,
+    #[case] open_side: OrderSide,
+    #[case] reduce_side: OrderSide,
+    #[case] position_side: PositionSide,
+) {
+    let fills = create_startup_fill_reports(
+        &ethusdt_perpetual,
+        &[
+            ("O1", open_side, "8.000", "50.00", 1_000_000),
+            ("O2", reduce_side, "1.500", "50.10", 2_000_000),
+        ],
+    );
+    let orders = create_startup_order_reports(&ethusdt_perpetual, &["O1", "O2"], &fills);
+    let mass_status = create_startup_mass_status(
+        &ethusdt_perpetual,
+        orders,
+        fills,
+        (position_side, "7.500", dec!(50.5), None),
+    );
+
+    let result = process_startup_mass_status(&mass_status, &ethusdt_perpetual, None);
+
+    let opening = find_synthetic_fill(&result, &mass_status);
+    assert_eq!(opening.order_side, open_side);
+    assert_eq!(opening.last_qty, Quantity::from("1.000"));
+    assert_eq!(opening.last_px, Price::from("54.50"));
+    assert_eq!(opening.ts_event, UnixNanos::from(999_999));
+    assert_eq!(
+        result.fills[&VenueOrderId::from("O1")],
+        mass_status.fill_reports()[&VenueOrderId::from("O1")]
+    );
+    assert_eq!(
+        result.fills[&VenueOrderId::from("O2")],
+        mass_status.fill_reports()[&VenueOrderId::from("O2")]
+    );
+
+    let signed = if open_side == OrderSide::Buy {
+        dec!(7.5)
+    } else {
+        dec!(-7.5)
+    };
+    assert_startup_replay_restores(&result, signed, dec!(50.5), None);
+
+    // Without the startup replay the opening keeps the net window price
+    let result =
+        process_mass_status_for_reconciliation(&mass_status, &ethusdt_perpetual, None).unwrap();
+    let opening = find_synthetic_fill(&result, &mass_status);
+    assert_eq!(opening.last_px, Price::from("53.75"));
+}
+
+/// Without a reduction the net window value prices the opening, (10 * 50.5555 - 451) / 1 = 54.555,
+/// which already restores the report, so it is kept as is, off tick.
+#[rstest]
+fn test_process_mass_status_keeps_opening_price_without_reduction(
+    ethusdt_perpetual: InstrumentAny,
+) {
+    let fills = create_startup_fill_reports(
+        &ethusdt_perpetual,
+        &[
+            ("O1", OrderSide::Buy, "8.000", "50.00", 1_000_000),
+            ("O2", OrderSide::Buy, "1.000", "51.00", 2_000_000),
+        ],
+    );
+    let orders = create_startup_order_reports(&ethusdt_perpetual, &["O1", "O2"], &fills);
+    let mass_status = create_startup_mass_status(
+        &ethusdt_perpetual,
+        orders,
+        fills,
+        (PositionSide::Long, "10.000", dec!(50.5555), None),
+    );
+
+    let result = process_startup_mass_status(&mass_status, &ethusdt_perpetual, None);
+
+    let opening = find_synthetic_fill(&result, &mass_status);
+    assert_eq!(opening.last_qty, Quantity::from("1.000"));
+    assert_eq!(opening.last_px, Price::from("54.555"));
+    assert_startup_replay_restores(&result, dec!(10), dec!(50.5555), None);
+}
+
+/// Opening 2.000 and window BUY 8.000 @ 50, then SELL 4.000 @ 60 (O2) and BUY 4.000 @ 70 (O3)
+/// sharing a timestamp; the report holds 10.000 @ 58.
+///
+/// Reduce then add restores the report with the opening at 50. Add then reduce needs
+/// (2p + 400 + 280) / 14 = 58, so p = 66. Fill report order does not decide.
+#[rstest]
+#[case::reduce_first(&["O1", "O2", "O3"], &["O1", "O2", "O3"], "50.00")]
+#[case::fill_report_order_differs(&["O1", "O2", "O3"], &["O1", "O3", "O2"], "50.00")]
+#[case::order_reports_not_in_time_order(&["O3", "O2", "O1"], &["O1", "O2", "O3"], "66.00")]
+#[case::add_first(&["O1", "O3", "O2"], &["O1", "O3", "O2"], "66.00")]
+#[case::add_first_fill_report_order_differs(&["O1", "O3", "O2"], &["O1", "O2", "O3"], "66.00")]
+fn test_process_mass_status_tied_fills_replay_in_order_report_order(
+    ethusdt_perpetual: InstrumentAny,
+    #[case] order_ids: &[&str],
+    #[case] fill_ids: &[&str],
+    #[case] expected_px: &str,
+) {
+    let all = [
+        ("O1", OrderSide::Buy, "8.000", "50.00", 1_000_000),
+        ("O2", OrderSide::Sell, "4.000", "60.00", 2_000_000),
+        ("O3", OrderSide::Buy, "4.000", "70.00", 2_000_000),
+    ];
+    let fill_specs: Vec<_> = fill_ids
+        .iter()
+        .map(|id| *all.iter().find(|fill| fill.0 == *id).unwrap())
+        .collect();
+    let fills = create_startup_fill_reports(&ethusdt_perpetual, &fill_specs);
+    let orders = create_startup_order_reports(&ethusdt_perpetual, order_ids, &fills);
+    let mass_status = create_startup_mass_status(
+        &ethusdt_perpetual,
+        orders,
+        fills,
+        (PositionSide::Long, "10.000", dec!(58), None),
+    );
+
+    let result = process_startup_mass_status(&mass_status, &ethusdt_perpetual, None);
+
+    let opening = find_synthetic_fill(&result, &mass_status);
+    assert_eq!(opening.last_qty, Quantity::from("2.000"));
+    assert_eq!(opening.last_px, Price::from(expected_px));
+    assert_startup_replay_restores(&result, dec!(10), dec!(58), None);
+}
+
+/// Order C1 was replaced, OLD -> NEW. Its fill is reported on OLD, listed before O2, but replays at
+/// the slot of NEW, after O2: opening 2.000, BUY 8.000 @ 50, SELL 4.000 @ 60 (O2), then BUY 4.000
+/// @ 70 (OLD fill, tied with O2) restores 10.000 @ 58 with an opening at 50. At OLD's own slot it
+/// would need 66.
+#[rstest]
+fn test_process_mass_status_replays_superseded_fill_at_replacement_slot(
+    ethusdt_perpetual: InstrumentAny,
+) {
+    let fills = create_startup_fill_reports(
+        &ethusdt_perpetual,
+        &[
+            ("O1", OrderSide::Buy, "8.000", "50.00", 1_000_000),
+            ("OLD", OrderSide::Buy, "4.000", "70.00", 2_000_000),
+            ("O2", OrderSide::Sell, "4.000", "60.00", 2_000_000),
+        ],
+    );
+    let client_order_id = ClientOrderId::from("C1");
+    let mut orders =
+        create_startup_order_reports(&ethusdt_perpetual, &["O1", "OLD", "O2", "NEW"], &fills);
+    orders[1].client_order_id = Some(client_order_id);
+    orders[3].client_order_id = Some(client_order_id);
+    orders[3].order_side = Some(OrderSide::Buy);
+    orders[3].quantity = Quantity::from("4.000");
+    orders[3].filled_qty = Quantity::from("4.000");
+    let mass_status = create_startup_mass_status(
+        &ethusdt_perpetual,
+        orders,
+        fills,
+        (PositionSide::Long, "10.000", dec!(58), None),
+    );
+    let histories = IndexMap::from([(
+        client_order_id,
+        vec![VenueOrderId::from("OLD"), VenueOrderId::from("NEW")],
+    )]);
+
+    let result = process_mass_status_for_reconciliation_with_venue_order_ids(
+        &mass_status,
+        &ethusdt_perpetual,
+        None,
+        &histories,
+    )
+    .unwrap();
+
+    let opening = find_synthetic_fill(&result, &mass_status);
+    assert_eq!(opening.last_qty, Quantity::from("2.000"));
+    assert_eq!(opening.last_px, Price::from("50.00"));
+    assert_eq!(
+        result.fills[&VenueOrderId::from("OLD")],
+        mass_status.fill_reports()[&VenueOrderId::from("OLD")]
+    );
+
+    // Replay as startup does: the report slot of NEW carries the fill reported on OLD
+    let replay = mass_status_replay_fills(&result.orders, &result.fills, Some(&histories));
+    let slots: Vec<_> = replay
+        .iter()
+        .map(|(order, fills)| (order.venue_order_id, fills[0].trade_id))
+        .collect();
+    assert_eq!(
+        slots,
+        [
+            (VenueOrderId::from("O1"), TradeId::from("T-0")),
+            (VenueOrderId::from("O2"), TradeId::from("T-2")),
+            (VenueOrderId::from("NEW"), TradeId::from("T-1")),
+            (opening.venue_order_id, opening.trade_id),
+        ]
+    );
+}
+
+fn replay_slot_trades(
+    orders: Vec<OrderStatusReport>,
+    fills: Vec<FillReport>,
+    histories: Option<&IndexMap<ClientOrderId, Vec<VenueOrderId>>>,
+) -> Vec<(String, Vec<String>)> {
+    let order_map: IndexMap<_, _> = orders
+        .into_iter()
+        .map(|order| (order.venue_order_id, order))
+        .collect();
+    let mut fill_map: IndexMap<VenueOrderId, Vec<FillReport>> = IndexMap::new();
+
+    for fill in fills {
+        fill_map.entry(fill.venue_order_id).or_default().push(fill);
+    }
+
+    mass_status_replay_fills(&order_map, &fill_map, histories)
+        .into_iter()
+        .map(|(order, fills)| {
+            (
+                order.venue_order_id.to_string(),
+                fills.iter().map(|fill| fill.trade_id.to_string()).collect(),
+            )
+        })
+        .collect()
+}
+
+#[rstest]
+fn test_mass_status_replay_fills_without_histories(ethusdt_perpetual: InstrumentAny) {
+    let fills = create_startup_fill_reports(
+        &ethusdt_perpetual,
+        &[
+            ("B", OrderSide::Buy, "1.000", "50.00", 3),
+            ("A", OrderSide::Buy, "1.000", "50.00", 2),
+            ("B", OrderSide::Buy, "1.000", "50.00", 1),
+        ],
+    );
+    let orders = create_startup_order_reports(&ethusdt_perpetual, &["A", "B", "IDLE"], &fills);
+    let empty = IndexMap::new();
+
+    for histories in [None, Some(&empty)] {
+        let slots = replay_slot_trades(orders.clone(), fills.clone(), histories);
+
+        assert_eq!(
+            slots,
+            [
+                ("A".to_string(), vec!["T-1".to_string()]),
+                ("B".to_string(), vec!["T-0".to_string(), "T-2".to_string()]),
+                ("IDLE".to_string(), vec![]),
+            ]
+        );
+    }
+}
+
+#[rstest]
+fn test_mass_status_replay_fills_with_histories(ethusdt_perpetual: InstrumentAny) {
+    let fills = create_startup_fill_reports(
+        &ethusdt_perpetual,
+        &[
+            ("V3", OrderSide::Buy, "1.000", "50.00", 3),
+            ("V1", OrderSide::Buy, "1.000", "50.00", 1),
+            ("OTHER", OrderSide::Buy, "1.000", "50.00", 2),
+            ("V2", OrderSide::Buy, "1.000", "50.00", 2),
+        ],
+    );
+    let mut orders =
+        create_startup_order_reports(&ethusdt_perpetual, &["V1", "OTHER", "V2", "V3"], &fills);
+    let client_order_id = ClientOrderId::from("C1");
+
+    for index in [0, 2, 3] {
+        orders[index].client_order_id = Some(client_order_id);
+    }
+    let histories = IndexMap::from([(
+        client_order_id,
+        ["V1", "V2", "V3"].map(VenueOrderId::from).to_vec(),
+    )]);
+
+    let slots = replay_slot_trades(orders, fills, Some(&histories));
+
+    // V1 and V2 are superseded; V3 replays the fills of the history in history order
+    assert_eq!(
+        slots,
+        [
+            ("OTHER".to_string(), vec!["T-2".to_string()]),
+            (
+                "V3".to_string(),
+                vec!["T-1".to_string(), "T-3".to_string(), "T-0".to_string()]
+            ),
+        ]
+    );
+}
+
+type StartupPosition = (PositionSide, &'static str, Decimal, Option<u8>);
+
+fn create_reduction_window(
+    instrument: &InstrumentAny,
+    avg_px: Decimal,
+) -> (Vec<OrderStatusReport>, Vec<FillReport>, StartupPosition) {
+    let fills = create_startup_fill_reports(
+        instrument,
+        &[
+            ("O1", OrderSide::Buy, "8.000", "50.00", 1_000_000),
+            ("O2", OrderSide::Sell, "1.500", "50.10", 2_000_000),
+        ],
+    );
+    let orders = create_startup_order_reports(instrument, &["O1", "O2"], &fills);
+
+    (orders, fills, (PositionSide::Long, "7.500", avg_px, None))
+}
+
+/// The exact opening for 7.500 @ 50.5006 is 54.5054. The range at the default tolerance, 54.4599 to
+/// 54.5509, holds a 2 dp price, which is preferred. At 0.0001% only a 3 dp price fits.
+#[rstest]
+#[case::instrument_precision(None, "54.51")]
+#[case::finer_precision_when_range_misses_ticks(Some(dec!(0.000001)), "54.505")]
+fn test_process_mass_status_reprices_opening_within_price_range(
+    ethusdt_perpetual: InstrumentAny,
+    #[case] tolerance: Option<Decimal>,
+    #[case] expected_px: &str,
+) {
+    let (orders, fills, position) = create_reduction_window(&ethusdt_perpetual, dec!(50.5006));
+    let mass_status = create_startup_mass_status(&ethusdt_perpetual, orders, fills, position);
+
+    let result = process_startup_mass_status(&mass_status, &ethusdt_perpetual, tolerance);
+
+    let opening = find_synthetic_fill(&result, &mass_status);
+    assert_eq!(opening.last_qty, Quantity::from("1.000"));
+    assert_eq!(opening.last_px, Price::from(expected_px));
+    let (qty, avg_px) = replay_startup_position(&result);
+    assert_eq!(qty, dec!(7.5));
+    assert!(position_prices_match(
+        avg_px,
+        dec!(50.5006),
+        Some(tolerance.unwrap_or(dec!(0.0001))),
+        None
+    ));
+}
+
+/// Window BUY 8.00 @ 0.500 then SELL 2.00 @ 0.600 on a 3 dp instrument; the report holds 7.00 with
+/// a 4 dp average, so the opening of 1.00 solves to 9 * avg - 4 and the range is 9 * allowance
+/// wide, allowance = 0.0001 * avg + 0.0001.
+#[rstest]
+#[case::exact_below_zero_uses_smallest_price_in_range(dec!(0.4444), "0.0001", true)]
+#[case::exact_below_tick_uses_tick(dec!(0.4445), "0.001", true)]
+#[case::no_positive_price_in_range_keeps_price(dec!(0.4443), "0.1101", false)]
+fn test_process_mass_status_prices_coarse_precision_opening_in_range(
+    #[case] avg_px: Decimal,
+    #[case] expected_px: &str,
+    #[case] restores: bool,
+) {
+    let instrument = InstrumentAny::BinaryOption(binary_option());
+    let fills = create_startup_fill_reports(
+        &instrument,
+        &[
+            ("O1", OrderSide::Buy, "8.00", "0.500", 1_000_000),
+            ("O2", OrderSide::Sell, "2.00", "0.600", 2_000_000),
+        ],
+    );
+    let orders = create_startup_order_reports(&instrument, &["O1", "O2"], &fills);
+    let mass_status = create_startup_mass_status(
+        &instrument,
+        orders,
+        fills,
+        (PositionSide::Long, "7.00", avg_px, Some(4)),
+    );
+
+    let result = process_startup_mass_status(&mass_status, &instrument, None);
+
+    let opening = find_synthetic_fill(&result, &mass_status);
+    assert_eq!(opening.last_qty, Quantity::from("1.00"));
+    assert_eq!(opening.last_px, Price::from(expected_px));
+    assert!(opening.last_px.as_decimal() > Decimal::ZERO);
+
+    let (qty, replayed_avg_px) = replay_startup_position(&result);
+    assert_eq!(qty, dec!(7));
+    assert_eq!(
+        position_prices_match(replayed_avg_px, avg_px, None, Some(4)),
+        restores
+    );
+}
+
+/// The 15000.00 instrument cap bounds the opening. 7.500 @ 1711.1667 solves to 15000.5003, so the
+/// cap lands inside the tolerance range and restores the report. 7.500 @ 2266.6667 solves to
+/// 20000.0003, beyond the range, so the opening keeps its capped price.
+#[rstest]
+#[case::cap_inside_range(dec!(1711.1667), true)]
+#[case::exact_beyond_cap(dec!(2266.6667), false)]
+fn test_process_mass_status_caps_opening_at_instrument_max_price(
+    ethusdt_perpetual: InstrumentAny,
+    #[case] avg_px: Decimal,
+    #[case] restores: bool,
+) {
+    let (orders, fills, position) = create_reduction_window(&ethusdt_perpetual, avg_px);
+    let mass_status = create_startup_mass_status(&ethusdt_perpetual, orders, fills, position);
+
+    let result = process_startup_mass_status(&mass_status, &ethusdt_perpetual, None);
+
+    let opening = find_synthetic_fill(&result, &mass_status);
+    assert_eq!(opening.last_qty, Quantity::from("1.000"));
+    assert_eq!(opening.last_px, Price::from("15000.00"));
+
+    let (qty, replayed_avg_px) = replay_startup_position(&result);
+    assert_eq!(qty, dec!(7.5));
+    assert_eq!(
+        position_prices_match(replayed_avg_px, avg_px, None, None),
+        restores
+    );
+}
+
+/// Startup replays other fills than the reported ones, so the opening keeps the net window price
+/// 7.5 * 50.5 - 6.5 * 50 = 53.75.
+#[rstest]
+#[case::order_filled_beyond_its_fills(true)]
+#[case::fills_without_order_report(false)]
+fn test_process_mass_status_keeps_opening_price_when_replay_differs_from_reports(
+    ethusdt_perpetual: InstrumentAny,
+    #[case] overfilled_order: bool,
+) {
+    let (mut orders, fills, position) = create_reduction_window(&ethusdt_perpetual, dec!(50.5));
+
+    if overfilled_order {
+        orders[0].filled_qty = Quantity::from("9.000");
+    } else {
+        orders.truncate(1);
+    }
+    let mass_status = create_startup_mass_status(&ethusdt_perpetual, orders, fills, position);
+
+    let result = process_startup_mass_status(&mass_status, &ethusdt_perpetual, None);
+
+    let opening = find_synthetic_fill(&result, &mass_status);
+    assert_eq!(opening.last_qty, Quantity::from("1.000"));
+    assert_eq!(opening.last_px, Price::from("53.75"));
+    assert_eq!(
+        result.fills[&VenueOrderId::from("O1")],
+        mass_status.fill_reports()[&VenueOrderId::from("O1")]
+    );
+    assert_eq!(
+        result.fills[&VenueOrderId::from("O2")],
+        mass_status.fill_reports()[&VenueOrderId::from("O2")]
+    );
+}
+
+/// The inverse path prices the opening by undoing the window backwards: 40 @ 20000 plus a 60 @
+/// 30000 buy average to 25000 by base value, and the reduction keeps it. The linear repricing
+/// would give 17000.
+#[rstest]
+fn test_process_mass_status_inverse_opening_is_not_repriced_linearly() {
+    let instrument = InstrumentAny::CryptoPerpetual(btcusd_bybit());
+    let fills = create_startup_fill_reports(
+        &instrument,
+        &[
+            ("O1", OrderSide::Buy, "60", "30000.0", 1_000_000),
+            ("O2", OrderSide::Sell, "20", "31000.0", 2_000_000),
+        ],
+    );
+    let orders = create_startup_order_reports(&instrument, &["O1", "O2"], &fills);
+    let mass_status = create_startup_mass_status(
+        &instrument,
+        orders,
+        fills,
+        (PositionSide::Long, "80", dec!(25000), None),
+    );
+
+    let result = process_startup_mass_status(&mass_status, &instrument, None);
+
+    let opening = find_synthetic_fill(&result, &mass_status);
+    assert_eq!(opening.order_side, OrderSide::Buy);
+    assert_eq!(opening.last_qty, Quantity::from("40"));
+    assert_eq!(opening.last_px, Price::from("20000.0"));
 }

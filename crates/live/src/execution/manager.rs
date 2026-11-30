@@ -70,8 +70,8 @@ use nautilus_execution::{
         generate_reconciliation_order_snapshot_events_with_commission,
         incremental_inferred_fill_price_and_liquidity, inferred_fill_price_and_liquidity,
         initialize_external_order_price, inverse_reconciliation_price_ceiling,
-        mark_lifecycle_replacement_fill, position_prices_match, preserve_order_amendment,
-        process_mass_status_for_reconciliation,
+        mark_lifecycle_replacement_fill, mass_status_replay_fills, position_prices_match,
+        preserve_order_amendment, process_mass_status_for_reconciliation_with_venue_order_ids,
         process_mass_status_for_reconciliation_without_synthetic_reports,
         reconcile_order_report_with_commission, should_reconciliation_update,
     },
@@ -817,7 +817,8 @@ impl ExecutionManager {
             .borrow()
             .get_client(&mass_status.client_id)
             .and_then(|client| client.venue_order_ids(mass_status));
-        let mut adjusted_reports = self.adjust_mass_status_fills(mass_status);
+        let mut adjusted_reports =
+            self.adjust_mass_status_fills(mass_status, order_venue_ids.as_ref());
         self.preserve_cached_replacement_fills(mass_status, &mut adjusted_reports);
         Self::preserve_external_order_history(
             mass_status,
@@ -865,12 +866,9 @@ impl ExecutionManager {
         let mut orders_skipped_filtered = 0_usize;
         let mut orders_projected: IndexMap<ClientOrderId, OrderAny> = IndexMap::new();
 
-        for report in order_reports.values().filter(|report| {
-            order_venue_ids
-                .as_ref()
-                .and_then(|histories| report.client_order_id.and_then(|id| histories.get(&id)))
-                .is_none_or(|ids| ids.last() == Some(&report.venue_order_id))
-        }) {
+        for (report, replay_fills) in
+            mass_status_replay_fills(order_reports, fill_reports, order_venue_ids.as_ref())
+        {
             if self.should_skip_order_report(report) {
                 orders_skipped_filtered += 1;
                 continue;
@@ -1004,12 +1002,6 @@ impl ExecutionManager {
                         .and_then(|histories| histories.get(&client_order_id))
                 });
 
-                let order_fills: Vec<&FillReport> = venue_order_ids
-                    .map_or(std::slice::from_ref(&report.venue_order_id), Vec::as_slice)
-                    .iter()
-                    .filter_map(|id| fill_reports.get(id))
-                    .flatten()
-                    .collect();
                 let engine_ref = exec_engine.borrow();
                 let commission_client = engine_ref.get_client(&mass_status.client_id);
 
@@ -1017,7 +1009,7 @@ impl ExecutionManager {
                     report,
                     mass_status.account_id,
                     &instrument,
-                    &order_fills,
+                    &replay_fills,
                     is_synthetic,
                     Some(&mut fill_queue),
                     commission_client,
@@ -5284,7 +5276,11 @@ impl ExecutionManager {
     ///
     /// When historical fills don't fully explain the current position (e.g., lookback window
     /// started mid-position), this creates synthetic fills to align with the venue position.
-    fn adjust_mass_status_fills(&self, mass_status: &ExecutionMassStatus) -> AdjustedReports {
+    fn adjust_mass_status_fills(
+        &self,
+        mass_status: &ExecutionMassStatus,
+        order_venue_ids: Option<&IndexMap<ClientOrderId, Vec<VenueOrderId>>>,
+    ) -> AdjustedReports {
         let mut adjusted = AdjustedReports {
             orders: mass_status.order_reports(),
             fills: mass_status.fill_reports(),
@@ -5375,7 +5371,12 @@ impl ExecutionManager {
         for instrument in &instruments_to_adjust {
             let instrument_id = instrument.id();
             let result = if self.config.generate_missing_orders {
-                process_mass_status_for_reconciliation(mass_status, instrument, None)
+                process_mass_status_for_reconciliation_with_venue_order_ids(
+                    mass_status,
+                    instrument,
+                    None,
+                    order_venue_ids.unwrap_or(&IndexMap::new()),
+                )
             } else {
                 process_mass_status_for_reconciliation_without_synthetic_reports(
                     mass_status,

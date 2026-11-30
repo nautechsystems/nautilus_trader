@@ -29,6 +29,7 @@
 
 #![cfg(test)]
 
+use indexmap::IndexMap;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     enums::{
@@ -36,10 +37,12 @@ use nautilus_model::{
         TimeInForce,
     },
     events::OrderEventAny,
-    identifiers::{AccountId, ClientOrderId, InstrumentId, PositionId, TradeId, VenueOrderId},
+    identifiers::{
+        AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, TradeId, VenueOrderId,
+    },
     instruments::{Instrument, InstrumentAny, stubs::audusd_sim},
     orders::{Order, OrderAny, OrderTestBuilder, stubs::TestOrderEventStubs},
-    reports::{FillReport, OrderStatusReport},
+    reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
     types::{Currency, Money, Price, Quantity},
 };
 use proptest::prelude::*;
@@ -48,11 +51,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 
 use super::{
-    ids::*,
-    orders::*,
-    positions::*,
-    tests::{detect_zero_crossings, venue_position_snapshot},
-    types::*,
+    ids::*, orders::*, positions::*, reconciliation_price, tests::venue_position_snapshot, types::*,
 };
 
 fn instrument() -> InstrumentAny {
@@ -130,79 +129,6 @@ fn fill_sequence_strategy(min: usize, max: usize) -> impl Strategy<Value = Vec<F
         }
         fills
     })
-}
-
-/// A missing opening at ts 0 and a window in replay order whose fills often share a timestamp.
-fn tied_history_strategy() -> impl Strategy<Value = (Option<FillSnapshot>, Vec<FillSnapshot>)> {
-    let fill = (
-        order_side_strategy(),
-        1_i64..=50_i64,
-        1_i64..=20_000_i64,
-        0_u64..=1_u64,
-        venue_order_id_strategy(),
-    );
-    (
-        order_side_strategy(),
-        1_i64..=50_i64,
-        1_i64..=20_000_i64,
-        proptest::collection::vec(fill, 1..=8),
-    )
-        .prop_map(|(side, qty, px_units, steps)| {
-            let opening = FillSnapshot::new(
-                VenueOrderId::new("V-0000"),
-                side,
-                Decimal::from(qty),
-                Decimal::new(px_units, 2),
-                0,
-            );
-            let mut ts = 1;
-            let window = steps
-                .into_iter()
-                .map(|(side, qty, px_units, step, voi)| {
-                    ts += step;
-                    FillSnapshot::new(voi, side, Decimal::from(qty), Decimal::new(px_units, 2), ts)
-                })
-                .collect();
-            (Some(opening), window)
-        })
-}
-
-/// Returns whether the window replayed from zero only crosses zero inside fills sharing a
-/// timestamp, so no crossing holds between timestamps.
-fn crosses_only_within_ties(fills: &[FillSnapshot]) -> bool {
-    let mut qty = Decimal::ZERO;
-    fills
-        .chunk_by(|a, b| a.ts_event == b.ts_event)
-        .all(|group| {
-            let start_qty = qty;
-            qty += group
-                .iter()
-                .map(|fill| Decimal::from(fill.direction()) * fill.qty)
-                .sum::<Decimal>();
-            start_qty.is_zero()
-                || (!qty.is_zero() && qty.is_sign_negative() == start_qty.is_sign_negative())
-        })
-}
-
-/// The venue position after the true history, with the average rounded as the venue reports it.
-fn true_venue_position(
-    opening: Option<&FillSnapshot>,
-    window: &[FillSnapshot],
-    precision: Option<u8>,
-) -> VenuePositionSnapshot {
-    let (signed_qty, value) = simulate_position(opening.into_iter().chain(window), false);
-    let avg_px = value / signed_qty.abs();
-    VenuePositionSnapshot {
-        side: if signed_qty.is_sign_negative() {
-            PositionSide::Short
-        } else {
-            PositionSide::Long
-        },
-        qty: signed_qty.abs(),
-        avg_px: precision.map_or(avg_px, |precision| avg_px.round_dp(u32::from(precision))),
-        avg_px_reconciliation: AvgPxReconciliation::Match,
-        avg_px_precision: precision,
-    }
 }
 
 fn apply_adjustment(
@@ -557,156 +483,6 @@ proptest! {
         prop_assert!(
             (eff_avg - target_avg).abs() / target_avg <= dec!(0.0001),
             "eff_avg={eff_avg}, target_avg={target_avg}",
-        );
-    }
-
-    #[rstest]
-    fn prop_adjust_fills_synthetic_opening_with_reductions_matches_venue(
-        pos_side in position_side_strategy(),
-        opening_qty in 10_i64..=200_i64,
-        opening_px_units in 100_i64..=10_000_i64,
-        first_qty in 20_i64..=200_i64,
-        first_px_units in 100_i64..=10_000_i64,
-        reduce_qty in 1_i64..=19_i64,
-        reduce_px_units in 100_i64..=10_000_i64,
-        extra in proptest::collection::vec(
-            (prop::bool::ANY, 1_i64..=100_i64, 100_i64..=10_000_i64, venue_order_id_strategy()),
-            0..=4,
-        ),
-    ) {
-        let (open_side, close_side) = match pos_side {
-            PositionSide::Long => (OrderSide::Buy, OrderSide::Sell),
-            PositionSide::Short => (OrderSide::Sell, OrderSide::Buy),
-            PositionSide::Flat => unreachable!(),
-        };
-        let voi0 = VenueOrderId::new("V-0001");
-        let true_opening = FillSnapshot::new(
-            voi0,
-            open_side,
-            Decimal::from(opening_qty),
-            Decimal::new(opening_px_units, 2),
-            1,
-        );
-
-        let mut window = vec![
-            FillSnapshot::new(
-                voi0,
-                open_side,
-                Decimal::from(first_qty),
-                Decimal::new(first_px_units, 2),
-                2,
-            ),
-            FillSnapshot::new(
-                voi0,
-                close_side,
-                Decimal::from(reduce_qty),
-                Decimal::new(reduce_px_units, 2),
-                3,
-            ),
-        ];
-        let mut window_abs = first_qty - reduce_qty;
-
-        for (i, (is_increase, q, px_units, voi)) in extra.into_iter().enumerate() {
-            let (side, step_qty) = if is_increase || window_abs <= 1 {
-                window_abs += q;
-                (open_side, q)
-            } else {
-                let capped = q.min(window_abs - 1);
-                window_abs -= capped;
-                (close_side, capped)
-            };
-            window.push(FillSnapshot::new(
-                voi,
-                side,
-                Decimal::from(step_qty),
-                Decimal::new(px_units, 2),
-                (i as u64) + 4,
-            ));
-        }
-
-        let full: Vec<&FillSnapshot> = std::iter::once(&true_opening).chain(&window).collect();
-        let (target_signed_qty, target_value) = simulate_position(full, false);
-        let target_abs_qty = target_signed_qty.abs();
-        let target_avg = target_value / target_abs_qty;
-
-        let venue = VenuePositionSnapshot {
-            side: pos_side,
-            qty: target_abs_qty,
-            avg_px: target_avg,
-            avg_px_reconciliation: AvgPxReconciliation::Match,
-            avg_px_precision: None,
-        };
-
-        let adjustment =
-            adjust_fills_for_partial_window(&window, &venue, dec!(0.0001), false, None);
-        prop_assert!(
-            matches!(adjustment, FillAdjustmentResult::AddSyntheticOpening { .. }),
-            "expected AddSyntheticOpening, was {adjustment:?}",
-        );
-
-        let effective = apply_adjustment(window, &adjustment);
-        let (eff_qty, eff_value) = simulate_position(&effective, false);
-        prop_assert!(
-            check_position_match(eff_qty, eff_value, &venue, dec!(0.0001)),
-            "eff_qty={eff_qty}, eff_value={eff_value}, venue={venue:?}",
-        );
-    }
-
-    // A window that only crosses zero inside tied fills keeps its fills when the opening bridges it
-    #[rstest]
-    fn prop_adjust_fills_tied_window_keeps_fills_when_opening_is_continuous(
-        history in tied_history_strategy(),
-        precision in prop_oneof![Just(None), Just(Some(2_u8)), Just(Some(4_u8))],
-    ) {
-        let (opening, window) = history;
-        let opening = opening.expect("continuous history has an opening");
-        let mut qty = Decimal::from(opening.direction()) * opening.qty;
-        let is_short = qty.is_sign_negative();
-        let continuous = window.iter().all(|fill| {
-            qty += Decimal::from(fill.direction()) * fill.qty;
-            !qty.is_zero() && qty.is_sign_negative() == is_short
-        });
-        prop_assume!(continuous);
-        prop_assume!(crosses_only_within_ties(&window));
-
-        let venue = true_venue_position(Some(&opening), &window, precision);
-        let adjustment = adjust_fills_for_partial_window(&window, &venue, dec!(0.0001), false, None);
-        prop_assert!(
-            matches!(
-                adjustment,
-                FillAdjustmentResult::NoAdjustment | FillAdjustmentResult::AddSyntheticOpening { .. }
-            ),
-            "expected the real fills to survive, was {adjustment:?}",
-        );
-
-        let effective = apply_adjustment(window, &adjustment);
-        let (eff_qty, eff_value) = simulate_position(&effective, false);
-        prop_assert!(
-            check_position_match(eff_qty, eff_value, &venue, dec!(0.0001)),
-            "eff_qty={eff_qty}, eff_value={eff_value}, venue={venue:?}, effective={effective:?}",
-        );
-    }
-
-    // Any true history with tied fills reconciles to the position the venue reports
-    #[rstest]
-    fn prop_adjust_fills_tied_history_matches_venue(
-        history in tied_history_strategy(),
-        has_opening in prop::bool::ANY,
-        precision in prop_oneof![Just(None), Just(Some(2_u8)), Just(Some(4_u8))],
-    ) {
-        let (opening, window) = history;
-        let opening = opening.filter(|_| has_opening);
-        let (true_qty, _) =
-            simulate_position(opening.iter().chain(&window), false);
-        prop_assume!(!true_qty.is_zero());
-
-        let venue = true_venue_position(opening.as_ref(), &window, precision);
-        let adjustment = adjust_fills_for_partial_window(&window, &venue, dec!(0.0001), false, None);
-        let effective = apply_adjustment(window, &adjustment);
-        let (eff_qty, eff_value) = simulate_position(&effective, false);
-        prop_assert!(
-            check_position_match(eff_qty, eff_value, &venue, dec!(0.0001)),
-            "adjustment={adjustment:?}, eff_qty={eff_qty}, eff_value={eff_value}, venue={venue:?}",
         );
     }
 
@@ -1434,4 +1210,271 @@ proptest! {
         }
     }
 
+}
+
+/// Returns the fills as startup replays them: queued per order report, stably sorted by time.
+fn startup_replay_snapshots(
+    orders: &IndexMap<VenueOrderId, OrderStatusReport>,
+    fills: &IndexMap<VenueOrderId, Vec<FillReport>>,
+) -> Vec<FillSnapshot> {
+    let mut snapshots: Vec<_> = mass_status_replay_fills(orders, fills, None)
+        .into_iter()
+        .flat_map(|(order, fills)| {
+            fills.into_iter().map(move |fill| {
+                FillSnapshot::new(
+                    fill.venue_order_id,
+                    order.order_side.unwrap_or(fill.order_side),
+                    fill.last_qty.into(),
+                    fill.last_px.into(),
+                    fill.ts_event.as_u64(),
+                )
+            })
+        })
+        .collect();
+    snapshots.sort_by_key(|fill| fill.ts_event);
+    snapshots
+}
+
+fn replay_restores_report(
+    fills: &[FillSnapshot],
+    venue: &VenuePositionSnapshot,
+    tolerance: Decimal,
+) -> bool {
+    let (qty, value) = simulate_position(fills, false);
+    check_position_match(qty, value, venue, tolerance)
+}
+
+proptest! {
+    // Contract of the linear synthetic opening, against the window adjustment alone: the opening
+    // changes in price only, and only when the adjustment's price misses the report while the new
+    // one restores it as startup replays it.
+    #[rstest]
+    fn prop_linear_synthetic_opening_reprices_only_to_restore_report(
+        order_count in 1_usize..=3,
+        order_sides in proptest::collection::vec(order_side_strategy(), 3),
+        fill_specs in proptest::collection::vec(
+            (0_usize..3, 1_i64..=20, 90_000_i64..=110_000, 0_u64..3),
+            1..=6,
+        ),
+        rotation in 0_usize..6,
+        opening in (order_side_strategy(), 0_i64..=20, 90_000_i64..=110_000),
+    ) {
+        let inst = instrument();
+        let account_id = AccountId::from("SIM-001");
+        let tolerance = dec!(0.0001);
+
+        let mut fills: Vec<FillReport> = fill_specs
+            .iter()
+            .enumerate()
+            .map(|(index, &(order, qty, px_ticks, slot))| {
+                let order = order % order_count;
+                let mut fill = fill_report_for(
+                    inst.id(),
+                    VenueOrderId::new(format!("V-{order}")),
+                    TradeId::new(format!("T-{index}")),
+                    Quantity::from_decimal_dp(Decimal::from(qty), 0).unwrap(),
+                    Price::from_decimal_dp(Decimal::new(px_ticks, 5), 5).unwrap(),
+                );
+                fill.order_side = order_sides[order];
+                fill.ts_event = UnixNanos::from(1_000 + slot * 1_000);
+                fill
+            })
+            .collect();
+        let rotation = rotation % fills.len();
+        fills.rotate_left(rotation);
+
+        let orders: Vec<OrderStatusReport> = (0..order_count)
+            .map(|order| {
+                let venue_order_id = VenueOrderId::new(format!("V-{order}"));
+                let filled = Quantity::from_decimal_dp(
+                    fills
+                        .iter()
+                        .filter(|fill| fill.venue_order_id == venue_order_id)
+                        .map(|fill| fill.last_qty.as_decimal())
+                        .sum(),
+                    0,
+                )
+                .unwrap();
+                let mut report = status_report_for(
+                    ClientOrderId::new(format!("C-{order}")),
+                    venue_order_id,
+                    inst.id(),
+                    filled,
+                    filled,
+                    OrderStatus::Filled,
+                );
+                report.order_side = Some(order_sides[order]);
+                report
+            })
+            .collect();
+
+        let order_map: IndexMap<_, _> = orders
+            .iter()
+            .map(|order| (order.venue_order_id, order.clone()))
+            .collect();
+        let mut fill_map: IndexMap<VenueOrderId, Vec<FillReport>> = IndexMap::new();
+
+        for fill in &fills {
+            fill_map.entry(fill.venue_order_id).or_default().push(fill.clone());
+        }
+
+        // The venue holds an opening before the window, then the window replayed as startup does
+        let (opening_side, opening_qty, opening_px_ticks) = opening;
+        let mut venue_fills = Vec::new();
+
+        if opening_qty > 0 {
+            venue_fills.push(FillSnapshot::new(
+                VenueOrderId::from("OPENING"),
+                opening_side,
+                Decimal::from(opening_qty),
+                Decimal::new(opening_px_ticks, 5),
+                1,
+            ));
+        }
+        venue_fills.extend(startup_replay_snapshots(&order_map, &fill_map));
+        let (venue_qty, venue_value) = simulate_position(&venue_fills, false);
+        prop_assume!(!venue_qty.is_zero());
+        let venue_avg_px = (venue_value / venue_qty.abs()).round_dp(5);
+        prop_assume!(venue_avg_px > Decimal::ZERO);
+
+        let venue = VenuePositionSnapshot {
+            side: if venue_qty > Decimal::ZERO { PositionSide::Long } else { PositionSide::Short },
+            qty: venue_qty.abs(),
+            avg_px: venue_avg_px,
+            avg_px_reconciliation: AvgPxReconciliation::Match,
+            avg_px_precision: None,
+        };
+
+        let mut mass_status = ExecutionMassStatus::new(
+            ClientId::from("SIM"),
+            account_id,
+            inst.id().venue,
+            UnixNanos::default(),
+            None,
+        );
+        mass_status.add_order_reports(orders);
+        mass_status.add_fill_reports(fills);
+        mass_status.add_position_reports(vec![PositionStatusReport::new(
+            account_id,
+            inst.id(),
+            venue.side,
+            Quantity::from_decimal_dp(venue.qty, 0).unwrap(),
+            UnixNanos::from(9_000_000),
+            UnixNanos::from(9_000_000),
+            None,
+            None,
+            Some(venue_avg_px),
+        )]);
+
+        // The window adjustment alone, over the snapshots the processing builds from the reports
+        let reported_fills = mass_status.fill_reports();
+        let reported_orders = mass_status.order_reports();
+        let mut snapshots: Vec<FillSnapshot> = reported_fills
+            .iter()
+            .flat_map(|(id, fills)| {
+                let order_side = reported_orders.get(id).and_then(|order| order.order_side);
+                fills.iter().map(move |fill| {
+                    FillSnapshot::new(
+                        *id,
+                        order_side.unwrap_or(fill.order_side),
+                        fill.last_qty.into(),
+                        fill.last_px.into(),
+                        fill.ts_event.as_u64(),
+                    )
+                })
+            })
+            .collect();
+        snapshots.sort_by_key(|fill| fill.ts_event);
+        let adjustment = adjust_fills_for_partial_window(
+            &snapshots,
+            &venue,
+            tolerance,
+            false,
+            Some(inverse_reconciliation_price_ceiling(&inst)),
+        );
+
+        let result = process_mass_status_for_reconciliation_with_venue_order_ids(
+            &mass_status,
+            &inst,
+            None,
+            &IndexMap::new(),
+        );
+        prop_assert!(result.is_ok(), "processing failed: {:?}", result.err());
+        let result = result.unwrap();
+
+        // Real fills the processing keeps are never altered
+        for (id, fills) in &result.fills {
+            if let Some(reported) = reported_fills.get(id) {
+                prop_assert_eq!(fills, reported);
+            }
+        }
+
+        match adjustment {
+            FillAdjustmentResult::NoAdjustment => {
+                prop_assert_eq!(&result.orders, &reported_orders);
+                prop_assert_eq!(&result.fills, &reported_fills);
+            }
+            FillAdjustmentResult::AddSyntheticOpening { synthetic_fill: window_fill, .. } => {
+                // Every real fill and order stays, and exactly one synthetic opening is added
+                prop_assert_eq!(&result.fills.len(), &(reported_fills.len() + 1));
+
+                for (id, reported) in &reported_fills {
+                    prop_assert_eq!(&result.fills[id], reported);
+                    prop_assert_eq!(&result.orders[id], &reported_orders[id]);
+                }
+                let synthetic: Vec<_> = result
+                    .fills
+                    .iter()
+                    .filter(|(id, _)| !reported_fills.contains_key(*id))
+                    .flat_map(|(_, fills)| fills)
+                    .collect();
+                prop_assert_eq!(synthetic.len(), 1);
+                let synthetic = synthetic[0];
+
+                // Only the price may differ from the adjustment's opening
+                prop_assert_eq!(synthetic.order_side, window_fill.side);
+                prop_assert_eq!(Decimal::from(synthetic.last_qty), window_fill.qty);
+                prop_assert_eq!(synthetic.ts_event.as_u64(), window_fill.ts_event);
+                let px = synthetic.last_px.as_decimal();
+                prop_assert!(px > Decimal::ZERO, "non-positive opening price {px}");
+
+                let window_px = reconciliation_price(
+                    cap_price_at_instrument_max(window_fill.px, &inst),
+                    &inst,
+                )
+                .unwrap()
+                .as_decimal();
+                let window = startup_replay_snapshots(&order_map, &fill_map);
+                let restores = |px: Decimal| {
+                    let mut opening = window_fill.clone();
+                    opening.px = px;
+                    let fills: Vec<_> = std::iter::once(opening).chain(window.clone()).collect();
+                    replay_restores_report(&fills, &venue, tolerance)
+                };
+
+                if restores(window_px) {
+                    prop_assert_eq!(px, window_px);
+                } else if px != window_px {
+                    prop_assert!(restores(px));
+                    prop_assert!(replay_restores_report(
+                        &startup_replay_snapshots(&result.orders, &result.fills),
+                        &venue,
+                        tolerance,
+                    ));
+                }
+            }
+            _ => {
+                // Lifecycle adjustments are untouched: any synthetic opening is priced positively
+                for (_, fills) in result
+                    .fills
+                    .iter()
+                    .filter(|(id, _)| !reported_fills.contains_key(*id))
+                {
+                    for fill in fills {
+                        prop_assert!(fill.last_px.as_decimal() > Decimal::ZERO);
+                    }
+                }
+            }
+        }
+    }
 }

@@ -1418,262 +1418,149 @@ async fn test_mass_status_recovers_off_tick_average_with_partial_fill_history(
     );
 }
 
-#[rstest]
-#[tokio::test]
-async fn test_mass_status_recovers_average_with_partial_fill_history_and_reduction(
-    #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
-) {
-    let mut ctx = TestContext::new();
-    let instrument = test_instrument();
+// A reported fill as `(venue order id, side, quantity, price, ts_event in ms)`, listed in the
+// order its fill report is delivered, with trade ids following the listing position.
+type StartupFill = (&'static str, OrderSide, &'static str, &'static str, u64);
+
+fn startup_nanos(ts_ms: u64) -> UnixNanos {
+    UnixNanos::from(ts_ms * 1_000_000)
+}
+
+// Builds filled order reports in `order_queue` order, and the fill reports in listing order
+fn create_startup_reports(
+    instrument: &InstrumentAny,
+    fills: &[StartupFill],
+    order_queue: &[&str],
+) -> (Vec<OrderStatusReport>, Vec<FillReport>) {
     let instrument_id = instrument.id();
-    ctx.add_instrument(instrument);
-    ctx.exec_engine
-        .borrow_mut()
-        .register_oms_type(StrategyId::external(), OmsType::Netting);
+    let size_precision = instrument.size_precision();
+    let quantity_of = |qty: Decimal| Quantity::from_decimal_dp(qty, size_precision).unwrap();
 
-    let reduce_side = match side {
-        OrderSide::Buy => OrderSide::Sell,
-        OrderSide::Sell => OrderSide::Buy,
-    };
-    let position_side = if side == OrderSide::Buy {
-        PositionSide::Long
-    } else {
-        PositionSide::Short
-    };
+    let orders = order_queue
+        .iter()
+        .map(|order| {
+            let own: Vec<_> = fills.iter().filter(|fill| fill.0 == *order).collect();
+            let (_, side, _, price, ts_ms) = *own[0];
+            let qty: Decimal = own.iter().map(|fill| parse_decimal(fill.2)).sum();
+            let notional: Decimal = own
+                .iter()
+                .map(|fill| parse_decimal(fill.2) * parse_decimal(fill.3))
+                .sum();
+            let ts = startup_nanos(ts_ms);
 
-    let (add_order, add_fill) = create_bounded_fill_lifecycle(
+            OrderStatusReport::new(
+                test_account_id(),
+                instrument_id,
+                None,
+                VenueOrderId::from(*order),
+                side.into(),
+                OrderType::Limit,
+                TimeInForce::Gtc,
+                OrderStatus::Filled,
+                quantity_of(qty),
+                quantity_of(qty),
+                ts,
+                ts,
+                ts,
+                None,
+            )
+            .with_price(Price::from(price))
+            .with_avg_px(notional / qty)
+        })
+        .collect();
+
+    let fill_reports = fills
+        .iter()
+        .enumerate()
+        .map(|(index, (order, side, qty, price, ts_ms))| {
+            FillReport::new(
+                test_account_id(),
+                instrument_id,
+                VenueOrderId::from(*order),
+                TradeId::from(format!("T{index}").as_str()),
+                *side,
+                Quantity::from(*qty),
+                Price::from(*price),
+                Money::from("0.20 USDT"),
+                LiquiditySide::Taker,
+                None,
+                None,
+                startup_nanos(*ts_ms),
+                startup_nanos(*ts_ms),
+                None,
+            )
+        })
+        .collect();
+
+    (orders, fill_reports)
+}
+
+fn mark_reduce_only(orders: &mut [OrderStatusReport], venue_order_id: &str) {
+    let venue_order_id = VenueOrderId::from(venue_order_id);
+
+    for order in orders
+        .iter_mut()
+        .filter(|order| order.venue_order_id == venue_order_id)
+    {
+        order.reduce_only = true;
+    }
+}
+
+fn create_expected_fills(fills: &[(OrderSide, &str, &str)]) -> Vec<(OrderSide, Quantity, Price)> {
+    fills
+        .iter()
+        .map(|(side, qty, px)| (*side, Quantity::from(*qty), Price::from(*px)))
+        .collect()
+}
+
+fn parse_decimal(value: &str) -> Decimal {
+    Decimal::from_str_exact(value).unwrap()
+}
+
+fn create_startup_position_report(
+    instrument_id: InstrumentId,
+    side: PositionSide,
+    qty: &str,
+    avg_px: Decimal,
+    ts_ms: u64,
+) -> PositionStatusReport {
+    PositionStatusReport::new(
+        test_account_id(),
         instrument_id,
-        VenueOrderId::from("1"),
-        TradeId::from("1"),
         side,
-        "8.000",
-        "50.00",
-        false,
-        UnixNanos::from(2_000_000),
-    );
-    let (reduce_order, reduce_fill) = create_bounded_fill_lifecycle(
-        instrument_id,
-        VenueOrderId::from("2"),
-        TradeId::from("2"),
-        reduce_side,
-        "1.500",
-        "50.10",
-        true,
-        UnixNanos::from(3_000_000),
-    );
-
-    let report = PositionStatusReport::new(
-        test_account_id(),
-        instrument_id,
-        position_side,
-        Quantity::from("7.500"),
-        UnixNanos::from(4_000_000),
-        UnixNanos::from(4_000_000),
+        Quantity::from(qty),
+        startup_nanos(ts_ms),
+        startup_nanos(ts_ms),
         None,
         None,
-        Some(dec!(50.50)),
-    );
-
-    let mut mass_status =
-        create_mass_status(vec![add_order, reduce_order], vec![add_fill, reduce_fill]);
-    mass_status.add_position_reports(vec![report]);
-
-    let result = ctx
-        .manager
-        .reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
-    let cache = ctx.cache.borrow();
-    let positions = cache.positions_open(
-        None,
-        Some(&instrument_id),
-        None,
-        Some(&test_account_id()),
-        None,
-    );
-
-    assert!(
-        result.unresolved_positions.is_empty(),
-        "{:?}",
-        result.unresolved_positions
-    );
-    assert_eq!(
-        filled_events(&result.events),
-        vec![
-            (side, Quantity::from("1.000"), Price::from("54.50")),
-            (side, Quantity::from("8.000"), Price::from("50.00")),
-            (reduce_side, Quantity::from("1.500"), Price::from("50.10")),
-        ]
-    );
-    assert_eq!(positions.len(), 1);
-    assert_eq!(positions[0].side, position_side);
-    assert_eq!(positions[0].quantity, Quantity::from("7.500"));
-    assert_eq!(positions[0].avg_px_open, dec!(50.5));
+        Some(avg_px),
+    )
 }
 
-// The fill reports list the tied reduction before the increase, while startup replays the
-// reported orders in their queue order
-#[tokio::test]
-async fn test_mass_status_prices_opening_in_replay_order_for_tied_fills() {
-    let mut ctx = TestContext::new();
-    let instrument = test_instrument();
-    let instrument_id = instrument.id();
+fn create_startup_context(instrument: InstrumentAny) -> TestContext {
+    let ctx = TestContext::new();
     ctx.add_instrument(instrument);
     ctx.exec_engine
         .borrow_mut()
         .register_oms_type(StrategyId::external(), OmsType::Netting);
-
-    let (first_order, first_fill) = create_bounded_fill_lifecycle(
-        instrument_id,
-        VenueOrderId::from("1"),
-        TradeId::from("1"),
-        OrderSide::Buy,
-        "10.000",
-        "100.00",
-        false,
-        UnixNanos::from(1_000_000),
-    );
-    let (add_order, add_fill) = create_bounded_fill_lifecycle(
-        instrument_id,
-        VenueOrderId::from("2"),
-        TradeId::from("2"),
-        OrderSide::Buy,
-        "20.000",
-        "105.00",
-        false,
-        UnixNanos::from(2_000_000),
-    );
-    let (reduce_order, reduce_fill) = create_bounded_fill_lifecycle(
-        instrument_id,
-        VenueOrderId::from("3"),
-        TradeId::from("3"),
-        OrderSide::Sell,
-        "5.000",
-        "110.00",
-        true,
-        UnixNanos::from(2_000_000),
-    );
-
-    let report = PositionStatusReport::new(
-        test_account_id(),
-        instrument_id,
-        PositionSide::Long,
-        Quantity::from("30.000"),
-        UnixNanos::from(3_000_000),
-        UnixNanos::from(3_000_000),
-        None,
-        None,
-        Some(dec!(100)),
-    );
-
-    let mut mass_status = create_mass_status(
-        vec![first_order, add_order, reduce_order],
-        vec![first_fill, reduce_fill, add_fill],
-    );
-    mass_status.add_position_reports(vec![report]);
-
-    let result = ctx
-        .manager
-        .reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
-    let cache = ctx.cache.borrow();
-    let positions = cache.positions_open(
-        None,
-        Some(&instrument_id),
-        None,
-        Some(&test_account_id()),
-        None,
-    );
-
-    assert_eq!(
-        filled_events(&result.events),
-        vec![
-            (
-                OrderSide::Buy,
-                Quantity::from("5.000"),
-                Price::from("80.00")
-            ),
-            (
-                OrderSide::Buy,
-                Quantity::from("10.000"),
-                Price::from("100.00")
-            ),
-            (
-                OrderSide::Buy,
-                Quantity::from("20.000"),
-                Price::from("105.00")
-            ),
-            (
-                OrderSide::Sell,
-                Quantity::from("5.000"),
-                Price::from("110.00")
-            ),
-        ]
-    );
-    assert_eq!(positions.len(), 1);
-    assert_eq!(positions[0].quantity, Quantity::from("30.000"));
-    assert_eq!(positions[0].avg_px_open, dec!(100));
-    assert!(
-        result.unresolved_positions.is_empty(),
-        "{:?}",
-        result.unresolved_positions
-    );
+    ctx
 }
 
-// The venue reports 4 shares @ 0.4995 at four decimal places. Pricing the residual opening at the
-// exact report would need a negative price, but the lowest tick keeps the replay within tolerance
-#[rstest]
-#[case::sell_1_005("1.005000", "0.005000")]
-#[case::sell_1_0042("1.004200", "0.004200")]
-#[tokio::test]
-async fn test_mass_status_prices_opening_within_report_precision(
-    #[case] sell_qty: &str,
-    #[case] opening_qty: &str,
-) {
-    let config = ExecutionManagerConfig {
+// Seeds the account tolerance, as the node builder does in production
+async fn create_startup_context_with_tolerance(
+    instrument: InstrumentAny,
+    report: &PositionStatusReport,
+) -> TestContext {
+    let instrument_id = instrument.id();
+    let mut ctx = TestContext::with_config(ExecutionManagerConfig {
         position_check_retries: 3,
         position_check_threshold_ns: DurationNanos::ZERO,
         ..Default::default()
-    };
-
-    let mut ctx = TestContext::with_config(config);
-    let instrument = coarse_report_instrument();
-    let instrument_id = instrument.id();
+    });
     ctx.add_instrument(instrument);
     ctx.exec_engine
         .borrow_mut()
         .register_oms_type(StrategyId::external(), OmsType::Netting);
-
-    let (buy_order, buy_fill) = create_bounded_fill_lifecycle(
-        instrument_id,
-        VenueOrderId::from("1"),
-        TradeId::from("1"),
-        OrderSide::Buy,
-        "5.000000",
-        "0.500",
-        false,
-        UnixNanos::from(2_000_000),
-    );
-    let (sell_order, sell_fill) = create_bounded_fill_lifecycle(
-        instrument_id,
-        VenueOrderId::from("2"),
-        TradeId::from("2"),
-        OrderSide::Sell,
-        sell_qty,
-        "0.510",
-        true,
-        UnixNanos::from(3_000_000),
-    );
-
-    let mut report = PositionStatusReport::new(
-        test_account_id(),
-        instrument_id,
-        PositionSide::Long,
-        Quantity::from("4.000000"),
-        UnixNanos::from(4_000_000),
-        UnixNanos::from(4_000_000),
-        None,
-        None,
-        Some(dec!(0.4995)),
-    );
-    report.avg_px_open_precision = Some(4);
 
     let client = MockPositionExecutionClient::configured(
         test_client_id(),
@@ -1685,402 +1572,521 @@ async fn test_mass_status_prices_opening_within_report_precision(
     .with_position_reports(vec![report.clone()])
     .with_position_reconciliation_tolerance(dec!(0.009999));
     let clients: Vec<&dyn ExecutionClient> = vec![&client];
-
-    // Seeds the account tolerance, as the node builder does in production
     ctx.manager.check_positions_consistency(&clients).await;
+    ctx
+}
 
-    let mut mass_status =
-        create_mass_status(vec![buy_order, sell_order], vec![buy_fill, sell_fill]);
+#[derive(Debug)]
+struct StartupOutcome {
+    unresolved: Vec<String>,
+    fills: Vec<(OrderSide, Quantity, Price)>,
+    // Reported trade ids in replay order
+    replayed: Vec<String>,
+    // Open positions as signed quantity and average entry price
+    open: Vec<(Decimal, Decimal)>,
+    realized_pnl: Decimal,
+}
+
+fn reconcile_startup(
+    ctx: &mut TestContext,
+    instrument_id: InstrumentId,
+    orders: Vec<OrderStatusReport>,
+    fills: Vec<FillReport>,
+    report: PositionStatusReport,
+) -> StartupOutcome {
+    let reported: Vec<TradeId> = fills.iter().map(|fill| fill.trade_id).collect();
+    let mut mass_status = create_mass_status(orders, fills);
     mass_status.add_position_reports(vec![report]);
 
     let result = ctx
         .manager
         .reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
     let cache = ctx.cache.borrow();
-    let positions = cache.positions_open(
-        None,
-        Some(&instrument_id),
-        None,
-        Some(&test_account_id()),
-        None,
-    );
+    let open = cache
+        .positions_open(None, Some(&instrument_id), None, None, None)
+        .iter()
+        .map(|position| (position.signed_decimal_qty(), position.avg_px_open))
+        .collect();
+    let realized_pnl = cache
+        .positions(None, Some(&instrument_id), None, None, None)
+        .into_iter()
+        .map(|position| position.realized_pnl)
+        .chain(
+            cache
+                .position_snapshots(None, None)
+                .into_iter()
+                .filter(|position| position.instrument_id == instrument_id)
+                .map(|position| position.realized_pnl),
+        )
+        .flatten()
+        .map(|pnl| pnl.as_decimal())
+        .sum();
+    let replayed = result
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) if reported.contains(&fill.trade_id) => {
+                Some(fill.trade_id.to_string())
+            }
+            _ => None,
+        })
+        .collect();
 
+    StartupOutcome {
+        unresolved: result.unresolved_positions.clone(),
+        fills: filled_events(&result.events),
+        replayed,
+        open,
+        realized_pnl,
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_mass_status_recovers_average_with_partial_fill_history_and_reduction(
+    #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+) {
+    let instrument = test_instrument();
+    let instrument_id = instrument.id();
+    let (reduce_side, position_side, signed) = match side {
+        OrderSide::Buy => (OrderSide::Sell, PositionSide::Long, dec!(7.5)),
+        OrderSide::Sell => (OrderSide::Buy, PositionSide::Short, dec!(-7.5)),
+    };
+    let (mut orders, fills) = create_startup_reports(
+        &instrument,
+        &[
+            ("1", side, "8.000", "50.00", 2),
+            ("2", reduce_side, "1.500", "50.10", 3),
+        ],
+        &["1", "2"],
+    );
+    mark_reduce_only(&mut orders, "2");
+    let report =
+        create_startup_position_report(instrument_id, position_side, "7.500", dec!(50.50), 4);
+    let mut ctx = create_startup_context(instrument);
+
+    let outcome = reconcile_startup(&mut ctx, instrument_id, orders, fills, report);
+
+    assert!(outcome.unresolved.is_empty(), "{:?}", outcome.unresolved);
     assert_eq!(
-        filled_events(&result.events),
+        outcome.fills,
         vec![
-            (
-                OrderSide::Buy,
-                Quantity::from(opening_qty),
-                Price::from("0.001")
-            ),
-            (
-                OrderSide::Buy,
-                Quantity::from("5.000000"),
-                Price::from("0.500")
-            ),
-            (
-                OrderSide::Sell,
-                Quantity::from(sell_qty),
-                Price::from("0.510")
-            ),
+            (side, Quantity::from("1.000"), Price::from("54.50")),
+            (side, Quantity::from("8.000"), Price::from("50.00")),
+            (reduce_side, Quantity::from("1.500"), Price::from("50.10")),
         ]
     );
-    assert_eq!(positions.len(), 1);
-    assert_eq!(positions[0].quantity, Quantity::from("4.000000"));
+    assert_eq!(outcome.replayed, ["T0", "T1"]);
+    assert_eq!(outcome.open, vec![(signed, dec!(50.5))]);
+}
+
+#[tokio::test]
+async fn test_mass_status_reconciles_tied_increase_and_reduction_on_different_orders() {
+    let instrument = test_instrument();
+    let instrument_id = instrument.id();
+    let (mut orders, fills) = create_startup_reports(
+        &instrument,
+        &[
+            ("1", OrderSide::Buy, "10.000", "100.00", 1),
+            ("3", OrderSide::Sell, "5.000", "110.00", 2),
+            ("2", OrderSide::Buy, "20.000", "105.00", 2),
+        ],
+        &["1", "2", "3"],
+    );
+    mark_reduce_only(&mut orders, "3");
+    let report =
+        create_startup_position_report(instrument_id, PositionSide::Long, "30.000", dec!(100), 3);
+    let mut ctx = create_startup_context(instrument);
+
+    let outcome = reconcile_startup(&mut ctx, instrument_id, orders, fills, report);
+
+    assert!(outcome.unresolved.is_empty(), "{:?}", outcome.unresolved);
+    assert_eq!(
+        outcome.fills,
+        create_expected_fills(&[
+            (OrderSide::Buy, "5.000", "80.00"),
+            (OrderSide::Buy, "10.000", "100.00"),
+            (OrderSide::Buy, "20.000", "105.00"),
+            (OrderSide::Sell, "5.000", "110.00"),
+        ])
+    );
+    assert_eq!(outcome.replayed, ["T0", "T2", "T1"]);
+    assert_eq!(outcome.open, vec![(dec!(30), dec!(100))]);
+    assert_eq!(outcome.realized_pnl, dec!(49.4));
+}
+
+#[rstest]
+#[case::sell_1_005("1.005000", "0.005000", "0.100", dec!(0.010451598))]
+#[case::sell_1_0042("1.004200", "0.004200", "0.023809524", dec!(0.010443343))]
+#[tokio::test]
+async fn test_mass_status_reconciles_average_within_report_precision(
+    #[case] sell_qty: &'static str,
+    #[case] opening_qty: &'static str,
+    #[case] opening_px: &'static str,
+    #[case] realized_pnl: Decimal,
+) {
+    let instrument = coarse_report_instrument();
+    let instrument_id = instrument.id();
+    let (mut orders, fills) = create_startup_reports(
+        &instrument,
+        &[
+            ("1", OrderSide::Buy, "5.000000", "0.500", 2),
+            ("2", OrderSide::Sell, sell_qty, "0.510", 3),
+        ],
+        &["1", "2"],
+    );
+    mark_reduce_only(&mut orders, "2");
+    let mut report = create_startup_position_report(
+        instrument_id,
+        PositionSide::Long,
+        "4.000000",
+        dec!(0.4995),
+        4,
+    );
+    report.avg_px_open_precision = Some(4);
+    let mut ctx = create_startup_context_with_tolerance(instrument, &report).await;
+
+    let outcome = reconcile_startup(&mut ctx, instrument_id, orders, fills, report);
+
+    assert!(outcome.unresolved.is_empty(), "{:?}", outcome.unresolved);
+    assert_eq!(
+        outcome.fills,
+        create_expected_fills(&[
+            (OrderSide::Buy, opening_qty, opening_px),
+            (OrderSide::Buy, "5.000000", "0.500"),
+            (OrderSide::Sell, sell_qty, "0.510"),
+        ])
+    );
+    assert_eq!(outcome.realized_pnl, realized_pnl);
+    assert_eq!(outcome.replayed, ["T0", "T1"]);
+    assert_eq!(outcome.open.len(), 1);
+    assert_eq!(outcome.open[0].0, dec!(4));
     assert!(position_prices_match(
-        positions[0].avg_px_open,
+        outcome.open[0].1,
         dec!(0.4995),
         None,
         Some(4)
     ));
-    assert!(
-        result.unresolved_positions.is_empty(),
-        "{:?}",
-        result.unresolved_positions
-    );
 }
 
-// The opening that restores the report exactly lies above the largest representable price when
-// the build uses standard precision, while the largest price still lands within tolerance
+#[rstest]
+#[case::bridged_by_missing_opening("30.000", true)]
+#[case::reopened_after_flat_close("25.000", false)]
 #[tokio::test]
-async fn test_mass_status_prices_opening_at_price_limit() {
-    let mut ctx = TestContext::new();
+async fn test_mass_status_keeps_real_fills_around_tied_reduction(
+    #[case] report_qty: &str,
+    #[case] has_synthetic_opening: bool,
+) {
+    let instrument = test_instrument();
+    let instrument_id = instrument.id();
+    let (mut orders, fills) = create_startup_reports(
+        &instrument,
+        &[
+            ("1", OrderSide::Buy, "10.000", "100.00", 1),
+            ("3", OrderSide::Buy, "20.000", "100.00", 2),
+            ("2", OrderSide::Sell, "10.000", "110.00", 2),
+            ("4", OrderSide::Buy, "5.000", "100.00", 3),
+        ],
+        &["1", "2", "3", "4"],
+    );
+    mark_reduce_only(&mut orders, "2");
+    let report =
+        create_startup_position_report(instrument_id, PositionSide::Long, report_qty, dec!(100), 4);
+    let mut ctx = create_startup_context(instrument);
+
+    let outcome = reconcile_startup(&mut ctx, instrument_id, orders, fills, report);
+
+    assert!(outcome.unresolved.is_empty(), "{:?}", outcome.unresolved);
+    let opening = has_synthetic_opening.then_some((OrderSide::Buy, "5.000", "100.00"));
+    let expected: Vec<_> = opening
+        .into_iter()
+        .chain([
+            (OrderSide::Buy, "10.000", "100.00"),
+            (OrderSide::Sell, "10.000", "110.00"),
+            (OrderSide::Buy, "20.000", "100.00"),
+            (OrderSide::Buy, "5.000", "100.00"),
+        ])
+        .collect();
+    assert_eq!(outcome.fills, create_expected_fills(&expected));
+    assert_eq!(outcome.replayed, ["T0", "T2", "T1", "T3"]);
+    assert_eq!(outcome.open, vec![(parse_decimal(report_qty), dec!(100))]);
+    assert_eq!(outcome.realized_pnl, dec!(99.2));
+}
+
+#[tokio::test]
+async fn test_mass_status_recovers_average_when_exact_opening_exceeds_price_limit() {
     let mut instrument = crypto_perpetual_ethusdt();
     instrument.size_increment = Quantity::from("0.00000001");
     instrument.size_precision = instrument.size_increment.precision;
     instrument.max_price = None;
     let instrument = InstrumentAny::CryptoPerpetual(instrument);
     let instrument_id = instrument.id();
-    ctx.add_instrument(instrument);
-    ctx.exec_engine
-        .borrow_mut()
-        .register_oms_type(StrategyId::external(), OmsType::Netting);
-
-    let (buy_order, buy_fill) = create_bounded_fill_lifecycle(
-        instrument_id,
-        VenueOrderId::from("1"),
-        TradeId::from("1"),
-        OrderSide::Buy,
-        "10.00000000",
-        "100000.00",
-        false,
-        UnixNanos::from(2_000_000),
+    let (mut orders, fills) = create_startup_reports(
+        &instrument,
+        &[
+            ("1", OrderSide::Buy, "10.00000000", "100000.00", 2),
+            ("2", OrderSide::Sell, "5.00000000", "100000.00", 3),
+        ],
+        &["1", "2"],
     );
-    let (sell_order, sell_fill) = create_bounded_fill_lifecycle(
-        instrument_id,
-        VenueOrderId::from("2"),
-        TradeId::from("2"),
-        OrderSide::Sell,
-        "5.00000000",
-        "100000.00",
-        true,
-        UnixNanos::from(3_000_000),
-    );
-
-    let report = PositionStatusReport::new(
-        test_account_id(),
+    mark_reduce_only(&mut orders, "2");
+    let report = create_startup_position_report(
         instrument_id,
         PositionSide::Long,
-        Quantity::from("5.00000001"),
-        UnixNanos::from(4_000_000),
-        UnixNanos::from(4_000_000),
-        None,
-        None,
-        Some(dec!(100015)),
+        "5.00000001",
+        dec!(100015),
+        4,
     );
+    let mut ctx = create_startup_context(instrument);
 
-    let mut mass_status =
-        create_mass_status(vec![buy_order, sell_order], vec![buy_fill, sell_fill]);
-    mass_status.add_position_reports(vec![report]);
+    let outcome = reconcile_startup(&mut ctx, instrument_id, orders, fills, report);
 
-    let result = ctx
-        .manager
-        .reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
-    let cache = ctx.cache.borrow();
-    let positions = cache.positions_open(
-        None,
-        Some(&instrument_id),
-        None,
-        Some(&test_account_id()),
-        None,
-    );
-    let fills = filled_events(&result.events);
-
-    assert!(
-        result.unresolved_positions.is_empty(),
-        "{:?}",
-        result.unresolved_positions
-    );
-    assert_eq!(fills.len(), 3);
-    assert_eq!(fills[0].0, OrderSide::Buy);
-    assert_eq!(fills[0].1, Quantity::from("0.00000001"));
-    assert!(fills[0].2.as_decimal() <= Price::max(fills[0].2.precision).as_decimal());
+    assert!(outcome.unresolved.is_empty(), "{:?}", outcome.unresolved);
     assert_eq!(
-        fills[1..],
-        [
-            (
-                OrderSide::Buy,
-                Quantity::from("10.00000000"),
-                Price::from("100000.00")
-            ),
-            (
-                OrderSide::Sell,
-                Quantity::from("5.00000000"),
-                Price::from("100000.00")
-            ),
-        ]
+        outcome.fills,
+        create_expected_fills(&[
+            (OrderSide::Buy, "0.00000001", "7500100015.00"),
+            (OrderSide::Buy, "10.00000000", "100000.00"),
+            (OrderSide::Sell, "5.00000000", "100000.00"),
+        ])
     );
-    assert_eq!(positions.len(), 1);
-    assert_eq!(positions[0].quantity, Quantity::from("5.00000001"));
+    assert_eq!(outcome.replayed, ["T0", "T1"]);
+    assert_eq!(outcome.open.len(), 1);
+    assert_eq!(outcome.open[0].0, dec!(5.00000001));
     assert!(position_prices_match(
-        positions[0].avg_px_open,
+        outcome.open[0].1,
         dec!(100015),
         None,
         None
     ));
+    assert_eq!(outcome.realized_pnl, dec!(-37.900000037));
 }
 
-// A pre-window buy of 5 keeps the position open through the tied reduction, so the window only
-// looks flat when replayed from zero and its real fills must survive with the opening
 #[tokio::test]
-async fn test_mass_status_keeps_fills_when_opening_bridges_apparent_flat() {
-    let mut ctx = TestContext::new();
+async fn test_mass_status_keeps_completed_close_before_later_position() {
     let instrument = test_instrument();
     let instrument_id = instrument.id();
-    ctx.add_instrument(instrument);
-    ctx.exec_engine
-        .borrow_mut()
-        .register_oms_type(StrategyId::external(), OmsType::Netting);
+    let (mut orders, fills) = create_startup_reports(
+        &instrument,
+        &[
+            ("1", OrderSide::Buy, "10.000", "100.00", 2),
+            ("2", OrderSide::Sell, "10.000", "120.00", 3),
+        ],
+        &["1", "2"],
+    );
+    mark_reduce_only(&mut orders, "2");
+    let report =
+        create_startup_position_report(instrument_id, PositionSide::Long, "5.000", dec!(110), 4);
+    let mut ctx = create_startup_context(instrument);
 
-    let (first_order, first_fill) = create_bounded_fill_lifecycle(
-        instrument_id,
-        VenueOrderId::from("1"),
-        TradeId::from("1"),
-        OrderSide::Buy,
-        "10.000",
-        "100.00",
-        false,
-        UnixNanos::from(1_000_000),
-    );
-    let (reduce_order, reduce_fill) = create_bounded_fill_lifecycle(
-        instrument_id,
-        VenueOrderId::from("2"),
-        TradeId::from("2"),
-        OrderSide::Sell,
-        "10.000",
-        "110.00",
-        true,
-        UnixNanos::from(2_000_000),
-    );
-    let (add_order, add_fill) = create_bounded_fill_lifecycle(
-        instrument_id,
-        VenueOrderId::from("3"),
-        TradeId::from("3"),
-        OrderSide::Buy,
-        "20.000",
-        "100.00",
-        false,
-        UnixNanos::from(2_000_000),
-    );
-    let (last_order, last_fill) = create_bounded_fill_lifecycle(
-        instrument_id,
-        VenueOrderId::from("4"),
-        TradeId::from("4"),
-        OrderSide::Buy,
-        "5.000",
-        "100.00",
-        false,
-        UnixNanos::from(3_000_000),
-    );
+    let outcome = reconcile_startup(&mut ctx, instrument_id, orders, fills, report);
 
-    let report = PositionStatusReport::new(
-        test_account_id(),
-        instrument_id,
-        PositionSide::Long,
-        Quantity::from("30.000"),
-        UnixNanos::from(4_000_000),
-        UnixNanos::from(4_000_000),
-        None,
-        None,
-        Some(dec!(100)),
-    );
-
-    let mut mass_status = create_mass_status(
-        vec![first_order, reduce_order, add_order, last_order],
-        vec![first_fill, add_fill, reduce_fill, last_fill],
-    );
-    mass_status.add_position_reports(vec![report]);
-
-    let result = ctx
-        .manager
-        .reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
-    let cache = ctx.cache.borrow();
-    let positions = cache.positions_open(
-        None,
-        Some(&instrument_id),
-        None,
-        Some(&test_account_id()),
-        None,
-    );
-
-    assert!(
-        result.unresolved_positions.is_empty(),
-        "{:?}",
-        result.unresolved_positions
-    );
+    assert!(outcome.unresolved.is_empty(), "{:?}", outcome.unresolved);
     assert_eq!(
-        filled_events(&result.events),
-        vec![
-            (
-                OrderSide::Buy,
-                Quantity::from("5.000"),
-                Price::from("100.00")
-            ),
-            (
-                OrderSide::Buy,
-                Quantity::from("10.000"),
-                Price::from("100.00")
-            ),
-            (
-                OrderSide::Sell,
-                Quantity::from("10.000"),
-                Price::from("110.00")
-            ),
-            (
-                OrderSide::Buy,
-                Quantity::from("20.000"),
-                Price::from("100.00")
-            ),
-            (
-                OrderSide::Buy,
-                Quantity::from("5.000"),
-                Price::from("100.00")
-            ),
-        ]
+        outcome.fills,
+        create_expected_fills(&[
+            (OrderSide::Buy, "10.000", "100.00"),
+            (OrderSide::Sell, "10.000", "120.00"),
+            (OrderSide::Buy, "5.000", "110.00"),
+        ])
     );
-    assert_eq!(positions.len(), 1);
-    assert_eq!(positions[0].quantity, Quantity::from("30.000"));
-    assert_eq!(positions[0].avg_px_open, dec!(100));
-    assert_eq!(positions[0].realized_pnl, Some(Money::from("99.20 USDT")));
+    assert_eq!(outcome.replayed, ["T0", "T1"]);
+    assert_eq!(outcome.open, vec![(dec!(5), dec!(110))]);
+    assert_eq!(outcome.realized_pnl, dec!(199.6));
 }
 
-// Without a missing opening the tied reduction closes the position, so a timestamp cutoff at the
-// flat close would also drop the tied reopening fill
 #[tokio::test]
-async fn test_mass_status_keeps_fills_when_reopening_ties_with_flat_close() {
-    let mut ctx = TestContext::new();
+async fn test_mass_status_replays_superseded_order_fill_at_replacement_slot() {
     let instrument = test_instrument();
     let instrument_id = instrument.id();
-    ctx.add_instrument(instrument);
-    ctx.exec_engine
-        .borrow_mut()
-        .register_oms_type(StrategyId::external(), OmsType::Netting);
+    let (mut orders, fills) = create_startup_reports(
+        &instrument,
+        &[
+            ("2", OrderSide::Sell, "8.000", "140.00", 1),
+            ("3", OrderSide::Buy, "8.000", "105.00", 2),
+            ("1", OrderSide::Buy, "10.000", "130.00", 1),
+        ],
+        &["1", "2", "3"],
+    );
+    mark_reduce_only(&mut orders, "2");
+    let client_order_id = ClientOrderId::from("C-SUPERSEDED");
+    orders[0].client_order_id = Some(client_order_id);
+    orders[0].order_status = OrderStatus::Canceled;
+    orders[0].quantity = Quantity::from("18.000");
+    orders[2].client_order_id = Some(client_order_id);
+    orders[2].quantity = Quantity::from("18.000");
+    orders[2].filled_qty = Quantity::from("18.000");
+    orders[2].avg_px = Some(dec!(2140) / dec!(18));
 
-    let (first_order, first_fill) = create_bounded_fill_lifecycle(
-        instrument_id,
-        VenueOrderId::from("1"),
-        TradeId::from("1"),
-        OrderSide::Buy,
-        "10.000",
-        "100.00",
-        false,
-        UnixNanos::from(1_000_000),
+    let mut client = MockExecutionClient::new(Vec::new());
+    client.order_venue_ids.insert(
+        client_order_id,
+        vec![VenueOrderId::from("1"), VenueOrderId::from("3")],
     );
-    let (reduce_order, reduce_fill) = create_bounded_fill_lifecycle(
-        instrument_id,
-        VenueOrderId::from("2"),
-        TradeId::from("2"),
-        OrderSide::Sell,
-        "10.000",
-        "110.00",
-        true,
-        UnixNanos::from(2_000_000),
-    );
-    let (add_order, add_fill) = create_bounded_fill_lifecycle(
-        instrument_id,
-        VenueOrderId::from("3"),
-        TradeId::from("3"),
-        OrderSide::Buy,
-        "20.000",
-        "100.00",
-        false,
-        UnixNanos::from(2_000_000),
-    );
-    let (last_order, last_fill) = create_bounded_fill_lifecycle(
-        instrument_id,
-        VenueOrderId::from("4"),
-        TradeId::from("4"),
-        OrderSide::Buy,
-        "5.000",
-        "100.00",
-        false,
-        UnixNanos::from(3_000_000),
-    );
+    let mut ctx = create_startup_context(instrument);
+    {
+        let mut engine = ctx.exec_engine.borrow_mut();
+        engine.deregister_client(test_client_id()).unwrap();
+        engine.register_client(Box::new(client)).unwrap();
+    }
+    let report =
+        create_startup_position_report(instrument_id, PositionSide::Long, "10.000", dec!(110), 3);
 
-    let report = PositionStatusReport::new(
-        test_account_id(),
+    let outcome = reconcile_startup(&mut ctx, instrument_id, orders, fills, report);
+
+    assert!(outcome.unresolved.is_empty(), "{:?}", outcome.unresolved);
+    assert_eq!(
+        outcome.fills,
+        create_expected_fills(&[
+            (OrderSide::Sell, "8.000", "140.00"),
+            (OrderSide::Buy, "10.000", "130.00"),
+            (OrderSide::Buy, "10.000", "110.00"),
+            (OrderSide::Buy, "8.000", "105.00"),
+        ])
+    );
+    assert_eq!(outcome.replayed, ["T0", "T2", "T1"]);
+    assert_eq!(outcome.open, vec![(dec!(10), dec!(110))]);
+}
+
+#[tokio::test]
+async fn test_mass_status_keeps_real_fills_when_ties_move_lifecycle_crossing() {
+    let instrument = test_instrument();
+    let instrument_id = instrument.id();
+    let (orders, fills) = create_startup_reports(
+        &instrument,
+        &[
+            ("V0", OrderSide::Buy, "1.500", "120.00", 1),
+            ("V1", OrderSide::Sell, "10.000", "105.00", 2),
+            ("V1", OrderSide::Sell, "5.000", "100.00", 3),
+            ("V0", OrderSide::Buy, "10.000", "100.00", 3),
+        ],
+        &["V1", "V0"],
+    );
+    let report = create_startup_position_report(
+        instrument_id,
+        PositionSide::Short,
+        "3.500",
+        dec!(2785) / dec!(27),
+        4,
+    );
+    let mut ctx = create_startup_context(instrument);
+
+    let outcome = reconcile_startup(&mut ctx, instrument_id, orders, fills, report);
+
+    assert!(outcome.unresolved.is_empty(), "{:?}", outcome.unresolved);
+    assert_eq!(
+        outcome.fills,
+        create_expected_fills(&[
+            (OrderSide::Buy, "1.500", "120.00"),
+            (OrderSide::Sell, "10.000", "105.00"),
+            (OrderSide::Sell, "5.000", "100.00"),
+            (OrderSide::Buy, "10.000", "100.00"),
+        ])
+    );
+    assert_eq!(outcome.replayed, ["T0", "T1", "T2", "T3"]);
+    assert_eq!(outcome.open.len(), 1);
+    assert_eq!(outcome.open[0].0, dec!(-3.5));
+    assert!(position_prices_match(
+        outcome.open[0].1,
+        dec!(2785) / dec!(27),
+        None,
+        None
+    ));
+    assert_eq!(outcome.realized_pnl, dec!(8.181481481));
+}
+
+#[tokio::test]
+async fn test_mass_status_keeps_inverse_close_and_reopen_when_recovery_follows_replay() {
+    let instrument = InstrumentAny::CryptoPerpetual(btcusd_bybit());
+    let instrument_id = instrument.id();
+    let (mut orders, fills) = create_startup_reports(
+        &instrument,
+        &[
+            ("V0", OrderSide::Sell, "100", "11000.0", 2),
+            ("V0", OrderSide::Sell, "1000", "10500.0", 2),
+            ("V1", OrderSide::Buy, "100", "10500.0", 2),
+            ("V1", OrderSide::Buy, "200", "11000.0", 3),
+        ],
+        &["V1", "V0"],
+    );
+    mark_reduce_only(&mut orders, "V1");
+    let report = create_startup_position_report(
+        instrument_id,
+        PositionSide::Short,
+        "800",
+        dec!(2541000) / dec!(241),
+        4,
+    );
+    let mut ctx = create_startup_context(instrument);
+
+    let outcome = reconcile_startup(&mut ctx, instrument_id, orders, fills, report);
+
+    assert!(outcome.unresolved.is_empty(), "{:?}", outcome.unresolved);
+    assert_eq!(
+        outcome.fills,
+        create_expected_fills(&[
+            (OrderSide::Buy, "100", "10500.0"),
+            (OrderSide::Sell, "100", "11000.0"),
+            (OrderSide::Sell, "1000", "10500.0"),
+            (OrderSide::Buy, "200", "11000.0"),
+            (OrderSide::Buy, "100", "10543.568464730"),
+        ])
+    );
+    assert_eq!(outcome.replayed, ["T2", "T0", "T1", "T3"]);
+    assert_eq!(outcome.open.len(), 1);
+    assert_eq!(outcome.open[0].0, dec!(-800));
+    assert_eq!(outcome.realized_pnl, dec!(-0.000787092));
+}
+
+#[rstest]
+#[case::below_price_increment("0.010", None)]
+#[case::below_min_price("0.001", Some("0.010"))]
+#[tokio::test]
+async fn test_mass_status_recovers_opening_below_current_price_bounds(
+    #[case] price_increment: &str,
+    #[case] min_price: Option<&str>,
+) {
+    let InstrumentAny::BinaryOption(mut option) = coarse_report_instrument() else {
+        panic!("Expected BinaryOption instrument");
+    };
+    option.price_increment = Price::from(price_increment);
+    option.min_price = min_price.map(Price::from);
+    let instrument = InstrumentAny::BinaryOption(option);
+    let instrument_id = instrument.id();
+    let (orders, fills) = create_startup_reports(
+        &instrument,
+        &[("1", OrderSide::Buy, "5.000000", "0.010", 2)],
+        &["1"],
+    );
+    let report = create_startup_position_report(
         instrument_id,
         PositionSide::Long,
-        Quantity::from("25.000"),
-        UnixNanos::from(4_000_000),
-        UnixNanos::from(4_000_000),
-        None,
-        None,
-        Some(dec!(100)),
+        "5.005000",
+        dec!(0.05001) / dec!(5.005),
+        3,
     );
+    let mut ctx = create_startup_context_with_tolerance(instrument, &report).await;
 
-    let mut mass_status = create_mass_status(
-        vec![first_order, reduce_order, add_order, last_order],
-        vec![first_fill, add_fill, reduce_fill, last_fill],
-    );
-    mass_status.add_position_reports(vec![report]);
+    let outcome = reconcile_startup(&mut ctx, instrument_id, orders, fills, report);
 
-    let result = ctx
-        .manager
-        .reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
-    let cache = ctx.cache.borrow();
-    let positions = cache.positions_open(
-        None,
-        Some(&instrument_id),
-        None,
-        Some(&test_account_id()),
-        None,
-    );
-
-    assert!(
-        result.unresolved_positions.is_empty(),
-        "{:?}",
-        result.unresolved_positions
-    );
+    assert!(outcome.unresolved.is_empty(), "{:?}", outcome.unresolved);
     assert_eq!(
-        filled_events(&result.events),
-        vec![
-            (
-                OrderSide::Buy,
-                Quantity::from("10.000"),
-                Price::from("100.00")
-            ),
-            (
-                OrderSide::Sell,
-                Quantity::from("10.000"),
-                Price::from("110.00")
-            ),
-            (
-                OrderSide::Buy,
-                Quantity::from("20.000"),
-                Price::from("100.00")
-            ),
-            (
-                OrderSide::Buy,
-                Quantity::from("5.000"),
-                Price::from("100.00")
-            ),
-        ]
+        outcome.fills,
+        create_expected_fills(&[
+            (OrderSide::Buy, "0.005000", "0.002"),
+            (OrderSide::Buy, "5.000000", "0.010"),
+        ])
     );
-    assert_eq!(positions.len(), 1);
-    assert_eq!(positions[0].quantity, Quantity::from("25.000"));
-    assert_eq!(positions[0].avg_px_open, dec!(100));
-    assert_eq!(positions[0].realized_pnl, Some(Money::from("-0.40 USDT")));
+    assert_eq!(outcome.replayed, ["T0"]);
+    assert_eq!(outcome.open.len(), 1);
+    assert_eq!(outcome.open[0].0, dec!(5.005));
+    assert!(position_prices_match(
+        outcome.open[0].1,
+        dec!(0.05001) / dec!(5.005),
+        None,
+        None
+    ));
+    assert_eq!(outcome.realized_pnl, Decimal::ZERO);
 }
 
 #[rstest]

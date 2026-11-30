@@ -76,8 +76,9 @@ pub use orders::{
 pub use positions::{
     bound_inverse_reconciliation_price, calculate_reconciliation_price,
     check_position_reconciliation, fill_precedes_snapshot_reconciled_position,
-    inverse_reconciliation_price_ceiling, mark_lifecycle_replacement_fill, position_prices_match,
-    process_mass_status_for_reconciliation,
+    inverse_reconciliation_price_ceiling, mark_lifecycle_replacement_fill,
+    mass_status_replay_fills, position_prices_match, process_mass_status_for_reconciliation,
+    process_mass_status_for_reconciliation_with_venue_order_ids,
     process_mass_status_for_reconciliation_without_synthetic_reports,
 };
 pub(crate) use positions::{
