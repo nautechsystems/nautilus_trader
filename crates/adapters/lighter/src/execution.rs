@@ -140,7 +140,7 @@ use crate::{
     signing::{
         auth_token::{build_auth_token_for, fresh_k},
         curve::Scalar,
-        nonce::NonceError,
+        nonce::{NonceAllocation, NonceError},
         tx::{
             ApproveIntegratorTxInfo, CancelAllOrdersTxInfo, CancelOrderTxInfo,
             CreateGroupedOrdersTxInfo, CreateOrderTxInfo, L2TxAttributes, ModifyOrderTxInfo,
@@ -1807,7 +1807,7 @@ impl LighterExecutionClient {
             || {
                 self.dispatch
                     .nonce_manager
-                    .next_nonce(credential.account_index(), credential.api_key_index())
+                    .allocate(credential.account_index(), credential.api_key_index())
             },
         ) {
             Ok(reservation) => reservation,
@@ -1818,7 +1818,7 @@ impl LighterExecutionClient {
             Err(e) => anyhow::bail!("failed to allocate Lighter nonce: {e}"),
         };
 
-        let nonce = send_reservation.nonce;
+        let nonce = send_reservation.allocation.nonce;
 
         let now_ns = self.clock.get_time_ns().as_u64() as i64;
         let expired_at = (now_ns / 1_000_000).saturating_add(DEFAULT_TX_EXPIRY_MS);
@@ -2454,6 +2454,7 @@ impl LighterExecutionClient {
                 },
                 submitted_at: clock.get_time_ns(),
                 nonce,
+                nonce_allocation_id: send_reservation.allocation.id,
                 api_key_index,
                 tx_hash,
             };
@@ -2797,6 +2798,7 @@ impl LighterExecutionClient {
                 kind: PendingSendTxKind::Other,
                 submitted_at: clock.get_time_ns(),
                 nonce: captured_nonce,
+                nonce_allocation_id: send_reservation.allocation.id,
                 api_key_index: captured_api_key_index,
                 tx_hash: captured_tx_hash,
             });
@@ -3123,7 +3125,7 @@ impl TxSendSequencer {
         &self,
         account_index: i64,
         api_key_index: u8,
-        allocate_nonce: impl FnOnce() -> Result<i64, NonceError>,
+        allocate_nonce: impl FnOnce() -> Result<NonceAllocation, NonceError>,
     ) -> Result<TxSendReservation, NonceError> {
         let key = TxSendKey {
             account_index,
@@ -3131,19 +3133,19 @@ impl TxSendSequencer {
         };
 
         let mut state = self.state.lock();
-        let nonce = allocate_nonce()?;
+        let allocation = allocate_nonce()?;
         *state
             .pending
             .entry(key)
             .or_default()
-            .entry(nonce)
+            .entry(allocation.nonce)
             .or_default() += 1;
         drop(state);
         self.notify_waiters();
         Ok(TxSendReservation {
             sequencer: self.clone(),
             key,
-            nonce,
+            allocation,
             released: false,
             nonce_guard: None,
             connection_epoch: 0,
@@ -3223,7 +3225,7 @@ struct TxSendKey {
 struct TxSendReservation {
     sequencer: TxSendSequencer,
     key: TxSendKey,
-    nonce: i64,
+    allocation: NonceAllocation,
     released: bool,
     nonce_guard: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
     connection_epoch: u64,
@@ -3241,7 +3243,9 @@ impl TxSendReservation {
     }
 
     async fn wait_for_turn(&self) {
-        self.sequencer.wait_for_turn(self.key, self.nonce).await;
+        self.sequencer
+            .wait_for_turn(self.key, self.allocation.nonce)
+            .await;
     }
 
     fn release(&mut self) {
@@ -3249,7 +3253,7 @@ impl TxSendReservation {
             return;
         }
 
-        self.sequencer.release(self.key, self.nonce);
+        self.sequencer.release(self.key, self.allocation.nonce);
         self.nonce_guard.take();
         self.released = true;
     }
@@ -3439,6 +3443,7 @@ impl FanoutDispatchContext {
                     kind: PendingSendTxKind::Other,
                     submitted_at: clock.get_time_ns(),
                     nonce: context.nonce,
+                    nonce_allocation_id: send_reservation.allocation.id,
                     api_key_index: context.api_key_index,
                     tx_hash: dispatched_hash.clone(),
                 });
@@ -3680,7 +3685,7 @@ impl FanoutDispatchContext {
             self.credential.account_index(),
             self.credential.api_key_index(),
             || {
-                self.dispatch.nonce_manager.next_nonce(
+                self.dispatch.nonce_manager.allocate(
                     self.credential.account_index(),
                     self.credential.api_key_index(),
                 )
@@ -3695,7 +3700,7 @@ impl FanoutDispatchContext {
             Err(e) => anyhow::bail!("failed to allocate Lighter nonce: {e}"),
         };
 
-        let nonce = send_reservation.nonce;
+        let nonce = send_reservation.allocation.nonce;
 
         let now_ns = self.clock.get_time_ns().as_u64() as i64;
         let expired_at = (now_ns / 1_000_000).saturating_add(DEFAULT_TX_EXPIRY_MS);
@@ -3865,6 +3870,7 @@ impl FanoutDispatchContext {
                 kind: PendingSendTxKind::CreateGroup { orders },
                 submitted_at: UnixNanos::default(),
                 nonce: reserved.context.nonce,
+                nonce_allocation_id: reserved.send_reservation.allocation.id,
                 api_key_index: reserved.context.api_key_index,
                 tx_hash: signed.tx_hash_hex(),
             },
@@ -3898,6 +3904,7 @@ impl FanoutDispatchContext {
             },
             submitted_at: self.clock.get_time_ns(),
             nonce,
+            nonce_allocation_id: send_reservation.allocation.id,
             api_key_index,
             tx_hash,
         });
@@ -4228,6 +4235,7 @@ impl FanoutDispatchContext {
             },
             submitted_at: self.clock.get_time_ns(),
             nonce: prepared.nonce,
+            nonce_allocation_id: prepared.send_reservation.allocation.id,
             api_key_index: prepared.api_key_index,
             tx_hash: prepared.tx_hash.clone(),
         });
@@ -4375,6 +4383,7 @@ impl From<PreparedCreateOrder> for PreparedBatchTx {
                 },
                 submitted_at: UnixNanos::default(),
                 nonce: prepared.nonce,
+                nonce_allocation_id: prepared.send_reservation.allocation.id,
                 api_key_index: prepared.api_key_index,
                 tx_hash: prepared.tx_hash,
             },
@@ -4400,6 +4409,7 @@ impl From<PreparedModifyOrder> for PreparedBatchTx {
                 },
                 submitted_at: UnixNanos::default(),
                 nonce: prepared.nonce,
+                nonce_allocation_id: prepared.send_reservation.allocation.id,
                 api_key_index: prepared.api_key_index,
                 tx_hash: prepared.tx_hash,
             },
@@ -4426,6 +4436,7 @@ impl From<(PreparedCancelOrder, bool)> for PreparedBatchTx {
                 },
                 submitted_at: UnixNanos::default(),
                 nonce: prepared.nonce,
+                nonce_allocation_id: prepared.send_reservation.allocation.id,
                 api_key_index: prepared.api_key_index,
                 tx_hash: prepared.tx_hash,
             },
@@ -6123,8 +6134,7 @@ impl AckedOrderProbe {
 // no fallback on a miss); otherwise pop only when one transaction is pending
 // for Ack, or head-within-window for BareError. Create emits OrderRejected,
 // cancel/modify emit their typed rejections, and Other recovers via
-// reconciliation. All attributed rejections roll the nonce back when still
-// the latest issuance.
+// reconciliation. Nonce rollback requires the rejected allocation to still own the tail.
 // Returns true on an invalid-nonce code: the sequential stream is wedged and
 // needs a hard refresh.
 #[expect(
@@ -6218,10 +6228,11 @@ fn reject_pending_sendtx(
     );
 
     if let Some(account_index) = account_index {
-        let _ = dispatch.nonce_manager.ack_failure_if_latest(
+        let _ = dispatch.nonce_manager.ack_failure_if_owned(
             account_index,
             pending.api_key_index,
             pending.nonce,
+            pending.nonce_allocation_id,
         );
     }
 
@@ -14301,6 +14312,7 @@ mod tests {
             kind: PendingSendTxKind::Other,
             submitted_at: UnixNanos::default(),
             nonce: TEST_NEXT_NONCE,
+            nonce_allocation_id: 0,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: "shutdown-pending".to_string(),
         });
@@ -14312,6 +14324,7 @@ mod tests {
                 kind: PendingSendTxKind::Other,
                 submitted_at: UnixNanos::default(),
                 nonce: TEST_NEXT_NONCE + 1,
+                nonce_allocation_id: 0,
                 api_key_index: TEST_API_KEY_INDEX,
                 tx_hash: "shutdown-late".to_string(),
             }),
@@ -14395,19 +14408,19 @@ mod tests {
                     sequencer.state.try_lock().is_none(),
                     "allocation must be serialized with registration"
                 );
-                Ok(TEST_NEXT_NONCE)
+                Ok(TEST_NEXT_NONCE.into())
             })
             .unwrap();
 
         let higher = sequencer
             .reserve(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX, || {
-                Ok(TEST_NEXT_NONCE + 1)
+                Ok((TEST_NEXT_NONCE + 1).into())
             })
             .unwrap();
 
-        assert!(!sequencer.ready_to_send(higher.key, higher.nonce));
+        assert!(!sequencer.ready_to_send(higher.key, higher.allocation.nonce));
         lower.release();
-        assert!(sequencer.ready_to_send(higher.key, higher.nonce));
+        assert!(sequencer.ready_to_send(higher.key, higher.allocation.nonce));
     }
 
     #[rstest]
@@ -14448,19 +14461,19 @@ mod tests {
 
         let mut lower_a = sequencer
             .reserve(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX, || {
-                Ok(TEST_NEXT_NONCE)
+                Ok(TEST_NEXT_NONCE.into())
             })
             .unwrap();
 
         let mut lower_b = sequencer
             .reserve(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX, || {
-                Ok(TEST_NEXT_NONCE + 1)
+                Ok((TEST_NEXT_NONCE + 1).into())
             })
             .unwrap();
 
         let mut higher = sequencer
             .reserve(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX, || {
-                Ok(TEST_NEXT_NONCE + 2)
+                Ok((TEST_NEXT_NONCE + 2).into())
             })
             .unwrap();
 
@@ -14468,7 +14481,7 @@ mod tests {
 
         let higher_task = tokio::spawn(async move {
             higher.wait_for_turn().await;
-            sent_tx.send(higher.nonce).unwrap();
+            sent_tx.send(higher.allocation.nonce).unwrap();
             higher.release();
         });
 
@@ -14505,13 +14518,13 @@ mod tests {
 
         let lower = sequencer
             .reserve(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX, || {
-                Ok(TEST_NEXT_NONCE)
+                Ok(TEST_NEXT_NONCE.into())
             })
             .unwrap();
 
         let mut higher = sequencer
             .reserve(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX, || {
-                Ok(TEST_NEXT_NONCE + 1)
+                Ok((TEST_NEXT_NONCE + 1).into())
             })
             .unwrap();
 
@@ -14519,7 +14532,7 @@ mod tests {
 
         let higher_task = tokio::spawn(async move {
             higher.wait_for_turn().await;
-            sent_tx.send(higher.nonce).unwrap();
+            sent_tx.send(higher.allocation.nonce).unwrap();
             higher.release();
         });
 
@@ -14551,19 +14564,19 @@ mod tests {
 
         let _other_account = sequencer
             .reserve(TEST_ACCOUNT_INDEX_I64 + 1, TEST_API_KEY_INDEX, || {
-                Ok(TEST_NEXT_NONCE)
+                Ok(TEST_NEXT_NONCE.into())
             })
             .unwrap();
 
         let _other_api_key = sequencer
             .reserve(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX + 1, || {
-                Ok(TEST_NEXT_NONCE)
+                Ok(TEST_NEXT_NONCE.into())
             })
             .unwrap();
 
         let mut current = sequencer
             .reserve(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX, || {
-                Ok(TEST_NEXT_NONCE + 10)
+                Ok((TEST_NEXT_NONCE + 10).into())
             })
             .unwrap();
 
@@ -18059,10 +18072,10 @@ mod tests {
         let (client, cache, mut rx) = create_execution_client();
         let instrument_id = register_test_instrument(&client, &cache);
         for i in 0..3 {
-            let nonce = client
+            let NonceAllocation { nonce, id } = client
                 .dispatch
                 .nonce_manager
-                .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+                .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
                 .unwrap();
             let client_order_id = ClientOrderId::from(format!("O-BATCH-{i}"));
             let command_id = UUID4::new();
@@ -18085,6 +18098,7 @@ mod tests {
                 },
                 submitted_at: UnixNanos::default(),
                 nonce,
+                nonce_allocation_id: id,
                 api_key_index: TEST_API_KEY_INDEX,
                 tx_hash: format!("hash-{i}"),
             });
@@ -20667,6 +20681,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(2),
             nonce: 29,
+            nonce_allocation_id: 0,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: "confirmed-trigger".to_string(),
         };
@@ -21119,6 +21134,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(2),
             nonce: 19,
+            nonce_allocation_id: 0,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: "confirmed-amend".to_string(),
         };
@@ -21766,6 +21782,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(2),
             nonce: 19,
+            nonce_allocation_id: 0,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: "amend-cancel".to_string(),
         };
@@ -23138,6 +23155,7 @@ mod tests {
             },
             submitted_at: now,
             nonce,
+            nonce_allocation_id: 0,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: format!("hash{nonce:02x}"),
         });
@@ -23153,13 +23171,21 @@ mod tests {
         client_order_index
     }
 
-    fn enqueue_other(client: &LighterExecutionClient, nonce: i64) {
+    impl From<i64> for NonceAllocation {
+        fn from(nonce: i64) -> Self {
+            Self { nonce, id: 0 }
+        }
+    }
+
+    fn enqueue_other(client: &LighterExecutionClient, allocation: impl Into<NonceAllocation>) {
+        let NonceAllocation { nonce, id } = allocation.into();
         client.dispatch.enqueue_pending_sendtx(PendingSendTx {
             batch_id: None,
             connection_epoch: 0,
             kind: PendingSendTxKind::Other,
             submitted_at: UnixNanos::from(1_000_000_000),
             nonce,
+            nonce_allocation_id: id,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: format!("hash{nonce:02x}"),
         });
@@ -23194,7 +23220,7 @@ mod tests {
         instrument_id: InstrumentId,
         client_order_id: ClientOrderId,
         venue_order_id: VenueOrderId,
-        nonce: i64,
+        allocation: impl Into<NonceAllocation>,
     ) -> UUID4 {
         let command_id = UUID4::new();
         let pending = enqueue_cancel_pending(
@@ -23202,7 +23228,7 @@ mod tests {
             instrument_id,
             client_order_id,
             venue_order_id,
-            nonce,
+            allocation,
             command_id,
         );
         promote_cancel_submission(&client.dispatch, &pending);
@@ -23214,9 +23240,10 @@ mod tests {
         instrument_id: InstrumentId,
         client_order_id: ClientOrderId,
         venue_order_id: VenueOrderId,
-        nonce: i64,
+        allocation: impl Into<NonceAllocation>,
         command_id: UUID4,
     ) -> PendingSendTx {
+        let NonceAllocation { nonce, id } = allocation.into();
         client
             .dispatch
             .register_cancel_command(client_order_id, command_id, true);
@@ -23234,6 +23261,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(1_000_000_000),
             nonce,
+            nonce_allocation_id: id,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: format!("hash{nonce:02x}"),
         };
@@ -23248,8 +23276,10 @@ mod tests {
         instrument_id: InstrumentId,
         client_order_id: ClientOrderId,
         venue_order_id: VenueOrderId,
-        nonce: i64,
+        allocation: impl Into<NonceAllocation>,
     ) -> UUID4 {
+        let NonceAllocation { nonce, id } = allocation.into();
+
         let command = ModifyOrder::new(
             trader_id(),
             Some(client_id()),
@@ -23290,6 +23320,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(1_000_000_000),
             nonce,
+            nonce_allocation_id: id,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: format!("hash{nonce:02x}"),
         });
@@ -23563,29 +23594,31 @@ mod tests {
         let instrument = register_test_instrument(&client, &cache);
         let id_a = ClientOrderId::from("STREAM-ACK-A");
         let id_b = ClientOrderId::from("STREAM-ACK-B");
-        let nonce_a = client
+        let allocation_a = client
             .dispatch
             .nonce_manager
-            .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
             .unwrap();
+        let nonce_a = allocation_a.nonce;
         enqueue_modify(
             &client,
             instrument,
             id_a,
             VenueOrderId::from("789"),
-            nonce_a,
+            allocation_a,
         );
-        let nonce_b = client
+        let allocation_b = client
             .dispatch
             .nonce_manager
-            .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
             .unwrap();
+        let nonce_b = allocation_b.nonce;
         let command_b = enqueue_modify(
             &client,
             instrument,
             id_b,
             VenueOrderId::from("790"),
-            nonce_b,
+            allocation_b,
         );
         handle_account_tx(
             0,
@@ -24240,6 +24273,7 @@ mod tests {
                 kind: PendingSendTxKind::Other,
                 submitted_at: UnixNanos::from(1_000_000_000 + nonce as u64),
                 nonce,
+                nonce_allocation_id: 0,
                 api_key_index: TEST_API_KEY_INDEX,
                 tx_hash: "same-hash".to_string(),
             });
@@ -24360,6 +24394,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(1_000_000_000),
             nonce: prepared.nonce,
+            nonce_allocation_id: 0,
             api_key_index: prepared.api_key_index,
             tx_hash: prepared.tx_hash.clone(),
         });
@@ -24450,6 +24485,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(1_000_000_000),
             nonce: 12,
+            nonce_allocation_id: 0,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: "hash0c".to_string(),
         };
@@ -24648,10 +24684,10 @@ mod tests {
         let mut factory = test_order_factory();
         let order = test_limit_order(&mut factory, instrument_id, "REJECT-LATEST");
 
-        let nonce = client
+        let NonceAllocation { nonce, id } = client
             .dispatch
             .nonce_manager
-            .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
             .unwrap();
         let client_order_index = client.dispatch.register_create_identity(&order).unwrap();
         client.dispatch.enqueue_pending_sendtx(PendingSendTx {
@@ -24663,6 +24699,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(1_000_000_000),
             nonce,
+            nonce_allocation_id: id,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: format!("hash{nonce:02x}"),
         });
@@ -24720,10 +24757,13 @@ mod tests {
         let mut factory = test_order_factory();
         let order = test_limit_order(&mut factory, instrument_id, "REJECT-STALE");
 
-        let rejected_nonce = client
+        let NonceAllocation {
+            nonce: rejected_nonce,
+            id,
+        } = client
             .dispatch
             .nonce_manager
-            .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
             .unwrap();
         let newer_nonce = client
             .dispatch
@@ -24740,6 +24780,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(1_000_000_000),
             nonce: rejected_nonce,
+            nonce_allocation_id: id,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: format!("hash{rejected_nonce:02x}"),
         });
@@ -25447,6 +25488,7 @@ mod tests {
             },
             submitted_at: UnixNanos::default(),
             nonce: 41,
+            nonce_allocation_id: 0,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: "old-hash".to_string(),
         };
@@ -25489,7 +25531,7 @@ mod tests {
         let nonce = client
             .dispatch
             .nonce_manager
-            .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
             .unwrap();
 
         let cause = enqueue_cancel(
@@ -25540,7 +25582,7 @@ mod tests {
         let nonce = client
             .dispatch
             .nonce_manager
-            .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
             .unwrap();
 
         enqueue_modify(
@@ -25587,12 +25629,13 @@ mod tests {
         let instrument = register_test_instrument(&client, &cache);
         let id = ClientOrderId::from("REJECT-MODIFY-SUPERSEDED");
         let venue = VenueOrderId::from("456");
-        let nonce = client
+        let allocation = client
             .dispatch
             .nonce_manager
-            .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
             .unwrap();
-        enqueue_modify(&client, instrument, id, venue, nonce);
+        let nonce = allocation.nonce;
+        enqueue_modify(&client, instrument, id, venue, allocation);
         let current_nonce = client
             .dispatch
             .nonce_manager
@@ -25837,7 +25880,7 @@ mod tests {
         let nonce = client
             .dispatch
             .nonce_manager
-            .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
             .unwrap();
         enqueue_other(&client, nonce);
 
@@ -25856,13 +25899,127 @@ mod tests {
         assert_nonce_reusable(&client.dispatch);
     }
 
+    #[rstest]
+    #[case::replacement_reserved(false)]
+    #[case::replacement_enqueued(true)]
+    fn old_rejection_does_not_rollback_reused_nonce(#[case] replacement_enqueued: bool) {
+        let (client, _cache, _rx) = create_execution_client();
+        let credential = client.credential.as_ref().unwrap();
+        let original = client.build_tx_context(credential).unwrap();
+        let nonce = original.context.nonce;
+        enqueue_other(&client, original.send_reservation.allocation);
+        drop(original);
+
+        client
+            .dispatch
+            .nonce_manager
+            .refresh(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX, nonce);
+        let replacement = client.build_tx_context(credential).unwrap();
+        assert_eq!(replacement.context.nonce, nonce);
+
+        if replacement_enqueued {
+            client.dispatch.enqueue_pending_sendtx(PendingSendTx {
+                batch_id: None,
+                connection_epoch: 0,
+                kind: PendingSendTxKind::Other,
+                submitted_at: UnixNanos::from(1_000_000_001),
+                nonce,
+                nonce_allocation_id: replacement.send_reservation.allocation.id,
+                api_key_index: TEST_API_KEY_INDEX,
+                tx_hash: "replacement-hash".to_string(),
+            });
+
+            drop(replacement);
+        }
+
+        let resync = handle_send_tx_rejection(
+            &client.dispatch,
+            &client.emitter,
+            Some(TEST_ACCOUNT_INDEX_I64),
+            UnixNanos::from(1_000_000_001),
+            SendTxRejectionSource::Ack,
+            Some(23000),
+            "Too Many Requests",
+            Some(&format!("hash{nonce:02x}")),
+        );
+
+        assert!(!resync);
+        assert_eq!(
+            client.dispatch.pending_sendtx_len(),
+            usize::from(replacement_enqueued),
+        );
+        assert_eq!(
+            client
+                .dispatch
+                .nonce_manager
+                .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+                .unwrap(),
+            nonce + 1,
+        );
+    }
+
+    #[rstest]
+    #[case::reservation_still_held(false)]
+    #[case::older_transaction_pending(true)]
+    fn current_rejection_releases_nonce(#[case] older_pending: bool) {
+        let (client, _cache, _rx) = create_execution_client();
+        let credential = client.credential.as_ref().unwrap();
+        let nonce = TEST_NEXT_NONCE;
+
+        if older_pending {
+            let original = client.build_tx_context(credential).unwrap();
+            enqueue_other(&client, original.send_reservation.allocation);
+            drop(original);
+            client.dispatch.nonce_manager.refresh(
+                TEST_ACCOUNT_INDEX_I64,
+                TEST_API_KEY_INDEX,
+                nonce,
+            );
+        }
+
+        let current = client.build_tx_context(credential).unwrap();
+        assert_eq!(current.context.nonce, nonce);
+        client.dispatch.enqueue_pending_sendtx(PendingSendTx {
+            batch_id: None,
+            connection_epoch: 0,
+            kind: PendingSendTxKind::Other,
+            submitted_at: UnixNanos::from(1_000_000_001),
+            nonce,
+            nonce_allocation_id: current.send_reservation.allocation.id,
+            api_key_index: TEST_API_KEY_INDEX,
+            tx_hash: "current-hash".to_string(),
+        });
+
+        if older_pending {
+            drop(current);
+        }
+
+        let resync = handle_send_tx_rejection(
+            &client.dispatch,
+            &client.emitter,
+            Some(TEST_ACCOUNT_INDEX_I64),
+            UnixNanos::from(1_000_000_001),
+            SendTxRejectionSource::Ack,
+            Some(23000),
+            "Too Many Requests",
+            Some("current-hash"),
+        );
+
+        assert!(!resync);
+        assert_eq!(
+            client.dispatch.pending_sendtx_len(),
+            usize::from(older_pending)
+        );
+        assert_nonce_reusable(&client.dispatch);
+    }
+
     #[tokio::test]
     async fn handle_send_tx_rejection_other_kind_skips_rollback_with_newer_issuance() {
         let (client, _cache, _rx) = create_execution_client();
         let rejected_nonce = client
             .dispatch
             .nonce_manager
-            .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
             .unwrap();
         let newer_nonce = client
             .dispatch

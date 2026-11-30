@@ -572,6 +572,7 @@ pub(crate) struct PendingSendTx {
     pub(crate) kind: PendingSendTxKind,
     pub(crate) submitted_at: UnixNanos,
     pub(crate) nonce: i64,
+    pub(crate) nonce_allocation_id: u64,
     pub(crate) api_key_index: u8,
     pub(crate) tx_hash: String,
 }
@@ -5380,6 +5381,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(submitted_at_ns),
             nonce,
+            nonce_allocation_id: 0,
             api_key_index: 0,
             tx_hash: format!("hash{nonce:02x}"),
         }
@@ -5392,6 +5394,7 @@ mod tests {
             kind: PendingSendTxKind::Other,
             submitted_at: UnixNanos::from(submitted_at_ns),
             nonce,
+            nonce_allocation_id: 0,
             api_key_index: 0,
             tx_hash: format!("hash{nonce:02x}"),
         }

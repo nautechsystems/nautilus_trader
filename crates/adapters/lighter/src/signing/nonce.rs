@@ -29,6 +29,8 @@
 //!
 //! Each operation holds the key's map entry guard while accessing its issued nonce and baseline.
 
+use std::collections::VecDeque;
+
 use dashmap::{DashMap, mapref::one::RefMut};
 use thiserror::Error;
 
@@ -118,13 +120,17 @@ impl NonceManager {
     /// Quiesce submissions before a hard reset to avoid reissuing a nonce signed into an in-flight transaction.
     pub fn refresh(&self, account_index: i64, api_key_index: u8, venue_next_nonce: i64) {
         let applied = venue_next_nonce - 1;
-        self.states.insert(
-            (account_index, api_key_index),
-            AccountNonce {
-                last_issued: applied,
+        self.states
+            .entry((account_index, api_key_index))
+            .and_modify(|state| {
+                state.baseline = applied;
+                state.allocations.clear();
+            })
+            .or_insert_with(|| AccountNonce {
                 baseline: applied,
-            },
-        );
+                next_allocation_id: 1,
+                allocations: VecDeque::new(),
+            });
     }
 
     /// Monotonically advance the baseline toward the venue's reported
@@ -158,8 +164,16 @@ impl NonceManager {
     /// number of nonces already issued past the last baseline exceeds
     /// [`NonceManager::skip_window`].
     pub fn next_nonce(&self, account_index: i64, api_key_index: u8) -> Result<i64, NonceError> {
+        Ok(self.allocate(account_index, api_key_index)?.nonce)
+    }
+
+    pub(crate) fn allocate(
+        &self,
+        account_index: i64,
+        api_key_index: u8,
+    ) -> Result<NonceAllocation, NonceError> {
         let mut state = self.state_for(account_index, api_key_index)?;
-        let next = state.last_issued.wrapping_add(1);
+        let next = state.last_issued().wrapping_add(1);
         let outstanding = next.saturating_sub(state.baseline);
         if outstanding > i64::from(self.skip_window) {
             return Err(NonceError::SkipWindowExhausted {
@@ -170,8 +184,14 @@ impl NonceManager {
             });
         }
 
-        state.last_issued = next;
-        Ok(next)
+        let allocation = NonceAllocation {
+            nonce: next,
+            id: state.next_allocation_id,
+        };
+
+        state.next_allocation_id += 1;
+        state.allocations.push_back(allocation);
+        Ok(allocation)
     }
 
     /// Record a venue success ack for `nonce`, monotonically advancing the
@@ -191,7 +211,14 @@ impl NonceManager {
         nonce: i64,
     ) -> Result<(), NonceError> {
         let mut state = self.state_for(account_index, api_key_index)?;
-        state.last_issued = state.last_issued.max(nonce);
+        while state
+            .allocations
+            .front()
+            .is_some_and(|allocation| allocation.nonce <= nonce)
+        {
+            state.allocations.pop_front();
+        }
+
         state.baseline = state.baseline.max(nonce);
         Ok(())
     }
@@ -210,16 +237,14 @@ impl NonceManager {
     /// [`NonceManager::ack_failure_if_latest`] instead.
     pub fn ack_failure(&self, account_index: i64, api_key_index: u8) -> Result<i64, NonceError> {
         let mut state = self.state_for(account_index, api_key_index)?;
-        if state.last_issued == state.baseline {
-            return Err(NonceError::NothingToRollBack {
+        state
+            .allocations
+            .pop_back()
+            .map(|allocation| allocation.nonce)
+            .ok_or(NonceError::NothingToRollBack {
                 account_index,
                 api_key_index,
-            });
-        }
-
-        let last = state.last_issued;
-        state.last_issued -= 1;
-        Ok(last)
+            })
     }
 
     /// Roll back `nonce` only when it is still the most recent issuance.
@@ -242,11 +267,32 @@ impl NonceManager {
         nonce: i64,
     ) -> Result<bool, NonceError> {
         let mut state = self.state_for(account_index, api_key_index)?;
-        if state.last_issued != nonce || nonce <= state.baseline {
+        if state.last_issued() != nonce || nonce <= state.baseline {
             return Ok(false);
         }
 
-        state.last_issued -= 1;
+        state.allocations.pop_back();
+        Ok(true)
+    }
+
+    pub(crate) fn ack_failure_if_owned(
+        &self,
+        account_index: i64,
+        api_key_index: u8,
+        nonce: i64,
+        allocation_id: u64,
+    ) -> Result<bool, NonceError> {
+        let mut state = self.state_for(account_index, api_key_index)?;
+        if state.allocations.back()
+            != Some(&NonceAllocation {
+                nonce,
+                id: allocation_id,
+            })
+        {
+            return Ok(false);
+        }
+
+        state.allocations.pop_back();
         Ok(true)
     }
 
@@ -255,7 +301,7 @@ impl NonceManager {
     pub fn last_issued(&self, account_index: i64, api_key_index: u8) -> Option<i64> {
         self.states
             .get(&(account_index, api_key_index))
-            .map(|state| state.last_issued)
+            .map(|state| state.last_issued())
     }
 
     /// Snapshot the configured baseline for diagnostic and test purposes.
@@ -286,10 +332,25 @@ impl Default for NonceManager {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NonceAllocation {
+    pub(crate) nonce: i64,
+    pub(crate) id: u64,
+}
+
 #[derive(Debug)]
 struct AccountNonce {
-    last_issued: i64,
     baseline: i64,
+    next_allocation_id: u64,
+    allocations: VecDeque<NonceAllocation>,
+}
+
+impl AccountNonce {
+    fn last_issued(&self) -> i64 {
+        self.allocations
+            .back()
+            .map_or(self.baseline, |allocation| allocation.nonce)
+    }
 }
 
 #[cfg(test)]
@@ -673,6 +734,30 @@ mod tests {
             "a nonce the venue already applied must not roll back",
         );
         assert_eq!(mgr.last_issued(ACCOUNT, API_KEY), Some(nonce));
+    }
+
+    #[rstest]
+    fn ack_failure_if_owned_checks_identity_after_rollback_and_reuse() {
+        let mgr = NonceManager::default();
+        mgr.refresh(ACCOUNT, API_KEY, 42);
+        let original = mgr.allocate(ACCOUNT, API_KEY).unwrap();
+        assert!(
+            mgr.ack_failure_if_owned(ACCOUNT, API_KEY, original.nonce, original.id)
+                .unwrap()
+        );
+
+        let replacement = mgr.allocate(ACCOUNT, API_KEY).unwrap();
+        let original_can_rollback = mgr
+            .ack_failure_if_owned(ACCOUNT, API_KEY, original.nonce, original.id)
+            .unwrap();
+        let replacement_can_rollback = mgr
+            .ack_failure_if_owned(ACCOUNT, API_KEY, replacement.nonce, replacement.id)
+            .unwrap();
+
+        assert_eq!(replacement.nonce, original.nonce);
+        assert!(!original_can_rollback);
+        assert!(replacement_can_rollback);
+        assert_eq!(mgr.last_issued(ACCOUNT, API_KEY), Some(41));
     }
 
     #[rstest]
