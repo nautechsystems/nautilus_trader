@@ -543,7 +543,9 @@ impl OrderManager {
                     {
                         actions.extend(self.cancel_order(&contingent_order));
                     } else if leaves_qty != contingent_order.leaves_qty() {
-                        actions.extend(self.modify_order_quantity(&contingent_order, leaves_qty));
+                        // The modify sets the sibling's total quantity, so add back its own fills
+                        let quantity = contingent_order.filled_qty() + leaves_qty;
+                        actions.extend(self.modify_order_quantity(&contingent_order, quantity));
                     }
                 }
                 _ => {}

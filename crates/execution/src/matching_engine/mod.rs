@@ -8192,8 +8192,8 @@ impl OrderMatchingEngine {
             return;
         }
 
-        let quantity = self.quantity_for_order(order, quantity);
-        if quantity <= self.engine_filled_qty(order) {
+        let target_leaves_qty = self.quantity_for_order(order, quantity);
+        if target_leaves_qty.is_zero() {
             self.cancel_order(order, Some(false));
             return;
         }
@@ -8209,9 +8209,12 @@ impl OrderMatchingEngine {
                     .is_some_and(|instrument| !instrument.is_inverse())
             };
 
-        if quantity == order.leaves_qty() && !clear_quote {
+        if target_leaves_qty == order.leaves_qty() && !clear_quote {
             return;
         }
+
+        // Update sets total order quantity, so preserve the sibling's own already-filled quantity
+        let total_quantity = self.engine_filled_qty(order) + target_leaves_qty;
 
         let mut converted;
         let order = if clear_quote {
@@ -8227,14 +8230,14 @@ impl OrderMatchingEngine {
         if order.instrument_id() == self.instrument.id() {
             self.update_order(
                 order,
-                Some(quantity),
+                Some(total_quantity),
                 price,
                 trigger_price,
                 Some(false),
                 None,
             );
         } else {
-            self.generate_order_updated(order, quantity, price, trigger_price, None, None);
+            self.generate_order_updated(order, total_quantity, price, trigger_price, None, None);
         }
     }
 

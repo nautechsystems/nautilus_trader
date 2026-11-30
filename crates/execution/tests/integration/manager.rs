@@ -1362,6 +1362,80 @@ fn test_handle_contingencies_update_keeps_ouo_sibling_fills(
 }
 
 #[rstest]
+#[case::sibling_filled_below_leg_leaves(100_000, 40_000, 30_000, 90_000)]
+#[case::sibling_filled_partial_with_larger_remaining_leaves(100_000, 20_000, 50_000, 130_000)]
+fn test_handle_contingencies_keeps_ouo_sibling_fills(
+    #[case] leg_quantity: u64,
+    #[case] leg_filled: u64,
+    #[case] sibling_filled: u64,
+    #[case] expected_sibling_quantity: u64,
+) {
+    let (clock, cache) = create_test_components();
+    let mut manager = OrderManager::new(clock, cache.clone(), false);
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let leg_id = ClientOrderId::from("O-LEG");
+    let sibling_id = ClientOrderId::from("O-SIBLING");
+    let leg = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .client_order_id(leg_id)
+        .side(OrderSide::Sell)
+        .price(Price::from("1.00100"))
+        .quantity(Quantity::from(leg_quantity))
+        .contingency_type(ContingencyType::Ouo)
+        .linked_order_ids(vec![sibling_id])
+        .submit(true)
+        .build();
+    let sibling = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .client_order_id(sibling_id)
+        .side(OrderSide::Sell)
+        .price(Price::from("1.00200"))
+        .quantity(Quantity::from(leg_quantity))
+        .submit(true)
+        .build();
+    cache
+        .borrow_mut()
+        .add_order(leg.clone(), None, None, false)
+        .unwrap();
+    cache
+        .borrow_mut()
+        .add_order(sibling.clone(), None, None, false)
+        .unwrap();
+    apply_accepted(&cache, &leg, "V-LEG");
+    apply_accepted(&cache, &sibling, "V-SIBLING");
+    let leg = cache.borrow().order_owned(&leg_id).unwrap();
+    let sibling = cache.borrow().order_owned(&sibling_id).unwrap();
+
+    apply_fill(
+        &cache,
+        &leg,
+        &instrument,
+        "T-LEG",
+        Quantity::from(leg_filled),
+    );
+    apply_fill(
+        &cache,
+        &sibling,
+        &instrument,
+        "T-SIBLING",
+        Quantity::from(sibling_filled),
+    );
+    let leg = cache.borrow().order_owned(&leg_id).unwrap();
+
+    let actions = manager.handle_contingencies(&leg);
+
+    assert!(
+        matches!(
+            actions.as_slice(),
+            [OrderManagerAction::ModifyLocalQuantity { order, quantity }]
+                if order.client_order_id() == sibling_id
+                    && *quantity == Quantity::from(expected_sibling_quantity)
+        ),
+        "unexpected actions: {actions:?}"
+    );
+}
+
+#[rstest]
 fn test_handle_contingencies_update_reciprocal_ouo_resize_keeps_both_legs() {
     let (clock, cache) = create_test_components();
     let mut manager = OrderManager::new(clock, cache.clone(), false);

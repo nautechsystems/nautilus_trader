@@ -28686,3 +28686,105 @@ fn test_mark_price_stop_uses_mark_and_fills_from_book(
     assert_eq!(engine.best_bid_price(), Some(Price::from("1499.00")));
     assert_eq!(engine.best_ask_price(), Some(Price::from("1501.00")));
 }
+
+#[rstest]
+fn test_matching_engine_ouo_partial_fill_preserves_sibling_filled_qty(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+) {
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let _order_event_handler = order_event_handler_with_cache(cache.clone());
+    let engine_config = OrderMatchingEngineConfig {
+        support_contingent_orders: true,
+        ..Default::default()
+    };
+    let mut engine = get_order_matching_engine_l2(
+        instrument_eth_usdt.clone(),
+        None,
+        Some(cache.clone()),
+        None,
+        Some(engine_config),
+    );
+
+    let add_level = |side: OrderSide, price: &str, size: &str, order_id: u64| {
+        OrderBookDeltaTestBuilder::new(instrument_eth_usdt.id())
+            .book_action(BookAction::Add)
+            .book_order(BookOrder::new(
+                side,
+                Price::from(price),
+                Quantity::from(size),
+                order_id,
+            ))
+            .build()
+    };
+
+    let tp1_id = ClientOrderId::from("O-OUO-1");
+    let tp2_id = ClientOrderId::from("O-OUO-2");
+
+    let mut order1 = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument_eth_usdt.id())
+        .client_order_id(tp1_id)
+        .side(OrderSide::Buy)
+        .price(Price::from("1500.00"))
+        .quantity(Quantity::from("1.000"))
+        .contingency_type(ContingencyType::Ouo)
+        .linked_order_ids(vec![tp2_id])
+        .submit(true)
+        .build();
+    let mut order2 = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument_eth_usdt.id())
+        .client_order_id(tp2_id)
+        .side(OrderSide::Sell)
+        .price(Price::from("1600.00"))
+        .quantity(Quantity::from("1.000"))
+        .contingency_type(ContingencyType::Ouo)
+        .linked_order_ids(vec![tp1_id])
+        .submit(true)
+        .build();
+
+    cache
+        .borrow_mut()
+        .add_order(order1.clone(), None, None, false)
+        .unwrap();
+    cache
+        .borrow_mut()
+        .add_order(order2.clone(), None, None, false)
+        .unwrap();
+    engine.process_order(&mut order1, account_id);
+    engine.process_order(&mut order2, account_id);
+
+    // 0.3 fills order2 (@ 1600.00) -> remaining leaves target = 0.700, so order1 total updates to 0.700
+    engine
+        .process_order_book_delta(&add_level(OrderSide::Buy, "1600.00", "0.300", 1))
+        .unwrap();
+    assert_eq!(
+        cache.borrow().order(&tp2_id).unwrap().filled_qty(),
+        Quantity::from("0.300")
+    );
+    assert_eq!(
+        cache.borrow().order(&tp1_id).unwrap().quantity(),
+        Quantity::from("0.700")
+    );
+
+    // Move bid away from 1600.00 so modifying order2 later does not cross the L2 bid again
+    let delete_bid = OrderBookDeltaTestBuilder::new(instrument_eth_usdt.id())
+        .book_action(BookAction::Delete)
+        .book_order(BookOrder::new(
+            OrderSide::Buy,
+            Price::from("1600.00"),
+            Quantity::from("0.300"),
+            1,
+        ))
+        .build();
+    engine.process_order_book_delta(&delete_bid).unwrap();
+
+    // 0.2 fills order1 (@ 1500.00) -> order1 leaves = 0.500; order2 already filled 0.300,
+    // so order2 total quantity must be 0.300 + 0.500 = 0.800 (leaves = 0.500)
+    engine
+        .process_order_book_delta(&add_level(OrderSide::Sell, "1500.00", "0.200", 2))
+        .unwrap();
+    let updated_order2 = cache.borrow().order(&tp2_id).unwrap().clone();
+    assert_eq!(updated_order2.filled_qty(), Quantity::from("0.300"));
+    assert_eq!(updated_order2.quantity(), Quantity::from("0.800"));
+    assert_eq!(updated_order2.leaves_qty(), Quantity::from("0.500"));
+}
