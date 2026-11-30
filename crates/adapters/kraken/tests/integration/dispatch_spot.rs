@@ -28,7 +28,7 @@ use nautilus_core::{AtomicMap, UnixNanos};
 use nautilus_kraken::{
     common::enums::{KrakenOrderSide, KrakenOrderType, KrakenTimeInForce},
     websocket::{
-        dispatch::{self, WsDispatchState},
+        dispatch::{self, OrderIdentity, WsDispatchState},
         spot_v2::{
             enums::{KrakenExecType, KrakenLiquidityInd, KrakenWsOrderStatus},
             messages::{KrakenWsExecutionData, KrakenWsExecutionTriggers},
@@ -448,14 +448,14 @@ fn test_spot_execution_triggered_again_emits_no_second_trigger() {
             ExecutionEvent::Order(OrderEventAny::Triggered(_)),
         ]
     ));
-    assert!(
-        matches!(
-            events[1].as_slice(),
-            [ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills))]
-                if report.order_status == OrderStatus::Triggered && fills.is_empty()
-        ),
-        "{:?}",
-        events[1]
+    let [ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills))] =
+        events[1].as_slice()
+    else {
+        panic!("expected the restatement alone, received {:?}", events[1]);
+    };
+    assert_eq!(
+        (report.order_status, fills.len()),
+        (OrderStatus::Triggered, 0)
     );
 }
 
@@ -637,6 +637,52 @@ fn test_spot_filled_with_fill_payload_defers_cleanup_until_after_fill() {
     ));
     assert!(state.lookup_identity(&cid).is_none());
     assert!(state.filled_orders.contains(&cid));
+}
+
+/// A tracked order's `filled` frame closes it without a report when the stream counted the
+/// cumulative quantity the frame states and the order's quantity matches it, or when the frame
+/// states no cumulative quantity.
+#[rstest]
+#[case::reduced_to_its_fill(Some(dec!(0.0001)))]
+#[case::without_cum_qty(None)]
+fn test_spot_filled_frame_in_line_with_the_stream_reports_nothing(
+    #[case] cum_qty: Option<Decimal>,
+) {
+    let state = WsDispatchState::new();
+    let cid = ClientOrderId::new("uuid-spot-in-line");
+    state.register_identity(
+        cid,
+        OrderIdentity {
+            quantity: Quantity::from("0.0002"),
+            ..make_identity(SPOT_INSTRUMENT_ID, OrderSide::Buy, OrderType::Limit)
+        },
+    );
+    let mut amended = make_spot_execution(KrakenExecType::Amended, None, "v-in-line", None);
+    amended.order_qty = Some(dec!(0.0001));
+    let mut filled = make_spot_execution(KrakenExecType::Filled, None, "v-in-line", None);
+    filled.cum_qty = cum_qty;
+    let frames = [
+        make_spot_execution(
+            KrakenExecType::New,
+            Some("uuid-spot-in-line"),
+            "v-in-line",
+            None,
+        ),
+        make_spot_execution(
+            KrakenExecType::Trade,
+            None,
+            "v-in-line",
+            Some("trade-in-line"),
+        ),
+        amended,
+        filled,
+    ];
+
+    let events = dispatch_spot_frames(&frames, &state, &make_spot_pair());
+
+    assert!(events[3].is_empty(), "{:?}", events[3]);
+    assert!(state.filled_orders.contains(&cid));
+    assert!(state.lookup_identity(&cid).is_none());
 }
 
 #[rstest]

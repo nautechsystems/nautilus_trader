@@ -931,10 +931,38 @@ not trigger it again, and a frame that omits `order_qty` keeps the latest quanti
 when it echoes the order's `cl_ord_id`. As for an order submitted in the session, a reconnect's
 open-orders snapshot applies terms changed while the stream was down, such as a resize, before the
 order's next fill, and a triggered stop-limit whose limit the snapshot states as resting stays
-triggered. Fills made while the node was down reach the engine only through reconciliation: startup
-reconciliation applies them, and the stream's later fills apply on top. With startup reconciliation
-off, or the instrument outside `reconciliation_instrument_ids`, the order lacks them until a
-reconciliation check reads it closed.
+triggered.
+
+Until the client's startup read of the venue ends, a restored order's fill reaches the engine as a
+fill report rather than an order event. The node applies stream events received while it connects
+before it reconciles, and holds back those received while it reconciles, so a trade the startup
+balance read holds moves the position once either way: a fill report applied before reconciliation
+is already in the position that reconciliation compares with the balance, and a fill report held
+back leaves alone a position that a correction from that balance has already moved. The read ends
+when the startup mass status returns, or at the client's first trading command, since the trader
+starts only after startup reconciliation. With startup reconciliation off, fills before the first
+command arrive as fill reports, which still apply.
+
+Fills made while the node was down reach the engine only through reconciliation: startup
+reconciliation applies them, and the stream's later fills apply on top. Startup reconciliation can
+also change a restored order's quantity, such as a resize made while the node was down, and the
+client takes the same quantity from its startup read of the open orders, once, unless the stream
+changed it first. An order the read reports closed stops dispatching as a restored order. With
+startup reconciliation off, or the order filtered out of it by `filtered_client_order_ids` or
+`reconciliation_instrument_ids`, the `filled` frame of an order Kraken did not resize while the node
+was down closes it at Kraken's cumulative quantity, and the engine infers the fills the stream did
+not deliver. A `canceled` or `expired` frame closes it without them.
+
+For an order Kraken resized while the node was down, the outcome depends on why reconciliation skips
+it. When a reconciliation that runs filters the order out, the startup read sizes the client's
+tracking but not the engine's order. A grown order then takes no fill past its cached quantity: the
+engine rejects such a fill as an overfill, unless `allow_overfills` is set. A reduced one that
+filled nothing while the node was down stays open at its cached quantity after Kraken fills it,
+since the open-order checks skip it as well. With startup reconciliation off, nothing sizes the
+order, and the client tracks it at its cached quantity. A grown order's trades reach the engine
+until they fill that quantity, and the client then drops the order's later trades and its `filled`
+frame, whatever `allow_overfills` says. A reduced one closes at Kraken's cumulative quantity on its
+`filled` frame.
 
 Kraken keeps an order's venue order ID through an amend, so another venue order whose frames echo the
 `cl_ord_id` of an order restored with a venue order ID is a new order reusing that ID, shortened or

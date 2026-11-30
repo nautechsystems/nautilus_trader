@@ -54,7 +54,7 @@ use nautilus_model::{
         AccountId, ClientOrderId, InstrumentId, StrategyId, TradeId, TraderId, VenueOrderId,
     },
     orders::{Order, OrderAny},
-    reports::FillReport,
+    reports::{FillReport, OrderStatusReport},
     types::{Currency, Quantity},
 };
 use parking_lot::Mutex;
@@ -203,6 +203,10 @@ pub struct WsDispatchState {
     /// order ID, so a frame of another venue order that echoes the order's `cl_ord_id` is told
     /// apart from the order's own. Bounded by `DEDUP_CAPACITY` as a safety net.
     restored_venue_order_ids: DashMap<ClientOrderId, VenueOrderId>,
+    /// Quantity each order restored at connect was seeded with, until the client's startup read
+    /// of the open orders aligns the order with the venue. Bounded by `DEDUP_CAPACITY` as a safety
+    /// net.
+    restored_quantities: DashMap<ClientOrderId, Quantity>,
     /// Last snapshot of qty / filled / price / `trigger_price` seen on a
     /// tracked `OpenOrdersDelta`.
     ///
@@ -237,7 +241,24 @@ pub struct WsDispatchState {
     /// its `filled`, `canceled` or `expired` frame. Beyond `DEDUP_CAPACITY` the oldest entry is evicted, and that order's later
     /// frames are reported from what they state.
     spot_order_shapes: Mutex<FifoCacheMap<String, SpotOrderShape, DEDUP_CAPACITY>>,
+    /// Set from connect until the client's startup mass status returns or the client handles a
+    /// trading command, which the trader sends only after startup reconciliation. The node holds
+    /// the stream's events back while it reconciles, so a tracked fill reported meanwhile reaches
+    /// the engine as a fill report, and a position correction from a balance that already holds
+    /// the trade leaves the position alone.
+    startup_read: AtomicBool,
     clearing: AtomicBool,
+}
+
+/// Ends the startup read when dropped, so the mass status that holds it ends the read on every
+/// return.
+#[must_use]
+pub(crate) struct StartupReadEnd<'a>(&'a WsDispatchState);
+
+impl Drop for StartupReadEnd<'_> {
+    fn drop(&mut self) {
+        self.0.end_startup_read();
+    }
 }
 
 impl Default for WsDispatchState {
@@ -250,11 +271,13 @@ impl Default for WsDispatchState {
             order_symbol_cache: DashMap::new(),
             order_client_id_cache: DashMap::new(),
             restored_venue_order_ids: DashMap::new(),
+            restored_quantities: DashMap::new(),
             delta_snapshots: DashMap::new(),
             order_filled_qty: DashMap::new(),
             pending_removals: DashMap::new(),
             emitted_trades: Mutex::new(IndexSet::with_capacity(DEDUP_CAPACITY)),
             spot_order_shapes: Mutex::new(FifoCacheMap::new()),
+            startup_read: AtomicBool::new(false),
             clearing: AtomicBool::new(false),
         }
     }
@@ -276,7 +299,8 @@ impl WsDispatchState {
     /// Restores the dispatch context of an active cached order, so its stream
     /// updates dispatch as a tracked order: its identity, accepted and triggered
     /// state and filled quantity, and the client order ID and symbol of its
-    /// venue order ID, which a sparse frame omits.
+    /// venue order ID, which a sparse frame omits. The startup read aligns the
+    /// restored order with the venue (`align_restored_orders`).
     ///
     /// Leaves an identity already registered in this session in place, and
     /// skips an order this dispatch has already filled.
@@ -316,6 +340,50 @@ impl WsDispatchState {
             order_type: order.order_type(),
             quantity: order.quantity(),
         });
+        self.evict_map_if_full(&self.restored_quantities);
+        self.restored_quantities
+            .insert(client_order_id, order.quantity());
+    }
+
+    /// Aligns the orders restored at connect with the client's startup read of the venue, once.
+    ///
+    /// Startup reconciliation applies the venue's quantity to a cached order after the restore
+    /// seeded its identity, and nothing reports it back to dispatch, so an open order takes the
+    /// quantity its report states unless a venue notice has changed it since the restore. An order
+    /// the read reports closed leaves dispatch, since one that closed while the node was down gets
+    /// no terminal frame.
+    pub(crate) fn align_restored_orders(&self, reports: &[OrderStatusReport]) {
+        let restored = |report: &OrderStatusReport| {
+            self.lookup_order_client_id(report.venue_order_id.as_str())
+                .filter(|cid| self.restored_quantities.contains_key(cid))
+        };
+
+        // The closed rows are read after the open rows, so a closed row wins for an order that
+        // closed between the reads
+        for report in reports.iter().filter(|r| r.order_status.is_closed()) {
+            if let Some(cid) = restored(report) {
+                self.restored_quantities.remove(&cid);
+                self.cleanup_terminal(&cid);
+                self.forget_order_symbol(report.venue_order_id.as_str());
+                self.forget_order_client_id(report.venue_order_id.as_str());
+            }
+        }
+
+        for report in reports.iter().filter(|r| !r.order_status.is_closed()) {
+            let Some(cid) = restored(report) else {
+                continue;
+            };
+            let Some((_, seeded)) = self.restored_quantities.remove(&cid) else {
+                continue;
+            };
+
+            if let Some(mut identity) = self.order_identities.get_mut(&cid)
+                && identity.quantity == seeded
+            {
+                identity.quantity = report.quantity;
+            }
+        }
+        self.restored_quantities.clear();
     }
 
     /// Returns a clone of the identity for the given client order id, if any.
@@ -559,6 +627,26 @@ impl WsDispatchState {
         self.spot_order_shapes.lock().clear();
     }
 
+    /// Starts the startup read, during which tracked fills reach the engine as fill reports.
+    pub(crate) fn begin_startup_read(&self) {
+        self.startup_read.store(true, Ordering::Release);
+    }
+
+    /// Ends the startup read.
+    pub(crate) fn end_startup_read(&self) {
+        self.startup_read.store(false, Ordering::Release);
+    }
+
+    /// Returns a guard that ends the startup read when dropped.
+    pub(crate) fn end_startup_read_on_drop(&self) -> StartupReadEnd<'_> {
+        StartupReadEnd(self)
+    }
+
+    /// Returns whether the startup read is in progress.
+    pub(crate) fn in_startup_read(&self) -> bool {
+        self.startup_read.load(Ordering::Acquire)
+    }
+
     /// Updates the tracked `quantity` for an order following a successful
     /// modify acknowledgement, leaving all other identity fields untouched.
     pub fn update_identity_quantity(&self, client_order_id: &ClientOrderId, quantity: Quantity) {
@@ -685,7 +773,7 @@ pub(crate) fn fill_report_to_order_filled(
 #[cfg(test)]
 mod tests {
     use nautilus_model::{
-        enums::{OrderSide, OrderType},
+        enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
         identifiers::{ClientOrderId, InstrumentId, StrategyId, Symbol, TradeId},
         instruments::{CurrencyPair, Instrument, InstrumentAny},
         orders::{
@@ -1049,6 +1137,139 @@ mod tests {
         assert_eq!(
             state.is_restored_at_other_venue_order(&cid, order_id),
             expected
+        );
+    }
+
+    /// Kraken's report of `RESTORED_VENUE_ORDER_ID` in `status` at `quantity`.
+    fn venue_report(status: OrderStatus, quantity: &str) -> OrderStatusReport {
+        OrderStatusReport::new(
+            AccountId::from("KRAKEN-001"),
+            InstrumentId::from("BTC/USDT.KRAKEN"),
+            None,
+            VenueOrderId::from(RESTORED_VENUE_ORDER_ID),
+            Some(OrderSide::Sell),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            status,
+            Quantity::from(quantity),
+            Quantity::from("0.0"),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        )
+    }
+
+    /// The startup read gives a restored order the quantity its open row states, once, unless a
+    /// venue notice changed the quantity since the restore, and leaves an order registered in the
+    /// session alone.
+    #[rstest]
+    #[case::restored(true, None, Some("2.0"), Some("3.0"), "2.0")]
+    #[case::changed_by_a_venue_notice(true, Some("1.5"), Some("2.0"), None, "1.5")]
+    #[case::absent_from_the_first_read(true, None, None, Some("2.0"), "1.0")]
+    #[case::registered_in_session(false, None, Some("2.0"), None, "1.0")]
+    fn test_align_restored_orders_takes_the_startup_read_quantity_once(
+        #[case] restored: bool,
+        #[case] notice: Option<&str>,
+        #[case] first_read: Option<&str>,
+        #[case] second_read: Option<&str>,
+        #[case] expected: &str,
+    ) {
+        let state = WsDispatchState::new();
+        let order = cached_order(true, None);
+        let cid = order.client_order_id();
+
+        if restored {
+            state.restore_order(&order);
+        } else {
+            state.register_identity(
+                cid,
+                OrderIdentity {
+                    strategy_id: order.strategy_id(),
+                    instrument_id: order.instrument_id(),
+                    order_side: order.order_side(),
+                    order_type: order.order_type(),
+                    quantity: order.quantity(),
+                },
+            );
+            state.cache_order_client_id(RESTORED_VENUE_ORDER_ID, cid);
+        }
+
+        if let Some(quantity) = notice {
+            state.update_identity_quantity(&cid, Quantity::from(quantity));
+        }
+
+        for read in [first_read, second_read] {
+            let reports: Vec<OrderStatusReport> = read
+                .map(|quantity| venue_report(OrderStatus::Accepted, quantity))
+                .into_iter()
+                .collect();
+            state.align_restored_orders(&reports);
+        }
+
+        assert_eq!(
+            state.lookup_identity(&cid).unwrap().quantity,
+            Quantity::from(expected),
+        );
+    }
+
+    /// A restored order the startup read reports closed leaves dispatch, also when the read holds
+    /// its open row from before it closed. An order registered in the session stays.
+    #[rstest]
+    #[case::canceled(OrderStatus::Canceled, false, true)]
+    #[case::filled(OrderStatus::Filled, false, true)]
+    #[case::open_row_then_canceled(OrderStatus::Canceled, true, true)]
+    #[case::registered_in_session(OrderStatus::Canceled, false, false)]
+    fn test_align_restored_orders_forgets_an_order_the_startup_read_reports_closed(
+        #[case] status: OrderStatus,
+        #[case] open_row_first: bool,
+        #[case] restored: bool,
+    ) {
+        let state = WsDispatchState::new();
+        let order = cached_order(true, Some("0.4"));
+        let cid = order.client_order_id();
+
+        if restored {
+            state.restore_order(&order);
+        } else {
+            state.register_identity(
+                cid,
+                OrderIdentity {
+                    strategy_id: order.strategy_id(),
+                    instrument_id: order.instrument_id(),
+                    order_side: order.order_side(),
+                    order_type: order.order_type(),
+                    quantity: order.quantity(),
+                },
+            );
+            state.insert_accepted(cid);
+            state.record_filled_qty(cid, order.filled_qty());
+            state.cache_order_client_id(RESTORED_VENUE_ORDER_ID, cid);
+            state.cache_order_symbol(
+                RESTORED_VENUE_ORDER_ID,
+                order.instrument_id().symbol.as_str(),
+            );
+        }
+        let mut reports = Vec::new();
+
+        if open_row_first {
+            reports.push(venue_report(OrderStatus::Accepted, "1.0"));
+        }
+        reports.push(venue_report(status, "1.0"));
+
+        state.align_restored_orders(&reports);
+
+        let kept = !restored;
+        assert_eq!(state.lookup_identity(&cid).is_some(), kept);
+        assert_eq!(state.emitted_accepted.contains(&cid), kept);
+        assert_eq!(state.previous_filled_qty(&cid).is_some(), kept);
+        assert_eq!(
+            state.lookup_order_client_id(RESTORED_VENUE_ORDER_ID),
+            kept.then_some(cid),
+        );
+        assert_eq!(
+            state.lookup_order_symbol(RESTORED_VENUE_ORDER_ID).is_some(),
+            kept,
         );
     }
 

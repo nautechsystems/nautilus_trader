@@ -264,16 +264,29 @@ fn execution_inner(
                 }
 
                 if let (Some(client_order_id), Some(identity)) = (resolved_id, identity.as_ref()) {
-                    fill_tracked(
-                        &report,
-                        client_order_id,
-                        identity,
-                        instrument,
-                        state,
-                        emitter,
-                        account_id,
-                        ts_init,
-                    );
+                    if state.in_startup_read() {
+                        fill_tracked_as_report(
+                            report,
+                            client_order_id,
+                            identity,
+                            instrument,
+                            state,
+                            emitter,
+                            account_id,
+                            ts_init,
+                        );
+                    } else {
+                        fill_tracked(
+                            &report,
+                            client_order_id,
+                            identity,
+                            instrument,
+                            state,
+                            emitter,
+                            account_id,
+                            ts_init,
+                        );
+                    }
                 } else {
                     if state.check_and_insert_trade(report.trade_id) {
                         log::debug!(
@@ -583,6 +596,7 @@ fn status_tracked(
 
         // Fill dispatch handles cleanup when the report includes a fill
         OrderStatus::Filled if !has_fill => {
+            report_fill_gap(report, client_order_id, identity, state, emitter);
             state.insert_filled(client_order_id);
             state.cleanup_terminal(&client_order_id);
         }
@@ -656,8 +670,13 @@ fn restate_tracked(
     emitter: &ExecutionEventEmitter,
 ) {
     let mut restated = report.clone();
-    if let Some(filled_qty) = state.previous_filled_qty(&client_order_id) {
-        restated.filled_qty = filled_qty;
+    restated.filled_qty = state
+        .previous_filled_qty(&client_order_id)
+        .unwrap_or_else(|| Quantity::zero(report.filled_qty.precision));
+
+    // A fill the stream missed stays with REST reconciliation under its venue trade ID
+    if restated.order_status == OrderStatus::PartiallyFilled && restated.filled_qty.is_zero() {
+        restated.order_status = OrderStatus::Accepted;
     }
 
     // A triggered stop-limit's limit resting on the book restates as `new`
@@ -687,6 +706,69 @@ fn restate_tracked(
             }
         }
         Err(e) => log::warn!("Failed to restate Kraken Spot order {client_order_id}: {e}"),
+    }
+}
+
+/// Reports a `filled` frame's cumulative quantity when this stream counted less or the order's
+/// quantity differs, so the engine infers the fills the stream did not deliver and closes the
+/// order at Kraken's quantity.
+fn report_fill_gap(
+    report: &OrderStatusReport,
+    client_order_id: ClientOrderId,
+    identity: &OrderIdentity,
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+) {
+    let cumulative = report.filled_qty;
+    let counted = state
+        .previous_filled_qty(&client_order_id)
+        .unwrap_or_else(|| Quantity::zero(cumulative.precision));
+
+    if !cumulative.is_positive() || (counted >= cumulative && identity.quantity == cumulative) {
+        return;
+    }
+
+    let mut closed = report.clone();
+    closed.quantity = cumulative;
+
+    if let Err(e) = emitter.try_send_execution_report(ExecutionReport::Order(Box::new(closed))) {
+        log::warn!("Failed to report the fill gap of Kraken Spot order {client_order_id}: {e}");
+    }
+}
+
+/// Sends a tracked fill as a fill report during the startup read, counting it only once sent.
+#[expect(clippy::too_many_arguments)]
+fn fill_tracked_as_report(
+    report: FillReport,
+    client_order_id: ClientOrderId,
+    identity: &OrderIdentity,
+    instrument: &InstrumentAny,
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    account_id: AccountId,
+    ts_init: UnixNanos,
+) {
+    let trade_id = report.trade_id;
+    let last_qty = report.last_qty;
+
+    ensure_accepted_emitted(
+        client_order_id,
+        report.venue_order_id,
+        account_id,
+        identity,
+        state,
+        emitter,
+        report.ts_event,
+        ts_init,
+    );
+
+    let route = || emitter.try_send_execution_report(ExecutionReport::Fill(Box::new(report)));
+    match state.route_trade(trade_id, route) {
+        Ok(true) => count_tracked_fill(last_qty, client_order_id, identity, instrument, state),
+        Ok(false) => {
+            log::debug!("Skipping duplicate spot fill for {client_order_id}: trade_id={trade_id}");
+        }
+        Err(e) => log::warn!("Failed to report a fill of Kraken Spot order {client_order_id}: {e}"),
     }
 }
 
@@ -728,11 +810,28 @@ fn fill_tracked(
         client_order_id,
     );
     emitter.send_order_event(OrderEventAny::Filled(filled));
+    count_tracked_fill(
+        report.last_qty,
+        client_order_id,
+        identity,
+        instrument,
+        state,
+    );
+}
 
+/// Adds a tracked fill to the order's cumulative filled quantity, and removes the order from
+/// dispatch once it is complete.
+fn count_tracked_fill(
+    last_qty: Quantity,
+    client_order_id: ClientOrderId,
+    identity: &OrderIdentity,
+    instrument: &InstrumentAny,
+    state: &WsDispatchState,
+) {
     let previous = state
         .previous_filled_qty(&client_order_id)
         .unwrap_or_else(|| Quantity::zero(instrument.size_precision()));
-    let cumulative = previous + report.last_qty;
+    let cumulative = previous + last_qty;
     state.record_filled_qty(client_order_id, cumulative);
 
     if cumulative >= identity.quantity {
@@ -753,12 +852,16 @@ pub fn is_terminal_exec_type(exec_type: KrakenExecType) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use nautilus_common::messages::ExecutionEvent;
+    use nautilus_core::time::get_atomic_clock_realtime;
     use nautilus_model::{
-        enums::TriggerType,
-        identifiers::{InstrumentId, VenueOrderId},
-        types::Price,
+        enums::{AccountType, TriggerType},
+        identifiers::{InstrumentId, StrategyId, Symbol, TradeId, TraderId, VenueOrderId},
+        instruments::CurrencyPair,
+        types::{Currency, Price},
     };
     use rstest::rstest;
+    use serde_json::json;
 
     use super::*;
 
@@ -868,6 +971,111 @@ mod tests {
     )]
     fn test_can_create_order(#[case] report: OrderStatusReport, #[case] expected: bool) {
         assert_eq!(can_create_order(&report), expected);
+    }
+
+    /// A tracked fill the stream reports during the startup read is remembered and counted only
+    /// once the engine's channel takes its fill report, so a lost report leaves the trade to a
+    /// later frame or reconciliation.
+    #[rstest]
+    #[case::sent(true)]
+    #[case::channel_closed(false)]
+    fn test_startup_read_fill_counts_only_once_reported(#[case] channel_open: bool) {
+        let instrument = InstrumentAny::CurrencyPair(
+            CurrencyPair::builder()
+                .instrument_id(InstrumentId::from("BTC/USDT.KRAKEN"))
+                .raw_symbol(Symbol::new("XBTUSDT"))
+                .base_currency(Currency::BTC())
+                .quote_currency(Currency::USDT())
+                .price_precision(1)
+                .size_precision(1)
+                .price_increment(Price::from("0.1"))
+                .size_increment(Quantity::from("0.1"))
+                .ts_event(UnixNanos::default())
+                .ts_init(UnixNanos::default())
+                .build()
+                .unwrap(),
+        );
+        let instruments = Arc::new(AtomicMap::new());
+        instruments.insert(instrument.id(), instrument.clone());
+        let account_id = AccountId::from("KRAKEN-001");
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-RESTORED");
+        state.register_identity(
+            cid,
+            OrderIdentity {
+                strategy_id: StrategyId::new("S-001"),
+                instrument_id: instrument.id(),
+                order_side: OrderSide::Sell,
+                order_type: OrderType::Limit,
+                quantity: Quantity::from("1.0"),
+            },
+        );
+        state.insert_accepted(cid);
+        state.cache_order_client_id("ORESTO-AAAAA-AAAAAA", cid);
+        state.begin_startup_read();
+        let mut emitter = ExecutionEventEmitter::new(
+            get_atomic_clock_realtime(),
+            TraderId::from("TESTER-001"),
+            account_id,
+            AccountType::Cash,
+            None,
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        emitter.set_sender(tx);
+
+        if !channel_open {
+            rx.close();
+        }
+        let exec: KrakenWsExecutionData = serde_json::from_value(json!({
+            "order_id": "ORESTO-AAAAA-AAAAAA",
+            "exec_id": "TGBB7L-HT5LX-J3BZ4A",
+            "exec_type": "trade",
+            "trade_id": 62_887_576,
+            "symbol": "BTC/USDT",
+            "side": "sell",
+            "last_qty": 0.4,
+            "last_price": 26599.9,
+            "liquidity_ind": "t",
+            "cost": 10639.96,
+            "order_type": "limit",
+            "timestamp": "2023-09-22T10:33:05.709993Z",
+            "order_status": "partially_filled",
+            "cum_qty": 0.4,
+            "cum_cost": 10639.96,
+            "avg_price": 26599.9,
+            "fees": [{ "asset": "USDT", "qty": 0.3458 }],
+        }))
+        .unwrap();
+        let trade_id = TradeId::new("TGBB7L-HT5LX-J3BZ4A");
+
+        execution(
+            &exec,
+            &state,
+            &emitter,
+            &instruments,
+            &Arc::new(AtomicMap::new()),
+            &Arc::new(AtomicMap::new()),
+            account_id,
+            UnixNanos::default(),
+        );
+
+        if channel_open {
+            let event = rx.try_recv().unwrap();
+            assert!(
+                matches!(
+                    &event,
+                    ExecutionEvent::Report(ExecutionReport::Fill(fill))
+                        if fill.trade_id == trade_id && fill.client_order_id == Some(cid)
+                ),
+                "{event:?}"
+            );
+            assert!(rx.try_recv().is_err());
+        }
+        assert_eq!(
+            state.previous_filled_qty(&cid),
+            channel_open.then(|| Quantity::from("0.4")),
+        );
+        assert_eq!(state.check_and_insert_trade(trade_id), channel_open);
     }
 
     #[rstest]

@@ -1317,6 +1317,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
             self.await_account_registered(30.0).await?;
 
             self.restore_active_orders();
+            self.ws_dispatch_state.begin_startup_read();
             self.spawn_message_handler()?;
 
             self.instruments.rcu(|m| {
@@ -1470,6 +1471,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
     ) -> anyhow::Result<Option<ExecutionMassStatus>> {
         log::debug!("Generating mass status: lookback_mins={lookback_mins:?}");
 
+        let _startup_read = self.ws_dispatch_state.end_startup_read_on_drop();
         let ts_init = self.clock.get_time_ns();
         // Saturating arithmetic: an unclamped lookback must not overflow, and a cutoff before the
         // epoch must not panic converting into `UnixNanos`.
@@ -1487,6 +1489,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
             .http
             .request_order_status_reports_checked(account_id, None, start, None, false)
             .await?;
+        self.ws_dispatch_state.align_restored_orders(&order_reports);
         let orders_complete = orders_coverage.is_complete();
         let (fill_reports, fills_complete) = self
             .http
@@ -1603,6 +1606,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
     }
 
     fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
+        self.ws_dispatch_state.end_startup_read();
         let order = self.core.cache().try_order_owned(&cmd.client_order_id)?;
         let leverage = match resolve_leverage(cmd.params.as_ref(), self.config.default_leverage) {
             Ok(lev) => lev,
@@ -1616,6 +1620,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
     }
 
     fn submit_order_list(&self, cmd: SubmitOrderList) -> anyhow::Result<()> {
+        self.ws_dispatch_state.end_startup_read();
         let orders = self.core.get_orders_for_list(&cmd.order_list)?;
 
         log::debug!(
@@ -1726,16 +1731,19 @@ impl ExecutionClient for KrakenSpotExecutionClient {
     }
 
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
+        self.ws_dispatch_state.end_startup_read();
         self.modify_single_order(&cmd);
         Ok(())
     }
 
     fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
+        self.ws_dispatch_state.end_startup_read();
         self.cancel_single_order(&cmd);
         Ok(())
     }
 
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
+        self.ws_dispatch_state.end_startup_read();
         let instrument_id = cmd.instrument_id;
 
         log::debug!(
@@ -1797,6 +1805,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
     }
 
     fn batch_cancel_orders(&self, cmd: BatchCancelOrders) -> anyhow::Result<()> {
+        self.ws_dispatch_state.end_startup_read();
         log::debug!(
             "Batch canceling orders: instrument_id={}, count={}",
             cmd.instrument_id,
