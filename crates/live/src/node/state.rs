@@ -136,6 +136,7 @@ impl LiveNodeHandle {
     }
 
     pub(crate) fn set_starting(&self) {
+        self.metrics.clear_final_drain();
         self.set_state(NodeState::Starting);
     }
 
@@ -188,7 +189,7 @@ impl LiveNodeHandle {
         self.state().is_running()
     }
 
-    /// Returns a by-value snapshot of `LiveNode::run` dispatch metrics after startup.
+    /// Returns a by-value snapshot of the runner's metrics and final drain progress.
     #[must_use]
     pub fn metrics_snapshot(&self) -> RunnerMetricsSnapshot {
         self.metrics.snapshot()

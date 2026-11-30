@@ -14,10 +14,14 @@
 // -------------------------------------------------------------------------------------------------
 
 use std::{
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
+use arc_swap::ArcSwapOption;
 use nautilus_common::{
     live::dispatch::DispatchMessage,
     messages::{DataEvent, ExecutionEvent, data::DataCommand},
@@ -38,12 +42,26 @@ pub struct RunnerChannelMetricsSnapshot {
     pub last_dispatch_at_ns: u64,
 }
 
-/// Primitive metrics for `LiveNode::run` dispatch and loop work after startup.
+/// Progress through the final shutdown queue drain.
+///
+/// Updated at the start, every 10,000 drained entries, and at completion.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FinalDrainSnapshot {
+    /// Number of entries pending when the drain began.
+    pub initial_backlog: usize,
+    /// Number of entries removed so far.
+    pub processed: usize,
+    /// Whether the final pass finished.
+    pub complete: bool,
+}
+
+/// Primitive metrics for live runner dispatch, loop work, and the final shutdown drain.
 ///
 /// Rates, mean dispatch time, backlog pressure, and utilization are derived by callers from
-/// successive snapshots. Values reset each time `LiveNode::run` enters steady state.
-/// Residual channel dispatch during shutdown grace is included, but the final post-loop
-/// drain is not. Snapshots are lock-free and may not be a consistent cross-field view.
+/// successive snapshots. Dispatch and loop metrics reset each time `LiveNode::run` enters
+/// steady state and include channel dispatch during the shutdown grace period. Snapshots
+/// are lock-free and may sample dispatch fields at different times.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RunnerMetricsSnapshot {
@@ -65,6 +83,8 @@ pub struct RunnerMetricsSnapshot {
     pub external_msgbus_busy_ns: u64,
     /// Monotonic nanoseconds since the steady-state runner loop started.
     pub elapsed_ns: u64,
+    /// Latest final drain sample, absent until the pass begins and retained until the next start.
+    pub final_drain: Option<FinalDrainSnapshot>,
 }
 
 /// Derived deltas between two `LiveNode::run` runner metrics snapshots.
@@ -248,6 +268,7 @@ pub(crate) struct RunnerMetrics {
     maintenance_busy_ns: AtomicU64,
     external_msgbus_busy_ns: AtomicU64,
     elapsed_ns: AtomicU64,
+    final_drain: ArcSwapOption<FinalDrainSnapshot>,
 }
 
 impl RunnerMetrics {
@@ -284,7 +305,20 @@ impl RunnerMetrics {
             maintenance_busy_ns: self.maintenance_busy_ns.load(Ordering::Relaxed),
             external_msgbus_busy_ns: self.external_msgbus_busy_ns.load(Ordering::Relaxed),
             elapsed_ns: self.elapsed_ns.load(Ordering::Relaxed),
+            final_drain: self.final_drain.load().as_deref().copied(),
         }
+    }
+
+    pub(crate) fn record_final_drain(&self, pending: usize, processed: usize, complete: bool) {
+        self.final_drain.store(Some(Arc::new(FinalDrainSnapshot {
+            initial_backlog: pending,
+            processed,
+            complete,
+        })));
+    }
+
+    pub(super) fn clear_final_drain(&self) {
+        self.final_drain.store(None);
     }
 
     pub(crate) fn record_dispatch(
@@ -937,6 +971,7 @@ mod tests {
             maintenance_busy_ns,
             external_msgbus_busy_ns,
             elapsed_ns,
+            final_drain: None,
         }
     }
 

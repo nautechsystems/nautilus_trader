@@ -160,8 +160,11 @@ pub mod plugin;
 use builder::ExternalMessageBusIngress;
 pub use builder::LiveNodeBuilder;
 use config::{LiveNodeConfig, PluginConfig, live_deadline, validate_live_environment};
-pub use metrics::{RunnerChannelMetricsSnapshot, RunnerMetricsDelta, RunnerMetricsSnapshot};
-use metrics::{RunnerChannelQueueDepths, RunnerMetrics};
+use metrics::RunnerChannelQueueDepths;
+pub(crate) use metrics::RunnerMetrics;
+pub use metrics::{
+    FinalDrainSnapshot, RunnerChannelMetricsSnapshot, RunnerMetricsDelta, RunnerMetricsSnapshot,
+};
 use queue::{QueueMonitor, QueueStateTransition};
 use reconciliation::{
     OpenOrderReportCollection, OpenOrderReportTask, PositionFillReportResult, PositionReportTask,
@@ -669,8 +672,9 @@ impl LiveNode {
         };
 
         let deferred_exec_events = std::mem::take(&mut self.deferred_exec_events);
+        let metrics = self.handle.metrics.clone();
 
-        let processed = runner.poll_pending(deferred_exec_events.into_iter(), |event| {
+        let processed = runner.poll_pending(&metrics, deferred_exec_events.into_iter(), |event| {
             self.process_runner_event(event);
         });
 
@@ -1206,7 +1210,11 @@ impl LiveNode {
                     .abort_startup("External message bus ingress failed to start")
                     .await;
 
-                Self::drain_receivers(&mut receivers, deferred_exec_events.into_iter());
+                Self::drain_receivers(
+                    &self.handle.metrics,
+                    &mut receivers,
+                    deferred_exec_events.into_iter(),
+                );
                 log::info!("Event loop stopped");
 
                 if let Err(finalize_err) = result {
@@ -1256,7 +1264,7 @@ impl LiveNode {
                 let result = self
                     .abort_startup_with_error("Data client connection failed", e)
                     .await;
-                Self::drain_channels(&mut receivers);
+                self.drain_channels(&mut receivers);
                 log::info!("Event loop stopped");
                 return result;
             }
@@ -1304,7 +1312,7 @@ impl LiveNode {
                 let result = self
                     .abort_startup_with_error("Execution client connection failed", e)
                     .await;
-                Self::drain_channels(&mut receivers);
+                self.drain_channels(&mut receivers);
                 log::info!("Event loop stopped");
                 return result;
             }
@@ -1317,7 +1325,7 @@ impl LiveNode {
                     anyhow::anyhow!("readiness timeout while waiting for engine connections"),
                 )
                 .await;
-            Self::drain_channels(&mut receivers);
+            self.drain_channels(&mut receivers);
             log::info!("Event loop stopped");
             return result;
         }
@@ -1327,7 +1335,7 @@ impl LiveNode {
             .or_else(|| self.startup_abort_reason())
         {
             self.abort_startup(reason).await?;
-            Self::drain_channels(&mut receivers);
+            self.drain_channels(&mut receivers);
             log::info!("Event loop stopped");
             return Ok(());
         }
@@ -1346,7 +1354,7 @@ impl LiveNode {
 
         if let Err(e) = reconciliation_result {
             let result = self.abort_startup("Startup reconciliation failed").await;
-            Self::drain_channels(&mut receivers);
+            self.drain_channels(&mut receivers);
             log::info!("Event loop stopped");
 
             if let Err(finalize_err) = result {
@@ -1364,7 +1372,7 @@ impl LiveNode {
 
         if let Err(e) = self.kernel.start_trader() {
             let result = self.abort_after_trader_start_failure(e).await;
-            Self::drain_channels(&mut receivers);
+            self.drain_channels(&mut receivers);
             log::info!("Event loop stopped");
             return result;
         }
@@ -1372,7 +1380,7 @@ impl LiveNode {
         #[cfg(feature = "plugin")]
         if let Err(e) = self.plugins.start_controllers() {
             let result = self.abort_after_trader_start_failure(e).await;
-            Self::drain_channels(&mut receivers);
+            self.drain_channels(&mut receivers);
             log::info!("Event loop stopped");
             return result;
         }
@@ -1926,7 +1934,7 @@ impl LiveNode {
         }
 
         // Handle events that arrived during finalize_stop
-        Self::drain_channels(&mut receivers);
+        self.drain_channels(&mut receivers);
 
         log::info!("Event loop stopped");
 
@@ -2371,7 +2379,7 @@ impl LiveNode {
         receivers: &mut RunnerReceivers<'_>,
     ) -> anyhow::Result<()> {
         let result = self.abort_startup(reason).await;
-        Self::drain_channels(receivers);
+        self.drain_channels(receivers);
         log::info!("Event loop stopped");
         result
     }
@@ -2422,7 +2430,7 @@ impl LiveNode {
         let finalize_result = self.finalize_stop().await;
 
         if let Some(receivers) = receivers {
-            Self::drain_channels(receivers);
+            self.drain_channels(receivers);
         } else {
             self.drain_runner_pending();
         }
@@ -2618,11 +2626,12 @@ impl LiveNode {
         }
     }
 
-    fn drain_channels(receivers: &mut RunnerReceivers<'_>) {
-        Self::drain_receivers(receivers, std::iter::empty());
+    fn drain_channels(&self, receivers: &mut RunnerReceivers<'_>) {
+        Self::drain_receivers(&self.handle.metrics, receivers, std::iter::empty());
     }
 
     fn drain_receivers(
+        metrics: &RunnerMetrics,
         receivers: &mut RunnerReceivers<'_>,
         deferred_exec_events: impl ExactSizeIterator<Item = DispatchMessage<ExecutionEvent>>,
     ) {
@@ -2634,12 +2643,14 @@ impl LiveNode {
             + receivers.exec_cmd.len()
             + receivers.data_evt.len()
             + receivers.data_cmd.len();
+        metrics.record_final_drain(pending, 0, false);
         log::debug!("Draining shutdown queues ({pending} events initially pending)");
 
         let mut drained = 0;
 
         let log_progress = |processed: usize| {
             if processed.is_multiple_of(10_000) {
+                metrics.record_final_drain(pending, processed, false);
                 log::debug!("Processed {processed} events during shutdown drain");
             }
         };
@@ -2685,6 +2696,7 @@ impl LiveNode {
             log_progress(drained);
         }
 
+        metrics.record_final_drain(pending, drained, true);
         log::debug!("Drained {drained} remaining events during shutdown");
     }
 
@@ -9313,9 +9325,10 @@ mod tests {
     #[rstest]
     #[case::manual(false)]
     #[case::integrated(true)]
-    fn test_shutdown_drain_logs_progress(
+    fn test_shutdown_drain_reports_progress(
         #[case] integrated: bool,
         #[values(0, 9_999, 10_000, 20_001)] pending: usize,
+        #[values(LevelFilter::Debug, LevelFilter::Off)] log_level: LevelFilter,
     ) {
         struct DrainLogCapture(Mutex<Vec<String>>);
 
@@ -9334,16 +9347,29 @@ mod tests {
 
         static LOGS: DrainLogCapture = DrainLogCapture(Mutex::new(Vec::new()));
         log::set_logger(&LOGS).unwrap();
-        log::set_max_level(LevelFilter::Debug);
+        log::set_max_level(log_level);
 
+        let handle = LiveNodeHandle::new();
+        let snapshot = |processed, complete| {
+            Some(FinalDrainSnapshot {
+                initial_backlog: pending,
+                processed,
+                complete,
+            })
+        };
+        assert!(handle.metrics_snapshot().final_drain.is_none());
         let mut runner = AsyncRunner::new();
         runner.bind_senders();
         let event = TimeEvent::new("drain".into(), UUID4::new(), 0.into(), 0.into());
 
-        for _ in 0..pending {
+        for processed in 0..pending {
+            let handle = handle.clone();
+            let expected = snapshot(processed / 10_000 * 10_000, false);
             nautilus_common::runner::get_time_event_sender().send(TimeEventMessage::new(
                 event.clone(),
-                TimeEventCallback::from(|_: TimeEvent| {}),
+                TimeEventCallback::from(move |_: TimeEvent| {
+                    assert_eq!(handle.metrics_snapshot().final_drain, expected);
+                }),
             ));
         }
 
@@ -9360,10 +9386,23 @@ mod tests {
                 data_cmd: &mut channels.data_cmd_rx,
             };
 
-            LiveNode::drain_channels(&mut receivers);
+            LiveNode::drain_receivers(&handle.metrics, &mut receivers, std::iter::empty());
         } else {
-            assert_eq!(runner.poll_pending(std::iter::empty(), |_| {}), pending);
+            let drained = runner.poll_pending(&handle.metrics, std::iter::empty(), |event| {
+                let PendingRunnerEvent::TimeEvent(event) = event else {
+                    unreachable!("Expected a time event");
+                };
+                assert!(AsyncRunner::handle_time_event(event));
+            });
+            assert_eq!(drained, pending);
         }
+
+        assert_eq!(
+            handle.metrics_snapshot().final_drain,
+            snapshot(pending, true)
+        );
+        handle.set_starting();
+        assert!(handle.metrics_snapshot().final_drain.is_none());
 
         let mut expected = vec![format!(
             "Draining shutdown queues ({pending} events initially pending)"
@@ -9376,6 +9415,10 @@ mod tests {
         expected.push(format!(
             "Drained {pending} remaining events during shutdown"
         ));
+
+        if log_level == LevelFilter::Off {
+            expected.clear();
+        }
         assert_eq!(*LOGS.0.lock(), expected);
     }
 
@@ -14223,6 +14266,8 @@ mod tests {
             }
 
             late_fill.await.unwrap();
+            let final_drain = node.handle().metrics_snapshot().final_drain.unwrap();
+            assert!(final_drain.complete);
             let commands = submitted.borrow();
             assert_eq!(commands.len(), 1);
             assert_eq!(commands[0].order_init.order_side, OrderSide::Sell);
