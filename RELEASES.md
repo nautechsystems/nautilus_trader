@@ -10,6 +10,8 @@ Released on TBD (UTC).
 
 ### Fixes
 
+- Fixed Polymarket stale tick sizes after Gamma refreshes, reconnects, and resets (#5776), thanks @SoYuCry
+
 ### Internal Improvements
 
 - Upgraded `cargo-deny` tool to v0.22.2

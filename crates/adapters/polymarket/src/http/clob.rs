@@ -103,6 +103,13 @@ struct BalanceResponse {
     balance: Decimal,
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct ClobBookTick {
+    #[serde(deserialize_with = "deserialize_decimal_from_str")]
+    pub(crate) tick_size: Decimal,
+    pub(crate) timestamp: String,
+}
+
 /// Outcome from an authenticated CLOB order-safety heartbeat.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HeartbeatResponse {
@@ -741,6 +748,14 @@ impl PolymarketClobPublicClient {
 
     /// Fetches the order book for a token from the CLOB API.
     pub async fn get_book(&self, token_id: &str) -> Result<ClobBookResponse> {
+        self.fetch_book(token_id).await
+    }
+
+    pub(crate) async fn get_book_tick(&self, token_id: &str) -> Result<ClobBookTick> {
+        self.fetch_book(token_id).await
+    }
+
+    async fn fetch_book<T: DeserializeOwned>(&self, token_id: &str) -> Result<T> {
         let params = [("token_id", token_id)];
         let url = format!("{}/book", self.base_url);
         let response = self

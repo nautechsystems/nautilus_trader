@@ -1384,17 +1384,38 @@ adapter treats the change as a book epoch transition:
 1. Drop the local order book for the instrument.
 1. Gate incremental `price_change` book deltas on a fresh snapshot and request recovery.
 1. Resubscribe the market until the venue replays a snapshot.
-1. Reseed the book from the snapshot and resume normal processing.
+1. Reseed the book from the snapshot and resume normal processing. A replacement snapshot's
+   prices must fit the new grid. If it reports a tick, that tick must match. Otherwise the
+   snapshot must be no older than the tick change. When the adapter discards the baseline, including
+   on reconnect or delta unsubscription, it checks the next snapshot against the same grid.
+   After reseeding, it still rejects off-grid frames at the replacement snapshot's venue timestamp
+   until it publishes a newer book update.
 
 Trade ticks and the instrument update flow through unchanged. Quote handling follows
 `drop_quotes_missing_side`: when enabled, quote ticks require both bid and ask prices. When disabled, missing
 sides use Polymarket boundary prices with zero size. The adapter can keep quotes flowing during the gap by
-reading `best_bid` and `best_ask` from each `price_change`.
+reading `best_bid` and `best_ask` from each `price_change`. During the grid check, reported quote
+prices must fit the new grid and bounds. Quotes are serialized with tick publication, so a quote
+published after the instrument update uses the new bounds.
 
-Gamma instrument data supplies the active tick until the first `tick_size_change` for that token.
-The WebSocket tick then remains authoritative across later Gamma refreshes and instrument requests.
-The adapter ignores older tick-size events by venue timestamp. A data-client reset starts a new
-generation and allows Gamma to supply each token's tick again.
+Gamma supplies the initial tick for a new instrument. Once the adapter caches the instrument,
+Gamma refreshes keep its current tick while other market metadata can change. A WebSocket
+`tick_size_change` updates the tick immediately. The adapter ignores older events by venue timestamp.
+
+A token can change grids before its first subscription or during a disconnect. If Gamma keeps
+reporting the same different tick for 10 minutes, the next live refresh checks the token against
+the CLOB `GET /book` endpoint. When the book reports the same tick as Gamma and is at least as
+recent as the last known tick change, the adapter publishes the recovered tick. It requests a fresh
+snapshot for an active book and also checks the first snapshot if the book subscribes later.
+The adapter ignores tick changes at or before the CLOB book's venue timestamp and rejects
+snapshots older than that timestamp. A different tick, stale reply, or failed lookup keeps the
+cached tick and starts another 10-minute wait.
+A WebSocket tick update or a Gamma refresh that reports the cached tick clears the pending check.
+Bulk requests can return the cached tick while a CLOB check is pending. Filters see the same tick
+that the adapter publishes.
+
+A data-client reset starts a new generation. The next connect fetches the configured instruments from
+Gamma again, so each token's initial tick reflects the current market rather than the original load.
 
 ## Trades
 
@@ -2429,9 +2450,15 @@ when a snapshot matches the newest withheld update's non-empty hash. The snapsho
 the published book. Incremental input advances the mark even while gated; snapshots advance it only
 after validation and acceptance.
 
-- Book-delta unsubscribe, shard reconnect, and tick-size changes reset the mark.
 - Recovery subscription cycles retain it.
-- Disconnect clears it. A retained published book can still reject older snapshots.
+- A WebSocket tick change resets it. A book-delta unsubscribe resets it unless the adapter has
+  recorded a WebSocket or CLOB tick change for the instrument.
+- A CLOB-confirmed tick sets it to the later of the CLOB book's venue timestamp and the last
+  publication.
+- Reconnects and disconnects clear the mark except for the publication and tick timestamps retained
+  for instruments with a recorded WebSocket or CLOB tick change. A WebSocket tick change's
+  timestamp applies to snapshots without a tick field until the book is first reseeded.
+- After a disconnect, a retained book can still reject snapshots older than its last update.
 
 Equal millisecond timestamps do not establish source order.
 
