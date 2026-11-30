@@ -416,20 +416,53 @@ impl Clone for Ed25519Credential {
 ///
 /// This is not needed for the REST/HTTP path, which signs the exact query string
 /// it sends (Binance verifies REST signatures over the received order); only the
-/// WS API re-sorts before verifying.
+/// WS API re-sorts before verifying. The WS signature payload is not URL-encoded:
+/// Binance's signing examples concatenate the raw parameter values as UTF-8.
 ///
 /// See <https://github.com/nautechsystems/nautilus_trader/issues/4410>.
-pub(crate) fn canonical_ws_query_string<'a, I>(
-    params: I,
-) -> Result<String, serde_urlencoded::ser::Error>
+pub(crate) fn canonical_ws_query_string<'a, I>(params: I) -> anyhow::Result<String>
 where
     I: IntoIterator<Item = (&'a str, &'a serde_json::Value)>,
 {
-    // Collecting into a `BTreeMap` sorts by key regardless of the source order,
-    // and `serde_urlencoded` percent-encodes each value exactly as it would the
-    // original `serde_json::Value`.
+    // Collecting into a `BTreeMap` sorts by key regardless of the source order.
     let sorted: std::collections::BTreeMap<&str, &serde_json::Value> = params.into_iter().collect();
-    serde_urlencoded::to_string(sorted)
+    let mut segments = Vec::with_capacity(sorted.len());
+
+    for (key, value) in sorted {
+        if value.is_null() {
+            continue;
+        }
+
+        ensure_safe_plain_query_component(key)
+            .map_err(|e| anyhow::anyhow!("unsafe character in parameter name `{key}`: {e}"))?;
+
+        let value_str = match value {
+            serde_json::Value::String(value) => value.clone(),
+            serde_json::Value::Bool(value) => value.to_string(),
+            serde_json::Value::Number(value) => value.to_string(),
+            serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+                serde_json::to_string(value)?
+            }
+            serde_json::Value::Null => unreachable!(),
+        };
+
+        ensure_safe_plain_query_component(&value_str)
+            .map_err(|e| anyhow::anyhow!("unsafe character in value of parameter `{key}`: {e}"))?;
+        segments.push(format!("{key}={value_str}"));
+    }
+
+    Ok(segments.join("&"))
+}
+
+fn ensure_safe_plain_query_component(value: &str) -> anyhow::Result<()> {
+    if let Some(c) = value
+        .chars()
+        .find(|c| matches!(c, '&' | '=') || c.is_control())
+    {
+        anyhow::bail!("character {c:?} is not permitted in WebSocket API signed parameters");
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -492,8 +525,8 @@ mod tests {
     }
 
     #[rstest]
-    fn test_canonical_ws_query_string_preserves_urlencoding() {
-        let symbol = serde_json::json!("LTCBTC");
+    fn test_canonical_ws_query_string_preserves_raw_utf8() {
+        let symbol = serde_json::json!("\u{9f99}\u{866e}USDT");
         let new_client_order_id = serde_json::json!("desk alpha");
         let unsorted = [
             ("symbol", &symbol),
@@ -502,7 +535,19 @@ mod tests {
 
         let query = canonical_ws_query_string(unsorted).unwrap();
 
-        assert_eq!(query, "newClientOrderId=desk+alpha&symbol=LTCBTC");
+        assert_eq!(
+            query,
+            "newClientOrderId=desk alpha&symbol=\u{9f99}\u{866e}USDT"
+        );
+    }
+
+    #[rstest]
+    fn test_canonical_ws_query_string_rejects_ambiguous_value() {
+        let symbol = serde_json::json!("A&B");
+
+        let error = canonical_ws_query_string([("symbol", &symbol)]).unwrap_err();
+
+        assert!(error.to_string().contains("not permitted"));
     }
 
     #[rstest]
