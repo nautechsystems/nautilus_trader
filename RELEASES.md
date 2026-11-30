@@ -286,6 +286,8 @@ Released on TBD (UTC).
 - Fixed Hyperliquid clients reporting connected when no usable instrument metadata was available
 - Fixed Hyperliquid execution clients keeping stale instrument definitions after restart
 - Fixed Hyperliquid execution clients reporting connected after `stop()` when `connect()` ran without `start()`
+- Fixed Hyperliquid losing the client order ID between partial fills on ordinary orders
+- Fixed Hyperliquid HTTP cancellations reporting success when the venue rejected the cancel
 - Fixed Interactive Brokers range requests losing historical bars across sessions (#5621), thanks @madebymlai
 - Fixed Interactive Brokers stop orders refusing repeat edits (#5678), thanks @programskillforverification
 - Fixed Interactive Brokers historical tick requests skipping ticks at page boundaries (#5684), thanks @faysou

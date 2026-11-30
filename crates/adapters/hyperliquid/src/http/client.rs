@@ -2269,10 +2269,16 @@ impl HyperliquidHttpClient {
 
         // Submit cancellation
         let response = self.inner.post_action_exec(&action).await?;
-
-        // Check response - only check for error status
         match response {
-            ref r @ HyperliquidExchangeResponse::Status { .. } if r.is_ok() => Ok(()),
+            ref r @ HyperliquidExchangeResponse::Status { .. } if r.is_ok() => {
+                if let Some(reason) = extract_inner_error(r) {
+                    Err(Error::bad_request(format!(
+                        "Cancel order rejected: {reason}"
+                    )))
+                } else {
+                    Ok(())
+                }
+            }
             HyperliquidExchangeResponse::Status {
                 status,
                 response: error_data,

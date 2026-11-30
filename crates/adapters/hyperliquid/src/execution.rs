@@ -4969,11 +4969,16 @@ fn handle_execution_report(
                 emitter.send_fill_report(fill_report);
             }
 
-            // Skip cleanup while a cancel-replace fill is buffered; the
-            // replacement ACCEPTED still needs to resolve the cloid (GH-3972).
+            // An ordinary fill completes the order when dispatch reaches the submitted size.
+            // A reduce-only fill can complete at a smaller size after a venue FILLED marker.
             if let Some(id) = client_order_id
-                && pending_filled_cloids.contains(&id)
-                && dispatch_state.buffered_fill_count(&id) == 0
+                && (outcome == DispatchOutcome::Tracked
+                    && dispatch_state.filled_orders.contains(&id)
+                    || pending_filled_cloids.contains(&id)
+                        && dispatch_state.buffered_fill_count(&id) == 0
+                        && dispatch_state
+                            .lookup_context(&id)
+                            .is_some_and(|ctx| ctx.is_reduce_only))
             {
                 pending_filled_cloids.remove(&id);
                 remove_cloid_mapping_for_client_order_id(
@@ -7578,6 +7583,82 @@ mod tests {
             ExecutionEvent::Order(OrderEventAny::Filled(_))
         ));
         assert_eq!(ws_client.get_cloid_mapping(&cloid_for("O-HER-FILL")), None);
+    }
+
+    #[rstest]
+    #[case::marker_before_split_fills(true)]
+    #[case::marker_after_split_fills(false)]
+    fn test_handle_execution_report_split_fill_identity(#[case] marker_first: bool) {
+        let ws_client = make_ws_client();
+        let http = make_http_client();
+        let (emitter, mut rx) = test_emitter();
+        let state = WsDispatchState::new();
+        let mut pending_cloids = FifoCache::new();
+        let cid = ClientOrderId::from("O-PROBE-1");
+        let cloid = cloid_for(cid.as_str());
+        state.register_context(test_context(cid));
+        state.insert_accepted(cid);
+        state.record_venue_order_id(cid, VenueOrderId::from("111"));
+        ws_client.cache_cloid_mapping(cloid, cid);
+        assert_eq!(
+            http.get_or_generate_client_order_id_cloid(cid).to_hex(),
+            cloid.as_str()
+        );
+        let marker = make_status_report(Some(cid.as_str()), "111", OrderStatus::Filled);
+
+        let mut deliver = |report| {
+            handle_execution_report(
+                report,
+                &state,
+                &emitter,
+                &ws_client,
+                &http,
+                &mut pending_cloids,
+                UnixNanos::default(),
+            );
+        };
+
+        if marker_first {
+            deliver(ExecutionReport::Order(marker.clone()));
+        }
+
+        for (trade, size) in [("1", "0.00004"), ("2", "0.00006")] {
+            let resolved = ws_client
+                .get_cloid_mapping(&cloid)
+                .unwrap_or_else(|| ClientOrderId::from(cloid.as_str()));
+            let fill = make_fill_report_with_qty(
+                Some(resolved.as_str()),
+                "111",
+                trade,
+                Quantity::from(size),
+            );
+            deliver(ExecutionReport::Fill(fill));
+        }
+
+        if !marker_first {
+            deliver(ExecutionReport::Order(marker));
+        }
+
+        let events = drain_events(&mut rx);
+
+        let trades: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Filled(fill))
+                    if fill.client_order_id == cid =>
+                {
+                    Some(fill.trade_id.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+
+        let ws = ws_client.get_cloid_mapping(&cloid);
+        let rest = http.cached_client_order_id_cloid(&cid);
+        assert_eq!(
+            (trades, ws, rest, state.filled_orders.contains(&cid)),
+            (vec!["1", "2"], None, None, true)
+        );
     }
 
     /// GH-4270: when a status-only `FILLED` marker arrives before the

@@ -1340,6 +1340,38 @@ async fn test_submit_order_resolves_outcome_response_instrument() {
 }
 
 #[rstest]
+#[case::accepted("accepted", Ok(()))]
+#[case::rejected("rejected", Err("bad request: Cancel order rejected: Order not found".to_string()))]
+#[tokio::test]
+async fn test_cancel_order_result(#[case] response: &str, #[case] expected: Result<(), String>) {
+    let state = TestServerState::default();
+    let fixture = load_json("cancel_actions.json");
+    *state.exchange_response.lock().await = Some(fixture["responses"][response].clone());
+    let addr = start_mock_server(state).await;
+    let mut client = HyperliquidHttpClient::from_credentials(
+        "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+        None,
+        HyperliquidEnvironment::Testnet,
+        5,
+        None,
+    )
+    .unwrap();
+    client.set_base_info_url(format!("http://{addr}/info"));
+    client.set_base_exchange_url(format!("http://{addr}/exchange"));
+    client.request_instrument_defs().await.unwrap();
+
+    let result = client
+        .cancel_order(
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            Some(ClientOrderId::from("O-CANCEL-001")),
+            None,
+        )
+        .await;
+
+    assert_eq!(result.map_err(|e| e.to_string()), expected);
+}
+
+#[rstest]
 #[tokio::test]
 async fn test_submit_order_from_order_any_denies_quote_quantity() {
     // The raw HTTP path has no cached market data to convert with, so a
