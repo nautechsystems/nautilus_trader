@@ -82,9 +82,10 @@ pub use crate::instruments::{
     },
     tokenized_asset::TokenizedAsset,
 };
+
 /// Instrument family selector used by streaming persistence filters.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, strum::Display, strum::EnumIter,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, strum::Display, strum::EnumIter, Serialize, Deserialize,
 )]
 pub enum NautilusInstrumentType {
     BettingInstrument,

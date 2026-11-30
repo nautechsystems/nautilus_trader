@@ -84,7 +84,7 @@ const BYBIT_OP_ORDER_CANCEL_BATCH: &str = "order.cancel-batch";
 
 /// Order identity context stored at submission time, used by the WS dispatch
 /// task to produce proper order events without Cache access.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct OrderIdentity {
     pub instrument_id: InstrumentId,
     pub strategy_id: StrategyId,
@@ -94,7 +94,7 @@ pub struct OrderIdentity {
 }
 
 /// Tracks which type of WS request is pending for a given req_id.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum PendingOperation {
     Place,
     Cancel,
@@ -110,14 +110,19 @@ pub type PendingRequestData = (
     Vec<Option<UUID4>>,
 );
 
-/// Snapshot of an order's price, quantity, and trigger price at last dispatch.
-/// Used to detect modifications when Bybit sends back an order with the same
-/// status but changed fields.
-#[derive(Debug, Clone)]
+/// Detects amendments to quantity, price, or trigger price when the order status stays the same.
+///
+/// The submission seed has no venue timestamp. Each supplied field advances its own Bybit
+/// `updatedTime`. Equal timestamps apply in arrival order. Once a dated update arrives,
+/// the adapter ignores undated updates.
+#[derive(Clone, Debug, Default)]
 pub struct OrderStateSnapshot {
     pub quantity: Quantity,
     pub price: Option<Price>,
     pub trigger_price: Option<Price>,
+    pub ts_price: Option<UnixNanos>,
+    pub ts_trigger_price: Option<UnixNanos>,
+    pub ts_venue: Option<UnixNanos>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -242,6 +247,18 @@ impl WsDispatchState {
             fast_execution,
             ..Default::default()
         }
+    }
+
+    pub(crate) fn seed_order_snapshot(&self, order: &OrderAny) {
+        self.order_snapshots.insert(
+            order.client_order_id(),
+            OrderStateSnapshot {
+                quantity: order.quantity(),
+                price: order.price(),
+                trigger_price: order.trigger_price(),
+                ..Default::default()
+            },
+        );
     }
 
     pub(crate) fn track_quote_market_order(&self, order: &OrderAny, product: BybitProductType) {
@@ -586,42 +603,55 @@ fn dispatch_order_update(
                 );
             }
             BybitOrderStatus::Triggered => {
-                if state.filled_orders.contains(&client_order_id) {
-                    log::debug!("Skipping stale Triggered for {client_order_id} (already filled)");
-                    return;
-                }
-
-                if !TRIGGERABLE_ORDER_TYPES.contains(&identity.order_type) {
-                    log::debug!(
-                        "Skipping OrderTriggered for {} order {client_order_id}: market-style stops have no TRIGGERED state",
+                let triggerable = TRIGGERABLE_ORDER_TYPES.contains(&identity.order_type);
+                if !triggerable
+                    && !matches!(
                         identity.order_type,
-                    );
+                        OrderType::StopMarket | OrderType::MarketIfTouched
+                    )
+                {
                     return;
                 }
 
-                ensure_accepted_emitted(
+                if triggerable && !state.filled_orders.contains(&client_order_id) {
+                    ensure_accepted_emitted(
+                        client_order_id,
+                        account_id,
+                        venue_order_id,
+                        &identity,
+                        ts_init,
+                        state,
+                        emitter,
+                    );
+                    state.insert_triggered(client_order_id);
+
+                    let triggered = OrderTriggered::new(
+                        emitter.trader_id(),
+                        identity.strategy_id,
+                        identity.instrument_id,
+                        client_order_id,
+                        UUID4::new(),
+                        ts_init,
+                        ts_init,
+                        false,
+                        Some(venue_order_id),
+                        Some(account_id),
+                    );
+
+                    emitter.send_order_event(OrderEventAny::Triggered(triggered));
+                }
+
+                emit_order_updated_if_changed(
+                    order,
+                    instrument,
                     client_order_id,
-                    account_id,
-                    venue_order_id,
                     &identity,
+                    account_id,
                     ts_init,
+                    false,
                     state,
                     emitter,
                 );
-                state.insert_triggered(client_order_id);
-                let triggered = OrderTriggered::new(
-                    emitter.trader_id(),
-                    identity.strategy_id,
-                    identity.instrument_id,
-                    client_order_id,
-                    UUID4::new(),
-                    ts_init,
-                    ts_init,
-                    false,
-                    Some(venue_order_id),
-                    Some(account_id),
-                );
-                emitter.send_order_event(OrderEventAny::Triggered(triggered));
             }
             BybitOrderStatus::Rejected => {
                 dispatch_order_rejected(
@@ -723,72 +753,33 @@ fn dispatch_order_created(
     state: &WsDispatchState,
     emitter: &ExecutionEventEmitter,
 ) {
-    let snapshot = parse_order_snapshot(order, instrument);
+    let first_accept = !state.emitted_accepted.contains(&client_order_id)
+        && !state.filled_orders.contains(&client_order_id)
+        && !state.triggered_orders.contains(&client_order_id);
 
-    if state.emitted_accepted.contains(&client_order_id)
-        || state.filled_orders.contains(&client_order_id)
-        || state.triggered_orders.contains(&client_order_id)
-    {
-        if emit_order_updated_if_changed(
-            order,
-            instrument,
+    if first_accept {
+        ensure_accepted_emitted(
             client_order_id,
-            identity,
             account_id,
-            ts_init,
-            false,
-            state,
-            emitter,
-        ) {
-            return;
-        }
-
-        log::debug!("Skipping duplicate Accepted for {client_order_id}");
-        return;
-    }
-
-    state.insert_accepted(client_order_id);
-
-    // BBO orders resolve their limit price venue-side: emit
-    // OrderUpdated after OrderAccepted when the seed diverges.
-    let venue_differs_from_submitted = snapshot
-        .as_ref()
-        .is_some_and(|s| is_snapshot_updated(s, &client_order_id, state));
-    if let Some(snapshot) = snapshot.as_ref() {
-        state
-            .order_snapshots
-            .insert(client_order_id, snapshot.clone());
-    }
-
-    let venue_order_id = VenueOrderId::new(order.order_id);
-
-    let accepted = OrderAccepted::new(
-        emitter.trader_id(),
-        identity.strategy_id,
-        identity.instrument_id,
-        client_order_id,
-        venue_order_id,
-        account_id,
-        UUID4::new(),
-        ts_init,
-        ts_init,
-        false,
-    );
-    emitter.send_order_event(OrderEventAny::Accepted(accepted));
-
-    if venue_differs_from_submitted {
-        emit_order_updated_if_changed(
-            order,
-            instrument,
-            client_order_id,
+            VenueOrderId::new(order.order_id),
             identity,
-            account_id,
             ts_init,
-            true,
             state,
             emitter,
         );
     }
+
+    emit_order_updated_if_changed(
+        order,
+        instrument,
+        client_order_id,
+        identity,
+        account_id,
+        ts_init,
+        first_accept,
+        state,
+        emitter,
+    );
 }
 
 #[expect(
@@ -2096,23 +2087,18 @@ fn parse_order_snapshot(
         None
     };
 
+    let ts_venue = parse_millis_timestamp(&order.updated_time, "order.updatedTime").ok();
     Some(OrderStateSnapshot {
         quantity,
         price,
         trigger_price,
+        ts_price: price.and(ts_venue),
+        ts_trigger_price: trigger_price.and(ts_venue),
+        ts_venue,
     })
 }
 
-/// Returns whether the incoming snapshot differs from the stored snapshot.
-fn is_snapshot_updated(
-    snapshot: &OrderStateSnapshot,
-    client_order_id: &ClientOrderId,
-    state: &WsDispatchState,
-) -> bool {
-    let Some(previous) = state.order_snapshots.get(client_order_id) else {
-        return false;
-    };
-
+fn is_snapshot_updated(snapshot: &OrderStateSnapshot, previous: &OrderStateSnapshot) -> bool {
     if let (Some(prev_price), Some(new_price)) = (previous.price, snapshot.price)
         && prev_price != new_price
     {
@@ -2140,20 +2126,28 @@ fn emit_order_updated_if_changed(
     identity: &OrderIdentity,
     account_id: AccountId,
     ts_init: UnixNanos,
-    force: bool,
+    first_accept: bool,
     state: &WsDispatchState,
     emitter: &ExecutionEventEmitter,
-) -> bool {
+) {
     if state.quote_market_fills.contains_key(&client_order_id) {
-        return false;
+        return;
     }
 
-    let Some(snapshot) = parse_order_snapshot(order, instrument) else {
-        return false;
+    let Some(mut snapshot) = parse_order_snapshot(order, instrument) else {
+        return;
     };
 
-    if !force && !is_snapshot_updated(&snapshot, &client_order_id, state) {
-        return false;
+    if matches!(
+        identity.order_type,
+        OrderType::StopMarket | OrderType::MarketIfTouched
+    ) {
+        snapshot.price = None;
+        snapshot.ts_price = None;
+    }
+
+    if !record_order_snapshot(&mut snapshot, client_order_id, first_accept, state) {
+        return;
     }
 
     let venue_order_id = VenueOrderId::new(order.order_id);
@@ -2175,9 +2169,51 @@ fn emit_order_updated_if_changed(
         None,
         false,
     );
-    state.order_snapshots.insert(client_order_id, snapshot);
+
     emitter.send_order_event(OrderEventAny::Updated(updated));
-    true
+}
+
+fn record_order_snapshot(
+    snapshot: &mut OrderStateSnapshot,
+    client_order_id: ClientOrderId,
+    first_accept: bool,
+    state: &WsDispatchState,
+) -> bool {
+    let mut previous = match state.order_snapshots.entry(client_order_id) {
+        Entry::Occupied(entry) => entry.into_ref(),
+        Entry::Vacant(entry) => {
+            if first_accept {
+                entry.insert(snapshot.clone());
+            }
+
+            return false;
+        }
+    };
+
+    if snapshot.ts_venue.is_none() && previous.ts_venue.is_some() {
+        return false;
+    }
+
+    if snapshot.ts_venue < previous.ts_venue {
+        snapshot.quantity = previous.quantity;
+    }
+
+    if snapshot.ts_venue < previous.ts_price {
+        snapshot.price = None;
+    }
+
+    if snapshot.ts_venue < previous.ts_trigger_price {
+        snapshot.trigger_price = None;
+    }
+
+    let changed = is_snapshot_updated(snapshot, &previous);
+    previous.quantity = snapshot.quantity;
+    previous.price = snapshot.price.or(previous.price);
+    previous.trigger_price = snapshot.trigger_price.or(previous.trigger_price);
+    previous.ts_price = previous.ts_price.max(snapshot.ts_price);
+    previous.ts_trigger_price = previous.ts_trigger_price.max(snapshot.ts_trigger_price);
+    previous.ts_venue = previous.ts_venue.max(snapshot.ts_venue);
+    changed
 }
 
 pub(crate) fn record_venue_order_id(
@@ -2815,6 +2851,7 @@ mod tests {
                 quantity: Quantity::from("0.500"),
                 price: Some(Price::from("95900.1")),
                 trigger_price: Some(Price::from("95800.2")),
+                ..Default::default()
             },
         );
 
@@ -4710,6 +4747,354 @@ mod tests {
     }
 
     #[rstest]
+    #[case::stale("1700000005000", false)]
+    #[case::equal("1700000005002", true)]
+    #[case::later("1700000005003", true)]
+    #[case::malformed("invalid", false)]
+    fn test_dispatch_amendment_redelivery(#[case] updated_time: &str, #[case] applies: bool) {
+        let mut ctx = DispatchTestContext::new();
+        let mut original = new_order_value();
+        ctx.accept_order(&original);
+
+        let mut amended = original.clone();
+        amended["data"][0]["price"] = serde_json::json!("31000");
+        amended["data"][0]["updatedTime"] = serde_json::json!("1700000005002");
+        ctx.dispatch_value(&amended);
+        assert_eq!(ctx.recv_updated().price, Some(Price::from("31000")));
+
+        original["data"][0]["updatedTime"] = serde_json::json!(updated_time);
+        ctx.dispatch_value(&original);
+
+        let expected = if applies {
+            let price = Price::from("30000");
+            assert_eq!(ctx.recv_updated().price, Some(price));
+            price
+        } else {
+            Price::from("31000")
+        };
+
+        let cid = ClientOrderId::from("client-1");
+        assert_eq!(
+            ctx.state.order_snapshots.get(&cid).unwrap().price,
+            Some(expected)
+        );
+        assert!(ctx.rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::partial("PartiallyFilled")]
+    #[case::previously_accepted("New")]
+    fn test_dispatch_reconciled_order_without_snapshot(#[case] status: &str) {
+        let mut ctx = DispatchTestContext::new();
+        let cid = ClientOrderId::from("client-1");
+        ctx.state.order_identities.insert(cid, default_identity());
+        ctx.state.insert_accepted(cid);
+        let mut value = new_order_value();
+        value["data"][0]["orderStatus"] = serde_json::json!(status);
+        ctx.dispatch_value(&value);
+        value["data"][0]["price"] = serde_json::json!("31000");
+        value["data"][0]["updatedTime"] = serde_json::json!("1700000005002");
+        ctx.dispatch_value(&value);
+
+        assert!(ctx.rx.try_recv().is_err());
+        assert!(!ctx.state.order_snapshots.contains_key(&cid));
+    }
+
+    #[rstest]
+    #[case::same_quantity("0.010")]
+    #[case::amended_quantity("0.020")]
+    fn test_dispatch_partial_snapshot_retains_seeded_prices(#[case] quantity: &str) {
+        let mut ctx = DispatchTestContext::new();
+        let cid = ClientOrderId::from("client-1");
+        ctx.state.order_snapshots.insert(
+            cid,
+            OrderStateSnapshot {
+                quantity: Quantity::from("0.010"),
+                price: Some(Price::from("30000")),
+                trigger_price: Some(Price::from("29000")),
+                ..Default::default()
+            },
+        );
+
+        let mut value = new_order_value();
+        value["data"][0]["orderStatus"] = serde_json::json!("PartiallyFilled");
+        value["data"][0]["qty"] = serde_json::json!(quantity);
+        value["data"][0]["price"] = serde_json::json!("");
+        value["data"][0]["triggerPrice"] = serde_json::json!("");
+        ctx.accept_order(&value);
+
+        if quantity == "0.020" {
+            assert_eq!(ctx.recv_updated().quantity, Quantity::from("0.020"));
+        }
+
+        {
+            let previous = ctx.state.order_snapshots.get(&cid).unwrap();
+            assert_eq!(previous.price, Some(Price::from("30000")));
+            assert_eq!(previous.trigger_price, Some(Price::from("29000")));
+        }
+
+        value["data"][0]["price"] = serde_json::json!("31000");
+        value["data"][0]["updatedTime"] = serde_json::json!("1700000005002");
+        ctx.dispatch_value(&value);
+
+        let update = ctx.recv_updated();
+        assert_eq!(update.price, Some(Price::from("31000")));
+        assert_eq!(update.quantity, Quantity::from(quantity));
+        assert!(ctx.rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::price("price", "triggerPrice", "31000", "29500")]
+    #[case::trigger("triggerPrice", "price", "28500", "30500")]
+    fn test_dispatch_delayed_amendment_after_partial_snapshot(
+        #[case] omitted: &str,
+        #[case] observed: &str,
+        #[case] delayed_price: &str,
+        #[case] latest_price: &str,
+    ) {
+        let mut ctx = DispatchTestContext::new();
+        let mut original = new_order_value();
+        original["data"][0]["triggerPrice"] = serde_json::json!("29000");
+        ctx.accept_order(&original);
+
+        let mut partial = original.clone();
+        partial["data"][0]["orderStatus"] = serde_json::json!("PartiallyFilled");
+        partial["data"][0]["updatedTime"] = serde_json::json!("1700000005002");
+        partial["data"][0]["qty"] = serde_json::json!("0.020");
+        partial["data"][0][omitted] = serde_json::json!("");
+        partial["data"][0][observed] = serde_json::json!(latest_price);
+        ctx.dispatch_value(&partial);
+        assert_eq!(ctx.recv_updated().quantity, Quantity::from("0.020"));
+
+        let mut delayed = original.clone();
+        delayed["data"][0]["updatedTime"] = serde_json::json!("1700000005001");
+        delayed["data"][0][omitted] = serde_json::json!(delayed_price);
+        ctx.dispatch_value(&delayed);
+        let update = ctx.recv_updated();
+
+        ctx.dispatch_value(&original);
+        let cid = ClientOrderId::from("client-1");
+        let stored = ctx.state.order_snapshots.get(&cid).unwrap();
+
+        let (updated_fields, stored_fields) = if omitted == "price" {
+            (
+                (update.price, update.trigger_price),
+                (stored.price, stored.trigger_price),
+            )
+        } else {
+            (
+                (update.trigger_price, update.price),
+                (stored.trigger_price, stored.price),
+            )
+        };
+
+        let delayed = Some(Price::from(delayed_price));
+        assert_eq!(update.quantity, Quantity::from("0.020"));
+        assert_eq!(updated_fields, (delayed, None));
+        assert_eq!(stored.quantity, Quantity::from("0.020"));
+        assert_eq!(stored_fields, (delayed, Some(Price::from(latest_price))));
+        assert!(ctx.rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::unchanged("30000")]
+    #[case::repriced("31000")]
+    fn test_dispatch_triggered_snapshot_orders_amendments(#[case] trigger_limit_price: &str) {
+        let mut ctx = DispatchTestContext::new();
+        let cid = ClientOrderId::from("client-1");
+        ctx.state.order_identities.insert(
+            cid,
+            OrderIdentity {
+                order_type: OrderType::StopLimit,
+                ..default_identity()
+            },
+        );
+
+        let mut value = new_order_value();
+        value["data"][0]["orderStatus"] = serde_json::json!("Untriggered");
+        ctx.accept_order(&value);
+
+        value["data"][0]["orderStatus"] = serde_json::json!("Triggered");
+        value["data"][0]["updatedTime"] = serde_json::json!("1700000005003");
+        value["data"][0]["price"] = serde_json::json!(trigger_limit_price);
+        ctx.dispatch_value(&value);
+        assert!(matches!(
+            ctx.rx.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Triggered(_))
+        ));
+
+        if trigger_limit_price != "30000" {
+            assert_eq!(
+                ctx.recv_updated().price,
+                Some(Price::from(trigger_limit_price))
+            );
+        }
+
+        value["data"][0]["orderStatus"] = serde_json::json!("Untriggered");
+        value["data"][0]["price"] = serde_json::json!("30500");
+        value["data"][0]["updatedTime"] = serde_json::json!("1700000005002");
+        ctx.dispatch_value(&value);
+        assert!(ctx.rx.try_recv().is_err());
+        assert_eq!(
+            ctx.state.order_snapshots.get(&cid).unwrap().price,
+            Some(Price::from(trigger_limit_price))
+        );
+
+        value["data"][0]["orderStatus"] = serde_json::json!("New");
+        value["data"][0]["updatedTime"] = serde_json::json!("1700000005004");
+        ctx.dispatch_value(&value);
+        assert_eq!(ctx.recv_updated().price, Some(Price::from("30500")));
+        assert!(ctx.rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::unchanged("0.010", "30000", false)]
+    #[case::amended("0.020", "30200", true)]
+    fn test_dispatch_market_stop_trigger_orders_amendments(
+        #[case] qty: &str,
+        #[case] trigger: &str,
+        #[case] updated: bool,
+    ) {
+        let mut ctx = DispatchTestContext::new();
+        let cid = ClientOrderId::from("client-1");
+        ctx.state.order_identities.insert(
+            cid,
+            OrderIdentity {
+                order_type: OrderType::StopMarket,
+                ..default_identity()
+            },
+        );
+
+        let mut value = new_order_value();
+        value["data"][0]["orderType"] = serde_json::json!("Market");
+        value["data"][0]["orderStatus"] = serde_json::json!("Untriggered");
+        value["data"][0]["price"] = serde_json::json!("0");
+        value["data"][0]["triggerPrice"] = serde_json::json!("30000");
+        ctx.accept_order(&value);
+
+        value["data"][0]["orderStatus"] = serde_json::json!("Triggered");
+        value["data"][0]["updatedTime"] = serde_json::json!("1700000005003");
+        value["data"][0]["price"] = serde_json::json!("30300");
+        value["data"][0]["qty"] = serde_json::json!(qty);
+        value["data"][0]["triggerPrice"] = serde_json::json!(trigger);
+        ctx.dispatch_value(&value);
+        if updated {
+            let amendment = ctx.recv_updated();
+            assert_eq!(amendment.quantity, Quantity::from(qty));
+            assert_eq!(amendment.trigger_price, Some(Price::from(trigger)));
+            assert_eq!(amendment.price, None);
+        }
+
+        assert!(ctx.rx.try_recv().is_err());
+
+        value["data"][0]["orderStatus"] = serde_json::json!("Untriggered");
+        value["data"][0]["triggerPrice"] = serde_json::json!("31000");
+        value["data"][0]["updatedTime"] = serde_json::json!("1700000005002");
+        ctx.dispatch_value(&value);
+        assert!(ctx.rx.try_recv().is_err());
+        assert_eq!(
+            ctx.state.order_snapshots.get(&cid).unwrap().trigger_price,
+            Some(Price::from(trigger))
+        );
+
+        value["data"][0]["updatedTime"] = serde_json::json!("1700000005004");
+        ctx.dispatch_value(&value);
+        assert_eq!(ctx.recv_updated().trigger_price, Some(Price::from("31000")));
+        assert!(ctx.rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn test_dispatch_trigger_after_partial_fill_applies_current_amendment() {
+        let mut ctx = DispatchTestContext::new();
+        let mut execution: crate::websocket::messages::BybitWsAccountExecutionMsg =
+            serde_json::from_str(&load_test_json("ws_account_execution.json")).unwrap();
+        let fill = &mut execution.data[0];
+        fill.order_qty = "1.000".to_string();
+        fill.leaves_qty = "0.500".to_string();
+        fill.order_type = BybitOrderType::Limit;
+        let cid = ClientOrderId::new(fill.order_link_id);
+        ctx.state.order_identities.insert(
+            cid,
+            OrderIdentity {
+                order_type: OrderType::StopLimit,
+                order_side: OrderSide::Sell,
+                ..default_identity()
+            },
+        );
+
+        let mut value = new_order_value();
+        let data = &mut value["data"][0];
+        data["orderLinkId"] = serde_json::json!(fill.order_link_id);
+        data["orderId"] = serde_json::json!(fill.order_id);
+        data["qty"] = serde_json::json!(fill.order_qty);
+        data["price"] = serde_json::json!(fill.order_price);
+        data["side"] = serde_json::json!("Sell");
+        data["orderStatus"] = serde_json::json!("Untriggered");
+        data["updatedTime"] = serde_json::json!("1746270400350");
+        ctx.accept_order(&value);
+        dispatch_ws_message(
+            &BybitWsMessage::AccountExecution(execution),
+            test_account_id(),
+            &ctx.instruments,
+            ctx.clock,
+            &ctx.state,
+            &ctx.emitter,
+        );
+        assert!(
+            matches!(ctx.rx.try_recv().unwrap(), ExecutionEvent::Order(OrderEventAny::Filled(fill)) if fill.last_qty == Quantity::from("0.500"))
+        );
+
+        value["data"][0]["orderStatus"] = serde_json::json!("Triggered");
+        value["data"][0]["price"] = serde_json::json!("95000");
+        value["data"][0]["updatedTime"] = serde_json::json!("1746270400356");
+        ctx.dispatch_value(&value);
+        assert_eq!(ctx.recv_updated().price, Some(Price::from("95000")));
+        assert!(ctx.rx.try_recv().is_err());
+
+        value["data"][0]["orderStatus"] = serde_json::json!("Untriggered");
+        value["data"][0]["price"] = serde_json::json!("94950");
+        value["data"][0]["updatedTime"] = serde_json::json!("1746270400354");
+        ctx.dispatch_value(&value);
+        assert!(ctx.rx.try_recv().is_err());
+        assert_eq!(
+            ctx.state.order_snapshots.get(&cid).unwrap().price,
+            Some(Price::from("95000"))
+        );
+
+        value["data"][0]["orderStatus"] = serde_json::json!("PartiallyFilled");
+        value["data"][0]["updatedTime"] = serde_json::json!("1746270400357");
+        ctx.dispatch_value(&value);
+        assert_eq!(ctx.recv_updated().price, Some(Price::from("94950")));
+        assert!(ctx.rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn test_dispatch_identical_snapshot_advances_venue_time() {
+        let mut ctx = DispatchTestContext::new();
+        let mut value = new_order_value();
+        ctx.accept_order(&value);
+
+        value["data"][0]["updatedTime"] = serde_json::json!("1700000005002");
+        ctx.dispatch_value(&value);
+        value["data"][0]["updatedTime"] = serde_json::json!("1700000005001");
+        value["data"][0]["price"] = serde_json::json!("31000");
+        value["data"][0]["orderStatus"] = serde_json::json!("Filled");
+        value["data"][0]["cumExecQty"] = serde_json::json!("0.010");
+        ctx.dispatch_value(&value);
+
+        let cid = ClientOrderId::from("client-1");
+        assert_eq!(
+            ctx.state.order_snapshots.get(&cid).unwrap().price,
+            Some(Price::from("30000"))
+        );
+        assert_eq!(
+            *ctx.state.terminal_order_quantities.get(&cid).unwrap(),
+            Quantity::from("0.010")
+        );
+        assert!(ctx.rx.try_recv().is_err());
+    }
+
+    #[rstest]
     fn test_dispatch_accepted_with_seeded_snapshot_emits_updated_for_bbo() {
         let mut ctx = DispatchTestContext::new();
         let value = new_order_value();
@@ -4721,6 +5106,7 @@ mod tests {
                 quantity: Quantity::from("0.010"),
                 price: Some(Price::from("29000.00")),
                 trigger_price: None,
+                ..Default::default()
             },
         );
 
@@ -4751,6 +5137,7 @@ mod tests {
                 quantity: Quantity::from("0.010"),
                 price: Some(Price::from("30000.00")),
                 trigger_price: None,
+                ..Default::default()
             },
         );
 
@@ -5326,6 +5713,7 @@ mod tests {
                 quantity: Quantity::from("0.010"),
                 price: Some(Price::from("29000.00")),
                 trigger_price: None,
+                ..Default::default()
             },
         );
 
@@ -5362,6 +5750,7 @@ mod tests {
                 quantity: Quantity::from("0.010"),
                 price: Some(Price::from("30000.00")),
                 trigger_price: None,
+                ..Default::default()
             },
         );
 
@@ -5425,36 +5814,41 @@ mod tests {
         #[case] new_qty: Quantity,
         #[case] expected: bool,
     ) {
-        let state = WsDispatchState::default();
-        let cid = ClientOrderId::from("test-1");
-        state.order_snapshots.insert(
-            cid,
-            OrderStateSnapshot {
-                quantity: prev_qty,
-                price: prev_price,
-                trigger_price: prev_trigger,
-            },
-        );
+        let previous = OrderStateSnapshot {
+            quantity: prev_qty,
+            price: prev_price,
+            trigger_price: prev_trigger,
+            ..Default::default()
+        };
 
         let new_snapshot = OrderStateSnapshot {
             quantity: new_qty,
             price: new_price,
             trigger_price: new_trigger,
+            ..Default::default()
         };
-        assert_eq!(is_snapshot_updated(&new_snapshot, &cid, &state), expected);
+
+        assert_eq!(is_snapshot_updated(&new_snapshot, &previous), expected);
     }
 
     #[rstest]
-    fn test_is_snapshot_updated_no_previous() {
+    fn test_record_order_snapshot_no_previous() {
         let state = WsDispatchState::default();
         let cid = ClientOrderId::from("test-1");
 
-        let new_snapshot = OrderStateSnapshot {
+        let mut new_snapshot = OrderStateSnapshot {
             quantity: Quantity::from("1.000"),
             price: Some(Price::from("100.00")),
             trigger_price: None,
+            ..Default::default()
         };
-        assert!(!is_snapshot_updated(&new_snapshot, &cid, &state));
+
+        assert!(!record_order_snapshot(
+            &mut new_snapshot,
+            cid,
+            false,
+            &state
+        ));
     }
 
     #[rstest]

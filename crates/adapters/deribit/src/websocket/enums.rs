@@ -85,11 +85,11 @@ impl Display for DeribitUpdateInterval {
     Clone,
     Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -288,11 +288,11 @@ impl DeribitWsChannel {
 #[derive(
     Clone,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -381,7 +381,7 @@ impl DeribitWsMethod {
 
 /// Deribit order book update action types.
 #[derive(
-    Clone, Debug, Display, PartialEq, Eq, Hash, AsRefStr, EnumString, Serialize, Deserialize,
+    Clone, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
@@ -409,7 +409,7 @@ impl From<DeribitBookAction> for BookAction {
 
 /// Deribit order book message type.
 #[derive(
-    Clone, Copy, Debug, Display, PartialEq, Eq, Hash, AsRefStr, EnumString, Serialize, Deserialize,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum DeribitBookMsgType {
@@ -467,7 +467,7 @@ mod tests {
 
 /// Deribit heartbeat types.
 #[derive(
-    Clone, Debug, Display, PartialEq, Eq, Hash, AsRefStr, EnumString, Serialize, Deserialize,
+    Clone, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum DeribitHeartbeatType {

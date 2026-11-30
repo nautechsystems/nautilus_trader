@@ -15,21 +15,27 @@
 
 //! Live execution client implementation for the Deribit adapter.
 
-use std::{future::Future, io, time::Duration};
+use std::{future::Future, io, num::NonZeroU64, rc::Rc, time::Duration};
 
+use ahash::AHashMap;
 use anyhow::Context;
 use async_trait::async_trait;
 use futures_util::{StreamExt, pin_mut};
 use nautilus_common::{
     cache::InstrumentLookupError,
     clients::{ExecutionClient, ExecutionReportTask},
-    live::runner::get_exec_event_sender,
-    messages::execution::{
-        BatchCancelOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
-        GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
-        ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
+    live::{runner::get_exec_event_sender, timer::LiveTimer},
+    messages::{
+        ExecutionReport,
+        execution::{
+            BatchCancelOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
+            GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
+            ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
+        },
     },
     msgbus::{InstrumentSubscription, TypedHandler, switchboard::get_instruments_pattern},
+    runner::try_get_time_event_sender,
+    timer::TimeEventCallback,
 };
 use nautilus_core::{
     DurationNanos, Params, UUID4, UnixNanos,
@@ -44,9 +50,12 @@ use nautilus_model::{
     enums::{AccountType, OmsType, OrderType, PositionSide, TimeInForce},
     events::{OrderDenied, OrderDeniedReason, OrderEventAny},
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, Venue, VenueOrderId},
-    instruments::{Instrument, InstrumentAny},
+    instruments::{CryptoOption, Instrument, InstrumentAny},
     orders::{Order, OrderAny},
-    reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
+    reports::{
+        ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport,
+        mass_status::OptionDelivery,
+    },
     types::{AccountBalance, MarginBalance, Quantity},
 };
 use serde::Serialize;
@@ -82,6 +91,7 @@ pub struct DeribitExecutionClient {
     http_client: DeribitHttpClient,
     ws_client: DeribitWebSocketClient,
     instrument_subscription: Option<InstrumentSubscription>,
+    delivery_timer: Option<LiveTimer>,
     session_tasks: TaskGroup,
     pending_tasks: TaskGroup,
 }
@@ -173,6 +183,7 @@ impl DeribitExecutionClient {
             http_client,
             ws_client,
             instrument_subscription: None,
+            delivery_timer: None,
             session_tasks,
             pending_tasks,
         })
@@ -480,6 +491,74 @@ impl DeribitExecutionClient {
     fn reconciliation_scope(&self) -> ReconciliationScope {
         ReconciliationScope::from_load_ids(self.config.load_ids.as_deref())
     }
+
+    fn start_delivery_timer(&mut self) -> anyhow::Result<()> {
+        let Some(time_sender) = try_get_time_event_sender() else {
+            return Ok(());
+        };
+
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let core = self.core.clone();
+        let scope = self.reconciliation_scope();
+        let clock = self.clock;
+
+        let callback = TimeEventCallback::RustLocal(Rc::new(move |_| {
+            if sender.capacity() == 0 {
+                return;
+            }
+
+            let now = clock.get_time_ns();
+            let mut options = cached_open_options(&core, &scope);
+            options.retain(|option| option.expiration_ns <= now);
+            if !options.is_empty() {
+                let _ = sender.try_send(options);
+            }
+        }));
+
+        let http_client = self.http_client.clone();
+        let emitter = self.emitter.clone();
+        let client_id = self.core.client_id;
+        let account_id = self.core.account_id;
+
+        self.session_tasks.spawn(async move {
+            while let Some(options) = receiver.recv().await {
+                let ts_init = clock.get_time_ns();
+                let deliveries = collect_option_deliveries(&http_client, &options, ts_init).await;
+                if deliveries.is_empty() {
+                    continue;
+                }
+
+                let mut status =
+                    ExecutionMassStatus::new(client_id, account_id, *DERIBIT_VENUE, ts_init, None);
+                status.set_option_deliveries(deliveries);
+                emitter.send_execution_report(ExecutionReport::MassStatus(Box::new(status)));
+            }
+        })?;
+
+        let timer_name = format!("deribit-delivery-{client_id}");
+        let interval =
+            NonZeroU64::new(DurationNanos::from_secs(30).as_u64()).expect("nonzero interval");
+
+        let mut timer = LiveTimer::new(
+            timer_name.as_str().into(),
+            interval,
+            self.clock.get_time_ns(),
+            None,
+            callback,
+            false,
+            Some(time_sender),
+        );
+
+        timer.start();
+        self.delivery_timer = Some(timer);
+        Ok(())
+    }
+
+    fn stop_delivery_timer(&mut self) {
+        if let Some(mut timer) = self.delivery_timer.take() {
+            timer.cancel();
+        }
+    }
 }
 
 impl DeribitExecutionClient {
@@ -564,6 +643,13 @@ impl ExecutionClient for DeribitExecutionClient {
         *DERIBIT_VENUE
     }
 
+    fn provides_bulk_position_coverage(&self, instrument_id: InstrumentId) -> bool {
+        self.core
+            .cache()
+            .instrument(&instrument_id)
+            .is_none_or(|instrument| !is_expired_option(instrument, self.clock.get_time_ns()))
+    }
+
     fn on_instrument(&mut self, instrument: InstrumentAny) {
         Self::apply_instrument(&self.http_client, &self.ws_client, &self.config, instrument);
     }
@@ -611,6 +697,7 @@ impl ExecutionClient for DeribitExecutionClient {
 
     fn stop(&mut self) -> anyhow::Result<()> {
         self.instrument_subscription.take();
+        self.stop_delivery_timer();
 
         if self.core.is_stopped() {
             return Ok(());
@@ -629,6 +716,8 @@ impl ExecutionClient for DeribitExecutionClient {
         {
             return Ok(());
         }
+
+        self.stop_delivery_timer();
 
         if !self.pending_tasks.is_open() {
             self.await_pending_tasks().await?;
@@ -722,6 +811,7 @@ impl ExecutionClient for DeribitExecutionClient {
             // Spawn stream handler to dispatch WebSocket messages to the execution engine
             let stream = self.ws_client.stream()?;
             self.spawn_stream_handler(stream)?;
+            self.start_delivery_timer()?;
 
             Ok::<(), anyhow::Error>(())
         }
@@ -743,6 +833,7 @@ impl ExecutionClient for DeribitExecutionClient {
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
+        self.stop_delivery_timer();
         self.teardown_partial_connect().await?;
         log::info!("Disconnected: client_id={}", self.core.client_id);
         Ok(())
@@ -801,11 +892,25 @@ impl ExecutionClient for DeribitExecutionClient {
         let account_id = self.core.account_id;
         let scope = self.reconciliation_scope();
         let command = cmd.clone();
+        let core = self.core.clone();
+        let clock = self.clock;
+        let instruments = self.http_client.clone();
+        let report_scope = scope.clone();
+        let instrument_id = cmd.instrument_id;
         Some(ExecutionReportTask::new(
             async move {
                 collect_position_status_reports(http_client, account_id, command, scope).await
             },
-            Ok,
+            move |mut reports| {
+                reconcile_option_position_reports(
+                    &instruments,
+                    &cached_open_options(&core, &report_scope),
+                    &mut reports,
+                    clock.get_time_ns(),
+                    instrument_id,
+                );
+                Ok(reports)
+            },
         ))
     }
 
@@ -853,13 +958,22 @@ impl ExecutionClient for DeribitExecutionClient {
         &self,
         cmd: &GeneratePositionStatusReports,
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
-        collect_position_status_reports(
+        let scope = self.reconciliation_scope();
+        let mut reports = collect_position_status_reports(
             self.http_client.clone(),
             self.core.account_id,
             cmd.clone(),
-            self.reconciliation_scope(),
+            scope.clone(),
         )
-        .await
+        .await?;
+        reconcile_option_position_reports(
+            &self.http_client,
+            &cached_open_options(&self.core, &scope),
+            &mut reports,
+            self.clock.get_time_ns(),
+            cmd.instrument_id,
+        );
+        Ok(reports)
     }
 
     async fn generate_mass_status(
@@ -874,6 +988,8 @@ impl ExecutionClient for DeribitExecutionClient {
             .map(|lookback| ts_now.saturating_sub(lookback));
 
         let scope = self.reconciliation_scope();
+        let options = cached_open_options(&self.core, &scope);
+
         let (order_read, fill_read, position_read) = tokio::try_join!(
             self.http_client.request_order_status_reports_in_scope(
                 self.core.account_id,
@@ -902,7 +1018,16 @@ impl ExecutionClient for DeribitExecutionClient {
             || position_read.historical_incomplete();
         let order_reports = order_read.reports;
         let fill_reports = fill_read.reports;
-        let position_reports = position_read.reports;
+        let mut position_reports = position_read.reports;
+
+        let now = self.clock.get_time_ns();
+        reconcile_option_position_reports(
+            &self.http_client,
+            &options,
+            &mut position_reports,
+            now,
+            None,
+        );
 
         log::info!("Received {} OrderStatusReports", order_reports.len());
         log::info!("Received {} FillReports", fill_reports.len());
@@ -925,7 +1050,7 @@ impl ExecutionClient for DeribitExecutionClient {
                 &mut mass_status,
                 &self.http_client,
                 self.core.account_id,
-                ts_now,
+                now,
             );
             mass_status.set_report_window(start, false);
         }
@@ -1659,6 +1784,86 @@ async fn collect_position_status_reports(
         .reports)
 }
 
+fn reconcile_option_position_reports(
+    http_client: &DeribitHttpClient,
+    options: &[CryptoOption],
+    reports: &mut Vec<PositionStatusReport>,
+    now: UnixNanos,
+    instrument_id: Option<InstrumentId>,
+) {
+    reports.retain(|report| {
+        http_client
+            .get_instrument(&report.instrument_id.symbol.inner())
+            .is_none_or(|instrument| !is_expired_option(&instrument, now))
+    });
+
+    for option in options {
+        if instrument_id.is_none_or(|id| id == option.id())
+            && option.expiration_ns > now
+            && !reports
+                .iter()
+                .any(|report| report.instrument_id == option.id())
+        {
+            log::warn!(
+                "Position discrepancy for {}: missing Deribit option position report",
+                option.id()
+            );
+        }
+    }
+}
+
+fn cached_open_options(
+    core: &ExecutionClientCore,
+    scope: &ReconciliationScope,
+) -> Vec<CryptoOption> {
+    let cache = core.cache();
+    let mut options = AHashMap::new();
+
+    for position in cache.positions_open_refs(
+        Some(&DERIBIT_VENUE),
+        None,
+        None,
+        Some(&core.account_id),
+        None,
+    ) {
+        let instrument_id = position.instrument_id;
+        if !scope.includes(instrument_id) {
+            continue;
+        }
+
+        let Some(InstrumentAny::CryptoOption(option)) = cache.instrument(&instrument_id) else {
+            continue;
+        };
+
+        options
+            .entry(instrument_id)
+            .or_insert_with(|| option.clone());
+    }
+
+    let mut options: Vec<_> = options.into_values().collect();
+    options.sort_unstable_by_key(Instrument::id);
+    options
+}
+
+async fn collect_option_deliveries(
+    http_client: &DeribitHttpClient,
+    options: &[CryptoOption],
+    now: UnixNanos,
+) -> Vec<OptionDelivery> {
+    let mut deliveries = Vec::new();
+
+    for option in options.iter().filter(|option| option.expiration_ns <= now) {
+        let instrument_id = option.id();
+        match http_client.request_option_delivery(option).await {
+            Ok(Some(delivery)) => deliveries.push(delivery),
+            Ok(None) => log::warn!("Option delivery evidence unavailable for {instrument_id}"),
+            Err(e) => log::warn!("Failed to collect option delivery for {instrument_id}: {e}"),
+        }
+    }
+
+    deliveries
+}
+
 fn add_flat_reports_without_position(
     mass_status: &mut ExecutionMassStatus,
     http_client: &DeribitHttpClient,
@@ -1669,7 +1874,7 @@ fn add_flat_reports_without_position(
     let mut missing = Vec::new();
 
     for report in mass_status.order_reports().values() {
-        if position_snapshot_covers(http_client, report.instrument_id)
+        if position_snapshot_covers(http_client, report.instrument_id, ts_init)
             && !reported.contains(&report.instrument_id)
             && !missing.contains(&report.instrument_id)
         {
@@ -1682,7 +1887,7 @@ fn add_flat_reports_without_position(
             continue;
         };
 
-        if position_snapshot_covers(http_client, fill.instrument_id)
+        if position_snapshot_covers(http_client, fill.instrument_id, ts_init)
             && !reported.contains(&fill.instrument_id)
             && !missing.contains(&fill.instrument_id)
         {
@@ -1729,10 +1934,21 @@ fn execution_instrument_changed(previous: &InstrumentAny, current: &InstrumentAn
                 || previous.info() != current.info())
 }
 
-fn position_snapshot_covers(http_client: &DeribitHttpClient, instrument_id: InstrumentId) -> bool {
+fn position_snapshot_covers(
+    http_client: &DeribitHttpClient,
+    instrument_id: InstrumentId,
+    now: UnixNanos,
+) -> bool {
     http_client
         .get_instrument(&instrument_id.symbol.inner())
-        .is_some_and(|instrument| !matches!(instrument, InstrumentAny::CurrencyPair(_)))
+        .is_some_and(|instrument| {
+            !matches!(instrument, InstrumentAny::CurrencyPair(_))
+                && !is_expired_option(&instrument, now)
+        })
+}
+
+fn is_expired_option(instrument: &InstrumentAny, now: UnixNanos) -> bool {
+    matches!(instrument, InstrumentAny::CryptoOption(option) if option.expiration_ns <= now)
 }
 
 /// Dispatches a WebSocket message using the event emitter.
@@ -1918,7 +2134,7 @@ mod tests {
         identifiers::{
             ClientOrderId, InstrumentId, OrderListId, StrategyId, TradeId, TraderId, VenueOrderId,
         },
-        instruments::{Instrument, InstrumentAny},
+        instruments::{Instrument, InstrumentAny, stubs::crypto_option_btc_deribit},
         orders::{OrderList, OrderTestBuilder, stubs::TestOrderEventStubs},
         types::{Currency, Money, Price, Quantity},
     };
@@ -1931,6 +2147,78 @@ mod tests {
         http::models::{DeribitInstrument, DeribitJsonRpcResponse},
         websocket::failure::REASON_NOT_STARTED,
     };
+
+    #[rstest]
+    #[case::working(true)]
+    #[case::expired(false)]
+    fn test_option_delivery_retains_unexpired_position_coverage(
+        #[case] keep_option: bool,
+        mut crypto_option_btc_deribit: CryptoOption,
+    ) {
+        let (client, _, cache) = submission_test_rig(TimeInForce::Gtc);
+        let now = client.clock.get_time_ns();
+        let option = &mut crypto_option_btc_deribit;
+
+        option.expiration_ns = if keep_option {
+            UnixNanos::from(u64::MAX)
+        } else {
+            now
+        };
+
+        let spot = routed_spot_instrument();
+        let option_instrument = InstrumentAny::CryptoOption(option.clone());
+        cache
+            .borrow_mut()
+            .add_instrument(option_instrument.clone())
+            .unwrap();
+        let http_client = &client.http_client;
+        http_client.cache_instruments(&[option_instrument, spot.clone()]);
+        let account_id = AccountId::from("DERIBIT-001");
+
+        let report = |id| {
+            PositionStatusReport::new(
+                account_id,
+                id,
+                PositionSide::Long,
+                Quantity::from("0.1"),
+                UnixNanos::from(90),
+                UnixNanos::from(95),
+                None,
+                None,
+                None,
+            )
+        };
+
+        let option_id = option.id();
+        let option_report = report(option_id);
+        let spot_report = report(spot.id());
+        let mut reports = vec![option_report.clone(), spot_report.clone()];
+
+        reconcile_option_position_reports(
+            http_client,
+            &[crypto_option_btc_deribit],
+            &mut reports,
+            now,
+            None,
+        );
+
+        let expected = if keep_option {
+            vec![option_report, spot_report]
+        } else {
+            vec![spot_report]
+        };
+
+        assert_eq!(reports, expected);
+        assert_eq!(
+            client.provides_bulk_position_coverage(option_id),
+            keep_option
+        );
+        assert_eq!(
+            position_snapshot_covers(http_client, option_id, now),
+            keep_option
+        );
+        assert!(!position_snapshot_covers(http_client, spot.id(), now));
+    }
 
     #[rstest]
     #[tokio::test]

@@ -37,7 +37,7 @@ use crate::catalog::types::{
 pub const COVERAGE_SCHEMA_VERSION: u32 = 1;
 
 /// What a coverage segment records in the catalog log.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoverageKind {
     Data,
     Empty,
@@ -45,7 +45,7 @@ pub enum CoverageKind {
 }
 
 /// A data, empty, or deleted segment recorded for a catalog key.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CoverageSegment {
     pub interval: ClosedInterval,
     pub kind: CoverageKind,
@@ -63,7 +63,7 @@ impl CoverageSegment {
 }
 
 /// Effective data and known-empty coverage intervals for one request key.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CoverageIntervals {
     /// Intervals backed by stored data.
     pub data: Vec<ClosedInterval>,
@@ -72,7 +72,7 @@ pub struct CoverageIntervals {
 }
 
 /// Durable coverage row shared by table-backed catalog implementations.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogCoverageRow {
     pub table_path: String,
     pub data_type: CatalogDataType,

@@ -961,7 +961,11 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   require explicit matching identity: REST records without it fail collection, and private notices
   without it are ignored.
 - **Incomplete recovery**: Missing identities, fees, pagination, or conflicting evidence keep
-  recovery incomplete.
+  recovery incomplete. Conflicting order terms remain pending across retries until REST covers
+  them. After cash is initialized, recovery can complete if REST covers the notices received
+  during the pass. If the balance changes between reads, the ending balance must match the cash
+  projected from fills and settlements. During cold startup, new private evidence or differing
+  balances force another pass.
 
 #### Recovered orders
 
@@ -1009,12 +1013,11 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 
 #### Lookback and history
 
-- **Unbounded lookback**: The default can include historical fills without cached order context and
-  fail startup.
+- **Unbounded lookback**: The default can include historical fills without cached context.
+  Startup fails unless mass status can [omit the affected orders](#order-and-fill-reports).
 - **Bounded lookback**: `reconciliation_lookback_mins` limits inactive-order and fill replay while
   retaining every resting order on the configured shard, every order with a fill inside the window,
   and every other order updated inside it.
-- **Context requirement**: Any retained filled order still needs sufficient context.
 - **Position-only history**: Notifications can require coverage of the market's full cumulative
   traded volume, including offsetting fills. Purged orders, restarts without retained history, or
   trades through another client can leave gaps. These gaps keep the client unready and withhold
@@ -1027,21 +1030,34 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   have one balance read per second; each open order also requires event and series fee reads.
 - **Account history**: Each successful recovery publishes `AccountState`, including unchanged
   balances. Set `LiveExecutionEngineConfig.purge_account_events_interval_mins` and
-  `purge_account_events_lookback_mins` to bound in-memory history. Redis and PostgreSQL retain
-  persisted account events for replay.
+  `purge_account_events_lookback_mins` to bound in-memory history. Set `purge_from_database=True`
+  to also purge persisted Redis account events. This flag also applies to closed-order and
+  closed-position purges. PostgreSQL retains the full account history for replay. Check the
+  [Redis cache requirements](../concepts/cache.md#redis) before enabling persisted Redis purges.
 - **Client lifetime**: Private terminal ownership and command identities remain for the execution
   client's lifetime. Purging the shared cache does not prune that state.
 
 ### Order and fill reports
 
 - **Targeted reports**: Order reports require cached order context.
-- **Aggregate omissions**: An external order without command metadata can be omitted only after
-  validating zero filled quantity and no associated fills in complete live and archived history.
-  Nonzero fills, associated fills, or incomplete history fail the aggregate request.
-- **Report completeness**: Bulk reports warn about omissions, and mass status sets
+- **Unfilled orders**: Bulk order reports and mass status can omit an external order without
+  command metadata after confirming zero filled quantity and no associated fills in complete
+  live and archived history. Associated fills or incomplete history fail the request. Each
+  omission requires a live fill lookup and a full ticker-scoped archived fill scan, including
+  history before the requested report window.
+- **Prior-session filled orders**: Bulk order reports require context for filled orders. After
+  private recovery, mass status can omit a terminal order and its fills if its last update
+  precedes the private recovery start and the lookback covers the order's full lifetime.
+  A flat current position record, or a settled record if there is no current position, must be
+  at least as recent as the last fill.
+  Cached or private open positions and other filled order reports for the market block omission.
+  Unapplied fills remain subject to the local settlement checks. Retained reports must keep
+  the private recovery start after the omitted orders, and current positions must cover
+  the timestamps of retained fills for their markets.
+  With a bounded lookback, a market with an open cached position needs a current position report
+  or all retained fills for that market already recorded on their cached orders.
+- **Report completeness**: Bulk reports and mass status warn about omissions. Mass status sets
   `reports_complete=false` while preserving independent cash holds.
-- **Omission cost**: Each omission requires a live fill lookup and a full ticker-scoped archived
-  fill scan, including history before the requested report window.
 - **Deduplication**: Stable fill IDs deduplicate REST, stream, query, and explicit reconnect evidence.
   Position snapshots do not create fills.
 - **Flat reports**: An explicit flat report is required when a tracked market becomes flat; a

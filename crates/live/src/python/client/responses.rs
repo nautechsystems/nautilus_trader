@@ -144,7 +144,7 @@ impl PyTradesResponse {
     from_py_object
 )]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PyInstrumentResponse {
     response: InstrumentResponse,
 }
@@ -241,7 +241,7 @@ impl PyInstrumentResponse {
     from_py_object
 )]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PyInstrumentsResponse {
     response: InstrumentsResponse,
 }
@@ -346,7 +346,7 @@ impl PyInstrumentsResponse {
     from_py_object
 )]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PyCustomDataResponse {
     response: CustomDataResponse,
 }
@@ -454,7 +454,7 @@ impl PyCustomDataResponse {
     from_py_object
 )]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PyOptionChainReferencePriceResponse {
     response: OptionChainReferencePriceResponse,
 }

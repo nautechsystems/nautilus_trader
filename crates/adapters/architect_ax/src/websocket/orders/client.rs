@@ -73,7 +73,7 @@ use crate::{
 pub type AxOrdersWsResult<T> = Result<T, AxOrdersWsClientError>;
 
 /// Shared caches for order state tracking between the client and consumers.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct OrdersCaches {
     /// Maps client order IDs to order metadata.
     pub orders_metadata: Arc<DashMap<ClientOrderId, OrderMetadata>>,
@@ -106,7 +106,7 @@ impl Default for OrdersCaches {
 }
 
 /// Error type for the Ax orders WebSocket client.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum AxOrdersWsClientError {
     /// Transport/connection error.
     Transport(String),

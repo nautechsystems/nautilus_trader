@@ -74,13 +74,13 @@ pub(crate) const INPUTS: [CanonicalInput; 2] = [CanonicalInput::Legacy, Canonica
 
 // Legacy submits one interleaved `Vec<Data>` through `add_data`; Typed submits a quote batch and a
 // bar batch through `add_data_batch`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CanonicalInput {
     Legacy,
     Typed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CanonicalScenario {
     Replay,
     ScheduledMarketOrders,
@@ -196,14 +196,14 @@ impl CanonicalScenario {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct CanonicalFixture {
     data: CanonicalData,
     bar_type: BarType,
     timestamps: Vec<UnixNanos>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 enum CanonicalData {
     Legacy(Vec<Data>),
     Typed {
@@ -343,7 +343,7 @@ fn parse_volume(value: &str, precision: u8, row: usize) -> anyhow::Result<Quanti
         .with_context(|| format!("failed to normalize canonical volume '{value}' at row {row}"))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct CanonicalFingerprint {
     data_events: usize,
     execution_events: usize,
@@ -402,7 +402,7 @@ impl CanonicalFingerprint {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct CanonicalReference {
     high_precision: bool,
     fingerprint: CanonicalFingerprint,

@@ -240,7 +240,7 @@ const DEFAULT_FUNDING_RATES_LIMIT: usize = 7 * 24;
 ///
 /// This client handles HTTP infrastructure, request signing, and raw API calls
 /// that closely match Hyperliquid endpoint specifications.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.hyperliquid", from_py_object)
@@ -985,7 +985,7 @@ impl HyperliquidRawHttpClient {
 /// This domain client wraps [`HyperliquidRawHttpClient`] and provides methods that work
 /// with Nautilus domain types. It maintains an instrument cache and handles conversions
 /// between Hyperliquid API responses and Nautilus domain models.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.hyperliquid", from_py_object)
@@ -1846,6 +1846,11 @@ impl HyperliquidHttpClient {
             .collect();
         let instruments = self.convert_defs(defs);
 
+        // The standard perp fallback can supply instruments without full product coverage
+        if instruments.is_empty() && loaded.is_empty() {
+            return Err(Error::exchange("no usable metadata"));
+        }
+
         // Defs that fail conversion yield no instrument, so they get no status
         let statuses = instruments
             .iter()
@@ -2264,10 +2269,16 @@ impl HyperliquidHttpClient {
 
         // Submit cancellation
         let response = self.inner.post_action_exec(&action).await?;
-
-        // Check response - only check for error status
         match response {
-            ref r @ HyperliquidExchangeResponse::Status { .. } if r.is_ok() => Ok(()),
+            ref r @ HyperliquidExchangeResponse::Status { .. } if r.is_ok() => {
+                if let Some(reason) = extract_inner_error(r) {
+                    Err(Error::bad_request(format!(
+                        "Cancel order rejected: {reason}"
+                    )))
+                } else {
+                    Ok(())
+                }
+            }
             HyperliquidExchangeResponse::Status {
                 status,
                 response: error_data,
@@ -5143,7 +5154,7 @@ mod tests {
         assert_eq!(count.load(Ordering::Relaxed), 1);
     }
 
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum RetryFailure {
         Transport,
         Timeout,

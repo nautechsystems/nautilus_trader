@@ -3305,7 +3305,7 @@ pub(crate) fn emit_send_failed_cancel(
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct AlgoCancelContext {
     pub causation_id: Option<UUID4>,
     pub client_order_id: ClientOrderId,

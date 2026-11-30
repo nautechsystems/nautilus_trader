@@ -25,7 +25,7 @@ use nautilus_common::{
         data::{RequestBookSnapshot, SubscribeQuotes, UnsubscribeQuotes},
     },
 };
-use nautilus_core::{UUID4, UnixNanos, string::secret::SecretString};
+use nautilus_core::{UUID4, UnixNanos, consts::NAUTILUS_USER_AGENT, string::secret::SecretString};
 use nautilus_finfeed::{
     common::symbol::to_instrument_id,
     config::FinFeedDataClientConfig,
@@ -514,6 +514,7 @@ async fn public_metadata_retries_share_pacing_without_spending_finfeed_allowance
     assert!(requests[2].starts_with("GET /v1/events/TEST-KALSHI HTTP/1.1"));
 
     for request in requests {
+        assert!(request.contains(&format!("\r\nuser-agent: {NAUTILUS_USER_AGENT}\r\n")));
         assert!(!request.to_lowercase().contains("authorization:"));
         assert!(!request.to_lowercase().contains("x-referrer:"));
     }

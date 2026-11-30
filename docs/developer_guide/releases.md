@@ -10,6 +10,10 @@ NautilusTrader uses a three-branch model:
 - **`nightly`**: pre-release testing. Publishes all supported pre-release wheels and CLI binaries.
 - **`master`**: stable releases. Triggers the full release pipeline.
 
+The `nightly` macOS ARM64 wheel jobs set `CARGO_PROFILE_RELEASE_LTO=thin` on
+`macos-latest` to reduce build time. The stable macOS ARM64 wheel jobs use
+`depot-macos-26` and the workspace release profile's fat LTO.
+
 When a release commit merges to `master`, the pipeline automatically:
 
 - Tags the version from `python/pyproject.toml`.
@@ -245,12 +249,17 @@ Enable Trusted Publishing Only for crates after their trusted publisher is confi
 have never been published still need an initial manual publish before crates.io allows the trusted
 publisher configuration.
 
-Do not use `cargo publish --workspace` for CI releases. The release job runs
-`scripts/ci/publish-cargo-crates.sh`, which:
+The release job runs `scripts/ci/publish-cargo-crates.sh` with an explicit list of publishable crates.
+For a new release, it passes all missing versions to a single `cargo publish` invocation. Cargo
+packages the selected workspace dependencies together before their new versions enter crates.io,
+where the three-day cooldown would reject them during separate publish invocations. Preflight
+rehearses the same package selection and checks a consumer built from the packaged crates.
 
-- Publishes crates one at a time in dependency order.
-- Skips versions already present on crates.io.
-- Waits for each new version to appear in the crates.io API and sparse index before publishing dependents.
+The script skips versions already present on crates.io and verifies that every planned version appears
+in the crates.io API and sparse index. After a failed batch, it checks the pending versions again and
+retries those still missing. Confirmed versions stay out of later attempts in the same run. If a remaining
+crate depends on a version uploaded by an earlier attempt, Cargo can reject that dependency while it is
+inside the cooldown. Resume after the dependency clears the cooldown.
 
 The script fails before uploading if a publishable crate depends on a local `publish = false` crate
 absent from crates.io. Optional local dependencies also block publication because a public feature

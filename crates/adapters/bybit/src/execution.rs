@@ -25,7 +25,11 @@ use std::{
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use async_trait::async_trait;
-use futures_util::{StreamExt, pin_mut};
+use futures_util::{
+    StreamExt,
+    future::{join_all, try_join_all},
+    pin_mut,
+};
 use nautilus_common::{
     clients::{ExecutionClient, ExecutionReportTask},
     live::runner::get_exec_event_sender,
@@ -38,7 +42,7 @@ use nautilus_common::{
     msgbus::{InstrumentSubscription, TypedHandler, switchboard::get_instruments_pattern},
 };
 use nautilus_core::{
-    AtomicMap, DurationNanos, Params, UUID4, UnixNanos,
+    DurationNanos, Params, UUID4, UnixNanos,
     datetime::{NANOSECONDS_IN_MILLISECOND, unix_nanos_to_iso8601},
     env::get_or_env_var,
     string::secret::SecretString,
@@ -101,15 +105,17 @@ use crate::{
     websocket::{
         client::BybitWebSocketClient,
         dispatch::{
-            OrderIdentity, OrderStateSnapshot, PendingOperation, WsDispatchState,
-            cache_execution_fee_rates, cleanup_terminal, cleanup_terminal_when_ready,
-            dispatch_quote_market_rest_report, dispatch_ws_message, drain_pending_fast_executions,
-            flush_pending_fast_executions, has_pending_fast_execution,
-            quote_market_executions_cover, quote_market_fill_matches, record_venue_order_id,
+            OrderIdentity, PendingOperation, WsDispatchState, cache_execution_fee_rates,
+            cleanup_terminal, cleanup_terminal_when_ready, dispatch_quote_market_rest_report,
+            dispatch_ws_message, drain_pending_fast_executions, flush_pending_fast_executions,
+            has_pending_fast_execution, quote_market_executions_cover, quote_market_fill_matches,
+            record_venue_order_id,
         },
         messages::{BybitWsAmendOrderParams, BybitWsCancelOrderParams, BybitWsPlaceOrderParams},
     },
 };
+
+const MAKER_FEE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Live execution client for Bybit.
 #[derive(Debug)]
@@ -242,87 +248,98 @@ impl BybitExecutionClient {
         }
     }
 
-    async fn refresh_execution_fee_rates(
-        http_client: BybitHttpClient,
+    async fn initialize_instruments(
+        &self,
         product_types: Vec<BybitProductType>,
-        instruments: Arc<AtomicMap<Ustr, InstrumentAny>>,
-        state: Arc<WsDispatchState>,
     ) -> anyhow::Result<()> {
-        for product_type in product_types {
-            match http_client
-                .request_fee_rates(product_type, None, None)
+        for product_type in &product_types {
+            let instruments = self
+                .http_client
+                .request_instruments(*product_type, None, None)
                 .await
-            {
-                Ok(fee_rates) => {
-                    state.fee_rates.retain(|instrument_id, _| {
-                        BybitProductType::from_suffix(instrument_id.symbol.as_str())
-                            != Some(product_type)
-                    });
+                .with_context(|| {
+                    format!("failed to request Bybit instruments for {product_type:?}")
+                })?;
 
-                    let cached = cache_execution_fee_rates(
-                        &state,
-                        &instruments.load(),
-                        product_type,
-                        fee_rates,
-                    );
-                    log::debug!("Cached {cached} {product_type:?} execution fee rates");
-                }
-                Err(e) => {
-                    let has_previous_rates = state.fee_rates.iter().any(|entry| {
-                        BybitProductType::from_suffix(entry.key().symbol.as_str())
-                            == Some(product_type)
-                    });
+            if instruments.is_empty() {
+                log::warn!("No instruments returned for {product_type:?}");
+                continue;
+            }
 
-                    anyhow::ensure!(
-                        has_previous_rates,
-                        "failed to request {product_type:?} execution fee rates: {e}"
-                    );
-                    log::warn!(
-                        "Failed to refresh {product_type:?} execution fee rates, retaining previous rates: {e}"
-                    );
+            log::debug!("Loaded {} {product_type:?} instruments", instruments.len());
+        }
+
+        self.refresh_execution_fee_rates(&product_types).await
+    }
+
+    async fn refresh_execution_fee_rates(
+        &self,
+        product_types: &[BybitProductType],
+    ) -> anyhow::Result<()> {
+        if self.dispatch_state.fast_execution {
+            try_join_all(
+                product_types
+                    .iter()
+                    .map(|&category| self.refresh_fast_execution_fee_rates(category)),
+            )
+            .await?;
+            return Ok(());
+        }
+
+        let mut requests = join_all(product_types.iter().map(|&category| {
+            let request = self.http_client.initialize_fee_rates(category);
+            async move {
+                if let Err(e) = request.await {
+                    log::warn!("Failed to refresh {category:?} execution fee rates: {e}");
                 }
             }
+        }));
+
+        if tokio::time::timeout(MAKER_FEE_LOOKUP_TIMEOUT, &mut requests)
+            .await
+            .is_err()
+        {
+            log::warn!("Maker fee lookup still pending at startup, using cached rates");
+
+            self.session_tasks.spawn(async move {
+                requests.await;
+            })?;
         }
 
         Ok(())
     }
 
-    async fn initialize_instruments(
+    async fn refresh_fast_execution_fee_rates(
         &self,
-        product_types: Vec<BybitProductType>,
+        category: BybitProductType,
     ) -> anyhow::Result<()> {
-        if !self.core.instruments_initialized() {
-            for product_type in &product_types {
-                let instruments = self
-                    .http_client
-                    .request_instruments(*product_type, None, None)
-                    .await
-                    .with_context(|| {
-                        format!("failed to request Bybit instruments for {product_type:?}")
-                    })?;
-
-                if instruments.is_empty() {
-                    log::warn!("No instruments returned for {product_type:?}");
-                    continue;
-                }
-
-                log::debug!("Loaded {} {product_type:?} instruments", instruments.len());
+        let fees = match self.http_client.initialize_fee_rates(category).await {
+            Ok(fees) => fees,
+            Err(e) => {
+                anyhow::ensure!(
+                    self.dispatch_state.fee_rates.iter().any(|entry| {
+                        BybitProductType::from_suffix(entry.key().symbol.as_str()) == Some(category)
+                    }),
+                    "failed to request {category:?} execution fee rates: {e}"
+                );
+                log::warn!(
+                    "Failed to refresh {category:?} execution fee rates, retaining previous rates: {e}"
+                );
+                return Ok(());
             }
+        };
 
-            self.core.set_instruments_initialized();
-        }
+        self.dispatch_state
+            .fee_rates
+            .retain(|id, _| BybitProductType::from_suffix(id.symbol.as_str()) != Some(category));
 
-        // Fast fills need these rates, so load them before the private stream connects
-        if self.config.use_ws_execution_fast {
-            Self::refresh_execution_fee_rates(
-                self.http_client.clone(),
-                product_types,
-                Arc::clone(&self.http_client.instruments_cache),
-                Arc::clone(&self.dispatch_state),
-            )
-            .await?;
-        }
-
+        let cached = cache_execution_fee_rates(
+            &self.dispatch_state,
+            &self.http_client.instruments_cache.load(),
+            category,
+            fees,
+        );
+        log::debug!("Cached {cached} {category:?} execution fee rates");
         Ok(())
     }
 
@@ -1440,40 +1457,6 @@ impl ExecutionClient for BybitExecutionClient {
         self.emitter.set_sender(sender);
         self.core.set_started();
 
-        let http_client = self.http_client.clone();
-        let product_types = self.config.product_types.clone();
-
-        self.session_tasks.spawn(async move {
-            let mut count = 0;
-
-            for product_type in product_types {
-                match http_client
-                    .request_instruments(product_type, None, None)
-                    .await
-                {
-                    Ok(instruments) => {
-                        if instruments.is_empty() {
-                            log::warn!("No instruments returned for {product_type:?}");
-                            continue;
-                        }
-
-                        count += instruments.len();
-                    }
-                    Err(e) => {
-                        log::error!("Failed to request instruments for {product_type:?}: {e}");
-                    }
-                }
-            }
-
-            if count == 0 {
-                log::warn!(
-                    "Instrument bootstrap yielded no instruments; WebSocket submissions may fail"
-                );
-            } else {
-                log::debug!("Instruments initialized: count={count}");
-            }
-        })?;
-
         log::info!(
             "Started: client_id={}, account_id={}, account_type={:?}, product_types={:?}, environment={:?}, proxy_url={:?}",
             self.core.client_id,
@@ -1489,9 +1472,7 @@ impl ExecutionClient for BybitExecutionClient {
     fn stop(&mut self) -> anyhow::Result<()> {
         self.instrument_subscription.take();
 
-        if self.core.is_stopped() {
-            return Ok(());
-        }
+        let was_active = self.core.is_started() || self.core.is_connected();
 
         self.core.set_stopped();
         self.core.set_disconnected();
@@ -1501,8 +1482,20 @@ impl ExecutionClient for BybitExecutionClient {
         self.http_client.cancel_all_requests();
         self.ws_private.begin_shutdown();
         self.ws_trade.begin_shutdown();
-        log::info!("Stopped: client_id={}", self.core.client_id);
+
+        if was_active {
+            log::info!("Stopped: client_id={}", self.core.client_id);
+        }
+
         Ok(())
+    }
+
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.stop()
+    }
+
+    fn dispose(&mut self) -> anyhow::Result<()> {
+        self.stop()
     }
 
     fn generate_order_status_report_task(
@@ -1988,14 +1981,7 @@ impl ExecutionClient for BybitExecutionClient {
             .track_quote_market_order(&order, product_type);
 
         // Seed for BBO reconciliation: venue may replace the submitted price
-        self.dispatch_state.order_snapshots.insert(
-            client_order_id,
-            OrderStateSnapshot {
-                quantity: order.quantity(),
-                price: order.price(),
-                trigger_price: order.trigger_price(),
-            },
-        );
+        self.dispatch_state.seed_order_snapshot(&order);
 
         let smp_type = self.resolve_smp_type(tp_sl.smp_type);
 
@@ -2257,14 +2243,7 @@ impl ExecutionClient for BybitExecutionClient {
 
             self.dispatch_state
                 .track_quote_market_order(order, product_type);
-            self.dispatch_state.order_snapshots.insert(
-                order.client_order_id(),
-                OrderStateSnapshot {
-                    quantity: order.quantity(),
-                    price: order.price(),
-                    trigger_price: order.trigger_price(),
-                },
-            );
+            self.dispatch_state.seed_order_snapshot(order);
         }
 
         let emitter = self.emitter.clone();
@@ -2406,21 +2385,17 @@ impl ExecutionClient for BybitExecutionClient {
         let dispatch_state = Arc::clone(&self.dispatch_state);
 
         self.spawn_task("submit_order_list", async move {
-            let req_ids = BybitWebSocketClient::batch_request_ids(product_type, order_params.len());
-            for (req_id, chunk_cids) in req_ids.iter().zip(
-                client_order_ids
-                    .chunks(batch_send_limit(product_type))
-                    .map(|chunk| chunk.to_vec()),
-            ) {
-                let chunk_voids = vec![None; chunk_cids.len()];
-                dispatch_state.pending_requests.insert(
-                    req_id.clone(),
-                    (chunk_cids, chunk_voids, PendingOperation::Place, Vec::new()),
-                );
-            }
-
+            let mut req_ids = Vec::new();
             if let Err(e) = ws_trade
-                .batch_place_orders_with_ids(order_params, req_ids.clone())
+                .batch_place_orders_tracked(order_params, |req_id, range| {
+                    let ids = client_order_ids[range].to_vec();
+                    let venue_ids = vec![None; ids.len()];
+                    req_ids.push(req_id.to_owned());
+                    dispatch_state.pending_requests.insert(
+                        req_id.to_owned(),
+                        (ids, venue_ids, PendingOperation::Place, Vec::new()),
+                    );
+                })
                 .await
             {
                 for req_id in req_ids {
@@ -4823,20 +4798,11 @@ mod tests {
         )
         .unwrap();
         let instrument_id = instrument.id();
-        let instruments = Arc::new(AtomicMap::new());
-        instruments.store(AHashMap::from_iter([(
-            instrument_id.symbol.inner(),
-            instrument,
-        )]));
-
-        let refresh = || {
-            BybitExecutionClient::refresh_execution_fee_rates(
-                client.http_client.clone(),
-                vec![BybitProductType::Linear],
-                Arc::clone(&instruments),
-                Arc::clone(&client.dispatch_state),
-            )
-        };
+        client.http_client.cache_instrument(instrument);
+        Arc::get_mut(&mut client.dispatch_state)
+            .unwrap()
+            .fast_execution = true;
+        let refresh = || client.refresh_execution_fee_rates(&[BybitProductType::Linear]);
 
         failing.store(true, Ordering::Relaxed);
         let error = refresh().await.unwrap_err();

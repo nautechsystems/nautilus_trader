@@ -98,7 +98,9 @@ use crate::{
     config::{KalshiDataClientConfig, KalshiExecutionClientConfig},
     http::{
         client::KalshiHttpClient,
-        models::{Fill, HistoricalCutoff, Order as VenueOrder, OrderStatus as VenueOrderStatus},
+        models::{
+            Field, Fill, MarketPosition, Order as VenueOrder, OrderStatus as VenueOrderStatus,
+        },
         query::FillsQuery,
     },
     websocket::{
@@ -339,7 +341,7 @@ impl KalshiExecutionClient {
         value: &VenueOrder,
         ts_init: UnixNanos,
         max_pages: u32,
-        cutoff: Option<&HistoricalCutoff>,
+        snapshot: Option<&KalshiExecutionSnapshot>,
     ) -> anyhow::Result<Option<OrderStatusReport>> {
         let recovered = self
             .private
@@ -374,6 +376,17 @@ impl KalshiExecutionClient {
             && self.core.cache().client_order_id(&venue_order_id).is_none();
 
         if missing_context && !value.fill_count_fp.0.is_zero() {
+            if snapshot.is_some()
+                && recovered.is_none()
+                && matches!(
+                    value.status,
+                    VenueOrderStatus::Executed | VenueOrderStatus::Canceled
+                )
+                && value.remaining_count_fp.0.is_zero()
+            {
+                return Ok(None);
+            }
+
             let e = RecoveryContextError::Order;
             log::error!("Kalshi order recovery failed: {e}");
             return Err(e.into());
@@ -387,8 +400,8 @@ impl KalshiExecutionClient {
             "order command metadata or canceled total is not authoritative"
         );
 
-        let cutoff = match cutoff {
-            Some(cutoff) => cutoff.clone(),
+        let cutoff = match snapshot {
+            Some(snapshot) => snapshot.cutoff.clone(),
             None => self.http.get_historical_cutoff().await?,
         };
 
@@ -406,6 +419,66 @@ impl KalshiExecutionClient {
             "external order recovery lacks command metadata for collected fills"
         );
         Ok(None)
+    }
+
+    fn historical_position_closed_at(
+        &self,
+        private: &PrivateState,
+        order: &VenueOrder,
+        snapshot: &KalshiExecutionSnapshot,
+        recovery_start: UnixNanos,
+    ) -> anyhow::Result<Option<UnixNanos>> {
+        let updated = timestamp(&order.last_update_time)?;
+        let created = timestamp(&order.created_time)?;
+
+        if snapshot.lookback_start.is_some_and(|start| created < start) {
+            return Ok(None);
+        }
+
+        let instrument_id = parse_instrument_id(&order.ticker)?;
+
+        if private.epoch.is_none()
+            || updated >= recovery_start.min(private.start)
+            || private.source_order(order)?.is_some()
+            || private
+                .positions
+                .get(&instrument_id)
+                .is_some_and(|qty| !qty.is_zero())
+        {
+            return Ok(None);
+        }
+
+        let cache = self.core.cache();
+        let client_id = self
+            .client_order_id(order)?
+            .unwrap_or_else(|| ClientOrderId::from(order.order_id.as_str()));
+
+        if cache.order_ref(&client_id).is_some()
+            || cache.venue_order_id(&client_id).is_some()
+            || !cache
+                .position_open_ids_view(
+                    None,
+                    Some(&instrument_id),
+                    None,
+                    Some(&self.core.account_id),
+                )
+                .is_empty()
+        {
+            return Ok(None);
+        }
+
+        let position = match position_by_ticker(&snapshot.positions, &order.ticker) {
+            Some(position) if position.position_fp.0.is_zero() => Some(position),
+            Some(_) => return Ok(None),
+            None => position_by_ticker(&snapshot.positions_settled, &order.ticker),
+        };
+
+        let Some(position) = position else {
+            return Ok(None);
+        };
+
+        let observed = timestamp(&Field::Value(position.last_updated_ts))?;
+        Ok((observed <= snapshot.ts_init).then_some(observed))
     }
 
     async fn fill_report(
@@ -436,13 +509,23 @@ impl KalshiExecutionClient {
         &self,
         orders: &[OrderStatusReport],
         fills: &[FillReport],
+        historical: Option<(&KalshiExecutionSnapshot, UnixNanos, &HashSet<VenueOrderId>)>,
     ) -> anyhow::Result<()> {
-        let result = self
+        let mut private = self
             .private
             .lock()
-            .expect("private state lock is not poisoned")
-            .admit_reports(&self.core.cache(), orders, fills);
+            .expect("private state lock is not poisoned");
 
+        let omissions = historical
+            .map(|(snapshot, start, omitted)| {
+                self.validate_historical_omissions(
+                    &private, snapshot, start, orders, fills, omitted,
+                )
+                .map(|through| (omitted, through))
+            })
+            .transpose()?;
+
+        let result = private.admit_reports(&self.core.cache(), orders, fills, omissions);
         if result.is_err() {
             self.ready.store(false, Ordering::Release);
         }
@@ -1251,7 +1334,7 @@ impl ExecutionClient for KalshiExecutionClient {
             .order_report(value, ts_init)
             .await?
             .context("order command metadata or canceled total is not authoritative")?;
-        self.admit_reports(std::slice::from_ref(&report), &[])?;
+        self.admit_reports(std::slice::from_ref(&report), &[], None)?;
         Ok(Some(report))
     }
 
@@ -1306,7 +1389,7 @@ impl ExecutionClient for KalshiExecutionClient {
         }
 
         reports.sort_by_key(|report| report.venue_order_id);
-        self.admit_reports(&reports, &[])?;
+        self.admit_reports(&reports, &[], None)?;
         Ok(reports)
     }
 
@@ -1369,7 +1452,7 @@ impl ExecutionClient for KalshiExecutionClient {
         });
 
         validate_fill_coverage(selected_orders, &reports, cmd.start, cmd.end)?;
-        self.admit_reports(&[], &reports)?;
+        self.admit_reports(&[], &reports, None)?;
         Ok(reports)
     }
 
@@ -1417,6 +1500,11 @@ impl ExecutionClient for KalshiExecutionClient {
         lookback_mins: Option<u64>,
     ) -> anyhow::Result<Option<ExecutionMassStatus>> {
         let requested_at = self.clock.get_time_ns();
+        let recovery_start = self
+            .private
+            .lock()
+            .expect("private state lock is not poisoned")
+            .start;
         let start = lookback_mins
             .map(DurationNanos::try_from_mins)
             .transpose()?
@@ -1432,6 +1520,7 @@ impl ExecutionClient for KalshiExecutionClient {
         .await?;
         let mut orders = Vec::new();
         let mut omitted = 0;
+        let mut omitted_history = HashSet::new();
 
         for value in &snapshot.orders {
             anyhow::ensure!(
@@ -1440,10 +1529,13 @@ impl ExecutionClient for KalshiExecutionClient {
             );
 
             match self
-                .order_report_aggregate(value, snapshot.ts_init, max_pages, Some(&snapshot.cutoff))
+                .order_report_aggregate(value, snapshot.ts_init, max_pages, Some(&snapshot))
                 .await?
             {
                 Some(report) => orders.push(report),
+                None if !value.fill_count_fp.0.is_zero() => {
+                    omitted_history.insert(VenueOrderId::new_checked(&value.order_id)?);
+                }
                 None => omitted += 1,
             }
         }
@@ -1491,7 +1583,14 @@ impl ExecutionClient for KalshiExecutionClient {
             None,
         );
 
-        self.admit_reports(&orders, &fills)?;
+        let historical =
+            (!omitted_history.is_empty()).then_some((&snapshot, recovery_start, &omitted_history));
+        self.admit_reports(&orders, &fills, historical)
+            .inspect_err(|e| {
+                if e.is::<RecoveryContextError>() {
+                    log::error!("Kalshi order recovery failed: {e}");
+                }
+            })?;
 
         if omitted > 0 {
             log::warn!(
@@ -1499,12 +1598,131 @@ impl ExecutionClient for KalshiExecutionClient {
             );
         }
 
-        mass.set_report_window(start, omitted == 0);
+        if !omitted_history.is_empty() {
+            fills.retain(|fill| !omitted_history.contains(&fill.venue_order_id));
+            log::warn!(
+                "Kalshi mass status omits {} prior-session filled order(s) and their fills, command metadata unavailable",
+                omitted_history.len()
+            );
+        }
+
+        mass.set_report_window(start, omitted == 0 && omitted_history.is_empty());
         mass.add_order_reports(orders);
         mass.add_fill_reports(fills);
         mass.add_position_reports(positions);
         Ok(Some(mass))
     }
+}
+
+impl KalshiExecutionClient {
+    fn validate_historical_omissions(
+        &self,
+        private: &PrivateState,
+        snapshot: &KalshiExecutionSnapshot,
+        recovery_start: UnixNanos,
+        orders: &[OrderStatusReport],
+        fills: &[FillReport],
+        omitted: &HashSet<VenueOrderId>,
+    ) -> anyhow::Result<UnixNanos> {
+        let mut windows = HashMap::new();
+        let mut tickers = HashSet::new();
+        let mut through = UnixNanos::default();
+
+        for order in &snapshot.orders {
+            let id = VenueOrderId::new_checked(&order.order_id)?;
+            if !omitted.contains(&id) {
+                continue;
+            }
+
+            let closed_at = self
+                .historical_position_closed_at(private, order, snapshot, recovery_start)?
+                .ok_or(RecoveryContextError::Order)?;
+            let updated = timestamp(&order.last_update_time)?;
+
+            through = through.max(updated);
+            tickers.insert(order.ticker.as_str());
+            windows.insert(id, (timestamp(&order.created_time)?..=updated, closed_at));
+        }
+
+        anyhow::ensure!(
+            orders.iter().all(|order| order.filled_qty.is_zero()
+                || !tickers.contains(order.instrument_id.symbol.as_str())),
+            "cannot omit Kalshi history for a market with other filled order reports"
+        );
+
+        for fill in fills {
+            if let Some((window, closed_at)) = windows.get(&fill.venue_order_id) {
+                anyhow::ensure!(
+                    window.contains(&fill.ts_event),
+                    "historical fill timestamp outside the order lifetime"
+                );
+                anyhow::ensure!(fill.ts_event <= *closed_at, RecoveryContextError::Order);
+            }
+        }
+
+        self.check_historical_omission_coverage(snapshot, fills, omitted)?;
+        Ok(through)
+    }
+
+    fn check_historical_omission_coverage(
+        &self,
+        snapshot: &KalshiExecutionSnapshot,
+        fills: &[FillReport],
+        omitted: &HashSet<VenueOrderId>,
+    ) -> anyhow::Result<()> {
+        let cache = self.core.cache();
+
+        for fill in fills
+            .iter()
+            .filter(|fill| !omitted.contains(&fill.venue_order_id))
+        {
+            if let Some(position) =
+                position_by_ticker(&snapshot.positions, fill.instrument_id.symbol.as_str())
+            {
+                anyhow::ensure!(
+                    timestamp(&Field::Value(position.last_updated_ts))? >= fill.ts_event,
+                    "retained fill is newer than its position report"
+                );
+                continue;
+            }
+
+            // Incomplete bounded reports cannot apply closing fills without position coverage
+            if snapshot.lookback_start.is_none() {
+                continue;
+            }
+
+            let has_open_position = !cache
+                .position_open_ids_view(
+                    None,
+                    Some(&fill.instrument_id),
+                    None,
+                    Some(&fill.account_id),
+                )
+                .is_empty();
+            let applied = fill
+                .client_order_id
+                .and_then(|id| cache.order_ref(&id))
+                .is_some_and(|order| order.trade_ids().contains(&&fill.trade_id));
+
+            anyhow::ensure!(
+                !has_open_position || applied,
+                "cannot omit Kalshi history while fills may close a cached position"
+            );
+        }
+
+        Ok(())
+    }
+}
+
+fn position_by_ticker<'a>(
+    positions: &'a [MarketPosition],
+    ticker: &str,
+) -> Option<&'a MarketPosition> {
+    // Snapshot collectors sort position records by ticker
+    positions
+        .binary_search_by(|position| position.ticker.as_str().cmp(ticker))
+        .ok()
+        .map(|index| &positions[index])
 }
 
 fn position_qty(

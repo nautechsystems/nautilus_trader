@@ -136,7 +136,7 @@ pub(crate) trait StressVenue: Sized + Send + 'static {
 }
 
 /// How a harness oracle counts toward a run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Coverage {
     /// Each batch is verified through [`BookStreamChecker::verify`], and every snapshot episode
     /// must be verified by the time the session stops.
@@ -146,7 +146,7 @@ pub(crate) enum Coverage {
 }
 
 /// Emitted batches for one book.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct BookProgress {
     /// Snapshot batches.
     pub(crate) snapshots: usize,

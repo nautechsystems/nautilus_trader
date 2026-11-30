@@ -29,7 +29,7 @@ use nautilus_network::websocket::TransportBackend;
 use serde::{Deserialize, Serialize};
 
 /// Defines filtering criteria for the DEX pool universe that the data client will operate on.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -52,7 +52,7 @@ impl Default for DexPoolFilters {
 }
 
 /// Configuration for blockchain data clients.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -112,7 +112,7 @@ const fn default_multicall_calls_per_rpc_request() -> u32 {
 }
 
 /// Stable local identity for one RPC provider and its failure domains.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -139,7 +139,7 @@ nautilus_core::impl_pyo3_config_getters!(BlockchainProviderIdentity {
 });
 
 /// Configuration for one read-only verification RPC provider.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -162,7 +162,7 @@ nautilus_core::impl_pyo3_config_getters!(BlockchainVerificationProviderConfig {
 });
 
 /// Locally trusted finalized chain checkpoint and freshness policy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -192,7 +192,7 @@ pub struct BlockchainChainAnchorConfig {
 }
 
 /// A role assigned to one reviewed deployment contract.
-#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockchainContractRole {
     Router,
@@ -205,7 +205,7 @@ pub enum BlockchainContractRole {
 }
 
 /// A reviewed explicit-height call used to prove a contract relationship.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlockchainContractProbe {
     /// ABI-encoded call data.
@@ -215,7 +215,7 @@ pub struct BlockchainContractProbe {
 }
 
 /// A reviewed proxy implementation binding.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlockchainProxyManifest {
     /// Reviewed proxy kind: EIP-1967 implementation or Zeppelinos implementation.
@@ -231,7 +231,7 @@ pub struct BlockchainProxyManifest {
 }
 
 /// One code-bearing contract pinned by the deployment manifest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlockchainContractManifest {
     /// Contract address.
@@ -248,7 +248,7 @@ pub struct BlockchainContractManifest {
 }
 
 /// Locally reviewed token identity and asset orientation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlockchainTokenManifest {
     pub address: String,
@@ -260,7 +260,7 @@ pub struct BlockchainTokenManifest {
 }
 
 /// One supported pool definition.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlockchainPoolManifest {
     pub address: String,
@@ -272,7 +272,7 @@ pub struct BlockchainPoolManifest {
 }
 
 /// One permitted internal call edge for a transaction purpose.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlockchainCallEdgeManifest {
     /// `wrap`, `approve`, `swap_sell`, or `swap_buy`.
@@ -284,7 +284,7 @@ pub struct BlockchainCallEdgeManifest {
 }
 
 /// Reviewed deployment and call-graph manifest for one chain.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlockchainDeploymentManifest {
     pub version: String,
@@ -357,7 +357,7 @@ nautilus_core::impl_pyo3_config_getters!(BlockchainVerificationConfig {
 });
 
 /// Defines the maximum quote-token spend for a directed BUY swap pair.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -389,7 +389,7 @@ nautilus_core::impl_pyo3_config_getters!(QuoteSpendLimit {
     token_out: String,
 });
 
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",

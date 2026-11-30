@@ -62,7 +62,7 @@ use rstest::rstest;
 use serde_json::json;
 use ustr::Ustr;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum RequiredInstrumentCachePath {
     Trades,
     Bars,

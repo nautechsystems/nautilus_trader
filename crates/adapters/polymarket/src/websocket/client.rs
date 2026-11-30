@@ -61,7 +61,7 @@ pub(super) const POLYMARKET_HEARTBEAT_PAYLOAD: &str = "PING";
 const POLYMARKET_HEARTBEAT_TIMEOUT_SECS: u64 = POLYMARKET_HEARTBEAT_SECS * 3;
 
 /// Polymarket WebSocket channel: market data or authenticated user data.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WsChannel {
     Market,
     User,

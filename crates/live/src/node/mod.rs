@@ -48,7 +48,8 @@
 //!
 //! Both `run()` (integrated event loop) and `start()` (manual lifecycle)
 //! follow this sequence.
-//! Startup aborts if a data or execution client returns a connection error.
+//! Startup aborts on a client connection error or if the shared `timeout_connection` deadline
+//! expires. A connection timeout error lists the IDs of clients that already failed in that phase.
 //!
 //! # Reconciliation
 //!
@@ -85,12 +86,12 @@
 
 use std::{
     any::Any,
-    cell::RefCell,
     collections::VecDeque,
     fmt::Debug,
     future::Future,
     pin::Pin,
-    rc::{Rc, Weak},
+    rc::Rc,
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
@@ -177,9 +178,7 @@ pub use state::{LiveNodeHandle, NodeRunMode, NodeState};
 /// which shows up as lapsed heartbeats and reconnects rather than as backpressure.
 const DISPATCHES_PER_YIELD: usize = 64;
 
-thread_local! {
-    static NODE_THREAD_OWNER: RefCell<Weak<()>> = const { RefCell::new(Weak::new()) };
-}
+static NODE_PROCESS_OWNED: AtomicBool = AtomicBool::new(false);
 
 type StreamProcessorCallback = dyn Fn(&dyn Any, &serde_json::Value) -> anyhow::Result<()> + 'static;
 
@@ -196,9 +195,8 @@ impl Debug for StreamProcessor {
 /// Provides a simplified interface for running live systems
 /// with automatic client management and lifecycle handling.
 ///
-/// Only one live node may exist on a thread at a time. Drop the node before building another,
-/// including after disposal, because retained nodes can still access thread-local messaging.
-/// Concurrent nodes in one process remain unsupported, even on separate threads.
+/// Only one live node may exist per process. Drop the node before building another, including
+/// after disposal, because retained nodes can still access thread-local messaging.
 #[derive(Debug)]
 pub struct LiveNode {
     kernel: NautilusKernel,
@@ -215,19 +213,18 @@ pub struct LiveNode {
     shutdown_deadline: Option<dst::time::Instant>,
     #[cfg(feature = "plugin")]
     plugins: plugin::NodePlugins,
-    _thread_owner: Rc<()>,
+
+    // Release process ownership after the other fields drop
+    _process_owner: Rc<ProcessOwner>,
 }
 
 impl LiveNode {
-    /// Creates a new `LiveNode` from builder components.
-    ///
-    /// This is an internal constructor used by `LiveNodeBuilder`.
     #[must_use]
     #[allow(
         clippy::too_many_arguments,
         reason = "builder components have distinct lifecycle roles"
     )]
-    pub(crate) fn new_from_builder(
+    fn new_from_builder(
         kernel: NautilusKernel,
         runner: AsyncRunner,
         config: LiveNodeConfig,
@@ -237,7 +234,7 @@ impl LiveNode {
         socket_registry: SocketReconnectRegistry,
         cache_database_factory: Option<Box<dyn CacheDatabaseFactory>>,
         external_msgbus: Option<ExternalMessageBusIngress>,
-        thread_owner: Rc<()>,
+        process_owner: Rc<ProcessOwner>,
     ) -> Self {
         for client in &exec_clients {
             exec_manager.register_submission_retention(client);
@@ -258,7 +255,7 @@ impl LiveNode {
             shutdown_deadline: None,
             #[cfg(feature = "plugin")]
             plugins: plugin::NodePlugins,
-            _thread_owner: thread_owner,
+            _process_owner: process_owner,
         }
     }
 
@@ -283,9 +280,9 @@ impl LiveNode {
     /// # Errors
     ///
     /// Returns an error if kernel construction fails or another live node exists or is being
-    /// built on this thread.
+    /// built in the process.
     pub fn build(name: String, config: Option<LiveNodeConfig>) -> anyhow::Result<Self> {
-        let thread_owner = Self::acquire_thread()?;
+        let process_owner = Self::acquire_process()?;
         let config = config.unwrap_or_default();
         validate_live_environment(config.environment())?;
 
@@ -339,7 +336,7 @@ impl LiveNode {
             shutdown_deadline: None,
             #[cfg(feature = "plugin")]
             plugins: plugin::NodePlugins,
-            _thread_owner: thread_owner,
+            _process_owner: process_owner,
         };
 
         node.load_configured_plugins()?;
@@ -349,17 +346,14 @@ impl LiveNode {
         Ok(node)
     }
 
-    fn acquire_thread() -> anyhow::Result<Rc<()>> {
-        NODE_THREAD_OWNER.with(|slot| {
-            let mut owner = slot.borrow_mut();
-            anyhow::ensure!(
-                owner.upgrade().is_none(),
-                "A LiveNode already exists or is being built on this thread; drop it before building another"
-            );
-            let token = Rc::new(());
-            *owner = Rc::downgrade(&token);
-            Ok(token)
-        })
+    pub(crate) fn acquire_process() -> anyhow::Result<Rc<ProcessOwner>> {
+        anyhow::ensure!(
+            NODE_PROCESS_OWNED
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok(),
+            "A LiveNode already exists or is being built in this process. Drop it before building another LiveNode"
+        );
+        Ok(Rc::new(ProcessOwner(())))
     }
 
     /// Loads and registers plug-ins declared on the node config.
@@ -2218,7 +2212,11 @@ impl LiveNode {
         // A zero budget still admits immediately-ready clients
         live_timeout_at(deadline, self.kernel.connect_data_clients())
             .await
-            .map_err(|_| anyhow::anyhow!("data-connect timeout"))??;
+            .map_err(|_| {
+                let engine = self.kernel.data_engine();
+                client_connect_timeout("data-connect", engine.client_connection_failures())
+            })??;
+
         Ok(deadline)
     }
 
@@ -2237,7 +2235,10 @@ impl LiveNode {
             None => connect.await,
         };
 
-        result.map_err(|_| anyhow::anyhow!("exec-connect timeout"))?
+        result.map_err(|_| {
+            let engine = self.kernel.exec_engine().borrow();
+            client_connect_timeout("exec-connect", engine.client_connection_failures())
+        })?
     }
 
     /// Connects execution clients and checks all engines are connected.
@@ -3150,7 +3151,7 @@ impl LiveNode {
     // in the event loop.
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SocketReconnectDispatchOutcome {
     Accepted,
     AlreadyReconnecting,
@@ -3161,6 +3162,15 @@ enum SocketReconnectDispatchOutcome {
     UnknownClient,
     UnknownEndpoint,
     AmbiguousEndpoint,
+}
+
+#[derive(Debug)]
+pub(crate) struct ProcessOwner(());
+
+impl Drop for ProcessOwner {
+    fn drop(&mut self) {
+        NODE_PROCESS_OWNED.store(false, Ordering::Release);
+    }
 }
 
 fn record_runner_dispatch(
@@ -3250,6 +3260,19 @@ async fn live_timeout_at<F: std::future::Future>(
     {
         tokio::time::timeout_at(deadline, future).await
     }
+}
+
+fn client_connect_timeout(phase: &str, failed_clients: &[ClientId]) -> anyhow::Error {
+    if failed_clients.is_empty() {
+        return anyhow::anyhow!("{phase} timeout");
+    }
+
+    let clients = failed_clients
+        .iter()
+        .map(ClientId::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    anyhow::anyhow!("{phase} timeout; failed clients: {clients}")
 }
 
 async fn drive_with_external_ingress<F, T>(
@@ -10016,7 +10039,7 @@ mod tests {
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            "A LiveNode already exists or is being built on this thread; drop it before building another"
+            "A LiveNode already exists or is being built in this process. Drop it before building another LiveNode"
         );
 
         let ExecutionEvent::Account(after) = stub_account_event() else {

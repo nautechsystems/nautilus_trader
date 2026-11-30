@@ -29,7 +29,7 @@ use nautilus_model::identifiers::ClientId;
 use crate::{common::consts::FINFEED, config::FinFeedDataClientConfig, data::FinFeedDataClient};
 
 /// Factory for creating FinFeed data clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.finfeed", from_py_object)

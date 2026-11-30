@@ -26,7 +26,7 @@ use crate::{common::enums::BinanceProductType, config::BinanceInstrumentProvider
 pub(crate) const CONTRACT_TYPE_INFO_KEY: &str = "contract_type";
 
 /// Normalized Binance instrument selector.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct BinanceInstrumentSelector {
     load_all: bool,
     load_ids: AHashSet<InstrumentId>,

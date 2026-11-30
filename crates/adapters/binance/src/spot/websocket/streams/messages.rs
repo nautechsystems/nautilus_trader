@@ -32,7 +32,7 @@ pub use crate::spot::sbe::stream::{
 /// Contains venue-specific SBE-decoded event types. The data client layer
 /// converts these to Nautilus domain types using parse functions with
 /// instrument context.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum BinanceSpotWsMessage {
     /// Trade stream events (SBE decoded).
     Trades(TradesStreamEvent),
@@ -59,7 +59,7 @@ pub enum BinanceSpotWsMessage {
 /// # References
 ///
 /// - <https://github.com/binance/binance-spot-api-docs/blob/master/CHANGELOG.md>
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceSpotServerShutdownMsg {
     /// Event type (`"serverShutdown"`).
     #[serde(rename = "e")]
@@ -70,7 +70,7 @@ pub struct BinanceSpotServerShutdownMsg {
 }
 
 /// Binance WebSocket error message.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BinanceWsErrorMsg {
     /// Error code from Binance.
     pub code: i32,
@@ -99,7 +99,7 @@ pub enum BinanceSpotWsStreamsCommand {
 }
 
 /// Binance WebSocket subscription request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct BinanceWsSubscription {
     /// Request method.
     pub method: BinanceWsMethod,
@@ -132,7 +132,7 @@ impl BinanceWsSubscription {
 }
 
 /// Binance WebSocket subscription response.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceWsResponse {
     /// Result (null on success).
     pub result: Option<serde_json::Value>,
@@ -141,7 +141,7 @@ pub struct BinanceWsResponse {
 }
 
 /// Binance WebSocket error response.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceWsErrorResponse {
     /// Error code.
     pub code: i32,

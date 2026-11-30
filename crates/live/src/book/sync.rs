@@ -46,7 +46,7 @@ use super::{
 };
 
 /// Synchronization phase of one book.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BookPhase<P> {
     /// Subscribed and waiting for the first snapshot.
     Waiting,
@@ -446,7 +446,7 @@ mod tests {
         assert_eq!(owned, None);
     }
 
-    #[derive(Debug, Clone)]
+    #[derive(Clone, Debug)]
     enum Op {
         Subscribe { sending: bool },
         ConfirmSend,

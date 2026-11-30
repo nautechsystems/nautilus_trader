@@ -40,7 +40,7 @@ pub(crate) const UUID4_LEN: usize = 37;
 /// Represents a Universally Unique Identifier (UUID)
 /// version 4 based on a 128-bit label as specified in RFC 4122.
 #[repr(C)]
-#[derive(Copy, Clone, Hash, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.core", from_py_object)

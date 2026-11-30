@@ -533,7 +533,7 @@ fn decimal_to_money_raw(
 const STANDARD_TO_DECIMAL_SCALE: i128 =
     10_i128.pow((FIXED_DECIMAL_SCALE as u8 - FIXED_PRECISION_STANDARD) as u32);
 
-#[derive(thiserror::Error, Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum DataStreamingError {
     #[error("I/O error: {0}")]
     IoError(#[from] io::Error),
@@ -544,7 +544,7 @@ pub enum DataStreamingError {
     PythonError(#[from] PyErr),
 }
 
-#[derive(thiserror::Error, Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum EncodingError {
     #[error("Empty data")]
     EmptyData,

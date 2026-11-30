@@ -293,6 +293,7 @@ pub(crate) mod serial_tests {
     #[cfg(not(madsim))]
     mod reconciliation_bench;
 
+    mod lifecycle;
     mod report_acceptance;
     mod startup;
 
@@ -325,6 +326,8 @@ pub(crate) mod serial_tests {
         connected: Arc<AtomicBool>,
         connect_attempted: Arc<AtomicBool>,
         disconnect_attempted: Arc<AtomicBool>,
+        stops: Arc<AtomicUsize>,
+        disconnect_gate: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -343,12 +346,14 @@ pub(crate) mod serial_tests {
     }
 
     struct LifecycleDataClient {
+        client_id: ClientId,
         state: LifecycleClientState,
         behavior: LifecycleClientBehavior,
         stop_on_connect: Option<LiveNodeHandle>,
     }
 
     struct LifecycleExecutionClient {
+        client_id: ClientId,
         state: LifecycleClientState,
         behavior: LifecycleClientBehavior,
     }
@@ -454,6 +459,7 @@ pub(crate) mod serial_tests {
             _clock: Rc<RefCell<dyn Clock>>,
         ) -> anyhow::Result<Box<dyn DataClient>> {
             Ok(Box::new(LifecycleDataClient {
+                client_id: ClientId::from("LIFECYCLE-DATA"),
                 state: self.state.clone(),
                 behavior: self.behavior,
                 stop_on_connect: None,
@@ -479,6 +485,7 @@ pub(crate) mod serial_tests {
             _clock: Rc<RefCell<dyn Clock>>,
         ) -> anyhow::Result<Box<dyn ExecutionClient>> {
             Ok(Box::new(LifecycleExecutionClient {
+                client_id: ClientId::from("LIFECYCLE-EXEC"),
                 state: self.state.clone(),
                 behavior: self.behavior,
             }))
@@ -538,7 +545,7 @@ pub(crate) mod serial_tests {
     #[async_trait(?Send)]
     impl DataClient for LifecycleDataClient {
         fn client_id(&self) -> ClientId {
-            ClientId::from("LIFECYCLE-DATA")
+            self.client_id
         }
 
         fn venue(&self) -> Option<Venue> {
@@ -550,6 +557,7 @@ pub(crate) mod serial_tests {
         }
 
         fn stop(&mut self) -> anyhow::Result<()> {
+            self.state.stops.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
 
@@ -600,6 +608,11 @@ pub(crate) mod serial_tests {
             self.state
                 .disconnect_attempted
                 .store(true, Ordering::Relaxed);
+
+            let gate = self.state.disconnect_gate.lock().take();
+            if let Some(gate) = gate {
+                gate.await?;
+            }
 
             if matches!(self.behavior, LifecycleClientBehavior::DisconnectPending) {
                 return std::future::pending::<anyhow::Result<()>>().await;
@@ -669,7 +682,7 @@ pub(crate) mod serial_tests {
         }
 
         fn client_id(&self) -> ClientId {
-            ClientId::from("LIFECYCLE-EXEC")
+            self.client_id
         }
 
         fn account_id(&self) -> AccountId {
@@ -704,6 +717,7 @@ pub(crate) mod serial_tests {
         }
 
         fn stop(&mut self) -> anyhow::Result<()> {
+            self.state.stops.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
 

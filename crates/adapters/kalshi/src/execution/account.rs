@@ -30,7 +30,7 @@ use crate::{
     http::{client::KalshiHttpClient, models::Field, query::EventQuery},
 };
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct AccountLedger {
     session: UUID4,
     revision: u64,
@@ -67,6 +67,10 @@ impl AccountLedger {
         !self.unsettled && self.total == Some(total) && self.reservations == *reservations
     }
 
+    pub(super) fn cash_change_matches(&self, total: Decimal) -> bool {
+        self.unsettled && self.total == Some(total)
+    }
+
     pub(super) fn rebase(&mut self) {
         self.invalidate();
         self.total = None;
@@ -96,7 +100,7 @@ impl AccountLedger {
     ) -> anyhow::Result<AccountBalance> {
         self.check_refresh(ticket)?;
         anyhow::ensure!(
-            !self.unsettled || self.total == Some(total),
+            !self.unsettled || self.cash_change_matches(total),
             "Kalshi cash does not yet cover collected execution evidence"
         );
         let balance = balance(total, &reservations)?;
@@ -261,13 +265,13 @@ pub(super) async fn hold(
     Ok(hold)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct RefreshTicket {
     session: UUID4,
     revision: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum ReservationId {
     Client(ClientOrderId),
     Venue(VenueOrderId),

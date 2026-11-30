@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
     clippy::struct_excessive_bools,
     reason = "config fields mirror the existing Python and serialization surface"
 )]
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, bon::Builder)]
 #[builder(finish_fn(name = build_inner, vis = ""))]
 #[serde(deny_unknown_fields)]
 pub struct PortfolioConfig {

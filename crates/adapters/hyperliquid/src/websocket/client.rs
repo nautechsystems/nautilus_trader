@@ -121,7 +121,7 @@ pub(super) const CLOID_CACHE_CAPACITY: usize = 10_000;
 pub(super) type CloidCache = Arc<Mutex<FifoCacheMap<Ustr, ClientOrderId, CLOID_CACHE_CAPACITY>>>;
 
 /// Represents the different data types available from asset context subscriptions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum AssetContextDataType {
     MarkPrice,
     IndexPrice,

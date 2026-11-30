@@ -17,6 +17,7 @@
 
 use std::{
     cell::RefCell,
+    future::Future,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -61,6 +62,7 @@ use nautilus_model::{
 };
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
+use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
 use crate::{
@@ -511,9 +513,10 @@ impl HyperliquidExecutionClient {
         let requested_at = self.clock.get_time_ns();
         let instruments = self
             .http_client
-            .request_instruments()
+            .request_instruments_with_statuses()
             .await
-            .context("failed to request Hyperliquid instruments")?;
+            .context("failed to request Hyperliquid instruments")?
+            .instruments;
 
         if instruments.is_empty() {
             log::warn!(
@@ -697,35 +700,11 @@ impl HyperliquidExecutionClient {
         let ws_client = self.ws_client.clone();
         let clock = self.clock;
         let cancellation = self.session_tasks.cancellation_token();
-
         self.session_tasks.spawn(async move {
-            let mut interval = tokio::time::interval_at(
-                tokio::time::Instant::now() + refresh_interval,
-                refresh_interval,
-            );
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-            loop {
-                tokio::select! {
-                    biased;
-                    () = cancellation.cancelled() => break,
-                    _ = interval.tick() => {}
-                }
-
-                if !ws_client.is_active() {
-                    continue;
-                }
-
-                tokio::select! {
-                    biased;
-                    () = cancellation.cancelled() => break,
-                    result = refresh_scheduled_cancel(&http_client, clock, timeout, refresh_interval) => {
-                        if let Err(e) = result {
-                            log::error!("Scheduled cancellation refresh failed; the last deadline may expire: {e:#}");
-                        }
-                    }
-                }
-            }
+            run_scheduled_cancel_refresh(refresh_interval, &cancellation, &ws_client, || {
+                refresh_scheduled_cancel(&http_client, clock, timeout, refresh_interval)
+            })
+            .await;
         })?;
 
         log::info!("Scheduled cancellation armed: timeout_secs={timeout_secs}");
@@ -1004,9 +983,14 @@ impl ExecutionClient for HyperliquidExecutionClient {
     }
 
     fn stop(&mut self) -> anyhow::Result<()> {
-        self.instrument_subscription.take();
+        if self.instrument_subscription.take().is_some() {
+            // The subscription can miss instrument updates until the next bootstrap
+            self.instruments_pending
+                .borrow_mut()
+                .get_or_insert_default();
+        }
 
-        if self.core.is_stopped() {
+        if self.core.is_stopped() && self.core.is_disconnected() {
             return Ok(());
         }
 
@@ -3232,6 +3216,43 @@ fn emit_account_state(
     Ok(())
 }
 
+async fn run_scheduled_cancel_refresh<F>(
+    refresh_interval: Duration,
+    cancellation: &CancellationToken,
+    ws_client: &HyperliquidWebSocketClient,
+    mut refresh: impl FnMut() -> F,
+) where
+    F: Future<Output = anyhow::Result<()>>,
+{
+    let mut interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + refresh_interval,
+        refresh_interval,
+    );
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => break,
+            _ = interval.tick() => {}
+        }
+
+        if !ws_client.is_active() {
+            continue;
+        }
+
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => break,
+            result = refresh() => {
+                if let Err(e) = result {
+                    log::error!("Scheduled cancellation refresh failed; the last deadline may expire: {e:#}");
+                }
+            }
+        }
+    }
+}
+
 async fn refresh_scheduled_cancel(
     http_client: &HyperliquidHttpClient,
     clock: &AtomicTime,
@@ -3348,7 +3369,7 @@ async fn fetch_reconnect_reports(
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RecoveryWindow {
     ts_start: UnixNanos,
     generation: u64,
@@ -3559,7 +3580,7 @@ fn opening_report(report: &OrderStatusReport) -> OrderStatusReport {
     opening
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct StagedBracketChild {
     order: OrderAny,
     request: HyperliquidExchangePlaceOrderRequest,
@@ -4948,11 +4969,16 @@ fn handle_execution_report(
                 emitter.send_fill_report(fill_report);
             }
 
-            // Skip cleanup while a cancel-replace fill is buffered; the
-            // replacement ACCEPTED still needs to resolve the cloid (GH-3972).
+            // An ordinary fill completes the order when dispatch reaches the submitted size.
+            // A reduce-only fill can complete at a smaller size after a venue FILLED marker.
             if let Some(id) = client_order_id
-                && pending_filled_cloids.contains(&id)
-                && dispatch_state.buffered_fill_count(&id) == 0
+                && (outcome == DispatchOutcome::Tracked
+                    && dispatch_state.filled_orders.contains(&id)
+                    || pending_filled_cloids.contains(&id)
+                        && dispatch_state.buffered_fill_count(&id) == 0
+                        && dispatch_state
+                            .lookup_context(&id)
+                            .is_some_and(|ctx| ctx.is_reduce_only))
             {
                 pending_filled_cloids.remove(&id);
                 remove_cloid_mapping_for_client_order_id(
@@ -5072,7 +5098,12 @@ use crate::common::parse::determine_order_list_grouping;
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+        sync::Arc,
+        time::Duration,
+    };
 
     use alloy::signers::local::PrivateKeySigner;
     use axum::{
@@ -5090,6 +5121,7 @@ mod tests {
         clock::VirtualClock,
         messages::{ExecutionEvent, ExecutionReport as EngineExecutionReport},
         msgbus::{publish_instrument, switchboard::get_instrument_topic},
+        testing::wait_until_async,
     };
     use nautilus_core::{
         DurationNanos, UUID4, UnixNanos,
@@ -5135,8 +5167,8 @@ mod tests {
         WsDispatchState, attach_known_client_order_id, build_ouo_resize_request,
         can_fast_cancel_order, classify_post_failure, determine_order_list_grouping,
         handle_execution_report, reconnect_reports_from_history, register_order_context_into,
-        resolve_order_legs, split_fast_cancel_requests, ts_venue, validate_order_for_hyperliquid,
-        validate_query_order_fills,
+        resolve_order_legs, run_scheduled_cancel_refresh, split_fast_cancel_requests, ts_venue,
+        validate_order_for_hyperliquid, validate_query_order_fills,
     };
     use crate::{
         common::{
@@ -5158,6 +5190,107 @@ mod tests {
 
     const TEST_INSTRUMENT_ID: &str = "BTC-USD-PERP.HYPERLIQUID";
     const BOOTSTRAP_DELAY: DurationNanos = DurationNanos::from_secs(60);
+
+    #[rstest]
+    #[case::disconnect(false)]
+    #[case::stop(true)]
+    #[tokio::test]
+    async fn scheduled_cancel_refresh_skips_outage_and_continues_after_failure(#[case] stop: bool) {
+        let upgrades = Arc::new(tokio::sync::Semaphore::new(1));
+        let (attempted, mut handshakes) = tokio::sync::mpsc::unbounded_channel();
+        let permits = Arc::clone(&upgrades);
+        let app = Router::new().route(
+            "/ws",
+            get(move |upgrade: WebSocketUpgrade| {
+                let permits = Arc::clone(&permits);
+                let attempted = attempted.clone();
+                async move {
+                    attempted.send(()).unwrap();
+                    permits.acquire().await.unwrap().forget();
+                    upgrade.on_upgrade(|mut socket| async move {
+                        while let Some(Ok(_)) = socket.next().await {}
+                    })
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut client = make_execution_client();
+
+        client.ws_client = HyperliquidWebSocketClient::new(
+            Some(format!("ws://{addr}/ws")),
+            HyperliquidEnvironment::Testnet,
+            None,
+            TransportBackend::default(),
+            None,
+        );
+
+        client.ws_client.connect().await.unwrap();
+        assert_eq!(handshakes.recv().await, Some(()));
+        assert!(client.ws_client.request_reconnect());
+        tokio::time::timeout(Duration::from_secs(5), handshakes.recv())
+            .await
+            .unwrap()
+            .expect("the venue received the reconnect handshake");
+        assert!(!client.ws_client.is_active());
+
+        client.core.set_started();
+        client.core.set_connected();
+        let cancellation = client.session_tasks.cancellation_token();
+        let ws_client = client.ws_client.clone();
+        let (attempts, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let interval = Duration::from_secs(5);
+        let attempt = Cell::new(0);
+
+        tokio::time::pause();
+
+        let refresh = run_scheduled_cancel_refresh(interval, &cancellation, &ws_client, || async {
+            let current = attempt.get() + 1;
+            attempt.set(current);
+            attempts.send(current).unwrap();
+            if current == 1 {
+                anyhow::bail!("simulated refresh failure");
+            }
+
+            Ok(())
+        });
+
+        let drive = async {
+            tokio::time::sleep(interval + Duration::from_millis(1)).await;
+            assert!(observed.try_recv().is_err());
+
+            tokio::time::resume();
+            upgrades.add_permits(1);
+            wait_until_async(|| async { ws_client.is_active() }, Duration::from_secs(5)).await;
+            tokio::time::pause();
+
+            assert_eq!(observed.recv().await, Some(1));
+            assert_eq!(observed.recv().await, Some(2));
+
+            tokio::time::resume();
+
+            if stop {
+                client.stop().unwrap();
+            } else {
+                client.disconnect().await.unwrap();
+            }
+
+            tokio::time::pause();
+            tokio::time::sleep(interval).await;
+            assert!(observed.try_recv().is_err());
+            tokio::time::resume();
+        };
+
+        tokio::time::timeout(interval * 5, async { tokio::join!(refresh, drive) })
+            .await
+            .unwrap();
+        server.abort();
+    }
 
     fn test_emitter() -> (
         ExecutionEventEmitter,
@@ -5272,10 +5405,14 @@ mod tests {
     }
 
     #[rstest]
+    #[case::healthy(false, None)]
+    #[case::invalid_collateral(false, Some("failed to resolve perp collateral currency"))]
+    #[case::no_metadata(true, Some("no usable metadata"))]
     #[tokio::test]
     async fn test_bootstrap_merges_buffered_instruments(
         #[values(false, true)] empty_universe: bool,
-        #[values(false, true)] fail_initial: bool,
+        #[case] reject_metadata: bool,
+        #[case] initial_error: Option<&str>,
     ) {
         let meta: PerpMeta = load_test_data("http_meta_perp_sample.json");
         let buffered_meta: PerpMeta = serde_json::from_value(json!({"universe": [
@@ -5290,14 +5427,19 @@ mod tests {
             .iter()
             .map(|def| create_instrument_from_def(def, UnixNanos::from(123)).unwrap())
             .collect();
-        let failing = Arc::new(std::sync::atomic::AtomicBool::new(fail_initial));
+        let failing = Arc::new(std::sync::atomic::AtomicBool::new(initial_error.is_some()));
         let failing_request = failing.clone();
         let app = Router::new().route(
             "/info",
             post(move |Json(request): Json<Value>| {
                 let failing = failing_request.clone();
                 let meta = serde_json::to_value(&meta).unwrap();
+
                 async move {
+                    if reject_metadata && failing.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Json(Value::Null);
+                    }
+
                     Json(match request["type"].as_str().unwrap() {
                         "spotMeta" => json!({"universe": [], "tokens": []}),
                         "allPerpMetas" if failing.load(std::sync::atomic::Ordering::Relaxed) => {
@@ -5318,12 +5460,13 @@ mod tests {
         client
             .http_client
             .set_base_info_url(format!("http://{address}/info"));
+        client.subscribe_instruments();
         client.on_instrument(buffered[0].clone());
         client.on_instrument(buffered[1].clone());
         let refreshed =
             create_instrument_from_def(&buffered_defs[0], UnixNanos::from(456)).unwrap();
         client.on_instrument(refreshed.clone());
-        if fail_initial {
+        if let Some(reason) = initial_error {
             let error = client
                 .ensure_instruments_initialized_async()
                 .await
@@ -5332,11 +5475,18 @@ mod tests {
                 error.to_string(),
                 "failed to request Hyperliquid instruments"
             );
+            assert!(format!("{error:#}").contains(reason));
             assert_eq!(
                 client.instruments_pending.borrow().as_ref().unwrap().len(),
                 3
             );
             assert!(client.ws_client.instruments_cache().is_empty());
+
+            if reject_metadata {
+                client.stop().unwrap();
+                client.subscribe_instruments();
+            }
+
             failing.store(false, std::sync::atomic::Ordering::Relaxed);
         }
 
@@ -5491,8 +5641,8 @@ mod tests {
         client.subscribe_instruments();
         publish_instrument(topic, &instrument);
         assert_eq!(
-            client.http_client.get_asset_index(other.symbol.as_str()),
-            Some(other.asset_index),
+            client.instruments_pending.borrow().as_deref(),
+            Some(std::slice::from_ref(&instrument)),
         );
     }
 
@@ -7433,6 +7583,82 @@ mod tests {
             ExecutionEvent::Order(OrderEventAny::Filled(_))
         ));
         assert_eq!(ws_client.get_cloid_mapping(&cloid_for("O-HER-FILL")), None);
+    }
+
+    #[rstest]
+    #[case::marker_before_split_fills(true)]
+    #[case::marker_after_split_fills(false)]
+    fn test_handle_execution_report_split_fill_identity(#[case] marker_first: bool) {
+        let ws_client = make_ws_client();
+        let http = make_http_client();
+        let (emitter, mut rx) = test_emitter();
+        let state = WsDispatchState::new();
+        let mut pending_cloids = FifoCache::new();
+        let cid = ClientOrderId::from("O-PROBE-1");
+        let cloid = cloid_for(cid.as_str());
+        state.register_context(test_context(cid));
+        state.insert_accepted(cid);
+        state.record_venue_order_id(cid, VenueOrderId::from("111"));
+        ws_client.cache_cloid_mapping(cloid, cid);
+        assert_eq!(
+            http.get_or_generate_client_order_id_cloid(cid).to_hex(),
+            cloid.as_str()
+        );
+        let marker = make_status_report(Some(cid.as_str()), "111", OrderStatus::Filled);
+
+        let mut deliver = |report| {
+            handle_execution_report(
+                report,
+                &state,
+                &emitter,
+                &ws_client,
+                &http,
+                &mut pending_cloids,
+                UnixNanos::default(),
+            );
+        };
+
+        if marker_first {
+            deliver(ExecutionReport::Order(marker.clone()));
+        }
+
+        for (trade, size) in [("1", "0.00004"), ("2", "0.00006")] {
+            let resolved = ws_client
+                .get_cloid_mapping(&cloid)
+                .unwrap_or_else(|| ClientOrderId::from(cloid.as_str()));
+            let fill = make_fill_report_with_qty(
+                Some(resolved.as_str()),
+                "111",
+                trade,
+                Quantity::from(size),
+            );
+            deliver(ExecutionReport::Fill(fill));
+        }
+
+        if !marker_first {
+            deliver(ExecutionReport::Order(marker));
+        }
+
+        let events = drain_events(&mut rx);
+
+        let trades: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Filled(fill))
+                    if fill.client_order_id == cid =>
+                {
+                    Some(fill.trade_id.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+
+        let ws = ws_client.get_cloid_mapping(&cloid);
+        let rest = http.cached_client_order_id_cloid(&cid);
+        assert_eq!(
+            (trades, ws, rest, state.filled_orders.contains(&cid)),
+            (vec!["1", "2"], None, None, true)
+        );
     }
 
     /// GH-4270: when a status-only `FILLED` marker arrives before the

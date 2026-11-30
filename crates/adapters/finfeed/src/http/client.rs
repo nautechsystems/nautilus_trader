@@ -30,7 +30,10 @@ use nautilus_network::{
     ConnectionUrl,
     backoff::ExponentialBackoff,
     dst::time,
-    http::{HttpClient, HttpRedirectPolicy, RETRY_AFTER, StatusCode, parse_retry_after},
+    http::{
+        HttpClient, HttpRedirectPolicy, RETRY_AFTER, StatusCode, create_standard_nautilus_headers,
+        parse_retry_after,
+    },
     retry::{RetryConfig, RetryError, RetryManager},
 };
 use parking_lot::Mutex;
@@ -76,7 +79,7 @@ pub const REST_URL: &str = "https://api.prediction-markets.finfeedapi.com/v1/";
 ///
 /// Request timeouts, pacing, retry deadlines, and maximum backoff are positive and limited
 /// locally to one day. Both retry deadlines are required.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[builder(on(SecretString, into))]
 #[serde(default, deny_unknown_fields)]
 pub struct FinFeedHttpConfig {
@@ -189,6 +192,7 @@ impl FinFeedHttpClient {
         })?;
 
         let client = HttpClient::builder()
+            .headers(create_standard_nautilus_headers().into_iter().collect())
             .timeout_secs(config.timeout_secs)
             .redact_url(true)
             .redirect_policy(HttpRedirectPolicy::Reject)

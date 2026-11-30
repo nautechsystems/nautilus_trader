@@ -203,7 +203,7 @@ pub static OKX_RATE_LIMIT_KEY_ALGO_CANCEL: LazyLock<[Ustr; 1]> =
 /// Context stored at order submission time for correlating venue responses.
 ///
 /// Fields are read in `python/websocket.rs` (behind the `python` feature gate).
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[allow(dead_code)]
 #[allow(
     clippy::struct_field_names,

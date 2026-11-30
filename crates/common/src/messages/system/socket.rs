@@ -44,7 +44,7 @@ pub(crate) fn socket_endpoint(endpoint: &str) -> anyhow::Result<Ustr> {
 
 /// Command requesting reconnect of one socket endpoint owned by one client.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.common", from_py_object)
@@ -93,7 +93,7 @@ impl Display for ReconnectSocket {
 
 /// Represents the availability state of a socket transport.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -117,7 +117,7 @@ pub enum SocketState {
 }
 
 /// Transport-neutral notification that a socket state changed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SocketStateChange {
     /// The client ID associated with the transport.
     pub client_id: ClientId,
@@ -163,7 +163,7 @@ impl Display for SocketStateChange {
 
 /// Represents an event where a socket transport state has changed.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.common", from_py_object)

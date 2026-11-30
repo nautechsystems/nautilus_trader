@@ -61,7 +61,7 @@ pub trait TimerSchedule: Debug + Send + Sync {
 }
 
 /// The spacing or deadline source for consecutive events of a recurring timer.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum TimerInterval {
     /// A fixed interval in nanoseconds.
     Fixed(NonZeroU64),

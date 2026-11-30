@@ -113,7 +113,7 @@ const SUBSCRIPTION_REQUEST_MAX_BYTES: usize = 32_000;
 const REPLAY_CACHE_CAPACITY: usize = 10_000;
 
 /// Type of pending request for request ID correlation.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum PendingRequestType {
     /// Authentication request.
     Authenticate,
@@ -252,7 +252,7 @@ pub enum HandlerCommand {
 /// Context for an order submitted via this handler.
 ///
 /// Stores the submitted order identity for routing live order and trade updates.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct OrderContext {
     pub client_order_id: ClientOrderId,
     pub trader_id: TraderId,
@@ -264,7 +264,7 @@ pub struct OrderContext {
     pub last_order_signature: Option<OrderSignature>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct TerminalOrderContext {
     context: OrderContext,
     late_fills_as_reports: bool,

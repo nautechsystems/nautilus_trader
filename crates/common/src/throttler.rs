@@ -596,7 +596,7 @@ where
 /// The non-zero field types make a degenerate rate limit unrepresentable: a zero `limit`
 /// underflows the throttler's `limit - 1` indexing, and a zero `interval_ns` disables
 /// throttling entirely.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RateLimit {
     limit: NonZeroUsize,

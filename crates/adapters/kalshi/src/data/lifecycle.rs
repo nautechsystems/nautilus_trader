@@ -328,7 +328,7 @@ fn status_update(
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct ReadStamp {
     epoch: u64,
     serial: u64,

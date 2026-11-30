@@ -57,7 +57,7 @@ pub(crate) const TX_BATCH_ID_PREFIX: &str = "tx-batch:";
 /// `account_orders` (as the embedded fill quantity) and `account_all_trades`
 /// (as discrete trade prints); the handler emits both untouched and the
 /// execution-side consumer is responsible for cross-source dedup.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum NautilusWsMessage {
     Trades(Vec<TradeTick>),
     Quote(QuoteTick),
@@ -158,7 +158,7 @@ impl NautilusWsMessage {
 }
 
 /// Account snapshot stream used to establish execution readiness.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AccountStream {
     Orders,
     Trades,
@@ -175,7 +175,7 @@ pub enum AccountStream {
 /// correlation field, so attribution relies on the FIFO pending queue plus a
 /// short attribution window; only codes in the venue's transaction range are
 /// routed here at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendTxRejectionSource {
     Ack,
     BareError,
@@ -193,7 +193,7 @@ pub enum SendTxRejectionSource {
 ///
 /// The handler produces these in batches per frame so that all reports
 /// observed in one venue update are delivered atomically to the consumer.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[allow(
     clippy::large_enum_variant,
     reason = "payload variants are short-lived and consumed once on the venue-message channel"
@@ -203,7 +203,7 @@ pub enum ExecutionReport {
     Fill(LighterTrade),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum LighterWsRequest {
     #[serde(rename = "subscribe")]
@@ -259,7 +259,7 @@ impl LighterWsRequest {
 /// exec command. The outer [`LighterWsRequest`] serialization emits the raw
 /// source bytes inline. `PartialEq` is not derived because [`RawValue`]
 /// doesn't implement it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LighterWsSendTx {
     pub tx_type: u8,
     pub tx_info: Box<RawValue>,
@@ -270,7 +270,7 @@ pub struct LighterWsSendTx {
 /// `tx_types` encodes transaction type numbers; `tx_infos` encodes signed
 /// transaction JSON strings. Their positions correspond within the batch.
 /// `id` correlates the response. The venue permits at most 15 transactions.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LighterWsSendTxBatch {
     pub id: String,
     pub tx_types: String,
@@ -282,7 +282,7 @@ pub struct LighterWsSendTxBatch {
 /// Centralizes the channel name strings (`"order_book"`, `"trade"`, ...) so
 /// outbound subscription payloads, topic keys, and inbound topic parsing all
 /// share one source of truth.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LighterWsChannelKind {
     OrderBook,
     Ticker,
@@ -348,7 +348,7 @@ impl LighterWsChannelKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LighterWsChannel {
     OrderBook(i64),
     Ticker(i64),
@@ -455,7 +455,7 @@ impl LighterWsChannel {
     }
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LighterMarketSelection {
     All,
     Market(i64),
@@ -471,7 +471,7 @@ impl LighterMarketSelection {
 }
 
 /// Transaction status update published by the authenticated `account_tx` stream.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterWsTx {
     pub hash: String,
     pub status: LighterTxStatus,
@@ -481,7 +481,7 @@ pub struct LighterWsTx {
 /// A venue WebSocket data or account frame.
 ///
 /// Account `transaction_time` fields preserve raw microseconds, including zero.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum LighterWsFrame {
     #[serde(rename = "shutdown")]
@@ -657,7 +657,7 @@ pub enum LighterWsFrame {
     },
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterWsCandle {
     pub t: i64,
     #[serde(deserialize_with = "deserialize_decimal")]
@@ -676,7 +676,7 @@ pub struct LighterWsCandle {
     pub i: i64,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterWsOrderBook {
     pub code: i32,
     pub asks: Vec<LighterPriceLevel>,
@@ -687,7 +687,7 @@ pub struct LighterWsOrderBook {
     pub begin_nonce: i64,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterTicker {
     pub s: Ustr,
     pub a: LighterPriceLevel,
@@ -695,14 +695,14 @@ pub struct LighterTicker {
     pub last_updated_at: u64,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum LighterMarketStatsPayload {
     All(AHashMap<Ustr, LighterMarketStats>),
     One(Box<LighterMarketStats>),
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterMarketStats {
     pub symbol: Ustr,
     pub market_id: i64,
@@ -739,14 +739,14 @@ pub struct LighterMarketStats {
     pub daily_price_change: Decimal,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum LighterSpotMarketStatsPayload {
     All(AHashMap<Ustr, LighterSpotMarketStats>),
     One(Box<LighterSpotMarketStats>),
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterSpotMarketStats {
     pub symbol: Ustr,
     pub market_id: i64,
@@ -768,7 +768,7 @@ pub struct LighterSpotMarketStats {
     pub daily_price_change: Decimal,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterPosition {
     pub market_id: i64,
     pub symbol: Ustr,
@@ -799,7 +799,7 @@ pub struct LighterPosition {
     pub total_discount: Option<Decimal>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterPoolShares {
     pub public_pool_index: i64,
     pub shares_amount: i64,
@@ -813,7 +813,7 @@ pub struct LighterPoolShares {
 /// Inner shape of the `user_stats.stats.cross_stats` and `.total_stats`
 /// substructs. Every field is a stringified decimal on the wire and
 /// denominated in the deployment settlement currency.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterUserStatsScoped {
     #[serde(deserialize_with = "deserialize_decimal_from_str")]
     pub available_balance: Decimal,
@@ -831,7 +831,7 @@ pub struct LighterUserStatsScoped {
 
 /// Body of the `user_stats` frame. Top-level equity numbers mirror
 /// `total_stats`; `cross_stats` reports cross-margin equity only.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterUserStats {
     #[serde(default)]
     pub account_trading_mode: i32,
@@ -851,7 +851,7 @@ pub struct LighterUserStats {
     pub total_stats: Option<LighterUserStatsScoped>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterAsset {
     pub symbol: Ustr,
     pub asset_id: i16,

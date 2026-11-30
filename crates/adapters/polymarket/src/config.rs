@@ -63,7 +63,7 @@ fn default_updown_assets() -> Vec<String> {
 /// `{asset}-updown-{interval_mins}m-{unix_timestamp}`, where the timestamp is
 /// aligned to the start of the interval. The builder emits slugs for each
 /// configured asset and period.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -192,7 +192,7 @@ impl PolymarketUpDownEventSlugConfig {
 ///
 /// This mirrors the Python adapter's `instrument_config` layering so scoped
 /// market bootstrap can migrate naturally to the Rust/pyO3 live path.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -359,7 +359,7 @@ impl PolymarketInstrumentProviderConfig {
 /// `filters` and `new_market_filter` hold `Arc<dyn InstrumentFilter>` trait objects
 /// and are skipped during serialization; they default to empty/`None` and must be
 /// installed programmatically after deserialization.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -663,7 +663,7 @@ impl PolymarketDataClientConfig {
 }
 
 /// Configuration for the Polymarket execution client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",

@@ -25,7 +25,7 @@ use crate::{Returns, statistic::PortfolioStatistic};
 /// The result is in `[0, 1]`, rounded to `precision` decimal places, and is
 /// `None` for an empty position list.
 #[repr(C)]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.analysis", from_py_object)

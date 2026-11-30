@@ -1527,7 +1527,7 @@ fn test_handle_contingencies_update_does_not_sync_quantity_for_oco_sibling() {
     assert!(actions.is_empty());
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum TerminalEvent {
     Canceled,
     Expired,
@@ -4746,7 +4746,7 @@ fn test_handle_oto_stops_managing_child_after_submission(#[case] event: Ownershi
     assert!(fill_actions.is_empty());
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum OwnershipEvent {
     ChildFilled,
     ChildUpdated,

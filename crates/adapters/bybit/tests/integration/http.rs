@@ -20,7 +20,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI8, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -79,18 +79,22 @@ use ustr::Ustr;
 type SettleCoinQueries = Arc<tokio::sync::Mutex<Vec<(String, Option<String>)>>>;
 
 #[rstest]
-#[case(0, "PostOnly", Some("Qy000878"))]
-#[case(2, "PostOnly", None)]
-#[case(0, "GTC", Some("Qy000878"))]
-#[case(2, "GTC", Some("Qy000878"))]
+#[case(0, "Limit", "PostOnly", Some("Qy000878"))]
+#[case(-1, "Limit", "PostOnly", None)]
+#[case(-1, "Limit", "GTC", None)]
+#[case(-1, "Limit", "IOC", None)]
+#[case(-1, "Limit", "FOK", None)]
+#[case(1, "Limit", "GTC", Some("Qy000878"))]
+#[case(-1, "Market", "IOC", Some("Qy000878"))]
 #[tokio::test]
-async fn test_http_attribution_uses_cached_detected_mm_level(
-    #[case] mm_level: u8,
+async fn test_http_attribution_uses_cached_maker_fee(
+    #[case] maker_fee_bps: i8,
+    #[case] order_type: &str,
     #[case] time_in_force: &str,
     #[case] expected_referer: Option<&str>,
 ) {
     let (addr, state) = start_order_capture_test_server().await.unwrap();
-    state.mm_level.store(mm_level, Ordering::Relaxed);
+    state.maker_fee_bps.store(maker_fee_bps, Ordering::Relaxed);
     let client = BybitHttpClient::with_credentials(
         "test-key".to_string(),
         "test-secret".to_string(),
@@ -103,17 +107,20 @@ async fn test_http_attribution_uses_cached_detected_mm_level(
         None,
     )
     .unwrap();
-    assert_eq!(state.account_queries.load(Ordering::Relaxed), 0);
-    client.get_account_details().await.unwrap();
+    assert_eq!(state.fee_queries.load(Ordering::Relaxed), 0);
+    client
+        .request_fee_rates(BybitProductType::Linear, None, None)
+        .await
+        .unwrap();
     let request = json!({
         "category":"linear", "symbol":"BTCUSDT", "side":"Buy",
-        "orderType":"Limit", "qty":"0.001", "price":"50000", "timeInForce":time_in_force,
+        "orderType":order_type, "qty":"0.001", "price":"50000", "timeInForce":time_in_force,
     });
     client.place_order(&request).await.unwrap();
     client.clone().place_order(&request).await.unwrap();
     let submissions = state.order_submissions.lock().await.clone();
 
-    assert_eq!(state.account_queries.load(Ordering::Relaxed), 1);
+    assert_eq!(state.fee_queries.load(Ordering::Relaxed), 1);
     assert_eq!(submissions.len(), 2);
 
     for order in submissions {
@@ -122,18 +129,80 @@ async fn test_http_attribution_uses_cached_detected_mm_level(
     }
 }
 
+#[tokio::test]
+async fn test_http_attribution_scopes_fee_rates_by_product_and_option_base() {
+    let (addr, state) = start_order_capture_test_server().await.unwrap();
+    let client = BybitHttpClient::with_credentials(
+        "test-key".to_string(),
+        "test-secret".to_string(),
+        Some(format!("http://{addr}")),
+        2,
+        0,
+        1,
+        1,
+        5_000,
+        None,
+    )
+    .unwrap();
+    state.maker_fee_bps.store(-1, Ordering::Relaxed);
+    client
+        .request_fee_rates(BybitProductType::Spot, None, None)
+        .await
+        .unwrap();
+    state.maker_fee_bps.store(0, Ordering::Relaxed);
+    client
+        .request_fee_rates(BybitProductType::Option, None, None)
+        .await
+        .unwrap();
+
+    let place = |category: &'static str, symbol: &'static str| {
+        let client = client.clone();
+
+        async move {
+            let order = json!({"category":category, "symbol":symbol, "side":"Buy", "orderType":"Limit",
+                "qty":"0.01", "price":"100", "timeInForce":"GTC"});
+            client.place_order(&order).await.unwrap();
+        }
+    };
+
+    place("spot", "BTCUSDT").await;
+    place("spot", "ETHUSDT").await;
+    place("option", "BTC-31DEC26-50000-C").await;
+
+    state.maker_fee_bps.store(-2, Ordering::Relaxed);
+    client
+        .request_fee_rates(BybitProductType::Option, None, Some("BTC".to_string()))
+        .await
+        .unwrap();
+    place("option", "BTC-31DEC26-50000-P").await;
+    place("option", "ETH-31DEC26-5000-C").await;
+    state.maker_fee_bps.store(1, Ordering::Relaxed);
+    client
+        .request_fee_rates(BybitProductType::Option, None, None)
+        .await
+        .unwrap();
+    place("option", "BTC-31DEC26-50000-P").await;
+
+    let submissions = state.order_submissions.lock().await;
+    let headers: Vec<_> = submissions
+        .iter()
+        .map(|order| order.referer.as_deref())
+        .collect();
+    let broker = Some("Qy000878");
+    assert_eq!(headers, [None, broker, broker, None, broker, broker]);
+    assert_eq!(state.fee_queries.load(Ordering::Relaxed), 4);
+}
+
 #[rstest]
 #[case(0)]
 #[case(2)]
 #[case(3)]
 #[tokio::test]
-async fn test_http_mm_detection_does_not_queue_orders_and_retries(#[case] failures: usize) {
+async fn test_http_fee_detection_does_not_queue_orders_and_retries(#[case] failures: usize) {
     let (addr, state) = start_order_capture_test_server().await.unwrap();
-    state.mm_level.store(2, Ordering::Relaxed);
-    state
-        .account_query_failures
-        .store(failures, Ordering::Relaxed);
-    state.account_query_blocked.store(true, Ordering::Relaxed);
+    state.maker_fee_bps.store(-1, Ordering::Relaxed);
+    state.fee_query_failures.store(failures, Ordering::Relaxed);
+    state.fee_query_blocked.store(true, Ordering::Relaxed);
     let client = BybitHttpClient::with_credentials(
         "test-key".to_string(),
         "test-secret".to_string(),
@@ -155,13 +224,13 @@ async fn test_http_mm_detection_does_not_queue_orders_and_retries(#[case] failur
         .unwrap()
         .unwrap();
     wait_until_async(
-        || async { state.account_queries.load(Ordering::Relaxed) == 1 },
+        || async { state.fee_queries.load(Ordering::Relaxed) == 1 },
         Duration::from_secs(5),
     )
     .await;
     let first = state.order_submissions.lock().await[0].clone();
-    state.account_query_blocked.store(false, Ordering::Relaxed);
-    state.account_query_gate.notify_one();
+    state.fee_query_blocked.store(false, Ordering::Relaxed);
+    state.fee_query_gate.notify_one();
 
     if failures < 3 {
         wait_until_async(
@@ -181,7 +250,7 @@ async fn test_http_mm_detection_does_not_queue_orders_and_retries(#[case] failur
         .await;
     } else {
         wait_until_async(
-            || async { state.account_queries.load(Ordering::Relaxed) == 3 },
+            || async { state.fee_queries.load(Ordering::Relaxed) == 3 },
             Duration::from_secs(10),
         )
         .await;
@@ -196,20 +265,121 @@ async fn test_http_mm_detection_does_not_queue_orders_and_retries(#[case] failur
         if failures < 3 { None } else { Some("Qy000878") }
     );
     assert_eq!(
-        state.account_queries.load(Ordering::Relaxed),
+        state.fee_queries.load(Ordering::Relaxed),
         (failures + 1).min(3)
     );
-    assert_eq!(state.account_query_failures.load(Ordering::Relaxed), 0);
+    assert_eq!(state.fee_query_failures.load(Ordering::Relaxed), 0);
 }
 
-async fn handle_account_details(State(state): State<TestServerState>) -> Response {
-    state.account_queries.fetch_add(1, Ordering::Relaxed);
-    if state.account_query_blocked.load(Ordering::Relaxed) {
-        state.account_query_gate.notified().await;
+#[tokio::test]
+async fn test_http_attribution_preserves_newer_filtered_fee_after_delayed_category_response() {
+    let (addr, state) = start_order_capture_test_server().await.unwrap();
+    let client = BybitHttpClient::with_credentials(
+        "test-key".to_string(),
+        "test-secret".to_string(),
+        Some(format!("http://{addr}")),
+        2,
+        0,
+        1,
+        1,
+        5_000,
+        None,
+    )
+    .unwrap();
+    let category = BybitProductType::Linear;
+    state.fee_query_blocked.store(true, Ordering::Relaxed);
+
+    let full_request = tokio::spawn({
+        let client = client.clone();
+        async move { client.request_fee_rates(category, None, None).await }
+    });
+
+    wait_until_async(
+        || async { state.fee_queries.load(Ordering::Acquire) == 1 },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    state.maker_fee_bps.store(-1, Ordering::Relaxed);
+    state.fee_query_blocked.store(false, Ordering::Relaxed);
+    client
+        .request_fee_rates(category, Some("BTCUSDT".to_string()), None)
+        .await
+        .unwrap();
+    state.fee_query_gate.notify_one();
+    full_request.await.unwrap().unwrap();
+    let order = json!({"category":"linear","symbol":"BTCUSDT","side":"Buy","orderType":"Limit","qty":"0.01","price":"100"});
+    client.place_order(&order).await.unwrap();
+
+    let submissions = state.order_submissions.lock().await;
+    assert_eq!(submissions.len(), 1);
+    assert_eq!(submissions[0].referer, None);
+}
+
+#[tokio::test]
+async fn test_http_attribution_recovers_after_canceled_fee_lookup() {
+    let (addr, state) = start_order_capture_test_server().await.unwrap();
+    state.maker_fee_bps.store(-1, Ordering::Relaxed);
+    state.fee_query_blocked.store(true, Ordering::Relaxed);
+    let client = BybitHttpClient::with_credentials(
+        "test-key".to_string(),
+        "test-secret".to_string(),
+        Some(format!("http://{addr}")),
+        2,
+        0,
+        1,
+        1,
+        5_000,
+        None,
+    )
+    .unwrap();
+    let order = json!({"category":"linear", "symbol":"BTCUSDT", "side":"Buy", "orderType":"Limit", "qty":"0.01", "price":"100"});
+    client.place_order(&order).await.unwrap();
+    wait_until_async(
+        || async { state.fee_queries.load(Ordering::Relaxed) == 1 },
+        Duration::from_secs(5),
+    )
+    .await;
+    client.cancel_all_requests();
+    client.reset_cancellation_token();
+    state.fee_query_blocked.store(false, Ordering::Relaxed);
+    wait_until_async(
+        || async {
+            client.place_order(&order).await.unwrap();
+            state
+                .order_submissions
+                .lock()
+                .await
+                .last()
+                .unwrap()
+                .referer
+                .is_none()
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    state.fee_query_gate.notify_one();
+    assert_eq!(
+        state.order_submissions.lock().await[0].referer.as_deref(),
+        Some("Qy000878")
+    );
+    assert_eq!(state.fee_queries.load(Ordering::Relaxed), 2);
+}
+
+async fn handle_attribution_fee_rates(
+    State(state): State<TestServerState>,
+    Query(params): Query<BybitFeeRateParams>,
+) -> Response {
+    let maker_fee_bps = state.maker_fee_bps.load(Ordering::Relaxed);
+    let blocked = state.fee_query_blocked.load(Ordering::Relaxed);
+    let observation = state.fee_queries.fetch_add(1, Ordering::Release);
+    if blocked {
+        state.fee_query_gate.notified().await;
     }
 
     if state
-        .account_query_failures
+        .fee_query_failures
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
             remaining.checked_sub(1)
         })
@@ -222,12 +392,19 @@ async fn handle_account_details(State(state): State<TestServerState>) -> Respons
             .into_response();
     }
 
-    let mut response = load_test_data("http_get_user_query_api.json");
-    response["result"]["mktMakerLevel"] = json!(state.mm_level.load(Ordering::Relaxed).to_string());
+    let mut response = load_test_data("http_get_fee_rate.json");
+    if params.category == BybitProductType::Option {
+        response["result"]["list"] =
+            json!([{"symbol":"","baseCoin":"BTC","takerFeeRate":"0.0003"}]);
+    }
+
+    response["time"] = json!(1_704_470_400_123_u64 + observation as u64);
+    response["result"]["list"][0]["makerFeeRate"] =
+        json!(rust_decimal::Decimal::new(i64::from(maker_fee_bps), 4).to_string());
     Json(response).into_response()
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum RequiredInstrumentCachePath {
     Trades,
     FundingRates,
@@ -262,11 +439,11 @@ struct CapturedOrder {
 #[allow(dead_code)]
 #[derive(Clone)]
 struct TestServerState {
-    mm_level: Arc<AtomicU8>,
-    account_queries: Arc<AtomicUsize>,
-    account_query_failures: Arc<AtomicUsize>,
-    account_query_blocked: Arc<AtomicBool>,
-    account_query_gate: Arc<tokio::sync::Notify>,
+    maker_fee_bps: Arc<AtomicI8>,
+    fee_queries: Arc<AtomicUsize>,
+    fee_query_failures: Arc<AtomicUsize>,
+    fee_query_blocked: Arc<AtomicBool>,
+    fee_query_gate: Arc<tokio::sync::Notify>,
     request_count: Arc<tokio::sync::Mutex<usize>>,
     execution_response: Arc<tokio::sync::Mutex<Option<Value>>>,
     wallet_balance_requests: Arc<tokio::sync::Mutex<usize>>,
@@ -282,11 +459,11 @@ struct TestServerState {
 impl Default for TestServerState {
     fn default() -> Self {
         Self {
-            mm_level: Arc::new(AtomicU8::new(0)),
-            account_queries: Arc::new(AtomicUsize::new(0)),
-            account_query_failures: Arc::new(AtomicUsize::new(0)),
-            account_query_blocked: Arc::new(AtomicBool::new(false)),
-            account_query_gate: Arc::new(tokio::sync::Notify::new()),
+            maker_fee_bps: Arc::new(AtomicI8::new(0)),
+            fee_queries: Arc::new(AtomicUsize::new(0)),
+            fee_query_failures: Arc::new(AtomicUsize::new(0)),
+            fee_query_blocked: Arc::new(AtomicBool::new(false)),
+            fee_query_gate: Arc::new(tokio::sync::Notify::new()),
             request_count: Arc::new(tokio::sync::Mutex::new(0)),
             execution_response: Arc::default(),
             wallet_balance_requests: Arc::new(tokio::sync::Mutex::new(0)),
@@ -1228,7 +1405,6 @@ async fn handle_get_orders_history_reconciliation(
 #[allow(dead_code)]
 fn create_test_router(state: TestServerState) -> Router {
     Router::new()
-        .route("/v5/user/query-api", get(handle_account_details))
         .route("/v5/market/time", get(handle_get_server_time))
         .route("/v5/market/instruments-info", get(handle_get_instruments))
         .route("/v5/market/kline", get(handle_get_klines))
@@ -3899,12 +4075,11 @@ async fn test_request_bars_continues_pagination_when_first_page_only_partial() {
 #[allow(dead_code)]
 fn create_order_capture_test_router(state: TestServerState) -> Router {
     Router::new()
-        .route("/v5/user/query-api", get(handle_account_details))
         .route("/v5/market/time", get(handle_get_server_time))
         .route("/v5/market/instruments-info", get(handle_get_instruments))
         .route("/v5/order/create", post(handle_post_order_with_capture))
         .route("/v5/order/realtime", get(handle_get_orders))
-        .route("/v5/account/fee-rate", get(handle_get_fee_rate))
+        .route("/v5/account/fee-rate", get(handle_attribution_fee_rates))
         .with_state(state)
 }
 

@@ -18,7 +18,7 @@
 use super::{MAX_GROUP_SIZE, SbeCursor, SbeDecodeError};
 
 /// Group header encoding (u16 block length + u32 count).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GroupSizeEncoding {
     /// Encoded block length of each group entry.
     pub block_length: u16,
@@ -60,7 +60,7 @@ impl GroupSizeEncoding {
 }
 
 /// Compact group header encoding (u16 block length + u16 count).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GroupSize16Encoding {
     /// Encoded block length of each group entry.
     pub block_length: u16,

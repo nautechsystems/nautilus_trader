@@ -275,7 +275,7 @@ impl SubscriptionFixture {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ResetBehavior {
     #[default]
     Clear,

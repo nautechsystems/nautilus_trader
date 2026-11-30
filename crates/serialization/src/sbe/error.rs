@@ -21,7 +21,7 @@ use std::{error::Error, fmt::Display};
 pub const MAX_GROUP_SIZE: u32 = 10_000;
 
 /// SBE encode error.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SbeEncodeError {
     /// Fixed-length group does not contain the required number of entries.
     InvalidGroupSize {
@@ -98,7 +98,7 @@ impl Display for SbeEncodeError {
 impl Error for SbeEncodeError {}
 
 /// SBE decode error.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SbeDecodeError {
     /// Buffer too short to decode expected data.
     BufferTooShort {

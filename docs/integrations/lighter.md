@@ -137,7 +137,7 @@ The suffix separates spot and perpetual listings; outbound requests strip it and
 | Deployment | Environment | REST URL                              | WebSocket URL                              | L2 signing chain ID | Settlement | Default venue       |
 | ---------- | ----------- | ------------------------------------- | ------------------------------------------ | ------------------- | ---------- | ------------------- |
 | Lighter    | Mainnet     | `https://mainnet.zklighter.elliot.ai` | `wss://mainnet.zklighter.elliot.ai/stream` | 304                 | USDC       | `LIGHTER`           |
-| Lighter    | Testnet     | `https://testnet.zklighter.elliot.ai` | `wss://testnet.zklighter.elliot.ai/stream` | 300                 | USDC       | `LIGHTER`           |
+| Lighter    | Testnet     | `https://api.testnet.lighter.xyz`     | `wss://api.testnet.lighter.xyz/stream`     | 300                 | USDC       | `LIGHTER`           |
 | Robinhood  | Mainnet     | `https://api.rh.lighter.xyz`          | `wss://api.rh.lighter.xyz/stream`          | 466324              | USDG       | `LIGHTER_ROBINHOOD` |
 | Robinhood  | Testnet     | `https://api.rh-testnet.lighter.xyz`  | `wss://api.rh-testnet.lighter.xyz/stream`  | 300                 | USDG       | `LIGHTER_ROBINHOOD` |
 
@@ -433,7 +433,8 @@ flags and output format.
 ### Order identification
 
 Lighter uses a numeric venue order index and caller-supplied `client_order_index`. The adapter derives a
-31-bit index from Nautilus `ClientOrderId`, probing forward on collision.
+positive 31-bit index from Nautilus `ClientOrderId` and probes forward on collision. Lighter reserves zero for
+orders without a client index.
 
 **Live queries**: use the venue order ID for active and terminal history. Before that ID is known,
 the derived client index can query only active orders. Assigning the caller's client order ID requires
@@ -1066,10 +1067,15 @@ indexes from merging unrelated lifecycles.
 
 #### Report completeness
 
-Bounded mass status uses one cutoff for inactive orders and fills. A complete result requires:
+Bounded mass status rounds the lookback start down to a whole second so that fills pair with Lighter's
+whole-second order updates. Orders, fills, and the reported `lookback_start` use this boundary, which
+can extend the window by less than one second. Separate inactive-order and fill queries keep the requested start and end,
+both inclusive.
+
+A complete result requires:
 
 - All required order, fill, and position sources to succeed.
-- Every historical fill to map to its order.
+- Every fill in the window to map to its order.
 
 Held events, unresolved modifications, or updates awaiting cache application make withheld order, fill,
 and position sources incomplete.
@@ -1468,8 +1474,9 @@ Batch commands wait for readiness, including those received during refresh.
 
 Within a session:
 
-- Venue confirmations advance the local nonce window.
-- Definitive rejections or pre-handoff failures may roll back its latest nonce.
+- Admission acknowledgements and applied transaction updates advance the local nonce window.
+- A definitive rejection or pre-handoff failure rolls back its nonce only while that nonce is the latest
+  issued and above the local baseline.
 - Stale state triggers a `GET /api/v1/nextNonce` resync.
 
 Outcomes that may have reached the venue retain their pending nonce and order identity for WebSocket
@@ -1603,7 +1610,7 @@ Set `LiveExecutionEngineConfig.reconciliation_instrument_ids` to scope reconcili
 - [Get started](https://apidocs.lighter.xyz/docs/get-started)
 - [Trading and signing](https://apidocs.lighter.xyz/docs/trading)
 - [Core concepts and nonces](https://apidocs.lighter.xyz/docs/core-concepts)
-- [Environments and endpoints](https://apidocs.lighter.xyz/docs/environments)
+- [Environments and endpoints](https://docs.lighter.xyz/developers/getting-started/environments)
 - [Lighter on Robinhood Chain](https://apidocs.lighter.xyz/docs/lighter-rh)
 - [API keys](https://apidocs.lighter.xyz/docs/api-keys)
 - [Account types](https://apidocs.lighter.xyz/docs/account-types)

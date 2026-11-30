@@ -69,7 +69,7 @@ pub enum BinanceFuturesWsTradingCommand {
 ///
 /// These messages are emitted by the handler and consumed by the client
 /// for routing to callers or the execution engine.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum BinanceFuturesWsTradingMessage {
     /// Connection established.
     Connected,
@@ -143,7 +143,7 @@ pub enum BinanceFuturesWsTradingMessage {
 /// Metadata for a pending request.
 ///
 /// Stored in the handler to match responses to their originating requests.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum BinanceFuturesWsTradingRequestMeta {
     /// Pending order placement.
     PlaceOrder,
@@ -156,7 +156,7 @@ pub enum BinanceFuturesWsTradingRequestMeta {
 /// WebSocket Trading API request wrapper.
 ///
 /// Requests are sent as JSON text frames, responses come back as JSON text.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct BinanceFuturesWsTradingRequest {
     /// Unique request ID for correlation.
     pub id: String,
@@ -185,7 +185,7 @@ impl BinanceFuturesWsTradingRequest {
 /// WebSocket Trading API response envelope.
 ///
 /// Binance Futures WS API returns responses in this format.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceFuturesWsTradingResponse {
     /// Request ID for correlation.
     pub id: String,
@@ -201,7 +201,7 @@ pub struct BinanceFuturesWsTradingResponse {
 }
 
 /// Error details within a WebSocket Trading API response.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceFuturesWsTradingResponseError {
     /// Error code from venue.
     pub code: i32,

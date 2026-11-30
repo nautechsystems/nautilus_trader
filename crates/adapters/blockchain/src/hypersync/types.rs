@@ -5,7 +5,7 @@ use alloy::primitives::{Address, B256, Bytes, U64, U256};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// A contract log returned by HyperSync.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HypersyncLog {
     /// Whether a chain reorganization removed the event.
     pub removed: Option<bool>,
@@ -44,7 +44,7 @@ pub struct HypersyncLog {
 }
 
 /// Selected block fields returned by HyperSync.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct HypersyncBlock {
     /// Block number.
     #[serde(default, deserialize_with = "optional_quantity")]

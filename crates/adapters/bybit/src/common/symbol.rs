@@ -30,7 +30,7 @@ fn has_valid_suffix(value: &str) -> bool {
 }
 
 /// Represents a Bybit symbol augmented with a product-type suffix.
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BybitSymbol {
     value: Ustr,
 }

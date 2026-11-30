@@ -27,10 +27,12 @@ use std::{
 
 use ahash::AHashMap;
 use anyhow::Context;
+use futures_util::Stream;
 use ibapi::{
     contracts::{Contract, Currency as IBCurrency, Exchange as IBExchange, SecurityType, Symbol},
     market_data::IgnoreSize,
-    prelude::{StreamExt, SubscriptionItemStreamExt},
+    prelude::StreamExt,
+    subscriptions::SubscriptionItem,
 };
 use nautilus_common::{
     clients::{DataClient, execute_bar_subscriptions, execute_instrument_subscriptions},
@@ -132,7 +134,7 @@ struct SubscriptionInfo {
 }
 
 /// Type of subscription.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum SubscriptionType {
     /// Quote subscription.
     Quotes,
@@ -1613,6 +1615,7 @@ impl DataClient for InteractiveBrokersDataClient {
             self.spawn_command(async move {
                 let mut failures = failures;
                 let mut loaded_instrument_ids = Vec::new();
+                let matches_venue = |id: &InstrumentId| cmd.venue.is_none_or(|venue| id.venue == venue);
 
                 // Load instruments from contracts if provided
                 if !contract_specs_to_load_clone.is_empty() {
@@ -1672,6 +1675,7 @@ impl DataClient for InteractiveBrokersDataClient {
                         .get_all()
                         .into_iter()
                         .map(|inst| inst.id())
+                        .filter(matches_venue)
                         .collect();
 
                     if !all_instrument_ids.is_empty()
@@ -1684,6 +1688,7 @@ impl DataClient for InteractiveBrokersDataClient {
                 }
 
                 let instruments = if return_loaded_only {
+                    loaded_instrument_ids.retain(matches_venue);
                     instrument_provider.find_all(&loaded_instrument_ids)
                 } else {
                     Vec::new()
@@ -1828,10 +1833,9 @@ impl DataClient for InteractiveBrokersDataClient {
 
                 match builder.bid_ask(IgnoreSize::No).await {
                     Ok(subscription) => {
-                        let mut subscription = subscription.filter_data();
                         let mut batch_quotes = Vec::new();
 
-                        while let Some(tick_result) = subscription.next().await {
+                        let completion = read_historical_tick_page(subscription, |tick_result| {
                             let tick = match tick_result {
                                 Ok(tick) => tick,
                                 Err(e) => {
@@ -1839,7 +1843,7 @@ impl DataClient for InteractiveBrokersDataClient {
                                     failures.push(format!(
                                         "Historical quote ticks stream error: {e:?}"
                                     ));
-                                    continue;
+                                    return;
                                 }
                             };
 
@@ -1864,7 +1868,8 @@ impl DataClient for InteractiveBrokersDataClient {
                                     failures.extend(tick_parse_failure("quote", instrument_id, &e));
                                 }
                             }
-                        }
+                        })
+                        .await;
 
                         let page = extend_historical_tick_batch(
                             &mut all_quotes,
@@ -1877,6 +1882,11 @@ impl DataClient for InteractiveBrokersDataClient {
                             |quote| quote.ts_event,
                         );
                         outcome = Some(page);
+
+                        if let Err(notice) = completion {
+                            failures.push(notice.to_string());
+                            break;
+                        }
 
                         if page != TickPageOutcome::Continue {
                             break;
@@ -2042,10 +2052,9 @@ impl DataClient for InteractiveBrokersDataClient {
 
                 match builder.trade().await {
                     Ok(subscription) => {
-                        let mut subscription = subscription.filter_data();
                         let mut batch_trades = Vec::new();
 
-                        while let Some(tick_result) = subscription.next().await {
+                        let completion = read_historical_tick_page(subscription, |tick_result| {
                             let tick = match tick_result {
                                 Ok(tick) => tick,
                                 Err(e) => {
@@ -2053,7 +2062,7 @@ impl DataClient for InteractiveBrokersDataClient {
                                     failures.push(format!(
                                         "Historical trade ticks stream error: {e:?}"
                                     ));
-                                    continue;
+                                    return;
                                 }
                             };
 
@@ -2069,7 +2078,7 @@ impl DataClient for InteractiveBrokersDataClient {
                                     "Skipping historical trade tick with no size for {}",
                                     instrument_id
                                 );
-                                continue;
+                                return;
                             };
 
                             // IB reports some trades with a zero size, which a Nautilus trade
@@ -2078,7 +2087,7 @@ impl DataClient for InteractiveBrokersDataClient {
                                 tracing::debug!(
                                     "Skipping historical trade tick with zero size for {instrument_id}"
                                 );
-                                continue;
+                                return;
                             }
 
                             match super::parse::parse_trade_tick(
@@ -2097,7 +2106,8 @@ impl DataClient for InteractiveBrokersDataClient {
                                     failures.extend(tick_parse_failure("trade", instrument_id, &e));
                                 }
                             }
-                        }
+                        })
+                        .await;
 
                         let page = extend_historical_tick_batch(
                             &mut all_trades,
@@ -2110,6 +2120,11 @@ impl DataClient for InteractiveBrokersDataClient {
                             |trade| trade.ts_event,
                         );
                         outcome = Some(page);
+
+                        if let Err(notice) = completion {
+                            failures.push(notice.to_string());
+                            break;
+                        }
 
                         if page != TickPageOutcome::Continue {
                             break;
@@ -2627,6 +2642,27 @@ impl HistoryCoverage {
     }
 }
 
+/// Delivers ticks and stream errors to the page reader. A lag notice marks a gap in this
+/// page, so the caller can return the ticks already received with the failure.
+async fn read_historical_tick_page<T>(
+    mut subscription: impl Stream<Item = Result<SubscriptionItem<T>, ibapi::Error>> + Unpin,
+    mut receive: impl FnMut(Result<T, ibapi::Error>),
+) -> Result<(), ibapi::Notice> {
+    while let Some(item) = subscription.next().await {
+        match item {
+            Ok(SubscriptionItem::Data(tick)) => receive(Ok(tick)),
+            Ok(SubscriptionItem::Notice(notice)) if notice.code == ibapi::SUBSCRIPTION_LAG_CODE => {
+                return Err(notice);
+            }
+            Ok(SubscriptionItem::Notice(notice)) => {
+                tracing::warn!("IB historical tick notice: {notice}");
+            }
+            Err(e) => receive(Err(e)),
+        }
+    }
+    Ok(())
+}
+
 /// Returns the coverage of a backward historical tick request whose pagination ended with
 /// `outcome`, or `None` when it requested no page.
 ///
@@ -2684,8 +2720,8 @@ fn bar_coverage(
 ///
 /// `fetch` runs one request; each request keeps the bars IB stamps within its own bounds (see
 /// [`BarRequest::keeps`]), and `convert` turns an IB bar into a Nautilus bar, or `None` when the
-/// bar falls outside the window. The first request that fails, or whose download ends before IB
-/// sends `HistoricalDataEnd`, ends the window, and the bars fetched before it are kept.
+/// bar falls outside the window. A failed fetch or an incomplete page stops pagination. Bars
+/// already received, including those on the incomplete page, stay in the response.
 async fn fetch_bar_window<F, Fut>(
     bar_type: BarType,
     requests: Vec<BarRequest>,
@@ -2730,10 +2766,7 @@ where
             }
         }
 
-        if !download_finished(&historical_data) {
-            let failure = format!(
-                "Historical data download for {bar_type} over {bar_request:?} ended before IB sent HistoricalDataEnd"
-            );
+        if let Some(failure) = bar_page_failure(bar_type, bar_request, &historical_data) {
             tracing::warn!("{failure}");
             failures.push(failure);
             break;
@@ -2743,15 +2776,29 @@ where
     (bars, failures)
 }
 
-/// Returns whether IB ended the download of `historical_data` with `HistoricalDataEnd`.
-///
-/// The pinned ibapi sets the start and end of the window only from that message, and returns the
-/// bars with both at the Unix epoch when the stream closes before it (fixed upstream in
-/// wboayue/rust-ibapi#967, which returns an error instead). [`BarRequest::apply`] does not use
-/// ibapi's `between`, which would overwrite both with the requested bounds.
-fn download_finished(historical_data: &ibapi::market_data::historical::HistoricalData) -> bool {
-    historical_data.start.unix_timestamp_nanos() != 0
-        || historical_data.end.unix_timestamp_nanos() != 0
+/// The pinned ibapi leaves both bounds at the Unix epoch if the stream closes before
+/// `HistoricalDataEnd`. [`BarRequest::apply`] preserves the bounds from that message.
+fn bar_page_failure(
+    bar_type: BarType,
+    request: BarRequest,
+    data: &ibapi::market_data::historical::HistoricalData,
+) -> Option<String> {
+    let (start, end) = (data.start, data.end);
+    if start == time::OffsetDateTime::UNIX_EPOCH && end == time::OffsetDateTime::UNIX_EPOCH {
+        return Some(format!(
+            "Historical data download for {bar_type} over {request:?} ended before IB sent HistoricalDataEnd"
+        ));
+    }
+
+    if let BarRequest::Between(from, to) = request
+        && (start.unix_timestamp_nanos() > from.as_nanosecond()
+            || end.unix_timestamp_nanos() < to.as_nanosecond())
+    {
+        return Some(format!(
+            "HistoricalDataEnd for {bar_type} covered {start} to {end}, requested {from} to {to}"
+        ));
+    }
+    None
 }
 
 /// The event for a response, by its coverage: a complete response completes the response
@@ -2887,7 +2934,11 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::{common::consts::IB_CLIENT_ID, data::convert::ib_bar_timestamp_to_unix_nanos};
+    use crate::{
+        common::consts::IB_CLIENT_ID,
+        data::convert::ib_bar_timestamp_to_unix_nanos,
+        stubs::{IbExchange, with_ib_replay},
+    };
 
     #[rstest]
     #[case(true, ibapi::market_data::TradingHours::Regular)]
@@ -3228,6 +3279,36 @@ mod tests {
     }
 
     #[rstest]
+    #[case::lag_after_tick(ibapi::SUBSCRIPTION_LAG_CODE, &[1], true)]
+    #[case::farm_notice(2108, &[1, 2], false)]
+    #[tokio::test]
+    async fn test_historical_tick_page_notice(
+        #[case] code: i32,
+        #[case] expected_ticks: &[u64],
+        #[case] failed: bool,
+    ) {
+        let notice = ibapi::Notice {
+            request_id: None,
+            code,
+            message: "test notice".into(),
+            error_time: None,
+            advanced_order_reject_json: String::new(),
+        };
+        let stream = futures_util::stream::iter([
+            Ok(SubscriptionItem::Data(1_u64)),
+            Ok(SubscriptionItem::Notice(notice)),
+            Ok(SubscriptionItem::Data(2)),
+        ]);
+        let mut ticks = Vec::new();
+        let completion = read_historical_tick_page(stream, |item| ticks.push(item.unwrap())).await;
+        assert_eq!(ticks, expected_ticks);
+        assert_eq!(
+            completion.err().map(|notice| notice.code),
+            failed.then_some(code)
+        );
+    }
+
+    #[rstest]
     #[case::reached_start(true, None, Some(TickPageOutcome::ReachedStart), true, &[], HistoryCoverage::Complete)]
     #[case::window_not_final(true, None, Some(TickPageOutcome::ReachedStart), false, &[], HistoryCoverage::Unverified)]
     #[case::failure_wins(true, None, Some(TickPageOutcome::ReachedStart), true, &["stream error"], HistoryCoverage::Failed("stream error".to_string()))]
@@ -3379,6 +3460,103 @@ mod tests {
                     .to_string()
             )
         );
+    }
+
+    #[rstest]
+    #[case::all_venues(None, false, &["AAPL.XNAS", "USD/JPY.IDEALPRO"])]
+    #[case::only_requested_venue(Some("XNAS"), false, &["AAPL.XNAS"])]
+    #[case::no_matching_venue(Some("XNYS"), false, &[])]
+    #[case::malformed_spec_with_valid_rows(Some("XNAS"), true, &["AAPL.XNAS"])]
+    #[tokio::test]
+    async fn test_request_instruments_applies_contract_id_and_venue(
+        #[case] venue: Option<&str>,
+        #[case] malformed: bool,
+        #[case] expected_ids: &[&str],
+    ) {
+        use nautilus_model::instruments::stubs::{equity_aapl, usdjpy_idealpro};
+
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        nautilus_common::live::runner::replace_data_event_sender(sender);
+        let config = InteractiveBrokersDataClientConfig::default();
+        let provider = Arc::new(
+            InteractiveBrokersInstrumentProvider::new(config.instrument_provider.clone()).unwrap(),
+        );
+        provider.insert_test_instrument(equity_aapl().into(), 265_598, 1);
+        provider.insert_test_instrument(usdjpy_idealpro().into(), 1_234, 1);
+        let mut client =
+            InteractiveBrokersDataClient::new(*IB_CLIENT_ID, config, provider).unwrap();
+
+        // Both real IDs are cached. Only the IB handshake is needed.
+        let mut exchanges: Vec<IbExchange> =
+            serde_json::from_str(include_str!("../../test_data/option_chain_responses.json"))
+                .unwrap();
+        exchanges.truncate(1);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(crate::stubs::serve_ib_exchanges(
+            listener, exchanges, done_rx,
+        ));
+        client.ib_client = Some(
+            crate::common::shared_client::get_or_connect("127.0.0.1", port, 7, 5, None)
+                .await
+                .unwrap(),
+        );
+
+        let mut specs = serde_json::json!([{"conId": 265_598}, {"conId": 1_234}]);
+
+        if malformed {
+            // Narrowing this ID to i32 would alias AAPL.
+            specs
+                .as_array_mut()
+                .unwrap()
+                .insert(0, serde_json::json!({"conId": 4_295_232_894_i64}));
+            specs = serde_json::Value::String(specs.to_string());
+        }
+        let params = Params::new([("ib_contracts".into(), specs)].into());
+        let venue = venue.map(Venue::from);
+        let request_id = UUID4::new();
+        client
+            .request_instruments(RequestInstruments::new(
+                None,
+                None,
+                Some(*IB_CLIENT_ID),
+                venue,
+                request_id,
+                UnixNanos::default(),
+                Some(params),
+            ))
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        client.ib_client.as_ref().unwrap().disconnect().await;
+        done_tx.send(()).unwrap();
+        server.await.unwrap();
+
+        let response = match &event {
+            DataEvent::ResponseEnvelope(envelope) if !malformed && envelope.completed() => {
+                envelope.response()
+            }
+            DataEvent::RequestFailed(failure) if malformed => {
+                assert!(failure.reason.contains("conId"), "{}", failure.reason);
+                failure.response.as_ref()
+            }
+            _ => panic!("unexpected instruments response: {event:?}"),
+        };
+        let Some(DataResponse::Instruments(response)) = response else {
+            panic!("missing instrument batch");
+        };
+        assert_eq!(response.correlation_id, request_id);
+        assert_eq!(response.venue, venue.unwrap_or(*IB_VENUE));
+        let ids: Vec<_> = response.data.iter().map(Instrument::id).collect();
+        let expected: Vec<_> = expected_ids
+            .iter()
+            .copied()
+            .map(InstrumentId::from)
+            .collect();
+        assert_eq!(ids, expected);
     }
 
     #[rstest]
@@ -3569,7 +3747,63 @@ mod tests {
     }
 
     #[rstest]
-    fn test_fetch_bar_window_drops_bars_outside_a_between_request() {
+    #[case::starts_late("2026-09-24T12:20:00Z", &["2026-09-24T12:35:01Z"])]
+    #[case::second_page_ends_early(
+        "2026-09-24T12:00:03Z",
+        &["2026-09-24T12:35:01Z", "2026-09-24T12:05:01Z", "2026-09-24T12:15:01Z"],
+    )]
+    #[tokio::test]
+    async fn test_short_bar_page_fails_with_received_bars(
+        #[case] start: &str,
+        #[case] expected_closes: &[&str],
+    ) {
+        let bar_type = BarType::from("AAPL.NASDAQ-1-SECOND-LAST-EXTERNAL");
+        let range = BarRequestRange::Between(
+            start.parse().unwrap(),
+            Some("2026-09-24T12:40:00Z".parse().unwrap()),
+        );
+        let requests = range.requests(&bar_type.spec());
+        let mut exchanges: Vec<IbExchange> = serde_json::from_str(include_str!(
+            "../../test_data/historical_bar_responses.json"
+        ))
+        .unwrap();
+        exchanges.truncate(1 + requests.len()); // Start API, then the requested pages
+        let (bars, failures) = with_ib_replay(exchanges, async |ib| {
+            let contract = Contract::stock("AAPL").build();
+            let size = bar_type_to_ib_bar_size(&bar_type).unwrap();
+            fetch_bar_window(
+                bar_type,
+                requests,
+                |request| request.apply(ib.historical_data(&contract, size)).fetch(),
+                |bar| ib_bar_to_nautilus_bar(bar, bar_type, IbPriceConverter::new(2), 0).map(Some),
+            )
+            .await
+        })
+        .await;
+
+        let closes: Vec<_> = bars
+            .iter()
+            .map(|bar| jiff::Timestamp::from(bar.ts_event))
+            .collect();
+        let expected: Vec<_> = expected_closes
+            .iter()
+            .map(|s| s.parse::<jiff::Timestamp>().unwrap())
+            .collect();
+        assert_eq!(closes, expected);
+        let coverage = bar_coverage(Some(range), None, true, true, &failures);
+        assert!(
+            matches!(&coverage, HistoryCoverage::Failed(reason) if reason.contains("HistoricalDataEnd")),
+            "{coverage:?}"
+        );
+    }
+
+    #[rstest]
+    #[case::exact_bounds(60, 180)]
+    #[case::wider_bounds(0, 240)]
+    fn test_fetch_bar_window_drops_bars_outside_a_between_request(
+        #[case] start: i64,
+        #[case] end: i64,
+    ) {
         let bar_type = BarType::from(BAR_TYPE);
         let at = |second: i64| jiff::Timestamp::from_second(second).unwrap();
         let mut converted = 0_u64;
@@ -3577,7 +3811,7 @@ mod tests {
         let (bars, failures) = get_runtime().block_on(fetch_bar_window(
             bar_type,
             vec![BarRequest::Between(at(60), at(180))],
-            |_| async { Ok(ib_download(0, 240, 4)) },
+            |_| async { Ok(ib_download(start, end, 4)) },
             |ib_bar| {
                 converted += 1;
                 Ok(Some(Bar::new(

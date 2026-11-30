@@ -22,19 +22,19 @@ use strum::{Display, EnumIter, EnumString, FromRepr};
 /// The state of a component within the system.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
-    FromRepr,
+    Hash,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
@@ -97,18 +97,18 @@ impl ComponentState {
 /// A trigger condition for a component within the system.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
-    FromRepr,
+    Hash,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
@@ -165,18 +165,18 @@ pub enum ComponentTrigger {
 /// Represents the environment context for a Nautilus system.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
-    FromRepr,
+    Hash,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
@@ -206,18 +206,18 @@ pub enum Environment {
 /// The log level for log messages.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
-    FromRepr,
+    Hash,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
@@ -268,18 +268,18 @@ pub enum LogLevel {
 /// The log color for log messages.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
-    FromRepr,
+    Hash,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
@@ -368,7 +368,7 @@ impl From<Level> for LogColor {
 /// An ANSI log line format specifier.
 /// This is used for formatting log messages with ANSI escape codes.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, FromRepr, EnumString, Display)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Display, EnumString, FromRepr)]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 #[cfg_attr(
@@ -409,19 +409,19 @@ pub enum LogFormat {
 /// The serialization encoding.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
-    FromRepr,
+    Hash,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]

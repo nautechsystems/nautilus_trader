@@ -52,7 +52,7 @@ use crate::{
 };
 
 /// Information about a consolidation query to be executed.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct ConsolidationQuery {
     /// Start timestamp for the query range (inclusive, in nanoseconds).
     pub query_start: u64,

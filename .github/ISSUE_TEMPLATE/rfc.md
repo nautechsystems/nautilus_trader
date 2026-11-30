@@ -32,8 +32,11 @@ before opening an RFC. Topics excluded there are also out of scope for proposals
 
 ## Context
 
-What would you like to propose? This could be improvements, refinements, optimizations, process
-changes, or other significant topics.
+What problem are you trying to solve, and who does it affect?
+
+## Proposal
+
+What change do you propose, and how would it address the problem?
 
 ## Considerations
 

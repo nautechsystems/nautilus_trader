@@ -23,7 +23,7 @@ use crate::{
     identifiers::{ClientOrderId, InstrumentId},
 };
 
-#[derive(thiserror::Error, Debug, PartialEq)]
+#[derive(Debug, PartialEq, thiserror::Error)]
 pub enum InvalidBookOperation {
     #[error("Invalid book operation: cannot pre-process order for {0} book")]
     PreProcessOrder(BookType),
@@ -33,7 +33,7 @@ pub enum InvalidBookOperation {
     Update(BookType),
 }
 
-#[derive(thiserror::Error, Debug, PartialEq)]
+#[derive(Debug, PartialEq, thiserror::Error)]
 pub enum BookIntegrityError {
     #[error("Integrity error: order not found: order_id={0}, sequence={1}, ts_event={2}")]
     OrderNotFound(u64, u64, UnixNanos),
@@ -53,7 +53,7 @@ pub enum BookIntegrityError {
     InstrumentMismatch(InstrumentId, InstrumentId),
 }
 
-#[derive(thiserror::Error, Debug, PartialEq)]
+#[derive(Debug, PartialEq, thiserror::Error)]
 pub enum BookViewError {
     #[error("Instrument ID mismatch: book={0}, own_book={1}")]
     InstrumentMismatch(InstrumentId, InstrumentId),
@@ -62,7 +62,7 @@ pub enum BookViewError {
     OppositeInstrumentMatch(InstrumentId, InstrumentId),
 }
 
-#[derive(thiserror::Error, Debug, PartialEq)]
+#[derive(Debug, PartialEq, thiserror::Error)]
 pub enum OwnBookError {
     #[error("Own book order not found in cache: client_order_id={client_order_id}")]
     OrderNotFoundInCache { client_order_id: ClientOrderId },

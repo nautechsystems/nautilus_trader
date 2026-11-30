@@ -34,7 +34,7 @@ use crate::common::enums::{
 /// # References
 ///
 /// <https://docs.dydx.trade/developers/indexer/websockets>
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxSubscription {
     /// The operation type (subscribe/unsubscribe).
     #[serde(rename = "type")]
@@ -47,7 +47,7 @@ pub struct DydxSubscription {
 }
 
 /// Generic subscription/unsubscription confirmation message.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxWsSubscriptionMsg {
     /// The message type ("subscribed" or "unsubscribed").
     /// Note: This field may be consumed by serde's tag attribute when nested in tagged enums.
@@ -66,7 +66,7 @@ pub struct DydxWsSubscriptionMsg {
 }
 
 /// Connection established message.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxWsConnectedMsg {
     /// The message type ("connected").
     #[serde(rename = "type")]
@@ -78,7 +78,7 @@ pub struct DydxWsConnectedMsg {
 }
 
 /// Single channel data update message.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxWsChannelDataMsg {
     /// The message type (may be absent for channel updates).
     #[serde(rename = "type", default)]
@@ -101,7 +101,7 @@ pub struct DydxWsChannelDataMsg {
 }
 
 /// Batch channel data update message (multiple updates in one message).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxWsChannelBatchDataMsg {
     /// The message type (may be absent for batch channel updates).
     #[serde(rename = "type", default)]
@@ -131,7 +131,7 @@ pub struct DydxWsChannelBatchDataMsg {
 /// # References
 ///
 /// <https://github.com/dydxprotocol/v4-clients/blob/main/v4-client-rs/client/src/indexer/sock/messages.rs#L253>
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "channel")]
 pub enum DydxWsFeedMessage {
     /// Subaccount updates (orders, fills, positions).
@@ -158,7 +158,7 @@ pub enum DydxWsFeedMessage {
 }
 
 /// Subaccounts channel messages (second level, type-tagged).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum DydxWsSubaccountsMessage {
     /// Initial subscription confirmation.
@@ -173,7 +173,7 @@ pub enum DydxWsSubaccountsMessage {
 }
 
 /// Orderbook channel messages (second level, type-tagged).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum DydxWsOrderbookMessage {
     /// Initial subscription confirmation.
@@ -191,7 +191,7 @@ pub enum DydxWsOrderbookMessage {
 }
 
 /// Trades channel messages (second level, type-tagged).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum DydxWsTradesMessage {
     /// Initial subscription confirmation.
@@ -206,7 +206,7 @@ pub enum DydxWsTradesMessage {
 }
 
 /// Markets channel messages (second level, type-tagged).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum DydxWsMarketsMessage {
     /// Initial subscription confirmation.
@@ -221,7 +221,7 @@ pub enum DydxWsMarketsMessage {
 }
 
 /// Candles channel messages (second level, type-tagged).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum DydxWsCandlesMessage {
     /// Initial subscription confirmation.
@@ -236,7 +236,7 @@ pub enum DydxWsCandlesMessage {
 }
 
 /// Parent subaccounts channel messages (second level, type-tagged).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum DydxWsParentSubaccountsMessage {
     /// Initial subscription confirmation.
@@ -251,7 +251,7 @@ pub enum DydxWsParentSubaccountsMessage {
 }
 
 /// Block height channel messages (second level, type-tagged).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum DydxWsBlockHeightMessage {
     /// Initial subscription confirmation.
@@ -266,7 +266,7 @@ pub enum DydxWsBlockHeightMessage {
 }
 
 /// Generic message structure for initial classification (fallback for non-channel messages).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxWsGenericMsg {
     /// The message type.
     #[serde(rename = "type")]
@@ -333,14 +333,14 @@ impl DydxWsGenericMsg {
 }
 
 /// Block height subscription confirmed contents.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxBlockHeightSubscribedContents {
     pub height: String,
     pub time: Timestamp,
 }
 
 /// Block height subscription confirmed message.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxWsBlockHeightSubscribedData {
     pub connection_id: String,
     pub message_id: u64,
@@ -349,7 +349,7 @@ pub struct DydxWsBlockHeightSubscribedData {
 }
 
 /// Block height channel data contents.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxBlockHeightChannelContents {
     #[serde(rename = "blockHeight")]
     pub block_height: String,
@@ -357,7 +357,7 @@ pub struct DydxBlockHeightChannelContents {
 }
 
 /// Block height channel data message.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxWsBlockHeightChannelData {
     pub connection_id: String,
     pub message_id: u64,
@@ -367,7 +367,7 @@ pub struct DydxWsBlockHeightChannelData {
 }
 
 /// Oracle price data for a market (simple format from channel_data).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DydxOraclePriceMarket {
     /// Oracle price.
@@ -378,7 +378,7 @@ pub struct DydxOraclePriceMarket {
 ///
 /// This matches the `TradingPerpetualMarket` type from dYdX WebSocket docs.
 /// All fields are optional since WebSocket may send partial updates.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DydxMarketTradingUpdate {
     /// Market ticker (e.g., "BTC-USD").
@@ -447,7 +447,7 @@ pub struct DydxMarketTradingUpdate {
 ///
 /// Initial subscription responses use `markets` with full market objects.
 /// Subsequent `channel_data` updates use `oraclePrices` and `trading` with partial deltas.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DydxMarketsContents {
     /// Oracle prices by market symbol (channel_data updates).
@@ -462,7 +462,7 @@ pub struct DydxMarketsContents {
 }
 
 /// Trade message from v4_trades channel.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DydxTrade {
     /// Trade ID.
@@ -484,14 +484,14 @@ pub struct DydxTrade {
 }
 
 /// Contents of v4_trades channel_data message.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxTradeContents {
     /// Array of trades.
     pub trades: Vec<DydxTrade>,
 }
 
 /// Candle/bar data from v4_candles channel.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DydxCandle {
     /// Base token volume (may be absent in partial updates).
@@ -529,7 +529,7 @@ pub struct DydxCandle {
 pub type PriceLevel = (String, String);
 
 /// Contents of v4_orderbook channel_data/channel_batch_data messages.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxOrderbookContents {
     /// Bid price levels.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -540,7 +540,7 @@ pub struct DydxOrderbookContents {
 }
 
 /// Price level for orderbook snapshot (structured format).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxPriceLevel {
     /// Price.
     pub price: String,
@@ -549,7 +549,7 @@ pub struct DydxPriceLevel {
 }
 
 /// Contents of v4_orderbook subscribed (snapshot) message.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxOrderbookSnapshotContents {
     /// Bid price levels.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -560,7 +560,7 @@ pub struct DydxOrderbookSnapshotContents {
 }
 
 /// Subaccount balance update.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxAssetBalance {
     pub symbol: Ustr,
     pub side: DydxPositionSide,
@@ -570,7 +570,7 @@ pub struct DydxAssetBalance {
 }
 
 /// Subaccount perpetual position.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxPerpetualPosition {
     pub market: Ustr,
     pub status: DydxPositionStatus,
@@ -599,7 +599,7 @@ pub struct DydxPerpetualPosition {
 }
 
 /// Subaccount information.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxSubaccountInfo {
     pub address: String,
     #[serde(rename = "subaccountNumber")]
@@ -620,7 +620,7 @@ pub struct DydxSubaccountInfo {
 }
 
 /// Order message from WebSocket.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxWsOrderSubaccountMessageContents {
     pub id: String,
     #[serde(rename = "subaccountId")]
@@ -662,7 +662,7 @@ pub struct DydxWsOrderSubaccountMessageContents {
 }
 
 /// Fill message from WebSocket.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxWsFillSubaccountMessageContents {
     pub id: String,
     #[serde(rename = "subaccountId")]
@@ -689,13 +689,13 @@ pub struct DydxWsFillSubaccountMessageContents {
 }
 
 /// Subaccount subscription contents.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxWsSubaccountsSubscribedContents {
     pub subaccount: Option<DydxSubaccountInfo>,
 }
 
 /// Subaccounts subscription confirmed message.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxWsSubaccountsSubscribed {
     pub connection_id: String,
     pub message_id: u64,
@@ -704,14 +704,14 @@ pub struct DydxWsSubaccountsSubscribed {
 }
 
 /// Subaccounts channel data contents.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxWsSubaccountsChannelContents {
     pub orders: Option<Vec<DydxWsOrderSubaccountMessageContents>>,
     pub fills: Option<Vec<DydxWsFillSubaccountMessageContents>>,
 }
 
 /// Subaccounts channel data message.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxWsSubaccountsChannelData {
     pub connection_id: String,
     pub message_id: u64,

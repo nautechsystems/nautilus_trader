@@ -20,11 +20,11 @@ use strum::{AsRefStr, Display, EnumIter, EnumString};
 #[derive(
     Clone,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,

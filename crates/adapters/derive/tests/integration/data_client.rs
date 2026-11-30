@@ -144,6 +144,7 @@ struct WsState {
     unsubscribe_frames: Arc<tokio::sync::Mutex<Vec<Value>>>,
     subscribe_failures: Arc<AtomicUsize>,
     unsubscribe_failures: Arc<AtomicUsize>,
+    unsubscribe_reply_gate: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
     deferred_subscribe_responses: Arc<AtomicUsize>,
     subscribe_response_gate: Arc<tokio::sync::Semaphore>,
     subscribe_response_count: Arc<AtomicUsize>,
@@ -161,6 +162,7 @@ impl Default for WsState {
             unsubscribe_frames: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             subscribe_failures: Arc::new(AtomicUsize::new(0)),
             unsubscribe_failures: Arc::new(AtomicUsize::new(0)),
+            unsubscribe_reply_gate: Arc::default(),
             deferred_subscribe_responses: Arc::new(AtomicUsize::new(0)),
             subscribe_response_gate: Arc::new(tokio::sync::Semaphore::new(0)),
             subscribe_response_count: Arc::new(AtomicUsize::new(0)),
@@ -518,36 +520,7 @@ async fn handle_ws(socket: WebSocket, state: WsState) {
                         }
                     }
                     "unsubscribe" => {
-                        state.unsubscribe_frames.lock().await.push(payload.clone());
-                        if state.subscribe_response_count.load(Ordering::SeqCst) == 0 {
-                            state
-                                .unsubscribe_before_subscribe_response
-                                .store(true, Ordering::SeqCst);
-                        }
-
-                        let reject = state
-                            .unsubscribe_failures
-                            .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
-                                remaining.checked_sub(1)
-                            })
-                            .is_ok();
-
-                        let reply = if reject {
-                            json!({"id": id, "error": {"code": -32603, "message": "unsubscribe denied"}})
-                        } else {
-                            let status: serde_json::Map<String, Value> =
-                                payload["params"]["channels"]
-                                    .as_array()
-                                    .unwrap()
-                                    .iter()
-                                    .map(|channel| {
-                                        (channel.as_str().unwrap().to_string(), json!("ok"))
-                                    })
-                                    .collect();
-
-                            json!({"id": id, "result": {"status": status, "remaining_subscriptions": []}})
-                        };
-
+                        let reply = unsubscribe_reply(&state, &payload, id).await;
                         if !send_ws_message(&sender, reply).await {
                             break;
                         }
@@ -561,6 +534,40 @@ async fn handle_ws(socket: WebSocket, state: WsState) {
     }
 
     state.connection_count.fetch_sub(1, Ordering::SeqCst);
+}
+
+async fn unsubscribe_reply(state: &WsState, payload: &Value, id: u64) -> Value {
+    state.unsubscribe_frames.lock().await.push(payload.clone());
+    let gate = state.unsubscribe_reply_gate.lock().await.take();
+    if let Some(gate) = gate {
+        let _ = gate.await;
+    }
+
+    if state.subscribe_response_count.load(Ordering::SeqCst) == 0 {
+        state
+            .unsubscribe_before_subscribe_response
+            .store(true, Ordering::SeqCst);
+    }
+
+    let reject = state
+        .unsubscribe_failures
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+            remaining.checked_sub(1)
+        })
+        .is_ok();
+
+    if reject {
+        json!({"id": id, "error": {"code": -32603, "message": "unsubscribe denied"}})
+    } else {
+        let status: serde_json::Map<String, Value> = payload["params"]["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|channel| (channel.as_str().unwrap().to_string(), json!("ok")))
+            .collect();
+
+        json!({"id": id, "result": {"status": status, "remaining_subscriptions": []}})
+    }
 }
 
 async fn send_ws_message(
@@ -981,6 +988,91 @@ async fn test_data_client_subscribes_dispatches_and_unsubscribes_exact_channels(
 }
 
 #[rstest]
+#[case::cached("ETH-PERP.DERIVE", "trades.perp.ETH", 3)]
+#[case::missing("ETH-20260627-3500-C.DERIVE", "trades.option.ETH", 6)]
+#[tokio::test]
+async fn test_queued_subscription_uses_lazy_loaded_instrument(
+    #[case] trade_instrument: &str,
+    #[case] trade_channel: &str,
+    #[case] expected_requests: usize,
+) {
+    let rest_state = RestState::default();
+    let ws_state = WsState::default();
+    let rest_addr = start_rest_server(rest_state.clone()).await;
+    let ws_addr = start_ws_server(ws_state.clone()).await;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+    let mut client = DeriveDataClient::new(*DERIVE_CLIENT_ID, config(rest_addr, ws_addr)).unwrap();
+    client.connect().await.unwrap();
+
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rest_state.instruments_gate.lock().await = Some(gate.clone());
+    *rest_state.instruments_response.lock().await =
+        Some(json!({"result": [load_json("perps/instrument_eth.json")]}));
+    let perp_id = InstrumentId::from("ETH-PERP.DERIVE");
+    client
+        .subscribe_quotes(subscribe_quotes(perp_id, None))
+        .unwrap();
+    wait_until_async(
+        || async { rest_state.requests().await.len() == 3 },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let trade_id = InstrumentId::from(trade_instrument);
+    client.subscribe_trades(subscribe_trades(trade_id)).unwrap();
+    *rest_state.instruments_response.lock().await = (trade_id == perp_id)
+        .then(|| json!({"error": {"code": 13000, "message": "catalog unavailable"}}));
+    gate.add_permits(3);
+
+    wait_for_subscribe(&ws_state, "ticker_slim.ETH-PERP.1000").await;
+    wait_for_subscribe(&ws_state, trade_channel).await;
+    assert_eq!(rest_state.requests().await.len(), expected_requests);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_lazy_load_rechecks_cache_after_waiting_for_refresh() {
+    let rest_state = RestState::default();
+    let rest_addr = start_rest_server(rest_state.clone()).await;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+
+    let config = DeriveDataClientConfig {
+        base_url_rest: Some(rest_url(rest_addr).into()),
+        ..Default::default()
+    };
+
+    let client = DeriveDataClient::new(*DERIVE_CLIENT_ID, config).unwrap();
+    let definition = serde_json::from_value(load_json("perps/instrument_eth.json")).unwrap();
+    let instrument = parse_derive_instrument_any(&definition, UnixNanos::default())
+        .unwrap()
+        .unwrap();
+    let id = instrument.id();
+
+    let guard = client.instrument_refresh_lock.lock().await;
+    let mut load = std::pin::pin!(DeriveDataClient::lazy_load_instrument(
+        client.http_client.clone(),
+        Arc::clone(&client.instruments),
+        id,
+        false,
+        &client.instrument_refresh_lock,
+        (
+            &client.data_sender,
+            &client.cancellation_token,
+            &client.subscription_lock
+        ),
+    ));
+    assert!(futures_util::poll!(&mut load).is_pending());
+    client.instruments.insert(id, instrument);
+    drop(guard);
+
+    load.await.unwrap();
+    assert!(rest_state.requests().await.is_empty());
+}
+
+#[rstest]
 #[tokio::test]
 async fn test_subscribe_book_depth_emits_depth_snapshot() {
     let rest_state = RestState::default();
@@ -1078,6 +1170,115 @@ async fn test_shared_orderbook_channel_unsubscribes_after_last_owner() {
         .count();
     assert_eq!(subscribe_count, 1);
     assert_eq!(ws_state.unsubscribes().await.len(), 1);
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::batch_pending_channels(false, false)]
+#[case::retain_reattached_channel(true, false)]
+#[case::release_while_subscribing(false, true)]
+#[tokio::test]
+async fn test_pending_channel_unsubscribes_are_batched(
+    #[case] reattach_ticker: bool,
+    #[case] pending_ticker: bool,
+) {
+    let ws_state = WsState::default();
+    let rest_addr = start_rest_server(RestState::default()).await;
+    let ws_addr = start_ws_server(ws_state.clone()).await;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    replace_data_event_sender(tx);
+    let mut client = connect_with_eth_currency(rest_addr, ws_addr).await;
+    let instrument_id = InstrumentId::from("ETH-PERP.DERIVE");
+    let book = "orderbook.ETH-PERP.1.10";
+    let ticker = "ticker_slim.ETH-PERP.1000";
+    let trades = "trades.perp.ETH";
+
+    client
+        .subscribe_book_deltas(subscribe_book_deltas(instrument_id, Some(10), None))
+        .unwrap();
+    client
+        .subscribe_trades(subscribe_trades(instrument_id))
+        .unwrap();
+
+    for channel in [book, trades] {
+        wait_for_subscribe(&ws_state, channel).await;
+    }
+
+    if pending_ticker {
+        ws_state
+            .deferred_subscribe_responses
+            .store(1, Ordering::SeqCst);
+    }
+
+    client
+        .subscribe_quotes(subscribe_quotes(instrument_id, None))
+        .unwrap();
+    wait_for_subscribe(&ws_state, ticker).await;
+
+    let (release_reply, gate) = tokio::sync::oneshot::channel();
+    *ws_state.unsubscribe_reply_gate.lock().await = Some(gate);
+    client
+        .unsubscribe_book_deltas(&unsubscribe_book_deltas(instrument_id, None))
+        .unwrap();
+
+    if pending_ticker {
+        let book_transition = client.channel_subscriptions.transition(book);
+        wait_until_async(
+            || async { book_transition.try_lock().is_err() },
+            Duration::from_secs(3),
+        )
+        .await;
+    } else {
+        wait_for_unsubscribe(&ws_state, book).await;
+    }
+
+    let trades_transition = client.channel_subscriptions.transition(trades);
+    let trades_guard = if reattach_ticker {
+        Some(trades_transition.lock().await)
+    } else {
+        None
+    };
+
+    client
+        .unsubscribe_quotes(&unsubscribe_quotes(instrument_id, None))
+        .unwrap();
+    client
+        .unsubscribe_trades(&unsubscribe_trades(instrument_id))
+        .unwrap();
+
+    if pending_ticker {
+        ws_state.subscribe_response_gate.add_permits(1);
+        wait_for_unsubscribe(&ws_state, book).await;
+    }
+
+    release_reply.send(()).unwrap();
+
+    if reattach_ticker {
+        let ticker_transition = client.channel_subscriptions.transition(ticker);
+        wait_until_async(
+            || async { ticker_transition.try_lock().is_err() },
+            Duration::from_secs(3),
+        )
+        .await;
+        client
+            .subscribe_quotes(subscribe_quotes(instrument_id, None))
+            .unwrap();
+    }
+
+    drop(trades_guard);
+    wait_for_unsubscribe(&ws_state, trades).await;
+    let frames = ws_state.unsubscribes().await;
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0]["params"]["channels"], json!([book]));
+
+    let expected = if reattach_ticker {
+        json!([trades])
+    } else {
+        json!([ticker, trades])
+    };
+
+    assert_eq!(frames[1]["params"]["channels"], expected);
 
     client.disconnect().await.unwrap();
 }
@@ -1585,6 +1786,25 @@ async fn test_quote_resubscribe_does_not_merge_pre_unsubscribe_cache() {
     );
 
     client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_connect_rejects_blank_only_currencies() {
+    let rest_addr = start_rest_server(RestState::default()).await;
+    let ws_addr = start_ws_server(WsState::default()).await;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+    let mut cfg = config(rest_addr, ws_addr);
+    cfg.currencies = vec![" ".to_string()];
+    let mut client = DeriveDataClient::new(*DERIVE_CLIENT_ID, cfg).unwrap();
+
+    let error = client.connect().await.unwrap_err();
+
+    assert_eq!(
+        error.root_cause().to_string(),
+        "DeriveInstrumentProvider requires at least one currency",
+    );
 }
 
 #[rstest]
@@ -4871,7 +5091,7 @@ async fn test_request_instruments_refreshes_v3_metadata() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     replace_data_event_sender(tx);
     let mut cfg = config(rest_addr, ws_addr);
-    cfg.currencies = vec!["ETH".to_string()];
+    cfg.currencies = vec![" ETH ".to_string(), " ".to_string()];
     let client = DeriveDataClient::new(*DERIVE_CLIENT_ID, cfg).unwrap();
     let mut row = load_json("perps/instrument_eth.json");
     row["perp_details"]
@@ -4911,7 +5131,13 @@ async fn test_request_instruments_refreshes_v3_metadata() {
         );
     }
 
-    assert_eq!(rest_state.requests().await.len(), 6);
+    let requests = rest_state.requests().await;
+    assert_eq!(requests.len(), 6);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.body["currency"] == "ETH")
+    );
 }
 
 #[rstest]

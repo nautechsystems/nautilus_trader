@@ -174,7 +174,7 @@ struct BatchCancelParams {
 }
 
 /// Raw HTTP client for Binance Futures REST API.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct BinanceRawFuturesHttpClient {
     retry_manager: Arc<RetryManager<BinanceFuturesHttpError>>,
     client: HttpClient,
@@ -1954,7 +1954,7 @@ impl BinanceFuturesInstrument {
 }
 
 /// Binance Futures HTTP client for USD-M and COIN-M perpetuals and delivery contracts.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct BinanceFuturesHttpClient {
     inner: Arc<BinanceRawFuturesHttpClient>,
     product_type: BinanceProductType,

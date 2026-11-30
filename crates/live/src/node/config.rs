@@ -86,7 +86,7 @@ pub(crate) fn validate_live_environment(environment: Environment) -> anyhow::Res
     clippy::struct_excessive_bools,
     reason = "config fields mirror the existing Python live data engine surface"
 )]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 pub struct LiveDataEngineConfig {
     /// If time bar aggregators will build and emit bars with no new market updates.
@@ -185,7 +185,7 @@ impl From<LiveDataEngineConfig> for DataEngineConfig {
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")
 )]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 pub struct LiveRiskEngineConfig {
     /// If all pre-trade risk checks should be bypassed.
@@ -402,7 +402,7 @@ pub(crate) fn duration_from_secs_f64(field: &str, value: f64) -> ConfigResult<Du
     clippy::struct_excessive_bools,
     reason = "config fields mirror the existing Python live execution engine surface"
 )]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 pub struct LiveExecutionEngineConfig {
     /// If the cache should be loaded on initialization.
@@ -507,8 +507,8 @@ pub struct LiveExecutionEngineConfig {
     pub purge_account_events_interval_mins: Option<u32>,
     /// The time buffer (minutes) before account events can be purged.
     pub purge_account_events_lookback_mins: Option<u32>,
-    /// If purging also deletes orders and positions from the backing database.
-    /// Redis and PostgreSQL retain persisted account events for replay.
+    /// If purging also deletes persisted closed orders, closed positions, and Redis account events.
+    /// PostgreSQL retains the full account event history.
     #[builder(default)]
     pub purge_from_database: bool,
     /// The interval (seconds) between audits that remove own-book orders the cache no longer
@@ -624,7 +624,7 @@ impl From<&LiveExecutionEngineConfig> for ExecutionManagerConfig {
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")
 )]
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 pub struct RoutingConfig {
     /// If the client should be registered as the default routing client.
@@ -643,7 +643,7 @@ pub struct RoutingConfig {
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")
 )]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 pub struct InstrumentProviderConfig {
     /// Whether to load all instruments on startup.
@@ -676,7 +676,7 @@ impl Default for InstrumentProviderConfig {
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")
 )]
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 pub struct DataClientConfig {
     /// If `DataClient` will emit bar updates when a new bar opens.
@@ -699,7 +699,7 @@ pub struct DataClientConfig {
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")
 )]
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExecutionClientConfig {
     /// The client's instrument provider configuration.
@@ -719,7 +719,7 @@ pub struct ExecutionClientConfig {
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")
 )]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 pub struct PluginConfig {
     /// Path to the plug-in cdylib. Relative paths resolve from the process working directory.
@@ -758,7 +758,7 @@ impl Default for PluginConfig {
     clippy::struct_excessive_bools,
     reason = "config fields mirror the existing Python live node surface"
 )]
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 pub struct LiveNodeConfig {
     /// The trading environment.

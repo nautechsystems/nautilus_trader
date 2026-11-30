@@ -18,7 +18,7 @@ use nautilus_model::defi::PoolIdentifier;
 
 /// Represents a liquidity pool creation event from a decentralized exchange.
 // This struct models the data structure of a pool creation event emitted by DEX factory contracts.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PoolCreatedEvent {
     /// The block number when the pool was created.
     pub block_number: u64,

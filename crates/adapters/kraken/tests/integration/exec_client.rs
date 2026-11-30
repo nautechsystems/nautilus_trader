@@ -112,7 +112,7 @@ use crate::common::{
     captured_snapshot_frames, captured_spot_frames, dispatch_spot_frames, usdc_eur_pair,
 };
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 enum SingleCancelResponse {
     #[default]
     Success,
@@ -122,7 +122,7 @@ enum SingleCancelResponse {
     StructuredReject,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 enum BatchCancelResponse {
     #[default]
     Success,
@@ -132,7 +132,7 @@ enum BatchCancelResponse {
     RejectedByClientOrderId,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 enum OrderCommandResponse {
     #[default]
     Success,
@@ -144,7 +144,7 @@ enum OrderCommandResponse {
     Body(&'static str),
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 enum BatchSubmitResponse {
     #[default]
     Success,
@@ -153,7 +153,7 @@ enum BatchSubmitResponse {
     UnknownStatus,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct CommandResponses {
     submit: OrderCommandResponse,
     modify: OrderCommandResponse,

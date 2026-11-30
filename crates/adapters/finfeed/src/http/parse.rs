@@ -363,7 +363,7 @@ fn binary_outcome(market: &Market, instrument_id: InstrumentId) -> Result<Binary
     Ok(outcome)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, AsRefStr, EnumString)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, AsRefStr, EnumString)]
 enum BinaryOutcome {
     Yes,
     No,

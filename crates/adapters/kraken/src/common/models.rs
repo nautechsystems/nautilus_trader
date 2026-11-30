@@ -18,7 +18,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Generic Kraken API response wrapper.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenResponse<T> {
     pub result: Option<T>,
     pub error: Option<Vec<String>>,

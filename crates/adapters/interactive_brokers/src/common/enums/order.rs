@@ -23,7 +23,7 @@ use nautilus_model::enums::{
 };
 
 /// Interactive Brokers execution/action side values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -125,7 +125,7 @@ impl Display for IbAction {
 }
 
 /// Interactive Brokers order status values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -228,7 +228,7 @@ impl Display for IbOrderStatus {
 }
 
 /// Interactive Brokers order type values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -433,7 +433,7 @@ impl Display for IbOrderType {
 }
 
 /// Interactive Brokers time-in-force values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -568,7 +568,7 @@ impl Display for IbTimeInForce {
 }
 
 /// Interactive Brokers builder time-in-force values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -638,7 +638,7 @@ impl Display for IbBuilderTimeInForce {
 }
 
 /// Interactive Brokers combo-leg open/close values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -696,7 +696,7 @@ impl From<ibapi::contracts::ComboLegOpenClose> for IbComboLegOpenClose {
 }
 
 /// Interactive Brokers conditional order condition types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -764,7 +764,7 @@ impl Display for IbConditionKind {
 }
 
 /// Interactive Brokers conditional order conjunction values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -822,7 +822,7 @@ impl Display for IbConditionConjunction {
 }
 
 /// Interactive Brokers price-condition trigger methods.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -932,7 +932,7 @@ impl Display for IbTriggerMethod {
 }
 
 /// Interactive Brokers one-cancels-all behavior.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -1024,7 +1024,7 @@ impl Display for IbOcaType {
 }
 
 /// Interactive Brokers execution liquidity values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(

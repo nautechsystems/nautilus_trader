@@ -105,14 +105,14 @@ impl BookHistory {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct UpdateIdentity {
     is_bid: bool,
     price: Decimal,
     qty: Decimal,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct UpdatePosition {
     timestamp: u64,
     update: UpdateIdentity,

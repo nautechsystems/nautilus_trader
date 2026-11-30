@@ -58,7 +58,7 @@ const UNORDERED_ARRAY_KEYS: &[&str] = &[
     "venue_order_ids",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum IdentityClass {
     ClientOrder,
     Event,
@@ -111,13 +111,13 @@ pub struct BacktestResult {
 }
 
 /// Versioned deterministic projection of observable backtest state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CanonicalBacktestResult {
     document: Value,
 }
 
 /// The first difference between two canonical backtest results.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CanonicalResultDivergence {
     /// RFC 6901 JSON Pointer to the differing field or record.
     pub path: String,
@@ -127,19 +127,19 @@ pub struct CanonicalResultDivergence {
     pub actual: Option<Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct CanonicalDiagnostic {
     pub code: CanonicalDiagnosticCode,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum CanonicalDiagnosticCode {
     FundingSettlementFailed,
     AccountBalanceRejected,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum CanonicalRunOutcome {
     Completed,

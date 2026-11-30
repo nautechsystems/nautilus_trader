@@ -450,6 +450,46 @@ Build delay adds elapsed microseconds after each resolved boundary. Bar timestam
 and periods shorter than a day keep UTC alignment. These calendar boundaries do not include exchange sessions,
 holidays, or early closes.
 
+#### Host clock interruptions
+
+**Keep the host clock synchronized** and avoid suspending it during live trading.
+Internally aggregated time bars close on timer dispatch using updates processed so far. A clock
+step or host resume can shift closes until the process restarts. Timestamps can stay on the
+scheduled grid. Overdue calendar bars can carry off-grid timestamps.
+
+1. **Pause trading.** Shut down the [live node](../live.md#live-node-lifecycle) gracefully. Verify
+   clock synchronization.
+1. **Assess impact.** Check affected bars against trusted source data and inspect strategy state.
+1. **Set up the buffer.** If rebuilding, prepare a separate consumer before restart to capture complete
+   bars from the restarted subscription.
+1. **Start a new process with orders disabled.** Keep buffered bars and historical requests away
+   from affected strategies until replay. Both can update a stopped strategy's indicators.
+1. **Rebuild in isolation.** Use a separate cache and backing store, trusted source `ts_init`
+   values, and full interval coverage.
+
+   | Rebuild condition                               | Adjustment                                                                |
+   | ----------------------------------------------- | ------------------------------------------------------------------------- |
+   | Clock wrong at startup                          | Rebuild the whole run                                                     |
+   | Empty bars enabled or partial first bar skipped | Include earlier input to establish a prior close                          |
+   | Live boundaries shifted                         | Rebuild the full warm-up on the live grid and replace overlapping history |
+
+1. **Match boundaries.** In an independent historical request, the first input's `ts_init` anchors
+   the rebuild. Verify that rebuilt boundaries match the restarted subscription.
+1. **Close the final rebuilt bar.** Include an input with `ts_init` at or after the last scheduled close plus any
+   build delay.
+1. **Set replay boundaries.** Keep fully covered rebuilt bars before the first fully covered buffered
+   live interval. Use trusted history before the retained rebuilt bars and buffered bars from that live
+   interval onward. Verify one bar per expected interval across the full warm-up and handoff.
+1. **Verify the handoff.** Use source dispatch and timer close records to check that each source update
+   contributes to exactly one bar. If you cannot verify the handoff, warm up from fully covered live bars alone.
+1. **Reset for replay.** Reset affected indicators and restored strategy state. Keep direct delivery off.
+1. **Replay once, in order.** Update registered indicators and run the strategy's per-bar logic before
+   advancing.
+1. **Preserve lookback.** Carry replay history forward with live bars to cover the strategy's lookback.
+   During replay and live delivery, serve bar-cache reads from fully covered history through the bar being handled.
+1. **Enable orders.** Keep delivery on the same consumer and let the buffer catch up. Confirm live
+   delivery and strategy and indicator readiness first.
+
 ## Timestamps
 
 Many market data, order, and event objects carry two timestamps:

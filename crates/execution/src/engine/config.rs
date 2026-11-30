@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.execution")
 )]
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[builder(finish_fn(name = build_inner, vis = ""))]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionEngineConfig {
@@ -92,8 +92,8 @@ pub struct ExecutionEngineConfig {
     /// The time buffer (minutes) before account events can be purged.
     #[serde(default)]
     pub purge_account_events_lookback_mins: Option<u32>,
-    /// If purging also deletes orders and positions from the backing database.
-    /// Redis and PostgreSQL retain persisted account events for replay.
+    /// If purging also deletes persisted closed orders, closed positions, and Redis account events.
+    /// PostgreSQL retains the full account event history.
     #[serde(default)]
     #[builder(default)]
     pub purge_from_database: bool,

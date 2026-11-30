@@ -148,7 +148,9 @@ def _stage(work: Path) -> None:  # noqa: C901
         raise ValueError("Publication recovery requires a draft release")
     version = predicate["tag"][1:]
     url = f"https://pypi.org/pypi/nautilus_trader/{version}/json"
-    request = urllib.request.Request(url, headers={"User-Agent": "NautilusTrader release recovery"})
+    checkout_version = _read(Path(__file__).resolve().parents[2] / "version.json")["message"]
+    user_agent = f"NautilusTrader/{checkout_version.removeprefix('v')}"
+    request = urllib.request.Request(url, headers={"User-Agent": user_agent})
     try:
         with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310 (fixed HTTPS origin)
             remote = json.load(response)["urls"]

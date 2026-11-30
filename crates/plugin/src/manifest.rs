@@ -34,7 +34,7 @@ pub type PluginInitFn = unsafe extern "C" fn(host: *const HostVTable) -> *const 
 /// changes model type layout across the plug-in boundary. Other build fields
 /// remain diagnostic.
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct PluginBuildId {
     /// Build identifier schema version. Must equal
     /// [`PLUGIN_BUILD_ID_VERSION`] for the fields below.

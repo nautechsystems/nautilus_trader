@@ -45,7 +45,7 @@ use crate::{
 ///
 /// Contains raw venue types for downstream consumers to parse
 /// into Nautilus domain objects.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum AxDataWsMessage {
     /// Parsed market data message from the venue.
     MdMessage(AxMdMessage),
@@ -862,7 +862,7 @@ pub struct AxWsCancelRejected {
 ///
 /// This enum uses serde's tagged deserialization to automatically
 /// discriminate between different event types based on the "t" field.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "t")]
 pub enum AxWsOrderEvent {
     /// Heartbeat message.
@@ -900,7 +900,7 @@ pub enum AxWsOrderEvent {
 /// Internal raw response from the Ax orders WebSocket.
 ///
 /// Response messages have "rid" and "res" fields.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) enum AxWsOrderResponse {
     /// Place order response (res has "oid").
     PlaceOrder(AxWsPlaceOrderResponse),
@@ -913,7 +913,7 @@ pub(crate) enum AxWsOrderResponse {
 }
 
 /// Internal raw message from the Ax orders WebSocket.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) enum AxOrdersWsFrame {
     /// Error response message (has "rid" and "err").
     Error(AxWsOrderErrorResponse),
@@ -927,7 +927,7 @@ pub(crate) enum AxOrdersWsFrame {
 ///
 /// Contains venue-level events and responses for downstream consumers
 /// to parse into Nautilus domain objects.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum AxOrdersWsMessage {
     /// Venue-level order event.
     Event(Box<AxWsOrderEvent>),
@@ -962,7 +962,7 @@ pub enum AxOrdersWsMessage {
 }
 
 /// Represents an error event surfaced by the WebSocket client.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct AxWsError {
     /// Error code from Ax.
     pub code: Option<String>,
@@ -1020,7 +1020,7 @@ impl From<AxWsErrorResponse> for AxWsError {
 /// Identity and event context for a tracked order.
 ///
 /// Retained through uncertain request outcomes until definitive terminal evidence.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct OrderMetadata {
     /// Trader ID for event generation.
     pub trader_id: TraderId,
@@ -1500,7 +1500,7 @@ mod tests {
         assert_eq!(orders[1].oid, "O-01KF4QM3K9FJZWYA02JF9Y1FJA");
     }
 
-    #[derive(Debug, Eq, PartialEq)]
+    #[derive(Debug, PartialEq, Eq)]
     enum FrameKind {
         Error,
         ListResponse,

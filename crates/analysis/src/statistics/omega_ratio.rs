@@ -40,7 +40,7 @@ use crate::{Returns, statistic::PortfolioStatistic};
 /// - Keating, C., & Shadwick, W. F. (2002). "A Universal Performance Measure".
 ///   *Journal of Performance Measurement*, 6(3), 59-84.
 #[repr(C)]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.analysis", from_py_object)

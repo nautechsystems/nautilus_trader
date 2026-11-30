@@ -59,7 +59,7 @@ use nautilus_core::{
     DurationNanos, UUID4, UnixNanos, correctness::CorrectnessResult, datetime::mins_to_secs,
 };
 use nautilus_execution::{
-    engine::ExecutionEngine,
+    engine::{ExecutionEngine, settlement::option_expiration},
     reconciliation::{
         RECONCILIATION_ORDER_TAG, ReconciliationResult as AdjustedReports,
         bound_inverse_reconciliation_price, calculate_reconciliation_price,
@@ -1415,9 +1415,9 @@ impl ExecutionManager {
         let mut positions_created = 0;
 
         for (instrument_id, reports) in mass_status.position_reports() {
-            if !self.should_reconcile_instrument(&instrument_id) {
+            if !self.should_reconcile_position_snapshot(&instrument_id) {
                 log::debug!(
-                    "Skipping position reports for {instrument_id}: not in reconciliation_instrument_ids"
+                    "Skipping position reports for {instrument_id}: outside reconciliation scope or expired option"
                 );
                 continue;
             }
@@ -1649,7 +1649,7 @@ impl ExecutionManager {
         let mut unresolved = Vec::new();
 
         for (instrument_id, reports) in mass_status.position_reports() {
-            if !self.should_reconcile_instrument(&instrument_id) {
+            if !self.should_reconcile_position_snapshot(&instrument_id) {
                 continue;
             }
 
@@ -1904,7 +1904,7 @@ impl ExecutionManager {
                 .position_reports()
                 .into_iter()
                 .filter(|(instrument_id, reports)| {
-                    !reports.is_empty() && self.should_reconcile_instrument(instrument_id)
+                    !reports.is_empty() && self.should_reconcile_position_snapshot(instrument_id)
                 })
                 .map(|(instrument_id, _)| instrument_id)
                 .collect()
@@ -3724,6 +3724,15 @@ impl ExecutionManager {
                 .contains(instrument_id)
     }
 
+    fn should_reconcile_position_snapshot(&self, instrument_id: &InstrumentId) -> bool {
+        self.should_reconcile_instrument(instrument_id) && !self.is_expired_option(*instrument_id)
+    }
+
+    fn is_expired_option(&self, instrument_id: InstrumentId) -> bool {
+        option_expiration(&self.cache.borrow(), instrument_id)
+            .is_some_and(|expiry| expiry <= self.timestamp_ns())
+    }
+
     fn prepare_missing_order_query(&mut self, client_order_id: ClientOrderId) -> Option<OrderAny> {
         let order = self.get_order(client_order_id)?;
         if self.submission_is_retained(client_order_id) {
@@ -3946,6 +3955,11 @@ impl ExecutionManager {
         venue_reports: &[PositionStatusReport],
     ) -> Option<Vec<OrderEventAny>> {
         let (instrument_id, account_id) = key;
+        // Position reports can wait for trade collection across the expiry boundary
+        if self.is_expired_option(instrument_id) {
+            return None;
+        }
+
         let comparison = self.position_quantity_comparison(key, venue_reports);
         let tolerance = self.position_reconciliation_tolerance(account_id);
         let quantities_match = comparison.quantities_match(tolerance);
@@ -5299,9 +5313,9 @@ impl ExecutionManager {
         let mut instruments_to_adjust = Vec::new();
 
         for (instrument_id, position_reports) in mass_status.position_reports() {
-            if !self.should_reconcile_instrument(&instrument_id) {
+            if !self.should_reconcile_position_snapshot(&instrument_id) {
                 log::debug!(
-                    "Skipping fill adjustment for {instrument_id}: not in reconciliation_instrument_ids"
+                    "Skipping fill adjustment for {instrument_id}: outside reconciliation scope or expired option"
                 );
                 continue;
             }
@@ -5747,7 +5761,9 @@ fn position_fill_report_totals<'a>(
 mod tests {
     use nautilus_common::{clock::VirtualClock, config::ConfigError};
     use nautilus_core::{DurationNanos, Params};
-    use nautilus_execution::reconciliation::generate_reconciliation_order_events;
+    use nautilus_execution::{
+        engine::stubs::StubExecutionClient, reconciliation::generate_reconciliation_order_events,
+    };
     use nautilus_model::{
         accounts::AccountAny,
         enums::{LiquiditySide, OmsType, OrderType, PositionSide, TimeInForce},
@@ -5757,8 +5773,8 @@ mod tests {
         },
         identifiers::{Symbol, Venue},
         instruments::{
-            CurrencyPair, Instrument,
-            stubs::{btcusd_bybit, crypto_perpetual_ethusdt},
+            CryptoOption, CurrencyPair, Instrument,
+            stubs::{btcusd_bybit, crypto_option_btc_deribit, crypto_perpetual_ethusdt},
         },
         orders::{FILL_REPORT_ORDER_TAG, OrderTestBuilder, stubs::TestOrderEventStubs},
         types::{AccountBalance, Currency, MarginBalance, Money, Price, fixed::FIXED_PRECISION},
@@ -8383,6 +8399,151 @@ mod tests {
         assert_eq!(fills[0].order_side, OrderSide::Buy);
         assert_eq!(fills[0].last_qty, Quantity::from("5.0"));
         assert_eq!(fills[0].commission, None);
+    }
+
+    #[rstest]
+    fn test_startup_ignores_position_snapshot_held_across_option_expiry(
+        mut crypto_option_btc_deribit: CryptoOption,
+    ) {
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let mut manager = ExecutionManager::new(
+            clock.clone(),
+            cache.clone(),
+            ExecutionManagerConfig::default(),
+        )
+        .unwrap();
+
+        let snapshot_time = UnixNanos::from(99);
+        let expiry = UnixNanos::from(100);
+        crypto_option_btc_deribit.expiration_ns = expiry;
+        let instrument = InstrumentAny::CryptoOption(crypto_option_btc_deribit);
+        let instrument_id = instrument.id();
+        let position_id = PositionId::from("P-DELIVERY");
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+        let position = insert_open_position(
+            &cache,
+            &instrument,
+            position_id,
+            OrderSide::Buy,
+            "0.1",
+            "0.02",
+        );
+
+        let mut status = ExecutionMassStatus::new(
+            ClientId::from("DERIBIT"),
+            position.account_id,
+            instrument_id.venue,
+            snapshot_time,
+            None,
+        );
+
+        let snapshot = PositionStatusReport::new(
+            position.account_id,
+            instrument_id,
+            PositionSide::Long,
+            Quantity::from("0.4"),
+            snapshot_time,
+            snapshot_time,
+            None,
+            None,
+            Some(dec!(0.02)),
+        );
+
+        status.add_position_reports(vec![snapshot]);
+
+        clock.borrow_mut().advance_time(expiry, true);
+        let engine = RefCell::new(ExecutionEngine::new(clock, cache.clone(), None));
+
+        let client = StubExecutionClient::new(
+            status.client_id,
+            position.account_id,
+            instrument_id.venue,
+            OmsType::Netting,
+            None,
+        );
+
+        engine
+            .borrow_mut()
+            .register_client(Box::new(client))
+            .unwrap();
+
+        let result = manager.reconcile_execution_mass_status(&status, &engine);
+
+        let cache = cache.borrow();
+        let reconciled = cache.position_owned(&position_id).unwrap();
+        assert_eq!(reconciled.quantity, position.quantity);
+        assert_eq!(reconciled.events, position.events);
+        assert!(result.unresolved_positions.is_empty());
+    }
+
+    #[rstest]
+    fn test_option_delivery_suppresses_position_inference_for_snapshot_held_across_expiry(
+        mut crypto_option_btc_deribit: CryptoOption,
+    ) {
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let mut manager = ExecutionManager::new(
+            clock.clone(),
+            cache.clone(),
+            ExecutionManagerConfig::default(),
+        )
+        .unwrap();
+        let expiry = UnixNanos::from(100);
+        crypto_option_btc_deribit.expiration_ns = expiry;
+        let instrument = InstrumentAny::CryptoOption(crypto_option_btc_deribit);
+        let instrument_id = instrument.id();
+        let account_id = AccountId::from("TEST-001");
+        cache.borrow_mut().add_instrument(instrument).unwrap();
+        let client_id = ClientId::from("DERIBIT");
+
+        let client = StubExecutionClient::new(
+            client_id,
+            account_id,
+            instrument_id.venue,
+            OmsType::Netting,
+            None,
+        );
+
+        let queried_clients = IndexSet::from([client_id]);
+        let failed_clients = IndexSet::new();
+        clock.borrow_mut().advance_time(UnixNanos::from(99), true);
+
+        let stale = PositionStatusReport::new(
+            account_id,
+            instrument_id,
+            PositionSide::Long,
+            Quantity::from("0.3"),
+            UnixNanos::from(99),
+            UnixNanos::from(99),
+            None,
+            None,
+            Some(dec!(0.02)),
+        );
+
+        let mut check = manager.prepare_position_report_check(UUID4::new(), &[&client]);
+        let plan = manager.plan_position_fill_reports(
+            &mut check,
+            std::slice::from_ref(&stale),
+            &queried_clients,
+            &failed_clients,
+            &[&client],
+        );
+        assert_eq!(plan.queries.len(), 1);
+        assert_eq!(plan.queries[0].key, (instrument_id, account_id));
+        clock.borrow_mut().advance_time(expiry, true);
+
+        let events = manager.reconcile_position_reports(
+            &check,
+            vec![stale],
+            &queried_clients,
+            &failed_clients,
+        );
+
+        assert!(events.is_empty());
     }
 
     #[rstest]

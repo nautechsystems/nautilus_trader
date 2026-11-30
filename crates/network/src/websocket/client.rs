@@ -2471,7 +2471,7 @@ impl IncomingPingHandler {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReconnectBufferAction {
     Drain,
     Wait,
@@ -4101,7 +4101,7 @@ mod tests {
         port: u16,
     }
 
-    #[derive(Debug, Clone)]
+    #[derive(Clone, Debug)]
     struct TestCallback {
         key: String,
         value: HeaderValue,
@@ -4812,19 +4812,6 @@ mod tests {
         client.notify_closed();
 
         assert!(client.is_closed());
-    }
-
-    #[tokio::test]
-    async fn test_websocket_heartbeat() {
-        let server = TestServer::setup().await;
-        let client = setup_test_client(server.port).await;
-
-        // Wait ~3s => server should see multiple "ping"
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-
-        // Cleanup
-        client.disconnect().await;
-        assert!(client.is_disconnected());
     }
 
     #[rstest]
@@ -6618,7 +6605,7 @@ mod rust_tests {
     }
 
     #[cfg(feature = "transport-sockudo")]
-    #[derive(Debug, Clone)]
+    #[derive(Clone, Debug)]
     struct HeaderAssertCallback {
         key: String,
         value: HeaderValue,
@@ -11766,7 +11753,7 @@ mod property_tests {
 
     const AUTH_FAILED: &str = "model auth failed";
 
-    #[derive(Debug, Clone)]
+    #[derive(Clone, Debug)]
     enum ReconnectBufferTraceOp {
         BeginAuth,
         AuthSucceeds,
@@ -11777,13 +11764,13 @@ mod property_tests {
         BufferedMessage(u8),
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum ModelConnectionMode {
         Active,
         Reconnect,
     }
 
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum ExpectedReconnectBufferAction {
         Drain,
         Wait,

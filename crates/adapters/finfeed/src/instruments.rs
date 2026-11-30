@@ -38,7 +38,7 @@ use crate::{
 ///
 /// IDs come from discovery or are supplied directly. Loading does not implicitly include
 /// other outcomes of the same market or event.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -61,7 +61,7 @@ pub struct FinFeedInstrumentSelection {
 /// always fetch full metadata and replace only their requested definition after validation.
 /// Errors preserve the prior catalog. Returned definitions are the publication boundary;
 /// this provider does not own a message bus or a native adapter's instrument definitions.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct FinFeedInstrumentProvider {
     http: Arc<FinFeedHttpClient>,
     instruments: HashMap<InstrumentId, BinaryOption>,

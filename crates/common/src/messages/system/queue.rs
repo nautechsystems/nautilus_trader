@@ -22,7 +22,7 @@ use crate::runner::SystemChannel;
 
 /// Represents a runner queue pressure condition.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -47,7 +47,7 @@ pub enum QueueCondition {
 
 /// Represents the state of a runner queue pressure condition.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -72,7 +72,7 @@ pub enum QueueState {
 
 /// Represents an event where a runner queue pressure condition has changed.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.common", from_py_object)

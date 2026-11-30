@@ -32,7 +32,7 @@ use crate::{
 pub const PARQUET_CATALOG_FACTORY_NAME: &str = "Parquet";
 
 /// Minimal connection-config supplied to [`CatalogFactory`].
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct CatalogConnectConfig {
     /// URI for the catalog backend (e.g. `file:///tmp/cat`, `s3://bucket/cat`), or a relative local
     /// path for the backend to resolve (e.g. `./catalog`).
@@ -112,7 +112,7 @@ pub fn create_catalog(
 }
 
 /// The JSON type a catalog param holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CatalogParamKind {
     /// An object of named values.
     Object,

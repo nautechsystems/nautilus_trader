@@ -58,7 +58,7 @@ use crate::{
 };
 
 /// Errors raised by [`build_auth_token`].
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Error)]
 pub enum AuthTokenError {
     /// The supplied deadline is at or before `now`.
     #[error("auth-token deadline {deadline} is not in the future of now {now}")]

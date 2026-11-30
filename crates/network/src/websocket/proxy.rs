@@ -35,7 +35,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use nautilus_core::string::secret::REDACTED;
+use nautilus_core::{consts::NAUTILUS_USER_AGENT, string::secret::REDACTED};
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_rustls::{TlsConnector, client::TlsStream};
@@ -162,7 +162,7 @@ impl AsyncWrite for ProxiedStream {
 }
 
 /// Parsed components of a target WebSocket URL needed by the proxy hop.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WsTarget {
     /// Host name for DNS / SNI / `CONNECT` request line.
     pub host: String,
@@ -364,6 +364,7 @@ where
     let mut request = format!(
         "CONNECT {host_header} HTTP/1.1\r\n\
          Host: {host_header}\r\n\
+         User-Agent: {NAUTILUS_USER_AGENT}\r\n\
          Proxy-Connection: Keep-Alive\r\n"
     );
 
@@ -624,6 +625,7 @@ mod tests {
             let expected = format!(
                 "CONNECT example.com:80 HTTP/1.1\r\n\
                  Host: example.com:80\r\n\
+                 User-Agent: {NAUTILUS_USER_AGENT}\r\n\
                  Proxy-Connection: Keep-Alive\r\n\
                  Proxy-Authorization: Basic {}\r\n\r\n",
                 BASE64.encode("proxytest:fixture42")

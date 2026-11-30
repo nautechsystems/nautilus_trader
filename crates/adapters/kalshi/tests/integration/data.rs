@@ -13,8 +13,15 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::{collections::BTreeMap, num::NonZeroUsize, sync::atomic::Ordering, time::Duration};
+use std::{
+    collections::BTreeMap,
+    num::NonZeroUsize,
+    sync::{Arc, atomic::Ordering},
+    task::{Context, Wake, Waker},
+    time::Duration,
+};
 
+use futures_util::poll;
 use nautilus_common::{
     clients::DataClient,
     messages::{
@@ -380,6 +387,123 @@ async fn failed_bootstrap_canceled_connect_and_idle_closed_consumer_release_sess
         assert!(client.is_disconnected());
         client.disconnect().await.unwrap();
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn connect_fails_if_session_stops_after_startup_confirmation() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let mut peer = Peer::new().await;
+        peer.confirm.store(false, Ordering::SeqCst);
+        let ids = ids();
+        let id = ids[0];
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut client = KalshiDataClient::new(
+            *KALSHI_CLIENT_ID,
+            peer.config.clone(),
+            vec![id],
+            sender.into(),
+        )
+        .unwrap();
+        client.subscribe_quotes(quotes(id)).unwrap();
+
+        let result = {
+            let connect = client.connect();
+            tokio::pin!(connect);
+            let mut commands = tokio::select! {
+                commands = async { [peer.command().await, peer.command().await] } => commands,
+                result = &mut connect => panic!("connect completed before subscription acknowledgments: {result:?}"),
+            };
+            peer.response_gate.forget_permits(usize::MAX);
+            let wake = Arc::new(ConnectWake::default());
+            let waker = Waker::from(Arc::clone(&wake));
+            assert!(connect.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+
+            if commands[0]["params"]["channels"][0] == "ticker" {
+                commands.swap(0, 1);
+            }
+
+            for (command, channel, sid) in [
+                (&commands[0], "market_lifecycle_v2", 1),
+                (&commands[1], "ticker", 2),
+            ] {
+                assert_eq!(command["params"]["channels"][0], channel);
+                let acknowledgment = serde_json::json!({
+                    "type": "subscribed",
+                    "id": command["id"],
+                    "msg": {"channel": channel, "sid": sid},
+                });
+                peer.actions.send(("raw".into(), acknowledgment)).unwrap();
+            }
+
+            // Advance past transport readiness while the session's REST refresh is held
+            wake.0.notified().await;
+            peer.wait_requests(4).await;
+            assert!(poll!(&mut connect).is_pending());
+
+            let frames: Value =
+                serde_json::from_str(include_str!("../../test_data/lifecycle.json")).unwrap();
+            let mut malformed = frames["frames"][2].clone();
+            malformed["type"] = "market_lifecycle_v2".into();
+            malformed["sid"] = 1.into();
+            malformed["seq"] = 1.into();
+            malformed["msg"]["close_ts"] = "invalid".into();
+            peer.actions.send(("raw".into(), malformed)).unwrap();
+            peer.response_gate.add_permits(3);
+
+            // Keep connect suspended until the session closes the socket
+            assert_eq!(peer.commands.recv().await.unwrap()["cmd"], "closed");
+            assert_eq!(peer.requests.load(Ordering::SeqCst), 6);
+            connect.await
+        };
+
+        let error = result.expect_err("connect succeeded after the session closed");
+        assert_eq!(
+            error.to_string(),
+            "Kalshi data client lost readiness during connect"
+        );
+        assert!(client.is_disconnected());
+
+        while events.try_recv().is_ok() {}
+
+        let request_id = UUID4::new();
+
+        let request = RequestInstrument::new(
+            ids[1], None, None, None, request_id, UnixNanos::from(1), None,
+        );
+
+        peer.response_gate.add_permits(3);
+        client.request_instrument(request).unwrap();
+
+        let DataEvent::Response(DataResponse::Instrument(response)) = events.recv().await.unwrap()
+        else {
+            panic!("expected instrument response after failed connect");
+        };
+
+        assert_eq!(response.correlation_id, request_id);
+        assert_eq!(response.data.id(), ids[1]);
+
+        peer.confirm.store(true, Ordering::SeqCst);
+        peer.response_gate.add_permits(6);
+        client.connect().await.unwrap();
+        assert!(client.is_connected());
+        let command = std::iter::from_fn(|| peer.commands.try_recv().ok())
+            .find(|command| command["params"]["channels"][0] == "ticker")
+            .expect("quote subscription was not replayed");
+        assert_eq!(command["params"]["market_tickers"][0], id.symbol.as_str());
+        client.disconnect().await.unwrap();
+        assert!(client.is_disconnected());
+    })
+    .await
+    .unwrap();
+}
+
+#[derive(Default)]
+struct ConnectWake(tokio::sync::Notify);
+
+impl Wake for ConnectWake {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
 }
 
 #[tokio::test]

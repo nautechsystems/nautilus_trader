@@ -34,7 +34,7 @@ use crate::common::{
 };
 
 /// Configuration for the OKX data client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -231,7 +231,7 @@ impl OKXDataClientConfig {
     clippy::struct_excessive_bools,
     reason = "independent venue options exposed as flat config fields"
 )]
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",

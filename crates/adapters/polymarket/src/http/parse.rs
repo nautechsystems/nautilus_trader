@@ -55,7 +55,7 @@ const REBATE_STANDARD: Decimal = dec!(0.25);
 /// Normalized instrument definition for a single Polymarket outcome token.
 ///
 /// Each Polymarket market produces two of these (Yes and No).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PolymarketInstrumentDef {
     /// Nautilus symbol: `{conditionId}-{tokenId}`.
     pub symbol: Ustr,

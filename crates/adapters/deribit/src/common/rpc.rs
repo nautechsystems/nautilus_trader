@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 /// JSON-RPC 2.0 request envelope.
 ///
 /// Used by both HTTP API calls and WebSocket method invocations.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeribitJsonRpcRequest<T> {
     /// JSON-RPC version (always "2.0").
     pub jsonrpc: &'static str,
@@ -48,7 +48,7 @@ impl<T> DeribitJsonRpcRequest<T> {
 /// JSON-RPC 2.0 response envelope.
 ///
 /// Used by both HTTP API responses and WebSocket method responses.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeribitJsonRpcResponse<T> {
     /// JSON-RPC version.
     pub jsonrpc: String,
@@ -76,7 +76,7 @@ pub struct DeribitJsonRpcResponse<T> {
 }
 
 /// JSON-RPC 2.0 error object.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeribitJsonRpcError {
     /// Error code.
     pub code: i64,

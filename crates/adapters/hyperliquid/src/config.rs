@@ -31,16 +31,16 @@ use crate::common::{
 
 /// Venue source for the shared Hyperliquid order book.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     Default,
     PartialEq,
     Eq,
-    Serialize,
-    Deserialize,
     strum::AsRefStr,
     strum::EnumString,
+    Serialize,
+    Deserialize,
 )]
 pub enum HyperliquidBookFeed {
     /// Documented full-snapshot feed.
@@ -64,7 +64,7 @@ pub enum HyperliquidBookFeed {
 /// `l2Book` options) and escalate to a full WebSocket reconnect after
 /// `stale_stream_max_targeted_resubscribes` failed attempts. Fresh data resets the ladder. See the Hyperliquid integration guide
 /// ("Stream health and recovery") for details.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -196,7 +196,7 @@ impl HyperliquidDataClientConfig {
 }
 
 /// Configuration for the Hyperliquid execution client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",

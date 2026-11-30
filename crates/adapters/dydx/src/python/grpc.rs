@@ -27,7 +27,7 @@ use crate::grpc::DydxGrpcClient;
 
 #[pyclass(name = "DydxGrpcClient", from_py_object)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.dydx")]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PyDydxGrpcClient {
     pub(crate) inner: Arc<DydxGrpcClient>,
 }

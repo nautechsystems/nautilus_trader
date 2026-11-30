@@ -27,20 +27,20 @@ use crate::common::enums::{
     LighterCandleResolution, LighterFundingResolution, LighterOrderBookFilter, LighterTradeType,
 };
 
-#[derive(Copy, Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LighterTxLookup {
     Hash,
     SequenceIndex,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Builder, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Builder)]
 pub struct LighterTxQuery {
     pub by: LighterTxLookup,
     pub value: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Builder)]
 #[builder(setter(strip_option), default)]
 pub struct LighterOrderBooksQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -49,7 +49,7 @@ pub struct LighterOrderBooksQuery {
     pub filter: Option<LighterOrderBookFilter>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Builder)]
 #[builder(setter(strip_option), default)]
 pub struct LighterOrderBookDetailsQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -58,19 +58,19 @@ pub struct LighterOrderBookDetailsQuery {
     pub filter: Option<LighterOrderBookFilter>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Builder, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Builder)]
 pub struct LighterOrderBookOrdersQuery {
     pub market_id: i64,
     pub limit: u16,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Builder, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Builder)]
 pub struct LighterRecentTradesQuery {
     pub market_id: i64,
     pub limit: u16,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Builder, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Builder)]
 #[builder(setter(strip_option))]
 pub struct LighterCandlesQuery {
     pub market_id: i64,
@@ -83,7 +83,7 @@ pub struct LighterCandlesQuery {
     pub set_timestamp_to_end: Option<bool>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Builder, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Builder)]
 #[builder(setter(strip_option))]
 pub struct LighterFundingsQuery {
     pub market_id: i64,
@@ -93,7 +93,7 @@ pub struct LighterFundingsQuery {
     pub count_back: i64,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Builder, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Builder)]
 #[builder(setter(strip_option))]
 pub struct LighterTradesQuery {
     #[builder(default)]
@@ -151,7 +151,7 @@ pub struct LighterTradesQuery {
     pub aggregate: Option<bool>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Builder, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Builder)]
 #[builder(setter(strip_option))]
 pub struct LighterAccountOrdersQuery {
     #[builder(default)]
@@ -171,13 +171,13 @@ pub struct LighterAccountOrdersQuery {
     pub client_order_indexes: Vec<i64>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Builder)]
 pub struct LighterNextNonceQuery {
     pub account_index: i64,
     pub api_key_index: u8,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Builder, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Builder)]
 #[builder(setter(strip_option))]
 pub struct LighterMakerOnlyApiKeysQuery {
     #[builder(default)]
@@ -191,7 +191,7 @@ pub struct LighterMakerOnlyApiKeysQuery {
     pub account_index: i64,
 }
 
-#[derive(Copy, Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LighterAccountLookup {
     #[default]
@@ -199,13 +199,13 @@ pub enum LighterAccountLookup {
     L1Address,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Builder, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Builder)]
 pub struct LighterAccountQuery {
     pub by: LighterAccountLookup,
     pub value: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Builder, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Builder)]
 #[builder(setter(strip_option))]
 pub struct LighterAccountActiveOrdersQuery {
     #[builder(default)]
@@ -220,7 +220,7 @@ pub struct LighterAccountActiveOrdersQuery {
     pub market_id: i64,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Builder, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Builder)]
 #[builder(setter(strip_option))]
 pub struct LighterAccountInactiveOrdersQuery {
     #[builder(default)]
@@ -266,7 +266,7 @@ impl_auth_query_zeroize!(LighterAccountActiveOrdersQuery);
 impl_auth_query_zeroize!(LighterAccountInactiveOrdersQuery);
 impl_auth_query_zeroize!(LighterAccountOrdersQuery);
 
-#[derive(Copy, Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LighterTradeSortBy {
     BlockHeight,
@@ -275,7 +275,7 @@ pub enum LighterTradeSortBy {
     TradeId,
 }
 
-#[derive(Copy, Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LighterSortDirection {
     #[default]
@@ -283,7 +283,7 @@ pub enum LighterSortDirection {
     Asc,
 }
 
-#[derive(Copy, Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LighterTradeRole {
     #[default]
@@ -292,7 +292,7 @@ pub enum LighterTradeRole {
     Taker,
 }
 
-#[derive(Copy, Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LighterTradeQueryType {
     #[default]

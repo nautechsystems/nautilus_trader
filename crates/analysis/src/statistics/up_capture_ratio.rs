@@ -47,7 +47,7 @@ use crate::{Returns, statistic::PortfolioStatistic};
 ///   (<https://github.com/quantopian/empyrical>).
 /// - CFA Institute Investment Foundations, 3rd Edition
 #[repr(C)]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.analysis", from_py_object)
@@ -111,7 +111,7 @@ impl PortfolioStatistic for UpCaptureRatio {
 }
 
 /// The side of the market (sign of the benchmark return) to filter on.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum MarketSide {
     /// Periods where the benchmark return is strictly positive.
     Up,

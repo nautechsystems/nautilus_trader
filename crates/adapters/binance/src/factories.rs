@@ -42,7 +42,7 @@ use crate::{
 };
 
 /// Factory for creating Binance data clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.binance", from_py_object)
@@ -117,7 +117,7 @@ impl DataClientFactory for BinanceDataClientFactory {
 }
 
 /// Factory for creating Binance Spot execution clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.binance", from_py_object)

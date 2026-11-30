@@ -31,17 +31,17 @@ use crate::{
 
 /// Represents different types of Automated Market Makers (AMMs) in DeFi protocols.
 #[derive(
-    Debug,
     Clone,
     Copy,
-    Hash,
+    Debug,
     PartialEq,
     Eq,
-    Serialize,
-    Deserialize,
-    strum::EnumString,
+    Hash,
     strum::Display,
     strum::EnumIter,
+    strum::EnumString,
+    Serialize,
+    Deserialize,
 )]
 #[cfg_attr(
     feature = "python",
@@ -73,14 +73,14 @@ pub enum AmmType {
 
 /// Represents different types of decentralized exchanges (DEXes) supported by Nautilus.
 #[derive(
-    Debug,
     Clone,
     Copy,
-    Hash,
-    PartialOrd,
+    Debug,
     PartialEq,
-    Ord,
     Eq,
+    PartialOrd,
+    Ord,
+    Hash,
     Display,
     EnumIter,
     EnumString,
@@ -128,7 +128,7 @@ impl DexType {
 }
 
 /// Represents a decentralized exchange (DEX) in a blockchain ecosystem.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)

@@ -67,7 +67,7 @@ use crate::defi::{
 /// Create a new profiler with a pool definition, initialize it with a starting price,
 /// then either process historical events or execute new pool operations to simulate
 /// trading activity and analyze pool behavior.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)

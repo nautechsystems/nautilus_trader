@@ -27,7 +27,10 @@ use std::{
 use nautilus_common::config::ConfigError;
 use nautilus_core::{string::secret::SecretString, time::get_atomic_clock_realtime};
 use nautilus_network::{
-    http::{HttpClient, HttpClientError, HttpRedirectPolicy, HttpResponse, Method},
+    http::{
+        HttpClient, HttpClientError, HttpRedirectPolicy, HttpResponse, Method,
+        create_standard_nautilus_headers,
+    },
     retry::{RetryConfig, RetryError, RetryManager},
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -1456,6 +1459,7 @@ impl KalshiHttpClient {
         config.validate()?;
         let base_url = SecretString::from(config.http_url().trim_end_matches('/'));
         let client = HttpClient::builder()
+            .headers(create_standard_nautilus_headers().into_iter().collect())
             .timeout_secs(config.http_timeout_secs)
             .header_keys(vec!["retry-after".into(), "x-request-id".into()])
             .maybe_proxy_url(

@@ -31,7 +31,12 @@
 //! - `Accept: application/sbe`
 //! - `X-MBX-SBE: 3:5` (schema ID:version)
 
-use std::{collections::HashMap, fmt::Debug, num::NonZeroU32, sync::Arc};
+use std::{
+    collections::{HashMap, hash_map::Entry as HashMapEntry},
+    fmt::Debug,
+    num::NonZeroU32,
+    sync::Arc,
+};
 
 use ahash::AHashMap;
 use anyhow::Context;
@@ -365,7 +370,7 @@ type SpotKlineJson = (
 ///
 /// Methods are named to match Binance API endpoints and return
 /// venue-specific types (decoded from SBE).
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct BinanceRawSpotHttpClient {
     retry_manager: Arc<RetryManager<BinanceSpotHttpError>>,
     client: HttpClient,
@@ -3571,6 +3576,8 @@ impl BinanceSpotHttpClient {
                 .map_err(|e| anyhow::anyhow!(e))?
         };
 
+        let mut instruments = AHashMap::new();
+
         orders
             .iter()
             .filter(|order| {
@@ -3584,11 +3591,17 @@ impl BinanceSpotHttpClient {
             })
             .map(|order| {
                 let symbol = Ustr::from(&order.symbol);
-                let instrument = self.instrument_from_cache(symbol)?;
+                let instrument = match instruments.entry(symbol) {
+                    HashMapEntry::Occupied(entry) => entry.into_mut(),
+                    HashMapEntry::Vacant(entry) => {
+                        entry.insert(self.instrument_from_cache(symbol)?)
+                    }
+                };
+
                 parse_order_status_report_sbe(
                     order,
                     account_id,
-                    &instrument,
+                    instrument,
                     BINANCE_NAUTILUS_SPOT_BROKER_ID,
                     ts_init,
                 )

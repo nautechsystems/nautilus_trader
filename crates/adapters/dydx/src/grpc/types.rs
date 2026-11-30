@@ -25,7 +25,7 @@ use strum::{AsRefStr, Display};
 /// serves as a unique chain identifier to prevent replay attacks.
 ///
 /// See also [Cosmos ecosystem](https://cosmos.directory/).
-#[derive(Debug, Eq, PartialEq, Clone, Display, AsRefStr, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, AsRefStr, Display, Serialize, Deserialize)]
 pub enum ChainId {
     /// Testnet.
     #[strum(serialize = "dydx-testnet-4")]

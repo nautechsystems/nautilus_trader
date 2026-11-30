@@ -30,7 +30,7 @@ use nautilus_coinapi::{
     },
     loaders::CoinApiDataLoader,
 };
-use nautilus_core::{UnixNanos, string::secret::SecretString};
+use nautilus_core::{UnixNanos, consts::NAUTILUS_USER_AGENT, string::secret::SecretString};
 use nautilus_model::{
     data::Bar,
     identifiers::InstrumentId,
@@ -137,6 +137,7 @@ fn assert_request(request: &str, target: &str, config: &CoinApiHttpConfig) {
             "accept-encoding: gzip",
             "accept: application/json",
             &host,
+            &format!("user-agent: {NAUTILUS_USER_AGENT}"),
             "x-coinapi-key: test-api-key",
             "x-referrer: nautilus",
         ]
@@ -145,7 +146,7 @@ fn assert_request(request: &str, target: &str, config: &CoinApiHttpConfig) {
     assert_eq!(
         request,
         format!(
-            "GET {target} HTTP/1.1\r\naccept: application/json\r\naccept-encoding: gzip\r\n{host}\r\nx-coinapi-key: test-api-key\r\nx-referrer: nautilus\r\n\r\n"
+            "GET {target} HTTP/1.1\r\naccept: application/json\r\naccept-encoding: gzip\r\n{host}\r\nuser-agent: {NAUTILUS_USER_AGENT}\r\nx-coinapi-key: test-api-key\r\nx-referrer: nautilus\r\n\r\n"
         )
     );
 }
@@ -782,6 +783,7 @@ async fn data_config_routes_rest_through_explicit_proxy() {
             "accept: application/json",
             "host: coinapi.invalid",
             "proxy-authorization: Basic dXNlcjpzZWNyZXQ=",
+            &format!("user-agent: {NAUTILUS_USER_AGENT}"),
             "x-coinapi-key: test-api-key",
             "x-referrer: nautilus",
         ]

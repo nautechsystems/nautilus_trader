@@ -43,7 +43,7 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(in crate::csv) struct OptionsChainPrecision {
     pub(in crate::csv) price: u8,
     pub(in crate::csv) size: u8,

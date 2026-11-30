@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.data")
 )]
-#[derive(Clone, Debug, Deserialize, Serialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 pub struct DataEngineConfig {
     /// If time bar aggregators will build and emit bars with no new market updates.

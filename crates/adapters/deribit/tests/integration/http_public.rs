@@ -49,7 +49,7 @@ use rstest::rstest;
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum RequiredInstrumentCachePath {
     Trades,
     Bars,

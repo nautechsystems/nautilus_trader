@@ -33,7 +33,7 @@ use super::{MessageHeader, StreamDecodeError};
 use crate::spot::sbe::{cursor::SbeCursor, error::SbeDecodeError};
 
 /// Individual trade within a trades stream event.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Trade {
     /// Trade ID.
     pub id: i64,
@@ -65,7 +65,7 @@ impl Trade {
 }
 
 /// Trades stream event (may contain multiple trades).
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct TradesStreamEvent {
     /// Event timestamp in microseconds.
     pub event_time_us: i64,

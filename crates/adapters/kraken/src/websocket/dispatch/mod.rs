@@ -66,7 +66,7 @@ const DEDUP_CAPACITY: usize = 10_000;
 /// The venue's cumulative filled quantity on an `is_cancel=true` order delta
 /// is parked here until the fills feed accounts it, so cancellation of the remainder
 /// cannot overtake its fills.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PendingRemoval {
     /// Cumulative filled quantity reported by the venue on the removal delta.
     pub venue_filled: Quantity,
@@ -81,7 +81,7 @@ pub struct PendingRemoval {
 /// Used by the futures delta path to discriminate partial fills (filled
 /// increased), modify acknowledgements (qty / price / trigger_price changed),
 /// and no-op deltas (nothing changed) when a follow-up delta arrives.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeltaSnapshot {
     pub qty: Quantity,
     pub filled: Quantity,
@@ -117,7 +117,7 @@ impl DeltaSnapshot {
 /// [`ClientOrderId`]. The dispatch functions use the identity to build typed
 /// order events for tracked orders without needing access to the engine cache
 /// (which is `!Send` and unreachable from the spawned WebSocket task).
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct OrderIdentity {
     /// Strategy that owns the order.
     pub strategy_id: StrategyId,

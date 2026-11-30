@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 /// - Spot: `10_000 + index` in spotMeta.universe (`10_000..100_000`)
 /// - Builder perps: `100_000 + dex_index * 10_000 + meta_index` (`100_000..100_000_000`)
 /// - Outcomes (HIP-4): `100_000_000 + 10 * outcome + side` where side is `0` or `1`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HyperliquidAssetId(pub u32);
 
 const HIP_1_SPOT_BASE: u32 = 10_000;

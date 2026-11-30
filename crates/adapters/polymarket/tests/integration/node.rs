@@ -71,7 +71,7 @@ const CLIENT_ORDER_ID: &str = "O-1";
 const DEADLINE: Duration = Duration::from_secs(5);
 const RUN_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 struct LifecycleProbe {
     accepted: Arc<AtomicBool>,
     rejected: Arc<AtomicBool>,

@@ -2229,7 +2229,7 @@ mod tests {
         );
     }
 
-    #[derive(serde::Deserialize, Debug, PartialEq)]
+    #[derive(Debug, PartialEq, serde::Deserialize)]
     struct ParseArrayItem {
         value: i64,
     }

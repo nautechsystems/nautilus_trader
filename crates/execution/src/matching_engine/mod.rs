@@ -1189,7 +1189,7 @@ impl OrderMatchingEngine {
         ask_price_raw: PriceRaw,
         ask_size_raw: QuantityRaw,
     ) {
-        if !self.config.queue_position {
+        if self.queue_ids_by_price.is_empty() {
             return;
         }
 
@@ -4824,6 +4824,14 @@ impl OrderMatchingEngine {
         aggressor_side: AggressorSide,
         match_mode: OrderMatchMode,
     ) {
+        // Any new work required on idle iterations must run before this return
+        // or keep the full path active through `has_nothing_to_match`
+        if self.has_nothing_to_match(timestamp_ns) {
+            self.process_trade_queue(aggressor_side);
+            self.sync_book_prices();
+            return;
+        }
+
         // TODO implement correct clock fixed time setting self.clock.set_time(ts_now);
         self.purge_closed_cached_filled_qty();
         self.purge_applied_updates();
@@ -4852,8 +4860,7 @@ impl OrderMatchingEngine {
                 // L2/L3 books are authoritative. Assigning the complete options
                 // propagates an empty side before matching and prevents fills
                 // or triggers from a stale touch.
-                self.core.bid = self.book.best_bid_price();
-                self.core.ask = self.book.best_ask_price();
+                self.sync_book_prices();
             }
         }
 
@@ -4873,8 +4880,7 @@ impl OrderMatchingEngine {
 
         // Restore core bid/ask to book values after iteration
         // (during trade execution, transient override was used for matching)
-        self.core.bid = self.book.best_bid_price();
-        self.core.ask = self.book.best_ask_price();
+        self.sync_book_prices();
 
         // Process instrument expiration last so orders at the expiration tick
         // get a chance to fill before positions are closed.
@@ -4884,6 +4890,11 @@ impl OrderMatchingEngine {
         self.purge_applied_fills();
         self.purge_applied_rejections();
         self.purge_applied_oto_terminals();
+    }
+
+    fn sync_book_prices(&mut self) {
+        self.core.bid = self.book.best_bid_price();
+        self.core.ask = self.book.best_ask_price();
     }
 
     fn process_match_actions(
@@ -7251,9 +7262,8 @@ impl OrderMatchingEngine {
         }
     }
 
-    /// Returns whether `iterate` at `timestamp_ns` would only reset bid and ask from the book.
     fn has_nothing_to_match(&self, timestamp_ns: UnixNanos) -> bool {
-        self.core.iter_orders().next().is_none()
+        self.core.is_empty()
             && self.post_match_order_ids.is_empty()
             && self.pending_fills.is_empty()
             && self.orders.cached_filled_qty.borrow().is_empty()
@@ -9130,13 +9140,13 @@ impl TouchObservation {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ModifyOutcome {
     Applied,
     Rejected,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OrderMatchMode {
     All,
     StopTriggers(TriggerType),
@@ -9199,7 +9209,7 @@ fn write_filled_qty(order: &mut OrderAny, filled_qty: Quantity) {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct BarTickSizes {
     open: Quantity,
     high: Quantity,

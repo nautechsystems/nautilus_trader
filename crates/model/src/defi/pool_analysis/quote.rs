@@ -34,7 +34,7 @@ use crate::{
 /// This structure provides detailed analysis of what would happen if a swap were executed,
 /// including price impact, fees, slippage, and execution details, without actually
 /// modifying the pool state.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)

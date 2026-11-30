@@ -28,7 +28,7 @@ use crate::{
 };
 
 /// Exchange action types for Hyperliquid.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ExchangeActionType {
     /// Place orders
@@ -59,7 +59,7 @@ impl AsRef<str> for ExchangeActionType {
 }
 
 /// Parameters for placing orders.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct OrderParams {
     pub orders: Vec<HyperliquidExchangePlaceOrderRequest>,
     pub grouping: HyperliquidExchangeGrouping,
@@ -70,7 +70,7 @@ pub struct OrderParams {
 /// Parameters for canceling orders.
 ///
 /// The fast-cancel flag is serialized only when true.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct CancelParams {
     pub cancels: Vec<HyperliquidExchangeCancelByCloidRequest>,
     #[serde(rename = "f", skip_serializing_if = "is_false_or_none")]
@@ -78,14 +78,14 @@ pub struct CancelParams {
 }
 
 /// Parameters for modifying an order.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ModifyParams {
     #[serde(flatten)]
     pub request: HyperliquidExchangeModifyOrderRequest,
 }
 
 /// Parameters for updating leverage.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateLeverageParams {
     pub asset: u32,
@@ -94,7 +94,7 @@ pub struct UpdateLeverageParams {
 }
 
 /// Parameters for updating isolated margin.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateIsolatedMarginParams {
     pub asset: u32,
@@ -103,19 +103,19 @@ pub struct UpdateIsolatedMarginParams {
 }
 
 /// Parameters for L2 book request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct L2BookParams {
     pub coin: String,
 }
 
 /// Parameters for recent trades request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct RecentTradesParams {
     pub coin: String,
 }
 
 /// Parameters for user fills request.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct UserFillsParams {
     pub user: String,
 }
@@ -133,7 +133,7 @@ impl Serialize for UserFillsParams {
 }
 
 /// Parameters for order status request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct OrderStatusParams {
     pub user: String,
     pub oid: u64,
@@ -142,7 +142,7 @@ pub struct OrderStatusParams {
 /// Parameters for order status request by CLOID.
 ///
 /// Hyperliquid names this field `oid`, but accepts a CLOID in place of the numeric order ID.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct OrderStatusByCloidParams {
     pub user: String,
     #[serde(rename = "oid")]
@@ -150,7 +150,7 @@ pub struct OrderStatusByCloidParams {
 }
 
 /// Parameters for open orders request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct OpenOrdersParams {
     pub user: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -158,7 +158,7 @@ pub struct OpenOrdersParams {
 }
 
 /// Parameters for clearinghouse state request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ClearinghouseStateParams {
     pub user: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -166,13 +166,13 @@ pub struct ClearinghouseStateParams {
 }
 
 /// Parameters for spot clearinghouse state request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct SpotClearinghouseStateParams {
     pub user: String,
 }
 
 /// Parameters for candle snapshot request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CandleSnapshotReq {
     pub coin: String,
@@ -182,13 +182,13 @@ pub struct CandleSnapshotReq {
 }
 
 /// Wrapper for candle snapshot parameters.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct CandleSnapshotParams {
     pub req: CandleSnapshotReq,
 }
 
 /// Parameters for funding history request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FundingHistoryParams {
     pub coin: String,
@@ -198,7 +198,7 @@ pub struct FundingHistoryParams {
 }
 
 /// Info request parameters.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub enum InfoRequestParams {
     L2Book(L2BookParams),
@@ -215,7 +215,7 @@ pub enum InfoRequestParams {
 }
 
 /// Represents an info request wrapper for `POST /info`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct InfoRequest {
     #[serde(rename = "type")]
     pub request_type: HyperliquidInfoRequestType,
@@ -456,7 +456,7 @@ impl InfoRequest {
 }
 
 /// Exchange action parameters.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub enum ExchangeActionParams {
     Order(OrderParams),
@@ -467,7 +467,7 @@ pub enum ExchangeActionParams {
 }
 
 /// Represents an exchange action wrapper for `POST /exchange`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ExchangeAction {
     #[serde(rename = "type", serialize_with = "serialize_action_type")]
     pub action_type: ExchangeActionType,

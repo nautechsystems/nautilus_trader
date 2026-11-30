@@ -33,7 +33,7 @@ pub mod tick_math;
 /// This structure maintains a mapping of price ticks to liquidity data, allowing efficient
 /// navigation and manipulation of concentrated liquidity positions. It tracks active liquidity,
 /// global fee growth, and uses a bitmap for efficient tick traversal during swaps.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct TickMap {
     /// Mapping of tick indices to tick data
     ticks: AHashMap<i32, PoolTick>,

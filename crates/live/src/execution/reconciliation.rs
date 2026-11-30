@@ -71,7 +71,7 @@ pub(super) type AccountInstrumentStrategyKey = (AccountId, InstrumentId, Strateg
 pub(super) type FillKey = (AccountId, InstrumentId, TradeId);
 
 /// Execution clients responsible for reporting one cached entity.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReportClientCoverage {
     /// Every identified client provides the required report coverage.
     Resolved(IndexSet<ClientId>),
@@ -82,7 +82,7 @@ pub enum ReportClientCoverage {
 }
 
 /// Metadata for an external order that needs to be registered with the execution client.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct ExternalOrderMetadata {
     pub client_order_id: ClientOrderId,
     pub venue_order_id: VenueOrderId,
@@ -120,7 +120,7 @@ pub(crate) struct OpenOrderReconciliationResult {
 }
 
 /// Order snapshot and client coverage for a targeted status query.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct TargetedOrderQuery {
     pub(super) client_order_id: ClientOrderId,
     pub(super) responsible_clients: IndexSet<ClientId>,
@@ -162,7 +162,7 @@ pub(crate) struct SourcedOrderStatusReport {
 }
 
 /// Snapshot and command for one continuous open-order reconciliation check.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct OpenOrderReportCheck {
     pub command: GenerateOrderStatusReports,
     pub filtered_orders: Vec<OrderAny>,
@@ -170,7 +170,7 @@ pub(crate) struct OpenOrderReportCheck {
 }
 
 /// Prepare-time state and command for one continuous position reconciliation check.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PositionReportCheck {
     /// The bulk position query.
     pub command: GeneratePositionStatusReports,
@@ -285,7 +285,7 @@ impl ReconciliationFillQueue {
 }
 
 /// Information about an inflight order check.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct InflightCheck {
     pub command_ids: Vec<UUID4>,
     pub submitted_at: dst::time::Instant,
@@ -295,14 +295,14 @@ pub(super) struct InflightCheck {
     pub last_query_at: Option<dst::time::Instant>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PositionReportShape {
     Unambiguous,
     MultiLeg,
 }
 
 /// Retry count and report shape for position reconciliation.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct PositionReconciliationState {
     pub(super) report_shape: PositionReportShape,
     pub(super) retries: u32,
@@ -1169,7 +1169,7 @@ pub(super) mod tests {
 
         type CollectionEvent = (&'static str, ClientId, dst::time::Instant);
 
-        #[derive(Debug, Clone, Default)]
+        #[derive(Clone, Debug, Default)]
         struct CollectionState {
             events: Rc<RefCell<Vec<CollectionEvent>>>,
             commands: Rc<RefCell<Vec<GenerateFillReports>>>,

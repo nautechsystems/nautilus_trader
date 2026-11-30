@@ -193,7 +193,7 @@ impl BlackScholesReal for f32 {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Greeks<T> {
     pub price: T,
     pub vol: T,

@@ -29,7 +29,7 @@ use crate::common::enums::{
 };
 
 /// Query parameters for `GET /fapi/v1/depth` or `GET /dapi/v1/depth`.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option), default)]
 pub struct BinanceDepthParams {
     /// Trading symbol (required).
@@ -40,7 +40,7 @@ pub struct BinanceDepthParams {
 }
 
 /// Query parameters for `GET /fapi/v1/trades` or `GET /dapi/v1/trades`.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option), default)]
 pub struct BinanceTradesParams {
     /// Trading symbol (required).
@@ -51,7 +51,7 @@ pub struct BinanceTradesParams {
 }
 
 /// Query parameters for `GET /fapi/v1/aggTrades` or `GET /dapi/v1/aggTrades`.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option), default)]
 pub struct BinanceAggTradesParams {
     /// Trading symbol.
@@ -71,7 +71,7 @@ pub struct BinanceAggTradesParams {
 }
 
 /// Query parameters for `GET /fapi/v1/klines` or `GET /dapi/v1/klines`.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option), default)]
 pub struct BinanceKlinesParams {
     /// Trading symbol (required).
@@ -92,7 +92,7 @@ pub struct BinanceKlinesParams {
 }
 
 /// Query parameters for `GET /fapi/v1/ticker/24hr` or `GET /dapi/v1/ticker/24hr`.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 pub struct BinanceTicker24hrParams {
@@ -102,7 +102,7 @@ pub struct BinanceTicker24hrParams {
 }
 
 /// Query parameters for `GET /fapi/v1/ticker/bookTicker` or `GET /dapi/v1/ticker/bookTicker`.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 pub struct BinanceBookTickerParams {
@@ -112,7 +112,7 @@ pub struct BinanceBookTickerParams {
 }
 
 /// Query parameters for `GET /fapi/v1/premiumIndex` or `GET /dapi/v1/premiumIndex`.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 pub struct BinanceMarkPriceParams {
@@ -122,7 +122,7 @@ pub struct BinanceMarkPriceParams {
 }
 
 /// Query parameters for `GET /fapi/v1/fundingRate` or `GET /dapi/v1/fundingRate`.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 pub struct BinanceFundingRateParams {
@@ -141,7 +141,7 @@ pub struct BinanceFundingRateParams {
 }
 
 /// Query parameters for `GET /fapi/v1/openInterest` or `GET /dapi/v1/openInterest`.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into))]
 pub struct BinanceOpenInterestParams {
     /// Trading symbol (required).
@@ -149,7 +149,7 @@ pub struct BinanceOpenInterestParams {
 }
 
 /// Query parameters for `GET /futures/data/openInterestHist`.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option), default)]
 pub struct BinanceOpenInterestHistParams {
     /// Trading symbol for USD-M requests.
@@ -175,7 +175,7 @@ pub struct BinanceOpenInterestHistParams {
 }
 
 /// Query parameters for `GET /fapi/v2/balance` or `GET /dapi/v1/balance`.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 pub struct BinanceFuturesBalanceParams {
@@ -188,7 +188,7 @@ pub struct BinanceFuturesBalanceParams {
 }
 
 /// Query parameters for `GET /fapi/v2/positionRisk` or `GET /dapi/v1/positionRisk`.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 pub struct BinancePositionRiskParams {
@@ -201,7 +201,7 @@ pub struct BinancePositionRiskParams {
 }
 
 /// Query parameters for `GET /fapi/v1/commissionRate` or `GET /dapi/v1/commissionRate`.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into))]
 pub struct BinanceCommissionRateParams {
     /// Trading symbol.
@@ -209,7 +209,7 @@ pub struct BinanceCommissionRateParams {
 }
 
 /// Query parameters for `GET /fapi/v1/income` or `GET /dapi/v1/income`.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 pub struct BinanceIncomeHistoryParams {
@@ -234,7 +234,7 @@ pub struct BinanceIncomeHistoryParams {
 }
 
 /// Query parameters for `GET /fapi/v1/userTrades` or `GET /dapi/v1/userTrades`.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option), default)]
 pub struct BinanceUserTradesParams {
     /// Trading symbol (required).
@@ -260,7 +260,7 @@ pub struct BinanceUserTradesParams {
 }
 
 /// Query parameters for `GET /fapi/v1/openOrders` or `GET /dapi/v1/openOrders`.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 pub struct BinanceOpenOrdersParams {
@@ -273,7 +273,7 @@ pub struct BinanceOpenOrdersParams {
 }
 
 /// Query parameters for `GET /fapi/v1/order` or `GET /dapi/v1/order`.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option), default)]
 pub struct BinanceOrderQueryParams {
     /// Trading symbol (required).
@@ -290,7 +290,7 @@ pub struct BinanceOrderQueryParams {
 }
 
 /// Query parameters for `POST /fapi/v1/order` (new order).
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option))]
 pub struct BinanceNewOrderParams {
     /// Trading symbol (required).
@@ -374,7 +374,7 @@ pub struct BinanceNewOrderParams {
 }
 
 /// Query parameters for `DELETE /fapi/v1/order` (cancel order).
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option), default)]
 pub struct BinanceCancelOrderParams {
     /// Trading symbol (required).
@@ -391,7 +391,7 @@ pub struct BinanceCancelOrderParams {
 }
 
 /// Query parameters for `DELETE /fapi/v1/allOpenOrders` (cancel all open orders).
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option), default)]
 pub struct BinanceCancelAllOrdersParams {
     /// Trading symbol (required).
@@ -402,7 +402,7 @@ pub struct BinanceCancelAllOrdersParams {
 }
 
 /// Query parameters for `PUT /fapi/v1/order` (modify order).
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option))]
 pub struct BinanceModifyOrderParams {
     /// Trading symbol (required).
@@ -428,7 +428,7 @@ pub struct BinanceModifyOrderParams {
 }
 
 /// Query parameters for `GET /fapi/v1/allOrders` (all orders history).
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option), default)]
 pub struct BinanceAllOrdersParams {
     /// Trading symbol (required).
@@ -451,7 +451,7 @@ pub struct BinanceAllOrdersParams {
 }
 
 /// Query parameters for `POST /fapi/v1/leverage` (set leverage).
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into))]
 pub struct BinanceSetLeverageParams {
     /// Trading symbol (required).
@@ -465,7 +465,7 @@ pub struct BinanceSetLeverageParams {
 }
 
 /// Query parameters for `POST /fapi/v1/marginType` (set margin type).
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into))]
 pub struct BinanceSetMarginTypeParams {
     /// Trading symbol (required).
@@ -600,7 +600,7 @@ pub struct BatchModifyItem {
 }
 
 /// Listen key request parameters.
-#[derive(Debug, Clone, Serialize, Zeroize)]
+#[derive(Clone, Debug, Serialize, Zeroize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListenKeyParams {
     /// The listen key to extend or close.

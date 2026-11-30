@@ -56,7 +56,7 @@ use crate::{
     websocket::enums::OKXSubscriptionEvent,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum NautilusWsMessage {
     Data(Vec<Data>),
     Deltas(OrderBookDeltas),
@@ -81,7 +81,7 @@ pub enum NautilusWsMessage {
 }
 
 /// Represents an OKX WebSocket error.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OKXWebSocketError {
     /// Error code from OKX (e.g., "50101").
     pub code: String,
@@ -93,7 +93,7 @@ pub struct OKXWebSocketError {
     pub timestamp: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[allow(
     clippy::large_enum_variant,
     reason = "the variant size gap only crosses the threshold when high-precision widens the raw types"
@@ -1338,7 +1338,7 @@ pub struct OKXOrderMsg {
 }
 
 /// Represents an algo order message from WebSocket updates.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OKXAlgoOrderMsg {
     /// Algorithm ID.
@@ -1462,7 +1462,7 @@ pub struct OKXAlgoOrderMsg {
 }
 
 /// Parameters for WebSocket place order operation.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -1509,7 +1509,7 @@ pub struct WsAttachAlgoOrdParams {
 }
 
 /// Parameters for WebSocket place order operation.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
 pub struct WsPostOrderParams {
@@ -1598,7 +1598,7 @@ pub struct WsPostOrderParams {
 }
 
 /// Parameters for WebSocket cancel order operation (instType not included).
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -1614,7 +1614,7 @@ pub struct WsCancelOrderParams {
 }
 
 /// Parameters for WebSocket mass cancel operation.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -1626,7 +1626,7 @@ pub struct WsMassCancelParams {
 }
 
 /// Parameters for WebSocket amend order operation (instType not included).
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -1664,7 +1664,7 @@ pub struct WsAmendOrderParams {
 }
 
 /// Parameters for WebSocket algo order placement.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
 pub struct WsPostAlgoOrderParams {
@@ -1720,7 +1720,7 @@ pub struct WsPostAlgoOrderParams {
 }
 
 /// Parameters for WebSocket cancel algo order operation.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
 pub struct WsCancelAlgoOrderParams {

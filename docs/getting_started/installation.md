@@ -22,7 +22,7 @@ passes compatibility checks.
 Continuous CI coverage comes from the GitHub Actions runners we build on:
 
 - `Linux (Ubuntu)` builds currently pin to `ubuntu-22.04` to keep glibc 2.35 compatibility even as `ubuntu-latest` moves ahead.
-- `macOS (ARM64)` builds run on `macos-latest`, so support tracks that runner image as it moves ahead.
+- `macOS (ARM64)` nightly wheels build on `macos-latest`, and stable wheels build on `depot-macos-26`.
 - `Windows (x86_64)` builds currently pin to `windows-2022` to keep the toolchain stable.
 
 On Linux, confirm your glibc version with `ldd --version` and ensure it reports 2.35 or newer before proceeding.

@@ -40,7 +40,7 @@ use crate::common::{
 pub type HyperliquidCandleSnapshot = Vec<HyperliquidCandle>;
 
 /// A 128-bit client order ID represented as a hex string with `0x` prefix.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Cloid(pub [u8; 16]);
 
 impl Cloid {
@@ -121,7 +121,7 @@ pub type AssetId = u32;
 pub type OrderId = u64;
 
 /// Represents asset information from the meta endpoint.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HyperliquidAssetInfo {
     /// Asset name (e.g., "BTC").
@@ -140,7 +140,7 @@ pub struct HyperliquidAssetInfo {
 }
 
 /// Complete perpetuals metadata response from `POST /info` with `{ "type": "meta" }`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PerpMeta {
     /// Perpetual assets universe.
@@ -154,7 +154,7 @@ pub struct PerpMeta {
 }
 
 /// A single perpetual asset from the universe.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PerpAsset {
     /// Asset name (e.g., "BTC", "xyz:TSLA" for HIP-3).
@@ -179,7 +179,7 @@ pub struct PerpAsset {
 }
 
 /// Margin table with leverage tiers.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarginTable {
     /// Description of the margin table.
@@ -190,7 +190,7 @@ pub struct MarginTable {
 }
 
 /// Individual margin tier.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarginTier {
     /// Lower bound for this tier.
@@ -205,7 +205,7 @@ pub struct MarginTier {
 
 /// Descriptor for a builder-deployed perp dex from `POST /info` with
 /// `{ "type": "perpDexs" }`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PerpDex {
     /// Dex identifier used by WebSocket `dex` metadata and subscription routing.
@@ -213,7 +213,7 @@ pub struct PerpDex {
 }
 
 /// Complete spot metadata response from `POST /info` with `{ "type": "spotMeta" }`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpotMeta {
     /// Spot tokens available.
@@ -223,7 +223,7 @@ pub struct SpotMeta {
 }
 
 /// EVM contract information for a spot token.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct EvmContract {
     /// EVM contract address (20 bytes).
@@ -233,7 +233,7 @@ pub struct EvmContract {
 }
 
 /// A single spot token from the tokens list.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpotToken {
     /// Token name (e.g., "USDC").
@@ -260,7 +260,7 @@ pub struct SpotToken {
 }
 
 /// A single spot pair from the universe.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpotPair {
     /// Pair display name (e.g., "PURR/USDC").
@@ -274,7 +274,7 @@ pub struct SpotPair {
 }
 
 /// Complete outcome metadata response from `POST /info` with `{ "type": "outcomeMeta" }`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutcomeMeta {
     /// Outcome markets available.
@@ -298,7 +298,7 @@ impl OutcomeMeta {
 }
 
 /// A single outcome market from the outcome metadata response.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutcomeMarket {
     /// Outcome identifier used with side to derive HIP-4 asset IDs.
@@ -316,7 +316,7 @@ pub struct OutcomeMarket {
 }
 
 /// A single side specification for an outcome market.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutcomeSideSpec {
     /// Side name (for example, "Yes" or "No").
@@ -328,7 +328,7 @@ pub struct OutcomeSideSpec {
 /// Questions group a fallback outcome plus a sequence of named outcomes whose
 /// `description` field holds an `index:N` pointer back into `named_outcomes`.
 /// Settlement is signaled when `settled_named_outcomes` becomes non-empty.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutcomeQuestion {
     /// Question identifier.
@@ -350,7 +350,7 @@ pub struct OutcomeQuestion {
 
 /// Optional perpetuals metadata with asset contexts from `{ "type": "metaAndAssetCtxs" }`.
 /// Returns a tuple: `[PerpMeta, Vec<PerpAssetCtx>]`
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PerpMetaAndCtxs {
     /// Tuple format: [meta, contexts]
@@ -358,7 +358,7 @@ pub enum PerpMetaAndCtxs {
 }
 
 /// Runtime context for a perpetual asset (mark prices, funding, etc).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PerpAssetCtx {
     /// Mark price.
@@ -393,7 +393,7 @@ pub struct PerpAssetCtx {
 
 /// Optional spot metadata with asset contexts from `{ "type": "spotMetaAndAssetCtxs" }`.
 /// Returns a tuple: `[SpotMeta, Vec<SpotAssetCtx>]`
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum SpotMetaAndCtxs {
     /// Tuple format: [meta, contexts]
@@ -401,7 +401,7 @@ pub enum SpotMetaAndCtxs {
 }
 
 /// Runtime context for a spot pair (prices, volumes, etc).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpotAssetCtx {
     /// Mark price.
@@ -428,7 +428,7 @@ pub struct SpotAssetCtx {
 }
 
 /// Represents an L2 order book snapshot from `POST /info`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HyperliquidL2Book {
     /// Coin symbol.
     pub coin: Ustr,
@@ -439,7 +439,7 @@ pub struct HyperliquidL2Book {
 }
 
 /// Represents an order book level with price and size.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HyperliquidLevel {
     /// Price level.
     #[serde(
@@ -461,14 +461,14 @@ pub struct HyperliquidLevel {
 pub type HyperliquidFills = Vec<HyperliquidFill>;
 
 /// Represents metadata about available markets from `POST /info`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HyperliquidMeta {
     #[serde(default)]
     pub universe: Vec<HyperliquidAssetInfo>,
 }
 
 /// Represents a single candle (OHLCV bar) from Hyperliquid.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HyperliquidCandle {
     /// Candle start timestamp in milliseconds.
@@ -518,7 +518,7 @@ pub struct HyperliquidCandle {
 }
 
 /// Represents a single funding history entry from the `fundingHistory` info endpoint.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HyperliquidFundingHistoryEntry {
     /// Coin symbol (raw Hyperliquid name, e.g. `"BTC"`).
     pub coin: Ustr,
@@ -544,7 +544,7 @@ pub struct HyperliquidFundingHistoryEntry {
 ///
 /// The endpoint returns a recent snapshot of public trades (newest first) and
 /// shares the field layout of the `trades` WebSocket channel.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HyperliquidRecentTrade {
     /// Coin symbol (raw Hyperliquid name, e.g. `"BTC"`).
     pub coin: Ustr,
@@ -573,7 +573,7 @@ pub struct HyperliquidRecentTrade {
 }
 
 /// Represents an individual fill from user fills.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HyperliquidFill {
     /// Coin symbol.
     pub coin: Ustr,
@@ -645,7 +645,7 @@ pub struct HyperliquidFill {
 ///
 /// The API returns `{"status": "order", "order": {...}}` when the order is known,
 /// or `{"status": "unknownOid"}` when the oid is not found.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum HyperliquidOrderStatus {
     Order { order: HyperliquidOrderStatusEntry },
@@ -664,7 +664,7 @@ impl HyperliquidOrderStatus {
 }
 
 /// Represents an individual order status entry.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HyperliquidOrderStatusEntry {
     /// Order information.
     pub order: HyperliquidOrderInfo,
@@ -676,7 +676,7 @@ pub struct HyperliquidOrderStatusEntry {
 }
 
 /// Represents order information within an order status entry.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HyperliquidOrderInfo {
     /// Coin symbol.
     pub coin: Ustr,
@@ -728,7 +728,7 @@ pub struct HyperliquidOrderInfo {
 }
 
 /// ECC signature components for Hyperliquid exchange requests.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct HyperliquidSignature {
     /// R component of the signature.
     pub r: SecretString,
@@ -786,7 +786,7 @@ impl HyperliquidSignature {
 }
 
 /// Represents an exchange action request wrapper for `POST /exchange`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct HyperliquidExchangeRequest<T> {
     /// The action to perform.
     #[serde(rename = "action")]
@@ -845,7 +845,7 @@ where
 }
 
 /// Represents an exchange response wrapper from `POST /exchange`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum HyperliquidExchangeResponse {
     /// Successful response with status.
@@ -1607,7 +1607,7 @@ mod tests {
 /// Time-in-force for limit orders in exchange endpoint.
 ///
 /// These values must match exactly what Hyperliquid expects for proper serialization.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HyperliquidExchangeTif {
     /// Add Liquidity Only (post-only order).
     #[serde(rename = "Alo")]
@@ -1621,7 +1621,7 @@ pub enum HyperliquidExchangeTif {
 }
 
 /// Take profit or stop loss side for trigger orders in exchange endpoint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HyperliquidExchangeTpSl {
     /// Take profit.
     #[serde(rename = "tp")]
@@ -1632,7 +1632,7 @@ pub enum HyperliquidExchangeTpSl {
 }
 
 /// Order grouping strategy for linked TP/SL orders in exchange endpoint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HyperliquidExchangeGrouping {
     /// No grouping semantics.
     #[serde(rename = "na")]
@@ -1647,7 +1647,7 @@ pub enum HyperliquidExchangeGrouping {
 }
 
 /// Order kind specification for the `t` field in exchange endpoint order requests.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum HyperliquidExchangeOrderKind {
     /// Limit order with time-in-force.
@@ -1663,14 +1663,14 @@ pub enum HyperliquidExchangeOrderKind {
 }
 
 /// Parameters for limit orders in exchange endpoint.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HyperliquidExchangeLimitParams {
     /// Time-in-force for the limit order.
     pub tif: HyperliquidExchangeTif,
 }
 
 /// Parameters for trigger orders (stop/take profit) in exchange endpoint.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HyperliquidExchangeTriggerParams {
     /// Whether to use market price when triggered.
@@ -1689,7 +1689,7 @@ pub struct HyperliquidExchangeTriggerParams {
 ///
 /// The fee is specified in tenths of a basis point.
 /// For example, `f: 10` represents 1 basis point (0.01%).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HyperliquidExchangeBuilderFee {
     /// Builder address for attribution.
     #[serde(rename = "b")]
@@ -1703,7 +1703,7 @@ pub struct HyperliquidExchangeBuilderFee {
 ///
 /// This struct represents a single order in the exact format expected
 /// by the Hyperliquid exchange endpoint.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HyperliquidExchangePlaceOrderRequest {
     /// Asset ID.
     #[serde(rename = "a")]
@@ -1737,7 +1737,7 @@ pub struct HyperliquidExchangePlaceOrderRequest {
 }
 
 /// Cancel specification for canceling orders by order ID via exchange endpoint.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HyperliquidExchangeCancelOrderRequest {
     /// Asset ID.
     #[serde(rename = "a")]
@@ -1751,7 +1751,7 @@ pub struct HyperliquidExchangeCancelOrderRequest {
 ///
 /// Note: Unlike order placement which uses abbreviated field names ("a", "c"),
 /// cancel-by-cloid uses full field names ("asset", "cloid") per the Hyperliquid API.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HyperliquidExchangeCancelByCloidRequest {
     /// Asset ID.
     pub asset: AssetId,
@@ -1763,7 +1763,7 @@ pub struct HyperliquidExchangeCancelByCloidRequest {
 ///
 /// Hyperliquid names this field `oid`, but accepts either a numeric venue
 /// order ID or a CLOID.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum HyperliquidExchangeModifyTarget {
     /// Numeric venue order ID.
@@ -1801,7 +1801,7 @@ impl From<Cloid> for HyperliquidExchangeModifyTarget {
 ///
 /// The HL API requires the full order spec (same as a place order) plus
 /// the venue order ID or CLOID to modify.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HyperliquidExchangeModifyOrderRequest {
     /// Venue order ID or CLOID to modify.
     pub oid: HyperliquidExchangeModifyTarget,
@@ -1813,7 +1813,7 @@ pub struct HyperliquidExchangeModifyOrderRequest {
 ///
 /// Debits `amount` quote tokens from the user's spot balance and credits both
 /// the Yes and No side tokens of the referenced outcome.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HyperliquidExchangeSplitOutcomeParams {
     /// Outcome index (matches `outcomeMeta.outcomes[i].outcome`).
     pub outcome: u32,
@@ -1830,7 +1830,7 @@ pub struct HyperliquidExchangeSplitOutcomeParams {
 /// Burns `amount` matched Yes + No side tokens of `outcome` for `amount` quote
 /// tokens back. `amount = None` serializes as `null`, which the venue treats as
 /// the maximum mergeable balance.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HyperliquidExchangeMergeOutcomeParams {
     /// Outcome index whose Yes + No pair is being merged.
     pub outcome: u32,
@@ -1848,7 +1848,7 @@ pub struct HyperliquidExchangeMergeOutcomeParams {
 /// Burns `amount` Yes shares of every outcome associated with `question` for
 /// `amount` quote tokens back. `amount = None` serializes as `null`, meaning
 /// the maximum mergeable balance.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HyperliquidExchangeMergeQuestionParams {
     /// Question identifier whose named outcomes are being merged.
     pub question: u32,
@@ -1865,7 +1865,7 @@ pub struct HyperliquidExchangeMergeQuestionParams {
 ///
 /// Converts `amount` `No` shares of `outcome` (within `question`) into `amount`
 /// `Yes` shares of every other outcome in the same question.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HyperliquidExchangeNegateOutcomeParams {
     /// Question identifier the outcome belongs to.
     pub question: u32,
@@ -1885,7 +1885,7 @@ pub struct HyperliquidExchangeNegateOutcomeParams {
 /// `{ "splitOutcome": { ... } }`) and is flattened into the outer action
 /// envelope alongside `"type": "userOutcome"` to match the Hyperliquid wire
 /// format.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum HyperliquidExchangeUserOutcomeOp {
     /// Split `amount` quote tokens into `amount` Yes plus `amount` No shares.
     #[serde(rename = "splitOutcome")]
@@ -1905,7 +1905,7 @@ pub enum HyperliquidExchangeUserOutcomeOp {
 }
 
 /// TWAP (Time-Weighted Average Price) order specification for exchange endpoint.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HyperliquidExchangeTwapRequest {
     /// Asset ID.
     #[serde(rename = "a")]
@@ -1930,7 +1930,7 @@ pub struct HyperliquidExchangeTwapRequest {
 /// Each variant corresponds to a specific action type that can be performed
 /// through the exchange API. The serialization uses the exact action type
 /// names expected by Hyperliquid.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum HyperliquidExchangeAction {
     /// Place one or more orders.
@@ -2072,7 +2072,7 @@ pub enum HyperliquidExchangeAction {
 ///
 /// This is the top-level structure sent to Hyperliquid's exchange endpoint.
 /// It includes the action to perform along with authentication and metadata.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HyperliquidExchangeActionRequest {
     /// The exchange action to perform.
@@ -2091,7 +2091,7 @@ pub struct HyperliquidExchangeActionRequest {
 }
 
 /// Typed exchange action response envelope from the `/exchange` endpoint.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HyperliquidExchangeActionResponse {
     /// Response status ("ok" for success).
     pub status: String,
@@ -2100,7 +2100,7 @@ pub struct HyperliquidExchangeActionResponse {
 }
 
 /// Response data containing the actual response payload from exchange endpoint.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum HyperliquidExchangeResponseData {
     /// Response for order actions.
@@ -2130,28 +2130,28 @@ pub enum HyperliquidExchangeResponseData {
 }
 
 /// Order response data containing status for each order from exchange endpoint.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HyperliquidExchangeOrderResponseData {
     /// Status for each order in the request.
     pub statuses: Vec<HyperliquidExchangeOrderStatus>,
 }
 
 /// Cancel response data containing status for each cancellation from exchange endpoint.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HyperliquidExchangeCancelResponseData {
     /// Status for each cancellation in the request.
     pub statuses: Vec<HyperliquidExchangeCancelStatus>,
 }
 
 /// Modify response data containing status for each modification from exchange endpoint.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HyperliquidExchangeModifyResponseData {
     /// Status for each modification in the request.
     pub statuses: Vec<HyperliquidExchangeModifyStatus>,
 }
 
 /// Status of an individual order submission via exchange endpoint.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum HyperliquidExchangeOrderStatus {
     /// Order is resting on the order book.
@@ -2180,7 +2180,7 @@ pub enum HyperliquidExchangeOrderStatus {
 /// Trigger children of a `normalTpsl` group, plus standalone trigger orders
 /// that have not armed yet, fall in this bucket: the venue defers order-id
 /// assignment until activation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HyperliquidExchangeOrderStatusTag {
     /// Trigger child parked until the parent (entry) order fills.
     #[serde(rename = "waitingForFill")]
@@ -2191,14 +2191,14 @@ pub enum HyperliquidExchangeOrderStatusTag {
 }
 
 /// Information about a resting order via exchange endpoint.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HyperliquidExchangeRestingInfo {
     /// Order ID assigned by Hyperliquid.
     pub oid: OrderId,
 }
 
 /// Information about a filled order via exchange endpoint.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HyperliquidExchangeFilledInfo {
     /// Total filled size.
     #[serde(
@@ -2219,7 +2219,7 @@ pub struct HyperliquidExchangeFilledInfo {
 }
 
 /// Status of an individual order cancellation via exchange endpoint.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum HyperliquidExchangeCancelStatus {
     /// Cancellation succeeded.
@@ -2232,7 +2232,7 @@ pub enum HyperliquidExchangeCancelStatus {
 }
 
 /// Status of an individual order modification via exchange endpoint.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum HyperliquidExchangeModifyStatus {
     /// Modification succeeded.
@@ -2246,7 +2246,7 @@ pub enum HyperliquidExchangeModifyStatus {
 
 /// Complete clearinghouse state response from `POST /info` with `{ "type": "clearinghouseState", "user": "address" }`.
 /// This provides account positions, margin information, and balances.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClearinghouseState {
     /// List of asset positions (perpetual contracts).
@@ -2268,7 +2268,7 @@ pub struct ClearinghouseState {
 }
 
 /// A single asset position in the clearinghouse state.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssetPosition {
     /// Position information.
@@ -2279,7 +2279,7 @@ pub struct AssetPosition {
 }
 
 /// Leverage information for a position.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LeverageInfo {
     #[serde(rename = "type")]
@@ -2289,7 +2289,7 @@ pub struct LeverageInfo {
 }
 
 /// Cumulative funding breakdown for a position.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CumFundingInfo {
     /// All-time cumulative funding.
@@ -2316,7 +2316,7 @@ pub struct CumFundingInfo {
 }
 
 /// Detailed position data for an asset.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PositionData {
     /// Asset symbol/coin (e.g., "BTC").
@@ -2387,7 +2387,7 @@ pub struct PositionData {
 ///
 /// Provides per-token spot balances for the queried address. Under unified or
 /// portfolio margin accounts this is the source of truth for spot holdings.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpotClearinghouseState {
     /// Per-token spot balances.
@@ -2396,7 +2396,7 @@ pub struct SpotClearinghouseState {
 }
 
 /// A single token balance entry from `spotClearinghouseState.balances`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpotBalance {
     /// Token name (e.g., "USDC", "PURR").
@@ -2447,7 +2447,7 @@ impl SpotBalance {
 }
 
 /// Cross margin summary information.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CrossMarginSummary {
     /// Account value in USD.

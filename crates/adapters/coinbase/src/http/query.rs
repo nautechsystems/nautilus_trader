@@ -37,7 +37,7 @@ use crate::common::{
 /// # References
 ///
 /// - <https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/orders/create-order>
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct CreateOrderRequest {
     pub client_order_id: String,
     pub product_id: Ustr,
@@ -58,7 +58,7 @@ pub struct CreateOrderRequest {
 /// # References
 ///
 /// - <https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/orders/cancel-order>
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct CancelOrdersRequest {
     pub order_ids: Vec<String>,
 }
@@ -73,7 +73,7 @@ pub struct CancelOrdersRequest {
 /// # References
 ///
 /// - <https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/orders/list-orders>
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct OrderListQuery {
     pub product_id: Option<String>,
     pub open_only: bool,
@@ -89,7 +89,7 @@ pub struct OrderListQuery {
 /// # References
 ///
 /// - <https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/orders/list-fills>
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct FillListQuery {
     pub product_id: Option<String>,
     pub venue_order_id: Option<String>,
@@ -106,7 +106,7 @@ pub struct FillListQuery {
 /// # References
 ///
 /// - <https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/orders/edit-order>
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct EditOrderRequest {
     pub order_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -124,7 +124,7 @@ pub struct EditOrderRequest {
 /// serde matches by attempting each variant in declaration order. Error
 /// messages on deserialization failure are opaque; prefer constructing
 /// variants directly rather than deserializing from untrusted JSON.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum OrderConfiguration {
     MarketIoc(MarketIoc),
@@ -137,13 +137,13 @@ pub enum OrderConfiguration {
 }
 
 /// Market order with IOC fill.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MarketIoc {
     pub market_market_ioc: MarketParams,
 }
 
 /// Market order with FOK fill.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MarketFok {
     pub market_market_fok: MarketParams,
 }
@@ -151,7 +151,7 @@ pub struct MarketFok {
 /// Market order parameters (shared by `market_market_ioc` and
 /// `market_market_fok`; both wire shapes accept the same `base_size` /
 /// `quote_size` body).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MarketParams {
     #[serde(
         default,
@@ -170,13 +170,13 @@ pub struct MarketParams {
 }
 
 /// Limit GTC order.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LimitGtc {
     pub limit_limit_gtc: LimitGtcParams,
 }
 
 /// Limit GTC parameters.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LimitGtcParams {
     #[serde(
         serialize_with = "serialize_decimal_as_str",
@@ -193,13 +193,13 @@ pub struct LimitGtcParams {
 }
 
 /// Limit GTD order.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LimitGtd {
     pub limit_limit_gtd: LimitGtdParams,
 }
 
 /// Limit GTD parameters.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LimitGtdParams {
     #[serde(
         serialize_with = "serialize_decimal_as_str",
@@ -217,13 +217,13 @@ pub struct LimitGtdParams {
 }
 
 /// Limit FOK order.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LimitFok {
     pub limit_limit_fok: LimitFokParams,
 }
 
 /// Limit FOK parameters.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LimitFokParams {
     #[serde(
         serialize_with = "serialize_decimal_as_str",
@@ -238,13 +238,13 @@ pub struct LimitFokParams {
 }
 
 /// Stop-limit GTC order.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StopLimitGtc {
     pub stop_limit_stop_limit_gtc: StopLimitGtcParams,
 }
 
 /// Stop-limit GTC parameters.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StopLimitGtcParams {
     #[serde(
         serialize_with = "serialize_decimal_as_str",
@@ -265,13 +265,13 @@ pub struct StopLimitGtcParams {
 }
 
 /// Stop-limit GTD order.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StopLimitGtd {
     pub stop_limit_stop_limit_gtd: StopLimitGtdParams,
 }
 
 /// Stop-limit GTD parameters.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StopLimitGtdParams {
     #[serde(
         serialize_with = "serialize_decimal_as_str",

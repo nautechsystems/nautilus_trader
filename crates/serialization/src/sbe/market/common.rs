@@ -48,7 +48,7 @@ pub(super) const GROUP_HEADER_16_LENGTH: usize = 4;
 
 const VAR_STRING16_MAX_LEN: usize = (u16::MAX - 1) as usize;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(in crate::sbe) struct MessageHeader {
     pub block_length: u16,
     pub template_id: u16,

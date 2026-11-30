@@ -19,7 +19,7 @@ use std::{fmt::Display, time::Instant};
 
 use nautilus_core::string::formatting::Separable;
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum BlockchainSyncReportItems {
     Blocks,
     PoolCreatedEvents,
@@ -34,7 +34,7 @@ impl Display for BlockchainSyncReportItems {
 }
 
 /// Tracks performance metrics during block synchronization
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct BlockchainSyncReporter {
     item: BlockchainSyncReportItems,
     start_time: Instant,

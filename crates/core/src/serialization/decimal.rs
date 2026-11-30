@@ -325,10 +325,10 @@ mod tests {
 
     use crate::serialization::{self, decimal};
 
-    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
     struct Exact(#[serde(with = "decimal")] Decimal);
 
-    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
     struct Raw(
         #[serde(
             deserialize_with = "decimal::deserialize_json",
@@ -337,7 +337,7 @@ mod tests {
         Decimal,
     );
 
-    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
     struct Optional {
         #[serde(
             default,
@@ -887,7 +887,7 @@ mod tests {
         }
     }
 
-    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
     struct StringDecimal(
         #[serde(
             deserialize_with = "decimal::deserialize",

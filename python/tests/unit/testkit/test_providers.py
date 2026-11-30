@@ -22,10 +22,12 @@ from email.message import Message
 from http import HTTPStatus
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.request import Request
 
 import pytest
 
 from nautilus_trader import __version__
+from nautilus_trader.core import NAUTILUS_USER_AGENT
 from nautilus_trader.model import BarType
 from nautilus_trader.model import Currency
 from nautilus_trader.model import InstrumentId
@@ -128,7 +130,9 @@ def test_loaders_resolve_the_same_data_without_a_source_checkout(
 
     requested: list[str] = []
 
-    def fake_urlopen(url: str) -> io.BytesIO:
+    def fake_urlopen(request: Request) -> io.BytesIO:
+        assert request.get_header("User-agent") == NAUTILUS_USER_AGENT
+        url = request.full_url
         requested.append(url)
         relative_path = url.split("/test_data/", 1)[1]
         return io.BytesIO((TEST_DATA_DIR / relative_path).read_bytes())
@@ -180,7 +184,9 @@ def test_read_test_data_falls_back_to_develop_when_release_tag_is_missing(
     """
     requested: list[str] = []
 
-    def fake_urlopen(url: str) -> io.BytesIO:
+    def fake_urlopen(request: Request) -> io.BytesIO:
+        assert request.get_header("User-agent") == NAUTILUS_USER_AGENT
+        url = request.full_url
         requested.append(url)
         if "/v9.9.9/" in url:
             raise HTTPError(url, HTTPStatus.NOT_FOUND, "Not Found", Message(), None)
@@ -220,7 +226,8 @@ def test_read_test_data_raises_without_falling_back(
     """
     requested: list[str] = []
 
-    def fake_urlopen(url: str) -> io.BytesIO:
+    def fake_urlopen(request: Request) -> io.BytesIO:
+        url = request.full_url
         requested.append(url)
         raise HTTPError(url, status, status.phrase, Message(), None)
 

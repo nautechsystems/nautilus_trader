@@ -64,7 +64,7 @@ use nautilus_model::{
 /// The sender is installed via [`set_sender`](Self::set_sender) in the client's `start`, and in the
 /// execution client factory's `create` when the calling thread has one.
 /// Clones share the sender slot and observe later sender installations and replacements.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct ExecutionEventEmitter {
     clock: &'static AtomicTime,
     factory: OrderEventFactory,

@@ -52,7 +52,7 @@ use crate::common::{
 };
 
 /// Login status.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum LoginStatus {
     Success,
@@ -62,7 +62,7 @@ pub enum LoginStatus {
 }
 
 /// Login response from the interactive Identity SSO API.
-#[derive(Debug, Clone, Deserialize, ZeroizeOnDrop)]
+#[derive(Clone, Debug, Deserialize, ZeroizeOnDrop)]
 pub struct LoginResponse {
     pub token: SecretString,
     pub product: String,
@@ -74,7 +74,7 @@ pub struct LoginResponse {
 /// Login response from the certificate-based SSO API (`certlogin`).
 ///
 /// Uses different field names from the interactive login endpoint.
-#[derive(Debug, Clone, Deserialize, ZeroizeOnDrop)]
+#[derive(Clone, Debug, Deserialize, ZeroizeOnDrop)]
 #[serde(rename_all = "camelCase")]
 pub struct CertLoginResponse {
     pub session_token: Option<SecretString>,
@@ -83,7 +83,7 @@ pub struct CertLoginResponse {
 }
 
 /// Account details response.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountDetailsResponse {
     pub currency_code: Option<Ustr>,
@@ -99,7 +99,7 @@ pub struct AccountDetailsResponse {
 }
 
 /// Account funds response.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountFundsResponse {
     #[serde(default, deserialize_with = "deserialize_optional_decimal")]
@@ -117,14 +117,14 @@ pub struct AccountFundsResponse {
 }
 
 /// Time range filter.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TimeRange {
     pub from: Option<String>,
     pub to: Option<String>,
 }
 
 /// Price-size pair.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct PriceSize {
     #[serde(deserialize_with = "deserialize_decimal")]
     pub price: Decimal,
@@ -133,13 +133,13 @@ pub struct PriceSize {
 }
 
 /// Market version for price protection.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MarketVersion {
     pub version: Option<i64>,
 }
 
 /// Event type (e.g. "Soccer", "Horse Racing").
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct EventType {
     #[serde(default, deserialize_with = "deserialize_optional_string_lenient")]
     pub id: Option<EventTypeId>,
@@ -147,7 +147,7 @@ pub struct EventType {
 }
 
 /// Event (e.g. a specific football match).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Event {
     #[serde(default, deserialize_with = "deserialize_optional_string_lenient")]
@@ -160,7 +160,7 @@ pub struct Event {
 }
 
 /// Competition (e.g. "English Premier League").
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Competition {
     #[serde(default, deserialize_with = "deserialize_optional_string_lenient")]
     pub id: Option<CompetitionId>,
@@ -168,7 +168,7 @@ pub struct Competition {
 }
 
 /// Runner identifier.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunnerId {
     pub market_id: MarketId,
@@ -178,7 +178,7 @@ pub struct RunnerId {
 }
 
 /// Market catalog entry returned by `listMarketCatalogue`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarketCatalogue {
     pub market_id: MarketId,
@@ -194,7 +194,7 @@ pub struct MarketCatalogue {
 }
 
 /// Detailed market description.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarketDescription {
     pub betting_type: MarketBettingType,
@@ -222,14 +222,14 @@ pub struct MarketDescription {
 }
 
 /// Price ladder description within a market.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct PriceLadderDescription {
     #[serde(rename = "type")]
     pub ladder_type: Option<PriceLadderType>,
 }
 
 /// Line range info for line markets.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LineRangeInfo {
     #[serde(deserialize_with = "deserialize_decimal")]
@@ -241,7 +241,7 @@ pub struct LineRangeInfo {
 }
 
 /// Runner catalog entry (static runner information).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunnerCatalog {
     pub selection_id: SelectionId,
@@ -259,7 +259,7 @@ pub struct RunnerCatalog {
 }
 
 /// Market filter for REST API queries (e.g. `listMarketCatalogue`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarketFilter {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -295,7 +295,7 @@ pub struct MarketFilter {
 }
 
 /// Limit order parameters.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LimitOrder {
     #[serde(deserialize_with = "deserialize_decimal_native")]
@@ -317,7 +317,7 @@ pub struct LimitOrder {
 }
 
 /// Limit-on-close order parameters (for BSP markets).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LimitOnCloseOrder {
     #[serde(deserialize_with = "deserialize_decimal_native")]
     pub liability: Decimal,
@@ -326,14 +326,14 @@ pub struct LimitOnCloseOrder {
 }
 
 /// Market-on-close order parameters (for BSP markets).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MarketOnCloseOrder {
     #[serde(deserialize_with = "deserialize_decimal_native")]
     pub liability: Decimal,
 }
 
 /// Instruction to place a new order.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaceInstruction {
     pub order_type: BetfairOrderType,
@@ -353,7 +353,7 @@ pub struct PlaceInstruction {
 }
 
 /// Instruction to cancel an existing order.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CancelInstruction {
     pub bet_id: BetId,
@@ -363,7 +363,7 @@ pub struct CancelInstruction {
 }
 
 /// Instruction to replace an existing order (cancel + place at new price).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplaceInstruction {
     pub bet_id: BetId,
@@ -372,7 +372,7 @@ pub struct ReplaceInstruction {
 }
 
 /// Parameters for a `placeOrders` request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaceOrdersParams {
     pub market_id: MarketId,
@@ -386,7 +386,7 @@ pub struct PlaceOrdersParams {
 }
 
 /// Parameters for a `cancelOrders` request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CancelOrdersParams {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -398,7 +398,7 @@ pub struct CancelOrdersParams {
 }
 
 /// Parameters for a `replaceOrders` request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplaceOrdersParams {
     pub market_id: MarketId,
@@ -410,7 +410,7 @@ pub struct ReplaceOrdersParams {
 }
 
 /// Parameters for a `listMarketCatalogue` request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListMarketCatalogueParams {
     pub filter: MarketFilter,
@@ -425,7 +425,7 @@ pub struct ListMarketCatalogueParams {
 }
 
 /// Parameters for a `listCurrentOrders` request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListCurrentOrdersParams {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -451,7 +451,7 @@ pub struct ListCurrentOrdersParams {
 }
 
 /// Parameters for a `listClearedOrders` request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListClearedOrdersParams {
     pub bet_status: BetStatus,
@@ -486,7 +486,7 @@ pub struct ListClearedOrdersParams {
 }
 
 /// Response to a `placeOrders` request.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaceExecutionReport {
     pub customer_ref: Option<String>,
@@ -498,7 +498,7 @@ pub struct PlaceExecutionReport {
 }
 
 /// Individual instruction report for a place operation.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaceInstructionReport {
     pub status: InstructionReportStatus,
@@ -515,7 +515,7 @@ pub struct PlaceInstructionReport {
 }
 
 /// Response to a `cancelOrders` request.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CancelExecutionReport {
     pub customer_ref: Option<String>,
@@ -527,7 +527,7 @@ pub struct CancelExecutionReport {
 }
 
 /// Individual instruction report for a cancel operation.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CancelInstructionReport {
     pub status: InstructionReportStatus,
@@ -540,7 +540,7 @@ pub struct CancelInstructionReport {
 }
 
 /// Response to a `replaceOrders` request.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplaceExecutionReport {
     pub customer_ref: Option<String>,
@@ -552,7 +552,7 @@ pub struct ReplaceExecutionReport {
 }
 
 /// Individual instruction report for a replace operation.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplaceInstructionReport {
     pub status: InstructionReportStatus,
@@ -563,7 +563,7 @@ pub struct ReplaceInstructionReport {
 }
 
 /// Current (active) order summary.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CurrentOrderSummary {
     pub bet_id: BetId,
@@ -599,7 +599,7 @@ pub struct CurrentOrderSummary {
 }
 
 /// Report containing current order summaries.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CurrentOrderSummaryReport {
     pub current_orders: Vec<CurrentOrderSummary>,
@@ -607,7 +607,7 @@ pub struct CurrentOrderSummaryReport {
 }
 
 /// Item description for cleared orders (present when `includeItemDescription=true`).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ItemDescription {
     pub event_type_desc: Option<String>,
@@ -622,7 +622,7 @@ pub struct ItemDescription {
 }
 
 /// Cleared (settled/voided/lapsed/cancelled) order summary.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClearedOrderSummary {
     pub event_type_id: Option<EventTypeId>,
@@ -659,7 +659,7 @@ pub struct ClearedOrderSummary {
 }
 
 /// Report containing cleared order summaries.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClearedOrderSummaryReport {
     pub cleared_orders: Vec<ClearedOrderSummary>,
@@ -667,7 +667,7 @@ pub struct ClearedOrderSummaryReport {
 }
 
 /// Market entry in the navigation tree.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NavigationMarket {
     pub name: Option<String>,
@@ -680,7 +680,7 @@ pub struct NavigationMarket {
 }
 
 /// Race entry in the navigation tree.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NavigationRace {
     pub name: Option<String>,
@@ -693,7 +693,7 @@ pub struct NavigationRace {
 }
 
 /// Event entry in the navigation tree.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NavigationEvent {
     pub name: Option<String>,
@@ -703,7 +703,7 @@ pub struct NavigationEvent {
 }
 
 /// Group entry in the navigation tree.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NavigationGroup {
     pub name: Option<String>,
@@ -712,7 +712,7 @@ pub struct NavigationGroup {
 }
 
 /// Event type (top-level category) in the navigation tree.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NavigationEventType {
     pub name: Option<Ustr>,
@@ -721,7 +721,7 @@ pub struct NavigationEventType {
 }
 
 /// Child node in the navigation tree (polymorphic).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "type")]
 pub enum NavigationChild {
     #[serde(rename = "EVENT_TYPE")]
@@ -737,13 +737,13 @@ pub enum NavigationChild {
 }
 
 /// Root navigation response.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Navigation {
     pub children: Option<Vec<NavigationChild>>,
 }
 
 /// Flattened (denormalized) view of a market from the navigation tree.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct FlattenedMarket {
     pub event_type_id: Option<String>,
     pub event_type_name: Option<Ustr>,

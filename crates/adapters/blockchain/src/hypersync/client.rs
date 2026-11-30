@@ -776,7 +776,7 @@ impl Drop for HyperSyncClient {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct DexEventStreamFilter {
     event_filters: Vec<(String, Vec<Address>)>,
 }

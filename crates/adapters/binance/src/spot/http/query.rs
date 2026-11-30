@@ -27,7 +27,7 @@ use crate::{
 };
 
 /// Query parameters for the depth endpoint.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct DepthParams {
     /// Trading pair symbol (e.g., "BTCUSDT").
     pub symbol: String,
@@ -55,7 +55,7 @@ impl DepthParams {
 }
 
 /// Query parameters for the trades endpoint.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct TradesParams {
     /// Trading pair symbol (e.g., "BTCUSDT").
     pub symbol: String,
@@ -83,7 +83,7 @@ impl TradesParams {
 }
 
 /// Query parameters for the aggregate trades endpoint.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct AggTradesParams {
     /// Trading pair symbol.
     pub symbol: String,
@@ -127,7 +127,7 @@ mod market_data_tests {
 }
 
 /// Query parameters for new order submission.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct NewOrderParams {
     /// Trading pair symbol.
     pub symbol: String,
@@ -261,7 +261,7 @@ impl NewOrderParams {
 }
 
 /// Query parameters for canceling an order.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct CancelOrderParams {
     /// Trading pair symbol.
     pub symbol: String,
@@ -304,7 +304,7 @@ impl CancelOrderParams {
 }
 
 /// Query parameters for canceling all open orders on a symbol.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct CancelOpenOrdersParams {
     /// Trading pair symbol.
     pub symbol: String,
@@ -321,7 +321,7 @@ impl CancelOpenOrdersParams {
 }
 
 /// Query parameters for cancel and replace order.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct CancelReplaceOrderParams {
     /// Trading pair symbol.
     pub symbol: String,
@@ -384,7 +384,7 @@ pub struct CancelReplaceOrderParams {
 }
 
 /// Query parameters for querying a single order.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct QueryOrderParams {
     /// Trading pair symbol.
     pub symbol: String,
@@ -422,7 +422,7 @@ impl QueryOrderParams {
 }
 
 /// Query parameters for querying open orders.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct OpenOrdersParams {
     /// Trading pair symbol (optional, omit for all symbols).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -446,7 +446,7 @@ impl OpenOrdersParams {
 }
 
 /// Query parameters for querying all orders (includes filled/canceled).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct AllOrdersParams {
     /// Trading pair symbol.
     pub symbol: String,
@@ -494,7 +494,7 @@ impl AllOrdersParams {
 }
 
 /// Query parameters for new OCO order.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct NewOcoOrderParams {
     /// Trading pair symbol.
     pub symbol: String,
@@ -580,7 +580,7 @@ impl NewOcoOrderParams {
 }
 
 /// Query parameters for new OCO order list.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewOcoOrderListParams {
     /// Trading pair symbol.
@@ -635,7 +635,7 @@ pub struct NewOcoOrderListParams {
 }
 
 /// Query parameters for canceling an order list (OCO).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct CancelOrderListParams {
     /// Trading pair symbol.
     pub symbol: String,
@@ -678,7 +678,7 @@ impl CancelOrderListParams {
 }
 
 /// Query parameters for querying an order list (OCO).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct QueryOrderListParams {
     /// Order list ID.
     #[serde(skip_serializing_if = "Option::is_none", rename = "orderListId")]
@@ -709,7 +709,7 @@ impl QueryOrderListParams {
 }
 
 /// Query parameters for querying all order lists (OCOs).
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct AllOrderListsParams {
     /// Filter by start time.
     #[serde(skip_serializing_if = "Option::is_none", rename = "startTime")]
@@ -723,11 +723,11 @@ pub struct AllOrderListsParams {
 }
 
 /// Query parameters for querying open order lists (OCOs).
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct OpenOrderListsParams {}
 
 /// Query parameters for account information.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct AccountInfoParams {
     /// Omit zero balances from response.
     #[serde(skip_serializing_if = "Option::is_none", rename = "omitZeroBalances")]
@@ -735,7 +735,7 @@ pub struct AccountInfoParams {
 }
 
 /// Query parameters for account-specific symbol commission rates.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct AccountCommissionParams {
     /// Venue symbol.
     pub symbol: String,
@@ -767,7 +767,7 @@ impl AccountInfoParams {
 }
 
 /// Query parameters for account trades.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct AccountTradesParams {
     /// Trading pair symbol.
     pub symbol: String,
@@ -826,7 +826,7 @@ impl AccountTradesParams {
 }
 
 /// Query parameters for klines (candlestick) data.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct KlinesParams {
     /// Trading pair symbol (e.g., "BTCUSDT").
     pub symbol: String,
@@ -847,7 +847,7 @@ pub struct KlinesParams {
 }
 
 /// Query parameters for listen key operations (extend/close).
-#[derive(Debug, Clone, Serialize, Zeroize)]
+#[derive(Clone, Debug, Serialize, Zeroize)]
 pub struct ListenKeyParams {
     /// The listen key to extend or close.
     #[serde(rename = "listenKey")]
@@ -865,7 +865,7 @@ impl ListenKeyParams {
 }
 
 /// Query parameters for ticker endpoints.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct TickerParams {
     /// Trading pair symbol (optional, omit for all symbols).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -889,7 +889,7 @@ impl TickerParams {
 }
 
 /// Query parameters for average price endpoint.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct AvgPriceParams {
     /// Trading pair symbol (required).
     pub symbol: String,
@@ -906,7 +906,7 @@ impl AvgPriceParams {
 }
 
 /// Query parameters for trade fee endpoint.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct TradeFeeParams {
     /// Trading pair symbol (optional, omit for all symbols).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -930,7 +930,7 @@ impl TradeFeeParams {
 }
 
 /// Single order in a batch order request (JSON format for batchOrders param).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchOrderItem {
     /// Trading pair symbol.
@@ -977,7 +977,7 @@ impl BatchOrderItem {
 }
 
 /// Single cancel in a batch cancel request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchCancelItem {
     /// Trading pair symbol.

@@ -34,7 +34,7 @@ use crate::{
 // Binance uses 2100-12-25 08:00 UTC or a later value for unscheduled perpetuals
 const PERPETUAL_DELIVERY_DATE_MS: i64 = 4_133_404_800_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SymbolTradingStatus {
     pub(crate) action: MarketStatusAction,
     pub(crate) is_trading: bool,

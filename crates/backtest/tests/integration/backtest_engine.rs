@@ -21,12 +21,13 @@ use std::{
 };
 
 use indexmap::IndexMap;
+use jiff::civil::{Time, Weekday};
 use nautilus_backtest::{
     config::{BacktestEngineConfig, SimulatedVenueConfig},
     engine::BacktestEngine,
     modules::{
-        AccountAdjustmentOutcome, ExchangeContext, SimulationModule, SimulationModuleHandle,
-        SimulationModuleResult,
+        AccountAdjustmentOutcome, CfdSwapModule, ExchangeContext, SimulationModule,
+        SimulationModuleHandle, SimulationModuleResult,
     },
     result::CanonicalBacktestResult,
 };
@@ -41,7 +42,7 @@ use nautilus_common::{
     nautilus_actor,
     timer::{TimeEvent, TimeEventCallback},
 };
-use nautilus_core::{DurationNanos, UUID4, UnixNanos};
+use nautilus_core::{DurationNanos, UUID4, UnixNanos, datetime::get_timezone};
 use nautilus_execution::{
     engine::stubs::StubExecutionClient,
     models::{
@@ -1461,6 +1462,31 @@ fn test_run_with_empty_data(crypto_perpetual_ethusdt: CryptoPerpetual) {
 }
 
 #[rstest]
+fn test_run_with_empty_data_and_new_york_cfd_swap_rollover() {
+    let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+    let venue_config = SimulatedVenueConfig::builder()
+        .venue(Venue::from("SIM"))
+        .oms_type(OmsType::Netting)
+        .account_type(AccountType::Margin)
+        .book_type(BookType::L1_MBP)
+        .starting_balances(vec![Money::from("1_000_000 USD")])
+        .modules(vec![SimulationModuleHandle::new(
+            CfdSwapModule::new_with_time_zone(
+                vec![],
+                Time::constant(17, 0, 0, 0),
+                Weekday::Wednesday,
+                get_timezone("America/New_York").unwrap(),
+            ),
+        )])
+        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+        .build()
+        .unwrap();
+    engine.add_venue(venue_config).unwrap();
+
+    engine.run(None, None, None, false).unwrap();
+}
+
+#[rstest]
 fn test_run_with_empty_data_does_not_advance_recurring_timer() {
     let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
     let fired = Rc::new(Cell::new(0));
@@ -1473,6 +1499,31 @@ fn test_run_with_empty_data_does_not_advance_recurring_timer() {
 
     assert_eq!(fired.get(), 0);
     assert_eq!(engine.kernel().clock.borrow().timestamp_ns(), start);
+}
+
+#[rstest]
+fn test_add_data_reregisters_deregistered_venue_on_next_batch() {
+    let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+    let first = InstrumentId::from("A.FIRST");
+    let second = InstrumentId::from("B.SECOND");
+    let first_client = ClientId::from("FIRST");
+    let second_client = ClientId::from("SECOND");
+    let data = vec![
+        quote(first, "11.00", "11.10", 1),
+        quote(second, "20.00", "20.10", 2),
+    ];
+    engine.add_data(data, None, false, true).unwrap();
+    engine
+        .kernel()
+        .data_engine
+        .borrow_mut()
+        .deregister_client(&second_client);
+
+    let data = vec![quote(second, "21.00", "21.10", 3)];
+    engine.add_data(data, None, false, true).unwrap();
+
+    let clients = engine.kernel().data_engine.borrow().registered_clients();
+    assert_eq!(clients, [first_client, second_client]);
 }
 
 #[rstest]
@@ -1727,14 +1778,15 @@ fn test_run_with_depth_venue_and_book_data_succeeds(crypto_perpetual_ethusdt: Cr
     let instrument_id = instrument.id();
     engine.add_instrument(&instrument).unwrap();
 
-    let deltas = vec![
+    let data = vec![
+        quote(instrument_id, "999.90", "1000.10", 900_000_000),
         bid_delta(instrument_id, "1000.00", 1, 1_000_000_000),
         bid_delta(instrument_id, "1000.50", 2, 2_000_000_000),
     ];
-    engine.add_data(deltas, None, true, true).unwrap();
+    engine.add_data(data, None, true, true).unwrap();
 
     engine.run(None, None, None, false).unwrap();
-    assert_eq!(engine.get_result().iterations, 2);
+    assert_eq!(engine.get_result().iterations, 3);
 }
 
 #[rstest]

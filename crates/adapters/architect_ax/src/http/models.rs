@@ -262,7 +262,7 @@ pub struct AxTradingSchedule {
 }
 
 /// Availability of a live funding estimate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AxEstimatedFundingStatus {
     Ready,
@@ -510,7 +510,7 @@ pub struct AxTickerResponse {
 ///
 /// # References
 /// - <https://docs.architect.exchange/api-reference/user-management/authenticate>
-#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Debug, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(rename_all = "snake_case")]
 pub struct AxAuthenticateResponse {
     /// Session token for authenticated requests.
@@ -663,7 +663,7 @@ pub struct AxOrderStatusQueryResponse {
 ///
 /// # References
 /// - <https://docs.architect.exchange/api-reference/order-management/get-orders>
-#[derive(Clone, Copy, Debug, Display, Eq, PartialEq, Hash, AsRefStr, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 pub enum AxOrderRejectReason {
@@ -700,7 +700,7 @@ impl AxOrderRejectReason {
 }
 
 /// Post-only repricing behavior from the latest place or replace request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AxRepriceBehavior {
     #[serde(rename = "rej")]
     Reject,
@@ -1256,7 +1256,7 @@ pub struct AxTransactionsResponse {
 ///
 /// # References
 /// - <https://docs.architect.exchange/api-reference/user-management/authenticate>
-#[derive(Debug, Clone, Serialize, Deserialize, Zeroize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Zeroize)]
 #[serde(rename_all = "snake_case")]
 pub struct AuthenticateApiKeyRequest {
     /// API key.

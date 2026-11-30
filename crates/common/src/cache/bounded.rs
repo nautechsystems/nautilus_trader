@@ -25,7 +25,7 @@ use super::config::check_cache_data_capacity;
 ///
 /// Uses a `VecDeque` internally with runtime-configured capacity.
 /// When capacity is exceeded on `push_front`, the oldest entry (back) is automatically evicted.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct BoundedVecDeque<T> {
     inner: VecDeque<T>,
     capacity: usize,

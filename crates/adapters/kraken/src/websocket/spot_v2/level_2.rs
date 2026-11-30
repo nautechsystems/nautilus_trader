@@ -49,7 +49,7 @@ use crate::{
 };
 
 /// The current book subscription, keyed by venue symbol.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct L2Subscription {
     pub(crate) depth: u32,
     pub(crate) generation: u64,
@@ -57,7 +57,7 @@ pub(crate) struct L2Subscription {
     pub(crate) snapshot_epoch: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct L2Depths {
     depths: Arc<Mutex<AHashMap<String, L2Subscription>>>,
     recoveries: Arc<Mutex<AHashMap<Ustr, Weak<BookRecovery<KrakenWsError>>>>>,
@@ -300,7 +300,7 @@ impl Drop for BookRequest {
 }
 
 /// Identifies the subscription that requested recovery.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct L2ResyncRequest {
     pub(crate) instrument_id: InstrumentId,
     pub(crate) generation: u64,

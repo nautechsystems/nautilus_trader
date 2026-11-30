@@ -70,13 +70,13 @@ use crate::datetime::{
 /// Represents an unsigned duration in nanoseconds.
 #[repr(transparent)]
 #[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
 #[serde(transparent)]
 pub struct DurationNanos(u64);
 
 /// Error returned when a duration cannot be represented as nanoseconds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 #[error("duration {value} {unit} exceeds the nanosecond range")]
 pub struct DurationNanosOutOfRangeError {
     value: u64,

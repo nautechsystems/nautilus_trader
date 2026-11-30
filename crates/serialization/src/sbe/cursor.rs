@@ -23,7 +23,7 @@ use super::error::{MAX_GROUP_SIZE, SbeDecodeError};
 ///
 /// Wraps a byte slice and tracks position, providing typed read methods
 /// that automatically advance the cursor.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct SbeCursor<'a> {
     buf: &'a [u8],
     pos: usize,

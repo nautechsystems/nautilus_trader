@@ -506,7 +506,7 @@ impl ExecutionHarness {
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Classifies which branch of the live execution routing fork handles an event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoutedKind {
     /// Typed order-event path.
     Order,

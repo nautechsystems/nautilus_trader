@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from urllib.request import Request
 
 import pytest
 
@@ -87,8 +88,9 @@ def test_sample_data_path_materializes_outside_a_source_checkout(
     checkout_root = providers.TEST_DATA_DIR
     expected = (checkout_root / name).read_bytes()
 
-    def fake_urlopen(url: str) -> io.BytesIO:
-        return io.BytesIO((checkout_root / url.split("/test_data/", 1)[1]).read_bytes())
+    def fake_urlopen(request: Request) -> io.BytesIO:
+        relative_path = request.full_url.split("/test_data/", 1)[1]
+        return io.BytesIO((checkout_root / relative_path).read_bytes())
 
     missing_root = Path("/nonexistent/test_data")
     monkeypatch.setattr(orderbook_data, "TEST_DATA_DIR", missing_root)

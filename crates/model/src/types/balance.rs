@@ -34,7 +34,7 @@ use crate::{
 };
 
 /// Represents an account balance denominated in a particular currency.
-#[derive(Copy, Clone, Serialize)]
+#[derive(Clone, Copy, Serialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", frozen, eq, from_py_object)
@@ -450,7 +450,7 @@ impl Display for AccountBalance {
     }
 }
 
-#[derive(Copy, Clone, Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", frozen, eq, from_py_object)

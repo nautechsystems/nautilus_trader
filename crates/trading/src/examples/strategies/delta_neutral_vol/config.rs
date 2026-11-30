@@ -27,7 +27,7 @@ use crate::strategy::StrategyConfig;
 /// Tracks a short OTM call and put (strangle) and delta-hedges with the
 /// underlying perpetual swap. Rehedges when portfolio delta exceeds a
 /// configurable threshold or on a periodic timer.
-#[derive(Debug, Clone, bon::Builder)]
+#[derive(Clone, Debug, bon::Builder)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.trading", from_py_object)

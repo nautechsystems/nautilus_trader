@@ -30,7 +30,7 @@ pub const HISTORY_LIMIT_MAX: u32 = 100_000;
 ///
 /// This represents one provider page without local filtering. OHLCV responses can include
 /// periods outside these bounds; range methods filter them locally.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct HistoryQuery {
     #[serde(serialize_with = "serialize_time")]
     pub time_start: Timestamp,
@@ -78,7 +78,7 @@ pub(super) fn provider_time(time: Timestamp) -> Result<Timestamp, Error> {
 /// A historical time window `[time_start, time_end)` fetched across as many pages as it needs.
 ///
 /// Without a limit, the window and the client credit budget bound the records returned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HistoryRange {
     pub time_start: Timestamp,
     pub time_end: Timestamp,
@@ -86,14 +86,14 @@ pub struct HistoryRange {
 }
 
 /// Filters for exchange discovery.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct ExchangesQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filter_exchange_id: Option<String>,
 }
 
 /// Filters for exchange-scoped active symbol discovery.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SymbolsQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -103,14 +103,14 @@ pub struct SymbolsQuery {
 }
 
 /// Maximum depth requested for a single current order book; the provider default when absent.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct BookQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit_levels: Option<u32>,
 }
 
 /// Historical trades, optionally including the exchange trade identifier.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct TradesQuery {
     #[serde(flatten)]
     pub range: HistoryQuery,
@@ -119,7 +119,7 @@ pub struct TradesQuery {
 }
 
 /// Historical OHLCV for a provider period identifier.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct OhlcvQuery {
     pub period_id: OhlcvPeriod,
     #[serde(flatten)]

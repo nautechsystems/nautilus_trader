@@ -22,7 +22,6 @@ mod serial_tests {
         collections::HashSet,
         io::ErrorKind,
         panic::{AssertUnwindSafe, catch_unwind},
-        process::Command,
         rc::Rc,
         str::FromStr,
         time::Duration,
@@ -83,11 +82,12 @@ mod serial_tests {
         instruments::{
             FuturesSpread, Instrument, InstrumentAny, OptionSpread, SyntheticInstrument,
             stubs::{
-                audusd_sim, binary_option, cfd_gold, commodity_gold, crypto_future_btcusdt,
-                crypto_futures_spread_btc_deribit, crypto_option_btc_deribit,
-                crypto_option_spread_btc_deribit, crypto_perpetual_ethusdt, currency_pair_ethusdt,
-                equity_aapl, futures_contract_es, futures_spread_es, index_instrument_spx,
-                option_contract_appl, option_spread, perpetual_contract_eurusd,
+                audusd_sim, betting, binary_option, cfd_gold, commodity_gold,
+                crypto_future_btcusdt, crypto_futures_spread_btc_deribit,
+                crypto_option_btc_deribit, crypto_option_spread_btc_deribit,
+                crypto_perpetual_ethusdt, currency_pair_ethusdt, equity_aapl, futures_contract_es,
+                futures_spread_es, index_instrument_spx, option_contract_appl, option_spread,
+                perpetual_contract_eurusd,
             },
         },
         orders::{Order, OrderAny, builder::OrderTestBuilder, stubs::TestOrderEventStubs},
@@ -99,7 +99,8 @@ mod serial_tests {
     use rstest::rstest;
     use rust_decimal::Decimal;
     use serde::Serialize;
-    use sqlx::{AssertSqlSafe, FromRow, PgPool, postgres::PgConnectOptions};
+    use sqlx::{AssertSqlSafe, FromRow, PgPool, Postgres, Transaction, postgres::PgConnectOptions};
+    use tokio::process::Command;
     use ustr::Ustr;
 
     use crate::position_reopen::{ReplayMode, check_netting_position_reopen};
@@ -133,12 +134,32 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_cache_factory_connects_with_postgres_config() {
+        const EXPLICIT_PORT: &str = "NAUTILUS_POSTGRES_TEST_EXPLICIT_PORT";
+
+        let Ok(port) = std::env::var(EXPLICIT_PORT) else {
+            let options = get_postgres_connect_options(None, None, None, None, None);
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .env(EXPLICIT_PORT, options.port.to_string())
+                .env("POSTGRES_PORT", "0");
+            run_postgres_test_child(
+                command,
+                stringify!(test_cache_factory_connects_with_postgres_config),
+            )
+            .await
+            .unwrap();
+            return;
+        };
+
+        let options =
+            get_postgres_connect_options(None, Some(port.parse().unwrap()), None, None, None);
+
         let config = PostgresCacheConfig {
-            host: Some("127.0.0.1".to_string()),
-            port: Some(5432),
-            username: Some("nautilus".to_string()),
-            password: Some("pass".to_string()),
-            database: Some("nautilus".to_string()),
+            host: Some(options.host),
+            port: Some(options.port),
+            username: Some(options.username),
+            password: Some(options.password),
+            database: Some(options.database),
         };
 
         let trader_id = TraderId::from(format!("TESTER-PG-{}", UUID4::new()));
@@ -179,49 +200,14 @@ mod serial_tests {
             return;
         }
 
-        let test = "test_cache_database_postgres::serial_tests::test_live_node_recovers_postgres_cache_on_current_thread";
-        let executable = std::env::current_exe().unwrap();
-        let selection = Command::new(&executable)
-            .args(["--list", "--exact", test])
-            .output()
-            .unwrap();
-        assert!(selection.status.success());
-        assert!(
-            String::from_utf8_lossy(&selection.stdout)
-                .lines()
-                .any(|line| line.strip_suffix(": test") == Some(test)),
-            "PostgreSQL recovery child test is missing: {test}"
-        );
-
-        let mut child = Command::new(executable)
-            .args(["--exact", test, "--nocapture"])
-            .env(CHILD, "1")
-            .env("NAUTILUS_WORKER_THREADS", "1")
-            .spawn()
-            .unwrap();
-
-        let status = tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                if let Some(status) = child.try_wait().unwrap() {
-                    break status;
-                }
-
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await;
-
-        match status {
-            Ok(status) => assert!(
-                status.success(),
-                "PostgreSQL recovery child exited with {status}"
-            ),
-            Err(_) => {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("PostgreSQL recovery exceeded the process deadline");
-            }
-        }
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.env(CHILD, "1").env("NAUTILUS_WORKER_THREADS", "1");
+        run_postgres_test_in_schema(
+            command,
+            stringify!(test_live_node_recovers_postgres_cache_on_current_thread),
+        )
+        .await
+        .unwrap();
     }
 
     async fn recover_postgres_cache_on_current_thread() {
@@ -270,6 +256,7 @@ mod serial_tests {
             .execute(&mut *lock)
             .await
             .unwrap();
+        let lock_pid = backend_pid(&mut lock).await;
 
         let mut node = LiveNode::builder(trader_id, Environment::Live)
             .unwrap()
@@ -292,8 +279,10 @@ mod serial_tests {
                     sqlx::query_scalar::<_, bool>(
                         "SELECT EXISTS (SELECT 1 FROM pg_locks
                          WHERE relation = 'order_position_index'::regclass
-                            AND mode = 'AccessShareLock' AND NOT granted)",
+                            AND mode = 'AccessShareLock' AND NOT granted
+                            AND $1 = ANY(pg_blocking_pids(pid)))",
                     )
+                    .bind(lock_pid)
                     .fetch_one(&pool)
                     .await
                     .unwrap()
@@ -369,13 +358,9 @@ mod serial_tests {
         assert_eq!(general.get(key), Some(&value));
         assert_eq!(position_index, AHashMap::from([(order_id, position_id)]));
         assert_eq!(client_index, AHashMap::from([(order_id, client_id)]));
-
-        DatabaseQueries::delete_trader(&pool, &trader_id)
-            .await
-            .unwrap();
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(start_paused = true)]
     async fn test_live_node_reports_postgres_connection_refused() {
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
@@ -392,6 +377,7 @@ mod serial_tests {
             .build()
             .unwrap();
 
+        // The paused clock advances through SQLx's connection retries and pool timeout
         let error = tokio::time::timeout(Duration::from_secs(40), node.run())
             .await
             .expect("PostgreSQL connection refusal exceeded the startup deadline")
@@ -409,6 +395,24 @@ mod serial_tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn test_cache_factory_reports_postgres_writer_connection_failure() {
+        const CHILD: &str = "NAUTILUS_POSTGRES_WRITER_FAILURE_CHILD";
+
+        if std::env::var_os(CHILD).is_some() {
+            check_cache_factory_writer_connection_failure().await;
+            return;
+        }
+
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.env(CHILD, "1");
+        run_postgres_test_in_schema(
+            command,
+            stringify!(test_cache_factory_reports_postgres_writer_connection_failure),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn check_cache_factory_writer_connection_failure() {
         let options = get_postgres_connect_options(None, None, None, None, None);
         let pool = connect_test_pg(options.clone().into()).await.unwrap();
         let mut lock = pool.begin().await.unwrap();
@@ -416,6 +420,7 @@ mod serial_tests {
             .execute(&mut *lock)
             .await
             .unwrap();
+        let lock_pid = backend_pid(&mut lock).await;
 
         let proxy = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -464,9 +469,11 @@ mod serial_tests {
                     sqlx::query_scalar::<_, bool>(
                         "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
                          WHERE datname = current_database() AND wait_event_type = 'Lock'
+                            AND $1 = ANY(pg_blocking_pids(pid))
                             AND query LIKE '%FROM \"account_event\"%'
                             AND query LIKE '%trader_id IS NULL%')",
                     )
+                    .bind(lock_pid)
                     .fetch_one(&pool)
                     .await
                     .unwrap()
@@ -514,6 +521,24 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_account_event_purge_preserves_incremental_replay() {
+        const CHILD: &str = "NAUTILUS_POSTGRES_ACCOUNT_PURGE_CHILD";
+
+        if std::env::var_os(CHILD).is_some() {
+            check_account_event_purge_replay().await;
+            return;
+        }
+
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.env(CHILD, "1");
+        run_postgres_test_in_schema(
+            command,
+            stringify!(test_account_event_purge_preserves_incremental_replay),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn check_account_event_purge_replay() {
         let trader_id = TraderId::from(format!("ACCOUNT-PURGE-{}", UUID4::new()));
         let mut adapter = get_test_pg_cache_database_for_trader(trader_id)
             .await
@@ -537,6 +562,15 @@ mod serial_tests {
         let adapter = get_test_pg_cache_database_for_trader(trader_id)
             .await
             .unwrap();
+        assert_eq!(
+            adapter
+                .load_account(&account.id())
+                .await
+                .unwrap()
+                .expect("account must be persisted before purge")
+                .events(),
+            account.events(),
+        );
         let mut cache = Cache::default();
         cache.add_account(account.clone()).unwrap();
         cache.set_database(Box::new(adapter));
@@ -554,13 +588,79 @@ mod serial_tests {
             .load_account(&account.id())
             .await
             .unwrap()
-            .unwrap();
+            .expect("persisted account must survive purge");
         assert_eq!(
             serde_json::to_value(loaded).unwrap(),
             serde_json::to_value(account).unwrap()
         );
-        restarted.flush().unwrap();
         restarted.close().unwrap();
+    }
+
+    async fn run_postgres_test_in_schema(
+        mut command: Command,
+        test_name: &str,
+    ) -> anyhow::Result<()> {
+        let schema = format!("cache_test_{}", UUID4::new()).replace('-', "_");
+
+        // Both adapter pools must use a schema that another test's TRUNCATE cannot reach
+        command.env("PGOPTIONS", format!("-c search_path={schema}"));
+        let options: PgConnectOptions =
+            get_postgres_connect_options(None, None, None, None, None).into();
+        let pool = connect_test_pg(options.options([("search_path", &schema)])).await?;
+        let mut setup = pool.begin().await?;
+        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&mut *setup)
+            .await?;
+
+        for sql in [
+            include_str!("../../../../schema/sql/types.sql"),
+            include_str!("../../../../schema/sql/tables.sql"),
+        ] {
+            sqlx::raw_sql(sql).execute(&mut *setup).await?;
+        }
+
+        setup.commit().await?;
+
+        let result = run_postgres_test_child(command, test_name).await;
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&pool)
+            .await?;
+        result
+    }
+
+    async fn run_postgres_test_child(mut command: Command, test_name: &str) -> anyhow::Result<()> {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let test = format!("{module}::{test_name}");
+        let selection = Command::new(command.as_std().get_program())
+            .args(["--list", "--exact", &test])
+            .output()
+            .await?;
+        anyhow::ensure!(
+            selection.status.success()
+                && String::from_utf8_lossy(&selection.stdout)
+                    .lines()
+                    .any(|line| line.strip_suffix(": test") == Some(&test)),
+            "PostgreSQL child test is missing: {test}"
+        );
+
+        let mut child = command
+            .args(["--exact", &test, "--nocapture"])
+            .kill_on_drop(true)
+            .spawn()?;
+
+        let status = match tokio::time::timeout(Duration::from_secs(20), child.wait()).await {
+            Ok(status) => status?,
+            Err(_) => {
+                child.kill().await?;
+                anyhow::bail!("PostgreSQL child test {test} exceeded the process deadline");
+            }
+        };
+
+        anyhow::ensure!(
+            status.success(),
+            "PostgreSQL child test {test} exited with {status}"
+        );
+        Ok(())
     }
 
     #[rstest]
@@ -1232,30 +1332,26 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_add_general_object_adds_to_cache() {
-        let mut pg_cache = get_test_pg_cache_database().await.unwrap();
+        let trader_id = TraderId::from(format!("GENERAL-ADD-{}", UUID4::new()));
+        let mut pg_cache = get_test_pg_cache_database_for_trader(trader_id)
+            .await
+            .unwrap();
 
+        let key = "test_id";
         let test_id_value = Bytes::from("test_value");
         pg_cache
-            .add(String::from("test_id"), test_id_value.clone())
+            .add(key.to_string(), test_id_value.clone())
             .unwrap();
         wait_until_async(
-            || async {
-                let result = pg_cache.load().unwrap();
-                result.keys().len() > 0
-            },
+            || async { pg_cache.load().unwrap().get(key) == Some(&test_id_value) },
             Duration::from_secs(5),
         )
         .await;
 
         let result = pg_cache.load().unwrap();
-        assert_eq!(result.keys().len(), 1);
-        assert_eq!(
-            result.keys().cloned().collect::<Vec<String>>(),
-            vec![String::from("test_id")]
-        );
-        assert_eq!(result.get("test_id").unwrap().to_owned(), test_id_value);
+        assert_eq!(result, AHashMap::from([(key.to_string(), test_id_value)]));
 
-        reset_test_database(&pg_cache).await;
+        pg_cache.flush().unwrap();
         pg_cache.close().unwrap();
     }
 
@@ -1592,28 +1688,32 @@ mod serial_tests {
     }
 
     #[rstest]
-    #[case("underlying_instrument_id")]
-    #[case("strike_currency")]
-    #[case("premium_style")]
-    #[case("exercise_style")]
-    #[case("settlement_type")]
-    #[case("tick_scheme")]
+    #[case("instrument", "underlying_instrument_id")]
+    #[case("instrument", "strike_currency")]
+    #[case("instrument", "premium_style")]
+    #[case("instrument", "exercise_style")]
+    #[case("instrument", "settlement_type")]
+    #[case("instrument", "tick_scheme")]
+    #[case("betting_instrument", "selection_handicap")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_connect_requires_option_terms_schema_migration(#[case] column: &str) {
+    async fn test_connect_requires_instrument_schema_migration(
+        #[case] table: &str,
+        #[case] column: &str,
+    ) {
         let mut database = get_test_pg_cache_database().await.unwrap();
         reset_test_database(&database).await;
         database.close().unwrap();
         let options = get_postgres_connect_options(None, None, None, None, None);
         let pool = connect_test_pg(options.into()).await.unwrap();
         sqlx::query(AssertSqlSafe(format!(
-            "ALTER TABLE instrument RENAME COLUMN {column} TO hidden_test_column"
+            "ALTER TABLE {table} RENAME COLUMN {column} TO hidden_test_column"
         )))
         .execute(&pool)
         .await
         .unwrap();
         let blocked = get_test_pg_cache_database().await;
         sqlx::query(AssertSqlSafe(format!(
-            "ALTER TABLE instrument RENAME COLUMN hidden_test_column TO {column}"
+            "ALTER TABLE {table} RENAME COLUMN hidden_test_column TO {column}"
         )))
         .execute(&pool)
         .await
@@ -1625,8 +1725,299 @@ mod serial_tests {
             blocked
                 .unwrap_err()
                 .to_string()
-                .contains(&format!("missing cache columns instrument.{column}"))
+                .contains(&format!("missing cache columns {table}.{column}"))
         );
+    }
+
+    #[rstest]
+    #[case::missing(
+        "ALTER TRIGGER instrument_delete_betting_metadata ON instrument RENAME TO hidden_test_trigger",
+        "ALTER TRIGGER hidden_test_trigger ON instrument RENAME TO instrument_delete_betting_metadata"
+    )]
+    #[case::disabled(
+        "ALTER TABLE instrument DISABLE TRIGGER instrument_delete_betting_metadata",
+        "ALTER TABLE instrument ENABLE TRIGGER instrument_delete_betting_metadata"
+    )]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_connect_requires_betting_cleanup_trigger(
+        #[case] hide_trigger: &'static str,
+        #[case] restore_trigger: &'static str,
+    ) {
+        let mut database = get_test_pg_cache_database().await.unwrap();
+        sqlx::query(hide_trigger)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+        let blocked = get_test_pg_cache_database().await;
+        sqlx::query(restore_trigger)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+
+        let mut restored = get_test_pg_cache_database().await.unwrap();
+        restored.close().unwrap();
+        database.close().unwrap();
+
+        assert!(
+            blocked
+                .unwrap_err()
+                .to_string()
+                .contains("missing or disabled instrument_delete_betting_metadata trigger")
+        );
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_betting_instrument_round_trip() {
+        let mut original = betting();
+        original.event_id = u64::MAX;
+        original.event_name = Ustr::from("Conference final");
+        original.market_start_time = UnixNanos::from(1_700_000_000_000_000_456_u64);
+        original.selection_handicap = -1.5;
+        original.ts_event = UnixNanos::from(1_700_000_000_000_000_123_u64);
+        original.ts_init = UnixNanos::from(1_700_000_000_000_000_789_u64);
+
+        let mut replacement = original.clone();
+        original.max_price = None;
+        original.min_price = None;
+        replacement.event_type_id = 2;
+        replacement.event_type_name = Ustr::from("Tennis");
+        replacement.competition_id = 3;
+        replacement.competition_name = Ustr::from("Australian Open");
+        replacement.event_id = 4;
+        replacement.event_name = Ustr::from("Women's final");
+        replacement.event_country_code = Ustr::from("AU");
+        replacement.event_open_date = UnixNanos::from(1_800_000_000_000_000_123_u64);
+        replacement.betting_type = Ustr::from("LINE");
+        replacement.market_id = Ustr::from("1-55555555");
+        replacement.market_name = Ustr::from("Total games");
+        replacement.market_type = Ustr::from("OVER_UNDER");
+        replacement.market_start_time = UnixNanos::from(1_800_000_000_000_000_456_u64);
+        replacement.selection_id = 5;
+        replacement.selection_name = Ustr::from("Over");
+        replacement.selection_handicap = 21.5;
+        replacement.tick_scheme = Some(Ustr::from("FIXED_PRECISION_2"));
+
+        let mut other = betting();
+        other.id = InstrumentId::from("1-77777777.BETFAIR");
+        other.raw_symbol = Symbol::from("1-77777777");
+        other.market_id = Ustr::from("1-77777777");
+
+        let original = original.into_any();
+        let replacement = replacement.into_any();
+        let other = other.into_any();
+        let mut writer = get_test_pg_cache_database().await.unwrap();
+        writer.add_currency(&original.quote_currency()).unwrap();
+        writer.add_instrument(&original).unwrap();
+        writer.add_instrument(&other).unwrap();
+        writer.close().unwrap();
+
+        let mut restarted = get_test_pg_cache_database().await.unwrap();
+        let id = original.id();
+        let loaded = restarted.load_instrument(&id).await.unwrap().unwrap();
+        assert_entirely_equal(&loaded, &original);
+
+        DatabaseQueries::add_instrument(&restarted.pool, "BETTING", Box::new(replacement.clone()))
+            .await
+            .unwrap();
+        let (_, recovered) = restarted.load_for_recovery(false).await.unwrap();
+        assert_entirely_equal(&recovered.instruments[&id], &replacement);
+        assert_entirely_equal(&recovered.instruments[&other.id()], &other);
+
+        sqlx::query("DELETE FROM instrument WHERE id = $1")
+            .bind(id.to_string())
+            .execute(&restarted.pool)
+            .await
+            .unwrap();
+        let metadata: Option<String> = sqlx::query_scalar(
+            "SELECT instrument_id FROM betting_instrument WHERE instrument_id = $1",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&restarted.pool)
+        .await
+        .unwrap();
+        assert_eq!(metadata, None);
+
+        reset_test_database(&restarted).await;
+        restarted.close().unwrap();
+    }
+
+    #[rstest]
+    #[case::missing(None, "missing betting_instrument row")]
+    #[case::negative_id(Some("-1"), "event_type_id")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_betting_instrument_reports_invalid_metadata(
+        #[case] event_type_id: Option<&str>,
+        #[case] expected_error: &str,
+    ) {
+        let expected = betting().into_any();
+        let id = expected.id();
+        let mut writer = get_test_pg_cache_database().await.unwrap();
+        writer.add_currency(&expected.quote_currency()).unwrap();
+        writer.add_instrument(&expected).unwrap();
+        writer.close().unwrap();
+
+        let mut restarted = get_test_pg_cache_database().await.unwrap();
+
+        if let Some(event_type_id) = event_type_id {
+            sqlx::query(
+                "UPDATE betting_instrument SET event_type_id = $2 WHERE instrument_id = $1",
+            )
+            .bind(id.to_string())
+            .bind(event_type_id)
+            .execute(&restarted.pool)
+            .await
+            .unwrap();
+        } else {
+            sqlx::query("DELETE FROM betting_instrument WHERE instrument_id = $1")
+                .bind(id.to_string())
+                .execute(&restarted.pool)
+                .await
+                .unwrap();
+        }
+
+        let single = restarted.load_instrument(&id).await.unwrap_err();
+        let bulk = restarted.load_for_recovery(false).await.unwrap_err();
+        for error in [single, bulk] {
+            let message = format!("{error:#}");
+            assert!(message.contains(&format!("Invalid betting instrument row {id}")));
+            assert!(message.contains(expected_error));
+        }
+
+        DatabaseQueries::add_instrument(&restarted.pool, "BETTING", Box::new(expected.clone()))
+            .await
+            .unwrap();
+        let (_, recovered) = restarted.load_for_recovery(false).await.unwrap();
+        assert_entirely_equal(&recovered.instruments[&id], &expected);
+
+        reset_test_database(&restarted).await;
+        restarted.close().unwrap();
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_betting_instrument_upsert_rolls_back_on_metadata_error() {
+        let mut database = get_test_pg_cache_database().await.unwrap();
+        let original = betting();
+        let id = original.id();
+        DatabaseQueries::add_currency(&database.pool, original.quote_currency())
+            .await
+            .unwrap();
+        DatabaseQueries::add_instrument(&database.pool, "BETTING", Box::new(original.clone()))
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "ALTER TABLE betting_instrument ADD CONSTRAINT test_reject_event_type
+             CHECK (event_type_id <> '2')",
+        )
+        .execute(&database.pool)
+        .await
+        .unwrap();
+
+        let mut replacement = original.clone();
+        replacement.event_type_id = 2;
+        replacement.raw_symbol = Symbol::from("replacement");
+        let failed =
+            DatabaseQueries::add_instrument(&database.pool, "BETTING", Box::new(replacement)).await;
+
+        sqlx::query("ALTER TABLE betting_instrument DROP CONSTRAINT test_reject_event_type")
+            .execute(&database.pool)
+            .await
+            .unwrap();
+
+        assert!(
+            failed
+                .unwrap_err()
+                .to_string()
+                .contains("test_reject_event_type")
+        );
+        let loaded = database.load_instrument(&id).await.unwrap().unwrap();
+        assert_entirely_equal(&loaded, &original.into_any());
+
+        reset_test_database(&database).await;
+        database.close().unwrap();
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_betting_instrument_clears_metadata_after_concurrent_kind_change() {
+        let mut database = get_test_pg_cache_database().await.unwrap();
+        let replacement = audusd_sim();
+        let id = replacement.id();
+        for currency in [replacement.base_currency, replacement.quote_currency] {
+            DatabaseQueries::add_currency(&database.pool, currency)
+                .await
+                .unwrap();
+        }
+
+        let mut transaction = database.pool.begin().await.unwrap();
+        let writer_pid = backend_pid(&mut transaction).await;
+
+        // The uncommitted insert is invisible to the DeFi writer's preliminary row lookup
+        sqlx::query(
+            "WITH inserted AS (
+                INSERT INTO instrument (
+                    id, kind, raw_symbol, price_precision, price_increment, margin_init,
+                    margin_maint, ts_event, ts_init
+                )
+                VALUES ($1, 'BETTING', 'race', 2, '0.01', '0', '0', '1', '2')
+                RETURNING id
+             )
+             INSERT INTO betting_instrument (
+                instrument_id, event_type_id, event_type_name, competition_id, competition_name,
+                event_id, event_name, event_country_code, event_open_date, betting_type, market_id,
+                market_name, market_type, market_start_time, selection_id, selection_name, selection_handicap
+             )
+             SELECT id, '1', 'Tennis', '2', 'Open', '3', 'Final', 'AU', '4', 'ODDS', 'market',
+                    'Winner', 'MATCH_ODDS', '5', '6', 'Player', 0.0
+             FROM inserted",
+        )
+        .bind(id.to_string())
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+
+        let pool = database.pool.clone();
+        let replace = tokio::spawn(async move {
+            DatabaseQueries::add_instrument(&pool, "CURRENCY_PAIR", Box::new(replacement)).await
+        });
+
+        wait_until_async(
+            || async {
+                sqlx::query_scalar::<_, bool>(
+                    r#"SELECT EXISTS (
+                        SELECT 1 FROM pg_stat_activity
+                        WHERE $1 = ANY(pg_blocking_pids(pid))
+                          AND query LIKE '%INSERT INTO "instrument"%'
+                    )"#,
+                )
+                .bind(writer_pid)
+                .fetch_one(&database.pool)
+                .await
+                .unwrap()
+            },
+            POSTGRES_SETUP_TIMEOUT,
+        )
+        .await;
+
+        transaction.commit().await.unwrap();
+        replace.await.unwrap().unwrap();
+
+        let loaded = database.load_instrument(&id).await.unwrap();
+        let metadata: Option<String> = sqlx::query_scalar(
+            "SELECT instrument_id FROM betting_instrument WHERE instrument_id = $1",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&database.pool)
+        .await
+        .unwrap();
+
+        assert!(matches!(loaded, Some(InstrumentAny::CurrencyPair(pair)) if pair.id == id));
+        assert_eq!(metadata, None);
+
+        reset_test_database(&database).await;
+        database.close().unwrap();
     }
 
     #[rstest]
@@ -3169,7 +3560,10 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_add_and_update_account() {
-        let pg_cache = get_test_pg_cache_database().await.unwrap();
+        let trader_id = TraderId::from(format!("ACCOUNT-UPDATE-{}", UUID4::new()));
+        let mut pg_cache = get_test_pg_cache_database_for_trader(trader_id)
+            .await
+            .unwrap();
 
         let mut account = AccountAny::Cash(CashAccount::new(
             cash_account_state_million_usd("1000000 USD", "0 USD", "1000000 USD"),
@@ -3187,7 +3581,8 @@ mod serial_tests {
                     .load_account(&account.id())
                     .await
                     .unwrap()
-                    .is_some()
+                    .and_then(|loaded| loaded.last_event())
+                    .is_some_and(|event| event.event_id == last_event.event_id)
             },
             Duration::from_secs(5),
         )
@@ -3198,17 +3593,24 @@ mod serial_tests {
         // Update account
         let new_account_state_event =
             cash_account_state_million_usd("1000000 USD", "100000 USD", "900000 USD");
+        let update_event_id = new_account_state_event.event_id;
         account.apply(new_account_state_event).unwrap();
         pg_cache.update_account(&account).unwrap();
         wait_until_async(
             || async {
-                let result = pg_cache.load_account(&account.id()).await.unwrap();
-                result.is_some() && result.unwrap().events().len() >= 2
+                pg_cache
+                    .load_account(&account.id())
+                    .await
+                    .unwrap()
+                    .and_then(|loaded| loaded.last_event())
+                    .is_some_and(|event| event.event_id == update_event_id)
             },
             Duration::from_secs(5),
         )
         .await;
         let account_result = pg_cache.load_account(&account.id()).await.unwrap();
+        pg_cache.flush().unwrap();
+        pg_cache.close().unwrap();
         assert_entirely_equal(account_result.unwrap(), account);
     }
 
@@ -5492,6 +5894,7 @@ mod serial_tests {
             .execute(&mut *transaction)
             .await
             .unwrap();
+        let lock_pid = backend_pid(&mut transaction).await;
 
         let writer_pool = pool.clone();
 
@@ -5503,8 +5906,10 @@ mod serial_tests {
                     sqlx::query_scalar::<_, bool>(
                         "SELECT EXISTS (SELECT 1 FROM pg_locks
                          WHERE relation = 'position'::regclass
-                         AND mode = 'AccessShareLock' AND NOT granted)",
+                         AND mode = 'AccessShareLock' AND NOT granted
+                         AND $1 = ANY(pg_blocking_pids(pid)))",
                     )
+                    .bind(lock_pid)
                     .fetch_one(&writer_pool)
                     .await
                     .unwrap()
@@ -5549,6 +5954,13 @@ mod serial_tests {
 
         DatabaseQueries::truncate(&pool).await.unwrap();
         cache.dispose();
+    }
+
+    async fn backend_pid(transaction: &mut Transaction<'_, Postgres>) -> i32 {
+        sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut **transaction)
+            .await
+            .unwrap()
     }
 
     #[rstest]

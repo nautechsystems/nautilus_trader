@@ -134,7 +134,7 @@ pub(crate) fn shared_rest_limiter(
     limiter
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct RateLimitSnapshot {
     pub capacity: u32,
     pub tokens: u32,

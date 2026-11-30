@@ -533,7 +533,7 @@ impl CoinApiDataLoader {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct LoadedInstrument {
     instrument: InstrumentAny,
     symbol_id: Option<Ustr>,

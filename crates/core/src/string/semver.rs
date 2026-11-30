@@ -21,7 +21,7 @@ use std::fmt::Display;
 ///
 /// Supports parsing `"X.Y.Z"` strings and lexicographic comparison
 /// (major, then minor, then patch).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SemVer {
     /// Major version number.
     pub major: u64,

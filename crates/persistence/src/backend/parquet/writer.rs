@@ -714,7 +714,7 @@ impl StagedPromotionBackend for ParquetPromotionBackend {
     }
 }
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct ParquetPromotionManifest {
     identities: Vec<String>,
 }

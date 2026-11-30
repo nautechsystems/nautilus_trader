@@ -1147,7 +1147,7 @@ impl DatabentoFeedHandler {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum CachedInstrumentId {
     Inferred(InstrumentId),
     Definition(InstrumentId),

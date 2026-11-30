@@ -36,6 +36,7 @@ edition = "2024"
 
 [features]
 defi = []
+high-precision = []
 hypersync = []
 turmoil = []
 
@@ -56,6 +57,28 @@ if [[ "${1:-}" == "metadata" && "$*" == "metadata --format-version=1 --manifest-
   if [[ -n "${CARGO_REGISTRY_TOKEN:-}" || -n "${CARGO_REGISTRIES_CRATES_IO_TOKEN:-}" ]]; then
     echo "consumer metadata inherited a crates.io token" >&2
     exit 2
+  fi
+
+  if [[ "$*" != *" --features blockchain" ]]; then
+    if ! grep -Fxq 'exclude = ["packages"]' "$4"; then
+      echo "consumer workspace must exclude the extracted packages" >&2
+      exit 2
+    fi
+
+    model_features='["high-precision"]'
+    adapter_package='[]'
+    case "${MOCK_CARGO_CONSUMER_GRAPH:-valid}" in
+      cli-standard-precision) model_features='[]' ;;
+      cli-defi) model_features='["high-precision", "defi"]' ;;
+      cli-blockchain) adapter_package='[{"name":"nautilus-blockchain","id":"blockchain"}]' ;;
+    esac
+    jq -n --argjson features "$model_features" --argjson adapter "$adapter_package" '
+      {
+        packages: ([{name: "nautilus-model", id: "model"}] + $adapter),
+        resolve: {nodes: [{id: "model", features: $features}]}
+      }
+    '
+    exit 0
   fi
 
   registry_source='"registry+https://github.com/rust-lang/crates.io-index"'
@@ -112,7 +135,7 @@ fi
 if [[ "${1:-}" == "publish" ]]; then
   command_line="$*"
   cargo_log=${MOCK_CARGO_LOG:-}
-  crate_name=""
+  crate_names=()
   dry_run=false
 
   if [[ -n "$cargo_log" ]]; then
@@ -120,9 +143,6 @@ if [[ "${1:-}" == "publish" ]]; then
   fi
 
   case "$command_line" in
-    "publish --dry-run --workspace --locked --no-verify")
-      dry_run=true
-      ;;
     "publish --dry-run --locked --no-verify --package "*)
       dry_run=true
       ;;
@@ -137,7 +157,7 @@ if [[ "${1:-}" == "publish" ]]; then
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --package)
-        crate_name=$2
+        crate_names+=("$2")
         shift 2
         ;;
       *)
@@ -146,19 +166,44 @@ if [[ "${1:-}" == "publish" ]]; then
     esac
   done
 
-  if [[ "$dry_run" == false && -z "$crate_name" ]]; then
+  if [[ "${#crate_names[@]}" -eq 0 ]]; then
     echo "cargo publish mock missing --package" >&2
     exit 2
   fi
 
-  if [[ "$dry_run" == false ]]; then
+  if [[ "$dry_run" == true ]]; then
+    if [[ -n "${CARGO_REGISTRY_TOKEN:-}" || -n "${CARGO_REGISTRIES_CRATES_IO_TOKEN:-}" ]]; then
+      echo "cargo publish dry run inherited a crates.io token" >&2
+      exit 2
+    fi
+    exit 0
+  fi
+
+  case "${MOCK_REGISTRY_LAG:-}" in
+    api) lagging_url=https://crates.io/api/v1/crates/mock-dev/1.0.0 ;;
+    index) lagging_url=https://index.crates.io/mo/ck/mock-dev ;;
+    *) lagging_url="" ;;
+  esac
+  if [[ -n "$lagging_url" ]] && [[ "$(grep -Fxc -- "$lagging_url" "${MOCK_CURL_LOG:?}")" -lt 2 ]]; then
+    echo "cargo publish started while the registry still served stale data" >&2
+    exit 2
+  fi
+
+  for crate_name in "${crate_names[@]}"; do
     crate_version="$(
       jq -r --arg name "$crate_name" \
         '.packages[] | select(.name == $name) | .version' \
         "${MOCK_CARGO_METADATA:?}"
     )"
+    if grep -Fxq "${crate_name} ${crate_version}" "${MOCK_CRATES_IO_EXISTS_FILE:?}"; then
+      echo "cargo publish tried to upload ${crate_name} ${crate_version} again" >&2
+      exit 2
+    fi
     printf '%s %s\n' "$crate_name" "$crate_version" >> "${MOCK_CRATES_IO_EXISTS_FILE:?}"
-  fi
+    if [[ "$crate_name" == "${MOCK_PUBLISH_FAIL_AFTER:-}" ]]; then
+      exit 101
+    fi
+  done
 
   exit 0
 fi
@@ -198,13 +243,34 @@ if [[ -z "$output" || -z "$url" ]]; then
   exit 2
 fi
 
-printf '%s\n' "$url" >> "${MOCK_CURL_LOG:?}"
+first_request=false
+if ! grep -Fxq -- "$url" "${MOCK_CURL_LOG:?}" 2>/dev/null; then
+  first_request=true
+fi
+printf '%s\n' "$url" >> "$MOCK_CURL_LOG"
+
+if [[ "${MOCK_REGISTRY_LAG:-}" == retry ]]; then
+  case "$url" in
+    https://crates.io/api/v1/crates/mock-dev/1.0.0 | https://index.crates.io/mo/ck/mock-dev)
+      if grep -Fxq 'mock-build 1.0.0' "${MOCK_CRATES_IO_EXISTS_FILE:?}"; then
+        : > "$output"
+        printf '404'
+        exit 0
+      fi
+      ;;
+  esac
+fi
 
 case "$url" in
   https://crates.io/api/v1/crates/*/*)
     crate_spec=${url#https://crates.io/api/v1/crates/}
     crate_name=${crate_spec%/*}
     crate_version=${crate_spec##*/}
+    if [[ "${MOCK_TRANSFER_FAILURE:-}" == api && "$crate_name" == mock-dev ]]; then
+      printf '{"errors":[' > "$output"
+      printf '404'
+      exit 18
+    fi
     error_status="$(
       awk -v name="$crate_name" -v version="$crate_version" \
         '$1 == name && $2 == version { print $3; exit }' \
@@ -213,6 +279,11 @@ case "$url" in
     if [[ -n "$error_status" ]]; then
       printf '{"errors":[{"detail":"mock registry failure"}]}\n' > "$output"
       printf '%s' "$error_status"
+      exit 0
+    fi
+    if [[ "${MOCK_REGISTRY_LAG:-}" == api && "$crate_name" == mock-dev && "$first_request" == true ]]; then
+      printf '{"errors":[{"detail":"Not Found"}]}\n' > "$output"
+      printf '404'
       exit 0
     fi
     if grep -Fxq "${crate_name} ${crate_version}" "${MOCK_CRATES_IO_EXISTS_FILE:?}"; then
@@ -225,6 +296,16 @@ case "$url" in
     ;;
   https://index.crates.io/*)
     crate_name=${url##*/}
+    if [[ "${MOCK_TRANSFER_FAILURE:-}" == index && "$crate_name" == mock-dev ]]; then
+      printf '{"vers":"0.9.0"}\n' > "$output"
+      printf '200'
+      exit 18
+    fi
+    if [[ "${MOCK_REGISTRY_LAG:-}" == index && "$crate_name" == mock-dev && "$first_request" == true ]]; then
+      printf '{"vers":"0.9.0"}\n' > "$output"
+      printf '200'
+      exit 0
+    fi
     if awk -v name="$crate_name" '$1 == name { found = 1 } END { exit !found }' \
       "${MOCK_CRATES_IO_EXISTS_FILE:?}"; then
       awk -v name="$crate_name" \
@@ -246,6 +327,15 @@ MOCK
   cat > "${mock_bin}/sleep" << 'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
+
+if [[ "$*" == 1 ]]; then
+  printf 'sleep 1\n' >> "${MOCK_CURL_LOG:?}"
+  exit 0
+fi
+
+if [[ "$*" == "${MOCK_EXPECTED_SLEEP:-}" ]]; then
+  exit 0
+fi
 
 echo "unexpected sleep: $*" >&2
 exit 2
@@ -576,6 +666,7 @@ run_publish_script "--dry-run" "$dev_build_metadata" "$dry_run_exists_file" \
   > "$dry_run_output" 2>&1
 
 cat > "$dry_run_expected_cargo_log" << 'EXPECTED'
+publish --dry-run --locked --no-verify --package mock-dev --package mock-build --package nautilus-blockchain --package nautilus-cli --package mock-root
 package --workspace --locked --no-verify
 EXPECTED
 
@@ -584,7 +675,7 @@ if ! cmp -s "$dry_run_expected_cargo_log" "$dry_run_cargo_log"; then
   cat "$dry_run_expected_cargo_log" >&2
   echo "actual cargo commands:" >&2
   cat "$dry_run_cargo_log" >&2
-  fail "--dry-run mode did not run cargo publish --dry-run for the workspace."
+  fail "--dry-run mode did not rehearse the same Cargo publish batch and check its consumers."
 fi
 assert_contains "$dry_run_output" "Finished dry-running Cargo crates." \
   "--dry-run mode did not finish successfully."
@@ -593,12 +684,11 @@ assert_contains "$dry_run_output" "Cargo published consumer graph is valid" \
 assert_not_contains "$dry_run_output" "CARGO_REGISTRY_TOKEN not set." \
   "--dry-run mode should not require CARGO_REGISTRY_TOKEN."
 
-if [[ -s "$dry_run_curl_log" ]]; then
-  cat "$dry_run_curl_log" >&2
-  fail "--dry-run mode should not query crates.io versions for a publishable graph."
-fi
+assert_contains "$dry_run_curl_log" "https://crates.io/api/v1/crates/mock-root/1.0.0" \
+  "--dry-run mode must select pending packages using the registry."
 
-for graph in local-arrow duplicate-arrow duplicate-parquet missing-arrow missing-parquet thrift; do
+for graph in local-arrow duplicate-arrow duplicate-parquet missing-arrow missing-parquet thrift \
+  cli-standard-precision cli-defi cli-blockchain; do
   graph_output="${work_dir}/${graph}-output.txt"
   if MOCK_CARGO_CONSUMER_GRAPH="$graph" \
     run_publish_script "--dry-run" "$dev_build_metadata" "$dry_run_exists_file" \
@@ -609,6 +699,7 @@ for graph in local-arrow duplicate-arrow duplicate-parquet missing-arrow missing
 
   case "$graph" in
     thrift) expected_error="Published consumer graph resolved thrift" ;;
+    cli-*) expected_error="Expected the standalone CLI to enable model high precision" ;;
     *) expected_error="Expected exactly one crates.io release of ${graph#*-}" ;;
   esac
   assert_contains "$graph_output" "$expected_error" \
@@ -658,11 +749,7 @@ run_publish_script "" "$dev_build_metadata" "$publish_exists_file" \
   > "$publish_output" 2>&1
 
 cat > "$publish_expected_cargo_log" << 'EXPECTED'
-publish --locked --no-verify --package mock-dev
-publish --locked --no-verify --package mock-build
-publish --locked --no-verify --package nautilus-blockchain
-publish --locked --no-verify --package nautilus-cli
-publish --locked --no-verify --package mock-root
+publish --locked --no-verify --package mock-dev --package mock-build --package nautilus-blockchain --package nautilus-cli --package mock-root
 EXPECTED
 
 if ! cmp -s "$publish_expected_cargo_log" "$publish_cargo_log"; then
@@ -670,12 +757,99 @@ if ! cmp -s "$publish_expected_cargo_log" "$publish_cargo_log"; then
   cat "$publish_expected_cargo_log" >&2
   echo "actual cargo commands:" >&2
   cat "$publish_cargo_log" >&2
-  fail "publish mode did not run cargo publish in publish order."
+  fail "publish mode did not send one batch containing all missing crates."
 fi
 assert_contains "$publish_output" "Finished publishing Cargo crates." \
   "publish mode did not finish successfully."
 assert_not_contains "$publish_output" "Cargo published consumer graph is valid" \
   "publish mode should rely on the required unprivileged preflight."
+
+awk '
+  /^https:\/\/crates\.io\/api\/v1\/crates\// {
+    if (requests && !paced) exit 1
+    requests++
+    paced = 0
+  }
+  /^sleep 1$/ { paced = 1 }
+  END { if (requests < 2) exit 1 }
+' "$publish_curl_log" || fail "Publish must pace repeated crates.io API calls."
+
+retry_exists_file="${work_dir}/retry-existing-crates.txt"
+retry_cargo_log="${work_dir}/retry-cargo.log"
+retry_curl_log="${work_dir}/retry-curl.log"
+retry_output="${work_dir}/retry-output.txt"
+retry_expected_cargo_log="${work_dir}/retry-expected-cargo.log"
+: > "$retry_exists_file"
+MOCK_PUBLISH_FAIL_AFTER=mock-dev MOCK_EXPECTED_SLEEP=2 \
+  CARGO_PUBLISH_ATTEMPTS=2 CARGO_PUBLISH_RETRY_DELAY_SECONDS=1 \
+  run_publish_script "" "$dev_build_metadata" "$retry_exists_file" \
+  "$retry_curl_log" "$retry_cargo_log" "mock-token" > "$retry_output" 2>&1
+
+cat "$publish_expected_cargo_log" > "$retry_expected_cargo_log"
+cat >> "$retry_expected_cargo_log" << 'EXPECTED'
+publish --locked --no-verify --package mock-build --package nautilus-blockchain --package nautilus-cli --package mock-root
+EXPECTED
+diff -u "$retry_expected_cargo_log" "$retry_cargo_log" || fail "Retry must batch only missing crates."
+cmp "$publish_exists_file" "$retry_exists_file" || fail "Retry must finish publishing the release."
+assert_contains "$retry_curl_log" "https://index.crates.io/mo/ck/mock-dev" \
+  "Retry must verify that the previously uploaded dependency is indexed."
+
+confirmed_exists_file="${work_dir}/confirmed-existing-crates.txt"
+confirmed_cargo_log="${work_dir}/confirmed-cargo.log"
+confirmed_curl_log="${work_dir}/confirmed-curl.log"
+confirmed_output="${work_dir}/confirmed-output.txt"
+confirmed_expected_cargo_log="${work_dir}/confirmed-expected-cargo.log"
+printf 'mock-dev 1.0.0\n' > "$confirmed_exists_file"
+if ! MOCK_REGISTRY_LAG=retry MOCK_PUBLISH_FAIL_AFTER=mock-build MOCK_EXPECTED_SLEEP=2 \
+  CARGO_PUBLISH_ATTEMPTS=2 CARGO_PUBLISH_RETRY_DELAY_SECONDS=1 \
+  run_publish_script "" "$dev_build_metadata" "$confirmed_exists_file" \
+  "$confirmed_curl_log" "$confirmed_cargo_log" "mock-token" > "$confirmed_output" 2>&1; then
+  cat "$confirmed_output" >&2
+  fail "Retry must succeed when the registry loses visibility of a confirmed version."
+fi
+tail -1 "$retry_expected_cargo_log" > "$confirmed_expected_cargo_log"
+cat >> "$confirmed_expected_cargo_log" << 'EXPECTED'
+publish --locked --no-verify --package nautilus-blockchain --package nautilus-cli --package mock-root
+EXPECTED
+diff -u "$confirmed_expected_cargo_log" "$confirmed_cargo_log" ||
+  fail "Retry must exclude the previously confirmed version and the partial upload."
+cmp "$publish_exists_file" "$confirmed_exists_file" || fail "Retry must finish publishing the release."
+
+for lag in index api; do
+  lag_exists_file="${work_dir}/${lag}-lag-existing-crates.txt"
+  lag_cargo_log="${work_dir}/${lag}-lag-cargo.log"
+  lag_curl_log="${work_dir}/${lag}-lag-curl.log"
+  lag_output="${work_dir}/${lag}-lag-output.txt"
+  printf 'mock-dev 1.0.0\n' > "$lag_exists_file"
+  if ! MOCK_REGISTRY_LAG="$lag" \
+    CARGO_PUBLISH_ATTEMPTS=1 CARGO_PUBLISH_POLL_SECONDS=1 \
+    run_publish_script "" "$dev_build_metadata" "$lag_exists_file" \
+    "$lag_curl_log" "$lag_cargo_log" "mock-token" > "$lag_output" 2>&1; then
+    cat "$lag_output" >&2
+    fail "Publish must recover from ${lag} lag for an already uploaded version."
+  fi
+  tail -1 "$retry_expected_cargo_log" | diff -u - "$lag_cargo_log" ||
+    fail "Publish must exclude the uploaded version despite ${lag} lag."
+  cmp "$publish_exists_file" "$lag_exists_file" || fail "Publish must finish despite ${lag} lag."
+done
+
+for endpoint in api index; do
+  transfer_exists_file="${work_dir}/${endpoint}-transfer-existing-crates.txt"
+  transfer_cargo_log="${work_dir}/${endpoint}-transfer-cargo.log"
+  transfer_curl_log="${work_dir}/${endpoint}-transfer-curl.log"
+  transfer_output="${work_dir}/${endpoint}-transfer-output.txt"
+  printf 'mock-dev 1.0.0\n' > "$transfer_exists_file"
+  if MOCK_TRANSFER_FAILURE="$endpoint" MOCK_REGISTRY_LAG=api CARGO_PUBLISH_ATTEMPTS=1 \
+    run_publish_script "" "$dev_build_metadata" "$transfer_exists_file" \
+    "$transfer_curl_log" "$transfer_cargo_log" "mock-token" > "$transfer_output" 2>&1; then
+    fail "Publish must stop after an incomplete ${endpoint} response."
+  fi
+  assert_contains "$transfer_output" "transfer failed for mock-dev 1.0.0 (curl exit 18)" \
+    "Publish must report the failed registry transfer."
+  if [[ -s "$transfer_cargo_log" ]]; then
+    fail "A failed ${endpoint} transfer must stop the batch before Cargo runs."
+  fi
+done
 
 git_only_metadata="${work_dir}/git-only-metadata.json"
 write_git_only_metadata "$git_only_metadata"

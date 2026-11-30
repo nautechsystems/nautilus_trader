@@ -101,7 +101,7 @@ fn validate_trade_page_scope(
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum TradeTickStop {
     CallerCapped,
     OlderThanStart,
@@ -207,7 +207,7 @@ impl PageReducer<DataApiTrade, anyhow::Error> for TradeTickReducer {
 /// Provides an unauthenticated HTTP client for the Polymarket Data API.
 ///
 /// Used for fetching historical trade data from `GET /v2/trades`.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketDataApiHttpClient {
     client: HttpClient,
     base_url: String,

@@ -144,7 +144,7 @@ pub const LOCAL_ACTIVE_ORDER_STATUSES: &[OrderStatus] = &[
 // Shorter histories are scanned, which costs less than hashing each trade ID
 const FILL_INDEX_MIN_EVENTS: usize = 16;
 
-#[derive(thiserror::Error, Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum OrderError {
     #[error("Order not found: {0}")]
     NotFound(ClientOrderId),

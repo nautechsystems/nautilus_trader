@@ -46,7 +46,7 @@ use crate::common::{
 /// Public channels (`level2`, `market_trades`, `ticker`, etc.) do not require
 /// a JWT. Set `jwt` to `None` for unauthenticated subscriptions; the field
 /// is omitted from the serialized JSON.
-#[derive(Debug, Clone, Serialize, Zeroize)]
+#[derive(Clone, Debug, Serialize, Zeroize)]
 pub struct CoinbaseWsSubscription {
     /// `"subscribe"` or `"unsubscribe"`.
     #[serde(rename = "type")]
@@ -65,7 +65,7 @@ pub struct CoinbaseWsSubscription {
 }
 
 /// WebSocket subscription action type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CoinbaseWsAction {
     Subscribe,
@@ -76,7 +76,7 @@ pub enum CoinbaseWsAction {
 ///
 /// Uses serde internally-tagged enum on the `channel` field so each variant
 /// deserializes only the events relevant to that channel.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "channel")]
 pub enum CoinbaseWsMessage {
     /// Order book snapshot or incremental update.
@@ -192,7 +192,7 @@ impl CoinbaseWsMessage {
 }
 
 /// L2 data event containing book updates.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsL2DataEvent {
     /// `"snapshot"` for initial state, `"update"` for incremental.
     #[serde(rename = "type")]
@@ -202,7 +202,7 @@ pub struct WsL2DataEvent {
 }
 
 /// A single order book level update.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsL2Update {
     pub side: WsBookSide,
     pub event_time: String,
@@ -211,7 +211,7 @@ pub struct WsL2Update {
 }
 
 /// Book side in L2 data messages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WsBookSide {
     Bid,
@@ -219,7 +219,7 @@ pub enum WsBookSide {
 }
 
 /// Market trades event.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsMarketTradesEvent {
     /// `"snapshot"` or `"update"`.
     #[serde(rename = "type")]
@@ -228,7 +228,7 @@ pub struct WsMarketTradesEvent {
 }
 
 /// A single trade from the market_trades channel.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsTrade {
     pub trade_id: String,
     pub product_id: Ustr,
@@ -239,7 +239,7 @@ pub struct WsTrade {
 }
 
 /// Ticker event.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsTickerEvent {
     /// `"snapshot"` or `"update"`.
     #[serde(rename = "type")]
@@ -248,7 +248,7 @@ pub struct WsTickerEvent {
 }
 
 /// Ticker data for a single product.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsTicker {
     pub product_id: Ustr,
     pub price: String,
@@ -267,7 +267,7 @@ pub struct WsTicker {
 }
 
 /// Candles event.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsCandlesEvent {
     /// `"snapshot"` or `"update"`.
     #[serde(rename = "type")]
@@ -276,7 +276,7 @@ pub struct WsCandlesEvent {
 }
 
 /// A single candle from the candles channel.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsCandle {
     pub start: String,
     pub high: String,
@@ -288,7 +288,7 @@ pub struct WsCandle {
 }
 
 /// User event containing order status updates.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsUserEvent {
     /// `"snapshot"` or `"update"`.
     #[serde(rename = "type")]
@@ -297,7 +297,7 @@ pub struct WsUserEvent {
 }
 
 /// Order status update from the user channel.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsOrderUpdate {
     pub order_id: String,
     pub client_order_id: String,
@@ -324,14 +324,14 @@ pub struct WsOrderUpdate {
 }
 
 /// Heartbeat event.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsHeartbeatEvent {
     pub current_time: String,
     pub heartbeat_counter: u64,
 }
 
 /// Futures balance summary event.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsFuturesBalanceSummaryEvent {
     #[serde(rename = "type")]
     pub event_type: WsEventType,
@@ -339,7 +339,7 @@ pub struct WsFuturesBalanceSummaryEvent {
 }
 
 /// Futures balance summary snapshot.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsFcmBalanceSummary {
     #[serde(deserialize_with = "deserialize_decimal_from_str")]
     pub futures_buying_power: Decimal,
@@ -370,7 +370,7 @@ pub struct WsFcmBalanceSummary {
 }
 
 /// Margin window summary inside a futures balance snapshot.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsMarginWindowMeasure {
     pub margin_window_type: CoinbaseMarginWindowType,
     pub margin_level: CoinbaseMarginLevel,
@@ -387,7 +387,7 @@ pub struct WsMarginWindowMeasure {
 }
 
 /// Status channel event.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsStatusEvent {
     #[serde(rename = "type")]
     pub event_type: WsEventType,
@@ -396,7 +396,7 @@ pub struct WsStatusEvent {
 }
 
 /// Status channel product snapshot.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsStatusProduct {
     #[serde(deserialize_with = "deserialize_product_type_or_unknown")]
     pub product_type: CoinbaseProductType,
@@ -414,13 +414,13 @@ pub struct WsStatusProduct {
 }
 
 /// Subscription confirmation event.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsSubscriptionsEvent {
     pub subscriptions: HashMap<CoinbaseWsChannel, Vec<Ustr>>,
 }
 
 /// Event type discriminator for snapshot vs incremental update.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WsEventType {
     Snapshot,

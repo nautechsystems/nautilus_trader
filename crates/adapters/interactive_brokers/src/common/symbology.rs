@@ -34,7 +34,7 @@ use crate::{
 };
 
 /// Converts between IB contracts and Nautilus instrument IDs using one configured method.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Symbology {
     method: SymbologyMethod,
     futures_year_digits: FuturesYearDigits,

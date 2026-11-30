@@ -53,7 +53,7 @@ pub(crate) struct RepayRequest {
     pub(crate) repayment_precision: u8,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RepayOutcome {
     Processing,
     Repaid,

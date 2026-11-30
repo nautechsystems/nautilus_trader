@@ -34,7 +34,7 @@ use super::{MessageHeader, PriceLevel, StreamDecodeError};
 use crate::spot::sbe::cursor::SbeCursor;
 
 /// Depth snapshot stream event (top N levels of order book).
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct DepthSnapshotStreamEvent {
     /// Event timestamp in microseconds.
     pub event_time_us: i64,

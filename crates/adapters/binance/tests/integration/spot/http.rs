@@ -82,7 +82,7 @@ const CANCEL_ORDER_BLOCK_LENGTH: u16 = 137;
 const PRICE_FILTER_TEMPLATE_ID: u16 = 1;
 const LOT_SIZE_FILTER_TEMPLATE_ID: u16 = 4;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum RequiredInstrumentCachePath {
     Trades,
     Bars,
@@ -246,7 +246,7 @@ fn build_klines_response(klines: &[(i64, i64, i64, i64, i64, i64, i64)]) -> Vec<
     buf
 }
 
-fn build_single_order_response(
+pub(super) fn build_single_order_response(
     order_id: i64,
     symbol: &str,
     client_order_id: &str,

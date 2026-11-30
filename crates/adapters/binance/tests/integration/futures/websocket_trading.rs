@@ -76,7 +76,7 @@ impl Default for TestServerState {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum WsCommandKind {
     Place,
     Cancel,

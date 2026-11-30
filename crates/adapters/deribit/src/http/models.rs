@@ -19,7 +19,9 @@
 //! such as `serde_json::from_str` or `serde_json::from_slice`.
 
 use ahash::AHashMap;
-use nautilus_core::serialization::{decimal, deserialize_optional_decimal_token_borrowed};
+use nautilus_core::serialization::{
+    decimal, deserialize_decimal_token_borrowed, deserialize_optional_decimal_token_borrowed,
+};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use ustr::Ustr;
@@ -134,6 +136,56 @@ pub struct DeribitInstrument {
     pub is_csr: Option<bool>,
 }
 
+#[derive(Debug, Deserialize)]
+pub(super) struct DeribitDeliveryInstrument {
+    pub instrument_name: Ustr,
+    pub kind: DeribitProductType,
+    pub base_currency: Ustr,
+    pub settlement_currency: Option<Ustr>,
+    pub expiration_timestamp: Option<i64>,
+    pub state: Option<String>,
+    pub option_type: Option<DeribitOptionType>,
+    pub instrument_type: Option<String>,
+    pub price_index: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_decimal_token_borrowed"
+    )]
+    pub strike: Option<Decimal>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct DeribitDeliveryPrices {
+    pub data: Vec<DeribitDeliveryPrice>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct DeribitDeliveryPrice {
+    pub date: String,
+    #[serde(deserialize_with = "deserialize_decimal_token_borrowed")]
+    pub delivery_price: Decimal,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct DeribitTransactionLog {
+    pub logs: Vec<DeribitTransaction>,
+    pub continuation: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct DeribitTransaction {
+    pub timestamp: u64,
+    pub instrument_name: Option<Ustr>,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub side: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_decimal_token_borrowed"
+    )]
+    pub amount: Option<Decimal>,
+}
+
 /// Tick size step definition for price-dependent tick sizes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeribitTickSizeStep {
@@ -176,7 +228,7 @@ pub struct DeribitComboLeg {
 ///
 /// The API returns an object with a `summaries` field containing the array of account summaries,
 /// plus account-level metadata.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeribitAccountSummariesResponse {
     /// Array of per-currency account summaries
     pub summaries: Vec<DeribitAccountSummary>,
@@ -227,7 +279,7 @@ pub struct DeribitAccountSummariesResponse {
 /// Account summary for a single currency.
 ///
 /// Contains balance, equity, margin information, and profit/loss data.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeribitAccountSummary {
     /// Currency code (e.g., "BTC", "ETH")
     pub currency: Ustr,
@@ -295,7 +347,7 @@ pub struct DeribitAccountSummary {
 /// Returned by `private/get_account_summary` with `extended=true`.
 /// Contains all fields from [`DeribitAccountSummary`] plus account metadata,
 /// position Greeks, detailed margins, and fee structures.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeribitAccountSummaryExtended {
     /// Currency code (e.g., "BTC", "ETH")
     pub currency: Ustr,
@@ -593,7 +645,7 @@ pub struct DeribitTradesResponse {
 }
 
 /// Expiration strings grouped by instrument kind.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeribitExpirationsByKind {
     /// Future expirations, including `PERPETUAL` when present.
     #[serde(default)]
@@ -613,7 +665,7 @@ pub struct DeribitExpirationsByKind {
 ///
 /// Deribit returns a currency-keyed object for concrete or `grouped` currencies,
 /// and a direct kind-keyed object for `currency=any`.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum DeribitExpirationsResponse {
     /// Expirations keyed by lowercase currency code.
@@ -1039,7 +1091,7 @@ pub struct DeribitTicker {
 /// Position data from `/private/get_positions` endpoint.
 ///
 /// Contains information about a single position in a specific instrument.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeribitPosition {
     /// Unique instrument identifier
     pub instrument_name: Ustr,

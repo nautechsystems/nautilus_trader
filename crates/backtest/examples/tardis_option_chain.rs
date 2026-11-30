@@ -65,7 +65,7 @@ const DELTA_TOLERANCE: f64 = 0.05;
 const TARGET_STRIKE: Option<&str> = None; // None selects the median strike
 const FEE_MODEL: &str = "capped"; // "capped" or "tiered"
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct OptionMetadata {
     instrument_id: InstrumentId,
     underlying: Ustr,
@@ -74,13 +74,13 @@ struct OptionMetadata {
     strike: Price,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum SelectionMode {
     Delta { target: f64, tolerance: f64 },
     Strike { strike: Price },
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct SelectedOption {
     instrument_id: InstrumentId,
     strike: Price,

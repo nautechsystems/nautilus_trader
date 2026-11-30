@@ -713,7 +713,7 @@ fn record_startup(world: &mut StartupWorld, node: &LiveNode, result: anyhow::Res
 )]
 async fn restart_before_delayed_report(world: &mut StartupWorld) {
     assert!(world.delayed_report.is_some());
-    start_node(world, "start".to_string()).await;
+    Box::pin(start_node(world, "start".to_string())).await;
 }
 
 #[when(

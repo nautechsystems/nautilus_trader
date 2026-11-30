@@ -58,7 +58,7 @@ impl ClientConfig for DydxExecutionClientConfig {
 }
 
 /// Factory for creating dYdX data clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.dydx", from_py_object)
@@ -155,7 +155,7 @@ impl DataClientFactory for DydxDataClientFactory {
 }
 
 /// Factory for creating dYdX execution clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.dydx", from_py_object)

@@ -2412,7 +2412,7 @@ async fn resolve_order_context(
 
 // Restores price and trigger fields omitted from unfilled user-channel reports
 // using submit-time metadata keyed by client_order_id.
-#[derive(Debug, Default, Clone)]
+#[derive(Clone, Debug, Default)]
 struct OrderContext {
     price: Option<Price>,
     trigger_price: Option<Price>,

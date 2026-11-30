@@ -694,7 +694,7 @@ pub(crate) fn parse_lighter_trade_id(trade: &LighterTrade) -> anyhow::Result<Tra
 /// consumption loop maps these into [`nautilus_model::events::OrderEventAny`]
 /// variants for tracked orders; untracked orders flow through the
 /// `OrderStatusReport` path instead.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum ParsedOrderEvent {
     Accepted(OrderAccepted),
@@ -719,7 +719,7 @@ pub(crate) enum ParsedOrderEvent {
 ///
 /// `shape_changed` compares quantity, price, and trigger price with the stored
 /// snapshot and is meaningful only after `OrderAccepted` has been emitted.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct OpenFrameContext {
     pub(crate) accepted_already_emitted: bool,
     pub(crate) triggered_already_emitted: bool,

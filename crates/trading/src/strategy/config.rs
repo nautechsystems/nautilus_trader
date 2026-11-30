@@ -34,7 +34,7 @@ const MAX_MARKET_EXIT_INTERVAL_MS: u64 = u64::MAX / 1_000_000;
         reason = "config deserializes plain fields; unsafe methods come from generated PyO3 integration"
     )
 )]
-#[derive(Clone, Debug, Deserialize, Serialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[builder(finish_fn(name = build_inner, vis = ""))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(
@@ -206,7 +206,7 @@ impl StrategyConfig {
         reason = "config deserializes plain fields; unsafe methods come from generated PyO3 integration"
     )
 )]
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",

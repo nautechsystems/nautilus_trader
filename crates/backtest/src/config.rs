@@ -71,7 +71,7 @@ pub(crate) const MAX_BACKTEST_CHUNK_SIZE: usize = 1_000_000;
     clippy::struct_excessive_bools,
     reason = "config fields mirror the existing Rust and Python backtest engine surfaces"
 )]
-#[derive(Debug, Clone, bon::Builder)]
+#[derive(Clone, Debug, bon::Builder)]
 pub struct BacktestEngineConfig {
     /// The kernel environment context.
     #[builder(default = Environment::Backtest)]
@@ -165,7 +165,9 @@ impl NautilusKernelConfig for BacktestEngineConfig {
     }
 
     fn logging(&self) -> LoggerConfig {
-        self.logging.clone()
+        let mut logging = self.logging.clone();
+        logging.bypass_logging |= self.bypass_logging;
+        logging
     }
 
     fn instance_id(&self) -> Option<UUID4> {
@@ -438,7 +440,7 @@ impl SimulatedVenueConfig {
     clippy::struct_excessive_bools,
     reason = "venue config fields mirror the existing Rust and Python backtest surfaces"
 )]
-#[derive(Debug, Clone, bon::Builder)]
+#[derive(Clone, Debug, bon::Builder)]
 #[builder(finish_fn(name = build_inner, vis = ""))]
 pub struct BacktestVenueConfig {
     /// The name of the venue.
@@ -921,7 +923,7 @@ pub(crate) struct BehavioralModels {
 }
 
 /// Represents the data configuration for one specific backtest run.
-#[derive(Debug, Clone, bon::Builder)]
+#[derive(Clone, Debug, bon::Builder)]
 #[builder(finish_fn(name = build_inner, vis = ""))]
 #[cfg_attr(
     feature = "python",
@@ -1189,7 +1191,7 @@ impl BacktestDataConfig {
 
 /// Represents the configuration for one specific backtest run.
 /// This includes a backtest engine with its actors and strategies, with the external inputs of venues and data.
-#[derive(Debug, Clone, bon::Builder)]
+#[derive(Clone, Debug, bon::Builder)]
 #[builder(finish_fn(name = build_inner, vis = ""))]
 #[cfg_attr(
     feature = "python",
@@ -1341,6 +1343,29 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case(false, false, false)]
+    #[case(false, true, true)]
+    #[case(true, false, true)]
+    #[case(true, true, true)]
+    fn test_engine_logging_bypass(
+        #[case] engine_bypass: bool,
+        #[case] logger_bypass: bool,
+        #[case] expected_bypass: bool,
+    ) {
+        let logging = LoggerConfig {
+            bypass_logging: logger_bypass,
+            ..Default::default()
+        };
+
+        let config = BacktestEngineConfig::builder()
+            .bypass_logging(engine_bypass)
+            .logging(logging)
+            .build();
+
+        assert_eq!(config.logging().bypass_logging, expected_bypass);
+    }
 
     macro_rules! minimal_builder {
         () => {

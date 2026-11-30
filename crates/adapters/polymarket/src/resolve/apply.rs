@@ -62,7 +62,7 @@ pub(crate) struct ResolveApplyBatchStats {
     pub(crate) error: Option<String>,
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ResolveBatchErrorMode {
     Continue,
     StopOnFirstError,

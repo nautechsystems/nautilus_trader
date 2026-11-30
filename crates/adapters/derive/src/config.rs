@@ -35,7 +35,7 @@ use crate::{
 };
 
 /// Configuration for the Derive data client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[builder(on(SecretString, into))]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
@@ -153,7 +153,7 @@ impl DeriveDataClientConfig {
 }
 
 /// Configuration for the Derive execution client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[builder(on(SecretString, into))]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(

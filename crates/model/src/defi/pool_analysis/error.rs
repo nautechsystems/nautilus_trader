@@ -25,7 +25,7 @@ use std::fmt::Display;
 use crate::{defi::PoolIdentifier, identifiers::InstrumentId};
 
 /// The kind of pool event being processed when an error was produced.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PoolEventKind {
     Initialize,
     Swap,
@@ -50,7 +50,7 @@ impl Display for PoolEventKind {
 }
 
 /// Identifies the source event for a [`PoolProfilerError`].
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PoolEventLocation {
     pub instrument_id: InstrumentId,
     pub pool_identifier: PoolIdentifier,
@@ -77,7 +77,7 @@ impl Display for PoolEventLocation {
 
 /// Low-level liquidity arithmetic error surfaced by
 /// [`try_liquidity_math_add`](crate::defi::tick_map::liquidity_math::try_liquidity_math_add).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LiquidityMathError {
     #[error("Liquidity addition overflow: current={current}, delta={delta}")]
     Overflow { current: u128, delta: u128 },

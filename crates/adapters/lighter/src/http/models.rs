@@ -32,7 +32,7 @@ use crate::common::enums::{
     LighterProductType, LighterTradeType, LighterTriggerStatus, LighterTxStatus,
 };
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterResultCode {
     pub code: i32,
     pub message: Option<String>,
@@ -44,7 +44,7 @@ pub struct LighterResultCode {
 /// `(account_index, api_key_index)` pair. Pass this to
 /// [`crate::signing::nonce::NonceManager::refresh`] before the first signed
 /// transaction.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterNextNonce {
     pub code: i32,
     pub message: Option<String>,
@@ -52,7 +52,7 @@ pub struct LighterNextNonce {
 }
 
 /// Response payload of `GET /api/v1/tx`.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterTx {
     pub code: i32,
     pub message: Option<String>,
@@ -71,7 +71,7 @@ pub struct LighterTx {
 ///
 /// Models only the fields the adapter consumes; the venue response carries
 /// many more, which are ignored on deserialization.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, ZeroizeOnDrop)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ZeroizeOnDrop)]
 pub struct LighterAccountDetail {
     pub account_index: u64,
     pub account_type: u8,
@@ -80,7 +80,7 @@ pub struct LighterAccountDetail {
 }
 
 /// Response payload of `GET /api/v1/account`.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterAccountsResponse {
     pub code: i32,
     pub message: Option<String>,
@@ -97,7 +97,7 @@ pub struct LighterAccountsResponse {
 /// with venue code `62007`. The adapter pre-flights this endpoint before
 /// submitting the integrator auto-approval so it can skip the doomed tx with
 /// a clear log line instead of swallowing the misleading 62007.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterMakerOnlyApiKeys {
     pub code: i32,
     pub message: Option<String>,
@@ -105,7 +105,7 @@ pub struct LighterMakerOnlyApiKeys {
     pub api_key_indexes: Vec<i64>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterSendTxRequest {
     pub tx_type: u8,
     pub tx_info: String,
@@ -142,7 +142,7 @@ impl LighterSendTxRequest {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterSendTxBatchRequest {
     pub tx_types: String,
     pub tx_infos: String,
@@ -165,7 +165,7 @@ impl LighterSendTxBatchRequest {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterSendTxResponse {
     pub code: i32,
     pub message: Option<String>,
@@ -176,7 +176,7 @@ pub struct LighterSendTxResponse {
     pub remaining_send_tx: Option<i64>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterSendTxBatchResponse {
     pub code: i32,
     pub message: Option<String>,
@@ -188,7 +188,7 @@ pub struct LighterSendTxBatchResponse {
     pub remaining_send_tx: Option<i64>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterOrderBooks {
     pub code: i32,
     pub message: Option<String>,
@@ -196,7 +196,7 @@ pub struct LighterOrderBooks {
     pub order_books: Vec<LighterOrderBook>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterOrderBook {
     pub symbol: Ustr,
     pub market_id: i64,
@@ -221,7 +221,7 @@ pub struct LighterOrderBook {
     pub supported_quote_decimals: u8,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterOrderBookDetails {
     pub code: i32,
     pub message: Option<String>,
@@ -231,7 +231,7 @@ pub struct LighterOrderBookDetails {
     pub spot_order_book_details: Vec<LighterSpotOrderBookDetail>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterPerpOrderBookDetail {
     #[serde(flatten)]
     pub order_book: LighterOrderBook,
@@ -263,7 +263,7 @@ pub struct LighterPerpOrderBookDetail {
     pub strategy_index: u8,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterSpotOrderBookDetail {
     #[serde(flatten)]
     pub order_book: LighterOrderBook,
@@ -286,7 +286,7 @@ pub struct LighterSpotOrderBookDetail {
     pub daily_chart: BTreeMap<String, Decimal>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterMarketConfig {
     pub market_margin_mode: LighterPositionMarginMode,
     pub insurance_fund_account_index: i64,
@@ -299,7 +299,7 @@ pub struct LighterMarketConfig {
     pub rfq_enabled: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterOrderBookOrders {
     pub code: i32,
     pub message: Option<String>,
@@ -311,7 +311,7 @@ pub struct LighterOrderBookOrders {
     pub bids: Vec<LighterSimpleOrder>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterSimpleOrder {
     pub order_index: i64,
     pub order_id: String,
@@ -326,7 +326,7 @@ pub struct LighterSimpleOrder {
     pub transaction_time: i64,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterOrderBookDepth {
     pub code: i32,
     pub message: Option<String>,
@@ -346,7 +346,7 @@ pub struct LighterOrderBookDepth {
 /// maps those to [`Decimal::ZERO`]. Downstream parsers must treat a
 /// zero-priced (or zero-sized) level as an uninhabited side, not a literal
 /// zero quote.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterPriceLevel {
     #[serde(deserialize_with = "deserialize_decimal_or_zero")]
     pub price: Decimal,
@@ -354,7 +354,7 @@ pub struct LighterPriceLevel {
     pub size: Decimal,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterTrades {
     pub code: i32,
     pub message: Option<String>,
@@ -363,7 +363,7 @@ pub struct LighterTrades {
     pub trades: Vec<LighterTrade>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterCandles {
     pub code: i32,
     pub message: Option<String>,
@@ -373,7 +373,7 @@ pub struct LighterCandles {
     pub candles: Vec<LighterCandle>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterCandle {
     #[serde(rename = "t")]
     pub timestamp: i64,
@@ -393,7 +393,7 @@ pub struct LighterCandle {
     pub last_trade_id: i64,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterFundings {
     pub code: i32,
     pub message: Option<String>,
@@ -402,7 +402,7 @@ pub struct LighterFundings {
     pub fundings: Vec<LighterFunding>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterFunding {
     pub timestamp: i64,
     #[serde(deserialize_with = "deserialize_decimal")]
@@ -412,14 +412,14 @@ pub struct LighterFunding {
     pub direction: LighterFundingDirection,
 }
 
-#[derive(Copy, Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LighterFundingDirection {
     Long,
     Short,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterTrade {
     pub trade_id: i64,
     pub trade_id_str: Option<String>,
@@ -467,7 +467,7 @@ pub struct LighterTrade {
     pub bid_account_pnl: Option<Decimal>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterOrders {
     pub code: i32,
     pub message: Option<String>,
@@ -476,7 +476,7 @@ pub struct LighterOrders {
     pub orders: Vec<LighterOrder>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterOrder {
     pub order_index: i64,
     pub client_order_index: i64,

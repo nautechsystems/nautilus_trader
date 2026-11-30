@@ -27,7 +27,7 @@ use nautilus_model::{
     identifiers::{InstrumentId, OptionSeriesId, Venue},
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SubscriptionKey {
     Data(DataType),
     Instrument(InstrumentId),
@@ -101,7 +101,7 @@ impl SubscriptionKey {
 }
 
 #[cfg(feature = "defi")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum DefiSubscriptionKey {
     Blocks(Blockchain),
     Pool(InstrumentId),

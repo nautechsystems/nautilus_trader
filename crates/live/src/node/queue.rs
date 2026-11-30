@@ -33,7 +33,7 @@ use super::metrics::{RunnerMetricsDelta, RunnerMetricsSnapshot};
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")
 )]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[serde(deny_unknown_fields)]
 pub struct QueueMonitorConfig {
     /// Queue depth that triggers a backlogged state.
@@ -94,7 +94,7 @@ pub(crate) const fn system_channel_index(channel: SystemChannel) -> usize {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct QueueStateTransition {
     pub channel: SystemChannel,
     pub condition: QueueCondition,
@@ -173,7 +173,7 @@ impl QueueMonitor {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct QueueChannelState {
     slow: bool,
     backlogged: bool,

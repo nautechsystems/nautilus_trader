@@ -81,7 +81,7 @@ pub trait NautilusKernelConfig: Debug {
 }
 
 /// Basic implementation of `NautilusKernelConfig` for builder and testing.
-#[derive(Debug, Clone, bon::Builder)]
+#[derive(Clone, Debug, bon::Builder)]
 pub struct KernelConfig {
     /// The kernel environment context.
     #[builder(default = Environment::Backtest)]

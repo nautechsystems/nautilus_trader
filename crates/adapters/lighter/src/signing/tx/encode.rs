@@ -1395,7 +1395,7 @@ mod tests {
     /// Mutator selector for `prop_field_change_changes_hash`. Each variant
     /// names a body, attribute, or context field that participates in the
     /// signed hash; mutating it MUST change the hash.
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum CreateOrderField {
         ChainId,
         AccountIndex,

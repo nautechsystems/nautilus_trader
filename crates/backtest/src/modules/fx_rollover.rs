@@ -67,7 +67,7 @@ fn eastern_timezone() -> &'static TimeZone {
 }
 
 /// A single interest rate data entry.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.backtest", from_py_object)
@@ -90,7 +90,7 @@ pub struct InterestRateRecord {
 ///
 /// Uses short-term interest rate data (OECD format) to compute the daily
 /// differential between base and quote currency rates.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct RolloverInterestCalculator {
     // currency code -> {time_key -> rate_percentage}
     rates: AHashMap<String, AHashMap<String, Decimal>>,
@@ -185,7 +185,7 @@ impl RolloverInterestCalculator {
 /// When holding FX positions overnight, the interest rate differential
 /// between the two currencies is credited or debited. Wednesday and Friday
 /// rollovers are tripled (Wednesday for T+2 settlement, Friday for the weekend).
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.backtest")
@@ -206,7 +206,7 @@ pub struct FXRolloverInterestModule {
     unapplied_rollover_totals: RefCell<AHashMap<Currency, Decimal>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct RolloverDayState {
     date: Date,
     warned_failures: AHashSet<(Date, InstrumentId, RolloverFailureKind)>,
@@ -216,7 +216,7 @@ struct RolloverDayState {
     attempt_time: Option<UnixNanos>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct RolloverAdjustment {
     booking_date: Date,
     amount: Money,

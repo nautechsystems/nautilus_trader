@@ -17,7 +17,7 @@ use ustr::Ustr;
 
 use crate::common::enums::AxMarketDataLevel;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AxMdSubscriptionSpec {
     pub(crate) level: AxMarketDataLevel,
     pub(crate) trades: Option<bool>,

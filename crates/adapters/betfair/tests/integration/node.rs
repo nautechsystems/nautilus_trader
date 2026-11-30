@@ -154,7 +154,7 @@ impl ClientConfig for MockBetfairExecutionClientConfig {
 // Bundles the order-lifecycle flags a test observes. The strategy flips these from its order-event
 // hooks; the node-driver task (which cannot hold the `!Send` cache) polls them for a deterministic
 // stop signal.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 struct LifecycleProbe {
     accepted: Arc<AtomicBool>,
     rejected: Arc<AtomicBool>,

@@ -156,7 +156,7 @@ pub fn ensure_subscription_routes(
 }
 
 /// The engine route shared by every member of a quote subscription.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuoteRouting {
     Client,
     Synthetic,

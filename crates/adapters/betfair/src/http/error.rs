@@ -18,7 +18,7 @@
 use std::fmt::Display;
 
 /// Represents HTTP client errors for the Betfair adapter.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum BetfairHttpError {
     /// Missing API credentials.
     MissingCredentials,

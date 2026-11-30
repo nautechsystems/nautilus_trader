@@ -130,7 +130,7 @@ impl DataCommandSender for AsyncDataCommandSender {
 }
 
 /// Asynchronous implementation of `TimeEventSender` for live environments.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct AsyncTimeEventSender {
     time_tx: DispatchSender<TimeEventMessage>,
     #[cfg(feature = "node")]

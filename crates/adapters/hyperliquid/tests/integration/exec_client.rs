@@ -115,6 +115,7 @@ struct TestServerState {
     command_response_override: Arc<tokio::sync::Mutex<Option<Value>>>,
     exchange_request_count: Arc<tokio::sync::Mutex<usize>>,
     info_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    reject_info_requests: Arc<std::sync::atomic::AtomicBool>,
     ws_connections: Arc<AtomicUsize>,
     reject_ws_connections: Arc<std::sync::atomic::AtomicBool>,
     ws_subscriptions: Arc<tokio::sync::Mutex<Vec<Value>>>,
@@ -192,6 +193,7 @@ impl Default for TestServerState {
             command_response_override: Arc::new(tokio::sync::Mutex::new(None)),
             exchange_request_count: Arc::new(tokio::sync::Mutex::new(0)),
             info_requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            reject_info_requests: Arc::default(),
             ws_connections: Arc::new(AtomicUsize::new(0)),
             reject_ws_connections: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ws_subscriptions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
@@ -368,6 +370,10 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
         .and_then(|t| t.as_str())
         .unwrap_or("");
     state.info_requests.lock().await.push(request_body.clone());
+    if state.reject_info_requests.load(Ordering::Relaxed) {
+        return axum::http::StatusCode::BAD_REQUEST.into_response();
+    }
+
     if state.pause_next_info.swap(false, Ordering::AcqRel) {
         state.info_started.notify_one();
         state.info_release.notified().await;
@@ -2512,20 +2518,80 @@ async fn test_execution_info_retry_configuration(
     assert_eq!(attempts, expected_attempts);
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_exec_client_fetches_instruments_once_across_reconnect() {
+async fn test_exec_client_retries_connect_after_metadata_outage() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    state.reject_info_requests.store(true, Ordering::Relaxed);
+
+    let error = client.connect().await.unwrap_err();
+    assert!(format!("{error:#}").contains("no usable metadata"));
+    assert!(!client.is_connected());
+    assert_eq!(state.ws_connections.load(Ordering::Relaxed), 0);
+
+    state.reject_info_requests.store(false, Ordering::Relaxed);
+    client.connect().await.unwrap();
+    assert!(client.is_connected());
+    assert_eq!(state.ws_connections.load(Ordering::Relaxed), 1);
+    client.disconnect().await.unwrap();
+    let requests = state.info_requests.lock().await;
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r["type"] == "allPerpMetas")
+            .count(),
+        2,
+    );
+}
+
+#[rstest]
+#[case::disconnect(false, 1, 1, 5)]
+#[case::stop(true, 2, 2, 4)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_client_instruments_across_reconnect(
+    #[case] stop: bool,
+    #[case] requests_per_product: usize,
+    #[case] price_precision: u8,
+    #[case] size_precision: u8,
+) {
     let state = TestServerState::default();
     let addr = start_mock_server(state.clone()).await;
     let (mut client, mut rx, cache) = create_test_execution_client(addr);
     add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
 
-    client.start().unwrap();
+    if !stop {
+        client.start().unwrap();
+    }
+
     client.connect().await.unwrap();
-    client.disconnect().await.unwrap();
+
+    if stop {
+        wait_until_async(
+            || async { state.ws_subscriptions.lock().await.len() == 4 },
+            Duration::from_secs(5),
+        )
+        .await;
+        client.stop().unwrap();
+        assert!(!client.is_connected());
+    } else {
+        client.disconnect().await.unwrap();
+    }
+
+    let mut meta = load_json("http_meta_perp_sample.json");
+    meta["universe"][0]["szDecimals"] = json!(4);
+    *state.all_perp_metas_response.lock().await = Some(json!([meta]));
     *state.frame_after_user_events_ack.lock().await = Some(json!({
         "channel": "user",
         "data": {"fills": [user_fill("BTC", 101)]},
     }));
+
+    if stop {
+        client.start().unwrap();
+    }
+
     client.connect().await.unwrap();
 
     let fill = tokio::time::timeout(Duration::from_secs(5), async {
@@ -2536,7 +2602,7 @@ async fn test_exec_client_fetches_instruments_once_across_reconnect() {
         }
     })
     .await
-    .expect("reconnected WebSocket must resolve fills from its retained instruments");
+    .expect("reconnected WebSocket must resolve fills with the current instrument precision");
 
     client.disconnect().await.unwrap();
     let requests = state.info_requests.lock().await;
@@ -2547,14 +2613,14 @@ async fn test_exec_client_fetches_instruments_once_across_reconnect() {
     );
     assert_eq!(fill.venue_order_id, VenueOrderId::from("101"));
     assert_eq!(fill.last_px, Price::from("100.0"));
-    assert_eq!(fill.last_px.precision, 1);
+    assert_eq!(fill.last_px.precision, price_precision);
     assert_eq!(fill.last_qty, Quantity::from("0.10000"));
-    assert_eq!(fill.last_qty.precision, 5);
+    assert_eq!(fill.last_qty.precision, size_precision);
 
     for kind in ["allPerpMetas", "spotMeta", "outcomeMeta"] {
         assert_eq!(
             requests.iter().filter(|r| r["type"] == kind).count(),
-            1,
+            requests_per_product,
             "{kind}"
         );
     }
@@ -2673,7 +2739,7 @@ async fn test_scheduled_cancel_startup_request_timeout() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_scheduled_cancel_pauses_during_websocket_outage() {
+async fn test_scheduled_cancel_stays_armed_after_websocket_disconnect() {
     let state = TestServerState::default();
     let addr = start_mock_server(state.clone()).await;
     let (system_tx, mut system_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2709,26 +2775,18 @@ async fn test_scheduled_cancel_pauses_during_websocket_outage() {
     let SystemEvent::SocketState(disconnected) = disconnected;
     assert_eq!(disconnected.state, SocketState::Disconnected);
 
-    tokio::time::sleep(Duration::from_millis(5_200)).await;
-    assert_eq!(*state.exchange_request_count.lock().await, 1);
-    state.reject_ws_connections.store(false, Ordering::Relaxed);
-    wait_until_async(
-        || async { state.scheduled_cancel_requests.lock().await.len() >= 2 },
-        Duration::from_secs(20),
-    )
-    .await;
     client.disconnect().await.unwrap();
 
-    assert_eq!(state.ws_connections.load(Ordering::Relaxed), 2);
-    assert_eq!(state.scheduled_cancel_requests.lock().await.len(), 2);
-    assert_eq!(*state.exchange_request_count.lock().await, 2);
+    assert_eq!(state.ws_connections.load(Ordering::Relaxed), 1);
+    assert_eq!(state.scheduled_cancel_requests.lock().await.len(), 1);
+    assert_eq!(*state.exchange_request_count.lock().await, 1);
 }
 
 #[rstest]
 #[case::disconnect(false)]
 #[case::stop(true)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_scheduled_cancel_refresh_retry_and_shutdown(#[case] stop: bool) {
+async fn test_scheduled_cancel_arms_once_and_preserves_deadline_on_shutdown(#[case] stop: bool) {
     let state = TestServerState::default();
     let addr = start_mock_server(state.clone()).await;
     let mut config = create_test_exec_config(addr);
@@ -2744,12 +2802,6 @@ async fn test_scheduled_cancel_refresh_retry_and_shutdown(#[case] stop: bool) {
     let after = get_atomic_clock_realtime().get_time_ms();
     client.connect().await.unwrap();
     assert_eq!(*state.exchange_request_count.lock().await, 1);
-    state.fail_next_exchange.store(true, Ordering::Relaxed);
-    wait_until_async(
-        || async { state.scheduled_cancel_requests.lock().await.len() == 3 },
-        Duration::from_secs(13),
-    )
-    .await;
 
     if stop {
         client.stop().unwrap();
@@ -2757,31 +2809,19 @@ async fn test_scheduled_cancel_refresh_retry_and_shutdown(#[case] stop: bool) {
         client.disconnect().await.unwrap();
     }
 
-    tokio::time::sleep(Duration::from_millis(5_200)).await;
-
     let requests = state.scheduled_cancel_requests.lock().await.clone();
     assert!(!client.is_connected());
-    assert_eq!(requests.len(), 3);
-    assert_eq!(*state.exchange_request_count.lock().await, 3);
-    let first_deadline = requests[0]["action"]["time"].as_u64().unwrap();
-    assert!((before + 15_000..=after + 15_000).contains(&first_deadline));
-
-    for request in &requests {
-        let deadline = request["action"]["time"].as_u64().unwrap();
-        assert_eq!(
-            request["action"],
-            json!({"type": "scheduleCancel", "time": deadline})
-        );
-        assert_eq!(request["vaultAddress"], vault);
-    }
-
-    for pair in requests.windows(2) {
-        assert!(
-            pair[1]["action"]["time"].as_u64().unwrap()
-                > pair[0]["action"]["time"].as_u64().unwrap()
-        );
-        assert!(pair[1]["nonce"].as_u64().unwrap() > pair[0]["nonce"].as_u64().unwrap());
-    }
+    assert_eq!(requests.len(), 1);
+    assert_eq!(*state.exchange_request_count.lock().await, 1);
+    let request = &requests[0];
+    let deadline = request["action"]["time"].as_u64().unwrap();
+    assert!((before + 15_000..=after + 15_000).contains(&deadline));
+    assert_eq!(
+        request["action"],
+        json!({"type": "scheduleCancel", "time": deadline})
+    );
+    assert_eq!(request["vaultAddress"], vault);
+    assert!(request["nonce"].is_u64());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2790,6 +2830,8 @@ async fn test_scheduled_cancel_reconnect_rearms_once() {
     let addr = start_mock_server(state.clone()).await;
     let mut config = create_test_exec_config(addr);
     config.scheduled_cancel_timeout_secs = Some(15);
+    let vault = "0x1111111111111111111111111111111111111111";
+    config.vault_address = Some(vault.to_string());
     let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
     add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
 
@@ -2807,8 +2849,24 @@ async fn test_scheduled_cancel_reconnect_rearms_once() {
     client.disconnect().await.unwrap();
 
     assert_eq!(state.ws_connections.load(Ordering::Relaxed), 2);
-    assert_eq!(state.scheduled_cancel_requests.lock().await.len(), 3);
+    let requests = state.scheduled_cancel_requests.lock().await;
+    assert_eq!(requests.len(), 3);
     assert_eq!(*state.exchange_request_count.lock().await, 3);
+
+    for request in requests.iter() {
+        let deadline = request["action"]["time"].as_u64().unwrap();
+        assert_eq!(
+            request["action"],
+            json!({"type": "scheduleCancel", "time": deadline})
+        );
+        assert_eq!(request["vaultAddress"], vault);
+    }
+
+    assert!(
+        requests[2]["action"]["time"].as_u64().unwrap()
+            > requests[1]["action"]["time"].as_u64().unwrap()
+    );
+    assert!(requests[2]["nonce"].as_u64().unwrap() > requests[1]["nonce"].as_u64().unwrap());
 }
 
 #[rstest]

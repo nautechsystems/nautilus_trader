@@ -42,7 +42,7 @@ use crate::sink::{SocketState, SocketStateSink};
 ///
 /// Clients store the active, reconnecting, disconnecting, or closed state in an atomic flag so
 /// transport tasks can coordinate lifecycle transitions across threads.
-#[derive(Clone, Copy, Debug, Default, Display, Hash, PartialEq, Eq, AsRefStr, EnumString)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, AsRefStr, Display, EnumString)]
 #[repr(u8)]
 #[strum(serialize_all = "UPPERCASE")]
 pub enum ConnectionMode {
@@ -254,7 +254,7 @@ impl ConnectionMode {
 }
 
 /// Outcome of a controller-owned reconnect request.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReconnectRequestOutcome {
     /// The active transport entered reconnect mode.
     Accepted,
@@ -284,7 +284,7 @@ impl ReconnectRequestOutcome {
 /// it is in flight, at which point it unwinds and leaves the mode terminal. That is
 /// normal control flow rather than an error, so it needs to be distinguishable from
 /// a completed reconnection by the caller.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReconnectOutcome {
     /// A replacement connection was established and the mode is now `Active`.
     Reconnected,

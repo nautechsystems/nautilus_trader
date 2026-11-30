@@ -1308,15 +1308,26 @@ async fn test_data_client_connect_disconnect() {
 }
 
 #[rstest]
+#[case::healthy(false)]
+#[case::after_metadata_outage(true)]
 #[tokio::test]
-async fn test_data_client_emits_instruments_on_connect() {
+async fn test_data_client_emits_instruments_on_connect(#[case] initial_outage: bool) {
     let state = TestServerState::default();
-    let addr = start_mock_server(state).await;
+    let addr = start_mock_server(state.clone()).await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     set_data_event_sender(tx);
 
     let config = create_data_client_config(addr);
     let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+
+    if initial_outage {
+        *state.reject_info_requests.lock().await = true;
+        let error = client.connect().await.unwrap_err();
+        assert!(format!("{error:#}").contains("no usable metadata"));
+        assert!(!client.is_connected());
+        *state.reject_info_requests.lock().await = false;
+    }
+
     client.connect().await.unwrap();
 
     let mut instrument_count = 0;
@@ -1327,10 +1338,7 @@ async fn test_data_client_emits_instruments_on_connect() {
         }
     }
 
-    assert!(
-        instrument_count > 0,
-        "Expected instrument events on connect"
-    );
+    assert_eq!(instrument_count, 7);
 
     client.disconnect().await.unwrap();
 }

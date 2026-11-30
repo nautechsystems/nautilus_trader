@@ -29,7 +29,7 @@ pub const OHLCV_LIMIT_MAX: u32 = 100_000;
 pub(crate) const HOUR_SECONDS: i64 = 3600;
 
 /// Full listings use an opaque cursor, not a page number.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -64,7 +64,7 @@ impl ListingsQuery {
 }
 
 /// Active IDs use a one-based page number.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -100,7 +100,7 @@ impl ActiveQuery {
 }
 
 /// Per-list record limit for latest activity.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -131,7 +131,7 @@ impl ActivityQuery {
 /// guarantee is inferred from the provider's response.
 /// Trade, quote, and book history reject bounded selectors within one UTC hour. Use covering
 /// UTC-hour bounds and filter the raw records locally. Date and start-only selectors are accepted.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -207,7 +207,7 @@ impl HistoryQuery {
 /// The provider describes these bars as trade-generated. `period` accepts `1SEC`, `1MIN`,
 /// or `1HRS`. The history limit is in `[1, 10000]`.
 /// This query selects the activity flat-file source, independently of DB-backed OHLCV.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -250,7 +250,7 @@ impl FlatFileOhlcvQuery {
 ///
 /// Exchange-wide history requires both time bounds, at most 24 hours apart, and a limit
 /// in `[1, 10000]`. Per-market operations accept limits in `[1, 100000]`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -319,7 +319,7 @@ impl OhlcvQuery {
 }
 
 /// Bounds on a complete discovery traversal; exceeding either returns an error.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(

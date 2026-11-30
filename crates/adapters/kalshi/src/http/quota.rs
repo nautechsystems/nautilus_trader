@@ -176,7 +176,7 @@ pub(super) struct Charge {
     pub items: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Bucket {
     Read,
     Balance,

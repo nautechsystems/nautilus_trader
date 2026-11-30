@@ -208,14 +208,14 @@ pub struct RustTestHashMapCustomData {
 }
 
 /// Plain Serde enum stored inside custom data as a field.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum RustTestSerdeFieldKind {
     Alpha,
     Beta { count: u64 },
 }
 
 /// Plain Serde payload stored inside custom data without its own timestamps.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RustTestSerdeFieldPayload {
     pub kind: RustTestSerdeFieldKind,
     pub label: String,

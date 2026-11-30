@@ -22,15 +22,15 @@ use serde::{Deserialize, Serialize};
 use ustr::Ustr;
 
 /// Marker for subscription patterns. Allows wildcards (`*`, `?`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Pattern;
 
 /// Marker for publish topics. No wildcards allowed.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Topic;
 
 /// Marker for direct message endpoints. No wildcards allowed.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Endpoint;
 
 /// A message bus string type parameterized by marker type.
@@ -38,7 +38,7 @@ pub struct Endpoint;
 /// - `MStr<Pattern>` - for subscriptions, allows wildcards (`*`, `?`)
 /// - `MStr<Topic>` - for publishing, no wildcards
 /// - `MStr<Endpoint>` - for direct messages, no wildcards
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct MStr<T> {
     value: Ustr,

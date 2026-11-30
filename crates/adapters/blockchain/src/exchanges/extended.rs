@@ -32,7 +32,7 @@ use crate::{
 };
 
 /// Extended DEX wrapper that adds provider-specific event parsing capabilities to the domain `Dex` model.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct DexExtended {
     /// The core domain Dex object being extended.
     pub dex: SharedDex,

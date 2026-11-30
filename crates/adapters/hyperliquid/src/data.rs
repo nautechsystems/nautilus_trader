@@ -2001,12 +2001,6 @@ async fn refresh_instruments(
         .await
         .context("failed to fetch Hyperliquid instruments")?;
 
-    // The standard perp fallback can supply definitions without full product coverage
-    anyhow::ensure!(
-        !snapshot.instruments.is_empty() || !snapshot.loaded.is_empty(),
-        "failed to fetch Hyperliquid instruments: no usable metadata"
-    );
-
     // emit statuses after definitions, so a subscriber never sees a status for an
     // instrument it has not received
     let refresh = reconcile_instruments(
@@ -2108,7 +2102,7 @@ fn added_symbols(
         .collect()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum MarketDataChannel {
     Deltas,
     Depth,
@@ -2127,7 +2121,7 @@ impl MarketDataChannel {
 
 type MarketDataStreamKey = (MarketDataChannel, InstrumentId);
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct MarketDataStreamHealth {
     last_receive_at: Instant,
     last_venue_ts_event: Option<UnixNanos>,
@@ -2184,7 +2178,7 @@ impl MarketDataStreamHealth {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct StreamRecoveryConfig {
     cooldown: Duration,
     max_targeted_resubscribes: u32,
@@ -2353,7 +2347,7 @@ impl MarketDataStreamHealthMonitor {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StaleStreamAction {
     Warn,
     Recover,
@@ -2372,7 +2366,7 @@ impl StaleStreamAction {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct MarketDataStaleEvent {
     channel: MarketDataChannel,
     instrument_id: InstrumentId,

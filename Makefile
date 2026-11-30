@@ -151,7 +151,10 @@ PY_STUB_INPUT_LIST_COMMAND = { \
 	find patches/pyo3-stub-gen -type f; \
 	find python/nautilus_trader -type f \( -name '*.py' -o -name '*.pyi' \); \
 }
+# Collect stub prerequisites only when Make can reach the stamp
+ifneq ($(filter $(abspath py-stubs $(PY_STUB_STAMP)),$(abspath $(MAKECMDGOALS))),)
 PY_STUB_INPUTS := $(shell $(PY_STUB_INPUT_LIST_COMMAND))
+endif
 
 # Select the appropriate flag for `cargo nextest` depending on FAIL_FAST.
 ifeq ($(FAIL_FAST),true)
@@ -303,6 +306,8 @@ CYAN   := \033[0;36m
 GRAY   := \033[0;37m
 RESET  := \033[0m
 
+checking = @printf "$(BLUE)> Checking %s ...$(RESET)\n" "$(1)"
+
 .DEFAULT_GOAL := help
 
 # Requires GNU Make across all platforms (Windows users should install it via MSYS2 or WSL).
@@ -331,7 +336,7 @@ sync sync-python-dev sync-python-docs:
 		printf "$(RED)ERROR: uv not found, $(UV_REQUIRED_SPEC) required; run \`make install-uv\` to install $(UV_VERSION).$(RESET)\n"; \
 		exit 1; \
 	fi
-	$(info $(M) Syncing Python dependencies...)
+	$(call checking,Python dependencies)
 	$Q cd python && VIRTUAL_ENV= uv sync --locked $(PYTHON_SYNC_GROUPS) --no-install-project $(UV_SYNC_FLAGS)
 
 .PHONY: install
@@ -361,7 +366,7 @@ build: check-cargo-cooldown check-package-version $(PYTHON_BUILD_SYNC)  #-- Buil
 
 .PHONY: build-debug
 build-debug: check-cargo-cooldown check-package-version $(PYTHON_BUILD_SYNC)  #-- Build and install the package in debug mode
-	$(info $(M) Building the Python extension in debug mode...)
+	$(call checking,Python debug build)
 	$Q cd python && VIRTUAL_ENV= CARGO_TARGET_DIR="$(TARGET_DIR)" uv run --no-sync maturin develop --profile $(CARGO_CI_PROFILE) --locked
 
 .PHONY: build-wheel
@@ -387,7 +392,7 @@ $(PY_STUB_INPUT_LIST): py-stub-input-list-force
 	fi
 
 $(PY_STUB_STAMP): $(PY_STUB_INPUTS) $(PY_STUB_INPUT_LIST) | check-cargo-cooldown $(PYTHON_BUILD_SYNC)
-	$(info $(M) Generating Python type stubs...)
+	$(call checking,Python stub generation)
 	$Q mkdir -p "$(dir $(PY_STUB_STAMP))"
 	$Q cd python && VIRTUAL_ENV= NAUTILUS_STUB_PROFILE=$(CARGO_CI_PROFILE) \
 		CARGO_TARGET_DIR="$(TARGET_DIR)" uv run --no-sync python generate_stubs.py
@@ -402,6 +407,7 @@ check-package-version:
 
 .PHONY: check-generated-drift
 check-generated-drift:  #-- Check generated stubs and docstrings are committed
+	$(call checking,generated stubs and docstrings)
 	$Q bash scripts/ci/check-generated-drift.bash
 
 #== Clean
@@ -466,8 +472,11 @@ distclean: clean  #-- Nuclear clean - remove all untracked files (requires FORCE
 
 .PHONY: format
 format:  #-- Format Rust (with nightly) and Python code
+	$(call checking,Rust formatting)
 	cargo +nightly fmt
+	$(call checking,Python formatting)
 	VIRTUAL_ENV= uv run --project python --no-sync ruff format . --config python/pyproject.toml --force-exclude
+	$(call checking,Python statement formatting)
 	VIRTUAL_ENV= uv run --project python --no-sync python scripts/format-python.py --fix .
 
 .PHONY: pre-commit
@@ -493,14 +502,15 @@ check-code-standard-precision: check-cargo-cooldown  #-- Run clippy on lib/test 
 .PHONY: check-code-sim
 check-code-sim: export RUSTFLAGS := $(SIM_RUSTFLAGS) $(RUSTFLAGS)
 check-code-sim: check-cargo-cooldown  #-- Run clippy on DST simulation lib/test targets
-	$(info $(M) Running DST simulation code quality checks...)
+	$(call checking,Rust DST lints)
 	@cargo clippy --locked $(SIM_PACKAGES) --lib --tests --features simulation --profile nextest -- -D warnings
+	$(call checking,Rust adapter DST lints)
 	@cargo clippy --locked $(SIM_ADAPTER_PACKAGES) --lib --tests --no-default-features --features simulation --profile nextest -- -D warnings
 	@printf "$(GREEN)DST simulation checks passed$(RESET)\n"
 
 .PHONY: check-all-targets
 check-all-targets: check-cargo-cooldown  #-- Run clippy on all targets including bins and examples (nightly)
-	$(info $(M) Running full clippy on all targets...)
+	$(call checking,Rust lints on all targets ($(or $(filter-out host-tuple,$(CARGO_BUILD_TARGET)),host)))
 	@cargo clippy --locked --workspace --all-targets --features "$(CARGO_FEATURES),examples" --profile nextest -- -D warnings
 	@printf "$(GREEN)All-targets check passed$(RESET)\n"
 
@@ -546,7 +556,7 @@ endef
 .PHONY: pre-flight
 pre-flight: export CARGO_TARGET_DIR=$(TARGET_DIR)
 pre-flight:  #-- Run pre-flight checks (format, tests, build, generated drift, and audit)
-	$(info $(M) Running pre-flight checks...)
+	$(call checking,pre-flight readiness)
 	@if ! git diff --quiet; then \
 		printf "$(RED)ERROR: You have unstaged changes$(RESET)\n"; \
 		printf "$(YELLOW)Stage your changes first:$(RESET) git add .\n"; \
@@ -563,7 +573,6 @@ pre-flight-steps:
 		&& $(MAKE) --no-print-directory format \
 		&& $(MAKE) --no-print-directory check-jiff-features \
 		&& $(MAKE) --no-print-directory test-scripts-quiet \
-		&& $(MAKE) --no-print-directory check-cargo-cooldown \
 		&& $(MAKE) --no-print-directory check-all-targets \
 			CARGO_BUILD_TARGET=host-tuple EXTRA_FEATURES="hypersync,nautilus-common/sbe" \
 		&& $(MAKE) --no-print-directory ruff \
@@ -583,6 +592,7 @@ pre-flight-steps:
 
 .PHONY: ruff
 ruff:  #-- Run ruff linter with automatic fixes
+	$(call checking,Python lints)
 	VIRTUAL_ENV= uv run --project python --no-sync ruff check . --config python/pyproject.toml --fix --force-exclude
 
 .PHONY: clippy
@@ -617,6 +627,7 @@ clippy-pedantic-crate-%: check-cargo-cooldown check-clippy-allowances  #-- Audit
 
 .PHONY: check-clippy-allowances
 check-clippy-allowances:  #-- Check generated workspace allowances after source pedantic opt-ins
+	$(call checking,generated Clippy allowances)
 	python3 -B scripts/update-clippy-allowances.py --check
 
 check-code check-code-standard-precision check-code-sim check-all-targets \
@@ -694,7 +705,7 @@ check-security-tools:  #-- Verify supply-chain tools match the shared catalog
 
 .PHONY: security-audit
 security-audit:  #-- Run comprehensive security audit (cargo-audit, cargo-deny, cargo-vet, pip-audit, osv-scanner)
-	$(info $(M) Running security audit...)
+	$(call checking,dependency security)
 	VIRTUAL_ENV= uv run --project python --no-sync --no-build -- python scripts/security-audit.py run
 
 .PHONY: cargo-deny
@@ -806,6 +817,7 @@ cargo-build: check-cargo-cooldown  #-- Build Rust crates in release mode
 
 .PHONY: check-cargo-cooldown
 check-cargo-cooldown:  #-- Check all resolved registry versions before Rust compilation
+	$(call checking,Cargo dependency cooldown)
 	$Q bash scripts/check-cargo-cooldown.sh --all --cache "$(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),$(TARGET_DIR))/.cargo-cooldown.json"
 
 .PHONY: cargo-update
@@ -939,7 +951,7 @@ check-github-action-pins:  #-- Check GitHub Action pins
 
 .PHONY: check-jiff-features
 check-jiff-features:  #-- Check jiff features
-	$(info $(M) Checking jiff features...)
+	$(call checking,Jiff dependency features)
 	$Q bash .pre-commit-hooks/check_jiff_features.sh
 
 .PHONY: check-dependency-features
@@ -947,74 +959,78 @@ check-dependency-features:  #-- Check dependency feature policy
 	$(info $(M) Checking dependency features...)
 	$Q python3 -B .pre-commit-hooks/check_dependency_features.py
 
+# The quiet runner preserves stdout on descriptor 9 for progress dots
+run_script_test = $Q $(1) $(if $(filter 1,$(SCRIPT_TEST_PROGRESS)),&& printf '.' >&9)
+
 .PHONY: test-scripts
 test-scripts: export CI = true
 test-scripts:  #-- Run repository script tests
 	$(info $(M) Running script tests...)
-	$Q bash .pre-commit-hooks/test_cargo_machete.sh
-	$Q bash .pre-commit-hooks/test_check_cargo_conventions.sh
-	$Q bash .pre-commit-hooks/test_check_comparison_locale.bash
-	$Q bash .pre-commit-hooks/test_check_copyright_year.bash
-	$Q python3 -B .pre-commit-hooks/test_check_dependency_features.py
-	$Q bash .pre-commit-hooks/test_check_docs_conventions.sh
-	$Q bash .pre-commit-hooks/test_check_dst_conventions.sh
-	$Q bash .pre-commit-hooks/test_check_formatting_py.sh
-	$Q bash .pre-commit-hooks/test_check_formatting_rs.sh
-	$Q bash .pre-commit-hooks/test_check_jiff_features.sh
-	$Q bash .pre-commit-hooks/test_check_logging_conventions.sh
-	$Q bash .pre-commit-hooks/test_check_nautilus_conventions.bash
-	$Q bash .pre-commit-hooks/test_check_pyo3_conventions.sh
-	$Q bash .pre-commit-hooks/test_check_typos.sh
-	$Q bash .pre-commit-hooks/test_check_unicode_typography.sh
-	$Q bash .pre-commit-hooks/test_check_ustr_conventions.sh
-	$Q bash scripts/ci/test-build-artifact-reuse.bash
-	$Q bash scripts/test-native-path.bash
-	$Q bash scripts/test-adapter-env.bash
-	$Q bash scripts/ci/test-wheel-isolation.bash
-	$Q bash scripts/ci/test-python-isolation-setup.bash
-	$Q bash scripts/ci/test-check-docker-toolchain-pins.bash
-	$Q bash scripts/ci/test-check-miri-toolchain.bash
-	$Q bash scripts/ci/test-check-nightly-merge-status.bash
-	$Q bash scripts/ci/test-check-python-result.bash
-	$Q bash scripts/ci/test-check-workspace-test-coverage.bash
-	$Q bash scripts/ci/test-configure-r2-aws.bash
-	$Q bash scripts/ci/test-docker-workflow-scripts.bash
-	$Q bash scripts/ci/test-download-artifact-wheel.bash
-	$Q bash scripts/ci/test-nightly-merge-workflow.bash
-	$Q bash scripts/ci/test-package-cli-artifact.bash
-	$Q bash scripts/ci/test-plan.bash
-	$Q bash scripts/ci/test-publish-cargo-crates-check.bash
-	$Q bash scripts/ci/test-publish-cli-r2-upload-installer.bash
-	$Q bash scripts/ci/test-publish-wheels.bash
-	$Q bash scripts/ci/test-release-github-assets.bash
-	$Q python3 -B scripts/ci/test_recover_release.py
-	$Q bash scripts/ci/test-release-verification-retry.bash
-	$Q bash scripts/ci/test-select-attestation-bundle.bash
-	$Q bash scripts/ci/test-tool-version-scripts.bash
-	$Q bash scripts/ci/test-validate-wheel-upload.bash
-	$Q bash scripts/ci/test-verify-published-registries-crates.bash
-	$Q bash scripts/test-check-cargo-cooldown.bash
-	$Q bash scripts/test-cargo-ci-benches.bash
-	$Q bash scripts/test-clippy-strict-audit.bash
-	$Q python3 -B scripts/test-security-audit.py
-	$Q python3 -B scripts/ci/test_clippy_allowances.py
-	$Q bash scripts/test-update-cargo-dependencies.bash
-	$Q python3 -B scripts/ci/test_check_commit_message.py
-	$Q python3 -B scripts/ci/test_check_test_network.py
-	$Q python3 -B scripts/ci/check_test_network.py
+	$(call run_script_test,bash .pre-commit-hooks/test_cargo_machete.sh)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_cargo_conventions.sh)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_comparison_locale.bash)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_copyright_year.bash)
+	$(call run_script_test,python3 -B .pre-commit-hooks/test_check_dependency_features.py)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_docs_conventions.sh)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_dst_conventions.sh)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_formatting_py.sh)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_formatting_rs.sh)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_jiff_features.sh)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_logging_conventions.sh)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_nautilus_conventions.bash)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_pyo3_conventions.sh)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_typos.sh)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_unicode_typography.sh)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_ustr_conventions.sh)
+	$(call run_script_test,bash scripts/ci/test-build-artifact-reuse.bash)
+	$(call run_script_test,bash scripts/test-native-path.bash)
+	$(call run_script_test,bash scripts/test-adapter-env.bash)
+	$(call run_script_test,bash scripts/ci/test-wheel-isolation.bash)
+	$(call run_script_test,bash scripts/ci/test-python-isolation-setup.bash)
+	$(call run_script_test,bash scripts/ci/test-check-docker-toolchain-pins.bash)
+	$(call run_script_test,bash scripts/ci/test-check-miri-toolchain.bash)
+	$(call run_script_test,bash scripts/ci/test-check-nightly-merge-status.bash)
+	$(call run_script_test,bash scripts/ci/test-check-python-result.bash)
+	$(call run_script_test,bash scripts/ci/test-check-workspace-test-coverage.bash)
+	$(call run_script_test,bash scripts/ci/test-configure-r2-aws.bash)
+	$(call run_script_test,bash scripts/ci/test-docker-workflow-scripts.bash)
+	$(call run_script_test,bash scripts/ci/test-download-artifact-wheel.bash)
+	$(call run_script_test,bash scripts/ci/test-nightly-merge-workflow.bash)
+	$(call run_script_test,bash scripts/ci/test-package-cli-artifact.bash)
+	$(call run_script_test,bash scripts/ci/test-plan.bash)
+	$(call run_script_test,bash scripts/ci/test-publish-cargo-crates-check.bash)
+	$(call run_script_test,bash scripts/ci/test-publish-cli-r2-upload-installer.bash)
+	$(call run_script_test,bash scripts/ci/test-publish-wheels.bash)
+	$(call run_script_test,bash scripts/ci/test-release-github-assets.bash)
+	$(call run_script_test,python3 -B scripts/ci/test_recover_release.py)
+	$(call run_script_test,bash scripts/ci/test-release-verification-retry.bash)
+	$(call run_script_test,bash scripts/ci/test-select-attestation-bundle.bash)
+	$(call run_script_test,bash scripts/ci/test-tool-version-scripts.bash)
+	$(call run_script_test,bash scripts/ci/test-validate-wheel-upload.bash)
+	$(call run_script_test,bash scripts/ci/test-verify-published-registries-crates.bash)
+	$(call run_script_test,bash scripts/test-check-cargo-cooldown.bash)
+	$(call run_script_test,bash scripts/test-cargo-ci-benches.bash)
+	$(call run_script_test,bash scripts/test-clippy-strict-audit.bash)
+	$(call run_script_test,python3 -B scripts/test-security-audit.py)
+	$(call run_script_test,python3 -B scripts/ci/test_clippy_allowances.py)
+	$(call run_script_test,bash scripts/test-update-cargo-dependencies.bash)
+	$(call run_script_test,python3 -B scripts/ci/test_check_commit_message.py)
+	$(call run_script_test,python3 -B scripts/ci/test_check_test_network.py)
+	$(call run_script_test,python3 -B scripts/ci/check_test_network.py)
 	@printf "$(GREEN)Script tests passed$(RESET)\n"
 
 .PHONY: test-scripts-quiet
 test-scripts-quiet:
-	@test_scripts_log="$$(mktemp "$${TMPDIR:-/tmp}/nautilus-script-tests.XXXXXX")"; \
+	$(call checking,repository scripts)
+	@test_scripts_log="$$(mktemp "$${TMPDIR:-/tmp}/nautilus-script-tests.XXXXXX")" || exit $$?; \
 	trap 'rm -f "$$test_scripts_log"' EXIT; \
-	if $(MAKE) --no-print-directory test-scripts > "$$test_scripts_log" 2>&1; then \
-		:; \
-	else \
-		status=$$?; \
+	status=0; \
+	$(MAKE) --no-print-directory test-scripts SCRIPT_TEST_PROGRESS=1 9>&1 > "$$test_scripts_log" 2>&1 || status=$$?; \
+	printf '\n'; \
+	if [ "$$status" -ne 0 ]; then \
 		cat "$$test_scripts_log" >&2; \
-		exit $$status; \
-	fi
+	fi; \
+	exit "$$status"
 
 #== Rust Testing
 
@@ -1022,23 +1038,18 @@ test-scripts-quiet:
 cargo-test: export RUST_BACKTRACE=1
 cargo-test: check-cargo-cooldown check-nextest-installed
 cargo-test:  #-- Run all Rust tests (use EXTRA_FEATURES="feature1 feature2" or HYPERSYNC=true)
-ifeq ($(NEXTEST_VERBOSE),true)
-	$(info $(M) Running Rust tests with verbose output...)
+	$(call checking,Rust workspace tests)
 	$(TEST_ENV) cargo nextest run --locked --workspace --lib --tests --features "$(CARGO_FEATURES)" $(FAIL_FAST_FLAG) --profile $(NEXTEST_PROFILE) --cargo-profile $(CARGO_CI_PROFILE) $(NEXTEST_OUTPUT_ARGS)
-else
-	$(info $(M) Running Rust tests (showing summary and failures only)...)
-	$(TEST_ENV) cargo nextest run --locked --workspace --lib --tests --features "$(CARGO_FEATURES)" $(FAIL_FAST_FLAG) --profile $(NEXTEST_PROFILE) --cargo-profile $(CARGO_CI_PROFILE) $(NEXTEST_OUTPUT_ARGS)
-endif
 
 .PHONY: cargo-test-extras
-cargo-test-extras: check-cargo-cooldown  #-- Run all Rust tests with HyperSync and SBE support (convenience shortcut)
+cargo-test-extras:  #-- Run all Rust tests with HyperSync and SBE support (convenience shortcut)
 	$(MAKE) cargo-test EXTRA_FEATURES="hypersync,nautilus-common/sbe"
 
 .PHONY: cargo-test-postgres-ci
 cargo-test-postgres-ci: export RUST_BACKTRACE=1
 cargo-test-postgres-ci: check-cargo-cooldown check-nextest-installed
 cargo-test-postgres-ci:  #-- Run focused PostgreSQL tests with the CI bootstrap role split
-	$(info $(M) Running PostgreSQL bootstrap tests...)
+	$(call checking,PostgreSQL bootstrap tests)
 	NEXTEST_PROFILE="$(NEXTEST_PROFILE)" \
 	NEXTEST_VERBOSE="$(NEXTEST_VERBOSE)" \
 	CARGO_CI_PROFILE="$(CARGO_CI_PROFILE)" \
@@ -1143,11 +1154,11 @@ cargo-test-sim: export RUST_BACKTRACE=1
 cargo-test-sim: export RUSTFLAGS := $(SIM_RUSTFLAGS) $(RUSTFLAGS)
 cargo-test-sim: check-cargo-cooldown check-nextest-installed
 cargo-test-sim:  #-- Run DST simulation smoke tests (cfg madsim + simulation feature)
-	$(info $(M) Running in-scope DST tests under simulation...)
+	$(call checking,Rust DST tests)
 	$(TEST_ENV) cargo nextest run --locked $(SIM_PACKAGES) --lib --tests --features simulation -E '$(SIM_FILTERSET)' $(FAIL_FAST_FLAG) --profile $(NEXTEST_PROFILE) --cargo-profile $(CARGO_CI_PROFILE) $(NEXTEST_OUTPUT_ARGS)
-	$(info $(M) Running adapter DST integration tests under simulation...)
+	$(call checking,Rust adapter DST integration tests)
 	$(TEST_ENV) cargo nextest run --locked $(SIM_ADAPTER_PACKAGES) --lib --test integration --no-default-features --features simulation -E '$(SIM_ADAPTER_FILTERSET)' $(FAIL_FAST_FLAG) --profile $(NEXTEST_PROFILE) --cargo-profile $(CARGO_CI_PROFILE) $(NEXTEST_OUTPUT_ARGS)
-	$(info $(M) Running precision-sensitive DST tests under simulation + high-precision...)
+	$(call checking,Rust high-precision DST tests)
 	$(TEST_ENV) cargo nextest run --locked $(SIM_HIGH_PRECISION_PACKAGES) --lib --tests --features "simulation,high-precision" $(FAIL_FAST_FLAG) --profile $(NEXTEST_PROFILE) --cargo-profile $(CARGO_CI_PROFILE) $(NEXTEST_OUTPUT_ARGS)
 
 .PHONY: cargo-test-core-debug
@@ -1495,17 +1506,19 @@ pytest-collect-fast:  #-- Collect Python tests against the existing extension
 
 .PHONY: pytest
 pytest: build-debug  #-- Run Python tests
-	$(info $(M) Running Python tests...)
+	$(call checking,Python tests)
 	$Q cd python && $(PYTHON_TEST_ENV) VIRTUAL_ENV= $(TEST_ENV) uv run --no-sync pytest -qq -rfE -n logical tests/ --ignore=tests/unit/test_live_node.py
+	$(call checking,Python live node tests)
 	$Q cd python && $(PYTHON_TEST_ENV) VIRTUAL_ENV= $(TEST_ENV) uv run --no-sync pytest -qq -rfE tests/unit/test_live_node.py
 
 .PHONY: pytest-isolated
 pytest-isolated: sync  #-- Check the existing Python build outside the source checkout
-	$Q $(TEST_ENV) bash scripts/test-python-isolation.bash
+	$(call checking,Python package isolation)
+	$Q CHECKING_COLOR="$(BLUE)" CHECKING_RESET="$(RESET)" $(TEST_ENV) bash scripts/test-python-isolation.bash
 
 .PHONY: pytest-doctest
 pytest-doctest: build-debug  #-- Run supported Python doctests
-	$(info $(M) Running supported Python doctests...)
+	$(call checking,Python doctests)
 	$Q $(TEST_ENV) bash scripts/ci/test-python-doctests.bash "$(CURDIR)/python"
 
 .PHONY: pytest-memray
@@ -1515,7 +1528,7 @@ pytest-memray: build-debug  #-- Run Python memory leak tests with Memray
 
 .PHONY: ty
 ty: build-debug  #-- Type-check Python examples
-	$(info $(M) Type-checking Python examples...)
+	$(call checking,Python example types)
 	$Q bash scripts/ci/check-python-types.bash python examples
 
 #== CLI Tools

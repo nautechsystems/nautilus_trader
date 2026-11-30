@@ -117,7 +117,7 @@ pub(crate) fn data_to_arrow_batches(
 }
 
 #[cfg(feature = "python")]
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct BatchIdentity {
     identifier: String,
     price_precision: Option<u8>,

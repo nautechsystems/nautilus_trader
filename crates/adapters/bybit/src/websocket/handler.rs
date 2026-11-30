@@ -19,7 +19,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -134,10 +134,11 @@ pub enum HandlerCommand {
 }
 
 pub(super) struct BybitWsFeedHandler {
-    signal: Arc<AtomicBool>,
+    cancellation_token: CancellationToken,
     inner: Option<WebSocketClient>,
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
     raw_rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
+    out_tx: tokio::sync::mpsc::UnboundedSender<BybitWsMessage>,
     auth_tracker: AuthTracker,
     auth_timeout: Duration,
     auth_deadline: Option<tokio::time::Instant>,
@@ -156,9 +157,10 @@ impl BybitWsFeedHandler {
         reason = "handler owns the channels and shared session state"
     )]
     pub(super) fn new(
-        signal: Arc<AtomicBool>,
+        cancellation_token: CancellationToken,
         cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
         raw_rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
+        out_tx: tokio::sync::mpsc::UnboundedSender<BybitWsMessage>,
         auth_tracker: AuthTracker,
         auth_timeout: Duration,
         subscriptions: SubscriptionState,
@@ -166,10 +168,11 @@ impl BybitWsFeedHandler {
         recv_window_ms: Arc<AtomicU64>,
     ) -> Self {
         Self {
-            signal,
+            cancellation_token,
             inner: None,
             cmd_rx,
             raw_rx,
+            out_tx,
             auth_tracker,
             auth_timeout,
             auth_deadline: None,
@@ -183,7 +186,7 @@ impl BybitWsFeedHandler {
     }
 
     pub(super) fn is_stopped(&self) -> bool {
-        self.signal.load(Ordering::Relaxed)
+        self.cancellation_token.is_cancelled()
     }
 
     /// Sends a WebSocket message with retry logic.
@@ -280,10 +283,13 @@ impl BybitWsFeedHandler {
         })?;
         let (endpoint, _) = order_operation(command.op);
 
-        self.rate_limiter
-            .acquire_ws_order(endpoint, command.category, command.weight)
-            .await
-            .map_err(|e| OrderSendFailure::NotSent(BybitWsError::ClientError(e)))?;
+        tokio::select! {
+            biased;
+            () = self.cancellation_token.cancelled() => return Ok(false),
+            result = self.rate_limiter.acquire_ws_order(endpoint, command.category, command.weight) => {
+                result.map_err(|e| OrderSendFailure::NotSent(BybitWsError::ClientError(e)))?;
+            }
+        }
 
         if !self.auth_tracker.is_authenticated() {
             return Ok(false);
@@ -305,20 +311,45 @@ impl BybitWsFeedHandler {
         };
         let payload = serde_json::to_string(&request)
             .map_err(|e| OrderSendFailure::NotSent(BybitWsError::Json(e.to_string())))?;
-        self.pending_rates.insert(
-            command.req_id.clone(),
+
+        self.write_order(
+            &command.req_id,
             PendingRate {
                 endpoint,
                 category: command.category,
             },
-        );
+            client.send_text_on_connection(payload, None, connection_epoch),
+        )
+        .await
+    }
 
-        match client
-            .send_text_on_connection(payload, None, connection_epoch)
-            .await
-        {
+    async fn write_order(
+        &self,
+        req_id: &str,
+        rate: PendingRate,
+        write: impl Future<Output = Result<(), SendError>>,
+    ) -> Result<bool, OrderSendFailure> {
+        let result = tokio::select! {
+            biased;
+            () = self.cancellation_token.cancelled() => {
+                if self.pending_rates.contains_key(req_id) {
+                    return Err(OrderSendFailure::Ambiguous(BybitWsError::ClientError(
+                        "WebSocket handler stopped during write".to_string(),
+                    )));
+                }
+                return Err(OrderSendFailure::NotSent(BybitWsError::ClientError(
+                    "WebSocket handler stopped before write".to_string(),
+                )));
+            }
+            result = async {
+                self.pending_rates.insert(req_id.to_string(), rate);
+                write.await
+            } => result,
+        };
+
+        match result {
             Ok(()) => Ok(true),
-            Err(e) => self.classify_order_send_error(&command.req_id, e),
+            Err(e) => self.classify_order_send_error(req_id, e),
         }
     }
 
@@ -354,19 +385,29 @@ impl BybitWsFeedHandler {
 
     pub(super) async fn next(&mut self) -> Option<BybitWsMessage> {
         loop {
-            if self.auth_tracker.is_authenticated()
-                && let Some(command) = self.pending_orders.pop_front()
+            if !self.is_stopped()
+                && self.auth_tracker.is_authenticated()
+                && let Some(command) = self.pending_orders.front()
             {
-                let req_id = command.req_id.clone();
-                match self.send_order(&command).await {
-                    Ok(true) => {}
-                    Ok(false) => self.pending_orders.push_front(command),
+                let message = match self.send_order(command).await {
+                    Ok(true) => None,
+                    Ok(false) => continue,
                     Err(OrderSendFailure::NotSent(error)) => {
-                        return Some(order_not_sent_message(&command, &error));
+                        Some(order_not_sent_message(command, &error))
                     }
                     Err(OrderSendFailure::Ambiguous(error)) => {
-                        log::warn!("Ambiguous order send failure: req_id={req_id}, error={error}");
+                        log::warn!(
+                            "Ambiguous order send failure: req_id={}, error={error}",
+                            command.req_id
+                        );
+                        None
                     }
+                };
+
+                self.pending_orders.pop_front();
+
+                if message.is_some() {
+                    return message;
                 }
                 continue;
             }
@@ -431,19 +472,7 @@ impl BybitWsFeedHandler {
                             let _ = completion.send(result);
                         }
                         HandlerCommand::SendOrder { command } => {
-                            let req_id = command.req_id.clone();
-                            match self.send_order(&command).await {
-                                Ok(true) => {}
-                                Ok(false) => self.pending_orders.push_back(command),
-                                Err(OrderSendFailure::NotSent(error)) => {
-                                    return Some(order_not_sent_message(&command, &error));
-                                }
-                                Err(OrderSendFailure::Ambiguous(error)) => {
-                                    log::warn!(
-                                        "Ambiguous order send failure: req_id={req_id}, error={error}"
-                                    );
-                                }
-                            }
+                            self.pending_orders.push_back(command);
                         }
                         HandlerCommand::SendOrders { commands } => {
                             self.pending_orders.extend(commands);
@@ -464,7 +493,7 @@ impl BybitWsFeedHandler {
                 }
 
                 () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
-                    if self.signal.load(Ordering::Relaxed) {
+                    if self.is_stopped() {
                         log::debug!("Stop signal received during idle period");
                         return None;
                     }
@@ -495,7 +524,7 @@ impl BybitWsFeedHandler {
                         None => continue,
                     };
 
-                    if self.signal.load(Ordering::Relaxed) {
+                    if self.is_stopped() {
                         log::debug!("Stop signal received");
                         return None;
                     }
@@ -768,6 +797,29 @@ impl BybitWsFeedHandler {
                 None
             }
             _ => None,
+        }
+    }
+}
+
+impl Drop for BybitWsFeedHandler {
+    fn drop(&mut self) {
+        self.cmd_rx.close();
+
+        while let Ok(command) = self.cmd_rx.try_recv() {
+            match command {
+                HandlerCommand::SendOrder { command } => self.pending_orders.push_back(command),
+                HandlerCommand::SendOrders { commands } => self.pending_orders.extend(commands),
+                _ => {}
+            }
+        }
+
+        let error = BybitWsError::ClientError("WebSocket handler stopped before write".to_string());
+
+        for command in &self.pending_orders {
+            // Cancellation during the transport write leaves the result ambiguous.
+            if !self.pending_rates.contains_key(&command.req_id) {
+                let _ = self.out_tx.send(order_not_sent_message(command, &error));
+            }
         }
     }
 }
@@ -1143,16 +1195,17 @@ mod tests {
     };
 
     fn create_test_handler() -> BybitWsFeedHandler {
-        let signal = Arc::new(AtomicBool::new(false));
+        let cancellation_token = CancellationToken::new();
         let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (_raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
         let auth_tracker = AuthTracker::new();
         let subscriptions = SubscriptionState::new(BYBIT_WS_TOPIC_DELIMITER);
 
         BybitWsFeedHandler::new(
-            signal,
+            cancellation_token,
             cmd_rx,
             raw_rx,
+            tokio::sync::mpsc::unbounded_channel().0,
             auth_tracker,
             Duration::from_secs(5),
             subscriptions,
@@ -1695,6 +1748,123 @@ mod tests {
 
         assert_eq!(request_id, "not-sent-request");
         assert_eq!(reason, "Client error: No active WebSocket client");
+    }
+
+    #[rstest]
+    #[case::during_write(false)]
+    #[case::waiting_for_quota(true)]
+    #[tokio::test]
+    async fn handler_exit_reports_only_unwritten_batch_requests(
+        #[case] consume_write: bool,
+        #[values(false, true)] shutdown: bool,
+    ) {
+        let (mut handler, cmd_tx, mut requests) = connect_book_handler().await;
+        let (out_tx, mut messages) = tokio::sync::mpsc::unbounded_channel();
+        handler.out_tx = out_tx;
+        handler.auth_tracker.succeed();
+        handler.rate_limiter = BybitRateLimiter::for_websocket(
+            "wss://bybit-interrupted-batch.invalid",
+            Some(&format!("batch-{consume_write}-{shutdown}")),
+            None,
+        );
+
+        let batch = |id: &str| BybitWsOrderCommand {
+            req_id: id.to_string(),
+            op: BybitWsOrderRequestOp::CreateBatch,
+            category: BybitProductType::Linear,
+            weight: 1,
+            referer: None,
+            args: vec![serde_json::json!({"category": "linear"})],
+        };
+
+        cmd_tx
+            .send(HandlerCommand::SendOrders {
+                commands: vec![
+                    batch("written"),
+                    batch("waiting-for-quota"),
+                    batch("queued"),
+                ],
+            })
+            .unwrap();
+
+        let limiter = handler.rate_limiter.clone();
+        let cancel = handler.cancellation_token.clone();
+        let mut next = Box::pin(handler.next());
+        assert!(futures_util::poll!(&mut next).is_pending());
+        assert_eq!(next_request(&mut requests).await["reqId"], "written");
+
+        if consume_write {
+            limiter.observe_account(
+                "/v5/order/create-batch",
+                Some(BybitProductType::Linear),
+                10,
+                0,
+                Some(jiff::Timestamp::now().as_millisecond() + 60_000),
+            );
+            assert!(futures_util::poll!(&mut next).is_pending());
+        }
+
+        cmd_tx
+            .send(HandlerCommand::SendOrder {
+                command: batch("in-channel"),
+            })
+            .unwrap();
+
+        if shutdown {
+            cancel.cancel();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), &mut next)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        drop(next);
+        drop(handler);
+
+        let mut rejected = Vec::new();
+
+        while let Some(message) = messages.recv().await {
+            let BybitWsMessage::OrderNotSent { request_id, reason } = message else {
+                panic!("Unexpected message {message:?}");
+            };
+
+            assert_eq!(
+                reason,
+                "Client error: WebSocket handler stopped before write"
+            );
+            rejected.push(request_id);
+        }
+
+        assert_eq!(rejected, ["waiting-for-quota", "queued", "in-channel"]);
+    }
+
+    #[tokio::test]
+    async fn shutdown_before_first_write_poll_reports_not_sent() {
+        let handler = create_test_handler();
+        let req_id = "unwritten";
+
+        let write = handler.write_order(
+            req_id,
+            PendingRate {
+                endpoint: "/v5/order/create",
+                category: BybitProductType::Linear,
+            },
+            async { panic!("Polled transport after shutdown") },
+        );
+
+        handler.cancellation_token.cancel();
+
+        let Err(OrderSendFailure::NotSent(error)) = write.await else {
+            panic!("Expected a definitive unwritten result");
+        };
+
+        assert_eq!(
+            error.to_string(),
+            "Client error: WebSocket handler stopped before write"
+        );
+        assert!(!handler.pending_rates.contains_key(req_id));
     }
 
     #[rstest]

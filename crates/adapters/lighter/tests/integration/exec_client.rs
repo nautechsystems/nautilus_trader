@@ -66,7 +66,10 @@ use nautilus_common::{
     clients::{ExecutionClient, ExecutionReportTask},
     clock::{Clock, VirtualClock},
     factories::OrderFactory,
-    live::runner::{replace_exec_event_sender, replace_system_event_sender},
+    live::{
+        get_runtime,
+        runner::{replace_exec_event_sender, replace_system_event_sender},
+    },
     messages::{
         ExecutionEvent, ExecutionReport, SystemEvent,
         execution::{
@@ -79,7 +82,7 @@ use nautilus_common::{
     msgbus::{MessageBus, set_message_bus},
     testing::wait_until_async,
 };
-use nautilus_core::{DurationNanos, UUID4, UnixNanos};
+use nautilus_core::{UUID4, UnixNanos};
 use nautilus_execution::engine::ExecutionEngine;
 use nautilus_live::{
     ExecutionClientCore, SocketReconnectRegistry, SocketReconnectRequestOutcome,
@@ -107,6 +110,10 @@ use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use ustr::Ustr;
 
+use super::{
+    AckedOrderProbeContext, handle_send_tx_ack_for_connection, run_acked_action_probe,
+    run_order_probe,
+};
 use crate::{
     common::{
         consts::{
@@ -128,7 +135,7 @@ use crate::{
             L2TxAttributes, ModifyOrderTxInfo, OrderInfo, TxContext, compute_tx_hash,
         },
     },
-    websocket::dispatch::PendingOrderAction,
+    websocket::dispatch::{PendingOrderAction, PendingSendTx},
 };
 
 const PRIVATE_KEY_HEX: &str =
@@ -148,7 +155,7 @@ const ETH_SPOT_SYMBOL: &str = "ETH/USDC-SPOT";
 const TEST_MARKET_INDEX: i64 = 0;
 const TEST_NEXT_NONCE: i64 = 9_999;
 const TEST_ORDER_NONCE: i64 = 281_474_720_725_346;
-const TEST_REST_REFILL_PERIOD: Duration = ACKED_ORDER_LOOKUP_DELAY.saturating_mul(6);
+const TEST_REST_REFILL_PERIOD: Duration = Duration::from_secs(2);
 const INTEGRATOR_APPROVAL_MAX_TTL_MS: i64 = 5 * 365 * 24 * 60 * 60 * 1_000;
 
 fn data_path() -> PathBuf {
@@ -7260,6 +7267,39 @@ async fn test_generate_mass_status_seeds_market_fanout_from_inactive_orders() {
 }
 
 #[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_order_reports_do_not_seed_market_after_end() {
+    let (addr, state) = start_server().await;
+    let (mut client, _rx, _cache) = build_client(addr);
+    client.connect().await.unwrap();
+
+    let end_ms = 1_700_000_001_500;
+    let mut order = http_order_fixture("281476929510201", "1002", "canceled", "0.0000");
+    order["updated_at"] = json!(end_ms + 1);
+    *state.inactive_orders_unscoped_response.lock().await =
+        Some(http_orders_payload(&[order], None));
+
+    let reports = client
+        .generate_order_status_reports(&GenerateOrderStatusReports::new(
+            UUID4::new(),
+            UnixNanos::default(),
+            false,
+            None,
+            None,
+            Some(UnixNanos::from_millis(end_ms)),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    client.disconnect().await.unwrap();
+
+    assert!(reports.is_empty());
+    assert_eq!(state.active_orders_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(state.inactive_orders_calls.load(Ordering::Relaxed), 1);
+}
+
+#[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_generate_mass_status_restores_filled_orders_from_trade_market() {
     let (addr, state) = start_server().await;
@@ -7450,9 +7490,7 @@ async fn test_generate_bounded_mass_status_reports_snapshot_contract(
         .await
         .expect("mass status")
         .expect("mass status available");
-    let expected_start = mass_status
-        .ts_init
-        .saturating_sub(DurationNanos::from_mins(60));
+    let expected_start = UnixNanos::from_seconds(mass_status.ts_init.as_seconds() - 3_600);
     let order_reports = mass_status.order_reports();
     let fill_reports = mass_status.fill_reports();
     let position_reports = mass_status.position_reports();
@@ -7921,8 +7959,15 @@ async fn test_generate_bounded_mass_status_marks_unmapped_fill_incomplete() {
     client.connect().await.expect("connect");
 
     let mut trade = http_trade_fixture(19_209_006_930, 50);
+    let now_ms = client.clock.get_time_ns().as_millis() as i64;
+    trade["timestamp"] = json!(now_ms);
+    trade["transaction_time"] = json!(now_ms * 1_000);
     trade["market_id"] = json!(999);
-    *state.trades_response.lock().await = Some(json!({"code":200,"trades":[trade]}));
+    let prior_ms = now_ms - 2 * 60 * 60 * 1_000;
+    let mut prior = http_trade_fixture(19_209_006_929, 49);
+    prior["timestamp"] = json!(prior_ms);
+    prior["transaction_time"] = json!(prior_ms * 1_000);
+    *state.trades_response.lock().await = Some(json!({"code":200,"trades":[trade,prior]}));
 
     let mass_status = client
         .generate_mass_status(Some(60))
@@ -7938,6 +7983,49 @@ async fn test_generate_bounded_mass_status_marks_unmapped_fill_incomplete() {
     assert_eq!(state.trades_calls.load(Ordering::Relaxed), 1);
 
     client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[case::unmapped_market(true)]
+#[case::commission_overflow(false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_bounded_mass_status_keeps_current_fill_with_invalid_prior_trade(
+    #[case] unmapped_market: bool,
+) {
+    let (addr, state) = start_server().await;
+    let (mut client, _rx, _cache) = build_client(addr);
+    client.connect().await.unwrap();
+
+    let now_ms = client.clock.get_time_ns().as_millis() as i64;
+    let mut current = http_trade_fixture(19_209_006_908, 43);
+    current["timestamp"] = json!(now_ms);
+    current["transaction_time"] = json!(now_ms * 1_000);
+    let prior_ms = now_ms - 2 * 60 * 60 * 1_000;
+    let mut prior = http_trade_fixture(19_209_006_907, 42);
+    prior["timestamp"] = json!(prior_ms);
+    prior["transaction_time"] = json!(prior_ms * 1_000);
+    if unmapped_market {
+        prior["market_id"] = json!(999);
+    } else {
+        prior = http_trade_with_commission_failure(&prior);
+    }
+
+    *state.trades_response.lock().await = Some(json!({"code":200,"trades":[current,prior]}));
+
+    let mass = client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .unwrap();
+    client.disconnect().await.unwrap();
+
+    let ids: Vec<_> = mass
+        .fill_reports()
+        .values()
+        .flatten()
+        .map(|fill| fill.trade_id)
+        .collect();
+    assert_eq!(ids, [TradeId::from("19209006908")]);
 }
 
 #[rstest]
@@ -8134,23 +8222,33 @@ async fn test_account_all_trades_dedupes_across_reconnect(#[case] shutdown: bool
 #[rstest]
 #[case::inside(
     1_700_000_000_000,
+    None,
     vec!["562947905631051", "562947905631052"],
     vec!["19209006921", "19209006922"],
 )]
-#[case::outside(1_700_000_003_000, vec![], vec![])]
+#[case::outside(1_700_000_003_000, None, vec![], vec![])]
 #[case::split(
     1_700_000_001_500,
+    None,
     vec!["562947905631052"],
     vec!["19209006922"],
 )]
 #[case::opening_on_boundary(
     1_700_000_001_000,
+    None,
     vec!["562947905631051", "562947905631052"],
     vec!["19209006921", "19209006922"],
+)]
+#[case::ending_on_boundary(
+    1_700_000_000_000,
+    Some(1_700_000_001_000),
+    vec!["562947905631051"],
+    vec!["19209006921"],
 )]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_generate_reports_fixed_lifecycle_cutoff(
     #[case] start_ms: u64,
+    #[case] end_ms: Option<u64>,
     #[case] expected_order_ids: Vec<&str>,
     #[case] expected_trade_ids: Vec<&str>,
     #[values(false, true)] worker: bool,
@@ -8198,6 +8296,7 @@ async fn test_generate_reports_fixed_lifecycle_cutoff(
         Some(json!({"code":200,"trades":[opening_trade, closing_trade]}));
 
     let start = Some(UnixNanos::from(start_ms * 1_000_000));
+    let end = end_ms.map(UnixNanos::from_millis);
     let order_reports = generate_order_status_reports(
         &client,
         &GenerateOrderStatusReports::new(
@@ -8206,7 +8305,7 @@ async fn test_generate_reports_fixed_lifecycle_cutoff(
             false,
             Some(eth_perp_id()),
             start,
-            None,
+            end,
             None,
             None,
         ),
@@ -8222,7 +8321,7 @@ async fn test_generate_reports_fixed_lifecycle_cutoff(
             Some(eth_perp_id()),
             None,
             start,
-            None,
+            end,
             None,
             None,
         ),
@@ -8520,8 +8619,15 @@ async fn test_failed_fill_sweep_does_not_poison_live_replay() {
     client.connect().await.expect("connect");
     await_subscribe_count(&state, 4).await;
 
-    let valid_trade = http_trade_fixture(19_209_006_935, 55);
+    let mut valid_trade = http_trade_fixture(19_209_006_935, 55);
     let mut invalid_trade = http_trade_fixture(19_209_006_936, 56);
+    let now_ms = client.clock.get_time_ns().as_millis() as i64;
+
+    for trade in [&mut valid_trade, &mut invalid_trade] {
+        trade["timestamp"] = json!(now_ms);
+        trade["transaction_time"] = json!(now_ms * 1_000);
+    }
+
     invalid_trade["market_id"] = json!(999);
     *state.inactive_orders_unscoped_response.lock().await = Some(http_orders_payload(&[], None));
     *state.trades_response.lock().await = Some(json!({
@@ -9093,8 +9199,13 @@ async fn test_single_order_report_fails_when_matching_row_cannot_be_parsed(
 }
 
 #[rstest]
+#[case::before_start(true, "good-till-time")]
+#[case::after_end(false, "good-till-time")]
+#[case::after_end_unmapped(false, "future-tif")]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_generate_order_status_reports_excludes_order_before_identity_restore(
+    #[case] before_start: bool,
+    #[case] time_in_force: &str,
     #[values(false, true)] worker: bool,
 ) {
     let (addr, state) = start_server().await;
@@ -9119,9 +9230,16 @@ async fn test_generate_order_status_reports_excludes_order_before_identity_resto
         .expect("system time after epoch")
         .as_millis() as i64;
     let second_ms = now_ms / 1_000 * 1_000;
-    let start_ms = second_ms + 500;
-    let excluded_ms = start_ms - 1;
+    let bound_ms = second_ms + 500;
+    let bound = UnixNanos::from_millis(bound_ms as u64);
+    let excluded_ms = if before_start {
+        bound_ms - 1
+    } else {
+        bound_ms + 1
+    };
+
     let mut excluded_order = http_order_fixture(venue_order_id.as_str(), "42", "filled", "0.1336");
+    excluded_order["time_in_force"] = json!(time_in_force);
     excluded_order["timestamp"] = json!(excluded_ms);
     excluded_order["created_at"] = json!(excluded_ms);
     excluded_order["updated_at"] = json!(excluded_ms);
@@ -9135,8 +9253,8 @@ async fn test_generate_order_status_reports_excludes_order_before_identity_resto
             UnixNanos::default(),
             false,
             Some(eth_perp_id()),
-            Some(UnixNanos::from(start_ms as u64 * 1_000_000)),
-            None,
+            before_start.then_some(bound),
+            (!before_start).then_some(bound),
             None,
             None,
         ),
@@ -13310,11 +13428,11 @@ async fn test_resolved_single_cancel_probe_spends_no_rest_quota() {
 }
 
 #[rstest]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn test_completed_cancel_backlog_does_not_delay_modify_confirmation() {
     let (addr, state) = start_server().await;
     let mut config = build_config(addr);
-    config.rest_quota_per_min = Some(5);
+    config.rest_quota_per_min = Some(7);
     let (mut client, mut rx, cache) = build_client_with(config);
     client.connect().await.unwrap();
     let target = ClientOrderId::from("O-QUOTA-MODIFY");
@@ -13327,6 +13445,8 @@ async fn test_completed_cancel_backlog_does_not_delay_modify_confirmation() {
         "281476929510805",
     )
     .await;
+
+    let mut cancels = Vec::new();
 
     for i in 0..3 {
         let id = ClientOrderId::from(format!("O-QUOTA-CANCELED-{i}").as_str());
@@ -13352,6 +13472,7 @@ async fn test_completed_cancel_backlog_does_not_delay_modify_confirmation() {
             Some(venue),
         ));
         cache.borrow_mut().update_order(&pending).unwrap();
+        *state.next_send_tx_ack.lock().await = Some(Value::Null);
         client
             .cancel_order(CancelOrder::new(
                 trader_id(),
@@ -13366,7 +13487,10 @@ async fn test_completed_cancel_backlog_does_not_delay_modify_confirmation() {
                 None,
             ))
             .unwrap();
-        await_send_tx_count(&state, 3 + 2 * i as usize).await;
+        let (pending, context) =
+            take_acknowledged_order_probe(&client, &state, 3 + 2 * i as usize).await;
+        let probe = run_order_probe(Some(pending), None, context);
+        cancels.push(Box::pin(probe));
         let mut entry = account_all_orders_open_entry(
             index,
             venue.as_str(),
@@ -13386,7 +13510,6 @@ async fn test_completed_cancel_backlog_does_not_delay_modify_confirmation() {
         cache.borrow_mut().update_order(&event).unwrap();
     }
 
-    tokio::time::sleep(Duration::from_secs(12)).await;
     let mut row = http_order_fixture(
         target_venue.as_str(),
         &target_index.to_string(),
@@ -13425,6 +13548,20 @@ async fn test_completed_cancel_backlog_does_not_delay_modify_confirmation() {
         .borrow_mut()
         .update_order(&OrderEventAny::PendingUpdate(pending))
         .unwrap();
+    tokio::time::pause();
+
+    for cancel in &mut cancels {
+        assert!(futures_util::poll!(cancel.as_mut()).is_pending());
+    }
+
+    tokio::time::sleep(ACKED_ORDER_LOOKUP_DELAY).await;
+
+    for cancel in &mut cancels {
+        assert!(futures_util::poll!(cancel.as_mut()).is_ready());
+    }
+
+    tokio::time::resume();
+
     client.modify_order(command).unwrap();
     let event = next_order_event(&mut rx, Duration::from_secs(8)).await;
     client.disconnect().await.unwrap();
@@ -13738,12 +13875,14 @@ async fn test_executed_single_cancel_retries_until_terminal_status(#[case] worki
 #[rstest]
 #[case::stream(false)]
 #[case::reconnected(true)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn test_completed_cancel_does_not_consume_queued_rest_token(#[case] reconnect: bool) {
     let (addr, state) = start_server().await;
     let registry = SocketReconnectRegistry::default();
     let (mut client, mut rx, cache) = registry.scope(|| build_client_with_rest_quota(addr));
+    let quota_started = tokio::time::Instant::now();
     client.connect().await.unwrap();
+    let quota_initialized = tokio::time::Instant::now();
     let id = ClientOrderId::from("O-CANCEL-QUEUED-REST");
     let (index, venue) = seed_open_order(
         &client,
@@ -13788,6 +13927,7 @@ async fn test_completed_cancel_does_not_consume_queued_rest_token(#[case] reconn
         Some(venue),
     ));
     cache.borrow_mut().update_order(&pending).unwrap();
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
     client
         .cancel_order(CancelOrder::new(
             trader_id(),
@@ -13802,43 +13942,97 @@ async fn test_completed_cancel_does_not_consume_queued_rest_token(#[case] reconn
             None,
         ))
         .unwrap();
-    await_send_tx_count(&state, 2).await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (pending, context) = take_acknowledged_order_probe(&client, &state, 2).await;
+    let epoch = pending.connection_epoch;
+    let mut probe =
+        get_runtime().spawn(async move { run_acked_action_probe(&pending, &context).await });
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(75), &mut probe)
+            .await
+            .is_err(),
+        "probe must stay pending while REST quota is exhausted"
+    );
     assert_eq!(
         state.tx_calls.load(Ordering::Acquire),
         0,
         "probe must still be queued for REST quota"
     );
 
-    if reconnect {
-        let subscribe_count = state.subscribes().await.len();
-        let handle = registry
-            .handle(client_id(), Ustr::from("lighter-user-streams"))
-            .unwrap();
-        assert_eq!(
-            handle.request_reconnect(),
-            SocketReconnectRequestOutcome::Accepted
-        );
-        await_subscribe_count(&state, subscribe_count + 5).await;
-    } else {
-        let mut entry = account_all_orders_open_entry(
-            index,
-            venue.as_str(),
-            &index.to_string(),
-            TEST_ORDER_NONCE,
-        );
-        entry["status"] = json!("canceled");
-        entry["remaining_base_amount"] = json!("0.0000");
-        state.push_frame(&json!({"type":"update/account_all_orders","channel":format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),"orders":{"0":[entry]}}));
-        let event = next_order_event(&mut rx, Duration::from_secs(2))
-            .await
-            .unwrap();
-        assert!(matches!(&event,OrderEventAny::Canceled(e) if e.client_order_id==id));
-        cache.borrow_mut().update_order(&event).unwrap();
-    }
+    let resolve = async {
+        if reconnect {
+            let subscribe_count = state.subscribes().await.len();
+            let handle = registry
+                .handle(client_id(), Ustr::from("lighter-user-streams"))
+                .unwrap();
+            assert_eq!(
+                handle.request_reconnect(),
+                SocketReconnectRequestOutcome::Accepted
+            );
+            await_subscribe_count(&state, subscribe_count + 5).await;
+        } else {
+            let mut entry = account_all_orders_open_entry(
+                index,
+                venue.as_str(),
+                &index.to_string(),
+                TEST_ORDER_NONCE,
+            );
+            entry["status"] = json!("canceled");
+            entry["remaining_base_amount"] = json!("0.0000");
+            state.push_frame(&json!({"type":"update/account_all_orders","channel":format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),"orders":{"0":[entry]}}));
+            let event = next_order_event(&mut rx, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert!(matches!(&event,OrderEventAny::Canceled(e) if e.client_order_id==id));
+            cache.borrow_mut().update_order(&event).unwrap();
+        }
+    };
 
-    let refill_cycles = if reconnect { 2 } else { 1 };
-    tokio::time::sleep(TEST_REST_REFILL_PERIOD * refill_cycles).await;
+    let first_refill = quota_started + TEST_REST_REFILL_PERIOD;
+    let ((), probe_result) =
+        tokio::time::timeout_at(first_refill, async { tokio::join!(resolve, probe) })
+            .await
+            .expect("the queued probe should release before quota refills");
+
+    probe_result.unwrap();
+
+    // Leave time for I/O without letting the next refill rescue a missed request
+    let first_refill_deadline = first_refill + TEST_REST_REFILL_PERIOD / 2;
+
+    let refill_periods = if reconnect {
+        tokio::time::timeout_at(
+            first_refill_deadline,
+            wait_until_async(
+                || async {
+                    client.nonce_ready_connection_epoch.load(Ordering::Acquire) == epoch + 1
+                },
+                TEST_REST_REFILL_PERIOD,
+            ),
+        )
+        .await
+        .expect("the nonce refresh should use the first refilled token");
+
+        2
+    } else {
+        1
+    };
+
+    // Leave this refill uncontested so a surviving lookup can reach the venue
+    let refill = TEST_REST_REFILL_PERIOD * refill_periods;
+    let observe_until = quota_initialized + refill + TEST_REST_REFILL_PERIOD / 4;
+    tokio::time::sleep_until(observe_until).await;
+
+    let request_deadline = quota_started + refill + TEST_REST_REFILL_PERIOD * 3 / 4;
+    let http_client = client.http_client.clone();
+    let request =
+        get_runtime().spawn(async move { http_client.fetch_instrument_details(None).await });
+    let instruments = tokio::time::timeout_at(request_deadline, request)
+        .await
+        .expect("another REST request can use the refilled quota")
+        .unwrap()
+        .unwrap();
+    assert_eq!(instruments.code, 200);
+
     client.disconnect().await.unwrap();
     assert_eq!(
         cache.borrow().order(&id).unwrap().status(),
@@ -13855,6 +14049,52 @@ async fn test_completed_cancel_does_not_consume_queued_rest_token(#[case] reconn
         0,
         "completed cancellation must release its queued recovery lookup"
     );
+}
+
+async fn take_acknowledged_order_probe(
+    client: &LighterExecutionClient,
+    state: &TestServerState,
+    sent: usize,
+) -> (PendingSendTx, AckedOrderProbeContext) {
+    // The mock withholds the wire ack so the test can drive the probe directly
+    let frame = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(frame) = state.send_txs.lock().await.get(sent - 1).cloned() {
+                break frame;
+            }
+
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("mock venue received sendTx");
+
+    let info = send_tx_info(&frame);
+    let hash = order_tx_hash(send_tx_type(&frame), &info, LIGHTER_TESTNET_CHAIN_ID);
+    let credential = client.credential.clone().unwrap();
+    let pending = handle_send_tx_ack_for_connection(
+        &client.dispatch,
+        Some(credential.account_index()),
+        client.ws_client.connection_epoch(),
+        200,
+        Some(&hash),
+    )
+    .expect("mock sendTx reached the venue");
+
+    let context = AckedOrderProbeContext {
+        http_client: client.http_client.clone(),
+        registry: Arc::clone(&client.registry),
+        credential,
+        dispatch: client.dispatch.clone(),
+        account_id: client.core.account_id,
+        clock: client.clock,
+        emitter: client.emitter.clone(),
+        connection_epoch: client.ws_client.connection_epoch_atomic(),
+        cancellation_token: client.cancellation_token.clone(),
+        pending_tasks: client.pending_tasks.spawner().unwrap(),
+    };
+
+    (pending, context)
 }
 
 #[rstest]

@@ -5984,14 +5984,14 @@ fn test_trailing_stop_sell_rejects_activation_already_in_market(
     assert!(!trailing_stop_is_activated(&order));
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum TrailingStopModify {
     QuantityOnly,
     TriggerOutOfMarket,
     TriggerInMarket,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum TrailingStopActivation {
     // Activated at market by the first iteration after submit
     Activated,
@@ -6136,7 +6136,7 @@ fn test_modify_trailing_stop_validates_trigger_with_stop_semantics(
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum OuoSiblingResize {
     TakeProfitPartialFill,
     TakeProfitModify,
@@ -6259,7 +6259,7 @@ fn test_ouo_resize_of_activated_trailing_stop_sibling(
     assert_eq!(stop_loss.quantity(), Quantity::from("0.600"));
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum TrailingStopSubmitScenario {
     ActivationMatched,
     TriggerMatched,
@@ -26313,7 +26313,7 @@ fn cancel_bracket_order(instrument: &InstrumentAny, client_order_id: &str) -> Ca
     )
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum BracketEntryClose {
     Cancel,
     Expire,

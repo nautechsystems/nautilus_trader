@@ -28,7 +28,7 @@ const DICT_HASH_DOMAIN: &[u8] = b"nautilus-event-store/dict/v1";
 const GAP_HASH_DOMAIN: &[u8] = b"nautilus-event-store/gap/v1";
 
 /// The class of market-data stream being tracked by a sidecar slot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DataClass {
     /// Order-book delta stream.
     BookDeltas,
@@ -97,7 +97,7 @@ impl std::str::FromStr for DataClass {
 pub type StreamSlot = u32;
 
 /// The cursor position within a single market-data stream slot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamCursor {
     /// The stream slot index.
     pub slot: StreamSlot,
@@ -109,7 +109,7 @@ pub struct StreamCursor {
 }
 
 /// A snapshot of the cursor positions for all active market-data streams at a marker point.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataCursorSnapshot {
     /// Monotonic sequence of this marker within the sidecar.
     pub marker_seq: u64,
@@ -123,7 +123,7 @@ pub struct DataCursorSnapshot {
 }
 
 /// A high-fidelity per-record marker capturing per-record identity within a stream slot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HiFiMarker {
     /// Monotonic sequence of this marker within the sidecar.
     pub marker_seq: u64,
@@ -144,7 +144,7 @@ pub struct HiFiMarker {
 }
 
 /// The reason a gap exists in the sidecar marker sequence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MarkerGapReason {
     /// The marker ring-buffer overflowed; some markers were dropped.
     Overflow,
@@ -153,7 +153,7 @@ pub enum MarkerGapReason {
 }
 
 /// A gap in the sidecar marker sequence.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarkerGap {
     /// The first marker sequence number missing from the sequence.
     pub from_marker_seq: u64,
@@ -164,7 +164,7 @@ pub struct MarkerGap {
 }
 
 /// A registry entry mapping a stream slot to its data class and instrument identifier.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamDictEntry {
     /// The stream slot index.
     pub slot: StreamSlot,

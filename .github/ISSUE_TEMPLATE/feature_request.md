@@ -22,11 +22,9 @@ What problem are you trying to solve? What limitations exist in the current impl
 
 Detailed description of the feature you'd like to see implemented.
 
-## Example usage
+## Example usage (optional)
 
-```python
-# Show how the feature would be used
-```
+Show how you would use the feature.
 
 ## Alternatives considered
 

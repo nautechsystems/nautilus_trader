@@ -1587,7 +1587,7 @@ pub struct BybitApiKeyPermissions {
 }
 
 /// Account details from API key info.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.bybit", from_py_object)
@@ -1856,7 +1856,7 @@ pub type BybitEscrowSubMembersResponse = BybitResponse<BybitSubMembersPagedResul
 /// # References
 ///
 /// - <https://bybit-exchange.github.io/docs/v5/user/list-sub-apikeys>
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitSubApiKeyInfo {
     pub id: String,
@@ -1930,7 +1930,7 @@ pub type BybitSubApiKeysResponse = BybitResponse<BybitSubApiKeysResult>;
 /// set; only the number of permission buckets populated inside `permissions`
 /// differs. Because [`BybitApiKeyPermissions`] covers the superset of both,
 /// the two endpoints reuse a single DTO.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitApiKeyUpdateResult {
     pub id: String,

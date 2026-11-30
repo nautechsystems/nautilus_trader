@@ -51,7 +51,7 @@ impl ComponentBuildId {
 
 #[doc(hidden)]
 #[repr(u32)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComponentRole {
     DataActor = 1,
     Strategy = 2,

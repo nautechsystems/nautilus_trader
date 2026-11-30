@@ -34,7 +34,7 @@ pub const BALANCES_SNAPSHOT_COMPLETE_INFO_KEY: &str = "balances_snapshot_complet
 /// available balance, or an account summary, so consumers can read the venue
 /// context that accompanied a given snapshot.
 #[repr(C)]
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)

@@ -26,7 +26,7 @@ use nautilus_model::{
 ///
 /// This is the owner-only protocol-fee withdrawal, distinct from the regular `Collect` event that
 /// withdraws an LP position's fees. The withdrawn amounts decrement the pool's protocol-fee balances.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct FeeProtocolCollectEvent {
     /// The decentralized exchange where the event happened.
     pub dex: SharedDex,

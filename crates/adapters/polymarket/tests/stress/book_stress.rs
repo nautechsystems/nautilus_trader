@@ -900,7 +900,7 @@ impl PolymarketWire {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct SourceView {
     snapshot: bool,
     hash: Option<String>,

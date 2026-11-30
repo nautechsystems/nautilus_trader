@@ -210,7 +210,7 @@ impl FeeModel for FeeModelAny {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.execution")
@@ -263,7 +263,7 @@ impl FeeModel for FixedFeeModel {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.execution")
@@ -331,7 +331,7 @@ fn spread_contract_count(instrument: &InstrumentAny) -> anyhow::Result<Decimal> 
     Ok(total.into())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.execution")
@@ -409,7 +409,7 @@ impl FeeModel for MakerTakerFeeModel {
 /// This model covers quote-currency match-time exchange fees only.
 /// Venue-specific rebate programs or non-quote fee assets remain outside the
 /// core execution layer.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.execution")
@@ -482,7 +482,7 @@ impl FeeModel for ProbabilityPriceFeeModel {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.execution")
@@ -612,7 +612,7 @@ fn capped_option_underlying_price(underlying_px: Option<Price>) -> anyhow::Resul
     Ok(price)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.execution")

@@ -29,7 +29,7 @@ use ustr::Ustr;
 use super::enums::{DatabentoStatisticType, DatabentoStatisticUpdateAction};
 
 /// Subscription acknowledgement event from the Databento gateway.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct SubscriptionAckEvent {
     /// The schema that was acknowledged.
     pub schema: String,

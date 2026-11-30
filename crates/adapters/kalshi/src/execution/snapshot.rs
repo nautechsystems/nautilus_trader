@@ -63,7 +63,7 @@ pub struct KalshiExecutionSnapshot {
     pub cutoff: HistoricalCutoff,
     /// Inclusive start of the order and fill lookback, or `None` for unbounded history.
     pub lookback_start: Option<UnixNanos>,
-    /// Timestamp captured before any source requests and preserved unchanged.
+    /// Report initialization timestamp. [`collect_snapshot`] captures it before source requests.
     pub ts_init: UnixNanos,
 }
 
@@ -199,7 +199,6 @@ pub(super) async fn collect_recovery_snapshot(
     use nautilus_model::orders::Order as _;
 
     let max_pages = RECOVERY_MAX_PAGES;
-    let ts_init = get_atomic_clock_realtime().get_time_ns();
     let cutoff = http.get_historical_cutoff().await?;
 
     if !matches!(cutoff.market_positions_last_updated_ts, Field::Value(_)) {
@@ -234,7 +233,7 @@ pub(super) async fn collect_recovery_snapshot(
             ..Default::default()
         },
         Some(start),
-        ts_init,
+        get_atomic_clock_realtime().get_time_ns(),
         &cutoff,
         max_pages,
     )
@@ -266,7 +265,7 @@ pub(super) async fn collect_recovery_snapshot(
         .await?;
     }
 
-    recover_order_fills(http, account, &orders, owned, &cutoff, ts_init, &mut fills).await?;
+    recover_order_fills(http, account, &orders, owned, &cutoff, &mut fills).await?;
     let orders = retain_orders(orders, &fills, Some(start), owned)?;
     let positions = collect_positions_current(http, account, None, max_pages).await?;
     let mut targets: HashSet<_> = tracked.iter().map(|id| id.symbol.to_string()).collect();
@@ -289,7 +288,7 @@ pub(super) async fn collect_recovery_snapshot(
         positions_settled,
         cutoff,
         lookback_start: Some(start),
-        ts_init,
+        ts_init: get_atomic_clock_realtime().get_time_ns(),
     })
 }
 
@@ -334,7 +333,6 @@ async fn recover_order_fills(
     orders: &HashMap<String, Order>,
     owned: &[OrderAny],
     cutoff: &HistoricalCutoff,
-    ts_init: UnixNanos,
     fills: &mut Vec<Fill>,
 ) -> Result<(), KalshiHttpError> {
     use nautilus_model::orders::Order as _;
@@ -368,7 +366,7 @@ async fn recover_order_fills(
             http,
             &query,
             Some(context.ts_init()),
-            ts_init,
+            get_atomic_clock_realtime().get_time_ns(),
             cutoff,
             RECOVERY_MAX_PAGES,
         )

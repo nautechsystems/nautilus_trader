@@ -279,7 +279,7 @@ impl FaultProxy {
 }
 
 /// A proxied endpoint.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Route {
     /// Name used in counters and report fields.
     pub(crate) name: &'static str,
@@ -301,7 +301,7 @@ impl Route {
 }
 
 /// The kind of book frame a fault rule applies to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FrameKind {
     /// A frame that replaces the book.
     Snapshot,
@@ -310,7 +310,7 @@ pub(crate) enum FrameKind {
 }
 
 /// A venue message as the venue's wire handling classifies it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Upstream {
     /// A book frame for the book with this fault key.
     Book { key: String, kind: FrameKind },
@@ -374,7 +374,7 @@ pub(crate) trait LineStream: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> LineStream for T {}
 
 /// Fault rules and counters for one book.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[allow(
     clippy::struct_excessive_bools,
     reason = "each flag is an independent rule a scenario sets"

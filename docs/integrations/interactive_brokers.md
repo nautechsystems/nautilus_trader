@@ -396,9 +396,11 @@ instead of looping.
 A bar request with a start time returns the bars closing within `[start, end]`. The adapter fetches it in one
 request, or for one-second bars in consecutive requests of at most `2000 S`, IB's limit for that bar size. IB's
 pacing rules refuse six or more requests for one contract within two seconds, so a one-second range over about
-10,000 seconds can fail. If a request fails, the historical client returns an error and the data client
-fails the request with no bars. Historical trade ticks with IB's zero size are skipped before constructing the
-positive-quantity Nautilus type. Other invalid conversions still fail the request.
+10,000 seconds can fail. On an IB request error, the historical client returns the error. The data client
+returns `DataRequestFailed` with the bars it has already fetched.
+
+Historical trade ticks with IB's zero size are skipped before constructing the positive-quantity Nautilus
+type. Other invalid conversions still fail the request.
 
 IB controls pacing, available history, supported bar sizes, and regular-trading-hours filtering.
 For continuous futures, IB rejects an explicit bar end time. The adapter omits it and requests one
@@ -429,10 +431,14 @@ for them, which a catalog would store under the requested price type. A window i
   least that far in the past to write back.
 
 Ticks dropped by design do not fail a request: trades without a size or with a zero size, and ticks whose size the
-instrument's size precision cannot hold. Any IB error on a bar request fails it, including error 162 when IB has no
-data for the window, and so does a bar download that ends before IB sends `HistoricalDataEnd`. When a bar request
-takes several IB requests, as one-second bars over more than 2000 seconds do, and one fails, the bars of the requests
-before it are returned with the failure.
+instrument's size precision cannot hold. If ibapi reports that its subscription buffer dropped messages
+(`SUBSCRIPTION_LAG_CODE`), the data client stops paging and returns `DataRequestFailed` with the quote or
+trade ticks it received before the notice.
+
+The data client expects `HistoricalDataEnd` on every bar page. For a bounded request, the reported start and end
+must cover the whole page. A missing marker, a short page or an IB error (including error 162 when IB has no
+data for the window) stops paging. `DataRequestFailed` carries the bars already received, including any from the
+incomplete page.
 
 Only a complete window is written back to a catalog when the request sets `params={"update_catalog": True}`. The data
 engine rejects a request that sets both `update_catalog` and `limit`. See
@@ -445,8 +451,11 @@ returns them without catalog write-back. If the fetch fails or the definition is
 A forced `request_instruments` response skips catalog write-back because it can include cached definitions.
 
 An invalid `ib_contracts` value or a contract specification that fails to parse, fails to load, or produces no
-instruments fails the request. Option-chain failures return the reason and the instruments loaded before or
-alongside the failure. The catalog only accepts completed responses.
+instruments fails the request. A `conId` must be a JSON integer in the range 0 to 2147483647. Zero means
+unspecified and requires another contract selector (for example, a symbol). If a spec fails, the response
+includes instruments loaded from the other specs and any rows already loaded from the failed spec.
+When the request specifies a venue, only instruments with that Nautilus venue appear in the response.
+The catalog only accepts completed responses.
 
 ## Execution capabilities
 
@@ -563,6 +572,16 @@ Mass status requests query three independent IB sources:
 - Executions paired with commission reports produce fill reports.
 - Account positions produce position status reports.
 
+An execution without its commission report produces no fill report, and the adapter logs a warning. A fill
+report request fails when such an execution falls within its filters, so a position check does not
+synthesize the fill while it is pending. Startup requires an affected order to be confirmed terminal
+before omitting it and its fills. A completed account-specific position snapshot establishes that an
+omitted contract is flat, including each leg of a deferred spread. Startup checks that exposure and
+average cost stay stable through order and fill collection. Reconciliation uses the position
+reports and the other orders to restore the position or leave it unresolved. A bounded mass status
+reports the history as incomplete. This recovery requires position reconciliation for the affected
+instruments. When position reports are filtered out, startup cannot restore or verify their exposure.
+
 Position updates do not create synthetic order status reports. If IB returns a position without
 matching order or fill history, the execution engine can adopt the position from the position report
 alone by creating its internal reconciliation fill. This preserves the report boundary: the adapter
@@ -624,6 +643,13 @@ never infers a fill at price 0.
 Replies to execution queries (`reqExecutions`) also arrive on IB's order update stream. The adapter
 treats only unsolicited execution details there as live fills, so startup and periodic execution
 queries do not apply the same fills again.
+
+A live fill waits for a confirmed commission report, except a combo-level fill, which carries no commission.
+IB sometimes sends a placeholder commission before it sends the fee.
+If the report has not arrived after about 5 seconds, the adapter uses zero commission as a fallback.
+For an untracked order, a fee received during order recovery can still be included before the adapter
+forwards the fill. Once a fill goes out with zero commission, a real fee that arrives later triggers a
+warning. The emitted fill cannot be amended.
 
 ## Symbology and instruments
 

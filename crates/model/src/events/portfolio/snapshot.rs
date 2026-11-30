@@ -36,7 +36,7 @@ use crate::{
 /// accounts (e.g., an execution provider routing across exchanges) produce a single
 /// account-wide snapshot rather than per-venue slices.
 #[repr(C)]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)

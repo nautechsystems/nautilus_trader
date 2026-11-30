@@ -184,10 +184,39 @@ pub fn parse_contract_from_json(json: &Value) -> anyhow::Result<Contract> {
             .to_string()
     };
 
-    let get_i32 = |key: &str| -> i32 {
-        obj.get(key)
-            .and_then(|v| v.as_i64())
-            .map_or(0, |n| n as i32)
+    let contract_id = if let Some(value) = obj.get("conId") {
+        let id = value
+            .as_u64()
+            .and_then(|n| i32::try_from(n).ok())
+            .context("Configured contract field 'conId' must be an integer in 0..=2147483647")?;
+        // IB also serializes symbol-based contracts with a zero (unspecified) ID.
+        if id == 0 {
+            let has_selector = [
+                "symbol",
+                "localSymbol",
+                "secType",
+                "secId",
+                "issuerId",
+                "exchange",
+                "primaryExchange",
+                "tradingClass",
+                "currency",
+                "lastTradeDateOrContractMonth",
+            ]
+            .iter()
+            .any(|key| {
+                obj.get(*key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+            });
+            anyhow::ensure!(
+                has_selector,
+                "A zero conId requires another IB contract selector"
+            );
+        }
+        id
+    } else {
+        0
     };
 
     let get_f64 = |key: &str| -> f64 { obj.get(key).and_then(|v| v.as_f64()).unwrap_or(0.0) };
@@ -224,7 +253,7 @@ pub fn parse_contract_from_json(json: &Value) -> anyhow::Result<Contract> {
     };
 
     Ok(Contract {
-        contract_id: get_i32("conId"),
+        contract_id,
         symbol: Symbol::from(get_str("symbol")),
         security_type,
         last_trade_date_or_contract_month: get_str("lastTradeDateOrContractMonth"),
@@ -292,21 +321,13 @@ pub fn parse_configured_contract_from_json(json: &Value) -> anyhow::Result<Confi
         anyhow::bail!("Configured contract field 'includeExpired' must be a boolean");
     }
 
-    let mut contract_id = 0;
-
-    if let Some(value) = obj.get("conId") {
-        let raw_contract_id = value
-            .as_i64()
-            .context("Configured contract field 'conId' must be an integer")?;
-        contract_id = i32::try_from(raw_contract_id)
-            .context("Configured contract field 'conId' exceeds i32")?;
-    }
+    let contract = parse_contract_from_json(json)?;
 
     match obj.get("secType").and_then(Value::as_str) {
         Some(security_type) => {
             IbSecurityType::from_str(security_type)?;
         }
-        None if contract_id > 0 => {} // IB resolves the contract by conId
+        None if contract.contract_id > 0 => {} // IB resolves the contract by conId
         None => anyhow::bail!(
             "Configured contract requires 'secType' as a known IB security type string, or a positive 'conId'"
         ),
@@ -347,7 +368,7 @@ pub fn parse_configured_contract_from_json(json: &Value) -> anyhow::Result<Confi
     };
 
     Ok(ConfiguredContract {
-        contract: parse_contract_from_json(json)?,
+        contract,
         build_options_chain,
         build_futures_chain,
         min_expiry_days,
@@ -420,4 +441,44 @@ pub fn parse_contracts_from_json_array(json_str: &str) -> anyhow::Result<Vec<Con
     }
 
     Ok(contracts)
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use serde_json::json;
+
+    use super::*;
+
+    #[rstest]
+    #[case::string(json!("265598"))]
+    #[case::fraction(json!(3.5))]
+    #[case::null(json!(null))]
+    #[case::boolean(json!(true))]
+    #[case::negative(json!(-1))]
+    #[case::overflow(json!(4_295_232_894_i64))]
+    #[case::large_unsigned(json!(u64::MAX))]
+    fn test_contract_rejects_malformed_con_id(#[case] value: Value) {
+        let error =
+            parse_contract_from_json(&json!({"conId": value, "symbol": "AAPL"})).unwrap_err();
+        assert!(error.to_string().contains("conId"), "{error}");
+    }
+
+    #[rstest]
+    fn test_zero_con_id_cannot_identify_a_contract_on_its_own() {
+        let spec = json!({"conId": 0, "build_options_chain": true});
+        assert!(parse_contract_from_json(&spec).is_err());
+    }
+
+    #[rstest]
+    #[case::absent(json!({"symbol": "AAPL"}), 0)]
+    #[case::unqualified(json!({"conId": 0, "symbol": "AAPL"}), 0)]
+    #[case::id_only(json!({"conId": 265_598}), 265_598)]
+    #[case::largest(json!({"conId": i32::MAX}), i32::MAX)]
+    fn test_contract_preserves_valid_con_id(#[case] spec: Value, #[case] expected: i32) {
+        assert_eq!(
+            parse_contract_from_json(&spec).unwrap().contract_id,
+            expected
+        );
+    }
 }

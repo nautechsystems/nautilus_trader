@@ -408,7 +408,7 @@ pub fn parse_ticker_quote_from_rest(
     )
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct BookDeltaContext {
     instrument_id: InstrumentId,
     sequence: u64,

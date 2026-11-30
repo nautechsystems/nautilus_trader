@@ -26,7 +26,7 @@ use nautilus_model::{
 ///
 /// This struct captures the essential data from a flash loan transaction on decentralized
 /// exchanges (DEXs) that support flash loans.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct FlashEvent {
     /// The decentralized exchange where the event happened.
     pub dex: SharedDex,

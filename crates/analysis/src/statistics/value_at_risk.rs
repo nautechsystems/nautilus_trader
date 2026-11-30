@@ -45,7 +45,7 @@ use crate::{Returns, statistic::PortfolioStatistic};
     reason = "citation contains proper nouns with intra-word capitals"
 )]
 #[repr(C)]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.analysis", from_py_object)

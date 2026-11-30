@@ -63,7 +63,7 @@ pub enum KrakenSpotWsMessage {
     Reconnected,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenWsRequest {
     pub method: KrakenWsMethod,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -73,7 +73,7 @@ pub struct KrakenWsRequest {
 }
 
 /// Parameters for a Kraken WebSocket request, covering both channel subscriptions and order methods.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum KrakenWsParams {
     /// Parameters for subscribe/unsubscribe channel requests.
@@ -89,7 +89,7 @@ pub enum KrakenWsParams {
 }
 
 /// Parameters for channel subscribe/unsubscribe requests.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenWsChannelParams {
     /// Channel to subscribe or unsubscribe.
     pub channel: KrakenWsChannel,
@@ -120,7 +120,7 @@ pub struct KrakenWsChannelParams {
 }
 
 /// Parameters for the `add_order` WebSocket method.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenWsAddOrderParams {
     /// Order type (limit, market, etc.).
     pub order_type: KrakenOrderType,
@@ -173,7 +173,7 @@ pub struct KrakenWsAddOrderParams {
 }
 
 /// Parameters for the `amend_order` WebSocket method.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenWsAmendOrderParams {
     /// Authentication token.
     pub token: SecretString,
@@ -207,7 +207,7 @@ pub struct KrakenWsAmendOrderParams {
 }
 
 /// Parameters for the `cancel_order` WebSocket method.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenWsCancelOrderParams {
     /// Authentication token.
     pub token: SecretString,
@@ -220,7 +220,7 @@ pub struct KrakenWsCancelOrderParams {
 }
 
 /// Parameters for the `batch_add` WebSocket method.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenWsBatchAddParams {
     /// Trading pair symbol shared by all orders in the batch.
     pub symbol: String,
@@ -231,7 +231,7 @@ pub struct KrakenWsBatchAddParams {
 }
 
 /// A single order entry within a `batch_add` request.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenWsBatchAddOrder {
     /// Order type.
     pub order_type: KrakenOrderType,
@@ -276,7 +276,7 @@ pub struct KrakenWsBatchAddOrder {
 }
 
 /// Trigger parameters for stop/take-profit order types.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenWsTriggerParams {
     /// Reference price for the trigger.
     pub reference: KrakenSpotTrigger,
@@ -289,7 +289,7 @@ pub struct KrakenWsTriggerParams {
 }
 
 /// Conditional close order attached to a parent order.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenWsConditionalParams {
     /// Order type for the conditional leg.
     pub order_type: KrakenOrderType,
@@ -310,7 +310,7 @@ pub struct KrakenWsConditionalParams {
 }
 
 /// Response envelope for order-method WebSocket responses.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenWsOrderResponse {
     /// The method that triggered this response.
     pub method: KrakenWsMethod,
@@ -334,7 +334,7 @@ pub struct KrakenWsOrderResponse {
 }
 
 /// Wire shapes for order-method results.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum KrakenWsOrderResponseResult {
     /// Kraken's `batch_add` result, including an empty array.
@@ -353,7 +353,7 @@ impl KrakenWsOrderResponseResult {
 }
 
 /// Object-shaped result for an order-method response.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenWsOrderResult {
     /// Kraken-assigned order ID.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -373,7 +373,7 @@ pub struct KrakenWsOrderResult {
 }
 
 /// Per-order outcome in a legacy `batch_add` result object.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenWsBatchOrderResult {
     /// Whether this individual order succeeded.
     pub success: bool,
@@ -389,7 +389,7 @@ pub struct KrakenWsBatchOrderResult {
 }
 
 /// Per-order acknowledgment in Kraken's `batch_add` result array.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenWsBatchOrderAck {
     /// Kraken-assigned order ID when available.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -402,7 +402,7 @@ pub struct KrakenWsBatchOrderAck {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "method")]
 pub enum KrakenWsResponse {
     #[serde(rename = "pong")]
@@ -415,13 +415,13 @@ pub enum KrakenWsResponse {
     Other,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenWsPong {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub req_id: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenWsSubscribeResponse {
     pub success: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -435,7 +435,7 @@ pub struct KrakenWsSubscribeResponse {
     pub result: Option<KrakenWsSubscriptionResult>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenWsUnsubscribeResponse {
     pub success: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -447,14 +447,14 @@ pub struct KrakenWsUnsubscribeResponse {
     pub symbol: Option<Ustr>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenWsSubscriptionResult {
     pub channel: KrakenWsChannel,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenWsMessage {
     pub channel: KrakenWsChannel,
     #[serde(rename = "type")]
@@ -466,7 +466,7 @@ pub struct KrakenWsMessage {
     pub timestamp: Option<Timestamp>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub(crate) struct KrakenWsRawMessage {
     pub channel: KrakenWsChannel,
     #[serde(rename = "type")]
@@ -474,7 +474,7 @@ pub(crate) struct KrakenWsRawMessage {
     pub data: Vec<Box<RawValue>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenWsTickerData {
     pub symbol: Ustr,
     #[serde(with = "decimal")]
@@ -502,7 +502,7 @@ pub struct KrakenWsTickerData {
     pub timestamp: Timestamp,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenWsTradeData {
     pub symbol: Ustr,
     pub side: KrakenOrderSide,
@@ -515,7 +515,7 @@ pub struct KrakenWsTradeData {
     pub timestamp: Timestamp,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenWsBookData {
     pub symbol: Ustr,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -526,7 +526,7 @@ pub struct KrakenWsBookData {
     pub timestamp: Timestamp,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenWsBookLevel {
     #[serde(with = "decimal")]
     pub price: Decimal,
@@ -534,7 +534,7 @@ pub struct KrakenWsBookLevel {
     pub qty: Decimal,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenWsOhlcData {
     pub symbol: Ustr,
     pub interval: u32,
@@ -555,7 +555,7 @@ pub struct KrakenWsOhlcData {
 }
 
 /// Execution message from the Kraken executions channel.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenWsExecutionData {
     /// Execution type.
     pub exec_type: KrakenExecType,
@@ -679,7 +679,7 @@ pub struct KrakenWsExecutionData {
 
 /// Trigger of a stop, take-profit or trailing order on an executions frame. A frame after the
 /// order's first can carry only some of these fields.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct KrakenWsExecutionTriggers {
     /// Reference price the trigger tracks, as Kraken names it (`last` or `index`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -697,7 +697,7 @@ pub struct KrakenWsExecutionTriggers {
 }
 
 /// Fee information from execution messages.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenWsFee {
     /// Fee asset.
     pub asset: String,

@@ -44,7 +44,7 @@ use crate::{Returns, statistic::PortfolioStatistic, statistics::value_at_risk::p
 /// - Rockafellar, R. T., & Uryasev, S. (2000). "Optimization of Conditional Value-at-Risk".
 ///   *Journal of Risk*, 2(3), 21-41.
 #[repr(C)]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.analysis", from_py_object)

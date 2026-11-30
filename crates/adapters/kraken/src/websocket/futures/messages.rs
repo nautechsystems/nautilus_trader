@@ -65,7 +65,7 @@ pub enum KrakenFuturesWsMessage {
 }
 
 /// Kraken Futures WebSocket feed types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, EnumString, AsRefStr)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, AsRefStr, EnumString, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum KrakenFuturesFeed {
@@ -82,7 +82,7 @@ pub enum KrakenFuturesFeed {
 }
 
 /// Kraken Futures WebSocket subscription channel types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, AsRefStr)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, AsRefStr)]
 #[strum(serialize_all = "snake_case")]
 pub enum KrakenFuturesChannel {
     Book,
@@ -95,7 +95,7 @@ pub enum KrakenFuturesChannel {
 }
 
 /// Kraken Futures WebSocket event types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KrakenFuturesEvent {
     Subscribe,
@@ -110,7 +110,7 @@ pub enum KrakenFuturesEvent {
 
 /// Message type classification for efficient routing.
 /// Used to classify incoming WebSocket messages without full deserialization.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KrakenFuturesMessageType {
     // Private feeds (execution)
     OpenOrdersSnapshot,
@@ -182,7 +182,7 @@ pub fn classify_futures_message(value: &Value) -> KrakenFuturesMessageType {
 }
 
 /// Subscribe/unsubscribe request for Kraken Futures WebSocket.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenFuturesRequest {
     pub event: KrakenFuturesEvent,
     pub feed: KrakenFuturesFeed,
@@ -190,7 +190,7 @@ pub struct KrakenFuturesRequest {
 }
 
 /// Response to a subscription request.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenFuturesSubscriptionResponse {
     pub event: KrakenFuturesEvent,
     pub feed: KrakenFuturesFeed,
@@ -198,7 +198,7 @@ pub struct KrakenFuturesSubscriptionResponse {
 }
 
 /// Error response from Kraken Futures WebSocket.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenFuturesErrorResponse {
     pub event: KrakenFuturesEvent,
     #[serde(default)]
@@ -206,21 +206,21 @@ pub struct KrakenFuturesErrorResponse {
 }
 
 /// Info message from Kraken Futures WebSocket (sent on connection).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenFuturesInfoMessage {
     pub event: KrakenFuturesEvent,
     pub version: i32,
 }
 
 /// Heartbeat message from Kraken Futures WebSocket.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenFuturesHeartbeat {
     pub feed: KrakenFuturesFeed,
     pub time: i64,
 }
 
 /// Ticker data from Kraken Futures WebSocket (uses snake_case).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenFuturesTickerData {
     pub feed: KrakenFuturesFeed,
     pub product_id: Ustr,
@@ -281,7 +281,7 @@ pub struct KrakenFuturesTickerData {
 }
 
 /// Trade data from Kraken Futures WebSocket (uses snake_case).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenFuturesTradeData {
     pub feed: KrakenFuturesFeed,
     pub product_id: Ustr,
@@ -299,7 +299,7 @@ pub struct KrakenFuturesTradeData {
 }
 
 /// Trade snapshot from Kraken Futures WebSocket (sent on subscription).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenFuturesTradeSnapshot {
     pub feed: KrakenFuturesFeed,
     pub product_id: Ustr,
@@ -307,7 +307,7 @@ pub struct KrakenFuturesTradeSnapshot {
 }
 
 /// Book snapshot from Kraken Futures WebSocket (uses snake_case).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenFuturesBookSnapshot {
     pub feed: KrakenFuturesFeed,
     pub product_id: Ustr,
@@ -320,7 +320,7 @@ pub struct KrakenFuturesBookSnapshot {
 }
 
 /// Book delta from Kraken Futures WebSocket (uses snake_case).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenFuturesBookDelta {
     pub feed: KrakenFuturesFeed,
     pub product_id: Ustr,
@@ -334,7 +334,7 @@ pub struct KrakenFuturesBookDelta {
 }
 
 /// Price level in order book.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenFuturesBookLevel {
     #[serde(with = "decimal")]
     pub price: Decimal,
@@ -343,7 +343,7 @@ pub struct KrakenFuturesBookLevel {
 }
 
 /// Challenge request for WebSocket authentication.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct KrakenFuturesChallengeRequest {
     pub event: KrakenFuturesEvent,
     pub api_key: SecretString,
@@ -356,14 +356,14 @@ impl Zeroize for KrakenFuturesChallengeRequest {
 }
 
 /// Challenge response from WebSocket.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct KrakenFuturesChallengeResponse {
     pub event: KrakenFuturesEvent,
     pub message: String,
 }
 
 /// Authenticated subscription request for private feeds.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct KrakenFuturesPrivateSubscribeRequest {
     pub event: KrakenFuturesEvent,
     pub feed: KrakenFuturesFeed,
@@ -381,7 +381,7 @@ impl Zeroize for KrakenFuturesPrivateSubscribeRequest {
 }
 
 /// Open order from Kraken Futures WebSocket.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenFuturesOpenOrder {
     pub instrument: Ustr,
     pub time: i64,
@@ -417,7 +417,7 @@ pub struct KrakenFuturesOpenOrder {
 }
 
 /// Open orders snapshot from Kraken Futures WebSocket.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenFuturesOpenOrdersSnapshot {
     pub feed: KrakenFuturesFeed,
     #[serde(default)]
@@ -427,7 +427,7 @@ pub struct KrakenFuturesOpenOrdersSnapshot {
 
 /// Open orders delta/update from Kraken Futures WebSocket.
 /// Used when full order details are provided (new orders, updates).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenFuturesOpenOrdersDelta {
     pub feed: KrakenFuturesFeed,
     pub order: KrakenFuturesOpenOrder,
@@ -461,7 +461,7 @@ impl KrakenFuturesOpenOrdersDelta {
 
 /// Open orders cancel notification from Kraken Futures WebSocket.
 /// Used when an order is canceled - contains only order identifiers.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenFuturesOpenOrdersCancel {
     pub feed: KrakenFuturesFeed,
     pub order_id: String,
@@ -472,7 +472,7 @@ pub struct KrakenFuturesOpenOrdersCancel {
 }
 
 /// Fill from Kraken Futures WebSocket.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenFuturesFill {
     #[serde(alias = "product_id")]
     pub instrument: Option<Ustr>,
@@ -495,7 +495,7 @@ pub struct KrakenFuturesFill {
 }
 
 /// Fills snapshot from Kraken Futures WebSocket.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenFuturesFillsSnapshot {
     pub feed: KrakenFuturesFeed,
     #[serde(default)]
@@ -505,7 +505,7 @@ pub struct KrakenFuturesFillsSnapshot {
 
 /// Fills delta/update from Kraken Futures WebSocket.
 /// Note: Kraken sends fills updates in array format (same as snapshot).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenFuturesFillsDelta {
     pub feed: KrakenFuturesFeed,
     #[serde(default)]

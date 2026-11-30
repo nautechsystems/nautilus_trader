@@ -375,7 +375,7 @@ fn validate_manifest(
 /// Operators key on [`VerifyReport::is_clean`] for the binary verdict and walk
 /// [`VerifyReport::findings`] for the actionable items. The verifier never
 /// quarantines on its own: that is the supervisor's call given the report.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifyReport {
     /// The id of the verified run, copied from the manifest.
     pub run_id: RunId,
@@ -398,7 +398,7 @@ impl VerifyReport {
 }
 
 /// One actionable integrity finding from a verifier run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VerifyFinding {
     /// The recomputed canonical hash of `seq` did not match the stored value.
     HashMismatch {
@@ -459,7 +459,7 @@ pub enum VerifyFinding {
 }
 
 /// An inclusive `[from, to]` range of missing seqs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GapRange {
     /// First missing seq.
     pub from: u64,
@@ -473,7 +473,7 @@ pub struct GapRange {
 /// `venue_order_id` indices because the rebuild is not yet payload-aware. Variants for
 /// rebuild-vs-stored mismatches (missing from stored, divergent seq, unknown key) will
 /// land when wrapper-type encoders provide a payload-derived projection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IndexDrift {
     /// The stored index points at a seq that does not exist inside the high-watermark.
     DanglingTarget {
@@ -488,7 +488,7 @@ pub enum IndexDrift {
 }
 
 /// A manifest field flagged by [`VerifyFinding::ManifestMismatch`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ManifestField {
     /// `manifest.high_watermark` does not match the durable last seq.
     HighWatermark,

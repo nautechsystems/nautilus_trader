@@ -105,7 +105,7 @@ impl PolymarketMakerOrder {
 }
 
 /// Human-readable label for a Polymarket instrument.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketLabel {
     pub description: String,
     pub outcome: String,

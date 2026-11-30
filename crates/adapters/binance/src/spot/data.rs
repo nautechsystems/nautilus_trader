@@ -2251,7 +2251,7 @@ impl BinanceSpotDataClient {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 enum SpotWsClient {
     Sbe(BinanceSpotWebSocketClient),
     JsonPublic(BinanceSpotPublicJsonWebSocketClient),

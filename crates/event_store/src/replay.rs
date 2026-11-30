@@ -34,10 +34,12 @@ use nautilus_common::{
     },
 };
 use nautilus_core::{DurationNanos, Params, UUID4, UnixNanos};
-use nautilus_execution::engine::settlement::{settle_instrument_close, settlement_close};
+use nautilus_execution::engine::settlement::{
+    option_expiration, option_is_settled, settle_instrument_close, settlement_close,
+};
 use nautilus_model::{
     data::{Bar, BatchView, InstrumentClose, QuoteTick, TradeTick},
-    enums::{OmsType, OrderSide, PositionSide},
+    enums::{InstrumentCloseType, OmsType, OrderSide, PositionSide},
     events::{
         AccountState, OrderEventAny, OrderFillVoided, OrderFilled, OrderInitialized,
         PositionAdjusted, PositionChanged, PositionClosed, PositionOpened,
@@ -1485,6 +1487,10 @@ fn apply_order_filled(
         apply_result(entry, cache.update_order(&event))?;
     }
 
+    if option_is_settled(cache, fill.account_id, fill.instrument_id) {
+        return Ok(true);
+    }
+
     let flip_applied = apply_flip_fill(cache, entry, &fill, context)?;
 
     if flip_applied {
@@ -1602,7 +1608,6 @@ fn apply_fill_to_position(
         return Ok(true);
     };
 
-    // Live execution applies a fill after settlement to its order only
     if settlement_close(cache, &fill.instrument_id).is_some() {
         return Ok(true);
     }
@@ -1688,7 +1693,10 @@ fn apply_fill_void_to_order_and_positions(
 
     // Live execution applies a void after settlement to its order only
     let corrected_positions = match original_fill.filter(|fill| fill.position_id.is_some()) {
-        Some(original_fill) if settlement_close(cache, &fill_voided.instrument_id).is_none() => {
+        Some(original_fill)
+            if settlement_close(cache, &fill_voided.instrument_id).is_none()
+                && !option_is_settled(cache, fill_voided.account_id, fill_voided.instrument_id) =>
+        {
             prepare_fill_void_positions(cache, entry, fill_voided, original_fill.event_id)?
         }
         _ => Vec::new(),
@@ -2056,6 +2064,28 @@ fn apply_position_closed(
         return Ok(false);
     };
 
+    if closed.closing_order_id.is_none()
+        && position.is_open()
+        && option_expiration(cache, closed.instrument_id) == Some(closed.ts_event)
+    {
+        if position.account_id != closed.account_id || position.quantity != closed.last_qty {
+            return Err(apply_error(
+                entry,
+                "delivery exposure differs from cached option position",
+            ));
+        }
+
+        let close = InstrumentClose::new(
+            closed.instrument_id,
+            closed.last_px,
+            InstrumentCloseType::ContractExpired,
+            closed.ts_event,
+            closed.ts_init,
+        );
+
+        apply_result(entry, position.apply_instrument_close(close))?;
+    }
+
     let journal = (
         position.instrument_id,
         position.entry,
@@ -2235,8 +2265,8 @@ mod tests {
             TradeId, VenueOrderId,
         },
         instruments::{
-            Instrument, InstrumentAny,
-            stubs::{audusd_sim, binary_option},
+            CryptoOption, Instrument, InstrumentAny,
+            stubs::{audusd_sim, binary_option, crypto_option_btc_deribit},
         },
         orders::{Order, OrderList},
         types::{Currency, Money, Price, Quantity},
@@ -5315,6 +5345,105 @@ mod tests {
         assert_eq!(late_order.filled_qty(), Quantity::from("5.00"));
         assert_eq!(opening_order.voided_qty(), Quantity::from("4.00"));
         assert_eq!(cache.instrument_close(&close.instrument_id), Some(&close));
+    }
+
+    #[rstest::rstest]
+    #[case::same_position(false)]
+    #[case::another_accounts_position(true)]
+    fn option_delivery_replay_restores_position_and_keeps_later_fills_off_it(
+        mut crypto_option_btc_deribit: CryptoOption,
+        #[case] routes_to_other_account: bool,
+    ) {
+        crypto_option_btc_deribit.quote_currency = Currency::USDC();
+        crypto_option_btc_deribit.settlement_currency = Currency::USDC();
+        let expiry = crypto_option_btc_deribit.expiration_ns;
+        let instrument = InstrumentAny::CryptoOption(crypto_option_btc_deribit);
+        let opening = binary_order_events(&instrument, "O-OPEN", "0.10", "0.40");
+
+        let [_, _, _, OrderEventAny::Filled(mut late_fill)] =
+            binary_order_events(&instrument, "O-LATE", "0.10", "0.50")
+        else {
+            unreachable!();
+        };
+
+        let OrderEventAny::Filled(fill) = &opening[3] else {
+            unreachable!();
+        };
+
+        let other_position = routes_to_other_account.then(|| {
+            let mut other_fill = fill.clone();
+            other_fill.account_id = AccountId::from("DERIBIT-OTHER");
+            other_fill.position_id = Some(PositionId::from("P-OTHER"));
+            other_fill.last_qty = Quantity::from("0.05");
+            late_fill.position_id = other_fill.position_id;
+            late_fill.order_side = OrderSide::Sell;
+            Position::new(&instrument, other_fill)
+        });
+
+        let late = filled_order_events(&late_fill);
+
+        let close_price = Price::from("0.70");
+
+        let close = InstrumentClose::new(
+            instrument.id(),
+            close_price,
+            InstrumentCloseType::ContractExpired,
+            expiry,
+            expiry,
+        );
+
+        let mut position = Position::new(&instrument, fill.clone());
+        let last_qty = position.quantity;
+        position.apply_instrument_close(close).unwrap();
+        let closed = PositionClosed::create_from_instrument_close(
+            &position,
+            &close,
+            last_qty,
+            UUID4::new(),
+            expiry,
+        );
+        let mut entries: Vec<_> = opening
+            .iter()
+            .enumerate()
+            .map(|(index, event)| append_order_event(index as u64 + 1, event))
+            .collect();
+        entries.push(append_position_event(
+            5,
+            &PositionEvent::PositionClosed(closed),
+        ));
+        entries.extend(
+            late.iter()
+                .enumerate()
+                .map(|(index, event)| append_order_event(index as u64 + 6, event)),
+        );
+        let reader = reader_with_entries("run-option-delivery-replay", &entries);
+        let mut cache = Cache::default();
+        cache.add_instrument(instrument).unwrap();
+        if let Some(position) = &other_position {
+            cache
+                .add_position_without_order(position, OmsType::Netting)
+                .unwrap();
+        }
+
+        let report = replay_cache_snapshot_tail(&mut cache, &reader).unwrap();
+
+        let replayed = cache.position_owned(&position.id).unwrap();
+        let late_order = cache.order_owned(&ClientOrderId::from("O-LATE")).unwrap();
+        assert_eq!(report.applied_entries, 9);
+        assert_eq!(report.ignored_entries, 0);
+        assert_eq!(replayed.events, vec![fill.clone()]);
+        assert_eq!(replayed.ts_closed, Some(expiry));
+        assert_eq!(replayed.realized_pnl, Some(Money::from("0.03 USDC")));
+        assert!(replayed.is_settled());
+        assert!(cache.is_position_closed(&position.id));
+        assert_eq!(late_order.status(), OrderStatus::Filled);
+
+        if let Some(position) = other_position {
+            let other = cache.position_owned(&position.id).unwrap();
+            assert_eq!(other.quantity, position.quantity);
+            assert_eq!(other.events, position.events);
+            assert!(cache.is_position_open(&position.id));
+        }
     }
 
     #[rstest]

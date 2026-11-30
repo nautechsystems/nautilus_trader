@@ -43,7 +43,7 @@ const CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(200);
 /// Explicit owner and Builder credentials for session administration.
 ///
 /// Keep this configuration outside the trading runtime. Credentials do not fall back to the environment.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketSessionKeyClientConfig {
     pub private_key: SecretString,
     pub api_key: SecretString,
@@ -59,7 +59,7 @@ pub struct PolymarketSessionKeyClientConfig {
 }
 
 /// Active session authorization. Contains no private key or API credentials.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct PolymarketSessionKey {
     pub address: String,
     pub scopes: Vec<String>,

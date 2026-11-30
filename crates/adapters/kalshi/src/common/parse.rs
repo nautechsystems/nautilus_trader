@@ -63,7 +63,7 @@ pub fn parse_ticker(instrument_id: InstrumentId) -> anyhow::Result<String> {
 /// Native limit submission enforces the lattice through `contains`; simulation does not.
 ///
 /// Storage uses six decimal places independently of the current venue grid.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct KalshiPriceGrid {
     ranges: Vec<PriceRange>,
     increment: Price,

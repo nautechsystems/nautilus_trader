@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Validate workspace crates or publish them to crates.io one at a time in dependency order.
+# Validate workspace crates or publish the missing versions to crates.io in one batch.
 #
 # Usage:
 #   publish-cargo-crates.sh [--check|--dry-run]
@@ -8,7 +8,7 @@
 #   CARGO_REGISTRY_TOKEN - crates.io token, preferably from trusted publishing
 #
 # Optional env:
-#   CARGO_PUBLISH_ATTEMPTS             - cargo publish attempts per crate (default: 3)
+#   CARGO_PUBLISH_ATTEMPTS             - cargo publish attempts (default: 3)
 #   CARGO_PUBLISH_DELAY_SECONDS        - default delay for polling, retries, and success sleeps
 #   CARGO_PUBLISH_POLL_SECONDS         - delay between visibility polls
 #   CARGO_PUBLISH_RETRY_DELAY_SECONDS  - retry delay floor after cargo publish failures
@@ -62,6 +62,7 @@ github_repository="${GITHUB_REPOSITORY:-nautechsystems/nautilus_trader}"
 github_run_id="${GITHUB_RUN_ID:-local}"
 default_user_agent="nautilus-trader-ci (${github_url}/${github_repository}/actions/runs/${github_run_id})"
 cargo_publish_user_agent="${CARGO_PUBLISH_USER_AGENT:-$default_user_agent}"
+crates_io_api_requested=false
 
 if [[ "$publish_mode" == publish && -z "${CARGO_REGISTRY_TOKEN:-}" ]]; then
   echo "::error::CARGO_REGISTRY_TOKEN not set."
@@ -116,6 +117,7 @@ trap 'rm -rf "$work_dir"' EXIT
 
 metadata_file="${work_dir}/metadata.json"
 publish_plan_file="${work_dir}/publish-plan.tsv"
+pending_plan_file="${work_dir}/pending-plan.tsv"
 blocked_dependencies_file="${work_dir}/blocked-dependencies.tsv"
 blocked_dependency_sources_file="${work_dir}/blocked-dependency-sources.tsv"
 response_file="${work_dir}/response.json"
@@ -277,7 +279,15 @@ version_exists() {
   local crate_version=$2
   local http_status
 
-  http_status="$(curl_crate_version "$crate_name" "$crate_version")"
+  # The crates.io API allows one request per second
+  if [[ "$crates_io_api_requested" == true ]]; then
+    sleep 1
+  fi
+  crates_io_api_requested=true
+  http_status="$(curl_crate_version "$crate_name" "$crate_version")" || {
+    echo "::error::crates.io API transfer failed for ${crate_name} ${crate_version} (curl exit $?)." >&2
+    return 2
+  }
   case "$http_status" in
     200)
       return 0
@@ -299,10 +309,13 @@ index_version_exists() {
   local crate_version=$2
   local http_status
 
-  http_status="$(curl_sparse_index "$crate_name")"
+  http_status="$(curl_sparse_index "$crate_name")" || {
+    echo "::error::crates.io sparse index transfer failed for ${crate_name} ${crate_version} (curl exit $?)." >&2
+    return 2
+  }
   case "$http_status" in
     200)
-      jq -e --arg version "$crate_version" 'select(.vers == $version)' \
+      jq -se --arg version "$crate_version" 'any(.[]; .vers == $version)' \
         "$index_response_file" > /dev/null
       ;;
     404)
@@ -454,64 +467,84 @@ success_sleep() {
   fi
 }
 
-publish_crate() {
-  local crate_name=$1
-  local crate_version=$2
+select_pending_packages() {
+  local crate_name
+  local crate_version
   local exists_status=0
+  local remaining_plan_file="${pending_plan_file}.next"
+
+  : > "$remaining_plan_file"
+  while IFS=$'\t' read -r crate_name crate_version; do
+    exists_status=0
+    version_exists "$crate_name" "$crate_version" || exists_status=$?
+    if [[ "$exists_status" -eq 1 ]]; then
+      exists_status=0
+      index_version_exists "$crate_name" "$crate_version" || exists_status=$?
+    fi
+    case "$exists_status" in
+      0)
+        wait_for_version "$crate_name" "$crate_version"
+        echo "Skipping ${crate_name} ${crate_version}: already published."
+        ;;
+      1)
+        printf '%s\t%s\n' "$crate_name" "$crate_version" >> "$remaining_plan_file"
+        ;;
+      *)
+        return "$exists_status"
+        ;;
+    esac
+  done < "$pending_plan_file"
+  mv "$remaining_plan_file" "$pending_plan_file"
+}
+
+publish_packages() {
+  local crate_name
+  local package_args=()
+
+  while IFS=$'\t' read -r crate_name _; do
+    package_args+=(--package "$crate_name")
+  done < "$pending_plan_file"
+
+  # Cargo packages sibling crates together before they enter the registry's cooldown window
+  cargo publish "$@" --locked --no-verify "${package_args[@]}"
+}
+
+publish_batch() {
+  local crate_name
+  local crate_version
+  local attempt
   local status=0
 
-  set +e
-  version_exists "$crate_name" "$crate_version"
-  exists_status=$?
-  set -e
-
-  if [[ "$exists_status" -eq 0 ]]; then
-    echo "Skipping ${crate_name} ${crate_version}: already published."
-    return 0
-  fi
-  if [[ "$exists_status" -ne 1 ]]; then
-    return "$exists_status"
-  fi
-
   for attempt in $(seq 1 "$cargo_publish_attempts"); do
-    echo "Publishing ${crate_name} ${crate_version} (attempt ${attempt}/${cargo_publish_attempts})"
-
-    set +e
-    # CI already verifies the workspace builds before this script runs. The
-    # publish plan still orders normal, dev, and build path dependencies because
-    # Cargo resolves them during package preparation.
-    cargo publish --locked --no-verify --package "$crate_name"
-    status=$?
-    set -e
-
-    if [[ "$status" -eq 0 ]]; then
-      wait_for_version "$crate_name" "$crate_version"
-      success_sleep
+    select_pending_packages
+    if [[ ! -s "$pending_plan_file" ]]; then
       return 0
     fi
 
-    set +e
-    version_exists "$crate_name" "$crate_version"
-    exists_status=$?
-    set -e
-
-    if [[ "$exists_status" -eq 0 ]]; then
-      echo "Treating ${crate_name} ${crate_version} as published after cargo exited ${status}."
-      wait_for_version "$crate_name" "$crate_version"
+    echo "Publishing missing crates (attempt ${attempt}/${cargo_publish_attempts})"
+    if publish_packages; then
+      while IFS=$'\t' read -r crate_name crate_version; do
+        wait_for_version "$crate_name" "$crate_version"
+      done < "$pending_plan_file"
       success_sleep
       return 0
-    fi
-    if [[ "$exists_status" -ne 1 ]]; then
-      return "$exists_status"
+    else
+      status=$?
     fi
 
     if [[ "$attempt" -lt "$cargo_publish_attempts" ]]; then
-      echo "cargo publish failed for ${crate_name} (exit=${status}), retrying (${attempt}/${cargo_publish_attempts})"
+      echo "Cargo publish failed (exit=${status}), checking for partial uploads before retrying."
       retry_sleep "$attempt"
     fi
   done
 
-  echo "::error::Failed to publish ${crate_name} ${crate_version} after ${cargo_publish_attempts} attempts."
+  select_pending_packages
+  if [[ ! -s "$pending_plan_file" ]]; then
+    return 0
+  fi
+
+  echo "::error::Cargo publish failed after ${cargo_publish_attempts} attempts. Versions still missing:"
+  cat "$pending_plan_file"
   return "$status"
 }
 
@@ -526,26 +559,25 @@ check_blocked_dependencies
 echo "Publishing crates in dependency order:"
 nl -w1 -s'. ' "$publish_plan_file"
 
-run_consumer_check() {
-  env \
-    -u CARGO_REGISTRY_TOKEN \
-    -u CARGO_REGISTRIES_CRATES_IO_TOKEN \
-    bash "$consumer_check" "$publish_plan_file"
-}
+if [[ "$publish_mode" != check ]]; then
+  cp "$publish_plan_file" "$pending_plan_file"
+fi
 
 case "$publish_mode" in
   check)
     echo "Cargo crate publish plan is valid."
     ;;
   dry_run)
-    run_consumer_check
+    unset CARGO_REGISTRY_TOKEN CARGO_REGISTRIES_CRATES_IO_TOKEN
+    select_pending_packages
+    if [[ -s "$pending_plan_file" ]]; then
+      publish_packages --dry-run
+    fi
+    bash "$consumer_check" "$publish_plan_file"
     echo "Finished dry-running Cargo crates."
     ;;
   publish)
-    while IFS=$'\t' read -r crate_name crate_version; do
-      publish_crate "$crate_name" "$crate_version"
-    done < "$publish_plan_file"
-
+    publish_batch
     echo "Finished publishing Cargo crates."
     ;;
 esac

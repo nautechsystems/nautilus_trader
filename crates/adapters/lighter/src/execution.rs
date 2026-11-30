@@ -112,7 +112,10 @@ use crate::{
             LighterSelfTradeBehaviorMode, LighterSelfTradeEqualityMode, LighterTxStatus,
             LighterTxType,
         },
-        parse::{parse_price_from_ticks, parse_quantity_from_ticks, quantity_from_decimal},
+        parse::{
+            parse_optional_millis_to_nanos, parse_price_from_ticks, parse_quantity_from_ticks,
+            quantity_from_decimal,
+        },
         rate_limit::{LighterTxRateLimiter, await_tx_quota, build_tx_rate_limiter, resolve_quota},
         symbol::{
             MARKET_ID_INFO_KEY, MarketRegistry, format_venue_symbol,
@@ -137,7 +140,7 @@ use crate::{
     signing::{
         auth_token::{build_auth_token_for, fresh_k},
         curve::Scalar,
-        nonce::NonceError,
+        nonce::{NonceAllocation, NonceError},
         tx::{
             ApproveIntegratorTxInfo, CancelAllOrdersTxInfo, CancelOrderTxInfo,
             CreateGroupedOrdersTxInfo, CreateOrderTxInfo, L2TxAttributes, ModifyOrderTxInfo,
@@ -1804,7 +1807,7 @@ impl LighterExecutionClient {
             || {
                 self.dispatch
                     .nonce_manager
-                    .next_nonce(credential.account_index(), credential.api_key_index())
+                    .allocate(credential.account_index(), credential.api_key_index())
             },
         ) {
             Ok(reservation) => reservation,
@@ -1815,7 +1818,7 @@ impl LighterExecutionClient {
             Err(e) => anyhow::bail!("failed to allocate Lighter nonce: {e}"),
         };
 
-        let nonce = send_reservation.nonce;
+        let nonce = send_reservation.allocation.nonce;
 
         let now_ns = self.clock.get_time_ns().as_u64() as i64;
         let expired_at = (now_ns / 1_000_000).saturating_add(DEFAULT_TX_EXPIRY_MS);
@@ -2451,6 +2454,7 @@ impl LighterExecutionClient {
                 },
                 submitted_at: clock.get_time_ns(),
                 nonce,
+                nonce_allocation_id: send_reservation.allocation.id,
                 api_key_index,
                 tx_hash,
             };
@@ -2794,6 +2798,7 @@ impl LighterExecutionClient {
                 kind: PendingSendTxKind::Other,
                 submitted_at: clock.get_time_ns(),
                 nonce: captured_nonce,
+                nonce_allocation_id: send_reservation.allocation.id,
                 api_key_index: captured_api_key_index,
                 tx_hash: captured_tx_hash,
             });
@@ -2861,14 +2866,14 @@ fn emit_lighter_position_reports(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AuthTokenRefreshOutcome {
     Rotated,
     Cancelled,
     Exhausted,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct AuthTokenRefreshBackoff {
     initial_delay: Duration,
     max_delay: Duration,
@@ -3099,7 +3104,7 @@ struct ReservedTxContext {
     send_reservation: TxSendReservation,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct TxSendSequencer {
     state: Arc<Mutex<TxSendSequencerState>>,
     version: Arc<AtomicU64>,
@@ -3120,7 +3125,7 @@ impl TxSendSequencer {
         &self,
         account_index: i64,
         api_key_index: u8,
-        allocate_nonce: impl FnOnce() -> Result<i64, NonceError>,
+        allocate_nonce: impl FnOnce() -> Result<NonceAllocation, NonceError>,
     ) -> Result<TxSendReservation, NonceError> {
         let key = TxSendKey {
             account_index,
@@ -3128,19 +3133,19 @@ impl TxSendSequencer {
         };
 
         let mut state = self.state.lock();
-        let nonce = allocate_nonce()?;
+        let allocation = allocate_nonce()?;
         *state
             .pending
             .entry(key)
             .or_default()
-            .entry(nonce)
+            .entry(allocation.nonce)
             .or_default() += 1;
         drop(state);
         self.notify_waiters();
         Ok(TxSendReservation {
             sequencer: self.clone(),
             key,
-            nonce,
+            allocation,
             released: false,
             nonce_guard: None,
             connection_epoch: 0,
@@ -3210,7 +3215,7 @@ struct TxSendSequencerState {
     pending: BTreeMap<TxSendKey, BTreeMap<i64, usize>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct TxSendKey {
     account_index: i64,
     api_key_index: u8,
@@ -3220,7 +3225,7 @@ struct TxSendKey {
 struct TxSendReservation {
     sequencer: TxSendSequencer,
     key: TxSendKey,
-    nonce: i64,
+    allocation: NonceAllocation,
     released: bool,
     nonce_guard: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
     connection_epoch: u64,
@@ -3238,7 +3243,9 @@ impl TxSendReservation {
     }
 
     async fn wait_for_turn(&self) {
-        self.sequencer.wait_for_turn(self.key, self.nonce).await;
+        self.sequencer
+            .wait_for_turn(self.key, self.allocation.nonce)
+            .await;
     }
 
     fn release(&mut self) {
@@ -3246,7 +3253,7 @@ impl TxSendReservation {
             return;
         }
 
-        self.sequencer.release(self.key, self.nonce);
+        self.sequencer.release(self.key, self.allocation.nonce);
         self.nonce_guard.take();
         self.released = true;
     }
@@ -3436,6 +3443,7 @@ impl FanoutDispatchContext {
                     kind: PendingSendTxKind::Other,
                     submitted_at: clock.get_time_ns(),
                     nonce: context.nonce,
+                    nonce_allocation_id: send_reservation.allocation.id,
                     api_key_index: context.api_key_index,
                     tx_hash: dispatched_hash.clone(),
                 });
@@ -3677,7 +3685,7 @@ impl FanoutDispatchContext {
             self.credential.account_index(),
             self.credential.api_key_index(),
             || {
-                self.dispatch.nonce_manager.next_nonce(
+                self.dispatch.nonce_manager.allocate(
                     self.credential.account_index(),
                     self.credential.api_key_index(),
                 )
@@ -3692,7 +3700,7 @@ impl FanoutDispatchContext {
             Err(e) => anyhow::bail!("failed to allocate Lighter nonce: {e}"),
         };
 
-        let nonce = send_reservation.nonce;
+        let nonce = send_reservation.allocation.nonce;
 
         let now_ns = self.clock.get_time_ns().as_u64() as i64;
         let expired_at = (now_ns / 1_000_000).saturating_add(DEFAULT_TX_EXPIRY_MS);
@@ -3862,6 +3870,7 @@ impl FanoutDispatchContext {
                 kind: PendingSendTxKind::CreateGroup { orders },
                 submitted_at: UnixNanos::default(),
                 nonce: reserved.context.nonce,
+                nonce_allocation_id: reserved.send_reservation.allocation.id,
                 api_key_index: reserved.context.api_key_index,
                 tx_hash: signed.tx_hash_hex(),
             },
@@ -3895,6 +3904,7 @@ impl FanoutDispatchContext {
             },
             submitted_at: self.clock.get_time_ns(),
             nonce,
+            nonce_allocation_id: send_reservation.allocation.id,
             api_key_index,
             tx_hash,
         });
@@ -4225,6 +4235,7 @@ impl FanoutDispatchContext {
             },
             submitted_at: self.clock.get_time_ns(),
             nonce: prepared.nonce,
+            nonce_allocation_id: prepared.send_reservation.allocation.id,
             api_key_index: prepared.api_key_index,
             tx_hash: prepared.tx_hash.clone(),
         });
@@ -4372,6 +4383,7 @@ impl From<PreparedCreateOrder> for PreparedBatchTx {
                 },
                 submitted_at: UnixNanos::default(),
                 nonce: prepared.nonce,
+                nonce_allocation_id: prepared.send_reservation.allocation.id,
                 api_key_index: prepared.api_key_index,
                 tx_hash: prepared.tx_hash,
             },
@@ -4397,6 +4409,7 @@ impl From<PreparedModifyOrder> for PreparedBatchTx {
                 },
                 submitted_at: UnixNanos::default(),
                 nonce: prepared.nonce,
+                nonce_allocation_id: prepared.send_reservation.allocation.id,
                 api_key_index: prepared.api_key_index,
                 tx_hash: prepared.tx_hash,
             },
@@ -4423,6 +4436,7 @@ impl From<(PreparedCancelOrder, bool)> for PreparedBatchTx {
                 },
                 submitted_at: UnixNanos::default(),
                 nonce: prepared.nonce,
+                nonce_allocation_id: prepared.send_reservation.allocation.id,
                 api_key_index: prepared.api_key_index,
                 tx_hash: prepared.tx_hash,
             },
@@ -4692,52 +4706,59 @@ fn spawn_order_probe(pending: &PendingSendTx, context: AckedOrderProbeContext, r
     }
 
     let pending_tasks = context.pending_tasks.clone();
-
-    let future = async move {
-        tokio::select! {
-            () = context.cancellation_token.cancelled() => return,
-            () = tokio::time::sleep(ACKED_ORDER_LOOKUP_DELAY) => {}
-        }
-
-        if let Some(pending) = action {
-            let result = if let PendingSendTxKind::Cancel {
-                client_order_id, ..
-            } = pending.kind
-            {
-                let Some(token) = context.dispatch.pending_cancel_token(
-                    &client_order_id,
-                    pending.connection_epoch,
-                    pending.nonce,
-                ) else {
-                    return;
-                };
-
-                tokio::select! {
-                    biased;
-                    () = context.cancellation_token.cancelled() => return,
-                    () = token.cancelled() => return,
-                    result = probe_acked_action(&pending,&context) => result,
-                }
-            } else {
-                probe_acked_action(&pending, &context).await
-            };
-
-            if let Err(e) = result {
-                log::warn!("Lighter acknowledged action probe failed: {e}");
-            }
-
-            return;
-        }
-
-        if let Some(probe) = probe
-            && let Err(e) = probe_acked_create(&probe, &context).await
-        {
-            log::warn!("Lighter create outcome probe failed: {e:?}");
-        }
-    };
-
+    let future = run_order_probe(action, probe, context);
     if let Err(e) = pending_tasks.spawn(future) {
         log::debug!("Skipping Lighter acknowledged-order probe during shutdown: {e}");
+    }
+}
+
+async fn run_order_probe(
+    action: Option<PendingSendTx>,
+    probe: Option<AckedOrderProbe>,
+    context: AckedOrderProbeContext,
+) {
+    tokio::select! {
+        () = context.cancellation_token.cancelled() => return,
+        () = tokio::time::sleep(ACKED_ORDER_LOOKUP_DELAY) => {}
+    }
+
+    if let Some(pending) = action {
+        run_acked_action_probe(&pending, &context).await;
+        return;
+    }
+
+    if let Some(probe) = probe
+        && let Err(e) = probe_acked_create(&probe, &context).await
+    {
+        log::warn!("Lighter create outcome probe failed: {e:?}");
+    }
+}
+
+async fn run_acked_action_probe(pending: &PendingSendTx, context: &AckedOrderProbeContext) {
+    let result = if let PendingSendTxKind::Cancel {
+        client_order_id, ..
+    } = pending.kind
+    {
+        let Some(token) = context.dispatch.pending_cancel_token(
+            &client_order_id,
+            pending.connection_epoch,
+            pending.nonce,
+        ) else {
+            return;
+        };
+
+        tokio::select! {
+            biased;
+            () = context.cancellation_token.cancelled() => return,
+            () = token.cancelled() => return,
+            result = probe_acked_action(pending, context) => result,
+        }
+    } else {
+        probe_acked_action(pending, context).await
+    };
+
+    if let Err(e) = result {
+        log::warn!("Lighter acknowledged action probe failed: {e}");
     }
 }
 
@@ -6055,7 +6076,7 @@ fn acked_tx_error_detail(app_error: &str) -> &str {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct AckedOrderProbe {
     order: Box<OrderAny>,
     client_order_index: i64,
@@ -6113,8 +6134,7 @@ impl AckedOrderProbe {
 // no fallback on a miss); otherwise pop only when one transaction is pending
 // for Ack, or head-within-window for BareError. Create emits OrderRejected,
 // cancel/modify emit their typed rejections, and Other recovers via
-// reconciliation. All attributed rejections roll the nonce back when still
-// the latest issuance.
+// reconciliation. Nonce rollback requires the rejected allocation to still own the tail.
 // Returns true on an invalid-nonce code: the sequential stream is wedged and
 // needs a hard refresh.
 #[expect(
@@ -6208,10 +6228,11 @@ fn reject_pending_sendtx(
     );
 
     if let Some(account_index) = account_index {
-        let _ = dispatch.nonce_manager.ack_failure_if_latest(
+        let _ = dispatch.nonce_manager.ack_failure_if_owned(
             account_index,
             pending.api_key_index,
             pending.nonce,
+            pending.nonce_allocation_id,
         );
     }
 
@@ -6585,9 +6606,8 @@ fn is_unicode_format_control(ch: char) -> bool {
 }
 
 /// Format a `start_secs-end_secs` window for Lighter's `between_timestamps`
-/// query parameter. Returns `None` when neither bound is set; an unset end
-/// defaults to the current time so the venue scopes pagination to the
-/// half-open window.
+/// query parameter. The venue excludes the upper second, while the report
+/// command includes its end timestamp.
 fn format_between_timestamps(
     start: Option<UnixNanos>,
     end: Option<UnixNanos>,
@@ -6599,9 +6619,18 @@ fn format_between_timestamps(
         (Some(s), None) => (s, ts_now),
         (None, Some(e)) => (UnixNanos::from(0), e),
     };
-    let start_secs = start.as_u64() / 1_000_000_000;
-    let end_secs = end.as_u64() / 1_000_000_000;
+
+    let start_secs = start.as_seconds();
+    let end_secs = end.as_seconds() + 1;
     Some(format!("{start_secs}-{end_secs}"))
+}
+
+fn outside_report_window(
+    timestamp: UnixNanos,
+    start: Option<UnixNanos>,
+    end: Option<UnixNanos>,
+) -> bool {
+    start.is_some_and(|start| timestamp < start) || end.is_some_and(|end| timestamp > end)
 }
 
 impl LighterExecutionClient {
@@ -7598,12 +7627,12 @@ impl ExecutionClient for LighterExecutionClient {
     ) -> anyhow::Result<Option<ExecutionMassStatus>> {
         let ts_init = self.clock.get_time_ns();
 
-        // Scope inactive orders at the venue and stop descending trade
-        // pagination once it crosses this local lookback boundary.
+        // Inactive order updates use whole seconds. Start both sweeps at that
+        // precision so a boundary fill cannot lose its matching order.
         let lookback_start = lookback_mins
             .map(DurationNanos::try_from_mins)
             .transpose()?
-            .map(|lookback| ts_init.saturating_sub(lookback));
+            .map(|lookback| UnixNanos::from_seconds(ts_init.saturating_sub(lookback).as_seconds()));
 
         // open_only = false so the inactive-orders fan-out runs and surfaces
         // canceled / rejected / expired / filled orders that the engine
@@ -8401,7 +8430,8 @@ impl LighterReportClient {
                 &mut sweep.markets,
                 credential,
                 &auth,
-                format_between_timestamps(cmd.start, cmd.end, ts_init),
+                cmd,
+                ts_init,
             )
             .await?;
         }
@@ -8607,10 +8637,16 @@ impl LighterReportClient {
         let mut inactive_errors = Vec::new();
 
         for order in orders {
-            let report = match validate_order_report_owner(order, credential).and_then(|()| {
-                record_child_order_fills(&self.dispatch, &self.registry, credential, order);
-                self.parse_sweep_order(order, ts_init, "inactive", market_index)
-            }) {
+            record_child_order_fills(&self.dispatch, &self.registry, credential, order);
+            if parse_optional_order_timestamp(order.updated_at)
+                .is_ok_and(|ts| outside_report_window(ts, cmd.start, cmd.end))
+            {
+                continue;
+            }
+
+            let report = match validate_order_report_owner(order, credential)
+                .and_then(|()| self.parse_sweep_order(order, ts_init, "inactive", market_index))
+            {
                 Ok(report) => report,
                 Err(e) => {
                     log::warn!("Skipping Lighter inactive order: {e:#}");
@@ -8618,12 +8654,6 @@ impl LighterReportClient {
                     continue;
                 }
             };
-
-            if cmd.start.is_some_and(|start| report.ts_last < start)
-                || cmd.end.is_some_and(|end| report.ts_last > end)
-            {
-                continue;
-            }
 
             refresh_swept_terminal(&self.dispatch, order);
             sweep.markets.insert(order.market_index);
@@ -8767,6 +8797,11 @@ async fn collect_fill_reports(
         };
 
         for trade in &response.trades {
+            let outside_window = parse_optional_millis_to_nanos(trade.timestamp)
+                .ok()
+                .flatten()
+                .is_some_and(|ts| outside_report_window(ts, cmd.start, cmd.end));
+
             let Some(report) = collect_scoped_fill_report(
                 trade,
                 registry,
@@ -8775,16 +8810,11 @@ async fn collect_fill_reports(
                 credential.account_index(),
                 account_id,
                 ts_init,
+                outside_window,
             )?
             else {
                 continue;
             };
-
-            if cmd.start.is_some_and(|start| report.ts_event < start)
-                || cmd.end.is_some_and(|end| report.ts_event > end)
-            {
-                continue;
-            }
 
             if !seen_in_call.insert(report.trade_id) {
                 log::debug!(
@@ -8853,6 +8883,10 @@ async fn collect_fill_reports(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "observe child fills independently of the report window"
+)]
 fn collect_scoped_fill_report(
     trade: &LighterTrade,
     registry: &MarketRegistry,
@@ -8861,16 +8895,13 @@ fn collect_scoped_fill_report(
     account_index: i64,
     account_id: AccountId,
     ts_init: UnixNanos,
+    outside_window: bool,
 ) -> anyhow::Result<Option<FillReport>> {
-    let instrument_id = registry.instrument_id(trade.market_id).with_context(|| {
-        format!(
-            "no Lighter instrument registered for fill market_index={}",
-            trade.market_id
-        )
-    })?;
+    let instrument_id = registry.instrument_id(trade.market_id);
 
     let user_is_bidder = trade.bid_account_id == account_index;
-    if trade.size > Decimal::ZERO
+    if let Some(instrument_id) = instrument_id
+        && trade.size > Decimal::ZERO
         && (user_is_bidder || trade.ask_account_id == account_index)
         && let Ok(trade_id) = parse_lighter_trade_id(trade)
     {
@@ -8887,6 +8918,17 @@ fn collect_scoped_fill_report(
             ObservedChildFill::Trade(trade_id),
         );
     }
+
+    if outside_window {
+        return Ok(None);
+    }
+
+    let instrument_id = instrument_id.with_context(|| {
+        format!(
+            "no Lighter instrument registered for fill market_index={}",
+            trade.market_id
+        )
+    })?;
 
     let instrument = instruments
         .get(&instrument_id)
@@ -10119,8 +10161,10 @@ async fn collect_active_markets_from_inactive_orders(
     markets: &mut BTreeSet<i64>,
     credential: &Credential,
     auth: &SecretString,
-    between_timestamps: Option<String>,
+    cmd: &GenerateOrderStatusReports,
+    ts_init: UnixNanos,
 ) -> anyhow::Result<()> {
+    let between_timestamps = format_between_timestamps(cmd.start, cmd.end, ts_init);
     let mut cursor: Option<String> = None;
     let mut seen_cursors = AHashSet::new();
     let mut orders_seen = 0_usize;
@@ -10151,6 +10195,13 @@ async fn collect_active_markets_from_inactive_orders(
 
         for order in &response.orders {
             record_child_order_fills(&client.dispatch, &client.registry, credential, order);
+
+            if cmd.end.is_some_and(|end| {
+                parse_optional_order_timestamp(order.updated_at).is_ok_and(|ts| ts > end)
+            }) {
+                continue;
+            }
+
             markets.insert(order.market_index);
             orders_seen += 1;
         }
@@ -12657,15 +12708,15 @@ mod tests {
 
         assert_eq!(
             format_between_timestamps(Some(start), Some(end), now),
-            Some("1700000000-1700003600".to_string()),
+            Some("1700000000-1700003601".to_string()),
         );
         assert_eq!(
             format_between_timestamps(Some(start), None, now),
-            Some("1700000000-1700007200".to_string()),
+            Some("1700000000-1700007201".to_string()),
         );
         assert_eq!(
             format_between_timestamps(None, Some(end), now),
-            Some("0-1700003600".to_string()),
+            Some("0-1700003601".to_string()),
         );
         assert_eq!(format_between_timestamps(None, None, now), None);
     }
@@ -12763,6 +12814,87 @@ mod tests {
             .to_string(),
             "UNSUPPORTED_ORDER_TYPE: MARKET_TO_LIMIT; Lighter supports MARKET, LIMIT, STOP_MARKET, STOP_LIMIT, MARKET_IF_TOUCHED, and LIMIT_IF_TOUCHED",
         );
+    }
+
+    #[rstest]
+    #[case::before_exact_start(1_795_830_982_314, 0)]
+    #[case::after_exact_start(1_795_830_982_714, 1)]
+    #[tokio::test]
+    async fn bounded_mass_status_pairs_whole_second_order_with_subsecond_fill(
+        #[case] fill_millis: i64,
+        #[case] standalone_fills: usize,
+    ) {
+        static CLOCK: std::sync::LazyLock<AtomicTime> = std::sync::LazyLock::new(|| {
+            AtomicTime::new(false, UnixNanos::from_millis(1_795_831_162_625))
+        });
+        let (mut client, cache, _) = create_execution_client();
+        register_test_instrument(&client, &cache);
+        client.clock = &CLOCK;
+        client.dispatch.note_active_market(TEST_MARKET_INDEX);
+        client.dispatch.replace_position_snapshot(&[], &[], &[]);
+        let rig = dispatcher_rig("BOUNDED-ORDER");
+        let mut order = dispatcher_test_order(&rig, LighterOrderStatus::Filled);
+        let mut trade = dispatcher_test_trade(&rig, true);
+        order.created_at = 1_795_830_982;
+        order.updated_at = order.created_at;
+        order.remaining_base_amount = Decimal::ZERO;
+        order.filled_base_amount = order.initial_base_amount;
+        order.filled_quote_amount = order.filled_base_amount * order.price;
+        trade.bid_id = order.order_index;
+        trade.bid_id_str = Some(order.order_id.clone());
+        trade.timestamp = fill_millis;
+        trade.size = order.filled_base_amount;
+        trade.usd_amount = order.filled_quote_amount;
+        let venue_order_id = VenueOrderId::new(&order.order_id);
+        let server = serve_order_history(&mut client, order, vec![trade]).await;
+
+        let mass = client.generate_mass_status(Some(3)).await.unwrap().unwrap();
+        let precise_start = UnixNanos::from_millis(1_795_830_982_625);
+        let orders = client
+            .generate_order_status_reports(&GenerateOrderStatusReports::new(
+                UUID4::new(),
+                CLOCK.get_time_ns(),
+                false,
+                None,
+                Some(precise_start),
+                None,
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        let fills = client
+            .generate_fill_reports(GenerateFillReports::new(
+                UUID4::new(),
+                CLOCK.get_time_ns(),
+                None,
+                Some(venue_order_id),
+                Some(precise_start),
+                None,
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        server.abort();
+
+        assert_eq!(
+            mass.order_reports()
+                .get(&venue_order_id)
+                .map(|order| order.order_status),
+            Some(OrderStatus::Filled)
+        );
+        assert_eq!(mass.fill_reports()[&venue_order_id].len(), 1);
+        assert_eq!(
+            mass.fill_reports()[&venue_order_id][0].ts_event,
+            UnixNanos::from_millis(fill_millis as u64)
+        );
+        assert_eq!(
+            mass.lookback_start(),
+            Some(UnixNanos::from_seconds(1_795_830_982))
+        );
+        assert!(orders.is_empty());
+        assert_eq!(fills.len(), standalone_fills);
     }
 
     #[rstest]
@@ -14180,6 +14312,7 @@ mod tests {
             kind: PendingSendTxKind::Other,
             submitted_at: UnixNanos::default(),
             nonce: TEST_NEXT_NONCE,
+            nonce_allocation_id: 0,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: "shutdown-pending".to_string(),
         });
@@ -14191,6 +14324,7 @@ mod tests {
                 kind: PendingSendTxKind::Other,
                 submitted_at: UnixNanos::default(),
                 nonce: TEST_NEXT_NONCE + 1,
+                nonce_allocation_id: 0,
                 api_key_index: TEST_API_KEY_INDEX,
                 tx_hash: "shutdown-late".to_string(),
             }),
@@ -14274,19 +14408,19 @@ mod tests {
                     sequencer.state.try_lock().is_none(),
                     "allocation must be serialized with registration"
                 );
-                Ok(TEST_NEXT_NONCE)
+                Ok(TEST_NEXT_NONCE.into())
             })
             .unwrap();
 
         let higher = sequencer
             .reserve(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX, || {
-                Ok(TEST_NEXT_NONCE + 1)
+                Ok((TEST_NEXT_NONCE + 1).into())
             })
             .unwrap();
 
-        assert!(!sequencer.ready_to_send(higher.key, higher.nonce));
+        assert!(!sequencer.ready_to_send(higher.key, higher.allocation.nonce));
         lower.release();
-        assert!(sequencer.ready_to_send(higher.key, higher.nonce));
+        assert!(sequencer.ready_to_send(higher.key, higher.allocation.nonce));
     }
 
     #[rstest]
@@ -14327,19 +14461,19 @@ mod tests {
 
         let mut lower_a = sequencer
             .reserve(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX, || {
-                Ok(TEST_NEXT_NONCE)
+                Ok(TEST_NEXT_NONCE.into())
             })
             .unwrap();
 
         let mut lower_b = sequencer
             .reserve(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX, || {
-                Ok(TEST_NEXT_NONCE + 1)
+                Ok((TEST_NEXT_NONCE + 1).into())
             })
             .unwrap();
 
         let mut higher = sequencer
             .reserve(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX, || {
-                Ok(TEST_NEXT_NONCE + 2)
+                Ok((TEST_NEXT_NONCE + 2).into())
             })
             .unwrap();
 
@@ -14347,7 +14481,7 @@ mod tests {
 
         let higher_task = tokio::spawn(async move {
             higher.wait_for_turn().await;
-            sent_tx.send(higher.nonce).unwrap();
+            sent_tx.send(higher.allocation.nonce).unwrap();
             higher.release();
         });
 
@@ -14384,13 +14518,13 @@ mod tests {
 
         let lower = sequencer
             .reserve(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX, || {
-                Ok(TEST_NEXT_NONCE)
+                Ok(TEST_NEXT_NONCE.into())
             })
             .unwrap();
 
         let mut higher = sequencer
             .reserve(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX, || {
-                Ok(TEST_NEXT_NONCE + 1)
+                Ok((TEST_NEXT_NONCE + 1).into())
             })
             .unwrap();
 
@@ -14398,7 +14532,7 @@ mod tests {
 
         let higher_task = tokio::spawn(async move {
             higher.wait_for_turn().await;
-            sent_tx.send(higher.nonce).unwrap();
+            sent_tx.send(higher.allocation.nonce).unwrap();
             higher.release();
         });
 
@@ -14430,19 +14564,19 @@ mod tests {
 
         let _other_account = sequencer
             .reserve(TEST_ACCOUNT_INDEX_I64 + 1, TEST_API_KEY_INDEX, || {
-                Ok(TEST_NEXT_NONCE)
+                Ok(TEST_NEXT_NONCE.into())
             })
             .unwrap();
 
         let _other_api_key = sequencer
             .reserve(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX + 1, || {
-                Ok(TEST_NEXT_NONCE)
+                Ok(TEST_NEXT_NONCE.into())
             })
             .unwrap();
 
         let mut current = sequencer
             .reserve(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX, || {
-                Ok(TEST_NEXT_NONCE + 10)
+                Ok((TEST_NEXT_NONCE + 10).into())
             })
             .unwrap();
 
@@ -17938,10 +18072,10 @@ mod tests {
         let (client, cache, mut rx) = create_execution_client();
         let instrument_id = register_test_instrument(&client, &cache);
         for i in 0..3 {
-            let nonce = client
+            let NonceAllocation { nonce, id } = client
                 .dispatch
                 .nonce_manager
-                .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+                .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
                 .unwrap();
             let client_order_id = ClientOrderId::from(format!("O-BATCH-{i}"));
             let command_id = UUID4::new();
@@ -17964,6 +18098,7 @@ mod tests {
                 },
                 submitted_at: UnixNanos::default(),
                 nonce,
+                nonce_allocation_id: id,
                 api_key_index: TEST_API_KEY_INDEX,
                 tx_hash: format!("hash-{i}"),
             });
@@ -20546,6 +20681,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(2),
             nonce: 29,
+            nonce_allocation_id: 0,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: "confirmed-trigger".to_string(),
         };
@@ -20998,6 +21134,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(2),
             nonce: 19,
+            nonce_allocation_id: 0,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: "confirmed-amend".to_string(),
         };
@@ -21645,6 +21782,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(2),
             nonce: 19,
+            nonce_allocation_id: 0,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: "amend-cancel".to_string(),
         };
@@ -23017,6 +23155,7 @@ mod tests {
             },
             submitted_at: now,
             nonce,
+            nonce_allocation_id: 0,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: format!("hash{nonce:02x}"),
         });
@@ -23032,13 +23171,21 @@ mod tests {
         client_order_index
     }
 
-    fn enqueue_other(client: &LighterExecutionClient, nonce: i64) {
+    impl From<i64> for NonceAllocation {
+        fn from(nonce: i64) -> Self {
+            Self { nonce, id: 0 }
+        }
+    }
+
+    fn enqueue_other(client: &LighterExecutionClient, allocation: impl Into<NonceAllocation>) {
+        let NonceAllocation { nonce, id } = allocation.into();
         client.dispatch.enqueue_pending_sendtx(PendingSendTx {
             batch_id: None,
             connection_epoch: 0,
             kind: PendingSendTxKind::Other,
             submitted_at: UnixNanos::from(1_000_000_000),
             nonce,
+            nonce_allocation_id: id,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: format!("hash{nonce:02x}"),
         });
@@ -23073,7 +23220,7 @@ mod tests {
         instrument_id: InstrumentId,
         client_order_id: ClientOrderId,
         venue_order_id: VenueOrderId,
-        nonce: i64,
+        allocation: impl Into<NonceAllocation>,
     ) -> UUID4 {
         let command_id = UUID4::new();
         let pending = enqueue_cancel_pending(
@@ -23081,7 +23228,7 @@ mod tests {
             instrument_id,
             client_order_id,
             venue_order_id,
-            nonce,
+            allocation,
             command_id,
         );
         promote_cancel_submission(&client.dispatch, &pending);
@@ -23093,9 +23240,10 @@ mod tests {
         instrument_id: InstrumentId,
         client_order_id: ClientOrderId,
         venue_order_id: VenueOrderId,
-        nonce: i64,
+        allocation: impl Into<NonceAllocation>,
         command_id: UUID4,
     ) -> PendingSendTx {
+        let NonceAllocation { nonce, id } = allocation.into();
         client
             .dispatch
             .register_cancel_command(client_order_id, command_id, true);
@@ -23113,6 +23261,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(1_000_000_000),
             nonce,
+            nonce_allocation_id: id,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: format!("hash{nonce:02x}"),
         };
@@ -23127,8 +23276,10 @@ mod tests {
         instrument_id: InstrumentId,
         client_order_id: ClientOrderId,
         venue_order_id: VenueOrderId,
-        nonce: i64,
+        allocation: impl Into<NonceAllocation>,
     ) -> UUID4 {
+        let NonceAllocation { nonce, id } = allocation.into();
+
         let command = ModifyOrder::new(
             trader_id(),
             Some(client_id()),
@@ -23169,6 +23320,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(1_000_000_000),
             nonce,
+            nonce_allocation_id: id,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: format!("hash{nonce:02x}"),
         });
@@ -23442,29 +23594,31 @@ mod tests {
         let instrument = register_test_instrument(&client, &cache);
         let id_a = ClientOrderId::from("STREAM-ACK-A");
         let id_b = ClientOrderId::from("STREAM-ACK-B");
-        let nonce_a = client
+        let allocation_a = client
             .dispatch
             .nonce_manager
-            .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
             .unwrap();
+        let nonce_a = allocation_a.nonce;
         enqueue_modify(
             &client,
             instrument,
             id_a,
             VenueOrderId::from("789"),
-            nonce_a,
+            allocation_a,
         );
-        let nonce_b = client
+        let allocation_b = client
             .dispatch
             .nonce_manager
-            .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
             .unwrap();
+        let nonce_b = allocation_b.nonce;
         let command_b = enqueue_modify(
             &client,
             instrument,
             id_b,
             VenueOrderId::from("790"),
-            nonce_b,
+            allocation_b,
         );
         handle_account_tx(
             0,
@@ -24119,6 +24273,7 @@ mod tests {
                 kind: PendingSendTxKind::Other,
                 submitted_at: UnixNanos::from(1_000_000_000 + nonce as u64),
                 nonce,
+                nonce_allocation_id: 0,
                 api_key_index: TEST_API_KEY_INDEX,
                 tx_hash: "same-hash".to_string(),
             });
@@ -24239,6 +24394,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(1_000_000_000),
             nonce: prepared.nonce,
+            nonce_allocation_id: 0,
             api_key_index: prepared.api_key_index,
             tx_hash: prepared.tx_hash.clone(),
         });
@@ -24329,6 +24485,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(1_000_000_000),
             nonce: 12,
+            nonce_allocation_id: 0,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: "hash0c".to_string(),
         };
@@ -24527,10 +24684,10 @@ mod tests {
         let mut factory = test_order_factory();
         let order = test_limit_order(&mut factory, instrument_id, "REJECT-LATEST");
 
-        let nonce = client
+        let NonceAllocation { nonce, id } = client
             .dispatch
             .nonce_manager
-            .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
             .unwrap();
         let client_order_index = client.dispatch.register_create_identity(&order).unwrap();
         client.dispatch.enqueue_pending_sendtx(PendingSendTx {
@@ -24542,6 +24699,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(1_000_000_000),
             nonce,
+            nonce_allocation_id: id,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: format!("hash{nonce:02x}"),
         });
@@ -24599,10 +24757,13 @@ mod tests {
         let mut factory = test_order_factory();
         let order = test_limit_order(&mut factory, instrument_id, "REJECT-STALE");
 
-        let rejected_nonce = client
+        let NonceAllocation {
+            nonce: rejected_nonce,
+            id,
+        } = client
             .dispatch
             .nonce_manager
-            .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
             .unwrap();
         let newer_nonce = client
             .dispatch
@@ -24619,6 +24780,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(1_000_000_000),
             nonce: rejected_nonce,
+            nonce_allocation_id: id,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: format!("hash{rejected_nonce:02x}"),
         });
@@ -25326,6 +25488,7 @@ mod tests {
             },
             submitted_at: UnixNanos::default(),
             nonce: 41,
+            nonce_allocation_id: 0,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: "old-hash".to_string(),
         };
@@ -25368,7 +25531,7 @@ mod tests {
         let nonce = client
             .dispatch
             .nonce_manager
-            .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
             .unwrap();
 
         let cause = enqueue_cancel(
@@ -25419,7 +25582,7 @@ mod tests {
         let nonce = client
             .dispatch
             .nonce_manager
-            .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
             .unwrap();
 
         enqueue_modify(
@@ -25466,12 +25629,13 @@ mod tests {
         let instrument = register_test_instrument(&client, &cache);
         let id = ClientOrderId::from("REJECT-MODIFY-SUPERSEDED");
         let venue = VenueOrderId::from("456");
-        let nonce = client
+        let allocation = client
             .dispatch
             .nonce_manager
-            .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
             .unwrap();
-        enqueue_modify(&client, instrument, id, venue, nonce);
+        let nonce = allocation.nonce;
+        enqueue_modify(&client, instrument, id, venue, allocation);
         let current_nonce = client
             .dispatch
             .nonce_manager
@@ -25716,7 +25880,7 @@ mod tests {
         let nonce = client
             .dispatch
             .nonce_manager
-            .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
             .unwrap();
         enqueue_other(&client, nonce);
 
@@ -25735,13 +25899,127 @@ mod tests {
         assert_nonce_reusable(&client.dispatch);
     }
 
+    #[rstest]
+    #[case::replacement_reserved(false)]
+    #[case::replacement_enqueued(true)]
+    fn old_rejection_does_not_rollback_reused_nonce(#[case] replacement_enqueued: bool) {
+        let (client, _cache, _rx) = create_execution_client();
+        let credential = client.credential.as_ref().unwrap();
+        let original = client.build_tx_context(credential).unwrap();
+        let nonce = original.context.nonce;
+        enqueue_other(&client, original.send_reservation.allocation);
+        drop(original);
+
+        client
+            .dispatch
+            .nonce_manager
+            .refresh(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX, nonce);
+        let replacement = client.build_tx_context(credential).unwrap();
+        assert_eq!(replacement.context.nonce, nonce);
+
+        if replacement_enqueued {
+            client.dispatch.enqueue_pending_sendtx(PendingSendTx {
+                batch_id: None,
+                connection_epoch: 0,
+                kind: PendingSendTxKind::Other,
+                submitted_at: UnixNanos::from(1_000_000_001),
+                nonce,
+                nonce_allocation_id: replacement.send_reservation.allocation.id,
+                api_key_index: TEST_API_KEY_INDEX,
+                tx_hash: "replacement-hash".to_string(),
+            });
+
+            drop(replacement);
+        }
+
+        let resync = handle_send_tx_rejection(
+            &client.dispatch,
+            &client.emitter,
+            Some(TEST_ACCOUNT_INDEX_I64),
+            UnixNanos::from(1_000_000_001),
+            SendTxRejectionSource::Ack,
+            Some(23000),
+            "Too Many Requests",
+            Some(&format!("hash{nonce:02x}")),
+        );
+
+        assert!(!resync);
+        assert_eq!(
+            client.dispatch.pending_sendtx_len(),
+            usize::from(replacement_enqueued),
+        );
+        assert_eq!(
+            client
+                .dispatch
+                .nonce_manager
+                .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+                .unwrap(),
+            nonce + 1,
+        );
+    }
+
+    #[rstest]
+    #[case::reservation_still_held(false)]
+    #[case::older_transaction_pending(true)]
+    fn current_rejection_releases_nonce(#[case] older_pending: bool) {
+        let (client, _cache, _rx) = create_execution_client();
+        let credential = client.credential.as_ref().unwrap();
+        let nonce = TEST_NEXT_NONCE;
+
+        if older_pending {
+            let original = client.build_tx_context(credential).unwrap();
+            enqueue_other(&client, original.send_reservation.allocation);
+            drop(original);
+            client.dispatch.nonce_manager.refresh(
+                TEST_ACCOUNT_INDEX_I64,
+                TEST_API_KEY_INDEX,
+                nonce,
+            );
+        }
+
+        let current = client.build_tx_context(credential).unwrap();
+        assert_eq!(current.context.nonce, nonce);
+        client.dispatch.enqueue_pending_sendtx(PendingSendTx {
+            batch_id: None,
+            connection_epoch: 0,
+            kind: PendingSendTxKind::Other,
+            submitted_at: UnixNanos::from(1_000_000_001),
+            nonce,
+            nonce_allocation_id: current.send_reservation.allocation.id,
+            api_key_index: TEST_API_KEY_INDEX,
+            tx_hash: "current-hash".to_string(),
+        });
+
+        if older_pending {
+            drop(current);
+        }
+
+        let resync = handle_send_tx_rejection(
+            &client.dispatch,
+            &client.emitter,
+            Some(TEST_ACCOUNT_INDEX_I64),
+            UnixNanos::from(1_000_000_001),
+            SendTxRejectionSource::Ack,
+            Some(23000),
+            "Too Many Requests",
+            Some("current-hash"),
+        );
+
+        assert!(!resync);
+        assert_eq!(
+            client.dispatch.pending_sendtx_len(),
+            usize::from(older_pending)
+        );
+        assert_nonce_reusable(&client.dispatch);
+    }
+
     #[tokio::test]
     async fn handle_send_tx_rejection_other_kind_skips_rollback_with_newer_issuance() {
         let (client, _cache, _rx) = create_execution_client();
         let rejected_nonce = client
             .dispatch
             .nonce_manager
-            .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
             .unwrap();
         let newer_nonce = client
             .dispatch
@@ -30165,41 +30443,8 @@ mod tests {
         client
             .dispatch
             .replace_position_snapshot(&[position], &[], &[]);
-        let trades = vec![first, second.clone(), second];
-
-        let app = Router::new()
-            .route(
-                "/api/v1/accountActiveOrders",
-                get(|| async { axum::Json(serde_json::json!({"code":200,"orders":[]})) }),
-            )
-            .route(
-                "/api/v1/accountInactiveOrders",
-                get(move || {
-                    let frame = frame.clone();
-                    async move { axum::Json(serde_json::json!({"code":200,"orders":[frame]})) }
-                }),
-            )
-            .route(
-                "/api/v1/trades",
-                get(move || {
-                    let trades = trades.clone();
-                    async move { axum::Json(serde_json::json!({"code":200,"trades":trades})) }
-                }),
-            );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-
-        client.http_client = LighterHttpClient::new(
-            LighterEnvironment::Testnet,
-            Some(format!("http://{addr}")),
-            1,
-            None,
-        )
-        .unwrap();
+        let server =
+            serve_order_history(&mut client, frame, vec![first, second.clone(), second]).await;
         let mass = client.generate_mass_status(None).await.unwrap().unwrap();
         assert_eq!(
             mass.order_reports().len(),
@@ -30287,6 +30532,34 @@ mod tests {
         );
         server.abort();
         let _ = server.await;
+    }
+
+    async fn serve_order_history(
+        client: &mut LighterExecutionClient,
+        order: LighterOrder,
+        trades: Vec<LighterTrade>,
+    ) -> tokio::task::JoinHandle<()> {
+        let app = Router::new()
+            .route(
+                "/api/v1/accountActiveOrders",
+                get(|| async { axum::Json(serde_json::json!({"code":200,"orders":[]})) }),
+            )
+            .route(
+                "/api/v1/accountInactiveOrders",
+                get(move || {
+                    let order = order.clone();
+                    async move { axum::Json(serde_json::json!({"code":200,"orders":[order]})) }
+                }),
+            )
+            .route(
+                "/api/v1/trades",
+                get(move || {
+                    let trades = trades.clone();
+                    async move { axum::Json(serde_json::json!({"code":200,"trades":trades})) }
+                }),
+            );
+
+        serve_child_reports(client, app).await
     }
 
     #[rstest]
@@ -32285,6 +32558,7 @@ mod tests {
                 TEST_ACCOUNT_INDEX_I64,
                 account_id(),
                 UnixNanos::from(4),
+                false,
             );
             assert_eq!(
                 result.unwrap_err().to_string(),

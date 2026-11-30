@@ -38,7 +38,7 @@ use crate::collections::{MapLike, SetLike};
 pub const FAILED: &str = "Condition failed";
 
 /// Error type for correctness checks.
-#[derive(Clone, Debug, Error, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum CorrectnessError {
     /// A predicate or invariant check failed.
     #[error("{message}")]

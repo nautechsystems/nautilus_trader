@@ -524,7 +524,7 @@ mod tests {
     use super::*;
     use crate::{data::HasTsInit, identifiers::InstrumentId};
 
-    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     struct TestCustomData {
         ts_init: UnixNanos,
         instrument_id: InstrumentId,

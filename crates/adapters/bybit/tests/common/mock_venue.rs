@@ -53,10 +53,15 @@ pub(super) struct TestServerState {
     pub(super) amend_order_payloads: Arc<tokio::sync::Mutex<Vec<Value>>>,
     pub(super) trade_order_req_id_present: Arc<AtomicBool>,
     pub(super) authenticated: Arc<AtomicBool>,
+    pub(super) spot_fee_rate_gate: Arc<tokio::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
+    pub(super) fee_rate_responses: Arc<tokio::sync::Mutex<HashMap<String, Value>>>,
+    pub(super) create_batch_results: Arc<tokio::sync::Mutex<VecDeque<Value>>>,
     pub(super) fee_rate_requests: Arc<AtomicUsize>,
     pub(super) subscriptions: Arc<tokio::sync::Mutex<Vec<String>>>,
     pub(super) disconnect_trigger: Arc<AtomicBool>,
     pub(super) reject_trade_websocket: Arc<AtomicBool>,
+    pub(super) private_connections_at_instrument_request: Arc<tokio::sync::Mutex<Vec<usize>>>,
+    pub(super) instruments_empty: Arc<AtomicBool>,
     pub(super) empty_orders_realtime: Arc<AtomicBool>,
     pub(super) rejected_orders_realtime: Arc<AtomicBool>,
     pub(super) cancel_all_delayed_reports: Arc<AtomicBool>,
@@ -96,10 +101,15 @@ impl Default for TestServerState {
             amend_order_payloads: Arc::default(),
             trade_order_req_id_present: Arc::new(AtomicBool::new(false)),
             authenticated: Arc::new(AtomicBool::new(false)),
+            spot_fee_rate_gate: Arc::default(),
+            fee_rate_responses: Arc::default(),
+            create_batch_results: Arc::default(),
             fee_rate_requests: Arc::new(AtomicUsize::new(0)),
             subscriptions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             disconnect_trigger: Arc::new(AtomicBool::new(false)),
             reject_trade_websocket: Arc::new(AtomicBool::new(false)),
+            private_connections_at_instrument_request: Arc::default(),
+            instruments_empty: Arc::default(),
             empty_orders_realtime: Arc::new(AtomicBool::new(false)),
             rejected_orders_realtime: Arc::new(AtomicBool::new(false)),
             cancel_all_delayed_reports: Arc::new(AtomicBool::new(false)),
@@ -139,7 +149,10 @@ fn has_auth_headers(headers: &HeaderMap) -> bool {
         && headers.contains_key("x-bapi-timestamp")
 }
 
-async fn handle_get_instruments(query: Query<HashMap<String, String>>) -> impl IntoResponse {
+async fn handle_get_instruments(
+    State(state): State<TestServerState>,
+    query: Query<HashMap<String, String>>,
+) -> impl IntoResponse {
     let category = query.get("category").map(String::as_str);
 
     let filename = match category {
@@ -162,7 +175,9 @@ async fn handle_get_instruments(query: Query<HashMap<String, String>>) -> impl I
     };
 
     let mut instruments = load_test_data(filename);
-    if category == Some("linear") {
+    if state.instruments_empty.load(Ordering::Relaxed) {
+        instruments["result"]["list"] = json!([]);
+    } else if category == Some("linear") {
         let list = instruments["result"]["list"].as_array_mut().unwrap();
         let mut sol = list[1].clone();
         sol["symbol"] = json!("SOLUSDT");
@@ -170,14 +185,27 @@ async fn handle_get_instruments(query: Query<HashMap<String, String>>) -> impl I
         list.push(sol);
     }
 
+    let private_connections = state.private_ws_connections.load(Ordering::Relaxed);
+    state
+        .private_connections_at_instrument_request
+        .lock()
+        .await
+        .push(private_connections);
     Json(instruments).into_response()
 }
 
 async fn handle_get_fee_rate(
     State(state): State<TestServerState>,
+    Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
     state.fee_rate_requests.fetch_add(1, Ordering::Relaxed);
+
+    if query["category"] == "spot"
+        && let Some(gate) = state.spot_fee_rate_gate.lock().await.clone()
+    {
+        gate.acquire().await.unwrap().forget();
+    }
 
     if !has_auth_headers(&headers) {
         return (
@@ -192,7 +220,13 @@ async fn handle_get_fee_rate(
             .into_response();
     }
 
-    let fee_rate = load_test_data("http_get_fee_rate.json");
+    let fee_rate = state
+        .fee_rate_responses
+        .lock()
+        .await
+        .get(&query["category"])
+        .cloned()
+        .unwrap_or_else(|| load_test_data("http_get_fee_rate.json"));
     Json(fee_rate).into_response()
 }
 
@@ -770,9 +804,10 @@ pub(super) async fn handle_text_message(
         Some("ping") => handle_ping_message(socket, state, &value).await,
         Some("auth") => handle_auth_message(socket, state, &value).await,
         Some("subscribe") => handle_subscription_message(socket, state, &value).await,
-        Some("order.create" | "order.amend" | "order.cancel" | "order.amend-batch") => {
-            handle_order_message(socket, state, op.unwrap(), &value).await
-        }
+        Some(
+            "order.create" | "order.create-batch" | "order.amend" | "order.cancel"
+            | "order.amend-batch",
+        ) => handle_order_message(socket, state, op.unwrap(), &value).await,
         _ => true,
     }
 }
@@ -923,6 +958,12 @@ pub(super) async fn handle_order_message(
         "reqId": req_id.unwrap_or(""),
         "op": op
     });
+
+    if op == "order.create-batch"
+        && let Some(result) = state.create_batch_results.lock().await.pop_front()
+    {
+        response["retExtInfo"]["list"] = result;
+    }
 
     if let Some(header) = &state.trade_order_header {
         response["header"] = header.clone();

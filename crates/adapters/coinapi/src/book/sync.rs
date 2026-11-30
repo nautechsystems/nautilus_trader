@@ -62,7 +62,7 @@ use crate::websocket::{
 };
 
 /// A `book` or `book_l3` message routed to its book.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum BookFrame<'a> {
     Levels(&'a Book),
     Orders(&'a BookL3),
@@ -84,7 +84,7 @@ impl BookFrame<'_> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct BookSubscription {
     pub(crate) data_type: DataType,
     pub(crate) depth: Option<usize>,
@@ -189,7 +189,7 @@ struct BookState {
 ///
 /// Emitted sequences persist across subscriptions and connections. Depth streams track both the
 /// last venue sequence and the last emitted sequence.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct BookSyncTracker {
     books: Arc<Mutex<AHashMap<InstrumentId, BookState>>>,
     receipts: Arc<AtomicMap<Subscription, Arc<BookWrite>>>,

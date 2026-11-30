@@ -158,6 +158,10 @@ pub static DERIBIT_HTTP_ACCOUNT_QUOTA: LazyLock<Quota> = LazyLock::new(|| {
     Quota::per_second(NonZeroU32::new(5).expect("non-zero")).expect("valid constant")
 });
 
+/// Method-specific rate limit for `private/get_transaction_log`.
+pub static DERIBIT_HTTP_TRANSACTION_LOG_QUOTA: LazyLock<Quota> =
+    LazyLock::new(|| Quota::per_second(NonZeroU32::MIN).expect("valid constant"));
+
 /// Global rate limit key for Deribit HTTP requests.
 pub const DERIBIT_GLOBAL_RATE_KEY: &str = "deribit:global";
 

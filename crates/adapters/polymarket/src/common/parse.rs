@@ -355,7 +355,7 @@ mod tests {
         game_id: Option<String>,
     }
 
-    #[derive(Debug, Deserialize, Serialize)]
+    #[derive(Debug, Serialize, Deserialize)]
     struct JsonDecimalHolder {
         #[serde(
             deserialize_with = "deserialize_decimal_from_json_number",

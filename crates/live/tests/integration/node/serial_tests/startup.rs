@@ -28,21 +28,27 @@ use super::*;
 #[case::data_start(None, true)]
 #[case::data_owned(Some(NodeRunMode::Owned), true)]
 #[case::data_hosted(Some(NodeRunMode::Hosted), true)]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_client_connect_failure_aborts_startup(
     #[case] mode: Option<NodeRunMode>,
     #[case] data: bool,
-    #[values(false, true)] pending: bool,
+    #[values(
+        ConnectOutcome::Failure,
+        ConnectOutcome::Timeout,
+        ConnectOutcome::FailureAndTimeout
+    )]
+    outcome: ConnectOutcome,
 ) {
     let config = LiveNodeConfig {
         exec_engine: LiveExecutionEngineConfig {
             reconciliation: false,
             ..Default::default()
         },
-        timeout_connection: if pending {
-            Duration::from_millis(100)
-        } else {
-            Duration::from_secs(30)
+        timeout_connection: match outcome {
+            ConnectOutcome::Failure => Duration::from_secs(30),
+            ConnectOutcome::Timeout | ConnectOutcome::FailureAndTimeout => {
+                Duration::from_millis(100)
+            }
         },
         timeout_disconnection: Duration::from_millis(100),
         delay_post_stop: Duration::ZERO,
@@ -57,40 +63,60 @@ async fn test_client_connect_failure_aborts_startup(
         IndexMap::new(),
     ))
     .unwrap();
-    let connect_error = "password=SYN-password token=SYN-token";
 
-    let behavior = if pending {
-        LifecycleClientBehavior::ConnectPending
+    let client_id = ClientId::from(if data {
+        "LIFECYCLE-DATA"
     } else {
-        LifecycleClientBehavior::ConnectFails(connect_error)
+        "LIFECYCLE-EXEC"
+    });
+
+    let failure = LifecycleClientBehavior::ConnectFails("password=SYN-password token=SYN-token");
+    let pending = LifecycleClientBehavior::ConnectPending;
+
+    let attempts: &[_] = match outcome {
+        ConnectOutcome::Failure => &[(client_id, failure)],
+        ConnectOutcome::Timeout => &[(client_id, pending)],
+        ConnectOutcome::FailureAndTimeout => &[
+            (ClientId::from("PENDING-CLIENT"), pending),
+            (client_id, failure),
+            (ClientId::from("FAILED-CLIENT"), failure),
+        ],
     };
 
-    let state = LifecycleClientState::default();
+    let mut states = Vec::new();
 
-    if data {
-        node.kernel().data_engine.borrow_mut().register_client(
-            DataClientAdapter::new(
-                ClientId::from("LIFECYCLE-DATA"),
+    for &(client_id, behavior) in attempts {
+        let state = LifecycleClientState::default();
+
+        if data {
+            node.kernel().data_engine.borrow_mut().register_client(
+                DataClientAdapter::new(
+                    client_id,
+                    None,
+                    true,
+                    true,
+                    Box::new(LifecycleDataClient {
+                        client_id,
+                        state: state.clone(),
+                        behavior,
+                        stop_on_connect: None,
+                    }),
+                ),
                 None,
-                true,
-                true,
-                Box::new(LifecycleDataClient {
+            );
+        } else {
+            node.kernel()
+                .exec_engine
+                .borrow_mut()
+                .register_client(Box::new(LifecycleExecutionClient {
+                    client_id,
                     state: state.clone(),
                     behavior,
-                    stop_on_connect: None,
-                }),
-            ),
-            None,
-        );
-    } else {
-        node.kernel()
-            .exec_engine
-            .borrow_mut()
-            .register_client(Box::new(LifecycleExecutionClient {
-                state: state.clone(),
-                behavior,
-            }))
-            .unwrap();
+                }))
+                .unwrap();
+        }
+
+        states.push(state);
     }
 
     let e = tokio::time::timeout(Duration::from_secs(2), async {
@@ -105,24 +131,35 @@ async fn test_client_connect_failure_aborts_startup(
 
     assert_eq!(
         e.to_string(),
-        match (data, pending) {
-            (true, true) => "data-connect timeout",
-            (true, false) => "Failed to connect data clients: LIFECYCLE-DATA",
-            (false, true) => "exec-connect timeout",
-            (false, false) => "Failed to connect execution clients: LIFECYCLE-EXEC",
+        match (data, outcome) {
+            (true, ConnectOutcome::Failure) => "Failed to connect data clients: LIFECYCLE-DATA",
+            (false, ConnectOutcome::Failure) =>
+                "Failed to connect execution clients: LIFECYCLE-EXEC",
+            (true, ConnectOutcome::Timeout) => "data-connect timeout",
+            (false, ConnectOutcome::Timeout) => "exec-connect timeout",
+            (true, ConnectOutcome::FailureAndTimeout) => {
+                "data-connect timeout; failed clients: LIFECYCLE-DATA, FAILED-CLIENT"
+            }
+            (false, ConnectOutcome::FailureAndTimeout) => {
+                "exec-connect timeout; failed clients: LIFECYCLE-EXEC, FAILED-CLIENT"
+            }
         }
     );
     assert_eq!(e.chain().count(), 1);
     assert_eq!(node.state(), NodeState::Stopped);
     assert_eq!(control.events(), Vec::<String>::new());
-    assert!(state.disconnect_attempted.load(Ordering::Relaxed));
+
+    for state in states {
+        assert!(state.connect_attempted.load(Ordering::Relaxed));
+        assert!(state.disconnect_attempted.load(Ordering::Relaxed));
+    }
 
     if data {
         assert!(
             node.kernel()
                 .data_engine
                 .borrow_mut()
-                .get_client(Some(&ClientId::from("LIFECYCLE-DATA")), None)
+                .get_client(Some(&client_id), None)
                 .unwrap()
                 .is_disconnected()
         );
@@ -132,11 +169,17 @@ async fn test_client_connect_failure_aborts_startup(
                 .kernel()
                 .exec_engine
                 .borrow()
-                .get_client(&ClientId::from("LIFECYCLE-EXEC"))
+                .get_client(&client_id)
                 .unwrap()
                 .is_connected()
         );
     }
+}
+
+enum ConnectOutcome {
+    Failure,
+    Timeout,
+    FailureAndTimeout,
 }
 
 #[tokio::test]
@@ -155,6 +198,7 @@ async fn test_run_drains_execution_events_from_cancelled_start_on_ingress_failur
         .exec_engine
         .borrow_mut()
         .register_client(Box::new(LifecycleExecutionClient {
+            client_id: ClientId::from("LIFECYCLE-EXEC"),
             state: LifecycleClientState::default(),
             behavior: LifecycleClientBehavior::ConnectPending,
         }))
@@ -296,6 +340,7 @@ mod dst {
                 true,
                 true,
                 Box::new(LifecycleDataClient {
+                    client_id: ClientId::from("LIFECYCLE-DATA"),
                     state: LifecycleClientState::default(),
                     behavior: LifecycleClientBehavior::Connects,
                     stop_on_connect: Some(handle.clone()),
@@ -308,6 +353,7 @@ mod dst {
             .exec_engine
             .borrow_mut()
             .register_client(Box::new(LifecycleExecutionClient {
+                client_id: ClientId::from("LIFECYCLE-EXEC"),
                 state: exec_state.clone(),
                 behavior: LifecycleClientBehavior::Connects,
             }))
@@ -353,6 +399,7 @@ async fn test_explicit_startup_stop_returns_disconnect_failure_before_draining_c
             true,
             true,
             Box::new(LifecycleDataClient {
+                client_id: ClientId::from("LIFECYCLE-DATA"),
                 state: state.clone(),
                 behavior: LifecycleClientBehavior::DisconnectPending,
                 stop_on_connect: Some(handle.clone()),
@@ -650,6 +697,7 @@ mod signals {
                 .exec_engine
                 .borrow_mut()
                 .register_client(Box::new(LifecycleExecutionClient {
+                    client_id: ClientId::from("LIFECYCLE-EXEC"),
                     state: state.clone(),
                     behavior: LifecycleClientBehavior::ConnectPending,
                 }))
@@ -662,6 +710,7 @@ mod signals {
                     true,
                     true,
                     Box::new(LifecycleDataClient {
+                        client_id: ClientId::from("LIFECYCLE-DATA"),
                         state: state.clone(),
                         behavior: if phase == "shutdown" {
                             LifecycleClientBehavior::Connects

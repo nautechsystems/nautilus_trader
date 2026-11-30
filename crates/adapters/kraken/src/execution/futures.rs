@@ -1731,7 +1731,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct CancelRequestContext {
     command_id: UUID4,
     strategy_id: StrategyId,

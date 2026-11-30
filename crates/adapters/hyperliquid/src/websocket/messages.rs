@@ -56,7 +56,7 @@ use crate::{
 };
 
 /// Represents an outbound WebSocket message from client to Hyperliquid.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "method")]
 #[serde(rename_all = "lowercase")]
 pub enum HyperliquidWsRequest {
@@ -82,7 +82,7 @@ pub enum HyperliquidWsRequest {
 }
 
 /// Represents subscription request types for WebSocket feeds.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 #[serde(rename_all = "camelCase")]
 pub enum SubscriptionRequest {
@@ -161,7 +161,7 @@ pub enum SubscriptionRequest {
 }
 
 /// Post request wrapper for info and action requests.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type")]
 #[serde(rename_all = "lowercase")]
 pub enum PostRequest {
@@ -174,7 +174,7 @@ pub enum PostRequest {
 }
 
 /// Action payload with signature.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ActionPayload {
     pub action: ActionRequest,
     pub nonce: u64,
@@ -185,7 +185,7 @@ pub struct ActionPayload {
 }
 
 /// Signature data.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct SignatureData {
     pub r: SecretString,
     pub s: SecretString,
@@ -195,7 +195,7 @@ pub struct SignatureData {
 /// Action request types.
 ///
 /// Fast-cancel flags are serialized only when true.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type")]
 #[serde(rename_all = "lowercase")]
 pub enum ActionRequest {
@@ -279,7 +279,7 @@ impl ActionRequest {
 }
 
 /// Order placement request.
-#[derive(Debug, Clone, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Builder)]
 pub struct OrderRequest {
     /// Asset ID.
     pub a: u32,
@@ -299,7 +299,7 @@ pub struct OrderRequest {
 }
 
 /// Order type in request format.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type")]
 #[serde(rename_all = "lowercase")]
 pub enum OrderTypeRequest {
@@ -316,7 +316,7 @@ pub enum OrderTypeRequest {
 }
 
 /// Time in force in request format.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub enum TimeInForceRequest {
     Alo,
@@ -325,7 +325,7 @@ pub enum TimeInForceRequest {
 }
 
 /// TP/SL in request format.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TpSlRequest {
     Tp,
@@ -333,7 +333,7 @@ pub enum TpSlRequest {
 }
 
 /// Cancel order request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct CancelRequest {
     /// Asset ID.
     pub a: u32,
@@ -342,7 +342,7 @@ pub struct CancelRequest {
 }
 
 /// Cancel by client order ID request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct CancelByCloidRequest {
     /// Asset ID.
     pub asset: u32,
@@ -351,7 +351,7 @@ pub struct CancelByCloidRequest {
 }
 
 /// Modify order request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ModifyRequest {
     /// Order ID.
     pub oid: u64,
@@ -360,14 +360,14 @@ pub struct ModifyRequest {
 }
 
 /// Subscription response data wrapper.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct SubscriptionResponseData {
     pub method: String,
     pub subscription: SubscriptionRequest,
 }
 
 /// Inbound WebSocket message from Hyperliquid server.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(remote = "Self", tag = "channel")]
 #[serde(rename_all = "camelCase")]
 pub enum HyperliquidWsMessage {
@@ -468,7 +468,7 @@ struct WsCompactBookMessage {
 }
 
 /// Perp account snapshot from the clearinghouse state channel.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WsClearinghouseState {
     #[serde(deserialize_with = "deserialize_clearinghouse_state")]
@@ -491,7 +491,7 @@ fn deserialize_clearinghouse_state<'de, D: Deserializer<'de>>(
 }
 
 /// Spot account snapshot from the spot state channel.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WsSpotState {
     #[serde(deserialize_with = "deserialize_spot_state")]
@@ -510,14 +510,14 @@ fn deserialize_spot_state<'de, D: Deserializer<'de>>(
 }
 
 /// Post response data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct PostResponse {
     pub id: u64,
     pub response: PostResponsePayload,
 }
 
 /// Post response payload.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "type")]
 #[serde(rename_all = "lowercase")]
 pub enum PostResponsePayload {
@@ -527,25 +527,25 @@ pub enum PostResponsePayload {
 }
 
 /// All mid prices data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct AllMidsData {
     pub mids: AHashMap<Ustr, String>,
 }
 
 /// `allDexsAssetCtxs` data payload.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsAllDexsAssetCtxsData {
     pub ctxs: Vec<(String, Vec<PerpsAssetCtx>)>,
 }
 
 /// Notification data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct NotificationData {
     pub notification: String,
 }
 
 /// Candlestick data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct CandleData {
     /// Open time (millis).
     pub t: u64,
@@ -576,7 +576,7 @@ pub struct CandleData {
 }
 
 /// WebSocket book data.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WsBookData {
     pub coin: Ustr,
     pub levels: [Vec<WsLevelData>; 2], // [bids, asks]
@@ -584,7 +584,7 @@ pub struct WsBookData {
 }
 
 /// Compact order book wire payload.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum WsCompactBookData {
     Snapshot(WsBookData),
     Update(WsCompactBookUpdate),
@@ -618,7 +618,7 @@ impl<'de> Deserialize<'de> for WsCompactBookData {
 struct CompactBookEncoded<'a>(#[serde(borrow)] Cow<'a, str>);
 
 /// Indexed changes to the previous compact book.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsCompactBookUpdate {
     #[serde(rename = "c")]
     pub coin: Ustr,
@@ -631,7 +631,7 @@ pub struct WsCompactBookUpdate {
 }
 
 /// Replacement price and quantity for a compact book level.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsCompactLevelUpdate {
     #[serde(rename = "p", deserialize_with = "deserialize_decimal_from_str")]
     pub px: Decimal,
@@ -640,7 +640,7 @@ pub struct WsCompactLevelUpdate {
 }
 
 /// WebSocket level data.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WsLevelData {
     /// Price.
     #[serde(
@@ -659,7 +659,7 @@ pub struct WsLevelData {
 }
 
 /// WebSocket trade data.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WsTradeData {
     pub coin: Ustr,
     pub side: HyperliquidSide,
@@ -680,7 +680,7 @@ pub struct WsTradeData {
 }
 
 /// WebSocket order data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsOrderData {
     pub order: WsBasicOrderData,
     pub status: HyperliquidOrderStatusEnum,
@@ -689,7 +689,7 @@ pub struct WsOrderData {
 }
 
 /// Basic order data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsBasicOrderData {
     pub coin: Ustr,
     pub side: HyperliquidSide,
@@ -730,7 +730,7 @@ pub struct WsBasicOrderData {
 }
 
 /// Trailing stop offset type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TrailingOffsetType {
     /// Price offset.
@@ -753,7 +753,7 @@ impl TrailingOffsetType {
 }
 
 /// Trailing stop data from WebSocket.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsTrailingStopData {
     /// Trailing offset value.
     #[serde(deserialize_with = "deserialize_decimal_from_str")]
@@ -771,7 +771,7 @@ pub struct WsTrailingStopData {
 }
 
 /// WebSocket user event data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
 pub enum WsUserEventData {
     Fills {
@@ -800,7 +800,7 @@ pub enum WsUserEventData {
 }
 
 /// WebSocket fill data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsFillData {
     pub coin: Ustr,
     #[serde(deserialize_with = "deserialize_decimal_from_str")]
@@ -844,7 +844,7 @@ pub struct WsFillData {
 }
 
 /// Fill liquidation data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct FillLiquidationData {
     #[serde(rename = "liquidatedUser")]
     pub liquidated_user: Option<String>,
@@ -854,7 +854,7 @@ pub struct FillLiquidationData {
 }
 
 /// WebSocket user funding data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsUserFundingData {
     pub time: u64,
     pub coin: Ustr,
@@ -870,7 +870,7 @@ pub struct WsUserFundingData {
 }
 
 /// WebSocket liquidation data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsLiquidationData {
     pub lid: u64,
     pub liquidator: String,
@@ -882,14 +882,14 @@ pub struct WsLiquidationData {
 }
 
 /// WebSocket non-user cancel data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsNonUserCancelData {
     pub coin: Ustr,
     pub oid: u64,
 }
 
 /// Trigger order activated event data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsTriggerActivatedData {
     pub coin: Ustr,
     pub oid: u64,
@@ -903,7 +903,7 @@ pub struct WsTriggerActivatedData {
 }
 
 /// Trigger order triggered event data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsTriggerTriggeredData {
     pub coin: Ustr,
     pub oid: u64,
@@ -922,7 +922,7 @@ pub struct WsTriggerTriggeredData {
 }
 
 /// WebSocket user fills data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsUserFillsData {
     #[serde(rename = "isSnapshot")]
     pub is_snapshot: Option<bool>,
@@ -931,7 +931,7 @@ pub struct WsUserFillsData {
 }
 
 /// WebSocket user fundings data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsUserFundingsData {
     #[serde(rename = "isSnapshot")]
     pub is_snapshot: Option<bool>,
@@ -940,7 +940,7 @@ pub struct WsUserFundingsData {
 }
 
 /// WebSocket active asset context data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
 pub enum WsActiveAssetCtxData {
     Perp { coin: Ustr, ctx: PerpsAssetCtx },
@@ -948,7 +948,7 @@ pub enum WsActiveAssetCtxData {
 }
 
 /// Shared asset context fields.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct SharedAssetCtx {
     #[serde(
         rename = "dayNtlVlm",
@@ -979,7 +979,7 @@ pub struct SharedAssetCtx {
 }
 
 /// Perps asset context.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct PerpsAssetCtx {
     #[serde(flatten)]
     pub shared: SharedAssetCtx,
@@ -997,7 +997,7 @@ pub struct PerpsAssetCtx {
 }
 
 /// Spot asset context.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct SpotAssetCtx {
     #[serde(flatten)]
     pub shared: SharedAssetCtx,
@@ -1009,7 +1009,7 @@ pub struct SpotAssetCtx {
 }
 
 /// WebSocket active asset data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsActiveAssetData {
     pub user: String,
     pub coin: Ustr,
@@ -1033,7 +1033,7 @@ fn deserialize_trade_limits<'de, D: Deserializer<'de>>(
 struct DecimalToken(#[serde(deserialize_with = "decimal::deserialize_json")] Decimal);
 
 /// WebSocket TWAP slice fills data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsUserTwapSliceFillsData {
     #[serde(rename = "isSnapshot")]
     pub is_snapshot: Option<bool>,
@@ -1043,7 +1043,7 @@ pub struct WsUserTwapSliceFillsData {
 }
 
 /// TWAP slice fill data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsTwapSliceFillData {
     pub fill: WsFillData,
     #[serde(rename = "twapId")]
@@ -1051,7 +1051,7 @@ pub struct WsTwapSliceFillData {
 }
 
 /// WebSocket TWAP history data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsUserTwapHistoryData {
     #[serde(rename = "isSnapshot")]
     pub is_snapshot: Option<bool>,
@@ -1060,7 +1060,7 @@ pub struct WsUserTwapHistoryData {
 }
 
 /// TWAP history data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsTwapHistoryData {
     pub state: TwapStateData,
     pub status: TwapStatusData,
@@ -1070,7 +1070,7 @@ pub struct WsTwapHistoryData {
 }
 
 /// TWAP state data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct TwapStateData {
     pub coin: Ustr,
     pub user: String,
@@ -1090,7 +1090,7 @@ pub struct TwapStateData {
 }
 
 /// TWAP status data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct TwapStatusData {
     pub status: HyperliquidTwapStatus,
     /// Present when `status` is `error`; otherwise often omitted.
@@ -1099,7 +1099,7 @@ pub struct TwapStatusData {
 }
 
 /// WebSocket BBO data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsBboData {
     pub coin: Ustr,
     pub time: u64,
@@ -1790,7 +1790,7 @@ mod tests {
 ///
 /// All parsing happens in the handler layer, with parsed Nautilus domain objects.
 /// passed through to the Python layer.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum NautilusWsMessage {
     /// Execution reports (order status and fills).
     ExecutionReports(Vec<ExecutionReport>),
@@ -1838,7 +1838,7 @@ pub enum NautilusWsMessage {
 ///
 /// This enum allows both order status updates and fill reports.
 /// to be sent through the execution engine.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[allow(
     clippy::large_enum_variant,
     reason = "the variant size gap only crosses the threshold when high-precision widens the raw types"

@@ -216,13 +216,13 @@ enum Instruction {
     Call { builtin: Builtin, argc: usize },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UnaryInstruction {
     Neg,
     Not,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BinaryInstruction {
     Add,
     Sub,
@@ -240,7 +240,7 @@ enum BinaryInstruction {
     Or,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Builtin {
     Abs,
     Ceil,

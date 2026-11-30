@@ -41,7 +41,7 @@ thread_local! {
 }
 
 /// A callback admission, delivery, or boundary failure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum DispatchError {
     #[error("Callback storage limit exceeded")]
     Overflow,
@@ -61,13 +61,13 @@ pub enum DispatchError {
     Active,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct DrainResult {
     pub(super) status: DrainStatus,
     pub(super) delivered: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DrainStatus {
     Empty,
     BudgetExhausted,

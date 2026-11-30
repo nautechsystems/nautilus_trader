@@ -45,7 +45,7 @@ use super::cache::is_sentinel_price;
 /// are rounded to the increment: a bid down, an ask up, and any other price to the nearest, ties to
 /// the even multiple. A quote then never locks or crosses unless IB's did, and an ask is never
 /// below IB's ask.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IbPriceConverter {
     precision: u8,
     increment: Option<Price>,
@@ -781,7 +781,8 @@ fn between_requests(
 ///
 /// ibapi rounds a fractional span up a second and IB reads the end time to the second, so the
 /// bounds are whole seconds: `from` rounded up and, for intraday bars, which close on whole
-/// seconds, `to` is `end` rounded down, dropping only bars closing after `end`. For intraday bars
+/// seconds, `to` is `end` rounded down. For calendar bars the exclusive upper bound is the first
+/// whole second after `end`, so IB can report it in `HistoricalDataEnd`. For intraday bars
 /// `to` is also capped at the current time, as IB answers a request lying wholly after it with no
 /// data. A range holding no bar then has `to` at or before `from`.
 #[must_use]
@@ -798,7 +799,7 @@ fn between_bounds(
         BarAggregation::Second | BarAggregation::Minute | BarAggregation::Hour => {
             round_to_second(end.min(now), RoundMode::Floor)
         }
-        _ => end + SignedDuration::from_nanos(1),
+        _ => round_to_second(end, RoundMode::Floor) + SignedDuration::from_secs(1),
     };
 
     (from, to)
@@ -1592,16 +1593,8 @@ mod tests {
 
     #[rstest]
     #[case::minute(BarAggregation::Minute, "2026-10-05T09:59:00Z", "2026-10-07T18:00:00Z")]
-    #[case::day(
-        BarAggregation::Day,
-        "2026-10-04T10:00:00Z",
-        "2026-10-07T18:00:00.000000001Z"
-    )]
-    #[case::week(
-        BarAggregation::Week,
-        "2026-09-28T10:00:00Z",
-        "2026-10-07T18:00:00.000000001Z"
-    )]
+    #[case::day(BarAggregation::Day, "2026-10-04T10:00:00Z", "2026-10-07T18:00:01Z")]
+    #[case::week(BarAggregation::Week, "2026-09-28T10:00:00Z", "2026-10-07T18:00:01Z")]
     fn test_between_bounds_by_aggregation(
         #[case] aggregation: BarAggregation,
         #[case] from: &str,
@@ -1609,11 +1602,10 @@ mod tests {
     ) {
         let spec = BarSpecification::new(1, aggregation, PriceType::Last);
         let start = timestamp("2026-10-05T10:00:00Z");
-        let end = timestamp("2026-10-07T18:00:00Z");
-
-        let bounds = between_bounds(start, Some(end), &spec);
-
-        assert_eq!(bounds, (timestamp(from), timestamp(to)));
+        for end in ["2026-10-07T18:00:00Z", "2026-10-07T18:00:00.123456789Z"] {
+            let bounds = between_bounds(start, Some(timestamp(end)), &spec);
+            assert_eq!(bounds, (timestamp(from), timestamp(to)));
+        }
     }
 
     /// Returns the duration ibapi asks IB for to fetch `request`, a `between` request's span in

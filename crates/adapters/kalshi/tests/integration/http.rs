@@ -18,6 +18,7 @@ use std::{future::Future, net::SocketAddr, time::Duration};
 use aws_lc_rs::signature::{ED25519, RSA_PSS_2048_8192_SHA256, UnparsedPublicKey};
 use base64::prelude::*;
 use nautilus_common::config::ConfigError;
+use nautilus_core::consts::NAUTILUS_USER_AGENT;
 use nautilus_kalshi::{
     config::KalshiDataClientConfig,
     http::{client::KalshiHttpClient, error::KalshiHttpError},
@@ -72,6 +73,7 @@ async fn http_status_uses_configured_url_and_preserves_response() {
         );
         assert!(!request.contains("explicit-fake"));
         assert!(!request.to_lowercase().contains("kalshi-access"));
+        assert!(request.contains(&format!("\r\nuser-agent: {NAUTILUS_USER_AGENT}\r\n")));
         assert_eq!(response.status.as_u16(), 200);
         assert_eq!(
             response.body.as_ref(),
@@ -404,6 +406,7 @@ pub(super) fn assert_auth_request(request: &str, path: &str, rsa: bool) -> u64 {
     };
 
     assert_eq!(header("KALSHI-ACCESS-KEY"), "auth-test-id");
+    assert_eq!(header("User-Agent"), NAUTILUS_USER_AGENT);
     let timestamp = header("KALSHI-ACCESS-TIMESTAMP").parse::<u64>().unwrap();
     assert!(timestamp >= 1_000_000_000_000);
     assert!(timestamp <= nautilus_core::time::get_atomic_clock_realtime().get_time_ms());

@@ -158,7 +158,7 @@ pub(crate) fn try_get_actor<T: Actor>(id: &Ustr) -> Result<ActorGuard<T>, ActorA
     ActorGuard::acquire(get_actor(id).ok_or(ActorAccessError::Missing)?)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ActorAccessError {
     Missing,
     // Includes unavailable tracking during thread-local teardown

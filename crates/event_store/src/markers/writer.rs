@@ -51,7 +51,7 @@ impl Default for MarkerWriterConfig {
 }
 
 /// A message sent to the data marker writer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MarkerMsg {
     /// Cursor snapshot marker.
     Snapshot(DataCursorSnapshot),
@@ -102,7 +102,7 @@ mod imp {
         closed: AtomicBool,
     }
 
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     struct DroppedRange {
         from_marker_seq: u64,
         to_marker_seq: u64,

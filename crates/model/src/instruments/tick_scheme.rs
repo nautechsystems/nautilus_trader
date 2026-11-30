@@ -59,7 +59,7 @@ pub trait TickSchemeRule: Display {
 }
 
 /// Error returned when tick scheme construction or parsing fails.
-#[derive(Clone, Debug, Error, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Error)]
 pub enum TickSchemeError {
     /// A fixed tick size was not positive.
     #[error("tick must be positive")]
@@ -261,7 +261,7 @@ static TICK_SCHEMES: LazyLock<RwLock<AHashMap<String, &'static TickScheme>>> =
 /// Fixed price grid with an exact, positive tick size.
 ///
 /// Navigation returns `None` if the requested output precision cannot represent the tick exactly.
-#[derive(Debug, Clone, Copy, Eq)]
+#[derive(Clone, Copy, Debug, Eq)]
 pub struct FixedTickScheme {
     tick: Price,
 }
@@ -366,7 +366,7 @@ impl Display for FixedTickScheme {
 /// Stores expanded ticks as raw fixed-point integers for exact comparison
 /// and fast binary search. Each tier defines a (start, stop, step) range
 /// that is expanded at construction.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TieredTickScheme {
     ticks: Vec<PriceRaw>,
     precision: u8,

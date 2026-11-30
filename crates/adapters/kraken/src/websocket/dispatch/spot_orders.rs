@@ -55,7 +55,7 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PendingOperation {
     /// Pending add_order request.
     Submit,
@@ -67,7 +67,7 @@ pub enum PendingOperation {
     BatchAdd,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PendingRequest {
     /// The pending operation type.
     pub operation: PendingOperation,

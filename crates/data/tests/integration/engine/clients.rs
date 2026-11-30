@@ -499,6 +499,12 @@ async fn test_data_engine_connect_reports_failing_client(
         "Failed to connect data clients: FAILING_CLIENT"
     );
     assert_eq!(e.chain().count(), 1);
+    assert_eq!(data_engine.client_connection_failures(), [client_id]);
+
+    data_engine.deregister_client(&client_id);
+    data_engine.connect().await.unwrap();
+
+    assert!(data_engine.client_connection_failures().is_empty());
 }
 
 #[rstest]

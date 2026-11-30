@@ -26,14 +26,14 @@ use crate::{
 };
 
 #[derive(
-    Debug,
     Clone,
     Copy,
-    Hash,
-    PartialOrd,
+    Debug,
     PartialEq,
-    Ord,
     Eq,
+    PartialOrd,
+    Ord,
+    Hash,
     Display,
     EnumIter,
     EnumString,
@@ -65,7 +65,7 @@ pub enum PoolLiquidityUpdateType {
 }
 
 /// Represents a liquidity update event in a decentralized exchange (DEX) pool.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)

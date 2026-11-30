@@ -29,7 +29,7 @@ use crate::{
     signing::encoding::{parse_address_const, parse_b256_const},
 };
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct SigningContext {
     pub(crate) wallet_address: Address,
     pub(crate) signer: PrivateKeySigner,

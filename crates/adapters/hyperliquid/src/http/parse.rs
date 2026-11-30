@@ -56,7 +56,7 @@ use crate::{
 };
 
 /// Market type enumeration for normalized instrument definitions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HyperliquidMarketType {
     /// Perpetual futures contract.
     Perp,
@@ -72,7 +72,7 @@ pub enum HyperliquidMarketType {
 /// The venue's `outcomeMeta` payload is partial today (no precision or
 /// expiry fields), so unknown values are left as defaults until real venue
 /// payloads are available.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HyperliquidOutcomeMetadata {
     /// HIP-4 outcome index (`outcome` field from `outcomeMeta`).
     pub outcome_index: u32,
@@ -100,7 +100,7 @@ pub struct HyperliquidOutcomeMetadata {
 ///
 /// This deliberately avoids any tight coupling to Nautilus domain types.
 /// The InstrumentProvider can later convert this into Nautilus `Instrument`s.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HyperliquidInstrumentDef {
     /// Human-readable symbol (e.g., "BTC-USD-PERP", "PURR-USDC-SPOT").
     pub symbol: Ustr,
@@ -622,7 +622,7 @@ fn parse_outcome_expiry_ns(s: &str) -> Option<UnixNanos> {
 }
 
 /// Settlement state for a single HIP-4 outcome side token.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutcomeSettlement {
     /// Outcome index from `outcomeMeta`.
     pub outcome_index: u32,

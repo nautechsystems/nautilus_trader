@@ -16,7 +16,7 @@
 use nautilus_network::error::SendError;
 
 /// Error type for Coinbase WebSocket operations.
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum CoinbaseWsError {
     /// URL parsing failed.
     #[error("URL parsing failed: {0}")]

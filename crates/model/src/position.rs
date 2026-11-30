@@ -97,7 +97,7 @@ use crate::{
 /// is a floating-point analytics projection. For non-premium inverse positions, it divides
 /// gross closing PnL by the entry notional consumed by those closes, excluding fees and funding.
 #[repr(C)]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
@@ -169,14 +169,14 @@ pub struct Position {
 }
 
 #[expect(clippy::large_enum_variant)]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum PositionReplayEvent {
     Filled(OrderFilled),
     Adjusted(PositionAdjusted),
     InstrumentClosed(InstrumentClose),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PositionFillVoid {
     pub event: OrderFillVoided,
     pub voided_qty: Quantity,

@@ -20,7 +20,7 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 
 /// A JSON decimal number that preserves the original wire-format string for checksum computation.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct RawDecimal {
     /// Parsed numeric value.
     pub value: Decimal,
@@ -58,7 +58,7 @@ impl<'de> Deserialize<'de> for RawDecimal {
 }
 
 /// Individual order within a `level3` snapshot.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct KrakenL3Order {
     /// Venue-assigned order identifier.
     pub order_id: String,
@@ -71,7 +71,7 @@ pub struct KrakenL3Order {
 }
 
 /// Full order book snapshot from the `level3` channel.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct KrakenL3Snapshot {
     /// Trading pair symbol (e.g. `"BTC/USD"`).
     pub symbol: String,
@@ -86,7 +86,7 @@ pub struct KrakenL3Snapshot {
 }
 
 /// Event type for an individual order in a `level3` update.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum KrakenL3EventType {
     /// New order added to the book.
@@ -100,7 +100,7 @@ pub enum KrakenL3EventType {
 /// Per-order event within a `level3` incremental update.
 ///
 /// `order_qty` is absent for delete events; defaults to zero value with empty raw string.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct KrakenL3OrderEvent {
     /// Type of order event.
     pub event: KrakenL3EventType,
@@ -116,7 +116,7 @@ pub struct KrakenL3OrderEvent {
 }
 
 /// Incremental update data from the `level3` channel.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct KrakenL3UpdateData {
     /// Trading pair symbol (e.g. `"BTC/USD"`).
     pub symbol: String,
@@ -131,7 +131,7 @@ pub struct KrakenL3UpdateData {
 }
 
 /// Typed output from the L3 WebSocket handler.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) enum KrakenL3WsMessage {
     /// Full order book snapshot.
     Snapshot(KrakenL3Snapshot),

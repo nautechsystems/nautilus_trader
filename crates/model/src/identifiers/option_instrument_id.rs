@@ -39,7 +39,7 @@ use crate::{
 };
 
 /// The contract inputs used to compute a candidate option identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OptionContractSpec {
     /// The option's actual underlying, independent of its series reference-price instrument.
     pub underlying_instrument_id: InstrumentId,
@@ -52,7 +52,7 @@ pub struct OptionContractSpec {
 }
 
 /// A scheme for computing raw option symbols.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OptionSymbologyScheme {
     /// CME Globex symbols, with an optional SOFR midcurve tenor code.
     CmeGlobex {
@@ -67,7 +67,7 @@ pub enum OptionSymbologyScheme {
 }
 
 /// A contract component cannot be represented by the selected scheme.
-#[derive(Debug, Clone, Error, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum OptionInstrumentIdError {
     /// The underlying futures code is invalid.
     #[error("invalid future code '{value}': {reason}")]

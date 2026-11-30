@@ -87,7 +87,7 @@ sol! {
 const PANCAKESWAP_V3_PROTOCOL_FEE_LANE_SIZE: u32 = 65_536;
 
 /// Protocol-fee encoding used by the pool's `slot0.feeProtocol` field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeeProtocolEncoding {
     /// Uniswap V3 packs two 4-bit denominators into one byte.
     UniswapV3Packed,

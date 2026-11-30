@@ -42,7 +42,7 @@ pub(crate) const NONCE_FUTURE_NS: u64 = 60 * 60 * 1_000_000_000;
 const NONCE_UNINITIALIZED: u64 = u64::MAX;
 
 /// Errors raised by [`NonceManager`].
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Error)]
 pub enum NonceError {
     /// The system clock is before the UNIX epoch.
     #[error("system clock is before UNIX epoch")]

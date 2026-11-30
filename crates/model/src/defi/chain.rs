@@ -27,14 +27,14 @@ use crate::types::Currency;
 
 /// Represents different blockchain networks.
 #[derive(
-    Debug,
     Clone,
     Copy,
-    Hash,
-    PartialOrd,
+    Debug,
     PartialEq,
-    Ord,
     Eq,
+    PartialOrd,
+    Ord,
+    Hash,
     Display,
     EnumIter,
     EnumString,
@@ -137,7 +137,7 @@ pub enum Blockchain {
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
 )]
 #[cfg_attr(feature = "python", pyo3_stub_gen::derive::gen_stub_pyclass)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Chain {
     /// The blockchain network type.
     pub name: Blockchain,
