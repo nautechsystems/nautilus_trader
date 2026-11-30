@@ -56,6 +56,10 @@ impl AccountLedger {
 
     pub(super) fn invalidate(&mut self) {
         self.session = UUID4::new();
+        self.advance_revision();
+    }
+
+    pub(super) fn advance_revision(&mut self) {
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -92,6 +96,21 @@ impl AccountLedger {
         Ok(())
     }
 
+    pub(super) fn refresh_locally_superseded(&self, ticket: RefreshTicket) -> bool {
+        self.session == ticket.session && self.revision != ticket.revision && !self.unsettled
+    }
+
+    pub(super) fn covers(
+        &self,
+        total: Decimal,
+        reservations: &HashMap<ReservationId, Decimal>,
+    ) -> bool {
+        self.total == Some(total)
+            && reservations
+                .iter()
+                .all(|(id, amount)| self.reservations.get(id).is_some_and(|held| held >= amount))
+    }
+
     pub(super) fn apply_refresh(
         &mut self,
         ticket: RefreshTicket,
@@ -107,7 +126,7 @@ impl AccountLedger {
         self.total = Some(total);
         self.unsettled = false;
         self.reservations = reservations;
-        self.revision = self.revision.wrapping_add(1);
+        self.advance_revision();
         Ok(balance)
     }
 
@@ -125,7 +144,7 @@ impl AccountLedger {
         reservations.insert(ReservationId::Client(id), amount);
         let balance = balance(total, &reservations)?;
         self.reservations = reservations;
-        self.revision = self.revision.wrapping_add(1);
+        self.advance_revision();
         Ok(balance)
     }
 
@@ -175,7 +194,7 @@ impl AccountLedger {
             .remove(&ReservationId::Client(client_order_id))
             .is_some()
         {
-            self.revision = self.revision.wrapping_add(1);
+            self.advance_revision();
         }
     }
 
@@ -196,7 +215,7 @@ impl AccountLedger {
             self.unsettled = true;
         }
 
-        self.revision = self.revision.wrapping_add(1);
+        self.advance_revision();
         Ok(())
     }
 }
@@ -367,6 +386,39 @@ mod tests {
         let balance = ledger.balance().unwrap();
         assert_eq!(balance.locked.as_decimal(), amount("0.25"));
         assert_eq!(balance.free.as_decimal(), amount("0.7501"));
+    }
+
+    #[rstest]
+    #[case::covered("1.0001", "external", "0.24", true)]
+    #[case::larger_hold("1.0001", "external", "0.250001", false)]
+    #[case::new_hold("1.0001", "other", "0.25", false)]
+    #[case::changed_cash("1.0000", "external", "0.25", false)]
+    fn existing_cash_and_holds_must_cover_superseded_snapshot(
+        #[case] total: &str,
+        #[case] venue_order: &str,
+        #[case] hold: &str,
+        #[case] covered: bool,
+    ) {
+        let mut ledger = initialized();
+        ledger
+            .apply_refresh(
+                ledger.begin_refresh(),
+                amount("1.0001"),
+                HashMap::from([(
+                    ReservationId::Venue(VenueOrderId::from("external")),
+                    amount("0.25"),
+                )]),
+            )
+            .unwrap();
+        ledger
+            .reserve(ClientOrderId::from("pending"), amount("0.60"))
+            .unwrap();
+
+        let holds = HashMap::from([(
+            ReservationId::Venue(VenueOrderId::from(venue_order)),
+            amount(hold),
+        )]);
+        assert_eq!(ledger.covers(amount(total), &holds), covered);
     }
 
     #[rstest]

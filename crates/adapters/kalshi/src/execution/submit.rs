@@ -218,6 +218,9 @@ impl Submission {
             .checked_mul(1_000_000)
             .context("Kalshi acknowledgement timestamp overflow")?;
         let ts_event = UnixNanos::from(nanos);
+        let unchanged_quantity =
+            ack.fill_count.0.is_zero() && ack.remaining_count.0 == self.request.count.0;
+
         self.state
             .lock()
             .expect("private state lock is not poisoned")
@@ -225,6 +228,8 @@ impl Submission {
                 self.order.client_order_id(),
                 venue_id,
                 ts_event,
+                ack.fill_count.0,
+                unchanged_quantity,
                 &self.emitter,
             )
     }
@@ -668,6 +673,73 @@ pub(super) mod tests {
         assert_eq!(epoch, None);
         assert!(!refresh_valid);
         assert!(output.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::unfilled(0, 125, true)]
+    #[case::partially_filled(25, 100, false)]
+    #[case::short_remaining(0, 100, false)]
+    fn acknowledgement_preserves_refresh_session_only_for_full_unfilled_quantity(
+        #[case] filled: i64,
+        #[case] remaining: i64,
+        #[case] locally_superseded: bool,
+    ) {
+        let (mut submission, mut output) = pending();
+        let id = submission.order.client_order_id();
+
+        let ticket = {
+            let mut state = submission.state.lock().unwrap();
+            let initial = state.ledger.begin_refresh();
+            state
+                .ledger
+                .apply_refresh(initial, Decimal::ONE, Default::default())
+                .unwrap();
+            state
+                .submit(
+                    &mut submission.order,
+                    Decimal::new(7845, 4),
+                    None,
+                    &submission.emitter,
+                )
+                .unwrap();
+            state.ledger.begin_refresh()
+        };
+
+        let ack = CreateOrderResponse {
+            order_id: "ack-venue".into(),
+            fill_count: FixedPoint(Decimal::new(filled, 2)),
+            remaining_count: FixedPoint(Decimal::new(remaining, 2)),
+            ts_ms: 1_792_800_001_000,
+            client_order_id: Field::Value(id.to_string()),
+            average_fill_price: Field::Missing,
+            average_fee_paid: Field::Missing,
+        };
+
+        submission.acknowledge(&ack).unwrap();
+
+        let state = submission.state.lock().unwrap();
+        assert_eq!(
+            state.ledger.check_refresh(ticket).unwrap_err().to_string(),
+            "stale Kalshi account refresh"
+        );
+        assert_eq!(
+            state.ledger.refresh_locally_superseded(ticket),
+            locally_superseded
+        );
+        assert_eq!(
+            state.orders[&id].order.venue_order_id(),
+            Some("ack-venue".into())
+        );
+        assert!(matches!(output.try_recv(), Ok(ExecutionEvent::Account(_))));
+        assert!(matches!(
+            output.try_recv(),
+            Ok(ExecutionEvent::Order(OrderEventAny::Submitted(_)))
+        ));
+        assert!(matches!(
+            output.try_recv(),
+            Ok(ExecutionEvent::Order(OrderEventAny::Accepted(_)))
+        ));
+        assert!(output.is_empty());
     }
 
     #[rstest]

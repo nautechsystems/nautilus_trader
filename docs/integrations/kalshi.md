@@ -678,6 +678,11 @@ Before dispatch, the adapter checks:
   temporarily remove readiness.
   Orders submitted during that window are denied; retry with a new client order ID after recovery
   publishes a fresh account balance and the engine consumes it.
+- **Overlapping submissions**: Reservations, acknowledgments that report the full quantity unfilled,
+  and rejections can overtake a recovery pass. The client discards the pass and stays ready when the
+  current session already covers the venue evidence and the pass has no order changes beyond
+  acceptance. When the pass detects a change that requires reconciliation, admission pauses until
+  recovery.
 - **Reservations**: Each admission reserves principal and fees before dispatch. Concurrent
   submissions cannot reuse the same cash or reducible contracts, and stale balance responses cannot
   erase newer holds.
@@ -1028,8 +1033,9 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 - **Polling**: A one-second timer requests serial recovery while the private WebSocket is active.
   Passes can run back to back when reads take longer than the interval. Basic and Advanced accounts
   have one balance read per second; each open order also requires event and series fee reads.
-- **Account history**: Each successful recovery publishes `AccountState`, including unchanged
-  balances. Set `LiveExecutionEngineConfig.purge_account_events_interval_mins` and
+- **Account history**: Each applied recovery publishes `AccountState`, including unchanged balances.
+  Passes discarded after local submission activity publish no account state.
+  Set `LiveExecutionEngineConfig.purge_account_events_interval_mins` and
   `purge_account_events_lookback_mins` to bound in-memory history. Set `purge_from_database=True`
   to also purge persisted Redis account events. This flag also applies to closed-order and
   closed-position purges. PostgreSQL retains the full account history for replay. Check the

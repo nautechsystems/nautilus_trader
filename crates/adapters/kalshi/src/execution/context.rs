@@ -438,6 +438,8 @@ impl PrivateState {
         id: ClientOrderId,
         venue_id: VenueOrderId,
         ts_event: UnixNanos,
+        filled: Decimal,
+        unchanged_quantity: bool,
         emitter: &ExecutionEventEmitter,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -458,30 +460,45 @@ impl PrivateState {
             "Kalshi acknowledgement order identity mismatch"
         );
 
-        if context.order.venue_order_id().is_some() || context.order.is_closed() {
-            return Ok(());
+        let order = &context.order;
+        let already_resolved = order.venue_order_id().is_some() || order.is_closed();
+        let uncovered_fill = filled > order.filled_qty().as_decimal();
+        let started = order.ts_init();
+
+        if !already_resolved {
+            let now = get_atomic_clock_realtime().get_time_ns();
+            let event = OrderEventAny::Accepted(OrderAccepted::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                id,
+                venue_id,
+                emitter.account_id(),
+                UUID4::new(),
+                ts_event,
+                now,
+                false,
+            ));
+            let mut next = order.clone();
+            next.apply(event.clone())?;
+            emitter.try_send_order_event(event)?;
+            context.order = next;
+            self.bindings.insert(venue_id, id);
         }
 
-        let order = &context.order;
-        let now = get_atomic_clock_realtime().get_time_ns();
-        let event = OrderEventAny::Accepted(OrderAccepted::new(
-            order.trader_id(),
-            order.strategy_id(),
-            order.instrument_id(),
-            id,
-            venue_id,
-            emitter.account_id(),
-            UUID4::new(),
-            ts_event,
-            now,
-            false,
-        ));
-        let mut next = order.clone();
-        next.apply(event.clone())?;
-        emitter.try_send_order_event(event)?;
-        context.order = next;
-        self.bindings.insert(venue_id, id);
-        self.ledger.invalidate();
+        if uncovered_fill {
+            let notice = self.notices_orders.entry(venue_id).or_default();
+            notice.filled = notice.filled.max(filled);
+            self.start = self.start.min(started);
+            self.invalidate();
+        } else if already_resolved {
+            return Ok(());
+        } else if unchanged_quantity {
+            self.ledger.advance_revision();
+        } else {
+            self.ledger.invalidate();
+        }
+
         Ok(())
     }
 
@@ -695,14 +712,7 @@ impl PrivateState {
             .transpose()?
             .map(UnixNanos::from);
 
-        let notice = self.notices_orders.entry(id).or_insert(OrderNotice {
-            filled: Decimal::ZERO,
-            updated,
-            confirmed_at: None,
-            partial: PartialOrderNotice::default(),
-            terms: Vec::new(),
-        });
-
+        let notice = self.notices_orders.entry(id).or_default();
         notice.updated = notice.updated.max(updated);
         let filled = value
             .get("fill_count_fp")
@@ -2236,7 +2246,7 @@ struct FillNotice {
     ts_event: UnixNanos,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct OrderNotice {
     filled: Decimal,
     updated: Option<UnixNanos>,
@@ -2425,6 +2435,24 @@ impl OrderPlan {
 
     pub(super) fn has_events(&self) -> bool {
         !self.before.is_empty() || !self.fresh.is_empty() || !self.after.is_empty()
+    }
+
+    pub(super) fn can_defer(&self) -> bool {
+        if let Some(report) = &self.external {
+            return !self.has_events()
+                && report.order_status == self.original.status()
+                && report.quantity == self.original.quantity()
+                && report.filled_qty == self.original.filled_qty()
+                && report.price == self.original.price()
+                && report.expire_time == self.original.expire_time();
+        }
+
+        self.fresh.is_empty()
+            && self.after.is_empty()
+            && self
+                .before
+                .iter()
+                .all(|event| matches!(event, OrderEventAny::Accepted(_)))
     }
 }
 
@@ -2823,7 +2851,11 @@ mod tests {
     }
 
     #[rstest]
-    fn submission_ack_fences_refresh_and_cannot_replace_venue_evidence() {
+    #[case::unchanged(true)]
+    #[case::changed(false)]
+    fn submission_ack_fences_refresh_and_cannot_replace_venue_evidence(
+        #[case] unchanged_quantity: bool,
+    ) {
         let instrument = instrument();
         let order = submitted(&instrument, OrderSide::Buy, "ack-client");
         let id = order.client_order_id();
@@ -2834,7 +2866,14 @@ mod tests {
         let stale = state.ledger.begin_refresh();
         let venue_id = VenueOrderId::from("ack-venue");
         state
-            .acknowledge(id, venue_id, UnixNanos::from(3), &emitter)
+            .acknowledge(
+                id,
+                venue_id,
+                UnixNanos::from(3),
+                Decimal::ZERO,
+                unchanged_quantity,
+                &emitter,
+            )
             .unwrap();
         let accepted = output.try_recv().unwrap();
         assert!(matches!(
@@ -2845,8 +2884,19 @@ mod tests {
             state.ledger.check_refresh(stale).unwrap_err().to_string(),
             "stale Kalshi account refresh"
         );
+        assert_eq!(
+            state.ledger.refresh_locally_superseded(stale),
+            unchanged_quantity
+        );
         state
-            .acknowledge(id, venue_id, UnixNanos::from(4), &emitter)
+            .acknowledge(
+                id,
+                venue_id,
+                UnixNanos::from(4),
+                Decimal::ZERO,
+                true,
+                &emitter,
+            )
             .unwrap();
         assert_eq!(
             state
@@ -2854,6 +2904,8 @@ mod tests {
                     id,
                     VenueOrderId::from("other-venue"),
                     UnixNanos::from(5),
+                    Decimal::ZERO,
+                    true,
                     &emitter
                 )
                 .unwrap_err()
@@ -3805,14 +3857,20 @@ mod tests {
             .unwrap()
             .unwrap();
         state.apply_plans(vec![plan], &emitter).unwrap();
+        let ticket = state.ledger.begin_refresh();
+        let venue_id = VenueOrderId::new_checked(&source.order_id).unwrap();
         state
             .acknowledge(
                 ClientOrderId::from("client-a"),
-                VenueOrderId::new_checked(&source.order_id).unwrap(),
+                venue_id,
                 UnixNanos::from(546),
+                source.fill_count_fp.0,
+                false,
                 &emitter,
             )
             .unwrap();
+        assert!(state.ledger.check_refresh(ticket).is_ok());
+        assert!(!state.notices_orders.contains_key(&venue_id));
         assert!(output.try_recv().is_err());
         assert!(
             state.orders[&ClientOrderId::from("client-a")]
@@ -4204,7 +4262,14 @@ mod tests {
 
         if progressed_status != OrderStatus::Accepted {
             state
-                .acknowledge(id, source.order_id.as_str().into(), ts_event, &emitter)
+                .acknowledge(
+                    id,
+                    source.order_id.as_str().into(),
+                    ts_event,
+                    Decimal::ZERO,
+                    true,
+                    &emitter,
+                )
                 .unwrap();
         }
 
@@ -6982,6 +7047,8 @@ mod tests {
                     order.client_order_id(),
                     venue_id,
                     UnixNanos::from(order.ts_last().as_u64() + 1_000_000_000),
+                    Decimal::ZERO,
+                    false,
                     &emitter,
                 )
                 .unwrap();
@@ -6996,7 +7063,14 @@ mod tests {
         );
         state.apply_plans(vec![plan.unwrap()], &emitter).unwrap();
         state
-            .acknowledge(order.client_order_id(), venue_id, order.ts_last(), &emitter)
+            .acknowledge(
+                order.client_order_id(),
+                venue_id,
+                order.ts_last(),
+                Decimal::ZERO,
+                false,
+                &emitter,
+            )
             .unwrap();
         assert_eq!(
             state.orders[&order.client_order_id()].order.status(),
@@ -7150,6 +7224,8 @@ mod tests {
                 order.client_order_id(),
                 "venue-a".into(),
                 UnixNanos::from(3),
+                Decimal::ZERO,
+                true,
                 &emitter,
             )
             .unwrap();
@@ -7237,7 +7313,14 @@ mod tests {
         let id = order.client_order_id();
         private.ledger.reserve(id, Decimal::new(12, 1)).unwrap();
         private
-            .acknowledge(id, "venue-a".into(), UnixNanos::from(3), &emitter)
+            .acknowledge(
+                id,
+                "venue-a".into(),
+                UnixNanos::from(3),
+                Decimal::ZERO,
+                true,
+                &emitter,
+            )
             .unwrap();
         output.try_recv().unwrap();
         let accepted = private.orders[&id].order.clone();
