@@ -161,6 +161,7 @@ Released on TBD (UTC).
 ### Fixes
 
 - Fixed simulated realtime clock carryover for runs started with `block_on_simulation`
+- Fixed CFD swap rollover scheduling across daylight saving changes (#5762), thanks @madebymlai
 - Fixed a hang in forked backtest workers by raising an error that directs users to `spawn` (#5768), thanks for reporting @mi-netizen007
 - Fixed `BacktestEngineConfig.bypass_logging` being ignored and bypassed logging starting a thread or opening log files
 - Fixed option-chain subscribers replacing each other's managers and releasing shared feeds early
@@ -183,6 +184,7 @@ Released on TBD (UTC).
 - Fixed idle Parquet promotion reopening the catalog on every message (#5645), thanks @rasmis1235
 - Fixed repeated Parquet promotion failures by setting aside conflicting Feather files (#5693), thanks @madebymlai
 - Fixed Feather writer errors when excluded custom data lacks Arrow encoding (#5761), thanks @salbang
+- Fixed Python `customdataclass` optional fields in JSON and Parquet round trips (#5774), thanks @NGYuSum95
 - Fixed open-only order checks leaving closed venue orders unresolved after lost updates
 - Fixed spawned order IDs to honor the strategy's hyphen setting (#5724), thanks @viliamgonda
 - Fixed trailing stops updating while markets are not open or from stale reopen prices
@@ -233,6 +235,7 @@ Released on TBD (UTC).
 - Fixed Rust portfolio returns and Python tearsheets using the first retained intraday snapshot as account registration
 - Fixed legacy `AccountBalance` deserialization accepting amounts in currencies other than the declared one
 - Fixed daily return statistics losing tiny values or reporting dispersion for constant returns
+- Fixed daily compounding losing small net returns when intraday returns nearly cancel (#5749), thanks @Kiril1Shevtsov
 - Fixed trade PnL statistics counting closes that a fill void changed or removed
 - Fixed trade PnL statistics dropping NETTING cycles that share a close time
 - Fixed unnecessary rebuilds of vendored `nautilus-core` (#5757), thanks for reporting @jmmaloney4
@@ -285,6 +288,7 @@ Released on TBD (UTC).
 - Fixed Interactive Brokers range requests losing historical bars across sessions (#5621), thanks @madebymlai
 - Fixed Interactive Brokers stop orders refusing repeat edits (#5678), thanks @programskillforverification
 - Fixed Interactive Brokers historical tick requests skipping ticks at page boundaries (#5684), thanks @faysou
+- Fixed Interactive Brokers startup and fill recovery when commissions are missing or late (#5618), thanks @jweltmer
 - Fixed Kalshi trading with subaccount-restricted API keys (#5654), thanks for reporting @wangschien
 - Fixed Kalshi data startup reporting success after the session stopped
 - Fixed Kalshi recovery stalls on fills and cash changes after startup (#5791), thanks for reporting @wangschien
@@ -301,6 +305,7 @@ Released on TBD (UTC).
 - Fixed Kraken Spot WebSocket stop and take-profit trigger serialization (#5742), thanks @viliamgonda
 - Fixed Kraken Spot reconciliation losing external order terms and fills (#5704), thanks @zhaow-de
 - Fixed Kraken Spot reports losing trigger prices or misclassifying iceberg orders (#5703), thanks @zhaow-de
+- Fixed Kraken Spot stop-limit fills aborting startup reconciliation (#5727), thanks @zhaow-de
 - Fixed Lighter trade and account order queries sending authorization tokens in URLs instead of headers
 - Fixed Lighter decoding rejecting whole responses and frames on unfamiliar venue enum values
 - Fixed Lighter metadata decoding rejecting binary-options markets and settlement statuses
@@ -323,6 +328,7 @@ Released on TBD (UTC).
 - Fixed OKX post-only rejections reporting as canceled in bulk order status reports
 - Fixed OKX quote subscribe and unsubscribe commands reaching the WebSocket out of order
 - Fixed OKX submitting non-positive or misaligned `LIMIT` prices
+- Fixed OKX option maximum order sizes to use the venue limit-order cap (#5787), thanks @Jonah-Chan
 - Fixed Polymarket balances not refreshing after auto-redemption events
 - Fixed Polymarket inferred reconciliation fills keeping free balance reduced after restart
 - Fixed Polymarket reconciliation rounding fractional fills on whole-share orders (#5758), thanks @SoYuCry
@@ -369,6 +375,7 @@ Released on TBD (UTC).
 - Optimized worker collection of Binance Spot and Futures order and fill reports and Futures position reports (#5216)
 - Optimized OKX public WebSocket decoding for quotes, trades, and index prices
 - Optimized memory used by pending Polymarket subscription changes (#5657), thanks @imbolc
+- Optimized Polymarket WebSocket processing for batched messages (#5769), thanks @songgaoye
 - Upgraded Rust (MSRV) to 1.100.0
 - Upgraded `cargo-audit` tool to v0.23.0
 - Upgraded `cargo-binstall` tool to v1.28.0
