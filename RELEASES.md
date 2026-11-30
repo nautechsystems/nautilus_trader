@@ -1,3 +1,30 @@
+# NautilusTrader 2.0.0rc11
+
+Released on TBD (UTC).
+
+### Enhancements
+
+### Breaking Changes
+
+### Security
+
+### Fixes
+
+### Internal Improvements
+
+- Upgraded `cargo-deny` tool to v0.22.2
+- Upgraded `prek` tool to v0.5.12
+- Upgraded `zizmor` pre-commit hook to v1.33.1
+- Upgraded `blake3` crate to v1.8.8
+- Upgraded `toml` crate to v1.2.3
+- Upgraded `ty` package (dev) to v0.0.108
+
+### Documentation Updates
+
+### Deprecations
+
+---
+
 # NautilusTrader 2.0.0rc10
 
 Released on 30th November 2026 (UTC).

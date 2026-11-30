@@ -35,6 +35,12 @@ delta = "0.2.4 -> 0.3.0"
 importable = false
 notes = "Published runtime source is unchanged. The manifest aligns the allocator trait dependency with alloc-no-stdlib 3."
 
+[[audits.allocator-api2]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.2.21 -> 0.2.22"
+notes = "Reviewed the crates.io delta. Makes the existing raw-pointer Vec length read explicitly borrow the live allocation. No dependency changes."
+
 [[audits.alloy]]
 who = "Chris Sellers <chris@cjdsellers.io>"
 criteria = "safe-to-deploy"
@@ -2067,6 +2073,12 @@ criteria = "safe-to-deploy"
 delta = "1.8.6 -> 1.8.7"
 notes = "Removes arrayref after its maintainer account was compromised; the repository's resolved arrayref 0.3.9 was not malicious, and the malicious 0.3.10 never entered the lockfile. Replaces its fixed-size slice macros with length-checked standard-library conversions. Hashing behavior and the existing unsafe SIMD operations are unchanged. The existing build script is byte-for-byte unchanged; it reads Cargo and compiler environment, enumerates bundled C and assembly files, and invokes the configured compiler through cc. No new dependency, filesystem, network, credential, or data-exfiltration behavior."
 
+[[audits.blake3]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "1.8.7 -> 1.8.8"
+notes = "Reviewed the crates.io delta. Aligns internal compression blocks, avoids a write for a zero-block AVX-512 XOF request, and decodes fixed-size hex without a table lookup or early invalid-byte return. Reviewed constant_time_eq separately."
+
 [[audits.bollard]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -2248,6 +2260,12 @@ who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
 delta = "1.11.2 -> 1.11.3"
 notes = "Documents Unix command debug logging and MSVC archiver argument conventions. Published build and compiler invocation code remains the same."
+
+[[audits.cc]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "1.11.3 -> 1.12.0"
+notes = "Reviewed the crates.io delta. Adds CPPFLAGS before language-specific flags, preserves MSVC search for bare library names, and specifies the ARM64EC machine for both library managers. Reviewed find-msvc-tools separately."
 
 [[audits.cfg-if]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -2521,6 +2539,12 @@ criteria = "safe-to-deploy"
 delta = "0.2.34 -> 0.2.37"
 importable = false
 notes = "Published sources preserve procedural macro behavior; changes align package metadata and optional compiler compatibility. No new unsafe code, build script, process, filesystem, or network behavior."
+
+[[audits.constant_time_eq]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.4.2 -> 0.6.2"
+notes = "Reviewed the crates.io delta. Build script selects stable inline assembly by compiler and target, with the existing fallback. AArch64 uses 64-bit words on ILP32 and preserves the DIT and NEON instructions."
 
 [[audits.cpufeatures]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -4085,6 +4109,12 @@ who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
 delta = "0.1.13 -> 0.1.14"
 notes = "Moves existing Windows COM and registry bindings between modules. Still a build-time MSVC discovery tool. No new process, network, or credential behavior."
+
+[[audits.find-msvc-tools]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.1.15 -> 0.1.16"
+notes = "Reviewed the crates.io delta. Handles empty COM strings before constructing a slice and stops enumeration on error, exhaustion, or a null COM result."
 
 [[audits.fixed-cache]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -6514,6 +6544,12 @@ criteria = "safe-to-deploy"
 delta = "1.1.5+spec-1.1.0 -> 1.1.6+spec-1.1.0"
 notes = "Clone elision in the document parser key handling; no unsafe or API changes."
 
+[[audits.toml]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "1.2.2+spec-1.1.0 -> 1.2.3+spec-1.1.0"
+notes = "Reviewed the crates.io delta. Updates the parser dependency with the dotted-key depth check. Library code and features are unchanged."
+
 [[audits.toml_edit]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -6526,11 +6562,23 @@ criteria = "safe-to-deploy"
 delta = "0.25.12+spec-1.1.0 -> 0.25.13+spec-1.1.0"
 notes = "Refactors Option filtering without behavior changes and updates version metadata. No new unsafe, dependencies, build script, filesystem, process, or network behavior."
 
+[[audits.toml_edit]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.25.20+spec-1.1.0 -> 0.25.21+spec-1.1.0"
+notes = "Reviewed the crates.io delta. Updates the parser dependency with the dotted-key depth check. Library code and features are unchanged."
+
 [[audits.toml_parser]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
 delta = "1.1.2+spec-1.1.0 -> 1.1.3+spec-1.1.0"
 notes = "Reduces lexer preallocation from the input byte length to one token per four bytes. Existing optional unsafe parsing code is unchanged; no dependencies, build script, filesystem, network, process, or credential behavior is added."
+
+[[audits.toml_parser]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "1.1.6+spec-1.1.0 -> 1.1.7+spec-1.1.0"
+notes = "Reviewed the crates.io delta. Applies the existing depth limit to dotted keys and reports the excess spans as parser errors."
 
 [[audits.toml_writer]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -7029,6 +7077,12 @@ criteria = "safe-to-deploy"
 delta = "0.8.64 -> 0.8.65"
 notes = "Adjusts documentation and doctest configuration for code generation and pins the matching reviewed derive version. Runtime memory handling is unchanged."
 
+[[audits.zerocopy]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.8.65 -> 0.8.66"
+notes = "Reviewed the crates.io delta. Adds code generation documentation to existing APIs and updates release checks. No change to production pointer operations."
+
 [[audits.zerocopy-derive]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -7070,6 +7124,12 @@ who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
 delta = "0.8.64 -> 0.8.65"
 notes = "Generates fresh projection names and scopes each field marker in a separate const block. Existing projection bounds and pointer operations are preserved. The large expected-output diff is generated test data."
+
+[[audits.zerocopy-derive]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.8.65 -> 0.8.66"
+notes = "Reviewed the crates.io delta. Only the package version and expected compiler diagnostic line numbers change."
 
 [[audits.zerofrom-derive]]
 who = "Nautech Systems <info@nautechsystems.io>"

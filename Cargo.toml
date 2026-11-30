@@ -51,7 +51,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.69.0"
+version = "0.70.0"
 edition = "2024"
 rust-version = "1.100.0"
 authors = ["Nautech Systems <info@nautechsystems.io>"]
@@ -69,53 +69,53 @@ repository = "https://github.com/nautechsystems/nautilus_trader"
 homepage = "https://nautilustrader.io"
 
 [workspace.dependencies]
-nautilus-analysis = { path = "crates/analysis", version = "0.69.0" }
-nautilus-backtest = { path = "crates/backtest", version = "0.69.0" }
-nautilus-common = { path = "crates/common", version = "0.69.0" }
-nautilus-core = { path = "crates/core", version = "0.69.0" }
-nautilus-cryptography = { path = "crates/cryptography", version = "0.69.0" }
-nautilus-data = { path = "crates/data", version = "0.69.0" }
-nautilus-execution = { path = "crates/execution", version = "0.69.0" }
-nautilus-indicators = { path = "crates/indicators", version = "0.69.0" }
-nautilus-infrastructure = { path = "crates/infrastructure", version = "0.69.0", default-features = false }
-nautilus-live = { path = "crates/live", version = "0.69.0", default-features = false }
-nautilus-macros = { path = "crates/macros", version = "0.69.0" }
-nautilus-model = { path = "crates/model", version = "0.69.0" }
-nautilus-network = { path = "crates/network", version = "0.69.0", default-features = false }
-nautilus-persistence = { path = "crates/persistence", version = "0.69.0" }
-nautilus-portfolio = { path = "crates/portfolio", version = "0.69.0" }
-nautilus-risk = { path = "crates/risk", version = "0.69.0" }
-nautilus-serialization = { path = "crates/serialization", version = "0.69.0" }
-nautilus-system = { path = "crates/system", version = "0.69.0" }
-nautilus-testkit = { path = "crates/testkit", version = "0.69.0", default-features = false }
-nautilus-trading = { path = "crates/trading", version = "0.69.0" }
+nautilus-analysis = { path = "crates/analysis", version = "0.70.0" }
+nautilus-backtest = { path = "crates/backtest", version = "0.70.0" }
+nautilus-common = { path = "crates/common", version = "0.70.0" }
+nautilus-core = { path = "crates/core", version = "0.70.0" }
+nautilus-cryptography = { path = "crates/cryptography", version = "0.70.0" }
+nautilus-data = { path = "crates/data", version = "0.70.0" }
+nautilus-execution = { path = "crates/execution", version = "0.70.0" }
+nautilus-indicators = { path = "crates/indicators", version = "0.70.0" }
+nautilus-infrastructure = { path = "crates/infrastructure", version = "0.70.0", default-features = false }
+nautilus-live = { path = "crates/live", version = "0.70.0", default-features = false }
+nautilus-macros = { path = "crates/macros", version = "0.70.0" }
+nautilus-model = { path = "crates/model", version = "0.70.0" }
+nautilus-network = { path = "crates/network", version = "0.70.0", default-features = false }
+nautilus-persistence = { path = "crates/persistence", version = "0.70.0" }
+nautilus-portfolio = { path = "crates/portfolio", version = "0.70.0" }
+nautilus-risk = { path = "crates/risk", version = "0.70.0" }
+nautilus-serialization = { path = "crates/serialization", version = "0.70.0" }
+nautilus-system = { path = "crates/system", version = "0.70.0" }
+nautilus-testkit = { path = "crates/testkit", version = "0.70.0", default-features = false }
+nautilus-trading = { path = "crates/trading", version = "0.70.0" }
 
 # -----------------------------------------------------------------------------
 # Adapters
 #
 # Note: default-features = false keeps high-precision selection explicit
 # -----------------------------------------------------------------------------
-nautilus-architect-ax = { path = "crates/adapters/architect_ax", version = "0.69.0" }
-nautilus-betfair = { path = "crates/adapters/betfair", version = "0.69.0", default-features = false }
-nautilus-binance = { path = "crates/adapters/binance", version = "0.69.0", default-features = false }
-nautilus-blockchain = { path = "crates/adapters/blockchain", version = "0.69.0" }
-nautilus-bybit = { path = "crates/adapters/bybit", version = "0.69.0", default-features = false }
-nautilus-coinapi = { path = "crates/adapters/coinapi", version = "0.69.0", default-features = false }
-nautilus-coinbase = { path = "crates/adapters/coinbase", version = "0.69.0", default-features = false }
-nautilus-databento = { path = "crates/adapters/databento", version = "0.69.0", default-features = false }
-nautilus-deribit = { path = "crates/adapters/deribit", version = "0.69.0", default-features = false }
-nautilus-derive = { path = "crates/adapters/derive", version = "0.69.0", default-features = false }
-nautilus-dydx = { path = "crates/adapters/dydx", version = "0.69.0", default-features = false }
-nautilus-finfeed = { path = "crates/adapters/finfeed", version = "0.69.0", default-features = false }
-nautilus-hyperliquid = { path = "crates/adapters/hyperliquid", version = "0.69.0", default-features = false }
-nautilus-interactive-brokers = { path = "crates/adapters/interactive_brokers", version = "0.69.0" }
-nautilus-kalshi = { path = "crates/adapters/kalshi", version = "0.69.0", default-features = false }
-nautilus-kraken = { path = "crates/adapters/kraken", version = "0.69.0", default-features = false }
-nautilus-lighter = { path = "crates/adapters/lighter", version = "0.69.0", default-features = false }
-nautilus-okx = { path = "crates/adapters/okx", version = "0.69.0", default-features = false }
-nautilus-polymarket = { path = "crates/adapters/polymarket", version = "0.69.0", default-features = false }
-nautilus-sandbox = { path = "crates/adapters/sandbox", version = "0.69.0", default-features = false }
-nautilus-tardis = { path = "crates/adapters/tardis", version = "0.69.0", default-features = false }
+nautilus-architect-ax = { path = "crates/adapters/architect_ax", version = "0.70.0" }
+nautilus-betfair = { path = "crates/adapters/betfair", version = "0.70.0", default-features = false }
+nautilus-binance = { path = "crates/adapters/binance", version = "0.70.0", default-features = false }
+nautilus-blockchain = { path = "crates/adapters/blockchain", version = "0.70.0" }
+nautilus-bybit = { path = "crates/adapters/bybit", version = "0.70.0", default-features = false }
+nautilus-coinapi = { path = "crates/adapters/coinapi", version = "0.70.0", default-features = false }
+nautilus-coinbase = { path = "crates/adapters/coinbase", version = "0.70.0", default-features = false }
+nautilus-databento = { path = "crates/adapters/databento", version = "0.70.0", default-features = false }
+nautilus-deribit = { path = "crates/adapters/deribit", version = "0.70.0", default-features = false }
+nautilus-derive = { path = "crates/adapters/derive", version = "0.70.0", default-features = false }
+nautilus-dydx = { path = "crates/adapters/dydx", version = "0.70.0", default-features = false }
+nautilus-finfeed = { path = "crates/adapters/finfeed", version = "0.70.0", default-features = false }
+nautilus-hyperliquid = { path = "crates/adapters/hyperliquid", version = "0.70.0", default-features = false }
+nautilus-interactive-brokers = { path = "crates/adapters/interactive_brokers", version = "0.70.0" }
+nautilus-kalshi = { path = "crates/adapters/kalshi", version = "0.70.0", default-features = false }
+nautilus-kraken = { path = "crates/adapters/kraken", version = "0.70.0", default-features = false }
+nautilus-lighter = { path = "crates/adapters/lighter", version = "0.70.0", default-features = false }
+nautilus-okx = { path = "crates/adapters/okx", version = "0.70.0", default-features = false }
+nautilus-polymarket = { path = "crates/adapters/polymarket", version = "0.70.0", default-features = false }
+nautilus-sandbox = { path = "crates/adapters/sandbox", version = "0.70.0", default-features = false }
+nautilus-tardis = { path = "crates/adapters/tardis", version = "0.70.0", default-features = false }
 
 # -----------------------------------------------------------------------------
 # Core dependencies
@@ -141,7 +141,7 @@ aws-lc-rs = { version = "1.19.0", default-features = false, features = [
   "non-fips", # FIPS 140-3 mode blocked: aws-lc-fips-sys requires Go toolchain
 ] }
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
-blake3 = { version = "1.8.7", default-features = false, features = ["std"] }
+blake3 = { version = "1.8.8", default-features = false, features = ["std"] }
 # Pinned: 3.10.1 pulls prettyplease 0.3 while prost-build still requires 0.2.
 bon = "=3.9.3"
 bytes = { version = "1.12.2", features = ["serde"] }
@@ -311,7 +311,7 @@ tokio-tungstenite = { version = "0.30.0", features = [
   "rustls-tls-webpki-roots",
 ] }
 tokio-util = { version = "0.7.20", default-features = false, features = ["io"] }
-toml = { version = "1.2.2", default-features = false, features = [
+toml = { version = "1.2.3", default-features = false, features = [
   "parse",
   "serde",
 ] }
