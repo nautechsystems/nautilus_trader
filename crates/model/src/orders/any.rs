@@ -107,7 +107,19 @@ impl OrderAny {
     /// Panics if the first event is not `OrderInitialized` (violates invariant).
     #[must_use]
     pub fn init_event(&self) -> &crate::events::OrderInitialized {
-        match self
+        let order: &OrderCore = match self {
+            Self::Limit(order) => order,
+            Self::LimitIfTouched(order) => order,
+            Self::Market(order) => order,
+            Self::MarketIfTouched(order) => order,
+            Self::MarketToLimit(order) => order,
+            Self::StopLimit(order) => order,
+            Self::StopMarket(order) => order,
+            Self::TrailingStopLimit(order) => order,
+            Self::TrailingStopMarket(order) => order,
+        };
+
+        match order
             .events()
             .first()
             .expect("Order invariant violated: no events")
@@ -568,8 +580,11 @@ mod tests {
     #[case::stop_market(OrderType::StopMarket)]
     #[case::trailing_stop_limit(OrderType::TrailingStopLimit)]
     #[case::trailing_stop_market(OrderType::TrailingStopMarket)]
-    fn test_last_event_borrows_latest_native_event(#[case] order_type: OrderType) {
+    fn test_order_event_accessors_preserve_initial_and_latest_events(
+        #[case] order_type: OrderType,
+    ) {
         let mut order = order_for_list_id_test(order_type);
+        let initialized = order.init_event().clone();
         assert_last_event_views(&order);
 
         let denied = crate::events::OrderDenied::new(
@@ -584,6 +599,7 @@ mod tests {
         );
         order.apply(OrderEventAny::Denied(denied)).unwrap();
         assert_last_event_views(&order);
+        assert_eq!(order.init_event(), &initialized);
     }
 
     #[rstest]

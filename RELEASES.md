@@ -14,6 +14,7 @@ Released on TBD (UTC).
 
 ### Internal Improvements
 
+- Reduced allocations in trading command dispatch, backtest queue draining, and initial order event lookup
 - Upgraded `cargo-deny` tool to v0.22.2
 - Upgraded `prek` tool to v0.5.12
 - Upgraded `zizmor` pre-commit hook to v1.33.1
