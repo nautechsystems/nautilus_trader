@@ -26,7 +26,7 @@ use nautilus_model::{
 ///
 /// Only the new per-token values are retained; the previous values carried by the event are not
 /// needed to rebuild pool state.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct FeeProtocolUpdateEvent {
     /// The decentralized exchange where the event happened.
     pub dex: SharedDex,

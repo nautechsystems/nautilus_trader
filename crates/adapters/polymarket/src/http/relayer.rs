@@ -98,7 +98,7 @@ pub struct RelayerTransaction {
 }
 
 /// HTTP client for Relayer nonce, submit, and transaction polling.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketRelayerHttpClient {
     client: HttpClient,
     base_url: String,
@@ -369,7 +369,7 @@ impl PolymarketRelayerHttpClient {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 enum RelayerAuthentication {
     Relayer(RelayerApiKey),
     Builder(Box<Credential>),

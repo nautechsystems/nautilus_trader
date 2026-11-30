@@ -113,7 +113,7 @@ fn build_stream_config(
 }
 
 /// Configuration for the Betfair live data client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -341,7 +341,7 @@ impl BetfairDataClientConfig {
 }
 
 /// Configuration for the Betfair live execution client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",

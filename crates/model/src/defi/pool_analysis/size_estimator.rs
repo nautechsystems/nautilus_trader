@@ -27,7 +27,7 @@ use crate::defi::tick_map::full_math::FullMath;
 ///
 /// Controls the behavior of the binary search algorithm including convergence
 /// criteria and adaptive bound expansion.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct EstimationConfig {
     /// Enable adaptive upper bound expansion during binary search (default: true).
     pub enable_adaptive_bounds: bool,
@@ -54,7 +54,7 @@ impl Default for EstimationConfig {
 ///
 /// Contains diagnostics about the binary search process including
 /// convergence information, iterations taken, bounds used, and final accuracy.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
@@ -109,7 +109,7 @@ impl SizeForImpactResult {
 /// Internal state from binary search algorithm.
 ///
 /// Captures all binary search tracking information without timing overhead.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct BinarySearchState {
     /// Final lower bound when search terminated.
     low: U256,

@@ -267,7 +267,7 @@ pub struct FillTracker {
     fill_voids: AHashMap<(String, TradeId), Decimal>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct FillLot {
     trade_id: TradeId,
     quantity: Decimal,
@@ -276,7 +276,7 @@ struct FillLot {
 }
 
 /// One cumulative per-fill allocation derived from Betfair's cumulative `sv`.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct FillVoidAllocation {
     pub trade_id: TradeId,
     pub voided_qty: Quantity,

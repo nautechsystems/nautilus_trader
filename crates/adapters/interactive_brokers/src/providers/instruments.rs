@@ -58,7 +58,7 @@ use crate::{
 };
 
 /// Cache structure for persistent instrument caching.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct InstrumentCache {
     /// Timestamp when cache was created.
     cache_timestamp: Timestamp,
@@ -94,7 +94,7 @@ struct InstrumentCache {
         module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct InteractiveBrokersInstrumentProvider {
     /// Configuration for the provider.
     config: InteractiveBrokersInstrumentProviderConfig,

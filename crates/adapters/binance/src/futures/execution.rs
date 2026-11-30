@@ -4728,14 +4728,14 @@ struct ValidatedOrder {
     venue_position_id: Option<PositionId>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BinanceFuturesAlgoLookup {
     Skip,
     AlgoId,
     ClientAlgoId,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FuturesOrderLifetime {
     time_in_force: TimeInForce,
     good_till_date: Option<i64>,

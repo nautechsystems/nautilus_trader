@@ -297,7 +297,7 @@ pub(crate) fn time_ordering(row: &BookEvent) -> Timestamp {
 }
 
 #[repr(i64)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, FromRepr)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, FromRepr)]
 enum UpdateType {
     Add = 0,
     Set = 1,

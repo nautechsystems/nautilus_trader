@@ -88,7 +88,7 @@ pub(crate) fn deserialize_optional_decimal_native<'de, D: Deserializer<'de>>(
 }
 
 /// Cached order snapshot fed into `OcmState::sync_from_orders`.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct OrderSyncEntry {
     pub bet_id: String,
     pub venue_order_ids: Vec<String>,

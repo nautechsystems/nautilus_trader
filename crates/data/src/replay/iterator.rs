@@ -690,7 +690,7 @@ impl SourceCursor {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SourceState {
     Buffered,
     Exhausted,
@@ -705,7 +705,7 @@ struct ReplayCursor {
 }
 
 /// An opaque, full-width replay ordering key, excluding stream priority.
-#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ReplayKey {
     ts: UnixNanos,
     block_number: u64,
@@ -830,7 +830,7 @@ fn sort_view_by_replay_key<T: Clone>(view: &mut BatchView<T>, as_ref: fn(&T) -> 
 }
 
 /// Internal convenience struct to keep heap entries ordered by replay key and priority.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 struct HeapEntry {
     key: ReplayKey,
     priority: i32,

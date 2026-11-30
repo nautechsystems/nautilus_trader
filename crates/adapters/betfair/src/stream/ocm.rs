@@ -40,7 +40,7 @@ pub(crate) struct PendingReplaceState {
     awaiting_reconciliation: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct PendingReductionState {
     client_order_id: ClientOrderId,
     original_quantity: Quantity,
@@ -60,7 +60,7 @@ impl PendingReductionState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CustomerOrderRefResolution {
     Unique(ClientOrderId),
     Ambiguous,
@@ -75,7 +75,7 @@ impl CustomerOrderRefResolution {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 struct OrderCorrelation {
     customer_order_refs: AHashSet<CustomerOrderRef>,
     strategy_id: Option<StrategyId>,
@@ -85,7 +85,7 @@ struct OrderCorrelation {
     terminal_retained: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 enum TerminalRetentionKey {
     Owned(ClientOrderId),
     External(BetId),

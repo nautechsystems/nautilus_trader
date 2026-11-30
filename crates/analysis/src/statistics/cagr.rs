@@ -37,7 +37,7 @@ use crate::statistic::PortfolioStatistic;
 ///   (2nd ed.). Wiley.
 /// - CFA Institute Level I Curriculum: Quantitative Methods
 #[repr(C)]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.analysis", from_py_object)

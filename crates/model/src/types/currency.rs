@@ -35,7 +35,7 @@ use super::fixed::{FIXED_PRECISION, check_fixed_precision};
 use crate::{currencies::CURRENCY_MAP, deserialization::StringInput, enums::CurrencyType};
 
 /// Error returned when a currency cannot be resolved from the model currency map.
-#[derive(Clone, Debug, Error, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum CurrencyLookupError {
     /// A legacy currency-map lock failure.
     ///

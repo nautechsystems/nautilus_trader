@@ -195,7 +195,7 @@ impl JsonClient {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(super) struct Query {
     pub(super) from_block: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -218,7 +218,7 @@ impl Query {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(super) struct FieldSelection {
     pub(super) block: &'static [&'static str],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]

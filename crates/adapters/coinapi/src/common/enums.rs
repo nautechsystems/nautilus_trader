@@ -24,18 +24,18 @@ use ustr::Ustr;
 /// [catalog](https://www.coinapi.io/products/market-data-api/docs/rest-api/ohlcv/ohlcv/periods/get);
 /// unrecognized identifiers retain their wire value.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Serialize,
-    Deserialize,
     strum::AsRefStr,
     strum::Display,
     strum::EnumString,
     strum::VariantNames,
+    Serialize,
+    Deserialize,
 )]
 #[serde(from = "Ustr", into = "Ustr")]
 pub enum OhlcvPeriod {
@@ -146,17 +146,17 @@ impl From<OhlcvPeriod> for Ustr {
 ///
 /// Unrecognized values remain distinct from the documented `UNKNOWN` value.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Serialize,
-    Deserialize,
     strum::AsRefStr,
     strum::Display,
     strum::EnumString,
+    Serialize,
+    Deserialize,
 )]
 #[serde(from = "Ustr", into = "Ustr")]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -187,17 +187,17 @@ impl From<TakerSide> for Ustr {
 ///
 /// Recognition does not imply support for a native instrument mapping.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Serialize,
-    Deserialize,
     strum::AsRefStr,
     strum::Display,
     strum::EnumString,
+    Serialize,
+    Deserialize,
 )]
 #[serde(from = "Ustr", into = "Ustr")]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]

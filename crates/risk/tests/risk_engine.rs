@@ -3946,7 +3946,7 @@ fn test_submit_order_below_min_notional_respects_reduce_only(
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum ClosePositionBound {
     MinQuantity,
     MaxQuantity,
@@ -4103,7 +4103,7 @@ fn test_submit_close_position_exempts_placeholder_bound(
     );
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum InvalidClosePositionShape {
     ClosePositionFalse,
     VenueNotAllowlisted,
@@ -4122,7 +4122,7 @@ enum InvalidClosePositionShape {
     QuantityExceedsPosition,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum InvalidClosePositionValue {
     QuantityPrecision,
     TriggerPrecision,
@@ -4736,7 +4736,7 @@ fn test_submit_reduce_only_respects_trading_state(
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum InvalidReducingSubmission {
     WrongSide,
     QuantityExceedsPosition,

@@ -28,7 +28,7 @@ use bytes::Bytes;
 /// produce valid bytes; an in-house HFT backend may skip validation for
 /// performance and rely on the consumer's parser to catch malformed bytes.
 /// Use [`Self::as_text`] to view the payload as `&str`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
     /// Text message. Payload is UTF-8 by contract, not by type guarantee.
     Text(Bytes),
@@ -184,7 +184,7 @@ impl From<Bytes> for Message {
 ///
 /// Mirrors the RFC 6455 close payload: a 16-bit status code followed by an
 /// optional UTF-8 reason string.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CloseFrame {
     /// RFC 6455 close status code.
     pub code: u16,

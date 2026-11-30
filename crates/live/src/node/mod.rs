@@ -3151,7 +3151,7 @@ impl LiveNode {
     // in the event loop.
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SocketReconnectDispatchOutcome {
     Accepted,
     AlreadyReconnecting,

@@ -24,7 +24,7 @@
 /// This axis is independent of retryability. Retryability answers whether to send the request
 /// again; this answers whether the venue may already have acted on the first attempt. An error can
 /// be both, either, or neither.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandFailure {
     /// A deterministic local failure proves the command was never transmitted.
     ///

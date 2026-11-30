@@ -23,7 +23,7 @@ use strum::Display;
 use crate::indicator::Indicator;
 
 #[repr(C)]
-#[derive(Debug, Display, Clone, Hash, PartialEq, Eq, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Display)]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 #[cfg_attr(
@@ -49,7 +49,7 @@ pub enum CandleBodySize {
 }
 
 #[repr(C)]
-#[derive(Debug, Display, Clone, Hash, PartialEq, Eq, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Display)]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 #[cfg_attr(
@@ -73,7 +73,7 @@ pub enum CandleDirection {
 }
 
 #[repr(C)]
-#[derive(Debug, Display, Clone, Hash, PartialEq, Eq, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Display)]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 #[cfg_attr(
@@ -101,7 +101,7 @@ pub enum CandleSize {
 }
 
 #[repr(C)]
-#[derive(Debug, Display, Clone, Hash, PartialEq, Eq, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Display)]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 #[cfg_attr(
@@ -126,7 +126,7 @@ pub enum CandleWickSize {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.indicators", from_py_object)

@@ -149,7 +149,7 @@ const SUBSCRIPTION_ACCEPTED_STATUSES: &[&str] = &["ok"];
 const SUBSCRIPTION_REPLAY_ACCEPTED_STATUSES: &[&str] = &["ok", "already subscribed"];
 pub(super) const UNAUTHENTICATED_CONNECTION_EPOCH: u64 = u64::MAX;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ReconnectWindow {
     pub(crate) epoch: u64,
     pub(crate) start: UnixNanos,
@@ -178,7 +178,7 @@ impl ReconnectCoverage {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct ReconnectSocket {
     mode: Arc<AtomicU8>,
     epoch: Arc<AtomicU64>,
@@ -266,7 +266,7 @@ pub struct DeriveWebSocketClient {
 }
 
 /// Cloneable command handle for Derive public market data subscriptions.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct DeriveWebSocketSubscriptionHandle {
     cmd_tx: Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
     subscriptions: Arc<SubscriptionState>,
@@ -285,7 +285,7 @@ pub struct DeriveWebSocketSubscriptionHandle {
 /// client's lifetime. The handle is transport-only: it sends the pre-signed
 /// body and surfaces the venue's JSON-RPC outcome. Session authorization is the
 /// client's responsibility (via `public/login`).
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct DeriveWsExecutionHandle {
     cmd_tx: Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
     auth_tracker: AuthTracker,
@@ -2017,7 +2017,7 @@ impl DeriveWsExecutionHandle {
 // Awaits the venue's raw `result`, bounded by `timeout`. A dropped responder
 // (handler torn down on reconnect) surfaces as `RequestCancelled`, a timeout as
 // `Timeout`; both leave a state-changing write's outcome ambiguous.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RequestRateLimit {
     /// Pace the request now, against the class buckets plus the carried
     /// instrument's per-instrument bucket when present.

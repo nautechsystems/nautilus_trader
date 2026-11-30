@@ -34,7 +34,7 @@ pub const MAX_STREAMS_PER_CONNECTION: usize = 1024;
 pub const MAX_CONNECTIONS: usize = 20;
 
 /// Stream type for subscription management.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StreamType {
     /// Trade stream (`<symbol>@trade`).
     Trade,

@@ -41,7 +41,7 @@ pub(crate) const VERIFICATION_HEADER_WINDOW_MAX: u64 = 4_096;
 pub(crate) const VERIFICATION_SCHEMA_VERSION: i16 = 2;
 
 /// A security-critical read class retained with verification evidence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VerificationRead {
     ChainId,
     LatestBlock,
@@ -64,7 +64,7 @@ pub(crate) enum VerificationRead {
 }
 
 /// A value authorized by all three configured sources and local anchors.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Verified<T> {
     pub value: T,
     pub read: VerificationRead,
@@ -73,14 +73,14 @@ pub(crate) struct Verified<T> {
 }
 
 /// Sanitized detail for a non-verified read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VerificationFailure {
     pub read: VerificationRead,
     pub provider_ids: [String; VERIFICATION_SOURCE_COUNT],
 }
 
 /// Exhaustive result of a security-critical verification operation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
 pub(crate) enum VerificationOutcome<T> {
     Verified(Verified<T>),
@@ -91,14 +91,14 @@ pub(crate) enum VerificationOutcome<T> {
 }
 
 /// Contract-specific result of a verified EVM simulation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum VerifiedSimulation<T> {
     Succeeded(T),
     Denied,
 }
 
 /// Block fields which must agree independently of provider-specific extensions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct VerifiedBlockHeader {
     pub number: u64,
     pub hash: B256,
@@ -108,7 +108,7 @@ pub(crate) struct VerifiedBlockHeader {
 }
 
 /// Stable semantic projection of one call-trace frame.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VerifiedCallTrace {
     pub call_type: RpcCallType,
     pub from: Address,
@@ -121,7 +121,7 @@ pub(crate) struct VerifiedCallTrace {
 }
 
 /// Stable normalized receipt log used for exact agreement.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VerifiedReceiptLog {
     pub removed: bool,
     pub log_index: Option<u64>,
@@ -135,7 +135,7 @@ pub(crate) struct VerifiedReceiptLog {
 }
 
 /// Receipt fields which must agree across all three sources.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VerifiedReceipt {
     pub transaction_hash: B256,
     pub block_hash: B256,
@@ -377,7 +377,7 @@ impl VerificationRpcClient {
 }
 
 /// Coordinates class-specific reads across one authoritative source and two verifiers.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct VerificationCoordinator {
     sources: [VerificationRpcClient; VERIFICATION_SOURCE_COUNT],
     anchor: BlockchainChainAnchorConfig,

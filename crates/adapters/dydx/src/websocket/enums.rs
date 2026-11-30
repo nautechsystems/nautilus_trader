@@ -37,8 +37,8 @@ use super::{
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumString,
     FromRepr,
     Serialize,
@@ -70,8 +70,8 @@ pub enum DydxWsOperation {
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumString,
     FromRepr,
     Serialize,
@@ -144,8 +144,8 @@ impl DydxWsChannel {
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumString,
     FromRepr,
     Serialize,
@@ -176,7 +176,7 @@ pub enum DydxWsMessageType {
 /// Control messages for the fallback parsing path.
 ///
 /// Channel data is handled directly via `DydxWsFeedMessage` in `handle_feed_message()`.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum DydxWsMessage {
     /// Subscription acknowledgement.
     Subscribed(DydxWsSubscriptionMsg),
@@ -202,7 +202,7 @@ pub enum DydxWsMessage {
 /// without converting to Nautilus domain types. Consumers (data client,
 /// execution client, Python bindings) perform the final conversion using
 /// their own instrument caches.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum DydxWsOutputMessage {
     /// Trade data for a market.
     Trades {

@@ -4891,7 +4891,7 @@ fn test_option_chain_retirement_preserves_direct_quotes(
     assert_eq!(command.params.as_ref(), Some(&direct_params));
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum ChainBootstrap {
     Response(Option<Price>),
     Timeout,

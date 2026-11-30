@@ -34,7 +34,7 @@ pub const DERIBIT_DATA_SESSION_NAME: &str = "nautilus-data";
 pub const DERIBIT_EXECUTION_SESSION_NAME: &str = "nautilus-execution";
 
 /// Authentication state storing OAuth tokens.
-#[derive(Debug, Clone, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Debug, Zeroize, ZeroizeOnDrop)]
 pub struct AuthState {
     /// Access token for API requests.
     pub access_token: SecretString,

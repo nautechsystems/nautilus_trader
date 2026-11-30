@@ -213,7 +213,7 @@ fn decode_4_bytes(input: [u8; 8]) -> Result<[u8; 4], DecodeError> {
 }
 
 /// Errors from hex decoding.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum DecodeError {
     /// Input has an odd number of characters.
     #[error("odd number of hex characters")]

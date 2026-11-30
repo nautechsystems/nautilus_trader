@@ -29,14 +29,14 @@ use crate::{error::DydxError, grpc::types::ChainId};
 
 /// dYdX order status throughout its lifecycle.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -74,14 +74,14 @@ impl From<DydxOrderStatus> for OrderStatus {
 
 /// dYdX time-in-force specifications.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -99,14 +99,14 @@ pub enum DydxTimeInForce {
 
 /// dYdX order side.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -148,14 +148,14 @@ impl From<DydxOrderSide> for OrderSide {
 
 /// dYdX order type.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -266,14 +266,14 @@ impl From<DydxOrderType> for OrderType {
 
 /// dYdX order execution type.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -293,7 +293,7 @@ pub enum DydxOrderExecution {
 
 /// dYdX order flags (bitfield).
 #[derive(
-    Copy, Clone, Debug, Display, PartialEq, Eq, Hash, AsRefStr, EnumIter, Serialize, Deserialize,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumIter, Serialize, Deserialize,
 )]
 pub enum DydxOrderFlags {
     /// Short-term order (0).
@@ -310,14 +310,14 @@ pub enum DydxOrderFlags {
 /// falls below/rises above trigger for sell/buy) or take-profit
 /// (triggers in opposite direction).
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -335,14 +335,14 @@ pub enum DydxConditionType {
 
 /// dYdX asset position side (spot/margin balance).
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -367,14 +367,14 @@ impl From<DydxPositionSide> for PositionSide {
 
 /// dYdX position status.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -400,14 +400,14 @@ impl DydxPositionStatus {
 
 /// dYdX perpetual market status.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -449,14 +449,14 @@ impl From<DydxMarketStatus> for MarketStatusAction {
 
 /// dYdX fill type.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -481,14 +481,14 @@ pub enum DydxFillType {
 
 /// dYdX liquidity side (maker/taker).
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -523,14 +523,14 @@ impl From<LiquiditySide> for DydxLiquidity {
 
 /// dYdX ticker type for market data.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -549,14 +549,14 @@ pub enum DydxTickerType {
 ///
 /// Represents the type of trade execution on dYdX.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -583,14 +583,14 @@ pub enum DydxTradeType {
 
 /// dYdX transfer types.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -614,17 +614,17 @@ pub enum DydxTransferType {
 
 /// dYdX candlestick resolution.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
-    IntoStaticStr,
+    Display,
     EnumIter,
     EnumString,
+    IntoStaticStr,
     Serialize,
     Deserialize,
 )]
@@ -696,15 +696,15 @@ impl DydxCandleResolution {
 ///
 /// This selects the underlying Cosmos chain for transaction submission.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,

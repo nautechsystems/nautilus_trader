@@ -51,7 +51,7 @@ use super::{BinanceBookError, pacing::SnapshotPacer};
 const MAX_BUFFERED_DEPTH_UPDATES: usize = 10_000;
 
 /// Binance rule linking consecutive diffs of one book.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DepthSequencing {
     /// Each diff continues at `U <= previous u + 1`.
     Spot,
@@ -63,7 +63,7 @@ pub(crate) enum DepthSequencing {
 ///
 /// Spot diffs carry no previous update ID. A diff without deltas changes no levels but still
 /// advances the sequence.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct DepthUpdate {
     pub(crate) first_update_id: u64,
     pub(crate) final_update_id: u64,
@@ -85,7 +85,7 @@ pub(crate) struct DepthSnapshot {
 /// Book synchronization and recovery state for the diff depth books of one data client.
 ///
 /// Recoveries share the client's snapshot pacer.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct BookSyncTracker {
     sequencing: DepthSequencing,
     sender: EventSender<DataEvent>,
@@ -311,7 +311,7 @@ impl BookState {
 }
 
 // `linked` records whether a Futures diff has bridged the snapshot
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DepthPosition {
     last_update_id: u64,
     linked: bool,

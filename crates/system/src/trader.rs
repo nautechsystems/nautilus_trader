@@ -75,7 +75,7 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StrategyCommand {
     ExitMarket,
 }
@@ -6392,7 +6392,7 @@ class ModuleStrategy(Strategy):
     }
 
     /// One trader operation applied by the retirement property test.
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum TraderOp {
         AddActor(u8),
         RemoveActor(u8),

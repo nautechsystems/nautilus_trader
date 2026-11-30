@@ -35,7 +35,7 @@ pub(super) const TIME_RANGE_GENERATOR: &str = "time_range_generator";
 const TIME_RANGE_DURATIONS_SECONDS: &str = "durations_seconds";
 const TIME_RANGE_POINT_DATA: &str = "point_data";
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct TimeRangePipelineState {
     parent: RequestCommand,
     generator: DefaultTimeRangeGenerator,
@@ -47,7 +47,7 @@ pub(super) struct TimeRangePipelineState {
     last_response: Option<DataResponse>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct DefaultTimeRangeGenerator {
     prev_request_end_ns: UnixNanos,
     last_end_ns: UnixNanos,
@@ -59,7 +59,7 @@ struct DefaultTimeRangeGenerator {
     stopped: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TimeRangeWindow {
     start_ns: UnixNanos,
     end_ns: UnixNanos,

@@ -32,13 +32,13 @@ use nautilus_network::ratelimiter::{RateLimiter, clock::FakeRelativeClock, quota
 use proptest::prelude::*;
 use rstest::rstest;
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 enum RateLimitOp {
     Check(usize),
     Advance(u64),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct GcraReference {
     now_ns: u128,
     cell_ns: u128,

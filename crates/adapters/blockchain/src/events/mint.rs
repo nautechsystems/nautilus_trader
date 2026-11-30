@@ -21,7 +21,7 @@ use nautilus_model::{
 };
 
 /// Represents a mint event that occurs when liquidity is added to a position in a liquidity pool.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct MintEvent {
     /// The decentralized exchange where the event happened.
     pub dex: SharedDex,

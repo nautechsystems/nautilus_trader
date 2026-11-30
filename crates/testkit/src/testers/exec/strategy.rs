@@ -85,7 +85,7 @@ pub struct ExecTester {
     pub(super) sell_limit_maintenance_state: LimitOrderMaintenanceState,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LimitOrderMaintenanceState {
     Disabled,
     Ready,

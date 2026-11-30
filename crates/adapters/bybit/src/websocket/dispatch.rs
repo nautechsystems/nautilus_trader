@@ -84,7 +84,7 @@ const BYBIT_OP_ORDER_CANCEL_BATCH: &str = "order.cancel-batch";
 
 /// Order identity context stored at submission time, used by the WS dispatch
 /// task to produce proper order events without Cache access.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct OrderIdentity {
     pub instrument_id: InstrumentId,
     pub strategy_id: StrategyId,
@@ -94,7 +94,7 @@ pub struct OrderIdentity {
 }
 
 /// Tracks which type of WS request is pending for a given req_id.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum PendingOperation {
     Place,
     Cancel,
@@ -115,7 +115,7 @@ pub type PendingRequestData = (
 /// The submission seed has no venue timestamp. Each supplied field advances its own Bybit
 /// `updatedTime`. Equal timestamps apply in arrival order. Once a dated update arrives,
 /// the adapter ignores undated updates.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct OrderStateSnapshot {
     pub quantity: Quantity,
     pub price: Option<Price>,

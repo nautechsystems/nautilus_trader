@@ -37,7 +37,7 @@ sol! {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Display)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Display)]
 pub enum Erc20Field {
     Name,
     Symbol,
@@ -45,7 +45,7 @@ pub enum Erc20Field {
 }
 
 /// Represents the essential metadata information for an ERC20 token.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct TokenInfo {
     /// The full name of the token.
     pub name: String,

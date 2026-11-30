@@ -56,7 +56,7 @@ use crate::{
 };
 
 /// JSON-RPC subscription notification from Deribit.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitSubscriptionNotification<T> {
     /// JSON-RPC version.
     pub jsonrpc: String,
@@ -67,7 +67,7 @@ pub struct DeribitSubscriptionNotification<T> {
 }
 
 /// Subscription notification parameters.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitSubscriptionParams<T> {
     /// Channel name (e.g., "trades.BTC-PERPETUAL.raw").
     pub channel: String,
@@ -76,7 +76,7 @@ pub struct DeribitSubscriptionParams<T> {
 }
 
 /// Authentication request parameters for client_signature grant.
-#[derive(Debug, Clone, Serialize, Zeroize)]
+#[derive(Clone, Debug, Serialize, Zeroize)]
 pub struct DeribitAuthParams {
     /// Grant type (client_signature for HMAC auth).
     pub grant_type: String,
@@ -98,7 +98,7 @@ pub struct DeribitAuthParams {
 }
 
 /// Token refresh request parameters.
-#[derive(Debug, Clone, Serialize, Zeroize)]
+#[derive(Clone, Debug, Serialize, Zeroize)]
 pub struct DeribitRefreshTokenParams {
     /// Grant type (always "refresh_token").
     pub grant_type: String,
@@ -107,7 +107,7 @@ pub struct DeribitRefreshTokenParams {
 }
 
 /// Authentication response result.
-#[derive(Debug, Clone, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Debug, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct DeribitAuthResult {
     /// Access token.
     pub access_token: SecretString,
@@ -125,25 +125,25 @@ pub struct DeribitAuthResult {
 }
 
 /// Subscription request parameters.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct DeribitSubscribeParams {
     /// List of channels to subscribe to.
     pub channels: Vec<String>,
 }
 
 /// Subscription response result.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitSubscribeResult(pub Vec<String>);
 
 /// Heartbeat enable request parameters.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct DeribitHeartbeatParams {
     /// Heartbeat interval in seconds (minimum 10).
     pub interval: u64,
 }
 
 /// Heartbeat notification data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitHeartbeatData {
     /// Heartbeat type.
     #[serde(rename = "type")]
@@ -151,7 +151,7 @@ pub struct DeribitHeartbeatData {
 }
 
 /// Trade data from trades.{instrument}.raw channel.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitTradeMsg {
     /// Trade ID.
     pub trade_id: String,
@@ -203,7 +203,7 @@ pub struct DeribitTradeMsg {
 ///
 /// Note: The grouped book channel (`book.{instrument}.{group}.{depth}.{interval}`) does not include
 /// a `type` field since it always sends complete snapshots. We default to `Snapshot` when not present.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitBookMsg<'a> {
     /// Message type (snapshot or change). Defaults to Snapshot for grouped channels.
     #[serde(rename = "type", default = "default_book_msg_type")]
@@ -230,7 +230,7 @@ fn default_book_msg_type() -> DeribitBookMsgType {
 }
 
 /// Parsed order book level.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct DeribitBookLevel {
     /// Price level.
     pub price: Decimal,
@@ -241,7 +241,7 @@ pub struct DeribitBookLevel {
 }
 
 /// Ticker data from ticker.{instrument}.raw channel.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitTickerMsg {
     /// Instrument name.
     pub instrument_name: Ustr,
@@ -368,7 +368,7 @@ pub struct DeribitTickerMsg {
 }
 
 /// Greeks for options.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitGreeks {
     #[serde(deserialize_with = "deserialize_decimal_token_or_zero_borrowed")]
     pub delta: Decimal,
@@ -396,7 +396,7 @@ impl DeribitGreeks {
 }
 
 /// Quote data from quote.{instrument} channel.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitQuoteMsg {
     /// Instrument name.
     pub instrument_name: Ustr,
@@ -420,7 +420,7 @@ pub struct DeribitQuoteMsg {
 ///
 /// Notifications are sent when an instrument's lifecycle state changes.
 /// Example: `{"instrument_name":"BTC-22MAR19","state":"created","timestamp":1553080940000}`
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitInstrumentStateMsg {
     /// Name of the instrument.
     pub instrument_name: Ustr,
@@ -435,7 +435,7 @@ pub struct DeribitInstrumentStateMsg {
 /// Sent via the `perpetual.{instrument_name}.{interval}` channel.
 /// Only available for perpetual instruments.
 /// Example: `{"index_price":7872.88,"interest":0.004999511380756577,"timestamp":1571386349530}`
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitPerpetualMsg {
     /// Current index price.
     #[serde(deserialize_with = "deserialize_decimal_token_or_zero_borrowed")]
@@ -448,7 +448,7 @@ pub struct DeribitPerpetualMsg {
 }
 
 /// Volatility index data from the `deribit_volatility_index.{index_name}` channel.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitVolatilityIndexMsg {
     /// Timestamp in milliseconds since Unix epoch.
     pub timestamp: u64,
@@ -462,7 +462,7 @@ pub struct DeribitVolatilityIndexMsg {
 ///
 /// Sent via the `chart.trades.{instrument_name}.{resolution}` channel.
 /// Status of a chart/candle bar from Deribit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DeribitChartStatus {
     /// Bar is closed/confirmed.
@@ -473,7 +473,7 @@ pub enum DeribitChartStatus {
 }
 
 /// Example: `{"tick":1767199200000,"open":87699.5,"high":87699.5,"low":87699.5,"close":87699.5,"volume":1.1403e-4,"cost":10.0,"status":"ok"}`
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitChartMsg {
     /// Bar timestamp in milliseconds since Unix epoch.
     pub tick: u64,
@@ -504,7 +504,7 @@ pub struct DeribitChartMsg {
 ///
 /// Decimal fields serialize as exact JSON numbers. Without `serde_json/arbitrary_precision`,
 /// serialization fails when the JSON number would change the decimal value.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct DeribitOrderParams {
     /// Instrument name (e.g., "BTC-PERPETUAL").
     pub instrument_name: String,
@@ -558,14 +558,14 @@ pub struct DeribitOrderParams {
 }
 
 /// Cancel order parameters for private/cancel request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct DeribitCancelParams {
     /// Venue order ID to cancel.
     pub order_id: String,
 }
 
 /// Cancel all orders parameters for private/cancel_all_by_instrument request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct DeribitCancelAllByInstrumentParams {
     /// Instrument name.
     pub instrument_name: String,
@@ -578,7 +578,7 @@ pub struct DeribitCancelAllByInstrumentParams {
 ///
 /// Decimal fields serialize as exact JSON numbers. Without `serde_json/arbitrary_precision`,
 /// serialization fails when the JSON number would change the decimal value.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct DeribitEditParams {
     /// Venue order ID to modify.
     pub order_id: String,
@@ -611,7 +611,7 @@ pub struct DeribitEditParams {
 }
 
 /// Get order state parameters for private/get_order_state request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct DeribitGetOrderStateParams {
     /// Venue order ID.
     pub order_id: String,
@@ -638,7 +638,7 @@ where
 /// Order response from buy/sell/edit operations.
 ///
 /// Contains the order details and any trades that resulted from the order.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitOrderResponse {
     /// The order details.
     pub order: DeribitOrderMsg,
@@ -650,7 +650,7 @@ pub struct DeribitOrderResponse {
 /// Order message structure from Deribit.
 ///
 /// Received from order responses and user.orders subscription.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitOrderMsg {
     /// Unique order ID assigned by Deribit.
     pub order_id: String,
@@ -731,7 +731,7 @@ pub struct DeribitOrderMsg {
 /// User trade message from Deribit.
 ///
 /// Received from order responses and user.trades subscription.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeribitUserTradeMsg {
     /// Unique trade ID.
     pub trade_id: String,
@@ -806,7 +806,7 @@ pub struct DeribitUserTradeMsg {
 }
 
 /// Portfolio/margin message from user.portfolio subscription.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitPortfolioMsg {
     /// Currency code (e.g., "BTC", "ETH", "USDC", "USDT").
     pub currency: String,
@@ -884,7 +884,7 @@ impl Debug for DeribitWsMessage {
 }
 
 /// Deribit WebSocket error for external consumers.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeribitWebSocketError {
     /// Error code from Deribit.
     pub code: i64,
@@ -905,7 +905,7 @@ impl From<DeribitJsonRpcError> for DeribitWebSocketError {
 }
 
 /// Normalized Nautilus domain message after parsing.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum NautilusWsMessage {
     /// Market data (trades, bars, quotes).
     Data(Vec<Data>),

@@ -136,7 +136,7 @@ struct TestServerState {
     positions_response: Arc<tokio::sync::Mutex<Option<Value>>>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum RequiredInstrumentCachePath {
     BookSnapshot,
     OrderbookSnapshot,

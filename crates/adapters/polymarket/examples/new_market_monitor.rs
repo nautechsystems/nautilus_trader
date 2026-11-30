@@ -58,7 +58,7 @@ const TRADER_ID: &str = "TESTER-001";
 const NODE_NAME: &str = "POLYMARKET-NEW-MARKET-MONITOR-001";
 const SEARCH_QUERY: &str = "BTC";
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct NewMarketMonitorConfig {
     base: DataActorConfig,
     client_id: ClientId,

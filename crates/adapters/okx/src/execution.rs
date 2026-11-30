@@ -4194,14 +4194,14 @@ fn validate_submit_position_id(
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OrderCommandRoute {
     RegularWs,
     AlgoHttp,
     SpreadHttp,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QueryOrderRoute {
     Regular,
     Algo,
@@ -4210,13 +4210,13 @@ enum QueryOrderRoute {
     Spread,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct CachedQueryOrderState {
     order_type: OrderType,
     venue_order_id: Option<VenueOrderId>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CancelAllOrdersRoute {
     Batch,
     MassCancelHttp,

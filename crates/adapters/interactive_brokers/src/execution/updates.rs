@@ -39,7 +39,7 @@ pub(super) enum OrderUpdateStreamOutcome {
 }
 
 /// Why [`InteractiveBrokersExecutionClient::run_order_update_stream`] returned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum OrderUpdateLoopOutcome {
     /// The execution client stopped the task.
     Canceled,

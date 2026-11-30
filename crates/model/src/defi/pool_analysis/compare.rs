@@ -19,7 +19,7 @@ use super::{position::PoolPosition, profiler::PoolProfiler};
 use crate::defi::pool_analysis::snapshot::PoolSnapshot;
 
 /// Result of comparing a replayed pool profiler against an on-chain snapshot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PoolProfilerComparison {
     /// All compared fields match.
     Match,

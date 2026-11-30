@@ -60,7 +60,7 @@ pub mod template_id {
 }
 
 /// Stream decode error.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamDecodeError {
     /// Buffer too short to decode expected data.
     BufferTooShort { expected: usize, actual: usize },
@@ -147,7 +147,7 @@ impl From<SbeDecodeError> for StreamDecodeError {
 }
 
 /// SBE message header (8 bytes).
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct MessageHeader {
     pub block_length: u16,
     pub template_id: u16,
@@ -195,7 +195,7 @@ impl MessageHeader {
 }
 
 /// Price/quantity level in order book.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct PriceLevel {
     /// Price mantissa (multiply by 10^exponent to get actual price).
     pub price_mantissa: i64,

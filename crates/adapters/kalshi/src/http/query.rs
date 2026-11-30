@@ -24,7 +24,7 @@ use crate::common::enums::{
 };
 
 /// Live market discovery filters; unset values are omitted.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MarketsQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
@@ -59,7 +59,7 @@ pub struct MarketsQuery {
 }
 
 /// Archived market discovery filters.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct HistoricalMarketsQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
@@ -76,7 +76,7 @@ pub struct HistoricalMarketsQuery {
 }
 
 /// Event discovery filters.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct EventsQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
@@ -97,7 +97,7 @@ pub struct EventsQuery {
 }
 
 /// Optional market inclusion for one event.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct EventQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exclude_markets: Option<bool>,
@@ -106,7 +106,7 @@ pub struct EventQuery {
 }
 
 /// Series discovery filters.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct SeriesQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
@@ -119,7 +119,7 @@ pub struct SeriesQuery {
 }
 
 /// Shared live/archive public-trade filters.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct TradesQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
@@ -136,7 +136,7 @@ pub struct TradesQuery {
 }
 
 /// Candle window in Unix seconds and interval in minutes (1, 60, or 1440).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct CandlesticksQuery {
     pub start_ts: i64,
     pub end_ts: i64,
@@ -144,14 +144,14 @@ pub struct CandlesticksQuery {
 }
 
 /// Explicit subaccount and exchange shard selection.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize)]
 pub struct AccountQuery {
     pub subaccount: u32,
     pub exchange_index: u32,
 }
 
 /// Live order report filters.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct OrdersQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ticker: Option<String>,
@@ -172,7 +172,7 @@ pub struct OrdersQuery {
 }
 
 /// Private fill report filters.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct FillsQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ticker: Option<String>,
@@ -191,7 +191,7 @@ pub struct FillsQuery {
 }
 
 /// Live position report filters.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct PositionsQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
@@ -211,7 +211,7 @@ pub struct PositionsQuery {
 }
 
 /// Archived order/fill filters; archive endpoints do not accept a shard selector.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct HistoryQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ticker: Option<String>,
@@ -227,7 +227,7 @@ pub struct HistoryQuery {
 }
 
 /// Archived positions; the caller filters record-level shard identity.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct HistoricalPositionsQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ticker: Option<String>,
@@ -241,7 +241,7 @@ pub struct HistoricalPositionsQuery {
 }
 
 /// Settlements still in the live tier.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct SettlementsQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ticker: Option<String>,
@@ -261,7 +261,7 @@ pub struct SettlementsQuery {
 /// A V2 limit order using YES-price book-side semantics.
 ///
 /// Prices serialize with four decimal places without rounding.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct CreateOrderRequest {
     pub ticker: String,
     pub side: BookSide,
@@ -287,7 +287,7 @@ pub struct CreateOrderRequest {
 /// V2 amendment; count is total filled plus desired remaining contracts.
 ///
 /// Prices serialize with four decimal places without rounding.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct AmendOrderRequest {
     pub ticker: String,
     pub side: BookSide,
@@ -304,7 +304,7 @@ pub struct AmendOrderRequest {
 }
 
 /// V2 decrease with exactly one reduction selector.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct DecreaseOrderRequest {
     pub exchange_index: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -316,7 +316,7 @@ pub struct DecreaseOrderRequest {
 }
 
 /// One explicitly selected order for batch cancellation.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct CancelOrderRequest {
     pub order_id: String,
     pub subaccount: u32,
@@ -326,13 +326,13 @@ pub struct CancelOrderRequest {
 }
 
 /// Independent V2 limit-order requests.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct BatchCreateRequest {
     pub orders: Vec<CreateOrderRequest>,
 }
 
 /// Explicitly selected V2 order cancellations.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct BatchCancelRequest {
     pub orders: Vec<CancelOrderRequest>,
 }

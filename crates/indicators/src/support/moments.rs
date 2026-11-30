@@ -44,7 +44,7 @@ where
         .unwrap_or(mean)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct ShiftedMoments {
     offset: f64,
     seeded: bool,

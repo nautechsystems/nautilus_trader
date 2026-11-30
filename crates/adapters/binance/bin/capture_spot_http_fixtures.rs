@@ -66,7 +66,7 @@ const SPOT_ACCOUNT_DOCS: &str =
 const SPOT_TRADING_DOCS: &str =
     "https://developers.binance.com/docs/binance-spot-api-docs/rest-api/trading-endpoints";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct CaptureConfig {
     environment: BinanceEnvironment,
     output_dir: PathBuf,
@@ -81,14 +81,14 @@ struct CaptureConfig {
     order_price: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum FixtureAuth {
     Public,
     Signed,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 struct FixtureManifest {
     command: String,
     captured_at: String,
@@ -99,7 +99,7 @@ struct FixtureManifest {
     fixtures: Vec<FixtureRecord>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 struct FixtureRecord {
     name: String,
     category: String,
@@ -118,13 +118,13 @@ struct FixtureRecord {
     sbe_header: Option<SbeHeaderRecord>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 struct FixtureMetadata {
     fixture: FixtureRecord,
     captured_at: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 struct SbeHeaderRecord {
     block_length: u16,
     template_id: u16,

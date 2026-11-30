@@ -46,7 +46,7 @@ use crate::websocket::error::CoinbaseWsError;
 
 type Book = BookSync<CoinbaseWsError>;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct BookSyncTracker {
     books: Arc<Mutex<AHashMap<InstrumentId, Book>>>,
 }

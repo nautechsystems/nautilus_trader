@@ -44,7 +44,7 @@ use crate::{
 const DATA_FLUSH_ROWS: usize = 100_000;
 
 /// Configuration for converting Tardis `options_chain` CSV files into a Nautilus catalog.
-#[derive(Debug, Clone, bon::Builder)]
+#[derive(Clone, Debug, bon::Builder)]
 pub struct TardisOptionsChainCSVConverterConfig {
     /// Tardis daily `options_chain` CSV file paths, processed in order.
     pub filepaths: Vec<PathBuf>,
@@ -197,7 +197,7 @@ pub fn convert_options_chain_csv(
     Ok(())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct InstrumentBuildState {
     record: TardisOptionsChainRecord,
     activation: UnixNanos,

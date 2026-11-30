@@ -77,7 +77,7 @@ const RETRY_DELAY_CEILING_MAX_MS: u64 = 900_000;
 const RETRY_JITTER_CEILING_MAX_MS: u64 = 5_000;
 
 /// Outcome published by an adapter's snapshot and rejection handling.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum BookRecoveryOutcome<E> {
     Pending,
     Accepted,

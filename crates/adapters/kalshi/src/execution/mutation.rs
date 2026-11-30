@@ -440,7 +440,7 @@ impl Drop for Mutation {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(super) enum Command {
     Modify(ModifyOrder),
     Cancel(CancelOrder),

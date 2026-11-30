@@ -34,7 +34,7 @@ use crate::websocket::DeriveWsError;
 
 type Book = BookSync<Arc<DeriveWsError>, i64>;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct BookSyncTracker {
     books: Arc<Mutex<AHashMap<String, TrackedBook>>>,
 }
@@ -232,7 +232,7 @@ impl BookSyncTracker {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct BookWrite {
     pub(crate) gate: SnapshotGate,
     pub(crate) generation: CancellationToken,

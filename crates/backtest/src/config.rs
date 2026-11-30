@@ -71,7 +71,7 @@ pub(crate) const MAX_BACKTEST_CHUNK_SIZE: usize = 1_000_000;
     clippy::struct_excessive_bools,
     reason = "config fields mirror the existing Rust and Python backtest engine surfaces"
 )]
-#[derive(Debug, Clone, bon::Builder)]
+#[derive(Clone, Debug, bon::Builder)]
 pub struct BacktestEngineConfig {
     /// The kernel environment context.
     #[builder(default = Environment::Backtest)]
@@ -440,7 +440,7 @@ impl SimulatedVenueConfig {
     clippy::struct_excessive_bools,
     reason = "venue config fields mirror the existing Rust and Python backtest surfaces"
 )]
-#[derive(Debug, Clone, bon::Builder)]
+#[derive(Clone, Debug, bon::Builder)]
 #[builder(finish_fn(name = build_inner, vis = ""))]
 pub struct BacktestVenueConfig {
     /// The name of the venue.
@@ -923,7 +923,7 @@ pub(crate) struct BehavioralModels {
 }
 
 /// Represents the data configuration for one specific backtest run.
-#[derive(Debug, Clone, bon::Builder)]
+#[derive(Clone, Debug, bon::Builder)]
 #[builder(finish_fn(name = build_inner, vis = ""))]
 #[cfg_attr(
     feature = "python",
@@ -1191,7 +1191,7 @@ impl BacktestDataConfig {
 
 /// Represents the configuration for one specific backtest run.
 /// This includes a backtest engine with its actors and strategies, with the external inputs of venues and data.
-#[derive(Debug, Clone, bon::Builder)]
+#[derive(Clone, Debug, bon::Builder)]
 #[builder(finish_fn(name = build_inner, vis = ""))]
 #[cfg_attr(
     feature = "python",

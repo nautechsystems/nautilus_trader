@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 /// To settle at expiry, the caller schedules that call after processing the
 /// timestamp's market data. Automatic checks after expiry can also settle.
 /// Explicit contract-close events bypass this deferral.
-#[derive(Debug, Clone, Deserialize, Serialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 pub struct OrderMatchingEngineConfig {
     #[builder(default = true)]
@@ -66,7 +66,7 @@ impl Default for OrderMatchingEngineConfig {
 }
 
 /// Determines when successful modify commands reset queue position and same-price priority.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[cfg_attr(
     feature = "python",

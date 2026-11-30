@@ -67,7 +67,7 @@ use crate::{
 };
 
 /// Represents a margin account that can hold leveraged positions.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
@@ -904,7 +904,7 @@ impl Account for MarginAccount {
 }
 
 /// The unsettled quantity and marked cost of a futures-style option.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct OptionVariation {
     quantity: Decimal,
     basis: Decimal,

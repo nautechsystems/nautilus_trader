@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Build error for query parameter validation.
-#[derive(Debug, Clone, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum BybitBuildError {
     /// Missing required category.
     #[error("Missing required category")]
@@ -54,7 +54,7 @@ pub enum BybitBuildError {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/error>
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitErrorResponse {
     /// Error code returned by Bybit.
@@ -67,7 +67,7 @@ pub struct BybitErrorResponse {
 }
 
 /// A typed error enumeration for the Bybit HTTP client.
-#[derive(Debug, Clone, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum BybitHttpError {
     /// Error variant when credentials are missing but the request is authenticated.
     #[error("Missing credentials for authenticated request")]

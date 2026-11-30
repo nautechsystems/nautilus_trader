@@ -3181,7 +3181,7 @@ fn test_swap_crossing_tick_up_activates_position(mut uni_pool_profiler: PoolProf
 // ----------- SWAP TESTING ----------
 // https://github.com/Uniswap/v3-core/blob/main/test/UniswapV3Pool.swaps.spec.ts
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct Position {
     tick_lower: i32,
     tick_upper: i32,
@@ -3197,7 +3197,7 @@ struct PoolTestCase {
     tests: Vec<(SwapTestCase, ExpectedSwapResult)>,
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Clone, Copy, Debug)]
 pub enum SwapTestCase {
     SwapExact0For1 {
         amount0: U256,

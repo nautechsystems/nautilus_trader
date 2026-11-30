@@ -19,7 +19,7 @@ use std::fmt::Display;
 
 use nautilus_model::enums::{MarketStatusAction, TimeInForce, TriggerType};
 use serde::{Deserialize, Serialize};
-use strum::{AsRefStr, Display as StrumDisplay, EnumIter, EnumString};
+use strum::{AsRefStr, EnumIter, EnumString};
 
 /// Deribit product type.
 #[derive(
@@ -30,7 +30,7 @@ use strum::{AsRefStr, Display as StrumDisplay, EnumIter, EnumString};
     Eq,
     Hash,
     AsRefStr,
-    StrumDisplay,
+    strum::Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -133,7 +133,7 @@ impl Display for DeribitCurrency {
     Eq,
     Hash,
     AsRefStr,
-    StrumDisplay,
+    strum::Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -157,7 +157,7 @@ pub enum DeribitOptionType {
     Eq,
     Hash,
     AsRefStr,
-    StrumDisplay,
+    strum::Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -239,15 +239,15 @@ impl TryFrom<TimeInForce> for DeribitTimeInForce {
 
 /// Deribit API environment.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    StrumDisplay,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    strum::Display,
     EnumIter,
     EnumString,
     Serialize,

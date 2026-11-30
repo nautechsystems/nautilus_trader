@@ -107,7 +107,7 @@ fn response_evidence(response: HttpResponse) -> Box<ResponseEvidence> {
 }
 
 /// A finite pagination result. A page budget never masquerades as exhaustion.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pages<T> {
     /// Records collected within the page budget, deduplicated by source identity.
     pub records: Vec<T>,

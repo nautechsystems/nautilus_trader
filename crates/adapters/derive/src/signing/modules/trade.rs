@@ -36,7 +36,7 @@ use crate::signing::{
 };
 
 /// Trade-action module payload signed into every `private/order` request.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct TradeModuleData {
     /// ERC-20 asset address from the instrument ticker (`base_asset_address`).
     pub asset_address: Address,
@@ -55,7 +55,7 @@ pub struct TradeModuleData {
 }
 
 /// Errors raised while building the trade module payload.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum TradeEncodeError {
     /// `limit_price`, `amount`, or `max_fee` could not be scaled into the
     /// venue's 1e18 fixed-point integer domain.

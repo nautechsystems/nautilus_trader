@@ -2864,14 +2864,14 @@ fn emit_lighter_position_reports(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AuthTokenRefreshOutcome {
     Rotated,
     Cancelled,
     Exhausted,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct AuthTokenRefreshBackoff {
     initial_delay: Duration,
     max_delay: Duration,
@@ -3102,7 +3102,7 @@ struct ReservedTxContext {
     send_reservation: TxSendReservation,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct TxSendSequencer {
     state: Arc<Mutex<TxSendSequencerState>>,
     version: Arc<AtomicU64>,
@@ -3213,7 +3213,7 @@ struct TxSendSequencerState {
     pending: BTreeMap<TxSendKey, BTreeMap<i64, usize>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct TxSendKey {
     account_index: i64,
     api_key_index: u8,
@@ -6065,7 +6065,7 @@ fn acked_tx_error_detail(app_error: &str) -> &str {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct AckedOrderProbe {
     order: Box<OrderAny>,
     client_order_index: i64,

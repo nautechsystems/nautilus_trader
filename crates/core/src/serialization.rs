@@ -1020,7 +1020,7 @@ mod tests {
         values: AHashSet<i32>,
     }
 
-    #[derive(Serialize, Deserialize, PartialEq, Debug)]
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
     struct SerializableTestStruct {
         id: u32,
         name: String,
@@ -1284,7 +1284,7 @@ mod tests {
         value: Decimal,
     }
 
-    #[derive(Serialize, Deserialize, PartialEq, Debug)]
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
     struct TestDecimalRoundtrip {
         #[serde(
             serialize_with = "serialize_decimal_as_str",
@@ -1502,7 +1502,7 @@ mod tests {
         assert_eq!(result.value, expected);
     }
 
-    #[derive(Serialize, Deserialize, PartialEq, Debug)]
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
     struct TestVecDecimal {
         #[serde(
             serialize_with = "serialize_vec_decimal_as_str",
@@ -1629,7 +1629,7 @@ mod tests {
 
     // Tests for flexible decimal deserializers (handles both string and number JSON values)
 
-    #[derive(Debug, Serialize, Deserialize, PartialEq)]
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
     struct TestFlexibleDecimal {
         #[serde(
             serialize_with = "decimal::serialize",

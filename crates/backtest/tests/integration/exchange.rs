@@ -4656,7 +4656,7 @@ struct AdjustmentSimulationModule {
     sequence: Rc<RefCell<Vec<String>>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FailingModuleHook {
     PreProcess,
     Process,

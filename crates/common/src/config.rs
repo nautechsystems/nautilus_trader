@@ -28,7 +28,7 @@ pub type ConfigResult<T> = Result<T, ConfigError>;
     clippy::module_name_repetitions,
     reason = "public name states the error domain when imported outside the module"
 )]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfigError {
     /// A field is not supported by the current runtime.
     UnsupportedField { field: String, reason: String },
@@ -261,7 +261,7 @@ fn write_fields(f: &mut std::fmt::Formatter<'_>, fields: &[String]) -> std::fmt:
     clippy::module_name_repetitions,
     reason = "public name states the error domain when imported outside the module"
 )]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConfigErrorCollector {
     errors: Vec<ConfigError>,
 }

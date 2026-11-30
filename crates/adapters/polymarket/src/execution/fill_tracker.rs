@@ -356,7 +356,7 @@ impl OrderFillTrackerMap {
 /// quantity carried by earlier venue orders, and the order quantity is `prior_qty` plus
 /// `submitted_qty`. `prior_filled` is the part of `prior_qty` they filled, without their
 /// non-reopened voided quantity.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct OrderFillState {
     submitted_qty: Quantity,
     prior_qty: Quantity,

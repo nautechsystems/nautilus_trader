@@ -1373,7 +1373,7 @@ pub struct BatchOrderError {
 }
 
 /// Listen key response from user data stream endpoints.
-#[derive(Debug, Clone, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Debug, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(rename_all = "camelCase")]
 pub struct ListenKeyResponse {
     /// The listen key for WebSocket user data stream.

@@ -80,7 +80,7 @@ struct StreamContext {
 
 type StreamFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct StreamConfig {
     client_id: ClientId,
     all_last_trades: bool,
@@ -319,14 +319,14 @@ const HISTORICAL_BAR_MIN_COUNT: i64 = 300;
 const HISTORICAL_BAR_RETRY_DELAY: Duration = Duration::from_secs(1);
 const IB_GENERIC_TICK_OPTION_OPEN_INTEREST: &str = "101";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum DataFarmKind {
     MarketData,
     HistoricalData,
     SecurityDefinition,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum DataFarmRecoveryScope {
     MarketData,
     HistoricalData,
@@ -344,7 +344,7 @@ impl From<DataFarmKind> for DataFarmRecoveryScope {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct DataFarmIdentity {
     kind: DataFarmKind,
     name: Option<String>,

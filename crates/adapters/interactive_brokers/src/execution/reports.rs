@@ -1122,7 +1122,7 @@ mod tests {
         }
     }
 
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum CompletedOrderCase {
         ForeignAccount,
         InstrumentMismatch,

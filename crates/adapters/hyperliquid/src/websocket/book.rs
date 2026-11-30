@@ -51,14 +51,14 @@ impl PendingBookWrite {
 }
 
 /// A logical use of a venue book stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum BookStreamUse {
     Deltas,
     Depth,
 }
 
 /// Venue precision options for a book subscription.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct BookStreamOptions {
     pub n_sig_figs: Option<u32>,
     pub mantissa: Option<u32>,
@@ -66,7 +66,7 @@ pub(crate) struct BookStreamOptions {
 
 /// Records whether registration added a use and whether it needs a venue subscribe,
 /// along with the original precision options and any mismatch with the requested options.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BookStreamRegistration {
     pub subscribe: bool,
     pub new_use: bool,
@@ -76,7 +76,7 @@ pub(crate) struct BookStreamRegistration {
 
 /// Outcome of releasing a logical use: unsubscribe the venue stream with its
 /// original options, or retain it because another use remains.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BookStreamRelease {
     Unsubscribe(BookStreamOptions),
     Retained,
@@ -100,7 +100,7 @@ impl BookStreamEntry {
 
 /// Registry of active venue book streams keyed by coin, shared across
 /// client clones.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct BookStreamRegistry {
     streams: Arc<DashMap<Ustr, BookStreamEntry>>,
 }

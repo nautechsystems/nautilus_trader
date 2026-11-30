@@ -63,7 +63,7 @@ use crate::{
 const ZERO_FEE_RATE: &str = "0%";
 
 /// Result of a builder fee approval request.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BuilderFeeApprovalResult {
     /// Whether the request was successful.
     pub success: bool,

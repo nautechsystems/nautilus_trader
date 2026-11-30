@@ -116,7 +116,7 @@ fn test_api_key() -> String {
     "organizations/test-org/apiKeys/test-key".to_string()
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct RequestRecord {
     path: String,
     raw_query: String,

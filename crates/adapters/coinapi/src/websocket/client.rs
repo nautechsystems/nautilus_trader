@@ -73,7 +73,7 @@ const HELLO_INTERVAL_MIN: dst::time::Duration = dst::time::Duration::from_secs(2
 const RESTART_INTERVAL_MIN: dst::time::Duration = dst::time::Duration::from_secs(5);
 
 /// Transport configuration for the raw WebSocket client.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct CoinApiWebSocketConfig {
     /// Endpoint URL; accepts local simulated peers.
     pub url: String,
@@ -584,7 +584,7 @@ pub(crate) struct StreamMessage {
     pub(crate) write: Option<Arc<BookWrite>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 enum StreamSender {
     Public(tokio::sync::mpsc::UnboundedSender<CoinApiWsMessage>),
     Bound(tokio::sync::mpsc::UnboundedSender<StreamMessage>),

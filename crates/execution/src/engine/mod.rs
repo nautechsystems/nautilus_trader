@@ -6335,7 +6335,7 @@ mod tests {
         );
     }
 
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum DeclineCase {
         ZeroQuantityFill,
         DuplicateFill,

@@ -345,7 +345,7 @@ pub struct PostgresCacheDatabase {
     clippy::large_enum_variant,
     reason = "variant sizes vary with feature unification; allow stays silent when the lint does not fire"
 )]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum DatabaseQuery {
     #[cfg(feature = "defi")]
     DefiCurrency(Currency, std::sync::mpsc::SyncSender<anyhow::Result<()>>),

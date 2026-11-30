@@ -5257,7 +5257,7 @@ fn prepare_leg_fill_without_order(
     (instrument, fill, expected_position_id)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PortfolioNonFillEventKind {
     Accepted,
     Canceled,

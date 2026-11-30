@@ -62,7 +62,7 @@ use crate::{
 };
 
 /// Represents a cash account that cannot hold leveraged positions.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)

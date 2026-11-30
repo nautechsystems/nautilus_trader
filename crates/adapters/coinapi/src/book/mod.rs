@@ -33,7 +33,7 @@ pub(crate) mod recovery;
 use crate::websocket::error::Error as WsError;
 
 /// Error from a CoinAPI book recovery attempt, classified for the shared retry runner.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum CoinApiBookError {
     /// A later attempt can resolve the failure.
     #[error("{0}")]

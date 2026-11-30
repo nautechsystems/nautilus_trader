@@ -69,7 +69,7 @@ impl TrackedBook {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct BookSyncTracker {
     books: Arc<Mutex<AHashMap<InstrumentId, TrackedBook>>>,
 }

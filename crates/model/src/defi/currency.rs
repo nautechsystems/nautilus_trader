@@ -35,7 +35,7 @@ static TOKEN_CURRENCIES: LazyLock<Mutex<AHashMap<Ustr, (Currency, TokenCurrency)
 /// Binds a readable currency code to one token contract.
 ///
 /// Precision and name belong to the associated [`Currency`]. Endpoint settings are not persisted.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenCurrency {
     pub chain_id: u32,
     pub address: String,

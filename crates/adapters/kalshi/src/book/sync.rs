@@ -55,7 +55,7 @@ use crate::{
 };
 
 /// Applies order-book protocol events for the markets a data client has subscribed to.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct BookSyncTracker {
     state: Arc<Mutex<State>>,
     subscription: KalshiSubscription,

@@ -72,7 +72,7 @@ pub(crate) fn list_session_files(
     Ok(files)
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PromotionSession {
     pub(crate) root_uri: String,
     pub(crate) environment: Environment,

@@ -32,7 +32,7 @@ use crate::{
 /// marker file to its run, records the enabled data classes and whether high-fidelity capture is
 /// active, tracks per-table counts, and carries the sealed lifecycle status. It is a distinct
 /// struct, not a `RunManifest`, because the marker file is sealed independently of the entry run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarkerManifest {
     /// The id of the run this marker file belongs to.
     pub run_id: RunId,
@@ -61,7 +61,7 @@ impl MarkerManifest {
 }
 
 /// A durable marker record returned with the integrity hash stored beside it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredMarkerRecord<T> {
     /// The decoded durable marker record.
     pub record: T,

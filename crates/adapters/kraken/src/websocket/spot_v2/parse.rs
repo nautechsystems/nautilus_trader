@@ -404,7 +404,7 @@ fn parse_liquidity_side(liquidity_ind: Option<KrakenLiquidityInd>) -> LiquidityS
 ///
 /// Kraken states an order's side, type, quantity, limit and trigger on its `pending_new` frame and
 /// only some of them on later frames. Each frame overrides the fields it states.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct RetainedOrderFields {
     side: Option<KrakenOrderSide>,
     order_type: Option<KrakenOrderType>,

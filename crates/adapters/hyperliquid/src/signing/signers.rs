@@ -48,7 +48,7 @@ alloy::sol! {
 /// of the typed action; `action` may be `None`. The `action` JSON value is only
 /// consumed as a fallback when `action_bytes` is `None` (kept for ad-hoc test
 /// payloads built via `json!`).
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct SignRequest {
     pub action: Option<Value>,         // Fallback when action_bytes is None
     pub action_bytes: Option<Vec<u8>>, // Pre-serialized MessagePack (preferred)
@@ -60,7 +60,7 @@ pub struct SignRequest {
 }
 
 /// Bundle containing signature for Hyperliquid requests.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct SignatureBundle {
     pub signature: HyperliquidSignature,
 }

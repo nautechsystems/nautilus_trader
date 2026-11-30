@@ -43,7 +43,7 @@ use super::{
 use crate::{common::credential::KalshiCredential, config::KalshiDataClientConfig};
 
 /// Events from one authenticated protocol generation.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum KalshiWsEvent {
     /// All retained subscription intent has authoritative confirmation.
     Ready { generation: u64 },

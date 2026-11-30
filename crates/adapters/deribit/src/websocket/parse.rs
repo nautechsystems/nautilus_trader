@@ -1027,7 +1027,7 @@ pub fn parse_position_status_report(
 ///
 /// This enum represents the discrete order events that can be derived from
 /// Deribit order state transitions.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum ParsedOrderEvent {
     /// Order was accepted by the venue.
     Accepted(OrderAccepted),
@@ -1327,7 +1327,7 @@ pub fn determine_order_event_type(
 }
 
 /// Order event type to be emitted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrderEventType {
     /// Emit OrderAccepted event.
     Accepted,

@@ -75,7 +75,7 @@ pub(super) mod template_id {
 }
 
 #[expect(clippy::large_enum_variant)]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum DataAny {
     BookDelta(OrderBookDelta),
     BookDeltas(OrderBookDeltas),

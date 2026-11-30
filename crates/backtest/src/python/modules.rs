@@ -209,7 +209,7 @@ impl PySimulationModuleContext {
     name = "AccountAdjustmentOutcome",
     frozen
 )]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PyAccountAdjustmentOutcome {
     applied: bool,
     error: Option<String>,

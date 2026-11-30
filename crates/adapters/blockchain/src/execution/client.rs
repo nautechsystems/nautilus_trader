@@ -1807,7 +1807,7 @@ impl BlockchainExecutionClient {
 }
 
 /// Result of authenticating every persisted signed transaction in one execution database.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PayloadStorageCheck {
     /// Whether payload protection is active.
     pub protected: bool,
@@ -1843,7 +1843,7 @@ impl From<ExecutionPayloadCheck> for PayloadStorageCheck {
 }
 
 // A broadcast transaction awaiting finality, occupying the single in-flight slot.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct InFlightTransaction {
     intent_id: i64,
     nonce: u64,
@@ -1851,7 +1851,7 @@ struct InFlightTransaction {
     purpose: TransactionPurpose,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct RecoveryTransaction {
     intent_id: i64,
     nonce: u64,
@@ -1865,7 +1865,7 @@ struct RecoveryTransaction {
 /// only when preparation fails before signing; from persistence onward the slot is never
 /// released on failure, because the database may have committed before its acknowledgement
 /// was lost.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum InFlightSlot {
     /// Claimed before preparation; no signed transaction exists yet.
     Preparing(TransactionPurpose),
@@ -1875,7 +1875,7 @@ enum InFlightSlot {
     AwaitingFinality(InFlightTransaction),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct IncludedTransaction {
     intent_id: i64,
     nonce: u64,
@@ -1885,14 +1885,14 @@ struct IncludedTransaction {
     finality: StableFinality,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct StableFinality {
     decisions: Vec<ExecutionVerificationDecision>,
     inclusion_header: ExecutionVerifiedHeader,
     finalized_headers: Vec<ExecutionVerifiedHeader>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum TransactionAuthorization {
     Wrap {
         weth: Address,
@@ -1959,7 +1959,7 @@ struct TransactionLimits {
     receipt_timeout_secs: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct QuoteSpendCeiling {
     spend_token: Address,
     spend_token_decimals: u8,
@@ -2118,7 +2118,7 @@ fn durable_verified_header(header: &VerifiedBlockHeader) -> ExecutionVerifiedHea
 /// signing, persistence, and broadcast policy cannot drift between operator transactions
 /// and order flow. Carries only `Send` state so order submission can run on a spawned task
 /// after the synchronous trait method returns.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct TransactionExecutor {
     http_rpc_client: Arc<BlockchainHttpRpcClient>,
     verification: VerificationCoordinator,
@@ -3778,7 +3778,7 @@ struct SwapPlan {
     profiler_position: Option<BlockPosition>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct SwapQuoteAnchors {
     watermark: VerifiedBlockHeader,
     state: VerifiedBlockHeader,
@@ -3791,7 +3791,7 @@ struct SwapQuoteAnchors {
     precondition_decisions: Vec<ExecutionVerificationDecision>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum SwapQuoteKind {
     ExactInput(U256),
     ExactOutput(U256),

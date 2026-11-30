@@ -47,7 +47,7 @@ use ustr::Ustr;
 pub(crate) const DEDUP_CAPACITY: usize = 10_000;
 
 /// The type of operation a pending WS API request represents.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum PendingOperation {
     Place,
     Cancel,
@@ -59,7 +59,7 @@ pub enum PendingOperation {
 /// Stored in [`WsDispatchState::pending_requests`] after the WS client
 /// returns a request ID. When the venue responds (accepted or rejected),
 /// the pending request is removed and used to emit the correct order event.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PendingRequest {
     pub command_id: Option<UUID4>,
     pub client_order_id: ClientOrderId,
@@ -71,7 +71,7 @@ pub struct PendingRequest {
 ///
 /// The cancel half's `CANCELED` report and the venue's response arrive in either
 /// order, so whichever comes second completes the picture.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 enum CancelReplaceOutcome {
     Pending,
     /// The cancel report arrived; withheld while the replacement is pending or succeeded.
@@ -88,7 +88,7 @@ enum CancelReplaceOutcome {
 /// Provides the strategy and instrument metadata needed to construct
 /// typed order events without accessing the cache from the async dispatch task.
 /// The quantity and quote-sizing flag retain the order's sizing intent.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct OrderIdentity {
     pub instrument_id: InstrumentId,
     pub strategy_id: StrategyId,
@@ -100,7 +100,7 @@ pub struct OrderIdentity {
     pub venue_position_id: Option<PositionId>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct AlgoOrderIds {
     algo: VenueOrderId,
     current: VenueOrderId,
@@ -753,7 +753,7 @@ struct TerminalOrderState {
     qty_pending: Option<(StrategyId, Quantity)>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct TerminalCancelBinding {
     instrument_id: InstrumentId,
     venue_order_id: Option<VenueOrderId>,
@@ -772,7 +772,7 @@ impl TerminalCancelBinding {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct CancelTarget {
     pub(crate) client_order_id: ClientOrderId,
     pub(crate) instrument_id: InstrumentId,
@@ -796,7 +796,7 @@ struct RestoredOrderState {
     filled: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct OrderListIdentity {
     pub order_list_id: i64,
     pub venue_order_id: VenueOrderId,
@@ -809,7 +809,7 @@ struct PendingReplacement {
     canceled: Option<OrderCanceled>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OrderUpdate {
     venue_order_id: VenueOrderId,
     quantity: Quantity,

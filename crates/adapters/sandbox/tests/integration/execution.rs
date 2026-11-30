@@ -1006,7 +1006,7 @@ fn mark_pending_update(
 /// The commands deferred by a leg other than the insert leg. `Cancel`, `Modify`, `BatchCancel` and
 /// `BatchModify` additionally share the no-engine guard in `apply_trading_command`; `CancelAll` does
 /// not, since it names no order the venue could reject.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum DeferredCommand {
     Cancel,
     Modify,

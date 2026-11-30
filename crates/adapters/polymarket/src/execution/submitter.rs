@@ -62,7 +62,7 @@ use crate::{
 /// `OrderSide::Buy`, the submitter shrinks `amount` so `amount + fees`
 /// fits within `user_pusd_balance`, mirroring the SDK behavior. SELL
 /// orders ignore this context.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct MarketBuyFeeContext {
     pub user_pusd_balance: Decimal,
     pub fee_rate: Decimal,
@@ -70,7 +70,7 @@ pub(crate) struct MarketBuyFeeContext {
     pub builder_taker_fee_rate: Decimal,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct MarketOrderSubmitRequest {
     pub(crate) token_id: String,
     pub(crate) side: OrderSide,
@@ -82,14 +82,14 @@ pub(crate) struct MarketOrderSubmitRequest {
     pub(crate) fee_context: Option<MarketBuyFeeContext>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct MarketOrderSubmitResult {
     pub response: OrderResponse,
     pub expected_base_qty: Decimal,
     pub expected_venue_order_id: VenueOrderId,
 }
 
-#[derive(Debug, Clone, Error)]
+#[derive(Clone, Debug, Error)]
 #[error("submit outcome unknown for {expected_venue_order_id}: {reason}")]
 pub(crate) struct UnknownSubmitError {
     pub reason: String,
@@ -113,7 +113,7 @@ pub(super) enum SubmitResponseOutcome {
 ///
 /// Fees are set by the protocol at match time in CLOB V2 (no longer embedded
 /// in the signed order), so the submitter does not pre-fetch fee rates.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct OrderSubmitter {
     http_client: PolymarketClobHttpClient,
     order_builder: Arc<PolymarketOrderBuilder>,

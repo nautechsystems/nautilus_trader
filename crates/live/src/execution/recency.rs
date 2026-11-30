@@ -22,7 +22,7 @@ use std::{hash::Hash, time::Duration};
 use indexmap::IndexMap;
 use nautilus_common::live::dst;
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct RecencyMap<K> {
     inner: IndexMap<K, dst::time::Instant>,
 }

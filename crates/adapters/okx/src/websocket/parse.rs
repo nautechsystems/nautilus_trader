@@ -173,7 +173,7 @@ pub(crate) fn extract_fees_from_cached_instrument(
 }
 
 /// Represents the result of parsing an OKX order message into a specific event.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum ParsedOrderEvent {
     /// Order has been accepted by the venue.
     Accepted(OrderAccepted),
@@ -195,7 +195,7 @@ pub enum ParsedOrderEvent {
 }
 
 /// Snapshot of order state for detecting updates.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct OrderStateSnapshot {
     pub venue_order_id: VenueOrderId,
     pub quantity: Quantity,

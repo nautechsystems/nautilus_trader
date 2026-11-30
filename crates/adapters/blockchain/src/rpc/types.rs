@@ -25,7 +25,7 @@ use crate::events::{
 };
 
 /// Represents normalized blockchain messages.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum BlockchainMessage {
     Block(Block),
     SwapEvent(SwapEvent),
@@ -46,7 +46,7 @@ pub enum BlockchainMessage {
 ///
 /// This enum defines the various event types that the application can subscribe to using
 /// the WebSocket-based RPC subscription.
-#[derive(Debug, Clone, Copy, Hash, PartialOrd, Ord, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RpcEventType {
     NewBlock,
     PoolSwap(DexType),
@@ -60,14 +60,14 @@ pub enum RpcEventType {
 
 /// Result of an explicit-height `eth_call` before contract-specific output decoding.
 #[cfg(feature = "hypersync")]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RpcCallResult {
     Success(Bytes),
     Reverted,
 }
 
 /// Represents the minimal block view required for execution fee derivation.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RpcBlock {
     /// The block number.
@@ -97,7 +97,7 @@ pub(crate) struct RpcBlockResponse {
 }
 
 /// Represents the transaction identity required for signer-nonce reconciliation.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RpcTransaction {
     /// The transaction hash.
@@ -129,7 +129,7 @@ pub struct RpcTransaction {
 }
 
 /// Represents the minimal transaction receipt view required for inclusion observation.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RpcTransactionReceipt {
     /// The transaction hash.
@@ -156,7 +156,7 @@ pub struct RpcTransactionReceipt {
 }
 
 /// The call operation reported by Geth's `callTracer`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum RpcCallType {
     Call,
@@ -169,7 +169,7 @@ pub enum RpcCallType {
 }
 
 /// A normalized frame from Geth's `callTracer`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RpcCallTrace {
     /// The EVM call operation.

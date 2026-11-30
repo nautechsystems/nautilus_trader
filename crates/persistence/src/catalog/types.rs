@@ -50,7 +50,7 @@ use crate::common::paths::CatalogPathPrefix;
 /// backend stores, and each backend resolves the per-class fan-out itself. `Instrument(class)`
 /// addresses one class. Every value of the three families is a valid selector, so `From` and
 /// `Into` are the only construction paths.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CatalogDataType {
     Data(NautilusDataType),
     Record(NautilusRecordType),
@@ -86,7 +86,7 @@ impl From<NautilusInstrumentType> for CatalogDataType {
 }
 
 /// Backend-native point in catalog history used by a query or restore.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CatalogAsOf {
     /// Read the current catalog head.
     #[default]
@@ -98,7 +98,7 @@ pub enum CatalogAsOf {
 }
 
 /// Common catalog commit-history row, ordered newest first by callers.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogCommit {
     /// Backend-native table version or catalog snapshot id.
     pub version: i64,
@@ -115,7 +115,7 @@ pub struct CatalogCommit {
 /// Data queries share this shape across the reader trait, the catalog worker, and the PyO3
 /// bindings, so a filter can be added without changing every signature and neither `start` and
 /// `end` nor `where_clause` and `params` can be transposed at a call site.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogQuery {
     /// The data family to read.
     pub data_type: NautilusDataType,
@@ -202,7 +202,7 @@ impl CatalogQuery {
 /// Filters selecting catalog record rows.
 ///
 /// Records are keyed by a single identifier because a record family stores one identifier column.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogRecordQuery {
     /// The record family to read.
     pub record_type: NautilusRecordType,
@@ -273,7 +273,7 @@ impl CatalogRecordQuery {
 }
 
 /// Filters selecting catalog instrument definitions.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CatalogInstrumentQuery {
     /// Instrument ids to match, or every instrument when `None`.
     pub instrument_ids: Option<Vec<String>>,

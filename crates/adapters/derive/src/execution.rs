@@ -2808,7 +2808,7 @@ impl Drop for DeriveExecutionClient {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct ReconciliationSnapshotRequest {
     sender: Arc<dyn TimeEventSender>,
     slot: Arc<ReconciliationSnapshotSlot>,
@@ -3023,7 +3023,7 @@ async fn run_reconnect_recovery(
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct DeriveReconciliationContext {
     http_client: DeriveHttpClient,
     emitter: ExecutionEventEmitter,

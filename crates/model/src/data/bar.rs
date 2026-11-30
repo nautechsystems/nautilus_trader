@@ -478,7 +478,7 @@ fn step_to_i64(step: NonZeroUsize) -> i64 {
 /// method/rule and price type.
 #[repr(C)]
 #[derive(
-    Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize, Builder,
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Builder,
 )]
 #[builder(build_fn(validate = "Self::validate"))]
 #[serde(try_from = "BarSpecificationFields")]
@@ -921,7 +921,7 @@ impl BarType {
     }
 }
 
-#[derive(thiserror::Error, Debug)]
+#[derive(Debug, thiserror::Error)]
 #[error("Error parsing `BarType` from '{input}', invalid token: '{token}' at position {position}")]
 pub struct BarTypeParseError {
     input: String,
@@ -1110,7 +1110,7 @@ impl<'de> Deserialize<'de> for BarType {
 
 /// Represents an aggregated bar.
 #[repr(C)]
-#[derive(Clone, Copy, Hash, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", try_from = "BarFields")]
 #[cfg_attr(
     feature = "python",

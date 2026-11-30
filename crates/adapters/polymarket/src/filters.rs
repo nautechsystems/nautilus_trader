@@ -161,7 +161,7 @@ impl InstrumentFilter for EventSlugFilter {
 }
 
 /// Filter that provides Gamma API query parameters for bulk filtered fetching.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct GammaQueryFilter {
     params: GetGammaMarketsParams,
 }
@@ -186,7 +186,7 @@ impl InstrumentFilter for GammaQueryFilter {
 /// [`PolymarketGammaHttpClient::request_instruments_by_event_query`](
 /// crate::http::gamma::PolymarketGammaHttpClient::request_instruments_by_event_query)
 /// for supported order fields. [`EventSlugFilter`] returns all markets from the event.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct EventQueryFilter {
     queries: Vec<(String, GetGammaMarketsParams)>,
 }
@@ -320,7 +320,7 @@ impl InstrumentFilter for PredicateFilter {
 }
 
 /// Filter that queries the Gamma events endpoint with full params.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct EventParamsFilter {
     params: GetGammaEventsParams,
 }
@@ -339,7 +339,7 @@ impl InstrumentFilter for EventParamsFilter {
 }
 
 /// Filter that uses the Gamma public search endpoint.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct SearchFilter {
     params: GetSearchParams,
 }
@@ -368,7 +368,7 @@ impl InstrumentFilter for SearchFilter {
 }
 
 /// Filter that queries markets by tag ID.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct TagFilter {
     inner: GammaQueryFilter,
 }

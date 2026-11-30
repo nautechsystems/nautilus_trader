@@ -34,7 +34,7 @@ use crate::{
 /// Wraps a [`CoinbaseHttpClient`] and provides methods for loading instruments
 /// from the REST API or from pre-fetched JSON responses. Parsed instruments are
 /// cached in the HTTP client's shared `AtomicMap`.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct CoinbaseInstrumentProvider {
     client: CoinbaseHttpClient,
 }

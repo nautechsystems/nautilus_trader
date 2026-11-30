@@ -2230,7 +2230,7 @@ impl RecoveryOrderTerms {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct FillNotice {
     instrument: Option<InstrumentId>,
     ts_event: UnixNanos,
@@ -2245,7 +2245,7 @@ struct OrderNotice {
     terms: Vec<PendingOrderTerms>,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Clone, Copy, Debug, Default)]
 struct PartialOrderNotice {
     updated: Option<UnixNanos>,
     unversioned: bool,
@@ -2386,7 +2386,7 @@ pub(super) struct Settlement {
     pub(super) net: Option<Decimal>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct PrivateOrder {
     pub(super) order: OrderAny,
     accounted: HashSet<TradeId>,

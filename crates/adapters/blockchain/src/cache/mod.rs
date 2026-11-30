@@ -50,7 +50,7 @@ pub mod database;
 pub mod rows;
 pub mod types;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PoolEventSyncState {
     pub version: u32,
     pub last_full_sync_block: Option<u64>,

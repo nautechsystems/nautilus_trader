@@ -413,7 +413,7 @@ impl PendingModifyValues {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum IbOrderSelector {
     OrderId(i32),
     PermId(i64),

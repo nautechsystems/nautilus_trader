@@ -142,14 +142,14 @@ pub(crate) fn staged_metadata_array<'a>(values: impl IntoIterator<Item = &'a str
     Arc::new(values.into_iter().collect::<DictionaryArray<Int32Type>>())
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct StagedArrowMetadataRow {
     metadata_id: String,
     metadata_json: String,
 }
 
 /// An open file and the catalog type it stages; each instrument class stages its own file.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FileWriterPath {
     path: PathBuf,
     data_type: CatalogDataType,
@@ -490,7 +490,7 @@ impl<W: Write> Write for CountingWriter<W> {
 /// identifiers. A rotation compares a row with the open file alone, so a late row at or before a
 /// sealed file's last `ts_init` lands in a later file, which can then overlap the sealed file's
 /// range and fail promotion.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum RotationConfig {
     /// Rotate based on file size, before the next row with a later `ts_init`.
     Size {

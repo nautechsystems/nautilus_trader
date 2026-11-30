@@ -43,7 +43,7 @@ use crate::{
 ///
 /// A conflict identifies the requested access, not the holder or its call stack.
 /// Callback reentry can cause a conflict, but is not the only possible cause.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum ComponentAccessError {
     /// Registration has not supplied the requested resource.
     #[error("Cannot access {resource} during {operation}: the actor is not registered")]

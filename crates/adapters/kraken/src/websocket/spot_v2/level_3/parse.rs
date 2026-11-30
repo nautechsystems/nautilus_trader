@@ -43,7 +43,7 @@ fn datetime_to_nanos(value: Timestamp, field: &str) -> anyhow::Result<UnixNanos>
 }
 
 /// Cached state for an open L3 order, used to detect price changes on modify events.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct CachedL3Order {
     /// Last known limit price.
     pub price: Decimal,

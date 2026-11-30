@@ -30,7 +30,7 @@ use super::submission::SubmissionRecoveryPolicy;
     clippy::struct_excessive_bools,
     reason = "config flags mirror the live execution engine configuration surface"
 )]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct ExecutionManagerConfig {
     /// The trader ID for generated orders.
     pub trader_id: TraderId,

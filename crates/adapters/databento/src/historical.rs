@@ -75,7 +75,7 @@ pub struct RangeQueryParams {
 }
 
 /// Result containing dataset date range information.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct DatasetRange {
     pub start: String,
     pub end: String,

@@ -35,7 +35,7 @@ use crate::{
 /// URL fields (`base_url`, `ws_url`, `grpc_url`, `grpc_urls`) default to mainnet in the
 /// builder. Use [`DydxAdapterConfig::for_network`] to build a config whose URLs and chain
 /// ID match the target network, or override each URL explicitly.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(deny_unknown_fields)]
 pub struct DydxAdapterConfig {
     /// Network environment (mainnet or testnet).
@@ -260,7 +260,7 @@ impl Default for DydxAdapterConfig {
 }
 
 /// Configuration for the dYdX data client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -339,7 +339,7 @@ impl Default for DydxDataClientConfig {
 }
 
 /// Configuration for the dYdX execution client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",

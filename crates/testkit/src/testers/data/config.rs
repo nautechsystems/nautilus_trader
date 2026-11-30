@@ -29,7 +29,7 @@ use nautilus_model::{
 use serde::{Deserialize, Serialize};
 
 /// Configuration for the data tester actor.
-#[derive(Debug, Clone, Deserialize, Serialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[builder(finish_fn(name = build_inner, vis = ""))]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(

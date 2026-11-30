@@ -34,7 +34,7 @@ pub(crate) use self::{
 };
 
 /// The type produced by a compiled expression: numeric, boolean, or empty.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ValueType {
     Number,
     Bool,

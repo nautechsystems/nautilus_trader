@@ -22,7 +22,7 @@ use rust_decimal::Decimal;
 use crate::enums::{BetSide, OrderSide};
 
 /// A bet in a betting market.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
@@ -314,7 +314,7 @@ impl Display for Bet {
 }
 
 /// A position comprising one or more bets.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)

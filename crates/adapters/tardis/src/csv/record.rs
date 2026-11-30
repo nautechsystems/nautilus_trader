@@ -22,7 +22,7 @@ use crate::common::{
 };
 
 /// Represents a Tardis format order book update record.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct TardisBookUpdateRecord {
     /// The exchange ID.
     pub exchange: TardisExchange,
@@ -44,7 +44,7 @@ pub(super) struct TardisBookUpdateRecord {
 }
 
 /// Represents a Tardis format order book 5 level snapshot record.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct TardisOrderBookSnapshot5Record {
     /// The exchange ID.
     pub exchange: TardisExchange,
@@ -118,7 +118,7 @@ pub(super) struct TardisOrderBookSnapshot5Record {
 }
 
 /// Represents a Tardis format order book 25 level snapshot record.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct TardisOrderBookSnapshot25Record {
     /// The exchange ID.
     pub exchange: TardisExchange,
@@ -402,7 +402,7 @@ impl TardisOrderBookSnapshot25Record {
 }
 
 /// Represents a Tardis format quote record.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct TardisQuoteRecord {
     /// The exchande ID.
     pub exchange: TardisExchange,
@@ -424,7 +424,7 @@ pub(super) struct TardisQuoteRecord {
 }
 
 /// Represents a Tardis format trade record.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct TardisTradeRecord {
     /// The exchande ID.
     pub exchange: TardisExchange,
@@ -448,7 +448,7 @@ pub(super) struct TardisTradeRecord {
 }
 
 /// Represents a Tardis format derivative ticker record.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct TardisDerivativeTickerRecord {
     /// The exchange ID.
     pub exchange: TardisExchange,
@@ -476,7 +476,7 @@ pub(super) struct TardisDerivativeTickerRecord {
 }
 
 /// Represents a Tardis format options chain record.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct TardisOptionsChainRecord {
     /// The exchange ID.
     pub exchange: TardisExchange,

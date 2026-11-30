@@ -9140,13 +9140,13 @@ impl TouchObservation {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ModifyOutcome {
     Applied,
     Rejected,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OrderMatchMode {
     All,
     StopTriggers(TriggerType),
@@ -9209,7 +9209,7 @@ fn write_filled_qty(order: &mut OrderAny, filled_qty: Quantity) {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct BarTickSizes {
     open: Quantity,
     high: Quantity,

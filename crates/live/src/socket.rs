@@ -87,7 +87,7 @@ impl Debug for SocketReconnectHandle {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct SocketEndpoint {
     client_id: ClientId,
     endpoint: Ustr,

@@ -39,7 +39,7 @@ use thiserror::Error;
 pub const DEFAULT_SKIP_WINDOW: u32 = 16;
 
 /// Errors raised by [`NonceManager`].
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Error)]
 pub enum NonceError {
     /// `next_nonce` was called before [`NonceManager::refresh`] seeded the
     /// `(account_index, api_key_index)` pair.

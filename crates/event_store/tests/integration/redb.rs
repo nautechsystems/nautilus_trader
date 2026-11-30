@@ -1317,7 +1317,7 @@ fn build_payload_entry(seq: u64, ts_init: u64, payload: &[u8]) -> EventStoreEntr
     )
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 enum GeneratedReplayAction {
     Account { balance: u32 },
     Order { stage: u8 },

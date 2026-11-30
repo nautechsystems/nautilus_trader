@@ -43,7 +43,7 @@ impl ClientConfig for DeribitDataClientConfig {
 }
 
 /// Factory for creating Deribit data clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.deribit", from_py_object)
@@ -107,7 +107,7 @@ impl ClientConfig for DeribitExecutionClientConfig {
 }
 
 /// Factory for creating Deribit execution clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.deribit", from_py_object)

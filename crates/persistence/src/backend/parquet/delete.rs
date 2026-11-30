@@ -48,7 +48,7 @@ use crate::{
 };
 
 /// Kind of deletion operation to execute.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeleteOperationKind {
     /// Remove the files entirely.
     Remove,
@@ -59,7 +59,7 @@ pub enum DeleteOperationKind {
 }
 
 /// Information about a deletion operation to be executed.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct DeleteOperation {
     /// Kind of deletion operation.
     pub kind: DeleteOperationKind,

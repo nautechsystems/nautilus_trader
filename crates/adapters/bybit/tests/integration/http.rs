@@ -404,7 +404,7 @@ async fn handle_attribution_fee_rates(
     Json(response).into_response()
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum RequiredInstrumentCachePath {
     Trades,
     FundingRates,

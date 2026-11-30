@@ -107,7 +107,7 @@ pub trait ParquetCatalogSource: Sync {
 }
 
 /// Migration counters for one current target type.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct CatalogMigrationTypeReport {
     pub planned_files: usize,
     pub migrated_files: usize,
@@ -118,7 +118,7 @@ pub struct CatalogMigrationTypeReport {
 }
 
 /// Structured result shared by Parquet and Delta migration entry points.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct CatalogMigrationReport {
     pub dry_run: bool,
     pub total_leaf_files: usize,
@@ -256,28 +256,28 @@ pub struct PlannedMigrationFile {
 }
 
 /// One source path excluded from migration.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct UnmigratedFile {
     pub path: String,
     pub reason: String,
 }
 
 /// One schema and example source path in a target-table conflict.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaConflictExample {
     pub fingerprint: SchemaFingerprint,
     pub path: String,
 }
 
 /// Incompatible final schemas targeting one output table.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaConflict {
     pub target_table: String,
     pub examples: Vec<SchemaConflictExample>,
 }
 
 /// One source file whose schema needs an unregistered transcoder.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnresolvedSchema {
     pub path: String,
     pub message: String,
@@ -341,7 +341,7 @@ impl CatalogMigrationPlan {
 }
 
 /// How a migrated identifier was resolved.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum IdentifierSource {
     Metadata,
     Row,

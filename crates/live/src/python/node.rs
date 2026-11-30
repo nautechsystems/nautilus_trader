@@ -2984,7 +2984,7 @@ primary = KeyboardInterrupt("run failed")
 
     static TEST_MSGBUS_FACTORY_CALLS: AtomicUsize = AtomicUsize::new(0);
 
-    #[derive(Debug, Clone)]
+    #[derive(Clone, Debug)]
     #[pyo3::pyclass(name = "TestMessageBusFactory", from_py_object)]
     struct TestMessageBusFactory;
 
@@ -3150,7 +3150,7 @@ primary = KeyboardInterrupt("run failed")
 
     static TEST_CACHE_DATABASE_FACTORY_CALLS: AtomicUsize = AtomicUsize::new(0);
 
-    #[derive(Debug, Clone)]
+    #[derive(Clone, Debug)]
     #[pyo3::pyclass(name = "TestCacheDatabaseFactory", from_py_object)]
     struct TestCacheDatabaseFactory {
         database: Arc<parking_lot::Mutex<Option<TestCacheDatabase>>>,

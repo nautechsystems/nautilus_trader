@@ -62,7 +62,7 @@ use crate::spot::sbe::{
 };
 
 /// SBE message header.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct MessageHeader {
     block_length: u16,
     template_id: u16,

@@ -4006,7 +4006,7 @@ impl object_store::ObjectStore for FailingStore {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 enum StoreFailure {
     DeleteAfter(Arc<AtomicUsize>),
     VersionedDeleteAfter(Arc<AtomicUsize>),

@@ -46,7 +46,7 @@ use crate::{
 /// Contains venue-specific types for both market data and user data stream
 /// events. The data and execution client layers convert these to Nautilus
 /// domain types using parse functions with instrument context.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum BinanceFuturesWsStreamsMessage {
     /// Aggregate trade stream.
     AggTrade(BinanceFuturesAggTradeMsg),
@@ -94,7 +94,7 @@ pub enum BinanceFuturesWsStreamsMessage {
 }
 
 /// Error message from Binance Futures WebSocket.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct BinanceFuturesWsErrorMsg {
     /// Error code from Binance.
     pub code: i64,
@@ -159,7 +159,7 @@ pub enum ExecHandlerCommand {
 }
 
 /// Aggregate trade stream message.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceFuturesAggTradeMsg {
     /// Event type.
     #[serde(rename = "e")]
@@ -194,7 +194,7 @@ pub struct BinanceFuturesAggTradeMsg {
 }
 
 /// Trade stream message.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceFuturesTradeMsg {
     /// Event type.
     #[serde(rename = "e")]
@@ -226,7 +226,7 @@ pub struct BinanceFuturesTradeMsg {
 }
 
 /// Order book depth update stream message.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceFuturesDepthUpdateMsg {
     /// Event type.
     #[serde(rename = "e")]
@@ -258,7 +258,7 @@ pub struct BinanceFuturesDepthUpdateMsg {
 }
 
 /// Mark price stream message.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceFuturesMarkPriceMsg {
     /// Event type.
     #[serde(rename = "e")]
@@ -290,7 +290,7 @@ pub struct BinanceFuturesMarkPriceMsg {
 }
 
 /// Book ticker stream message.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceFuturesBookTickerMsg {
     /// Event type.
     #[serde(rename = "e")]
@@ -322,7 +322,7 @@ pub struct BinanceFuturesBookTickerMsg {
 }
 
 /// Kline/candlestick stream message.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceFuturesKlineMsg {
     /// Event type.
     #[serde(rename = "e")]
@@ -339,7 +339,7 @@ pub struct BinanceFuturesKlineMsg {
 }
 
 /// Kline data within kline message.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceFuturesKlineData {
     /// Kline start time.
     #[serde(rename = "t")]
@@ -392,7 +392,7 @@ pub struct BinanceFuturesKlineData {
 }
 
 /// Liquidation order stream message.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceFuturesLiquidationMsg {
     /// Event type.
     #[serde(rename = "e")]
@@ -406,7 +406,7 @@ pub struct BinanceFuturesLiquidationMsg {
 }
 
 /// Liquidation order details.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceFuturesLiquidationOrder {
     /// Symbol.
     #[serde(rename = "s")]
@@ -444,7 +444,7 @@ pub struct BinanceFuturesLiquidationOrder {
 }
 
 /// 24hr ticker stream message.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceFuturesTickerMsg {
     /// Event type.
     #[serde(rename = "e")]
@@ -503,7 +503,7 @@ pub struct BinanceFuturesTickerMsg {
 }
 
 /// WebSocket subscription request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct BinanceFuturesWsSubscribeRequest {
     /// Request method.
     pub method: BinanceWsMethod,
@@ -514,7 +514,7 @@ pub struct BinanceFuturesWsSubscribeRequest {
 }
 
 /// WebSocket subscription response.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceFuturesWsSubscribeResponse {
     /// Response result (null on success).
     pub result: Option<serde_json::Value>,
@@ -523,7 +523,7 @@ pub struct BinanceFuturesWsSubscribeResponse {
 }
 
 /// WebSocket error response.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceFuturesWsErrorResponse {
     /// Error code.
     pub code: i64,
@@ -534,7 +534,7 @@ pub struct BinanceFuturesWsErrorResponse {
 }
 
 /// Account update event from user data stream.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceFuturesAccountUpdateMsg {
     /// Event type.
     #[serde(rename = "e")]
@@ -551,7 +551,7 @@ pub struct BinanceFuturesAccountUpdateMsg {
 }
 
 /// Account update data payload.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct AccountUpdateData {
     /// Reason for account update.
     #[serde(rename = "m")]
@@ -568,7 +568,7 @@ pub struct AccountUpdateData {
 }
 
 /// Account update reason type.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum AccountUpdateReason {
     Deposit,
@@ -594,7 +594,7 @@ pub enum AccountUpdateReason {
 }
 
 /// Balance update within account update.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BalanceUpdate {
     /// Asset name.
     #[serde(rename = "a")]
@@ -615,7 +615,7 @@ pub struct BalanceUpdate {
 }
 
 /// Position update within account update.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct PositionUpdate {
     /// Symbol.
     #[serde(rename = "s")]
@@ -647,7 +647,7 @@ pub struct PositionUpdate {
 }
 
 /// Order/trade update event from user data stream.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceFuturesOrderUpdateMsg {
     /// Event type.
     #[serde(rename = "e")]
@@ -664,7 +664,7 @@ pub struct BinanceFuturesOrderUpdateMsg {
 }
 
 /// Order update data payload.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct OrderUpdateData {
     /// Symbol.
     #[serde(rename = "s")]
@@ -807,7 +807,7 @@ impl OrderUpdateData {
 /// subset containing only the fields needed to recognize a fill. Clients that
 /// prioritize latency can opt to act on `TRADE_LITE` and dedup the matching
 /// fill portion of the full `ORDER_TRADE_UPDATE` event.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceFuturesTradeLiteMsg {
     /// Event type.
     #[serde(rename = "e")]
@@ -851,7 +851,7 @@ pub struct BinanceFuturesTradeLiteMsg {
 }
 
 /// Execution type for order updates.
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BinanceExecutionType {
     /// New order accepted.
@@ -872,7 +872,7 @@ pub enum BinanceExecutionType {
 }
 
 /// Margin call event from user data stream.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceFuturesMarginCallMsg {
     /// Event type.
     #[serde(rename = "e")]
@@ -889,7 +889,7 @@ pub struct BinanceFuturesMarginCallMsg {
 }
 
 /// Position at risk in margin call.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct MarginCallPosition {
     /// Symbol.
     #[serde(rename = "s")]
@@ -918,7 +918,7 @@ pub struct MarginCallPosition {
 }
 
 /// Account configuration update event.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceFuturesAccountConfigMsg {
     /// Event type.
     #[serde(rename = "e")]
@@ -938,7 +938,7 @@ pub struct BinanceFuturesAccountConfigMsg {
 }
 
 /// Leverage configuration change.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct LeverageConfig {
     /// Symbol.
     #[serde(rename = "s")]
@@ -949,7 +949,7 @@ pub struct LeverageConfig {
 }
 
 /// Asset index configuration (multi-assets mode).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct AssetIndexConfig {
     /// Symbol.
     #[serde(rename = "s")]
@@ -965,7 +965,7 @@ pub struct AssetIndexConfig {
 /// # References
 ///
 /// - <https://developers.binance.com/docs/derivatives/usds-margined-futures/user-data-streams/Event-Algo-Order-Update>
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceFuturesAlgoUpdateMsg {
     /// Event type ("ALGO_UPDATE").
     #[serde(rename = "e")]
@@ -982,7 +982,7 @@ pub struct BinanceFuturesAlgoUpdateMsg {
 }
 
 /// Algo order update data payload.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct AlgoOrderUpdateData {
     /// Client algo order ID.
     #[serde(rename = "caid")]
@@ -1062,7 +1062,7 @@ pub struct AlgoOrderUpdateData {
 }
 
 /// Listen key expired event.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceFuturesListenKeyExpiredMsg {
     /// Event type.
     #[serde(rename = "e")]

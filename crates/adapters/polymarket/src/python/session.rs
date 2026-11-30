@@ -31,7 +31,7 @@ use crate::session::{
     from_py_object
 )]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PyPolymarketSessionKeyClientConfig {
     inner: PolymarketSessionKeyClientConfig,
 }
@@ -103,7 +103,7 @@ impl PyPolymarketSessionKeyClientConfig {
     frozen
 )]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PyPolymarketSessionKey {
     inner: PolymarketSessionKey,
 }

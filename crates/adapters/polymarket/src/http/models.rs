@@ -78,7 +78,7 @@ macro_rules! impl_gamma_response_serde {
 /// `expiration` is part of the wire body but NOT part of the EIP-712 signed
 /// struct in V2 (the protocol enforces it server-side). `"0"` means no
 /// expiration. All other fields appear inside the signed struct.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PolymarketOrder {
     pub salt: u64,
@@ -192,7 +192,7 @@ pub struct PolymarketTradeReport {
 /// A market response from the Gamma API `GET /markets`.
 ///
 /// References: <https://docs.polymarket.com/developers/gamma-markets-api/get-markets>
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(remote = "Self", rename_all = "camelCase")]
 pub struct GammaMarket {
     /// Original Gamma response as a JSON string, before normalization or enrichment.
@@ -406,7 +406,7 @@ pub struct GammaMarket {
 
 impl_gamma_response_serde!(GammaMarket);
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FeeSchedule {
     #[serde(
@@ -439,7 +439,7 @@ impl FeeSchedule {
 }
 
 /// Crypto market resolution configuration returned by Gamma.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CryptoMarketConfig {
     pub id: String,
@@ -466,7 +466,7 @@ where
 /// Events are parent containers grouping related markets (e.g., an election
 /// event contains multiple outcome markets). Each event's `markets` array
 /// contains full [`GammaMarket`] objects.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(remote = "Self", rename_all = "camelCase")]
 pub struct GammaEvent {
     /// Original Gamma response as a JSON string, before normalization or enrichment.
@@ -534,7 +534,7 @@ pub struct GammaEvent {
 impl_gamma_response_serde!(GammaEvent);
 
 /// A tag from the Gamma API `GET /tags`.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GammaTag {
     /// Tag identifier.
     pub id: String,
@@ -545,7 +545,7 @@ pub struct GammaTag {
 }
 
 /// Response from the Gamma API `GET /public-search`.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SearchResponse {
     /// Matching markets.
     #[serde(default)]
@@ -592,7 +592,7 @@ pub struct ClobBookResponse {
 }
 
 /// A single outcome token in a CLOB market response.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClobMarketToken {
     pub token_id: String,
     pub outcome: String,
@@ -606,7 +606,7 @@ pub struct ClobMarketToken {
 }
 
 /// A daily reward rate in a CLOB market response.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClobMarketRewardRate {
     pub asset_address: String,
     #[serde(
@@ -617,7 +617,7 @@ pub struct ClobMarketRewardRate {
 }
 
 /// Reward configuration in a CLOB market response.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClobMarketRewards {
     pub rates: Option<Vec<ClobMarketRewardRate>>,
     #[serde(
@@ -635,7 +635,7 @@ pub struct ClobMarketRewards {
 }
 
 /// Response from CLOB `GET /markets/{condition_id}`.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClobMarketResponse {
     pub enable_order_book: Option<bool>,
     pub active: Option<bool>,

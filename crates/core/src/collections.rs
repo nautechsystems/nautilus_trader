@@ -1130,7 +1130,7 @@ mod tests {
 
         const MAX_REFERENCE_OPERATIONS: usize = if cfg!(miri) { 32 } else { 200 };
 
-        #[derive(Debug, Clone)]
+        #[derive(Clone, Debug)]
         enum SetOp {
             Insert(u16),
             Remove(u16),
@@ -1293,7 +1293,7 @@ mod tests {
             }
         }
 
-        #[derive(Debug, Clone)]
+        #[derive(Clone, Debug)]
         enum MapOp {
             Insert(u16, u32),
             Remove(u16),

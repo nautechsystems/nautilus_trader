@@ -240,7 +240,7 @@ const DEFAULT_FUNDING_RATES_LIMIT: usize = 7 * 24;
 ///
 /// This client handles HTTP infrastructure, request signing, and raw API calls
 /// that closely match Hyperliquid endpoint specifications.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.hyperliquid", from_py_object)
@@ -985,7 +985,7 @@ impl HyperliquidRawHttpClient {
 /// This domain client wraps [`HyperliquidRawHttpClient`] and provides methods that work
 /// with Nautilus domain types. It maintains an instrument cache and handles conversions
 /// between Hyperliquid API responses and Nautilus domain models.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.hyperliquid", from_py_object)
@@ -5154,7 +5154,7 @@ mod tests {
         assert_eq!(count.load(Ordering::Relaxed), 1);
     }
 
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum RetryFailure {
         Transport,
         Timeout,

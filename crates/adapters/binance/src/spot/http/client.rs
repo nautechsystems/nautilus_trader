@@ -370,7 +370,7 @@ type SpotKlineJson = (
 ///
 /// Methods are named to match Binance API endpoints and return
 /// venue-specific types (decoded from SBE).
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct BinanceRawSpotHttpClient {
     retry_manager: Arc<RetryManager<BinanceSpotHttpError>>,
     client: HttpClient,

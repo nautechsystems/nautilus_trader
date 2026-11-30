@@ -92,7 +92,7 @@ use crate::{
 /// Represents commands with simulated network latency in a min-heap priority queue.
 /// The commands are ordered by timestamp for FIFO processing, with the
 /// earliest timestamp having the highest priority in the queue.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 struct InflightCommand {
     timestamp: UnixNanos,
     counter: u32,

@@ -38,7 +38,7 @@ use crate::common::{
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/market/instrument>
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 #[builder(default)]
 #[builder(setter(into))]
@@ -65,7 +65,7 @@ pub struct BybitInstrumentsInfoParams {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/market/tickers>
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 #[builder(default)]
 #[builder(setter(into))]
@@ -86,7 +86,7 @@ pub struct BybitTickersParams {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/market/kline>
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 #[builder(setter(into, strip_option), default)]
 pub struct BybitKlinesParams {
@@ -118,7 +118,7 @@ impl Default for BybitKlinesParams {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/market/recent-trade>
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 #[builder(setter(into, strip_option), default)]
 pub struct BybitTradesParams {
@@ -148,7 +148,7 @@ impl Default for BybitTradesParams {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/market/history-fund-rate>
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 #[builder(setter(into, strip_option), default)]
 pub struct BybitFundingParams {
@@ -178,7 +178,7 @@ impl Default for BybitFundingParams {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/market/orderbook>
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option), default)]
 pub struct BybitOrderbookParams {
     pub category: BybitProductType,
@@ -201,7 +201,7 @@ impl Default for BybitOrderbookParams {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/asset/coin-info>
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 #[builder(default)]
 #[builder(setter(into))]
@@ -215,7 +215,7 @@ pub struct BybitCoinInfoParams {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/account/fee-rate>
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 #[builder(default)]
 #[builder(setter(into))]
@@ -233,7 +233,7 @@ pub struct BybitFeeRateParams {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/account/wallet-balance>
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitWalletBalanceParams {
     pub account_type: BybitAccountType,
@@ -246,7 +246,7 @@ pub struct BybitWalletBalanceParams {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/position>
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 #[builder(default)]
 #[builder(setter(into))]
@@ -273,7 +273,7 @@ pub struct BybitPositionListParams {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/account/set-margin-mode>
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitSetMarginModeParams {
     pub set_margin_mode: BybitMarginMode,
@@ -283,7 +283,7 @@ pub struct BybitSetMarginModeParams {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/position/leverage>
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitSetLeverageParams {
     pub category: BybitProductType,
@@ -296,7 +296,7 @@ pub struct BybitSetLeverageParams {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/position/position-mode>
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitSwitchModeParams {
     pub category: BybitProductType,
@@ -315,7 +315,7 @@ pub struct BybitSwitchModeParams {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/position/trading-stop>
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitSetTradingStopParams {
     pub category: BybitProductType,
@@ -354,7 +354,7 @@ pub struct BybitSetTradingStopParams {
 /// # References
 ///
 /// - <https://bybit-exchange.github.io/docs/v5/account/borrow>
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitBorrowParams {
     pub coin: String,
@@ -366,7 +366,7 @@ pub struct BybitBorrowParams {
 /// # References
 ///
 /// - <https://bybit-exchange.github.io/docs/v5/account/no-convert-repay>
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitNoConvertRepayParams {
     pub coin: String,
@@ -380,7 +380,7 @@ pub struct BybitNoConvertRepayParams {
 /// # References
 ///
 /// - <https://bybit-exchange.github.io/docs/v5/account/repay>
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitRepayParams {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -399,7 +399,7 @@ pub struct BybitRepayParams {
 /// # References
 ///
 /// - <https://bybit-exchange.github.io/docs/v5/asset/withdraw>
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitWithdrawParams {
     pub coin: String,
@@ -432,7 +432,7 @@ pub struct BybitWithdrawParams {
 /// # References
 ///
 /// - <https://bybit-exchange.github.io/docs/v5/asset/withdraw/withdraw-record>
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 #[builder(default)]
 pub struct BybitWithdrawalRecordsParams {
@@ -466,7 +466,7 @@ pub struct BybitWithdrawalRecordsParams {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/order/batch-place>
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitBatchPlaceOrderEntry {
     pub symbol: String,
@@ -558,7 +558,7 @@ pub struct BybitBatchPlaceOrderEntry {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/order/batch-place>
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitBatchPlaceOrderParams {
     pub category: BybitProductType,
@@ -575,7 +575,7 @@ pub struct BybitBatchPlaceOrderParams {
 ///
 /// `tp_trigger_price` / `sl_trigger_price` are intentionally absent: the create-order entry does
 /// not carry them (the mainnet WS Trade API does, via separate fields).
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct BybitNativeTpSlParams {
     pub take_profit: Option<String>,
     pub stop_loss: Option<String>,
@@ -614,7 +614,7 @@ impl BybitNativeTpSlParams {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/order/create-order>
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitPlaceOrderParams {
     #[serde(flatten)]
@@ -632,7 +632,7 @@ pub struct BybitPlaceOrderParams {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/order/batch-amend>
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitBatchAmendOrderEntry {
     pub symbol: String,
@@ -686,7 +686,7 @@ pub struct BybitBatchAmendOrderEntry {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/order/batch-amend>
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitBatchAmendOrderParams {
     pub category: BybitProductType,
@@ -697,7 +697,7 @@ pub struct BybitBatchAmendOrderParams {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/order/amend-order>
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitAmendOrderParams {
     #[serde(flatten)]
@@ -709,7 +709,7 @@ pub struct BybitAmendOrderParams {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/order/batch-cancel>
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitBatchCancelOrderEntry {
     pub symbol: String,
@@ -730,7 +730,7 @@ pub struct BybitBatchCancelOrderEntry {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/order/batch-cancel>
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitBatchCancelOrderParams {
     pub category: BybitProductType,
@@ -741,7 +741,7 @@ pub struct BybitBatchCancelOrderParams {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/order/cancel-order>
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitCancelOrderParams {
     #[serde(flatten)]
@@ -753,7 +753,7 @@ pub struct BybitCancelOrderParams {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/order/cancel-all>
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 #[builder(default)]
 #[builder(setter(into))]
@@ -780,7 +780,7 @@ pub struct BybitCancelAllOrdersParams {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/order/open-order>
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 #[builder(default)]
 #[builder(setter(into))]
@@ -819,7 +819,7 @@ pub struct BybitOpenOrdersParams {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/order/order-list>
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 #[builder(default)]
 #[builder(setter(into))]
@@ -868,7 +868,7 @@ pub struct BybitOrderHistoryParams {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/order/execution>
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 #[builder(default)]
 #[builder(setter(into))]
@@ -922,7 +922,7 @@ pub struct BybitTradeHistoryParams {
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/user/modify-sub-apikey>
 /// - <https://bybit-exchange.github.io/docs/v5/user/modify-master-apikey>
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "PascalCase")]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
@@ -974,7 +974,7 @@ pub struct BybitApiKeyPermissionUpdate {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/user/modify-sub-apikey>
-#[derive(Debug, Clone, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 #[builder(setter(into))]
 pub struct BybitUpdateSubApiParams {
@@ -1014,7 +1014,7 @@ impl Zeroize for BybitUpdateSubApiParams {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/user/modify-master-apikey>
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 #[builder(default)]
 #[builder(setter(into))]
@@ -1038,7 +1038,7 @@ pub struct BybitUpdateMasterApiParams {
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/user/page-subuid>
 /// - <https://bybit-exchange.github.io/docs/v5/user/fund-subuid-list>
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 #[builder(default)]
 #[builder(setter(into))]
@@ -1059,7 +1059,7 @@ pub struct BybitSubMembersPageParams {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/user/list-sub-apikeys>
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[serde(rename_all = "camelCase")]
 #[builder(setter(into))]
 pub struct BybitSubApiKeysParams {

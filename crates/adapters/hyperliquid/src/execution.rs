@@ -3369,7 +3369,7 @@ async fn fetch_reconnect_reports(
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RecoveryWindow {
     ts_start: UnixNanos,
     generation: u64,
@@ -3580,7 +3580,7 @@ fn opening_report(report: &OrderStatusReport) -> OrderStatusReport {
     opening
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct StagedBracketChild {
     order: OrderAny,
     request: HyperliquidExchangePlaceOrderRequest,

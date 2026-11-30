@@ -36,7 +36,7 @@ use crate::common::{
 };
 
 /// Wrapper for Kraken API responses.
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Deserialize)]
 pub struct KrakenResponse<T> {
     pub error: Vec<String>,
     pub result: Option<T>,
@@ -53,7 +53,7 @@ pub type BalanceResponse = IndexMap<String, String>;
 /// Distinct from [`BalanceResponse`], which carries only the total wallet amount: this also
 /// reports the portion Kraken holds against resting orders, which maps to the `locked` component
 /// of [`nautilus_model::types::AccountBalance`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BalanceExEntry {
     /// Total balance amount for the asset.
     pub balance: String,
@@ -75,7 +75,7 @@ pub type BalanceExResponse = IndexMap<String, BalanceExEntry>;
 ///
 /// Distinct from [`BalanceResponse`]: wallet balances give currency amounts held; this gives
 /// margin accounting metrics (equity, used margin, free margin) denominated in a single asset.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TradeBalanceResponse {
     pub eb: String, // equivalent balance (all currencies combined)
     pub tb: String, // trade balance (equity currency collateral)
@@ -91,7 +91,7 @@ pub struct TradeBalanceResponse {
 }
 
 /// A single open spot margin position from `POST /0/private/OpenPositions`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SpotOpenPosition {
     pub ordertxid: String,
     pub pair: String,
@@ -124,7 +124,7 @@ pub struct SpotOpenPosition {
 ///
 /// Kraken returns `[]` (empty array) when there are no open positions, and a JSON object
 /// (map) when positions exist. The custom deserializer handles both forms.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct SpotOpenPositionsResponse(IndexMap<String, SpotOpenPosition>);
 
 impl std::ops::Deref for SpotOpenPositionsResponse {
@@ -164,7 +164,7 @@ impl<'de> Deserialize<'de> for SpotOpenPositionsResponse {
 
 // Asset Pairs (Instruments) Models
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AssetPairInfo {
     pub altname: Ustr,
     pub wsname: Option<Ustr>,
@@ -199,7 +199,7 @@ pub struct AssetPairInfo {
 
 pub type AssetPairsResponse = IndexMap<String, AssetPairInfo>;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[allow(
     dead_code,
     reason = "TradeVolume response retained for account fee-rate follow-up"
@@ -209,7 +209,7 @@ pub(crate) struct SpotTradeVolumeFee {
     pub fee: Decimal,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[allow(
     dead_code,
     reason = "TradeVolume response retained for account fee-rate follow-up"
@@ -222,7 +222,7 @@ pub(crate) struct SpotTradeVolumeResponse {
 
 // Ticker Models
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TickerInfo {
     #[serde(rename = "a")]
     pub ask: Vec<String>,
@@ -248,7 +248,7 @@ pub type TickerResponse = IndexMap<String, TickerInfo>;
 
 // OHLC (Candlestick) Models
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OhlcData {
     pub time: i64,
     pub open: String,
@@ -260,7 +260,7 @@ pub struct OhlcData {
     pub count: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OhlcResponse {
     pub last: i64,
     #[serde(flatten)]
@@ -269,7 +269,7 @@ pub struct OhlcResponse {
 
 // Trades Models
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TradeData {
     pub price: String,
     pub volume: String,
@@ -281,7 +281,7 @@ pub struct TradeData {
     pub trade_id: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TradesResponse {
     pub last: String,
     #[serde(flatten)]
@@ -290,14 +290,14 @@ pub struct TradesResponse {
 
 // Order Book Models
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OrderBookLevel {
     pub price: String,
     pub volume: String,
     pub timestamp: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OrderBookData {
     pub asks: Vec<Vec<serde_json::Value>>,
     pub bids: Vec<Vec<serde_json::Value>>,
@@ -307,7 +307,7 @@ pub type OrderBookResponse = IndexMap<String, OrderBookData>;
 
 // System Status Models
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SystemStatus {
     pub status: KrakenSystemStatus,
     pub timestamp: String,
@@ -315,7 +315,7 @@ pub struct SystemStatus {
 
 // Server Time Models
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerTime {
     pub unixtime: i64,
     pub rfc1123: String,
@@ -323,7 +323,7 @@ pub struct ServerTime {
 
 // WebSocket Token Models
 
-#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Debug, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct WebSocketToken {
     pub token: SecretString,
     pub expires: i32,
@@ -340,7 +340,7 @@ impl WebSocketToken {
 // Spot Private Trading Models
 
 /// Order description from QueryOrders response (full details, required fields).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OrderDescription {
     pub pair: String,
     #[serde(rename = "type")]
@@ -354,7 +354,7 @@ pub struct OrderDescription {
 }
 
 /// Order description from AddOrder response (simpler, with optional fields).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AddOrderDescription {
     #[serde(default)]
     pub order: Option<String>,
@@ -362,7 +362,7 @@ pub struct AddOrderDescription {
     pub close: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SpotOrder {
     pub refid: Option<String>,
     pub userref: Option<i64>,
@@ -398,17 +398,17 @@ pub struct SpotOrder {
     pub avg_price: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SpotOpenOrdersResult {
     pub open: IndexMap<String, SpotOrder>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SpotClosedOrdersResult {
     pub closed: IndexMap<String, SpotOrder>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SpotTrade {
     pub ordertxid: String,
     pub postxid: String,
@@ -448,7 +448,7 @@ pub struct SpotTrade {
     pub net: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SpotTradesHistoryResult {
     pub trades: IndexMap<String, SpotTrade>,
     pub count: i32,
@@ -456,7 +456,7 @@ pub struct SpotTradesHistoryResult {
 
 // Spot Order Execution Models
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SpotAddOrderResponse {
     pub descr: Option<AddOrderDescription>,
     #[serde(default)]
@@ -465,7 +465,7 @@ pub struct SpotAddOrderResponse {
     pub cl_ord_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SpotBatchOrderResponse {
     #[serde(default)]
     pub descr: Option<AddOrderDescription>,
@@ -475,25 +475,25 @@ pub struct SpotBatchOrderResponse {
     pub txid: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SpotAddOrderBatchResponse {
     #[serde(default)]
     pub orders: Vec<SpotBatchOrderResponse>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SpotCancelOrderResponse {
     pub count: i32,
     #[serde(default)]
     pub pending: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SpotCancelOrderBatchResponse {
     pub count: i32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SpotEditOrderResponse {
     pub descr: Option<AddOrderDescription>,
     pub txid: Option<String>,
@@ -510,7 +510,7 @@ pub struct SpotEditOrderResponse {
 }
 
 /// Response from `POST /0/private/AmendOrder`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SpotAmendOrderResponse {
     /// The amend transaction ID.
     pub amend_id: String,

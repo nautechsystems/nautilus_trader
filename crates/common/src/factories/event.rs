@@ -33,7 +33,7 @@ use nautilus_model::{
 /// This struct holds the identity information needed to construct events and provides
 /// methods to generate all order event types. It is `Clone` and `Send`, allowing it
 /// to be used in async contexts.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct OrderEventFactory {
     trader_id: TraderId,
     account_id: AccountId,

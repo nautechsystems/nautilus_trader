@@ -21,7 +21,7 @@ use nautilus_model::{
 };
 
 /// Represents a burn event that occurs when liquidity is removed from a position in a liquidity pool.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct BurnEvent {
     /// The decentralized exchange where the event happened.
     pub dex: SharedDex,

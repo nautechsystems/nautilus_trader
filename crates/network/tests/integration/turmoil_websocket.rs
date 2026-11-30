@@ -3245,7 +3245,7 @@ fn run_websocket_alternating_text_binary_preserves_message_order(
         .unwrap_or_else(|e| panic!("{label} seed {seed:#018x} simulation failed: {e:?}"));
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ApplicationMessage {
     Text(String),
     Binary(Vec<u8>),

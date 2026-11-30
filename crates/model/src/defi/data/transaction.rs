@@ -19,7 +19,7 @@ use serde::{Deserialize, Deserializer};
 use crate::defi::{chain::Chain, hex::deserialize_hex_number};
 
 /// Represents a transaction on an EVM based blockchain.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(
     feature = "python",

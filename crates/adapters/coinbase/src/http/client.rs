@@ -783,7 +783,7 @@ impl CoinbaseRawHttpClient {
 /// Wraps [`CoinbaseRawHttpClient`] in an `Arc` and adds instrument caching
 /// and Nautilus type conversions. This is the primary HTTP interface for the
 /// data and execution clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.coinbase", from_py_object)

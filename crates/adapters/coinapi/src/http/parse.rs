@@ -48,14 +48,14 @@ use crate::{
 
 /// A native instrument with the full CoinAPI `symbol_id` for its transport requests and
 /// subscriptions.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CoinApiInstrument {
     pub instrument: InstrumentAny,
     pub symbol_id: Ustr,
 }
 
 /// A CoinAPI symbol that cannot become a complete native instrument.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InstrumentError {
     #[error("CoinAPI symbol {symbol_id}: {source}")]
     Symbol {

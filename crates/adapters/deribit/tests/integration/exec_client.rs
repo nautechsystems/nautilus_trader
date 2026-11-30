@@ -111,7 +111,7 @@ fn load_json(filename: &str) -> Value {
     serde_json::from_str(&content).expect("invalid json")
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 enum CommandResponse {
     #[default]
     Success,
@@ -123,7 +123,7 @@ enum CommandResponse {
     },
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct CommandResponses {
     submit: CommandResponse,
     cancel: CommandResponse,
@@ -131,7 +131,7 @@ struct CommandResponses {
     cancel_all: CommandResponse,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum CommandOrderState {
     Open,
     Cancelled,

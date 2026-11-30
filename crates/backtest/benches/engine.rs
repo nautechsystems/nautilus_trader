@@ -378,7 +378,7 @@ fn bench_order_types(c: &mut Criterion) {
     group.finish();
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct OrderCounts {
     open: usize,
     filled: usize,

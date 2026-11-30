@@ -28,7 +28,7 @@ use crate::timer::{TimerInterval, TimerSchedule};
 /// Each occurrence is calculated from the original origin, so DST adjustments and month-end
 /// clamping do not shift later occurrences. The schedule supplies UTC deadlines and owns no clock,
 /// callbacks, or timer lifecycle state.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct CalendarSchedule {
     origin: Zoned,
     span: Span,

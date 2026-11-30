@@ -214,7 +214,7 @@ impl PostIds {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PostLane {
     Alo,    // Post-only orders
     Normal, // IOC/GTC + info + anything else
@@ -352,7 +352,7 @@ pub fn lane_for_action(action: &ActionRequest) -> PostLane {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub enum Grouping {
     #[default]
     Na,
@@ -370,7 +370,7 @@ impl Grouping {
 }
 
 /// Parameters for creating a limit order.
-#[derive(Debug, Clone, Builder)]
+#[derive(Clone, Debug, Builder)]
 pub struct LimitOrderParams {
     pub asset: u32,
     pub is_buy: bool,
@@ -382,7 +382,7 @@ pub struct LimitOrderParams {
 }
 
 /// Parameters for creating a trigger order.
-#[derive(Debug, Clone, Builder)]
+#[derive(Clone, Debug, Builder)]
 pub struct TriggerOrderParams {
     pub asset: u32,
     pub is_buy: bool,

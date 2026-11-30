@@ -45,7 +45,7 @@ fn optional_inner_type(ty: &Type) -> Option<&Type> {
     Some(inner)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ArrowFieldKind {
     Json,
     Bytes,

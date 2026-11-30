@@ -50,7 +50,7 @@ backend_type!(
 /// case. `lz4` writes Parquet `LZ4_RAW` and also parses from `lz4_raw`. LZO has no variant
 /// because the Parquet writer cannot produce LZO files.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumIter, EnumString,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, Display, EnumIter, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "snake_case")]
 #[strum(ascii_case_insensitive)]
@@ -74,7 +74,7 @@ pub enum CatalogCompression {
         reason = "config deserializes plain fields; unsafe methods come from generated PyO3 integration"
     )
 )]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(finish_fn(name = build_inner, vis = ""))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(
@@ -303,7 +303,7 @@ pub(crate) fn validate_catalog_counts(
 }
 
 /// Configuration for file rotation in streaming output.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RotationConfig {
     /// Rotate based on file size.
@@ -413,7 +413,7 @@ impl RotationConfig {
 
 /// The rotation policy of a streaming writer, without its parameters.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Display, FromRepr, EnumIter, EnumString)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Display, EnumIter, EnumString, FromRepr)]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 #[cfg_attr(
@@ -452,7 +452,7 @@ fn default_rotation_timezone() -> String {
 }
 
 /// Record filter entry for streaming persistence.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StreamingRecordFilterConfig {
     /// Record family to write.
@@ -486,7 +486,7 @@ pub struct StreamingRecordFilterConfig {
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.persistence")
 )]
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[builder(finish_fn(name = build_inner, vis = ""))]
 #[serde(deny_unknown_fields)]
 pub struct StreamingConfig {

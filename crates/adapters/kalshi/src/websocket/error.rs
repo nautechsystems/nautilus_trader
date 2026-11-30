@@ -18,7 +18,7 @@
 use thiserror::Error;
 
 /// Errors emitted by the Kalshi WebSocket client.
-#[derive(Debug, Clone, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum KalshiWsError {
     /// Underlying transport failure.
     #[error("network error: {0}")]

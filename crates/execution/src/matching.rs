@@ -119,7 +119,7 @@ const INLINE_ORDERS_PER_LEVEL: usize = 4;
 type OrderBucket = SmallVec<[RestingOrder; INLINE_ORDERS_PER_LEVEL]>;
 
 /// An action returned by [`OrderMatchingCore::iterate`] when an order matches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MatchAction {
     FillLimit(ClientOrderId),
     TriggerStop(ClientOrderId),
@@ -726,7 +726,7 @@ impl From<&PassiveOrderAny> for RestingOrder {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BookKind {
     Limit,
     Stop,

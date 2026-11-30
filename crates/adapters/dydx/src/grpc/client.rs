@@ -64,7 +64,7 @@ use crate::{
 pub type TxHash = String;
 
 /// Block height.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Height(pub u32);
 
 /// gRPC client for dYdX v4 protocol operations.
@@ -74,7 +74,7 @@ pub struct Height(pub u32);
 /// - Account query operations.
 /// - Order placement and management via Cosmos SDK messages.
 /// - Connection management and automatic failover to fallback nodes.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct DydxGrpcClient {
     channel: Channel,
     auth: AuthClient<Channel>,

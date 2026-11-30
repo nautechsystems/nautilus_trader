@@ -41,7 +41,7 @@ use crate::config::{
     RotationConfig, RotationMode, StreamingConfig, StreamingRecordFilterConfig,
 };
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[pyo3::pyclass(
     frozen,
     name = "CatalogBackend",

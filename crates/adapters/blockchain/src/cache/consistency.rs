@@ -18,7 +18,7 @@
 /// This struct helps determine the optimal sync strategy by comparing the highest cached block
 /// with the last continuous block number. When these values differ, it indicates gaps exist
 /// in the cached data that require special handling during synchronization.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct CachedBlocksConsistencyStatus {
     /// The highest block number present in the cache
     pub max_block: u64,

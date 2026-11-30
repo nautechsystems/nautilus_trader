@@ -37,7 +37,7 @@ use crate::{
 };
 
 /// Native instruments to load from the active symbols of one CoinAPI exchange.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -58,7 +58,7 @@ pub struct CoinApiInstrumentSelection {
 }
 
 /// Configuration for [`CoinApiDataClient`](crate::data::CoinApiDataClient).
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",

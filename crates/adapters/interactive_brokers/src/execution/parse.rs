@@ -157,7 +157,7 @@ pub(crate) struct FillEvidence {
 }
 
 /// An execution IB sent without its commission report, so its fill could not be reported.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MissingCommission {
     pub(crate) execution_id: String,
     pub(crate) venue_order_id: VenueOrderId,

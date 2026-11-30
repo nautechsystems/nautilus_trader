@@ -3223,7 +3223,7 @@ mod tests {
         assert_eq!(decoded, close);
     }
 
-    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq, Deserialize)]
     struct DecodedTimeEventPayload {
         name: String,
         event_id: UUID4,

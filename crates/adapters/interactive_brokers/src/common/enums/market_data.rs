@@ -18,7 +18,7 @@
 use std::{fmt::Display, str::FromStr};
 
 /// Interactive Brokers historical tick request types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -70,7 +70,7 @@ impl Display for IbHistoricalTickType {
 }
 
 /// Interactive Brokers trading hours selector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -120,7 +120,7 @@ impl From<bool> for IbTradingHours {
 }
 
 /// Interactive Brokers historical bar-size values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -196,7 +196,7 @@ impl Display for IbHistoricalBarSize {
 }
 
 /// Interactive Brokers historical data selectors.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -271,7 +271,7 @@ impl Display for IbHistoricalWhatToShow {
 }
 
 /// Interactive Brokers realtime bar-size values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -299,7 +299,7 @@ impl Display for IbRealtimeBarSize {
 }
 
 /// Interactive Brokers realtime bar selectors.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -352,7 +352,7 @@ impl Display for IbRealtimeWhatToShow {
 }
 
 /// Interactive Brokers market data tick types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(

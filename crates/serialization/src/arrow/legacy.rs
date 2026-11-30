@@ -50,7 +50,7 @@ use super::{
 };
 
 /// Stable identity for Arrow field names, types, and nullability.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SchemaFingerprint(String);
 
 impl Display for SchemaFingerprint {
@@ -60,7 +60,7 @@ impl Display for SchemaFingerprint {
 }
 
 /// Registry decision applied to a source batch.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LegacyTranscodeKind {
     PassThrough,
     InstrumentStatusV1,
@@ -82,7 +82,7 @@ pub struct LegacyTranscodeState {
 }
 
 /// Preflight schema resolution for a source file.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LegacySchemaResolution {
     pub kind: LegacyTranscodeKind,
     pub source_fingerprint: SchemaFingerprint,

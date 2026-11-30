@@ -37,7 +37,7 @@ use crate::{
 /// A reference matching `<UNDERLYING>.<VENUE>` uses the four-part representation. Others use
 /// `VENUE:UNDERLYING:UNDERLYING_INSTRUMENT_ID:SETTLEMENT:EXPIRY`.
 /// The reference instrument participates in equality, hashing, and ordering.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
@@ -60,7 +60,7 @@ pub struct OptionSeriesId {
 }
 
 /// Error returned when a value is not a valid [`OptionSeriesId`].
-#[derive(Clone, Debug, Error, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum OptionSeriesIdError {
     /// The value does not match the expected format.
     #[error(

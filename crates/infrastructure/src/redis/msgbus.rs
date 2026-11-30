@@ -221,7 +221,7 @@ impl MessageBusBackingFactory for RedisMessageBusConfig {
 }
 
 /// Factory for constructing Redis message bus backings.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct RedisMessageBusFactory {
     config: RedisMessageBusConfig,
 }

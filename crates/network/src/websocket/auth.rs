@@ -1334,7 +1334,7 @@ mod proptest_tests {
     const AUTH_FAILED: &str = "model auth failed";
     const AUTH_SUPERSEDED: &str = "Authentication attempt superseded";
 
-    #[derive(Debug, Clone)]
+    #[derive(Clone, Debug)]
     enum AuthTraceOp {
         Begin,
         Succeed,
@@ -1343,7 +1343,7 @@ mod proptest_tests {
         WaitForAuthenticated,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     enum ExpectedAuthResult {
         Success,
         Failed(&'static str),

@@ -33,7 +33,7 @@ use ibapi::{Error, client::Client};
 use parking_lot::Mutex;
 
 /// Key for the connection registry: (host, port, client_id).
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ConnectionKey(String, u16, i32);
 
 enum RegistryEntry<T> {

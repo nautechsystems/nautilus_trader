@@ -12295,7 +12295,7 @@ async fn test_modify_order_terminal_order_rejected_without_venue_requests() {
     assert_no_execution_event(&mut rx).await;
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum ModifyGuard {
     OrderNotCached,
     NotOpen,
@@ -16262,7 +16262,7 @@ async fn test_order_commands_refuse_unsupported_protocol(
     assert_eq!(*state.cancel_delete_count.lock().await, 0);
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum SubmitDenial {
     NegativeFeeRate,
     NegativeFeeExponent,
@@ -18148,7 +18148,7 @@ async fn submit_single_leg_order_list(
     trailing
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum SingleLegFailure {
     Ambiguous,
     VenueRejected,
@@ -20197,7 +20197,7 @@ async fn test_batch_cancel_duplicate_targets_preserve_causes_when_busy() {
     state.cancel_request_gate.release();
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum ConflictingCancel {
     SameOrder,
     BatchWithOrderInFlight,

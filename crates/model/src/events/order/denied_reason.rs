@@ -33,7 +33,7 @@ use crate::{
 };
 
 /// The order price field being validated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Display)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Display)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 pub enum OrderPriceField {
     /// The order's `price` field.
@@ -60,7 +60,7 @@ pub enum OrderPriceField {
 /// Variants progress from direct field checks and required context through single-order,
 /// cumulative, policy, routing, and downstream validation failures. Declaration order does not
 /// define validation precedence.
-#[derive(Debug, Clone, PartialEq, Eq, Error, EnumDiscriminants)]
+#[derive(Clone, Debug, PartialEq, Eq, EnumDiscriminants, Error)]
 #[strum_discriminants(
     name(OrderDeniedCode),
     derive(Display, AsRefStr, EnumIter, EnumString),

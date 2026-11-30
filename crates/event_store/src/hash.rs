@@ -32,7 +32,7 @@ use crate::headers::Headers;
 const HASH_DOMAIN: &[u8] = b"nautilus-event-store/entry/v1";
 
 /// The 32-byte canonical hash of an event store entry.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EntryHash(pub [u8; 32]);
 
 impl EntryHash {

@@ -26,7 +26,7 @@ use nautilus_model::{
 ///
 /// This struct captures the essential data from a swap transaction on decentralized
 /// exchanges (DEXs) that use automated market maker (AMM) protocols.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct SwapEvent {
     /// The decentralized exchange where the event happened.
     pub dex: SharedDex,

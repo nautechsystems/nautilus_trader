@@ -79,7 +79,7 @@ pub const REST_URL: &str = "https://api.prediction-markets.finfeedapi.com/v1/";
 ///
 /// Request timeouts, pacing, retry deadlines, and maximum backoff are positive and limited
 /// locally to one day. Both retry deadlines are required.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[builder(on(SecretString, into))]
 #[serde(default, deny_unknown_fields)]
 pub struct FinFeedHttpConfig {

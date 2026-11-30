@@ -52,7 +52,7 @@ pub const ORDER_DEDUP_CAPACITY: usize = 1_024;
 
 /// Order identity captured at submission or restored so the dispatch task can build
 /// proper order events without consulting the cache.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OrderIdentity {
     pub instrument_id: InstrumentId,
     pub strategy_id: StrategyId,
@@ -60,7 +60,7 @@ pub struct OrderIdentity {
     pub order_type: OrderType,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct ReplaceCompletion {
     pub old_venue_order_id: VenueOrderId,
     pub nonce: u64,
@@ -865,7 +865,7 @@ struct OrderShape {
     filled_qty_expected: Decimal,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OrderBinding {
     pub identity: OrderIdentity,
     pub venue_order_id: Option<VenueOrderId>,

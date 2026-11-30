@@ -80,7 +80,7 @@ pub struct QuoteCache {
 }
 
 /// Cached quote state for an instrument.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct CachedQuote {
     /// Last bid price (tick type 1).
     bid_price: Option<f64>,
@@ -384,7 +384,7 @@ pub struct OptionGreeksCache {
     greeks: AHashMap<InstrumentId, CachedOptionGreeks>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 struct CachedOptionGreeks {
     greeks: Option<OptionGreekValues>,
     mark_iv: Option<f64>,

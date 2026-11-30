@@ -153,7 +153,7 @@ mod tests {
 
     use super::*;
 
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum ExpectedNumber {
         I64(i64),
         U64(u64),

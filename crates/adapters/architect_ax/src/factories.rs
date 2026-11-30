@@ -55,7 +55,7 @@ impl ClientConfig for AxExecutionClientConfig {
 }
 
 /// Factory for creating AX Exchange data clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.architect_ax", from_py_object)
@@ -169,7 +169,7 @@ impl DataClientFactory for AxDataClientFactory {
 }
 
 /// Factory for creating AX Exchange execution clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.architect_ax", from_py_object)

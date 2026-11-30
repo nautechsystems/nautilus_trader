@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// Represents a Cosmos SDK account with its address, account number,
 /// and current sequence (nonce) for transaction ordering.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxAccount {
     /// Cosmos SDK address (dydx...).
     pub address: String,

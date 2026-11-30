@@ -75,7 +75,7 @@ pub(super) const REQUEST_TIMEOUT_MESSAGE: &str = "simulated request deadline ela
 pub(super) const REQUEST_TIMEOUT_MESSAGE: &str = "request deadline elapsed";
 
 /// Controls whether an HTTP client follows redirects.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HttpRedirectPolicy {
     /// Follow up to ten redirects.
     ///

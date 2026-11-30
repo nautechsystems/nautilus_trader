@@ -94,7 +94,7 @@ pub(crate) const MAX_RECONCILIATION_PAGES: usize = 1_000;
 /// Used by the consumption loop to construct typed `OrderEventAny` variants
 /// (`OrderAccepted`, `OrderFilled`, etc.) for tracked orders without a Cache
 /// round-trip. Fields are immutable for the lifetime of an order.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct OrderIdentity {
     pub(crate) instrument_id: InstrumentId,
     pub(crate) strategy_id: StrategyId,
@@ -141,7 +141,7 @@ impl OrderIdentityBinding {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct ChildFillBaseline {
     pub(crate) quantity: Quantity,
     pub(crate) trade_ids: AHashSet<TradeId>,
@@ -158,7 +158,7 @@ enum OrderPublication {
     },
 }
 
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum CreateResolution {
     #[default]
     Pending,
@@ -565,7 +565,7 @@ pub(crate) fn fills_for_order<'a>(
 /// order still matches the send order. The `kind` records whether the entry
 /// has an originating Nautilus order that should receive a typed
 /// order event on a venue rejection.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct PendingSendTx {
     pub(crate) batch_id: Option<String>,
     pub(crate) connection_epoch: u64,
@@ -578,7 +578,7 @@ pub(crate) struct PendingSendTx {
 
 /// What kind of sendTx is sitting at this queue position, and whether the
 /// consumption loop has anything cloid-bound to roll back on rejection.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) enum PendingSendTxKind {
     /// Create-order submit. On rejection: emit `OrderRejected`, evict the
     /// cloid_map slot, and forget the order identity.
@@ -651,7 +651,7 @@ const CLOID_INDEX_MAX: u32 = 0x7fff_ffff;
 /// Maximum terminal orders and trade ids retained for reconnect replay.
 const REPLAY_CACHE_CAPACITY: usize = 100_000;
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct RetiredOrderIdentity {
     cloid: ClientOrderId,
     identity: OrderIdentity,
@@ -814,13 +814,13 @@ impl RetiredOrderCache {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TradeDedupSource {
     Live,
     Reconciliation,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PendingOrderAction {
     Modify,
     Cancel,
@@ -1060,7 +1060,7 @@ struct PositionSnapshot {
 ///   reconciliation to prevent duplicate fills.
 /// - **Triggers**: Trigger deduplication suppresses repeated `Ready` frames after
 ///   an order triggers.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct WsDispatchState {
     pub(crate) cloid_map: Arc<DashMap<i64, ClientOrderId>>,
     pub(crate) retired_orders: Arc<RetiredOrderCache>,
@@ -1086,7 +1086,7 @@ pub(crate) struct WsDispatchState {
 
 /// Compact snapshot of the mutable shape of a tracked order used by the
 /// consumption loop to detect real modifies vs unchanged echoes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OrderShapeSnapshot {
     pub(crate) quantity: Quantity,
     pub(crate) price: Option<Price>,

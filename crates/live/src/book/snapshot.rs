@@ -46,7 +46,7 @@ use tokio_util::sync::CancellationToken;
 /// Coordinates subscription sends with snapshot acceptance.
 ///
 /// Clones share one gate, which is initially open.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct SnapshotGate {
     closed: Arc<Mutex<bool>>,
 }

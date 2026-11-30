@@ -135,7 +135,7 @@ impl PrivateKey {
 }
 
 /// A zero or non-canonical Schnorr signing nonce.
-#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 #[error("Schnorr signing nonce must be nonzero and canonical")]
 pub struct InvalidSigningNonce;
 

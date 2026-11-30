@@ -39,7 +39,7 @@ use crate::{
 };
 
 /// Parameters for the POST /api/v5/account/set-position-mode endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
 pub struct SetPositionModeParams {
@@ -49,7 +49,7 @@ pub struct SetPositionModeParams {
 }
 
 /// Parameters for the POST /api/v5/account/activate-feature endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
 pub struct ActivateFeatureParams {
@@ -58,7 +58,7 @@ pub struct ActivateFeatureParams {
 }
 
 /// Parameters for the GET /api/v5/public/position-tiers endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -87,7 +87,7 @@ pub struct GetPositionTiersParams {
 }
 
 /// Parameters for the public and account instrument endpoints.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -111,7 +111,7 @@ pub struct GetInstrumentsParams {
 }
 
 /// Parameters for the GET /api/v5/sprd/spreads endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -131,7 +131,7 @@ pub struct GetSpreadsParams {
 }
 
 /// Parameters for the GET /api/v5/sprd/order endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -145,7 +145,7 @@ pub struct GetSpreadOrderParams {
 }
 
 /// Parameters for the GET /api/v5/sprd/orders-pending and orders-history endpoints.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -177,7 +177,7 @@ pub struct GetSpreadOrdersParams {
 }
 
 /// Parameters for the GET /api/v5/sprd/trades endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -209,7 +209,7 @@ pub struct GetSpreadTradesParams {
 }
 
 /// Parameters for the GET /api/v5/public/event-contract/series endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -220,7 +220,7 @@ pub struct GetEventContractSeriesParams {
 }
 
 /// Parameters for the GET /api/v5/public/event-contract/events endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -245,7 +245,7 @@ pub struct GetEventContractEventsParams {
 }
 
 /// Parameters for the GET /api/v5/public/event-contract/markets endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -273,7 +273,7 @@ pub struct GetEventContractMarketsParams {
 }
 
 /// Parameters for the GET /api/v5/public/opt-summary endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -286,7 +286,7 @@ pub struct GetOptionSummaryParams {
 }
 
 /// Parameters for the GET /api/v5/market/history-trades endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -309,7 +309,7 @@ pub struct GetTradesParams {
 }
 
 /// Parameters for the GET /api/v5/market/history-candles endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetCandlesticksParams {
     /// Instrument ID, e.g. "BTC-USDT".
@@ -438,7 +438,7 @@ impl GetCandlesticksParamsBuilder {
 }
 
 /// Parameters for the GET /api/v5/public/mark-price.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -459,7 +459,7 @@ pub struct GetMarkPriceParams {
 }
 
 /// Parameters for the GET /api/v5/public/price-limit endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -469,7 +469,7 @@ pub struct GetPriceLimitParams {
 }
 
 /// Parameters for the GET /api/v5/market/index-tickers.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -483,7 +483,7 @@ pub struct GetIndexTickerParams {
 }
 
 /// Parameters for the GET /api/v5/market/books endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -496,7 +496,7 @@ pub struct GetOrderBookParams {
 }
 
 /// Parameters for the GET /api/v5/market/books-rpi endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -509,7 +509,7 @@ pub struct GetRpiOrderBookParams {
 }
 
 /// Parameters for the GET /api/v5/public/funding-rate-history endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -528,7 +528,7 @@ pub struct GetFundingRateHistoryParams {
 }
 
 /// Parameters for the GET /api/v5/trade/order-history endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -562,7 +562,7 @@ pub struct GetOrderHistoryParams {
 }
 
 /// Parameters for the GET /api/v5/trade/orders-pending endpoint.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -591,7 +591,7 @@ pub struct GetOrderListParams {
 }
 
 /// Parameters for the GET /api/v5/trade/order-algo endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -605,7 +605,7 @@ pub struct GetAlgoOrderParams {
 }
 
 /// Parameters for the GET /api/v5/trade/orders-algo-* endpoints.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -639,7 +639,7 @@ pub struct GetAlgoOrdersParams {
 }
 
 /// Parameters for the GET /api/v5/trade/fills endpoint (transaction details).
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -671,7 +671,7 @@ pub struct GetTransactionDetailsParams {
 }
 
 /// Parameters for the GET /api/v5/public/positions endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -688,7 +688,7 @@ pub struct GetPositionsParams {
 }
 
 /// Parameters for the GET /api/v5/account/positions-history endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -713,7 +713,7 @@ pub struct GetPositionsHistoryParams {
 }
 
 /// Parameters for the GET /api/v5/trade/order endpoint (fetch order details).
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -737,7 +737,7 @@ pub struct GetOrderParams {
 /// Parameters for GET /api/v5/account/bills and GET /api/v5/account/bills-archive.
 ///
 /// All filters are optional, allowing account-wide and currency-wide queries.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -781,7 +781,7 @@ pub struct GetAccountBillsParams {
 }
 
 /// Parameters for the GET /api/v5/account/trade-fee endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
 pub struct GetTradeFeeParams {

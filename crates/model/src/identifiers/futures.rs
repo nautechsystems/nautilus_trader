@@ -18,7 +18,7 @@
 use serde::{Deserialize, Serialize};
 
 /// The year-digit setting for futures instrument IDs in data and execution adapters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "u8", into = "u8")]
 #[repr(u8)]
 pub enum FuturesYearDigits {
@@ -56,7 +56,7 @@ impl From<FuturesYearDigits> for u8 {
 }
 
 /// The parsed components of a futures symbol.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FuturesSymbol<'a> {
     /// Symbol root before the month code.
     pub root: &'a str,

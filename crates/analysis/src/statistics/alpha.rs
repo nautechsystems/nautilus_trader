@@ -41,7 +41,7 @@ use crate::{Returns, statistic::PortfolioStatistic, statistics::beta_ratio::beta
 ///   *Journal of Finance*, 23(2), 389-416.
 /// - CFA Institute Investment Foundations, 3rd Edition
 #[repr(C)]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.analysis", from_py_object)

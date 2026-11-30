@@ -30,7 +30,7 @@ use crate::defi::tick_map::full_math::{FullMath, Q128};
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")
 )]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PoolPosition {
     /// The owner of the position
     pub owner: Address,

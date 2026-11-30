@@ -30,7 +30,7 @@ use crate::{
     http::{client::KalshiHttpClient, models::Field, query::EventQuery},
 };
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct AccountLedger {
     session: UUID4,
     revision: u64,
@@ -265,13 +265,13 @@ pub(super) async fn hold(
     Ok(hold)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct RefreshTicket {
     session: UUID4,
     revision: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum ReservationId {
     Client(ClientOrderId),
     Venue(VenueOrderId),

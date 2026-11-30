@@ -687,13 +687,13 @@ fn push_active_pool_event_pair(
     pairs.push((signature.clone(), addresses));
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BlockFeedBackend {
     Rpc,
     HyperSync,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BlockFeedOwner {
     Explicit,
     PoolEvents,

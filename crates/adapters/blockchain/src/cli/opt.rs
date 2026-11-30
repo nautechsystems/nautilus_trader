@@ -28,7 +28,7 @@ pub(crate) struct BlockchainCli {
 }
 
 /// Configuration parameters for database connection and operations.
-#[derive(Parser, Debug, Clone)]
+#[derive(Clone, Debug, Parser)]
 pub(crate) struct DatabaseConfig {
     /// Hostname or IP address of the database server.
     #[arg(long)]
@@ -51,7 +51,7 @@ pub(crate) struct DatabaseConfig {
 }
 
 /// Available blockchain management commands.
-#[derive(Parser, Debug, Clone)]
+#[derive(Clone, Debug, Parser)]
 pub(crate) enum BlockchainCommand {
     /// Syncs blockchain blocks.
     SyncBlocks {

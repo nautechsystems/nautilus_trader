@@ -2610,7 +2610,7 @@ impl BacktestEngine {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct ResultCounts {
     events: usize,
     orders: usize,
@@ -2872,7 +2872,7 @@ mod tests {
 
     nautilus_strategy!(TestStrategy);
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum ClockCreation {
         Start,
         Quote,

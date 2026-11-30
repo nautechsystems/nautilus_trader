@@ -21,7 +21,7 @@ use nautilus_model::{
 };
 
 /// Represents a collect event that occurs when fees are collected from a position in a liquidity pool.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct CollectEvent {
     /// The decentralized exchange where the event happened.
     pub dex: SharedDex,

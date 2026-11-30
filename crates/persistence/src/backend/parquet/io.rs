@@ -534,7 +534,7 @@ fn sort_consolidation_batches(batches: Vec<RecordBatch>) -> anyhow::Result<Vec<R
     Ok(vec![take_record_batch(&batch, &indices)?])
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConsolidationSchemaSource {
     Current,
     Candidate,

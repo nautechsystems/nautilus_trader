@@ -61,7 +61,7 @@ impl ClientConfig for PolymarketDataClientConfig {
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")
 )]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketDataClientFactory;
 
 impl DataClientFactory for PolymarketDataClientFactory {
@@ -176,7 +176,7 @@ impl ClientConfig for PolymarketExecutionClientConfig {
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")
 )]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketExecutionClientFactory;
 
 impl ExecutionClientFactory for PolymarketExecutionClientFactory {

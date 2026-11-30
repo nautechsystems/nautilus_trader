@@ -130,7 +130,7 @@ struct SubscriptionInfo {
 }
 
 /// Type of subscription.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum SubscriptionType {
     /// Quote subscription.
     Quotes,

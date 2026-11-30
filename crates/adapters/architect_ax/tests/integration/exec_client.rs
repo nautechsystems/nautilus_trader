@@ -3351,7 +3351,7 @@ async fn test_generate_mass_status_fetches_uncached_report_instrument() {
     client.disconnect().await.expect("Failed to disconnect");
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum InstrumentResolutionFailure {
     Request,
     Parse,

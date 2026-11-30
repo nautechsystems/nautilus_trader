@@ -97,7 +97,7 @@ pub const COLLATERAL_APPROVAL_TARGETS: &[Address] = &[
 ];
 
 /// One transaction in the Polymarket approval plan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolymarketApproval {
     /// Approves a contract to spend pUSD collateral.
     Collateral {
@@ -182,7 +182,7 @@ const DEPOSIT_WALLET_DOMAIN_NAME: &str = "DepositWallet";
 const DEPOSIT_WALLET_DOMAIN_VERSION: &str = "1";
 
 /// Validated exchange and EIP-712 domain for a market's orders and order IDs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OrderSigningContext {
     contract: Address,
     version: &'static str,

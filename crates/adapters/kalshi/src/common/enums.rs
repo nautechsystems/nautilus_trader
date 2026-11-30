@@ -23,15 +23,15 @@ use strum::{AsRefStr, Display, EnumIter, EnumString, FromRepr};
 
 /// Kalshi API environment.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -71,14 +71,14 @@ impl KalshiEnvironment {
 
 /// Event-contract exit trigger kind.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -91,7 +91,7 @@ pub enum ExitTriggerKind {
 }
 
 /// Candlestick duration in minutes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EnumIter, FromRepr, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, EnumIter, FromRepr, Serialize, Deserialize)]
 #[repr(u32)]
 #[serde(try_from = "u32", into = "u32")]
 pub enum CandlestickInterval {
@@ -116,14 +116,14 @@ impl TryFrom<u32> for CandlestickInterval {
 
 /// Event discovery status filter.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -139,7 +139,7 @@ pub enum EventStatusFilter {
 }
 
 /// Forecast history interval; zero selects five-second samples.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EnumIter, FromRepr, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, EnumIter, FromRepr, Serialize, Deserialize)]
 #[repr(u32)]
 #[serde(try_from = "u32", into = "u32")]
 pub enum ForecastInterval {
@@ -165,14 +165,14 @@ impl TryFrom<u32> for ForecastInterval {
 
 /// Multivariate event collection status filter.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -188,14 +188,14 @@ pub enum MultivariateCollectionStatus {
 
 /// Incentive program status filter.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -213,14 +213,14 @@ pub enum IncentiveStatusFilter {
 
 /// Incentive program type filter.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -238,14 +238,14 @@ pub enum IncentiveTypeFilter {
 
 /// Settlement state selected by position queries.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -261,14 +261,14 @@ pub enum PositionSettlementStatus {
 
 /// Market discovery status filter, distinct from response lifecycle states.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -286,14 +286,14 @@ pub enum MarketStatusFilter {
 
 /// Multivariate market inclusion in live discovery.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -308,14 +308,14 @@ pub enum MveFilter {
 
 /// Multivariate market exclusion in archived discovery.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -329,14 +329,14 @@ pub enum MveHistoricalFilter {
 
 /// Unit of an event-contract exit slippage limit.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -351,14 +351,14 @@ pub enum ExitSlippageUnit {
 
 /// Event-contract exit trigger state.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -377,14 +377,14 @@ pub enum ExitTriggerStatus {
 
 /// Exit bracket leg that triggers execution.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -399,13 +399,13 @@ pub enum ExitTriggerLeg {
 
 /// Series fee model or event override; unrecognized labels remain available for qualification.
 #[derive(
-    Debug,
     Clone,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -426,13 +426,13 @@ pub enum FeeType {
 
 /// Exchange lane attached to an API usage grant.
 #[derive(
-    Debug,
     Clone,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -450,14 +450,14 @@ pub enum ExchangeInstance {
 
 /// Communications creator filter; an empty value selects all users.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -476,14 +476,14 @@ pub enum UserFilter {
 
 /// Scope granted to an API key.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -516,14 +516,14 @@ pub enum ApiKeyScope {
 
 /// API request signature algorithm.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -538,14 +538,14 @@ pub enum ApiKeyType {
 
 /// Market index session and freshness state.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -561,14 +561,14 @@ pub enum MarketIndexStatus {
 
 /// Credit processing state.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -585,13 +585,13 @@ pub enum CreditStatus {
 
 /// Market settlement outcome; an empty value means no result.
 #[derive(
-    Debug,
     Clone,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -613,14 +613,14 @@ pub enum MarketResult {
 
 /// Deposit or withdrawal processing state.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -637,14 +637,14 @@ pub enum PaymentStatus {
 
 /// Deposit or withdrawal payment method.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -662,14 +662,14 @@ pub enum PaymentType {
 
 /// Legacy REST and WebSocket order action; an empty value means unknown.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -689,13 +689,13 @@ pub enum OrderAction {
 
 /// Venue order type retained in order reports.
 #[derive(
-    Debug,
     Clone,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -713,14 +713,14 @@ pub enum OrderType {
 
 /// Incentive program reward type.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -737,14 +737,14 @@ pub enum IncentiveType {
 
 /// Collateral reservation for resting orders during automatic rebalancing.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -760,14 +760,14 @@ pub enum RestingMarginReservation {
 
 /// Intra-exchange-instance transfer state.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -782,14 +782,14 @@ pub enum TransferStatus {
 
 /// Request-for-quote state.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -804,14 +804,14 @@ pub enum RfqStatus {
 
 /// Request-for-quote quote state; cancellation uses the venue spelling.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -829,14 +829,14 @@ pub enum QuoteStatus {
 
 /// Request-for-quote batch state.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -852,14 +852,14 @@ pub enum RfqBatchStatus {
 
 /// Request-for-quote batch quote state.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -878,13 +878,13 @@ pub enum RfqBatchQuoteStatus {
 
 /// Venue market type; unsupported families remain available for admission checks.
 #[derive(
-    Debug,
     Clone,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -902,13 +902,13 @@ pub enum MarketType {
 
 /// Market lifecycle state returned in metadata.
 #[derive(
-    Debug,
     Clone,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -932,13 +932,13 @@ pub enum MarketStatus {
 
 /// Settlement bounds applied to a market.
 #[derive(
-    Debug,
     Clone,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -956,14 +956,14 @@ pub enum SettlementBoundsType {
 
 /// Market strike evaluation rule.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -984,14 +984,14 @@ pub enum StrikeType {
 
 /// Reason for the most recent private order update.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -1014,7 +1014,7 @@ pub enum OrderUpdateReason {
 }
 
 /// Order-book conflation interval in milliseconds; zero disables conflation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EnumIter, FromRepr, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, EnumIter, FromRepr, Serialize, Deserialize)]
 #[repr(u32)]
 #[serde(try_from = "u32", into = "u32")]
 pub enum OrderbookUpdateInterval {
@@ -1039,14 +1039,14 @@ impl TryFrom<u32> for OrderbookUpdateInterval {
 
 /// CF Benchmarks subscription update action.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -1062,14 +1062,14 @@ pub enum CfBenchmarksUpdateAction {
 
 /// Pyth subscription update action.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -1084,7 +1084,7 @@ pub enum PythUpdateAction {
 }
 
 /// Documented WebSocket error code; retired codes remain reserved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EnumIter, FromRepr, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, EnumIter, FromRepr, Serialize, Deserialize)]
 #[repr(u32)]
 #[serde(try_from = "u32", into = "u32")]
 pub enum KalshiWsErrorCode {
@@ -1132,14 +1132,14 @@ impl TryFrom<u32> for KalshiWsErrorCode {
 
 /// Market lifecycle notification kind.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -1160,14 +1160,14 @@ pub enum MarketLifecycleEvent {
 
 /// Multivariate market lifecycle notification kind.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -1186,13 +1186,13 @@ pub enum MultivariateMarketLifecycleEvent {
 
 /// Venue price-grid label; price ranges define the actual valid ticks.
 #[derive(
-    Debug,
     Clone,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -1224,13 +1224,13 @@ pub enum PriceLevelStructure {
 
 /// Event collateral netting scheme; an empty value disables netting.
 #[derive(
-    Debug,
     Clone,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -1255,14 +1255,14 @@ pub enum CollateralReturnType {
 
 /// Order-group lifecycle notification kind.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -1280,13 +1280,13 @@ pub enum OrderGroupEvent {
 
 /// Published API usage tier; unrecognized tiers retain conservative quota handling.
 #[derive(
-    Debug,
     Clone,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -1309,13 +1309,13 @@ pub enum ApiUsageTier {
 
 /// Origin of an API usage-level grant.
 #[derive(
-    Debug,
     Clone,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -1333,14 +1333,14 @@ pub enum UsageGrantSource {
 
 /// Position field required to have a nonzero value.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -1355,14 +1355,14 @@ pub enum PositionCountFilter {
 
 /// Order report status filter.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -1378,14 +1378,14 @@ pub enum OrderStatusFilter {
 
 /// WebSocket client command name.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,

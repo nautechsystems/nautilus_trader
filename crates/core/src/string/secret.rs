@@ -30,7 +30,7 @@ pub const REDACTED: &str = "<redacted>";
 ///
 /// Equality uses ordinary string comparison and is not constant-time. Do not use it to verify an
 /// attacker-controlled secret.
-#[derive(Clone, Default, Eq, PartialEq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(transparent)]
 pub struct SecretString(String);
 

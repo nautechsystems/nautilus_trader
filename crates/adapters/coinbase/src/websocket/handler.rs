@@ -127,7 +127,7 @@ impl Debug for HandlerCommand {
 /// `is_snapshot` identifies a snapshot of open orders, including snapshots after reconnect.
 /// Snapshots restate cumulative quantities rather than fresh executions. The execution client
 /// suppresses unfilled snapshot reports without order context.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct UserOrderUpdate {
     pub report: Box<OrderStatusReport>,
     pub update: Box<WsOrderUpdate>,
@@ -138,7 +138,7 @@ pub struct UserOrderUpdate {
 }
 
 /// Nautilus-typed messages produced by the feed handler.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum NautilusWsMessage {
     /// Trade tick from market_trades channel.
     Trade(TradeTick),

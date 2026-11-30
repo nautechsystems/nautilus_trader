@@ -74,7 +74,7 @@ pub enum TypedDataError {
 }
 
 /// Inputs to the EIP-712 action hash, common across all module variants.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct ActionContext {
     /// Subaccount identifier used in both the signing payload and the request.
     pub subaccount_id: u64,

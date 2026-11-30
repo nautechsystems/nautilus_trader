@@ -25,14 +25,14 @@ pub struct NautilusCli {
 }
 
 /// Available top-level commands for the NautilusTrader CLI.
-#[derive(Parser, Debug)]
+#[derive(Debug, Parser)]
 pub enum Commands {
     Database(DatabaseOpt),
     Catalog(CatalogOpt),
 }
 
 /// Database management options and subcommands.
-#[derive(Parser, Debug)]
+#[derive(Debug, Parser)]
 #[command(about = "Postgres database operations", long_about = None)]
 pub struct DatabaseOpt {
     #[clap(subcommand)]
@@ -40,7 +40,7 @@ pub struct DatabaseOpt {
 }
 
 /// Configuration parameters for database connection and operations.
-#[derive(Parser, Debug, Clone)]
+#[derive(Clone, Debug, Parser)]
 pub struct DatabaseConfig {
     /// Hostname or IP address of the database server.
     #[arg(long)]
@@ -63,7 +63,7 @@ pub struct DatabaseConfig {
 }
 
 /// Available database management commands.
-#[derive(Parser, Debug, Clone)]
+#[derive(Clone, Debug, Parser)]
 #[command(about = "Postgres database operations", long_about = None)]
 pub enum DatabaseCommand {
     /// Initializes a new Postgres database with the latest schema.
@@ -78,7 +78,7 @@ pub enum DatabaseCommand {
 ///
 /// Account events written before trader-scoped persistence carry no trader, and no trader-scoped
 /// cache loads them until they are assigned.
-#[derive(Parser, Debug, Clone)]
+#[derive(Clone, Debug, Parser)]
 pub struct AssignAccountConfig {
     /// Account ID whose events to assign.
     #[arg(long)]

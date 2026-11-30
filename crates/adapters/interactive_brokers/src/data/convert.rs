@@ -45,7 +45,7 @@ use super::cache::is_sentinel_price;
 /// are rounded to the increment: a bid down, an ask up, and any other price to the nearest, ties to
 /// the even multiple. A quote then never locks or crosses unless IB's did, and an ask is never
 /// below IB's ask.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IbPriceConverter {
     precision: u8,
     increment: Option<Price>,

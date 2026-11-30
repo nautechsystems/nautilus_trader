@@ -54,7 +54,7 @@ pub enum AuthError {
 }
 
 /// Headers sent with REST requests authenticated against a session key.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthHeaders {
     /// Owner's EOA or multisig address (`X-DeriveWallet`).
     pub wallet: String,
@@ -65,7 +65,7 @@ pub struct AuthHeaders {
 }
 
 /// Body sent on the WebSocket `public/login` request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WsLogin {
     /// Owner's EOA or multisig address.
     pub wallet: String,

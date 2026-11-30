@@ -228,7 +228,7 @@ pub struct DeribitComboLeg {
 ///
 /// The API returns an object with a `summaries` field containing the array of account summaries,
 /// plus account-level metadata.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeribitAccountSummariesResponse {
     /// Array of per-currency account summaries
     pub summaries: Vec<DeribitAccountSummary>,
@@ -279,7 +279,7 @@ pub struct DeribitAccountSummariesResponse {
 /// Account summary for a single currency.
 ///
 /// Contains balance, equity, margin information, and profit/loss data.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeribitAccountSummary {
     /// Currency code (e.g., "BTC", "ETH")
     pub currency: Ustr,
@@ -347,7 +347,7 @@ pub struct DeribitAccountSummary {
 /// Returned by `private/get_account_summary` with `extended=true`.
 /// Contains all fields from [`DeribitAccountSummary`] plus account metadata,
 /// position Greeks, detailed margins, and fee structures.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeribitAccountSummaryExtended {
     /// Currency code (e.g., "BTC", "ETH")
     pub currency: Ustr,
@@ -645,7 +645,7 @@ pub struct DeribitTradesResponse {
 }
 
 /// Expiration strings grouped by instrument kind.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeribitExpirationsByKind {
     /// Future expirations, including `PERPETUAL` when present.
     #[serde(default)]
@@ -665,7 +665,7 @@ pub struct DeribitExpirationsByKind {
 ///
 /// Deribit returns a currency-keyed object for concrete or `grouped` currencies,
 /// and a direct kind-keyed object for `currency=any`.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum DeribitExpirationsResponse {
     /// Expirations keyed by lowercase currency code.
@@ -1091,7 +1091,7 @@ pub struct DeribitTicker {
 /// Position data from `/private/get_positions` endpoint.
 ///
 /// Contains information about a single position in a specific instrument.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeribitPosition {
     /// Unique instrument identifier
     pub instrument_name: Ustr,

@@ -35,7 +35,7 @@ use crate::{
     clippy::large_enum_variant,
     reason = "lint fires only with high-precision feature"
 )]
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OrderEventAny {
     Initialized(OrderInitialized),
     Denied(OrderDenied),

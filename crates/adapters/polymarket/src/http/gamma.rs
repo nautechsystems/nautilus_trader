@@ -69,7 +69,7 @@ use crate::{
 const GAMMA_MARKETS_KEYSET_PAGE_LIMIT: u32 = 100;
 const GAMMA_EVENTS_KEYSET_PAGE_LIMIT: u32 = 500;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GammaStop {
     CallerCapped,
 }
@@ -80,7 +80,7 @@ enum GammaStop {
 /// Retries transient failures per request. No authentication is required.
 /// Uses three retries with exponential backoff and a 180-second total budget.
 /// The configured HTTP timeout bounds each attempt.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketGammaRawHttpClient {
     client: HttpClient,
     base_url: String,
@@ -522,7 +522,7 @@ pub(crate) fn flatten_event_markets(events: Vec<GammaEvent>) -> Vec<GammaMarket>
 /// Wraps [`PolymarketGammaRawHttpClient`] with instrument parsing: fetch from
 /// the Gamma API and parse into Nautilus types. Stateless with respect to
 /// instrument storage; caching is handled by the instrument provider.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketGammaHttpClient {
     inner: Arc<PolymarketGammaRawHttpClient>,
     clock: &'static AtomicTime,

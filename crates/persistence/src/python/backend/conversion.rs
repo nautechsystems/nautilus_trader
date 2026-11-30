@@ -86,7 +86,7 @@ pub fn nautilus_data_type_from_py(data_type: &Bound<'_, PyAny>) -> PyResult<Naut
 ///
 /// Extraction accepts `NautilusDataType`, `NautilusRecordType`, and `NautilusInstrumentType`, so
 /// the generated stubs name that union rather than `typing.Any`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PyCatalogDataType(CatalogDataType);
 
 impl PyCatalogDataType {

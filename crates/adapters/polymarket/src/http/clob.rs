@@ -117,7 +117,7 @@ pub enum HeartbeatResponse {
 /// Handles HTTP transport, L2 HMAC-SHA256 auth signing, pagination, and raw
 /// API calls that closely match Polymarket endpoint specifications.
 /// Credential is always present: the CLOB API requires authentication.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketClobHttpClient {
     client: HttpClient,
     rate_limiter: Arc<PolymarketRateLimiter>,
@@ -696,7 +696,7 @@ impl PolymarketClobHttpClient {
 ///
 /// Unlike [`PolymarketClobHttpClient`], this client does not require credentials
 /// and is suitable for the data client which only needs public market data.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketClobPublicClient {
     client: HttpClient,
     base_url: String,

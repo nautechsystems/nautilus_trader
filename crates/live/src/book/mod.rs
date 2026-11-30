@@ -56,7 +56,7 @@ use nautilus_model::identifiers::InstrumentId;
 pub const DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS: u64 = 10;
 
 /// Decision from an adapter's book sequence validation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BookSequenceOutcome {
     /// Process the book snapshot or incremental update.
     Accept,
@@ -67,7 +67,7 @@ pub enum BookSequenceOutcome {
 }
 
 /// Condition reported while monitoring book synchronization.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BookSyncSignalKind {
     /// No accepted book update arrived within the stale-feed threshold.
     Stale { elapsed: Duration },
@@ -76,7 +76,7 @@ pub enum BookSyncSignalKind {
 }
 
 /// A monitoring signal for one book.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BookSyncSignal {
     pub instrument_id: InstrumentId,
     pub kind: BookSyncSignalKind,

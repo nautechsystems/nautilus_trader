@@ -74,7 +74,7 @@ const SEQUENTIAL_METADATA_MARKER: u32 = u32::MAX;
 /// dYdX provides two u32 fields that survive the full order lifecycle:
 /// - `client_id`: Primary identifier (timestamp-based for O-format)
 /// - `client_metadata`: Secondary identifier (identity bits for O-format)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EncodedClientOrderId {
     /// Primary client ID for dYdX protocol.
     pub client_id: u32,
@@ -83,7 +83,7 @@ pub struct EncodedClientOrderId {
 }
 
 /// Error type for client order ID encoding operations.
-#[derive(Debug, Clone, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum EncoderError {
     /// The encoder has reached the maximum safe client ID value.
     #[error(

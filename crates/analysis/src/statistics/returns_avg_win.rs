@@ -24,7 +24,7 @@ use crate::{Returns, statistic::PortfolioStatistic};
 /// Zero returns are excluded (neither wins nor losses). Returns `NaN` for an
 /// empty series or when there are no positive returns.
 #[repr(C)]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.analysis", from_py_object)

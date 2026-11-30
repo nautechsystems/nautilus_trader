@@ -23,7 +23,7 @@ use std::{
 use nautilus_live::book::DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS;
 
 /// Parsed `--scenario`, `--timeout`, and `--rounds` arguments plus the venue's own flags.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StressArgs {
     scenario: String,
     timeout_secs: u64,
@@ -137,7 +137,7 @@ impl Display for StressArgs {
 }
 
 /// A venue flag and the value used when the flag is absent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Flag {
     /// Flag name without the leading `--`.
     pub(crate) name: &'static str,

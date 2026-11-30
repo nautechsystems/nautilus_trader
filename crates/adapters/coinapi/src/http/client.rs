@@ -79,7 +79,7 @@ static FLAT_FILES_URL: LazyLock<Url> = LazyLock::new(|| {
 /// This is a local safety limit, not the provider's billing ledger, and it does
 /// not coordinate with other clients. Flat Files downloads use separate provider billing and do
 /// not consume this REST allowance. Both services share the concurrency and retry controls.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct CoinApiHttpConfig {
     /// Base URL including the version prefix; accepts local simulated peers.
     pub base_url: String,
@@ -116,7 +116,7 @@ impl Default for CoinApiHttpConfig {
 ///
 /// `is_truncated` reports that the credit budget stopped paging before the window or limit was
 /// exhausted.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryPages<T> {
     pub records: Vec<T>,
     pub is_truncated: bool,

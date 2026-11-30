@@ -35,7 +35,7 @@ use crate::common::{
 };
 
 /// Market data type for switching between real-time and frozen/delayed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -75,7 +75,7 @@ impl From<MarketDataType> for ibapi::market_data::MarketDataType {
 }
 
 /// Configuration for Interactive Brokers data client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default)]
 #[cfg_attr(
     feature = "python",
@@ -171,7 +171,7 @@ impl Default for InteractiveBrokersDataClientConfig {
 }
 
 /// Configuration for Interactive Brokers execution client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default)]
 #[cfg_attr(
     feature = "python",
@@ -232,7 +232,7 @@ impl Default for InteractiveBrokersExecutionClientConfig {
 }
 
 /// Symbology method for converting between IB contracts and Nautilus instrument IDs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -259,7 +259,7 @@ pub enum SymbologyMethod {
 }
 
 /// Configuration for Interactive Brokers instrument provider.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default)]
 #[cfg_attr(
     feature = "python",
@@ -358,7 +358,7 @@ where
 }
 
 /// Trading mode for Dockerized IB Gateway.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(

@@ -2146,7 +2146,7 @@ impl DataClient for DeriveDataClient {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum TickerFeed {
     Quote,
     Mark,
@@ -2155,7 +2155,7 @@ enum TickerFeed {
     Greeks,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ChannelOwner {
     BookDeltas(InstrumentId),
     BookDepth(InstrumentId),
@@ -2194,7 +2194,7 @@ struct RemovedSubscription {
     channel_empty: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct SubscriptionDispatchState {
     book_sync: BookSyncTracker,
     active_book_delta_channels: Arc<AtomicMap<InstrumentId, String>>,
@@ -2209,7 +2209,7 @@ struct SubscriptionDispatchState {
     quote_cache: Arc<Mutex<QuoteCache>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct SubscriptionLifecycle {
     snapshot_timeout: Duration,
     registry: Arc<ChannelSubscriptionRegistry>,

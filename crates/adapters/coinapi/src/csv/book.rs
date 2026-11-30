@@ -408,7 +408,7 @@ struct Row<'a> {
     ts_init: UnixNanos,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::Display)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 enum UpdateType<'a> {
     Snapshot,

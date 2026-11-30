@@ -38,7 +38,7 @@ use super::{AccountAdjustmentOutcome, ExchangeContext, SimulationModule, Simulat
 use crate::python::modules::PySimulationModule;
 
 /// Daily long and short swap rates for a CFD instrument.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.backtest", from_py_object)
@@ -69,7 +69,7 @@ impl CfdSwapRate {
 }
 
 /// Simulates daily CFD swap adjustments at a configurable rollover time and time zone.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.backtest")
@@ -93,7 +93,7 @@ pub struct CfdSwapModule {
     unapplied_swap_totals: RefCell<AHashMap<Currency, Decimal>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct RolloverDayState {
     date: Date,
     warned_failures: AHashSet<(Date, InstrumentId, CfdSwapFailureKind)>,
@@ -101,14 +101,14 @@ struct RolloverDayState {
     pending_end_date: Option<Date>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum CfdSwapFailureKind {
     Engine,
     Price,
     Xrate,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct SwapAdjustment {
     booking_date: Date,
     amount: Money,

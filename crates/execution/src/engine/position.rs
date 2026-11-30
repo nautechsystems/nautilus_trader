@@ -26,7 +26,7 @@ use nautilus_model::{
 };
 
 /// Position state snapshot published to the `snapshots.position.{position_id}` topic.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PositionStateSnapshot {
     /// The position state at the time of the snapshot.
     pub position: Position,

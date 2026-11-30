@@ -162,7 +162,7 @@ impl AsyncWrite for ProxiedStream {
 }
 
 /// Parsed components of a target WebSocket URL needed by the proxy hop.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WsTarget {
     /// Host name for DNS / SNI / `CONNECT` request line.
     pub host: String,

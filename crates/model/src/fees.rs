@@ -34,7 +34,7 @@ use crate::{
 ///
 /// Rates are expressed as decimals (for example `0.001` is 0.1%). Negative
 /// maker rates represent rebates where the venue supports them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MakerTakerFeeRates {
     /// The maker fee rate.
     pub maker: Decimal,
@@ -79,7 +79,7 @@ impl MakerTakerFeeRates {
 /// Resolution is deterministic: an exact [`InstrumentId`] override wins, otherwise
 /// the default applies. Absent configuration is represented by the absence of a
 /// schedule (`None` at the owner), which is distinct from an explicit zero rate.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MakerTakerFeeSchedule {
     /// The default rates applied when no override matches.
     pub default: MakerTakerFeeRates,

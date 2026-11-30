@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{backoff::ExponentialBackoff, dst};
 
 /// Configuration for retry behavior.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RetryConfig {
     /// Maximum number of retry attempts (total attempts = 1 initial + `max_retries`).

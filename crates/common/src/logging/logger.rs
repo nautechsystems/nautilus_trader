@@ -104,7 +104,7 @@ static LOGGER_HANDLE: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(No
 
 static LOGGER_WRITER_PID: AtomicU32 = AtomicU32::new(0);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LoggerLifecycle {
     Uninitialized,
     Running,
@@ -137,7 +137,7 @@ enum TestGuardAcquire {
 static SHUTDOWN_ON_ERROR: OnceLock<ShutdownOnError> = OnceLock::new();
 
 /// The first error log captured after shutdown-on-error is armed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShutdownOnErrorTrigger {
     /// The UNIX timestamp (ns) of the error log.
     pub timestamp: UnixNanos,
@@ -261,7 +261,7 @@ fn shutdown_on_error() -> &'static ShutdownOnError {
 }
 
 /// Producer-side filtering policy derived from [`LoggerConfig`].
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct FilterPolicy {
     /// Module filters pre-sorted by descending path length for longest-prefix lookup.
     modules_by_longest_prefix: Vec<(Ustr, LevelFilter)>,

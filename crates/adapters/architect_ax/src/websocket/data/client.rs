@@ -62,7 +62,7 @@ const AX_TOPIC_DELIMITER: char = ':';
 pub type AxWsResult<T> = Result<T, AxWsClientError>;
 
 /// Error type for the Ax WebSocket client.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum AxWsClientError {
     /// Transport/connection error.
     Transport(String),
@@ -92,7 +92,7 @@ impl Display for AxWsClientError {
 
 impl std::error::Error for AxWsClientError {}
 
-#[derive(Debug, Default, Clone)]
+#[derive(Clone, Debug, Default)]
 pub struct SymbolDataTypes {
     pub quotes: bool,
     pub trades: bool,

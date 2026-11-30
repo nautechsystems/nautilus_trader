@@ -57,14 +57,14 @@ pub enum DataEvent {
 }
 
 /// System command variants routed to a live node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Display)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Display)]
 pub enum SystemCommand {
     #[strum(transparent)]
     ReconnectSocket(system::ReconnectSocket),
 }
 
 /// System event variants routed to a live node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Display)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Display)]
 pub enum SystemEvent {
     #[strum(transparent)]
     SocketState(system::SocketStateChange),

@@ -77,14 +77,14 @@ const POOL_EVENT_SYNC_VERSION_PROTOCOL_FEE: u32 = 1;
 const POOL_EVENT_SYNC_VERSION: u32 = POOL_EVENT_SYNC_VERSION_PROTOCOL_FEE;
 // Block-scoped RPC snapshots include the whole block, so same-block replay must skip every log.
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct PoolEventFamily {
     name: &'static str,
     signature: String,
     introduced_version: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct PoolEventSyncRange {
     from_block: u64,
     families: Vec<PoolEventFamily>,
@@ -119,7 +119,7 @@ pub struct BlockchainDataClientCore {
 }
 
 /// Outcome of validating a pool snapshot against on-chain state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotValidation {
     /// Hydrated from chain and matched the profiler state.
     OnChain,

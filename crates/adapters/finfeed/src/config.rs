@@ -45,7 +45,7 @@ use crate::{http::client::FinFeedHttpConfig, instruments::FinFeedInstrumentSelec
 ///
 /// Creating a config does not read credentials or connect. If `api_key` is absent, the data
 /// client reads `FINFEED_API_KEY` once at client construction.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",

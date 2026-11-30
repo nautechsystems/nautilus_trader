@@ -121,7 +121,7 @@ struct CaptureConfig {
     timeout_secs: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 struct FixtureManifest {
     command: String,
     captured_at: String,
@@ -131,7 +131,7 @@ struct FixtureManifest {
     fixtures: Vec<FixtureRecord>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 struct FixtureRecord {
     name: String,
     category: String,
@@ -143,13 +143,13 @@ struct FixtureRecord {
     sbe_header: Option<SbeHeaderRecord>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 struct FixtureMetadata {
     fixture: FixtureRecord,
     captured_at: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 struct SbeHeaderRecord {
     block_length: u16,
     template_id: u16,

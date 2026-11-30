@@ -23,7 +23,7 @@ use crate::common::{
     parse::{deserialize_f64_or_string, deserialize_opt_f64_or_string, deserialize_uppercase},
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 /// The metadata of a particular instrument.
 /// See <https://docs.tardis.dev/api/instruments-metadata-api>.
@@ -96,7 +96,7 @@ pub struct TardisInstrumentInfo {
     pub extra: serde_json::Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 /// The changes info returned by the exchanges API.
 pub struct TardisInstrumentChanges {

@@ -21,7 +21,7 @@ use super::{StateStore, clock, nanos::Nanos, quota::Quota};
 ///
 /// `t` is one cell's weight in time, `tau` is the burst capacity in time, and `tat` is the
 /// theoretical arrival time used to calculate the next admissible request.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StateSnapshot {
     t: Nanos,
     tau: Nanos,

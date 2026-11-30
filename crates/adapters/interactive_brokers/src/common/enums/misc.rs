@@ -18,7 +18,7 @@
 use std::fmt::Display;
 
 /// Interactive Brokers order origin values.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -76,7 +76,7 @@ impl IbOrderOrigin {
 }
 
 /// Interactive Brokers institutional short-sale slot values.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -137,7 +137,7 @@ impl IbShortSaleSlot {
 }
 
 /// Interactive Brokers volatility type values.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -195,7 +195,7 @@ impl IbVolatilityType {
 }
 
 /// Interactive Brokers VOL order reference price type values.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -253,7 +253,7 @@ impl IbReferencePriceType {
 }
 
 /// Interactive Brokers BOX auction strategy values.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -307,7 +307,7 @@ impl Display for IbAuctionStrategy {
 }
 
 /// Interactive Brokers option exercise action values.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -368,7 +368,7 @@ impl IbExerciseAction {
 }
 
 /// Interactive Brokers news article type values.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -426,7 +426,7 @@ impl IbArticleType {
 }
 
 /// Interactive Brokers builder auction type values.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -479,7 +479,7 @@ impl Display for IbAuctionType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -529,7 +529,7 @@ impl Display for IbRule80A {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -565,7 +565,7 @@ impl Display for IbOrderOpenClose {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -605,7 +605,7 @@ impl Display for IbTwapStrategyType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -645,7 +645,7 @@ impl Display for IbRiskAversion {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -681,7 +681,7 @@ impl Display for IbLegAction {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -719,7 +719,7 @@ impl Display for IbFundDistributionPolicyIndicator {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -770,7 +770,7 @@ impl Display for IbFundAssetType {
 }
 
 /// Bond identifier discriminator for the rust-ibapi payload enum.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(

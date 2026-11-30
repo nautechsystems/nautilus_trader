@@ -4658,7 +4658,7 @@ fn rest_l3_queue_order(
     order
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum QueueEvent {
     Add { id: OrderId, size: u64 },
     Update { id: OrderId, size: u64 },

@@ -53,7 +53,7 @@ use crate::{
 
 /// What the dispatch keeps of a spot order this client does not track: the fields its frames
 /// stated, and whether one reported it triggered.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct SpotOrderShape {
     retained: RetainedOrderFields,
     triggered: bool,

@@ -50,7 +50,7 @@ pub const ORDER_FLAG_LONG_TERM: u32 = 64;
 /// - **ShortTerm**: Lower latency/fees, expire by block height (max 20 blocks ~30s)
 /// - **LongTerm**: Stored on-chain, expire by timestamp, explicit cancel events
 /// - **Conditional**: Triggered by price conditions, always stored on-chain
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrderLifetime {
     /// Short-term orders expire by block height (max 20 blocks).
     /// Lower latency and fees, but expire silently without cancel events.
@@ -132,7 +132,7 @@ impl OrderLifetime {
 }
 
 /// Conditional order types supported by dYdX.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConditionalOrderType {
     /// Triggers at trigger price, executes as market order.
     StopMarket,
@@ -145,7 +145,7 @@ pub enum ConditionalOrderType {
 }
 
 /// Parameters for a limit order in batch submission.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct LimitOrderParams {
     /// Instrument to trade.
     pub instrument_id: InstrumentId,
@@ -172,7 +172,7 @@ pub struct LimitOrderParams {
 }
 
 /// Contains the raw bytes and metadata for retry handling.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PreparedTransaction {
     /// Serialized transaction bytes.
     pub tx_bytes: Vec<u8>,
@@ -187,7 +187,7 @@ pub struct PreparedTransaction {
 /// This context is registered before transaction submission and used by the
 /// WebSocket handler to correlate incoming order updates with the original
 /// submission request, similar to Deribit's `order_contexts` pattern.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct OrderContext {
     /// Nautilus client order ID.
     pub client_order_id: ClientOrderId,

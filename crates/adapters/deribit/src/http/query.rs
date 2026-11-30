@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use super::models::{DeribitCurrency, DeribitProductType};
 
 /// Instrument kind filter for `/public/get_expirations` endpoint.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeribitExpirationKind {
     /// Future contract expirations.
@@ -37,7 +37,7 @@ pub enum DeribitExpirationKind {
 }
 
 /// Query parameters for `/public/get_expirations` endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option))]
 pub struct GetExpirationsParams {
     /// Settlement currency, `any`, or `grouped`.
@@ -69,7 +69,7 @@ impl GetExpirationsParams {
 }
 
 /// Query parameters for `/public/get_instruments` endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option))]
 pub struct GetInstrumentsParams {
     /// Currency filter
@@ -113,14 +113,14 @@ impl GetInstrumentsParams {
 }
 
 /// Query parameters for `/public/get_instrument` endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 pub struct GetInstrumentParams {
     /// Instrument name (e.g., "BTC-PERPETUAL", "ETH-25MAR23-2000-C")
     pub instrument_name: String,
 }
 
 /// Query parameters for `/public/get_combos` endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option))]
 pub struct GetCombosParams {
     /// Currency to query.
@@ -142,7 +142,7 @@ impl GetCombosParams {
 }
 
 /// Query parameters for `/private/get_account_summaries` endpoint.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GetAccountSummariesParams {
     /// The user id for the subaccount.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -164,7 +164,7 @@ impl GetAccountSummariesParams {
 }
 
 /// Query parameters for `/public/get_last_trades_by_instrument_and_time` endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option))]
 pub struct GetLastTradesByInstrumentAndTimeParams {
     /// Instrument name (e.g., "BTC-PERPETUAL")
@@ -208,7 +208,7 @@ impl GetLastTradesByInstrumentAndTimeParams {
 /// Mirrors the per-instrument variant but selects trades by currency and
 /// (optionally) product kind. Required to backfill combo trades, which are
 /// not accessible via the instrument-scoped endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option))]
 pub struct GetLastTradesByCurrencyParams {
     /// Currency to query.
@@ -276,7 +276,7 @@ impl GetLastTradesByCurrencyParams {
 }
 
 /// Query parameters for `/public/get_tradingview_chart_data` endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GetTradingViewChartDataParams {
     /// Instrument name (e.g., "BTC-PERPETUAL")
     pub instrument_name: String,
@@ -308,7 +308,7 @@ impl GetTradingViewChartDataParams {
 }
 
 /// Query parameters for `/public/get_order_book` endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option))]
 pub struct GetOrderBookParams {
     /// Instrument name (e.g., "BTC-PERPETUAL")
@@ -334,7 +334,7 @@ impl GetOrderBookParams {
 
 /// Query parameters for `/private/get_order_state` endpoint.
 /// Retrieves a single order by its ID.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GetOrderStateParams {
     /// The order ID to look up.
     pub order_id: String,
@@ -352,7 +352,7 @@ impl GetOrderStateParams {
 
 /// Query parameters for `/private/get_open_orders` endpoint.
 /// Retrieves all open orders across all currencies and instruments.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GetOpenOrdersParams {}
 
 impl GetOpenOrdersParams {
@@ -365,7 +365,7 @@ impl GetOpenOrdersParams {
 
 /// Query parameters for `/private/get_open_orders_by_instrument` endpoint.
 /// Retrieves open orders for a specific instrument.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option))]
 pub struct GetOpenOrdersByInstrumentParams {
     /// Instrument name (e.g., "BTC-PERPETUAL")
@@ -390,7 +390,7 @@ impl GetOpenOrdersByInstrumentParams {
 
 /// Query parameters for `/private/get_order_history_by_instrument` endpoint.
 /// Retrieves historical orders for a specific instrument.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option))]
 pub struct GetOrderHistoryByInstrumentParams {
     /// Instrument name (e.g., "BTC-PERPETUAL")
@@ -435,7 +435,7 @@ impl GetOrderHistoryByInstrumentParams {
 
 /// Query parameters for `/private/get_order_history_by_currency` endpoint.
 /// Retrieves historical orders for a specific currency.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option))]
 pub struct GetOrderHistoryByCurrencyParams {
     /// Currency filter
@@ -485,7 +485,7 @@ impl GetOrderHistoryByCurrencyParams {
 
 /// Query parameters for `/private/get_user_trades_by_instrument_and_time` endpoint.
 /// Retrieves user trades for a specific instrument within a time range.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option))]
 pub struct GetUserTradesByInstrumentAndTimeParams {
     /// Instrument name (e.g., "BTC-PERPETUAL")
@@ -530,7 +530,7 @@ impl GetUserTradesByInstrumentAndTimeParams {
 
 /// Query parameters for `/private/get_user_trades_by_currency_and_time` endpoint.
 /// Retrieves user trades for a specific currency within a time range.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option))]
 pub struct GetUserTradesByCurrencyAndTimeParams {
     /// Currency filter
@@ -575,7 +575,7 @@ impl GetUserTradesByCurrencyAndTimeParams {
 }
 
 /// Query parameters for `/public/get_book_summary_by_currency` endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option))]
 pub struct GetBookSummaryByCurrencyParams {
     /// Currency filter (e.g., "BTC", "ETH")
@@ -598,7 +598,7 @@ impl GetBookSummaryByCurrencyParams {
 }
 
 /// Query parameters for `/public/ticker` endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GetTickerParams {
     /// Instrument name (e.g., "BTC-28FEB26-65000-C")
     pub instrument_name: String,
@@ -606,7 +606,7 @@ pub struct GetTickerParams {
 
 /// Query parameters for `/private/get_positions` endpoint.
 /// Retrieves positions for a specific currency.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option))]
 pub struct GetPositionsParams {
     /// Currency filter

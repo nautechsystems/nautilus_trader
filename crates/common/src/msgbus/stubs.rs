@@ -36,11 +36,11 @@ use crate::{
 };
 
 /// Minimal message payload for message bus tests.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct StubMessage;
 
 /// No-op handler for message bus tests.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct StubMessageHandler {
     id: Ustr,
 }
@@ -60,7 +60,7 @@ pub fn get_stub_shareable_handler(id: Option<Ustr>) -> ShareableMessageHandler {
 }
 
 /// Handler that tracks whether it has been called.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct CallCheckHandler {
     id: Ustr,
     called: Arc<AtomicBool>,
@@ -108,7 +108,7 @@ pub fn get_call_check_handler(id: Option<Ustr>) -> (ShareableMessageHandler, Cal
 }
 
 /// Handler that saves messages it receives (for Any-based routing).
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct AnySavingHandler<T> {
     id: Ustr,
     messages: Rc<RefCell<Vec<T>>>,
@@ -207,7 +207,7 @@ pub fn get_response_saving_handler<T: Clone + 'static>(
 }
 
 /// Typed handler which saves the messages it receives (no downcast needed).
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct TypedMessageSavingHandler<T> {
     id: Ustr,
     messages: Rc<RefCell<Vec<T>>>,
@@ -260,7 +260,7 @@ pub fn get_typed_message_saving_handler<T: Clone + 'static>(
 ///
 /// Unlike [`TypedMessageSavingHandler`] which borrows messages, this handler
 /// takes ownership which is required for `IntoEndpointMap` endpoints.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct TypedIntoMessageSavingHandler<T> {
     id: Ustr,
     messages: Rc<RefCell<Vec<T>>>,

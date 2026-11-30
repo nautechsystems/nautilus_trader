@@ -280,7 +280,7 @@ impl Ed25519Credential {
 }
 
 /// Error type for Ed25519 credential creation.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum Ed25519CredentialError {
     /// The private key is not valid base64.
     InvalidBase64(String),

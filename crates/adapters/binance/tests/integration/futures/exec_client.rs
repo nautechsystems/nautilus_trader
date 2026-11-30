@@ -155,7 +155,7 @@ fn exchange_info_coinm_response() -> serde_json::Value {
     load_fixture("exchange_info_delivery_coinm.json")
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum CommandResponse {
     Success,
     AmbiguousFailure,

@@ -1305,7 +1305,7 @@ async fn rest(State(wire): State<Arc<BinanceWire>>, uri: Uri, headers: HeaderMap
 }
 
 // One raw diff as the venue sent it, before adapter parsing
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct WireDiff {
     first: u64,
     last: u64,
@@ -1603,7 +1603,7 @@ fn push_bounded<T>(queue: &mut VecDeque<T>, item: T, max: usize) {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct View {
     update_id: u64,
     bids: BTreeMap<Decimal, Decimal>,

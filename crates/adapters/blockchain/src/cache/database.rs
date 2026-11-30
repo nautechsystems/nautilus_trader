@@ -89,7 +89,7 @@ pub(crate) struct ExecutionVerificationBootstrap<'a> {
     pub migration: Option<&'a ExecutionVerificationMigration>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExecutionVerificationMigrationSnapshot {
     pub intents: Vec<ExecutionIntentRow>,
     pub hashes: Vec<ExecutionTransactionHashRow>,
@@ -114,7 +114,7 @@ pub(crate) struct ExecutionVerificationMigrationRecord {
     pub decisions: Vec<ExecutionVerificationDecision>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExecutionVerifiedHeader {
     pub number: u64,
     pub hash: String,
@@ -129,7 +129,7 @@ pub(crate) struct ExecutionVerificationPosition {
     pub finalized_tip: ExecutionVerifiedHeader,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExecutionVerificationDecision {
     pub read_class: &'static str,
     pub height_start: Option<u64>,
@@ -236,7 +236,7 @@ pub(crate) struct ExecutionPayloadLease {
     _transaction: Transaction<'static, Postgres>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExecutionPayloadCheck {
     pub protected: bool,
     pub deployment_id: Option<String>,
@@ -249,13 +249,13 @@ pub(crate) struct ExecutionPayloadCheck {
 }
 
 /// Database interface for persisting and retrieving blockchain entities and domain objects.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct BlockchainCacheDatabase {
     /// PostgreSQL connection pool used for database operations.
     pool: PgPool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExecutionIntentReservationStage {
     BeforeCommit,
     Commit,

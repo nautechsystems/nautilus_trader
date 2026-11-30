@@ -50,14 +50,14 @@ use crate::common::server::{
     create_test_instrument, start_test_server as start_common_test_server,
 };
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum RequiredInstrumentCachePath {
     BookSnapshot,
     Trades,
     Bars,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum ReportFamily {
     OpenOrders,
     HistoricalOrders,

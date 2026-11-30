@@ -60,7 +60,7 @@ use crate::order_replay::transform_order;
 /// A `Currency` serializes as its bare code, which only resolves in a process where that code is
 /// already registered, so a currency minted at runtime could not be restored. This record carries
 /// the same fields the Postgres `currency` table stores, keeping the two backends equivalent.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct CurrencyRecord {
     pub code: String,
     pub precision: u8,
@@ -2581,7 +2581,7 @@ mod tests {
         );
     }
 
-    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq, Deserialize)]
     struct TimestampPayload {
         ts_event: UnixNanos,
         ts_init: UnixNanos,
