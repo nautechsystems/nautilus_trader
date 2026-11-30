@@ -1329,11 +1329,23 @@ impl FeatherWriter {
         }
     }
 
-    // Seals the file at `path` without its newest rows, which open the next file. They are copied
-    // to a durable held file, named after the file, before they are cut off it, and the copy
-    // becomes the next file once the file is sealed, so a crash in between leaves the rows in one
-    // of the two (`recover_held_copy`).
+    // Seals the file at `path` without its newest rows, which open the next file. A file holding
+    // some of them is flushed to hold all of them, then they are copied to a durable held file,
+    // named after the file, before they are cut off it, and the copy becomes the next file once
+    // the file is sealed, so a crash in between leaves the rows in one of the two
+    // (`recover_held_copy`).
     fn hold_newest(&mut self, path: &FileWriterPath) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(file) = self.writers.get_mut(path)
+            && file
+                .newest
+                .as_ref()
+                .is_some_and(|newest| newest.offset.is_some())
+            && let Err(e) = file.flush()
+        {
+            self.abandon_file(path);
+            return Err(e.into());
+        }
+
         let Some(file) = self.writers.get(path) else {
             return Ok(());
         };
