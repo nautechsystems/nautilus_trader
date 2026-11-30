@@ -370,15 +370,19 @@ mod tests {
     }
 
     #[rstest]
+    #[case::default(None)]
+    #[case::disabled(Some(0))]
+    #[case::one_retry(Some(1))]
     #[tokio::test]
-    async fn data_factory_propagates_configured_proxy() {
+    async fn data_factory_configures_proxy_and_gamma_retries(#[case] max_retries: Option<u32>) {
         const USERNAME: &str = "proxytest";
         const SECRET: &str = "http-client-proxy-secret";
-        let (proxy_addr, requests) = spawn_rejecting_proxy(6).await;
+        let gamma_attempts = usize::try_from(max_retries.unwrap_or(3)).unwrap() + 1;
+        let (proxy_addr, requests) = spawn_rejecting_proxy(gamma_attempts + 2).await;
         let proxy_url = format!("http://{USERNAME}:{SECRET}@{proxy_addr}");
         let (data_tx, _data_rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
         replace_data_event_sender(data_tx);
-        let config = PolymarketDataClientConfig {
+        let mut config = PolymarketDataClientConfig {
             base_url_http: Some("https://clob-public.fixture".to_string()),
             base_url_ws: Some("wss://market.fixture/ws".to_string()),
             base_url_gamma: Some("https://gamma.fixture".to_string()),
@@ -388,12 +392,13 @@ mod tests {
             http_timeout_secs: 2,
             ..PolymarketDataClientConfig::default()
         };
+        config.gamma_http_max_retries = max_retries.unwrap_or(config.gamma_http_max_retries);
         let client = PolymarketDataClientFactory::create_client(POLYMARKET, &config).unwrap();
 
         let mut gamma = Box::pin(client.provider().http_client().request_tags());
 
         // Advance backoff after completed CONNECT attempts; keep socket I/O on the real clock
-        for completed in 1..=3 {
+        for completed in 1..gamma_attempts {
             tokio::select! {
                 biased;
                 result = &mut gamma => panic!("Gamma retries ended early: {result:?}"),
@@ -445,7 +450,7 @@ mod tests {
 
         assert_eq!(
             request_lines,
-            std::iter::repeat_n("CONNECT gamma.fixture:443 HTTP/1.1", 4)
+            std::iter::repeat_n("CONNECT gamma.fixture:443 HTTP/1.1", gamma_attempts)
                 .chain([
                     "CONNECT clob-public.fixture:443 HTTP/1.1",
                     "CONNECT data.fixture:443 HTTP/1.1",

@@ -3289,6 +3289,7 @@ Class/struct: `PolymarketDataClientConfig`.
 | `api_key`, `api_secret`, `passphrase` | `None`    | CLOB L2 credentials for PolyBolt price channels; fall back to `POLYMARKET_*` variables.       |
 | `proxy_url`                           | `None`    | HTTP or HTTPS proxy for every data transport.                                                 |
 | `http_timeout_secs`                   | `60`      | HTTP timeout in seconds.                                                                      |
+| `gamma_http_max_retries`              | `3`       | Gamma client retries per HTTP request. `0` disables these retries.                            |
 | `ws_timeout_secs`                     | `30`      | Positive WebSocket timeout in seconds per connection attempt, including reconnects.           |
 | `ws_max_subscriptions`                | `200`     | Per-connection subscription cap; the market pool shards across connections at this bound.     |
 | `update_instruments_interval_mins`    | `60`      | Interval (minutes) between instrument catalog refreshes. `None` disables periodic refresh.    |
@@ -3311,7 +3312,10 @@ Class/struct: `PolymarketDataClientConfig`.
 | `book_stale_check_interval_secs`      | `5`       | Interval (seconds) between book feed staleness checks.                                        |
 | `book_stale_threshold_secs`           | `0`       | Maximum book feed silence in seconds before reporting stale; `0` disables the monitor.        |
 
-Retry delays must be finite and nonnegative, and the maximum must be at least the initial delay.
+The HTTP transport can still replay Gamma requests after certain HTTP/2 errors. Auto-load and
+market resolution use separate retry policies.
+
+Auto-load retry delays must be finite and nonnegative, and the maximum must be at least the initial delay.
 Both must fit in a Rust duration after adding up to 25% jitter. A zero delay permits an immediate retry;
 use `auto_load_max_retries=0` to disable retries.
 

@@ -198,6 +198,7 @@ impl PolymarketDataClient {
             .with_connect_timeout(config.ws_timeout_secs)
             .with_socket_factory(socket_factory.clone());
         let polybolt_socket_control = Some(socket_factory.control(POLYBOLT_STREAMS_ENDPOINT));
+        let gamma_client = gamma_client.with_http_max_retries(config.gamma_http_max_retries);
         let provider =
             PolymarketInstrumentProvider::new(gamma_client, config.instrument_config.clone())?;
         let configured_fetch_max_concurrency = config.new_market_fetch_max_concurrency;

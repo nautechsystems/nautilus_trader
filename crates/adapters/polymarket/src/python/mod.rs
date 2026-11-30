@@ -350,6 +350,10 @@ fn extract_data_config_from_pyobject(
         .map(|value| value.extract::<u64>())
         .transpose()?
         .unwrap_or(default.http_timeout_secs);
+    let gamma_http_max_retries = getattr_optional(obj, "gamma_http_max_retries")?
+        .map(|value| value.extract::<u32>())
+        .transpose()?
+        .unwrap_or(default.gamma_http_max_retries);
     let ws_timeout_secs = getattr_optional(obj, "ws_timeout_secs")?
         .map(|value| value.extract::<u64>())
         .transpose()?
@@ -448,6 +452,7 @@ fn extract_data_config_from_pyobject(
         passphrase,
         proxy_url,
         http_timeout_secs,
+        gamma_http_max_retries,
         ws_timeout_secs,
         ws_max_subscriptions,
         update_instruments_interval_mins,
@@ -698,6 +703,7 @@ mod tests {
             config_kwargs
                 .set_item("proxy_url", "http://proxy.example:18085")
                 .unwrap();
+            config_kwargs.set_item("gamma_http_max_retries", 0).unwrap();
             config_kwargs.set_item("ws_timeout_secs", 41).unwrap();
             config_kwargs.set_item("ws_max_subscriptions", 512).unwrap();
             config_kwargs
@@ -784,6 +790,7 @@ mod tests {
                 rust_config.base_url_data_api.as_deref(),
                 Some("https://data.example")
             );
+            assert_eq!(rust_config.gamma_http_max_retries, 0);
             assert_eq!(rust_config.ws_timeout_secs, 41);
             assert_eq!(rust_config.ws_max_subscriptions, 512);
             assert_eq!(
