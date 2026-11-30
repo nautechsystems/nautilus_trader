@@ -111,9 +111,10 @@ per instrument class. Rows of every identifier share their type's file and carry
 column, which promotion uses to write each identifier's catalog directory. Promotion then drops the
 column, so promoted files have the same schema as files written directly to the catalog.
 
-A flush appends the records buffered since the previous flush to the open file as one Arrow record
-batch, without starting a new file. Promotion first seals the open files, so each promotion takes the
-records written so far; it does not promise immediate catalog visibility. With no promotion interval,
+A flush appends the records buffered since the previous flush to the open file, as one Arrow record
+batch and the records at the file's latest `ts_init` as another, without starting a new file.
+Promotion first seals the open files, so each promotion takes the records written so far except those
+at each file's latest `ts_init`; it does not promise immediate catalog visibility. With no promotion interval,
 records remain staged until close-time promotion or manual conversion. Queries see the records after
 promotion succeeds.
 

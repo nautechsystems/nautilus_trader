@@ -1338,7 +1338,7 @@ mod tests {
         writer.maybe_promote().unwrap();
 
         // Data staged during the idle interval promotes once the next interval is due, except the
-        // newest row
+        // newest row.
         writer.catalog.params = None;
         writer.core.write_data(Data::Quote(sample_quote())).unwrap();
         writer.core.write_data(Data::Quote(quote_at(29))).unwrap();
@@ -1418,7 +1418,7 @@ mod tests {
     }
 
     // Adapters stamp every row decoded from one venue message with one `ts_init` and stage each
-    // row on its own, so a promotion can fall between two rows sharing it
+    // row on its own, so a promotion can fall between two rows sharing it.
     fn interval_writer(root: &Path) -> (ParquetWriter, Arc<AtomicU64>) {
         let staging = root.join("live").join("run-shared");
         let catalog = CatalogConnectConfig::new(root.to_string_lossy(), None);
@@ -1531,7 +1531,7 @@ mod tests {
         }
     }
 
-    // Windows locks block reads of the open files, so only unix copies them
+    // Windows locks block reads of the open files, so only Unix copies them
     #[rstest]
     #[cfg(unix)]
     #[case::after_promotion(false)]

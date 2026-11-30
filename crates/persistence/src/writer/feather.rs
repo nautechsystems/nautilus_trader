@@ -337,8 +337,9 @@ pub(crate) const FEATHER_HELD_EXTENSION: &str = "feather.held";
 /// The rows at the file's last `ts_init` are kept apart while nothing follows them, as the newest
 /// rows: a later write can still share their `ts_init`, so a promotion seal moves them to the next
 /// file (`FeatherWriter::seal_for_promotion`). A row with a later `ts_init` makes them older rows.
-/// So does a late row, one at or before the last `ts_init`, and the file then has no newest rows
-/// until a row with a later `ts_init` arrives.
+/// So does a late row, one before the last `ts_init`, and the file then has no newest rows until a
+/// row with a later `ts_init` arrives. The row count that triggers a write counts older rows only:
+/// the newest rows are written on flush, on seal, when size rotation may be due, or once older.
 struct FeatherFile {
     writer: StreamWriter<CountingWriter<BufWriter<File>>>,
     partial_path: PathBuf,
@@ -357,21 +358,20 @@ struct FeatherFile {
 }
 
 /// The rows at a file's last `ts_init`, which follow every other row of the file.
+#[derive(Default)]
 struct NewestRows {
     batches: Vec<RecordBatch>,
     /// How many of `batches` the file has written.
     written: usize,
+    unwritten_bytes: u64,
     /// The file size before the first written batch, where cutting the rows off the file ends it.
     offset: Option<u64>,
 }
 
 impl NewestRows {
-    fn new(batches: Vec<RecordBatch>) -> Self {
-        Self {
-            batches,
-            written: 0,
-            offset: None,
-        }
+    fn push(&mut self, batch: RecordBatch) {
+        self.unwritten_bytes += batch.get_array_memory_size() as u64;
+        self.batches.push(batch);
     }
 }
 
@@ -404,9 +404,16 @@ impl FeatherFile {
             schema,
             rotation_config,
         )?;
-        file.newest = Some(NewestRows::new(newest));
+        let mut rows = NewestRows::default();
+
+        for batch in newest {
+            rows.push(batch);
+        }
+
+        file.newest = Some(rows);
         file.last_ts_init = Some(ts_init);
         file.flush()?;
+        file.check_size_rotation()?;
 
         // The copy must be durable before the rows are cut off the owner
         file.writer.get_ref().inner.get_ref().sync_all()?;
@@ -459,68 +466,103 @@ impl FeatherFile {
         })
     }
 
-    // Appends the batch and notes when size rotation is due
-    fn write_record_batch(
+    // Appends the batches and notes when size rotation is due
+    fn write_record_batches(
         &mut self,
-        batch: &RecordBatch,
+        batches: &[RecordBatch],
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let batch = if batch.schema() == self.schema {
-            batch.clone()
-        } else {
-            RecordBatch::try_new(self.schema.clone(), batch.columns().to_vec())?
-        };
+        let batches = batches
+            .iter()
+            .filter(|batch| batch.num_rows() > 0)
+            .map(|batch| {
+                if batch.schema() == self.schema {
+                    Ok(batch.clone())
+                } else {
+                    RecordBatch::try_new(self.schema.clone(), batch.columns().to_vec())
+                }
+            })
+            .collect::<Result<Vec<_>, ArrowError>>()?;
 
-        self.stage(batch)?;
+        self.stage(batches)?;
 
         if self.buffer_rows >= DEFAULT_DATA_BATCH_CHUNK_SIZE {
             self.write_older()?;
         }
 
+        self.check_size_rotation()?;
+        Ok(())
+    }
+
+    // Writes the rows once the file may reach `max_size`, and notes when it has
+    fn check_size_rotation(&mut self) -> Result<(), ArrowError> {
         let Some(max_size) = self.max_size else {
             return Ok(());
         };
 
+        let newest_bytes = self
+            .newest
+            .as_ref()
+            .map_or(0, |newest| newest.unwritten_bytes);
+
         // The in-memory size only estimates the encoded size, so write before the exact check
-        if self.size() + self.buffer_bytes >= max_size {
+        if self.size() + self.buffer_bytes + newest_bytes >= max_size {
             self.write_older()?;
+            self.write_newest()?;
         }
 
         self.size_rotation_due = self.size() >= max_size;
         Ok(())
     }
 
-    // Buffers the batch's rows at the newest `ts_init` as the newest rows, and the others before them
-    fn stage(&mut self, batch: RecordBatch) -> anyhow::Result<()> {
-        if batch.num_rows() == 0 {
+    // Buffers the rows at the batches' newest `ts_init` as the newest rows, and the others before
+    // them. Batches written together are staged together, so whatever their order, the rows they
+    // hold at one `ts_init` stay together.
+    fn stage(&mut self, batches: Vec<RecordBatch>) -> anyhow::Result<()> {
+        if batches.is_empty() {
             return Ok(());
         }
 
-        let (first, last) = record_batch_ts_init_range(std::slice::from_ref(&batch))?;
+        let (first, last) = record_batch_ts_init_range(&batches)?;
 
         if first == last
             && self.last_ts_init == Some(last)
             && let Some(newest) = &mut self.newest
         {
-            newest.batches.push(batch);
+            for batch in batches {
+                newest.push(batch);
+            }
+
             return Ok(());
         }
 
         self.release_newest();
 
         if self.last_ts_init.is_some_and(|file_last| last <= file_last) {
-            self.push_older(batch);
+            for batch in batches {
+                self.push_older(batch);
+            }
+
             return Ok(());
         }
 
-        let newest = if first == last {
-            batch
-        } else {
-            let (older, newest) = split_at_ts_init(&batch, last)?;
-            self.push_older(older);
-            newest
-        };
+        let mut newest = NewestRows::default();
 
-        self.newest = Some(NewestRows::new(vec![newest]));
+        for batch in batches {
+            let (batch_first, batch_last) =
+                record_batch_ts_init_range(std::slice::from_ref(&batch))?;
+
+            if batch_first == last {
+                newest.push(batch);
+            } else if batch_last < last {
+                self.push_older(batch);
+            } else {
+                let (older, at_last) = split_at_ts_init(&batch, last)?;
+                self.push_older(older);
+                newest.push(at_last);
+            }
+        }
+
+        self.newest = Some(newest);
         self.last_ts_init = Some(last);
         Ok(())
     }
@@ -556,7 +598,7 @@ impl FeatherFile {
     }
 
     // Writes the newest rows after the older ones as their own batch, so a promotion seal can cut
-    // them off the end of the file
+    // them off the end of the file.
     fn write_newest(&mut self) -> Result<(), ArrowError> {
         let size = self.size();
 
@@ -568,9 +610,13 @@ impl FeatherFile {
             return Ok(());
         }
 
+        // The written rows stay in memory for a promotion seal to copy, as one batch per write
         let batch = concat_batches(&self.schema, &newest.batches[newest.written..])?;
-        newest.offset.get_or_insert(size);
+        newest.batches.truncate(newest.written);
+        newest.batches.push(batch.clone());
         newest.written = newest.batches.len();
+        newest.unwritten_bytes = 0;
+        newest.offset.get_or_insert(size);
         self.writer.write(&batch)
     }
 
@@ -904,11 +950,9 @@ impl FeatherWriter {
             return Ok(());
         };
 
-        for batch in batches {
-            if let Err(e) = file.write_record_batch(batch) {
-                self.abandon_file(&path);
-                return Err(e);
-            }
+        if let Err(e) = file.write_record_batches(batches) {
+            self.abandon_file(&path);
+            return Err(e);
         }
 
         Ok(())
@@ -1325,7 +1369,7 @@ impl FeatherWriter {
         }
 
         // Once cut off the file, the rows are only in the copy, so it opens the next file even
-        // when sealing the file fails
+        // when sealing the file fails.
         let sealed = self.seal_file(path);
 
         if let Err(e) = held.move_to_partial_path() {
@@ -1969,12 +2013,8 @@ fn recover_held_copy(held_path: &Path) -> anyhow::Result<()> {
         return Ok(());
     };
 
-    let owner = held_path.with_extension("");
-    let owner_partial = owner.with_extension(FEATHER_PARTIAL_EXTENSION);
-    recover_partial_feather_file(&owner_partial)?;
-
-    // Its writer still holds the file open
-    if owner_partial.try_exists()? {
+    // A writer renames the copy before unlocking it, and creates it empty before locking it
+    if !held_path.try_exists()? || held.metadata()?.len() == 0 {
         return Ok(());
     }
 
@@ -1988,10 +2028,18 @@ fn recover_held_copy(held_path: &Path) -> anyhow::Result<()> {
         return Ok(());
     };
 
-    let owner_ts_init = match File::open(&owner) {
-        Ok(file) => complete_ts_init_range(&file)?.map(|(_, last)| last),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
+    // The copy is removed before its file is sealed, so a sealed file holds the rows only once
+    // the copy is gone, however a pass ends.
+    let owner = held_path.with_extension("");
+    let owner_partial = owner.with_extension(FEATHER_PARTIAL_EXTENSION);
+    let owner_ts_init = match lock_abandoned_file(&owner_partial)? {
+        Some(file) => complete_ts_init_range(&file)?.map(|(_, last)| last),
+        None if owner_partial.try_exists()? => return Ok(()),
+        None => match File::open(&owner) {
+            Ok(file) => complete_ts_init_range(&file)?.map(|(_, last)| last),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        },
     };
 
     if owner_ts_init == Some(held_ts_init) {
@@ -2002,8 +2050,10 @@ fn recover_held_copy(held_path: &Path) -> anyhow::Result<()> {
             held_path.display(),
             owner.display()
         );
-        return Ok(());
+        return recover_partial_feather_file(&owner_partial);
     }
+
+    recover_partial_feather_file(&owner_partial)?;
 
     let stem = owner.file_stem().unwrap_or_default().to_string_lossy();
     let adopted = owner.with_file_name(format!("{stem}-held.{FEATHER_PARTIAL_EXTENSION}"));
@@ -2115,7 +2165,7 @@ fn recover_partial_feather_file(partial_path: &Path) -> anyhow::Result<()> {
     }
 
     // Any read error other than a write cut short could hide complete batches after it, so the
-    // file waits for a later pass
+    // file waits for a later pass.
     if let Some(e) = tail_error.take_if(|e| !is_cut_short(e)) {
         return Err(e.into());
     }
@@ -2800,6 +2850,63 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::every_identifier_reaches_the_newest(&[("AAA.SIM", 1), ("BBB.SIM", 1), ("AAA.SIM", 2), ("BBB.SIM", 2)])]
+    #[case::one_identifier_reaches_the_newest(&[("AAA.SIM", 1), ("BBB.SIM", 1), ("AAA.SIM", 2)])]
+    fn promotion_seal_holds_the_newest_ts_init_of_a_batch_of_identifiers(
+        #[case] staged: &[(&str, u64)],
+    ) {
+        let temp_dir = TempDir::new().unwrap();
+        let mut writer = unrotated_writer(temp_dir.path());
+        let quotes = staged
+            .iter()
+            .map(|&(instrument_id, ts)| quote_for(instrument_id, ts))
+            .collect();
+
+        writer.write_batch(quotes).unwrap();
+        writer.seal_for_promotion().unwrap();
+        let sealed_at_promotion = sealed_timestamps(temp_dir.path());
+        writer.close().unwrap();
+
+        assert_eq!(sealed_at_promotion, vec![vec![1, 1]]);
+    }
+
+    // Rows written at one `ts_init` count toward the size that rotates the file before the next
+    #[rstest]
+    #[case::written(false)]
+    #[case::held_at_promotion(true)]
+    fn size_rotation_counts_the_newest_ts_init(#[case] promoted: bool) {
+        let temp_dir = TempDir::new().unwrap();
+        let mut writer = FeatherWriter::new(
+            temp_dir.path().to_path_buf(),
+            WriterClock::Test(Arc::new(AtomicU64::new(0))),
+            RotationConfig::Size { max_size: 50_000 },
+            None,
+            Some(0),
+        );
+
+        writer.write(quote_at(1)).unwrap();
+        writer.write_batch(vec![quote_at(2); 2_000]).unwrap();
+
+        if promoted {
+            writer.seal_for_promotion().unwrap();
+        }
+
+        writer.write(quote_at(3)).unwrap();
+        writer.close().unwrap();
+        let rows = sealed_timestamps(temp_dir.path())
+            .iter()
+            .map(|file| (file[0], file.len()))
+            .collect::<Vec<_>>();
+
+        let expected = if promoted {
+            vec![(1, 1), (2, 2_000), (3, 1)]
+        } else {
+            vec![(1, 2_001), (3, 1)]
+        };
+        assert_eq!(rows, expected);
+    }
+
     // The held rows are the next file's first, so they set its interval boundary
     #[rstest]
     fn promotion_seal_starts_the_next_rotation_interval_at_the_held_rows() {
@@ -2819,6 +2926,7 @@ mod tests {
         for ts in [11, 12] {
             writer.write(quote_at(ts)).unwrap();
         }
+
         writer.close().unwrap();
 
         assert_eq!(
@@ -3010,7 +3118,8 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let path = temp_dir.path().join("quotes.feather");
         let mut file = FeatherFile::create(&path, &schema, &RotationConfig::NoRotation).unwrap();
-        file.write_record_batch(&batch).unwrap();
+        file.write_record_batches(std::slice::from_ref(&batch))
+            .unwrap();
         file.seal().unwrap();
 
         assert!(!path.with_extension(FEATHER_PARTIAL_EXTENSION).exists());
@@ -3883,6 +3992,24 @@ mod tests {
         assert_eq!(sealed_timestamps(temp_dir.path()), expected);
         assert!(feather_files(temp_dir.path(), FEATHER_HELD_EXTENSION).is_empty());
         assert!(feather_files(temp_dir.path(), FEATHER_PARTIAL_EXTENSION).is_empty());
+    }
+
+    // A writer creates the copy empty before it locks it
+    #[rstest]
+    fn recovery_leaves_an_empty_held_copy() {
+        let temp_dir = TempDir::new().unwrap();
+        let owner = temp_dir.path().join("quotes").join("quotes_0.feather");
+        let held = owner.with_extension(FEATHER_HELD_EXTENSION);
+        fs::create_dir_all(owner.parent().unwrap()).unwrap();
+        File::create(&held).unwrap();
+
+        let warnings = recover_with_warnings(temp_dir.path());
+
+        assert_eq!(
+            feather_files(temp_dir.path(), FEATHER_HELD_EXTENSION),
+            vec![held]
+        );
+        assert_eq!(warnings, Vec::<String>::new());
     }
 
     #[rstest]
