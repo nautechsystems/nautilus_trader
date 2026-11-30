@@ -4158,6 +4158,7 @@ mod tests {
         }
 
         let state = node.state();
+        let final_drain = node.handle().metrics_snapshot().final_drain;
         let trader_stopped = node.kernel.trader.borrow().is_stopped();
         let failure = actor::callback_failure();
         node.dispose();
@@ -4168,6 +4169,7 @@ mod tests {
         );
         assert_eq!(*received.borrow(), [17]);
         assert_eq!(state, NodeState::Stopped);
+        assert_eq!(final_drain, None);
         assert!(trader_stopped);
         assert_eq!(failure, Some(CallbackDispatchError::DeliveryUnwound));
         assert_eq!(actor::callback_failure(), None);

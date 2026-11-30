@@ -266,8 +266,9 @@ see [Snapshot freshness and fill corrections](execution/reconciliation.md#snapsh
 ## Rust live runner metrics
 
 Rust `LiveNode` exposes primitive runner metrics through `LiveNodeHandle::metrics_snapshot()`.
-Get the handle from the node before calling `run()`, then poll snapshots from another task and
-derive rates or utilization from deltas.
+Get the handle from the node before calling `run()`. The example polls from a Tokio task and
+derives rates or utilization from deltas. The final drain runs synchronously, so poll from a
+separate thread to see intermediate samples on a current-thread Tokio runtime.
 
 ```rust
 use std::time::Duration;
@@ -280,15 +281,19 @@ let mut node = LiveNode::builder(trader_id, Environment::Live)?
     .build()?;
 
 let metrics_handle = node.handle();
+let mut prev = metrics_handle.metrics_snapshot();
 
-tokio::spawn(async move {
-    let mut prev = metrics_handle.metrics_snapshot();
+let monitor = tokio::spawn(async move {
     let mut interval = tokio::time::interval(Duration::from_secs(1));
 
     loop {
         interval.tick().await;
 
         let next = metrics_handle.metrics_snapshot();
+        if next.final_drain != prev.final_drain {
+            log::info!("Final drain: {:?}", next.final_drain);
+        }
+
         let delta = RunnerMetricsDelta::from_snapshots(prev, next);
         if delta.elapsed_ns == 0 {
             prev = next;
@@ -319,14 +324,18 @@ tokio::spawn(async move {
     }
 });
 
-node.run().await?;
+let result = node.run().await;
+monitor.abort();
+let _ = monitor.await;
+let final_drain = node.handle().metrics_snapshot().final_drain;
+log::info!("Final drain after run(): {final_drain:?}");
+result?;
 ```
 
 ### Snapshot scope and interpretation
 
-The snapshot covers `LiveNode::run` channel dispatch after startup, including residual dispatch
-during the shutdown grace period. It does **not** include startup buffering, startup flushes, or the
-final post-loop drain.
+Dispatch and loop metrics cover `LiveNode::run` after startup buffering and flushes, through
+the shutdown grace period.
 
 - `dispatch_busy_ns` covers the five dispatch branches. `maintenance_busy_ns` and
   `external_msgbus_busy_ns` cover non-dispatch loop work.
@@ -335,6 +344,44 @@ final post-loop drain.
 - Snapshots are lock-free and may not be a consistent cross-field view. Derive rates from successive
   snapshots with **saturating deltas**.
 - Counters reset when `LiveNode::run` enters steady state.
+
+The `final_drain` field starts at `None`. The final pass can run during shutdown or when startup
+aborts. The node publishes a sample at the start of the pass, after every 10,000 handled or
+discarded entries, and at completion. Each publication replaces the previous sample.
+
+`initial_backlog` sums the separately sampled depths of the seven internal runner channels and
+the number of deferred execution events. The count can miss entries queued after their channel
+was sampled, even before the first sample is published. During normal `LiveNode::run()` shutdown,
+the node drops the external message-bus receiver before the pass, so it can discard queued ingress
+with an `initial_backlog` of zero.
+
+The drain counts an entry toward `processed` once its handler returns or the drain discards it.
+A stalled handler can delay the next sample and completion even after its entry has left the queue.
+
+The shutdown grace period (`delay_post_stop`) and disconnect timeout (`timeout_disconnection`)
+apply before the final pass. `complete` marks the end of the pass.
+
+- `LiveNode::run()` drains each internal channel until it finds it empty before moving to the next.
+  A producer that keeps a channel nonempty can prevent the pass from reaching later channels and
+  leave `complete` false indefinitely. The pass discards the system events and system commands it
+  dequeues and counts them in `processed`. It can also drain arrivals missed by `initial_backlog`,
+  so `processed` can exceed that count. Entries queued after their channel's turn can still be
+  waiting when the pass finishes and be dropped when `run()` returns.
+- `LiveNode::stop()` limits each channel's drain to its sampled depth and dispatches the system
+  events and system commands it dequeues. Late arrivals can remain queued at completion.
+
+The runner loop stops updating `elapsed_ns` before the pass. Read `final_drain` before checking
+the elapsed delta, as in the example. The node sets `Stopped` before the pass, so a poller that
+exits on that state can miss the entire drain.
+
+Read a snapshot after `LiveNode::run()` or `LiveNode::stop()` returns. A completed sample can
+accompany a shutdown error. Event-store replay can return with `final_drain` at `None`. When the
+live loop detects a callback delivery failure, `run()` finalizes shutdown and returns before the
+final pass, leaving the node `Stopped` with `final_drain` at `None`.
+
+The node retains the sample until it enters `Starting` and clears it. A `run()` that returns
+before this transition, such as on a cache preparation error, can still expose a previous
+shutdown's sample.
 
 ## Dispatch priority and overload behavior
 

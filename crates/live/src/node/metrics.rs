@@ -44,13 +44,13 @@ pub struct RunnerChannelMetricsSnapshot {
 
 /// Progress through the final shutdown queue drain.
 ///
-/// Updated at the start, every 10,000 drained entries, and at completion.
+/// Published at the start, after every 10,000 handled or discarded entries, and at completion.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FinalDrainSnapshot {
-    /// Number of entries pending when the drain began.
+    /// Sum of the separately sampled internal channel depths and the deferred execution event count.
     pub initial_backlog: usize,
-    /// Number of entries removed so far.
+    /// Number of entries counted once their handlers return or the drain discards them.
     pub processed: usize,
     /// Whether the final pass finished.
     pub complete: bool,
@@ -83,14 +83,14 @@ pub struct RunnerMetricsSnapshot {
     pub external_msgbus_busy_ns: u64,
     /// Monotonic nanoseconds since the steady-state runner loop started.
     pub elapsed_ns: u64,
-    /// Latest final drain sample, absent until the pass begins and retained until the next start.
+    /// Latest final drain sample, cleared when the node enters `Starting`.
     pub final_drain: Option<FinalDrainSnapshot>,
 }
 
 /// Derived deltas between two `LiveNode::run` runner metrics snapshots.
 ///
-/// Values are saturating differences between two [`RunnerMetricsSnapshot`] samples. Queue depths
-/// and last-dispatch timestamps remain snapshot-only point-in-time values.
+/// Values are saturating differences between two [`RunnerMetricsSnapshot`] samples. Queue depths,
+/// last-dispatch timestamps, and final drain progress are snapshot-only values.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RunnerMetricsDelta {
