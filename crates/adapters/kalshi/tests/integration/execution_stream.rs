@@ -69,10 +69,10 @@ use nautilus_live::{
 };
 use nautilus_model::{
     accounts::AccountAny,
-    data::Data,
+    data::{Data, InstrumentClose},
     enums::{
-        AccountType, BookType, ContingencyType, LiquiditySide, OmsType, OrderSide, OrderStatus,
-        OrderType, PositionSide, TimeInForce,
+        AccountType, BookType, ContingencyType, InstrumentCloseType, LiquiditySide, OmsType,
+        OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce,
     },
     events::{
         AccountState, OrderAccepted, OrderEventAny, OrderFilled, OrderPendingCancel,
@@ -100,6 +100,7 @@ struct Peer {
     orders_archive: Arc<Mutex<Option<Value>>>,
     fills: Arc<Mutex<Value>>,
     positions: Arc<Mutex<Value>>,
+    positions_settled: Arc<Mutex<Value>>,
     subscriptions: Arc<Mutex<Vec<String>>>,
     notification: Arc<Mutex<Option<Value>>>,
     notification_ready: Arc<tokio::sync::Notify>,
@@ -205,6 +206,8 @@ impl Peer {
         let fills_http = Arc::clone(&fills);
         let positions = Arc::new(Mutex::new(f["empty_positions"].clone()));
         let positions_http = Arc::clone(&positions);
+        let positions_settled = Arc::new(Mutex::new(f["empty_positions"].clone()));
+        let positions_settled_http = Arc::clone(&positions_settled);
         let mut definitions: Value =
             serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
         definitions["definitions"]["live"]["event"]["exchange_index"] = 3.into();
@@ -354,7 +357,7 @@ impl Peer {
                     }
                     "/portfolio/fills" | "/historical/fills" => fills_http.lock().unwrap().clone(),
                     "/portfolio/positions" if target.contains("settlement_status=settled") => {
-                        f["empty_positions"].clone()
+                        positions_settled_http.lock().unwrap().clone()
                     }
                     "/portfolio/positions" => {
                         let positions = positions_http.lock().unwrap().clone();
@@ -450,6 +453,7 @@ impl Peer {
             orders_archive,
             fills,
             positions,
+            positions_settled,
             subscriptions,
             notification,
             notification_ready,
@@ -2854,6 +2858,333 @@ async fn startup_filtering_rejects_unclaimed_exposure(#[case] retained: bool) {
     })
     .await
     .unwrap();
+}
+
+#[rstest]
+#[case::flat("executed", "flat", None)]
+#[case::canceled_after_flat("canceled", "canceled_after_flat", None)]
+#[case::settled("canceled", "settled", None)]
+#[case::cached_close(
+    "canceled",
+    "cached_close",
+    Some("unapplied fill report after settlement")
+)]
+#[case::settled_cached_open(
+    "canceled",
+    "settled_cached_open",
+    Some(
+        "KALSHI_ORDER_CONTEXT_REQUIRED: filled quantity lacks command metadata; restore persisted orders"
+    )
+)]
+#[case::open(
+    "executed",
+    "open",
+    Some(
+        "KALSHI_ORDER_CONTEXT_REQUIRED: filled quantity lacks command metadata; restore persisted orders"
+    )
+)]
+#[case::stale_flat(
+    "executed",
+    "stale_flat",
+    Some(
+        "KALSHI_ORDER_CONTEXT_REQUIRED: filled quantity lacks command metadata; restore persisted orders"
+    )
+)]
+#[case::missing_fills(
+    "executed",
+    "missing_fills",
+    Some("order fills are not yet completely visible")
+)]
+#[case::clipped_fills(
+    "executed",
+    "clipped_fills",
+    Some(
+        "KALSHI_ORDER_CONTEXT_REQUIRED: filled quantity lacks command metadata; restore persisted orders"
+    )
+)]
+#[case::retained("executed", "retained", None)]
+#[case::retained_unbounded("executed", "retained_unbounded", None)]
+#[case::retained_covered("executed", "retained_covered", None)]
+#[case::retained_stale_position(
+    "executed",
+    "retained_stale_position",
+    Some("retained fill is newer than its position report")
+)]
+#[case::retained_rewinds(
+    "canceled",
+    "retained_rewinds",
+    Some(
+        "KALSHI_ORDER_CONTEXT_REQUIRED: filled quantity lacks command metadata; restore persisted orders"
+    )
+)]
+#[case::retained_same_market(
+    "executed",
+    "retained_same_market",
+    Some("cannot omit Kalshi history for a market with other filled order reports")
+)]
+#[case::retained_closing_fill(
+    "executed",
+    "retained_closing_fill",
+    Some("cannot omit Kalshi history while fills may close a cached position")
+)]
+#[tokio::test]
+async fn startup_mass_reports_prior_session_filled_order(
+    #[case] status: &str,
+    #[case] evidence: &str,
+    #[case] expected_error: Option<&str>,
+) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let peer = Peer::new(None).await;
+        let instrument = bootstrap_instrument();
+        filled_bootstrap(&peer, &instrument, false, [Decimal::ZERO; 2]);
+        let updated = jiff::Timestamp::now()
+            .checked_sub(jiff::SignedDuration::from_mins(2))
+            .unwrap();
+        let created = updated
+            .checked_sub(jiff::SignedDuration::from_secs(1))
+            .unwrap();
+
+        {
+            let mut orders = peer.orders.lock().unwrap();
+            orders["orders"][0]["status"] = status.into();
+            if status == "canceled" {
+                orders["orders"][0]["initial_count_fp"] = "1.50".into();
+            }
+
+            orders["orders"][0]["order_id"] = "prior-order".into();
+            orders["orders"][0]["created_time"] = created.to_string().into();
+            orders["orders"][0]["last_update_time"] = updated.to_string().into();
+        }
+
+        {
+            let mut fills = peer.fills.lock().unwrap();
+            fills["fills"][0]["order_id"] = "prior-order".into();
+            fills["fills"][1]["order_id"] = "prior-order".into();
+            fills["fills"][0]["created_time"] = created.to_string().into();
+            fills["fills"][1]["created_time"] = updated.to_string().into();
+        }
+
+        {
+            let mut positions = peer.positions.lock().unwrap();
+            positions["market_positions"][0]["position_fp"] = "0.00".into();
+            positions["market_positions"][0]["market_exposure_dollars"] = "0.0000".into();
+            positions["market_positions"][0]["last_updated_ts"] = updated.to_string().into();
+        }
+
+        let (harness, mut client, mut output, _data) =
+            bootstrap_consumer(&peer, &instrument, false);
+        let queued = connect_consuming_accounts(&mut client, &mut output).await;
+        replay_bootstrap(&queued);
+
+        match evidence {
+            "settled" | "settled_cached_open" => {
+                let mut current = peer.positions.lock().unwrap();
+                *peer.positions_settled.lock().unwrap() = current.clone();
+                current["market_positions"] = json!([]);
+
+                if evidence == "settled_cached_open" {
+                    bootstrap_opening_position(
+                        &harness,
+                        &instrument,
+                        OrderSide::Sell,
+                        "RETAINED-001".into(),
+                    );
+                }
+            }
+            "open" => {
+                peer.positions.lock().unwrap()["market_positions"][0]["position_fp"] =
+                    "0.75".into();
+            }
+            "cached_close" => {
+                let now = get_atomic_clock_realtime().get_time_ns();
+                harness
+                    .cache()
+                    .borrow_mut()
+                    .add_instrument_close(InstrumentClose::new(
+                        instrument.id,
+                        Price::from("1.000000"),
+                        InstrumentCloseType::ContractExpired,
+                        now,
+                        now,
+                    ))
+                    .unwrap();
+            }
+            "stale_flat" => {
+                peer.positions.lock().unwrap()["market_positions"][0]["last_updated_ts"] =
+                    created.to_string().into();
+            }
+            "missing_fills" => {
+                peer.fills.lock().unwrap()["fills"]
+                    .as_array_mut()
+                    .unwrap()
+                    .pop();
+            }
+            "clipped_fills" => {
+                let clipped = updated
+                    .checked_sub(jiff::SignedDuration::from_mins(180))
+                    .unwrap()
+                    .to_string();
+                peer.orders.lock().unwrap()["orders"][0]["created_time"] = clipped.clone().into();
+                peer.fills.lock().unwrap()["fills"][0]["created_time"] = clipped.into();
+            }
+            "canceled_after_flat" => {
+                let canceled = updated
+                    .checked_add(jiff::SignedDuration::from_secs(1))
+                    .unwrap();
+                peer.orders.lock().unwrap()["orders"][0]["last_update_time"] =
+                    canceled.to_string().into();
+            }
+            "retained"
+            | "retained_unbounded"
+            | "retained_covered"
+            | "retained_stale_position"
+            | "retained_rewinds"
+            | "retained_same_market"
+            | "retained_closing_fill" => {
+                append_retained_filled_order(&peer, &harness, &instrument, evidence);
+            }
+            "flat" => {}
+            _ => unreachable!(),
+        }
+
+        let lookback = (evidence != "retained_unbounded").then_some(180);
+        let result = client.generate_mass_status(lookback).await;
+
+        if let Some(expected) = expected_error {
+            assert_eq!(result.unwrap_err().to_string(), expected);
+        } else {
+            let mass = result.unwrap().unwrap();
+            assert!(!mass.reports_complete());
+
+            if matches!(
+                evidence,
+                "retained" | "retained_unbounded" | "retained_covered"
+            ) {
+                let id = VenueOrderId::from("order-a");
+                let orders = mass.order_reports();
+                assert_eq!(orders.len(), 1);
+                assert_eq!(orders[&id].client_order_id, Some("order-a".into()));
+                assert_eq!(orders[&id].filled_qty, Quantity::from("0.75"));
+                let fills = mass.fill_reports();
+                assert_eq!(fills.len(), 1);
+                let trade_ids: Vec<_> = fills[&id].iter().map(|fill| fill.trade_id).collect();
+                assert_eq!(
+                    trade_ids,
+                    vec![TradeId::from("retained-a"), TradeId::from("retained-b")]
+                );
+            } else {
+                assert!(mass.order_reports().is_empty());
+                assert!(mass.fill_reports().is_empty());
+                assert!(client.is_connected());
+            }
+
+            let positions = mass.position_reports();
+
+            if evidence == "settled" {
+                assert!(positions.is_empty());
+            } else {
+                assert_eq!(
+                    positions.len(),
+                    if evidence == "retained_covered" { 2 } else { 1 }
+                );
+                assert_eq!(positions[&instrument.id].len(), 1);
+                assert_eq!(
+                    positions[&instrument.id][0].signed_decimal_qty,
+                    Decimal::ZERO
+                );
+
+                if evidence == "retained_covered" {
+                    let retained = &positions[&parse_instrument_id("OTHER-MARKET").unwrap()];
+                    assert_eq!(retained.len(), 1);
+                    assert_eq!(retained[0].signed_decimal_qty, Decimal::ZERO);
+                }
+            }
+        }
+
+        client.disconnect().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+fn append_retained_filled_order(
+    peer: &Peer,
+    harness: &ExecutionHarness,
+    instrument: &BinaryOption,
+    evidence: &str,
+) {
+    let mut retained = instrument.clone();
+    if evidence != "retained_same_market" {
+        retained.id = "OTHER-MARKET.KALSHI".into();
+        let mut market = peer.market.lock().unwrap().clone();
+        market["ticker"] = retained.id.symbol.as_str().into();
+        peer.market_overrides
+            .lock()
+            .unwrap()
+            .insert(retained.id.symbol.to_string(), market);
+        harness
+            .cache()
+            .borrow_mut()
+            .add_instrument(retained.clone().into())
+            .unwrap();
+    }
+
+    bootstrap_ownership(harness, &retained, true, false);
+    if matches!(
+        evidence,
+        "retained_closing_fill" | "retained_covered" | "retained_unbounded"
+    ) {
+        bootstrap_opening_position(harness, &retained, OrderSide::Sell, "RETAINED-001".into());
+    }
+
+    let mut orders = peer.orders.lock().unwrap();
+    let mut order = orders["orders"][0].clone();
+    let prior_update: jiff::Timestamp =
+        order["last_update_time"].as_str().unwrap().parse().unwrap();
+
+    let retained_at = if evidence == "retained_rewinds" {
+        prior_update
+    } else {
+        prior_update
+            .checked_add(jiff::SignedDuration::from_secs(1))
+            .unwrap()
+    }
+    .to_string();
+
+    if matches!(evidence, "retained_covered" | "retained_stale_position") {
+        let mut positions = peer.positions.lock().unwrap();
+        let mut position = positions["market_positions"][0].clone();
+        position["ticker"] = retained.id.symbol.as_str().into();
+        if evidence == "retained_covered" {
+            position["last_updated_ts"] = retained_at.clone().into();
+        }
+
+        positions["market_positions"]
+            .as_array_mut()
+            .unwrap()
+            .push(position);
+    }
+
+    order["order_id"] = "order-a".into();
+    order["client_order_id"] = "order-a".into();
+    order["ticker"] = retained.id.symbol.as_str().into();
+    order["status"] = "executed".into();
+    order["initial_count_fp"] = "0.75".into();
+    order["created_time"] = retained_at.clone().into();
+    order["last_update_time"] = retained_at.clone().into();
+    orders["orders"].as_array_mut().unwrap().push(order);
+
+    let mut fills = peer.fills.lock().unwrap();
+    let records = fills["fills"].as_array_mut().unwrap();
+    for (i, trade_id) in ["retained-a", "retained-b"].into_iter().enumerate() {
+        let mut fill = records[i].clone();
+        fill["order_id"] = "order-a".into();
+        fill["fill_id"] = trade_id.into();
+        fill["ticker"] = retained.id.symbol.as_str().into();
+        fill["market_ticker"] = retained.id.symbol.as_str().into();
+        fill["created_time"] = retained_at.clone().into();
+        records.push(fill);
+    }
 }
 
 #[tokio::test]

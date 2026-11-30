@@ -295,6 +295,7 @@ Released on TBD (UTC).
 - Fixed Kalshi trading with subaccount-restricted API keys (#5654), thanks for reporting @wangschien
 - Fixed Kalshi data startup reporting success after the session stopped
 - Fixed Kalshi recovery stalls on fills and cash changes after startup (#5791), thanks for reporting @wangschien
+- Fixed Kalshi startup failing on prior fills from closed positions (#5790), thanks for reporting @wangschien
 - Fixed Kraken Futures order reports missing post-only and IOC flags (#5628), thanks @zhaow-de
 - Fixed Kraken Futures edit refusals causing local cancels of resting orders (#5614), thanks @zhaow-de
 - Fixed Kraken Futures snapshot flags and stalled buffered book updates (#5688), thanks @alex09x

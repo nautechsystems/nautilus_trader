@@ -1518,15 +1518,17 @@ impl PrivateState {
         cache: &Cache,
         orders: &[OrderStatusReport],
         fills: &[FillReport],
+        omissions: Option<(&HashSet<VenueOrderId>, UnixNanos)>,
     ) -> anyhow::Result<()> {
         let mut barrier = self.barrier.lock().expect("settlement barrier lock");
         let mut changed = false;
 
+        if let Some((omitted, through)) = omissions {
+            self.check_report_omissions(cache, &mut barrier, orders, fills, omitted, through)?;
+        }
+
         for report in orders {
-            let cached = report.client_order_id.and_then(|id| cache.order_ref(&id));
-            let received = cached
-                .as_ref()
-                .is_some_and(|order| order.filled_qty() >= report.filled_qty);
+            let received = Self::order_report_received(cache, report);
             let covered = report
                 .client_order_id
                 .is_some_and(|id| self.report_covered(id, None, report.filled_qty.as_decimal()));
@@ -1547,7 +1549,12 @@ impl PrivateState {
         }
 
         for report in fills {
-            if self.admit_fill_report(cache, &mut barrier, report)? {
+            if omissions.is_some_and(|(omitted, _)| omitted.contains(&report.venue_order_id)) {
+                continue;
+            }
+
+            if !self.check_fill_report(cache, &mut barrier, report)? {
+                barrier.admit_fill(report);
                 self.start = self.start.min(report.ts_event);
                 changed = true;
             }
@@ -1562,7 +1569,43 @@ impl PrivateState {
         Ok(())
     }
 
-    fn admit_fill_report(
+    fn check_report_omissions(
+        &self,
+        cache: &Cache,
+        barrier: &mut SettlementBarrier,
+        orders: &[OrderStatusReport],
+        fills: &[FillReport],
+        omitted: &HashSet<VenueOrderId>,
+        through: UnixNanos,
+    ) -> anyhow::Result<()> {
+        let mut rewinds = false;
+
+        for report in fills {
+            let received = self.check_fill_report(cache, barrier, report)?;
+            rewinds |= !omitted.contains(&report.venue_order_id)
+                && !received
+                && report.ts_event <= through;
+        }
+
+        // Keep omitted orders outside the private window after admitting retained reports
+        anyhow::ensure!(
+            !rewinds
+                && barrier.recovery_start(self.start, self.start) > through
+                && orders.iter().all(|report| report.ts_accepted > through
+                    || Self::order_report_received(cache, report)),
+            RecoveryContextError::Order
+        );
+        Ok(())
+    }
+
+    fn order_report_received(cache: &Cache, report: &OrderStatusReport) -> bool {
+        report
+            .client_order_id
+            .and_then(|id| cache.order_ref(&id))
+            .is_some_and(|order| order.filled_qty() >= report.filled_qty)
+    }
+
+    fn check_fill_report(
         &self,
         cache: &Cache,
         barrier: &mut SettlementBarrier,
@@ -1585,11 +1628,7 @@ impl PrivateState {
             anyhow::bail!("unapplied fill report after settlement");
         }
 
-        if !received {
-            barrier.admit_fill(report);
-        }
-
-        Ok(!received)
+        Ok(received)
     }
 
     fn order_is_stale(
@@ -5869,7 +5908,7 @@ mod tests {
         assert!(!state.fill_accounted(ClientOrderId::from("client-a"), fill.trade_id));
         assert!(state.fill_accounted(ClientOrderId::from("client-a"), prior_trade));
         assert_eq!(state.positions[&instrument.id], Decimal::ZERO);
-        assert!(state.admit_reports(&cache, &[], &[fill]).is_err());
+        assert!(state.admit_reports(&cache, &[], &[fill], None).is_err());
         assert!(state.barrier.lock().unwrap().is_blocked());
         assert_eq!(total.as_decimal(), "100.300024".parse::<Decimal>().unwrap());
     }
@@ -5950,6 +5989,7 @@ mod tests {
     #[case(true)]
     fn final_report_admission_fences_a_close_and_rejects_a_close_that_won_the_race(
         #[case] cached_close: bool,
+        #[values(false, true)] omitted: bool,
     ) {
         use nautilus_common::cache::Cache;
         let instrument = instrument();
@@ -5963,7 +6003,7 @@ mod tests {
         let session = state.session.clone();
         let ticket = state.ledger.begin_refresh();
         state
-            .admit_reports(&cache, &[], std::slice::from_ref(&fill))
+            .admit_reports(&cache, &[], std::slice::from_ref(&fill), None)
             .unwrap();
         assert_ne!(state.session, session);
         assert!(state.ledger.check_refresh(ticket).is_err());
@@ -5993,9 +6033,15 @@ mod tests {
                 .unwrap();
         }
 
+        let omissions = HashSet::from([fill.venue_order_id]);
         assert_eq!(
             state
-                .admit_reports(&cache, &[], std::slice::from_ref(&fill))
+                .admit_reports(
+                    &cache,
+                    &[],
+                    std::slice::from_ref(&fill),
+                    omitted.then_some((&omissions, fill.ts_event)),
+                )
                 .unwrap_err()
                 .to_string(),
             "unapplied fill report after settlement"
@@ -6339,6 +6385,7 @@ mod tests {
                 } else {
                     &[]
                 },
+                None,
             )
             .unwrap();
 
