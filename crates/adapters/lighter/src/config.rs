@@ -783,7 +783,7 @@ mod tests {
         ExpectedDeploymentSettings {
             http_url: "https://api.rh.lighter.xyz",
             data_ws_url: "wss://api.rh.lighter.xyz/stream?readonly=true",
-            chain_id: 466_324,
+            chain_id: 466324,
             venue: "LIGHTER_ROBINHOOD",
             currency: "USDG",
         }
@@ -799,6 +799,7 @@ mod tests {
             currency: "USDG",
         }
     )]
+    #[allow(clippy::unreadable_literal, reason = "chain IDs")]
     fn configs_resolve_deployment_settings(
         #[case] deployment: LighterDeployment,
         #[case] environment: LighterEnvironment,
@@ -831,6 +832,7 @@ mod tests {
     }
 
     #[rstest]
+    #[allow(clippy::unreadable_literal, reason = "chain IDs")]
     fn configs_preserve_custom_venue() {
         let venue = Venue::from("LIGHTER_CUSTOM");
         let data = LighterDataClientConfig {
@@ -847,7 +849,7 @@ mod tests {
 
         assert_eq!(data.resolved_venue(), venue);
         assert_eq!(execution.resolved_venue(), venue);
-        assert_eq!(execution.chain_id(), 466_324);
+        assert_eq!(execution.chain_id(), 466324);
     }
 
     #[rstest]

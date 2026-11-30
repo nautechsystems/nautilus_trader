@@ -950,7 +950,7 @@ mod tests {
             _ => panic!("unexpected token test case: {case}"),
         };
 
-        let mut chain = Chain::new(Blockchain::Arbitrum, 42_161);
+        let mut chain = Chain::new(Blockchain::Arbitrum, 42161);
         chain.hypersync_url = Some("https://42161.hypersync.xyz".to_string());
         let chain = Arc::new(chain);
         let error = HyperSyncClient::new(
@@ -999,8 +999,9 @@ mod tests {
     }
 
     #[rstest]
+    #[allow(clippy::unreadable_literal, reason = "chain IDs")]
     fn test_constructor_rejects_missing_endpoint_before_loading_token() {
-        let chain = Arc::new(Chain::new(Blockchain::Saakuru, 7_225_878));
+        let chain = Arc::new(Chain::new(Blockchain::Saakuru, 7225878));
         let error = HyperSyncClient::new(chain, None, tokio_util::sync::CancellationToken::new())
             .unwrap_err();
 
@@ -1012,7 +1013,7 @@ mod tests {
 
     #[rstest]
     fn test_constructor_rejects_remote_cleartext_before_loading_token() {
-        let mut chain = Chain::new(Blockchain::Arbitrum, 42_161);
+        let mut chain = Chain::new(Blockchain::Arbitrum, 42161);
         chain.hypersync_url = Some("http://localhost:8080".to_string());
 
         let error = HyperSyncClient::new(
