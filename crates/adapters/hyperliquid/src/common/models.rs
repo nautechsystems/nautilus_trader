@@ -38,7 +38,7 @@ use crate::{
 };
 
 /// Configuration for price/size precision.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct HyperliquidInstrumentInfo {
     pub instrument_id: InstrumentId,
     pub price_decimals: u8,
@@ -259,7 +259,7 @@ impl HyperliquidDataConverter {
             ts_init,
         ));
 
-        let mut order_id = 1u64; // Sequential order IDs for snapshot
+        let mut order_id = 1_u64; // Sequential order IDs for snapshot
 
         // Convert bid levels
         for level in &data.levels[0] {
@@ -319,7 +319,7 @@ impl HyperliquidDataConverter {
             ts_init,
         ));
 
-        let mut order_id = 1u64; // Sequential order IDs for snapshot
+        let mut order_id = 1_u64; // Sequential order IDs for snapshot
 
         // Convert bid levels
         for level in &data.levels[0] {
@@ -554,7 +554,7 @@ fn size_from_decimal(value: Decimal, precision: Option<u8>) -> Result<Quantity, 
 }
 
 /// Error conditions from Hyperliquid data conversion.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConversionError {
     /// Invalid price string format.
     InvalidPrice { value: String },
@@ -665,7 +665,7 @@ impl HyperliquidBalance {
 ///
 /// See Hyperliquid API documentation:
 /// - [User State Info](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint/perpetuals#retrieve-users-perpetuals-account-summary)
-#[derive(Default, Debug)]
+#[derive(Debug, Default)]
 pub struct HyperliquidAccountState {
     pub balances: AHashMap<String, HyperliquidBalance>,
     pub last_sequence: u64,
@@ -752,7 +752,7 @@ impl HyperliquidAccountState {
 /// See Hyperliquid documentation:
 /// - [WebSocket API](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket)
 /// - [User State Updates](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket#user-data)
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum HyperliquidAccountEvent {
     /// Complete snapshot of balances
     BalanceSnapshot {
@@ -1005,7 +1005,7 @@ mod tests {
         assert_eq!(first_delta.order.price.precision, 2);
         assert_eq!(first_delta.order.size, Quantity::from("0.00000"));
         assert_eq!(first_delta.order.size.precision, 5);
-        assert_eq!(first_delta.order.order_id, 123000);
+        assert_eq!(first_delta.order.order_id, 123_000);
         assert_eq!(first_delta.flags, 0);
         assert_eq!(first_delta.sequence, 123);
         assert_eq!(first_delta.ts_event, ts_event);

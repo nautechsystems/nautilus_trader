@@ -36,8 +36,9 @@ use nautilus_common::live::dst::time;
 #[cfg(test)]
 use nautilus_common::live::get_runtime;
 use nautilus_core::{
-    UUID4,
+    UUID4, UnixNanos,
     string::secret::{REDACTED, SecretString},
+    time::get_atomic_clock_realtime,
 };
 use nautilus_live::{
     SocketControl,
@@ -45,15 +46,17 @@ use nautilus_live::{
     task::{SharedTaskSlot, TaskJoinOutcome, TaskSlot, finish_task},
 };
 use nautilus_network::{
-    ConnectionUrl,
+    ConnectionUrl, SocketState, SocketStateSink,
+    backoff::ExponentialBackoff,
     http::create_standard_nautilus_headers,
-    mode::ConnectionMode,
+    mode::{ConnectionMode, ReconnectRequestOutcome},
     ratelimiter::clock::MonotonicClock,
     websocket::{
         AuthTracker, SubscriptionState, TransportBackend, WebSocketClient, WebSocketConfig,
-        channel_message_handler,
+        WebSocketReconnectHandle, channel_epoch_message_handler,
     },
 };
+use parking_lot::{Mutex, MutexGuard};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
 use tokio_util::sync::CancellationToken;
@@ -146,6 +149,89 @@ const SUBSCRIPTION_ACCEPTED_STATUSES: &[&str] = &["ok"];
 const SUBSCRIPTION_REPLAY_ACCEPTED_STATUSES: &[&str] = &["ok", "already subscribed"];
 pub(super) const UNAUTHENTICATED_CONNECTION_EPOCH: u64 = u64::MAX;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReconnectWindow {
+    pub(crate) epoch: u64,
+    pub(crate) start: UnixNanos,
+}
+
+#[derive(Debug, Default)]
+struct ReconnectCoverage {
+    session_epoch: Option<u64>,
+    session_start: Option<UnixNanos>,
+    pending: Option<ReconnectWindow>,
+}
+
+impl ReconnectCoverage {
+    fn record_session(&mut self, epoch: u64, started: UnixNanos) {
+        if self.session_epoch.is_some_and(|current| epoch <= current) {
+            return;
+        }
+
+        self.pending = self
+            .pending
+            .map(|window| window.start)
+            .or(self.session_start)
+            .map(|start| ReconnectWindow { epoch, start });
+        self.session_epoch = Some(epoch);
+        self.session_start = Some(started);
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ReconnectSocket {
+    mode: Arc<AtomicU8>,
+    epoch: Arc<AtomicU64>,
+    authenticated_epoch: Arc<AtomicU64>,
+    coverage: Arc<Mutex<ReconnectCoverage>>,
+}
+
+impl ReconnectSocket {
+    pub(crate) fn active_epoch(&self) -> Option<u64> {
+        let epoch = self.epoch.load(Ordering::Acquire);
+        self.is_active(epoch).then_some(epoch)
+    }
+
+    pub(crate) fn pending(&self) -> Option<ReconnectWindow> {
+        self.coverage.lock().pending
+    }
+
+    pub(crate) fn is_active(&self, epoch: u64) -> bool {
+        session_connection_is_active(&self.mode, &self.epoch, epoch)
+            && self.authenticated_epoch.load(Ordering::Acquire) == epoch
+    }
+
+    pub(crate) fn commit_recovery<R>(&self, epoch: u64, commit: impl FnOnce() -> R) -> Option<R> {
+        let _coverage = self.coverage.lock();
+        self.is_active(epoch).then(commit)
+    }
+
+    pub(crate) fn publish(
+        &self,
+        window: ReconnectWindow,
+        complete: bool,
+        send: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<bool> {
+        let Some(mut coverage) = self.lock_current(window) else {
+            return Ok(false);
+        };
+
+        // A disconnect after this check still records a gap at the next recovery
+        send()?;
+
+        if complete {
+            coverage.pending = None;
+        }
+
+        Ok(true)
+    }
+
+    fn lock_current(&self, window: ReconnectWindow) -> Option<MutexGuard<'_, ReconnectCoverage>> {
+        let coverage = self.coverage.lock();
+        (coverage.pending == Some(window) && self.is_active(window.epoch)).then_some(coverage)
+    }
+}
+
 /// WebSocket client for the Derive JSON-RPC stream.
 ///
 /// Construct with [`Self::new`] (public-only) or [`Self::with_credentials`]
@@ -176,10 +262,11 @@ pub struct DeriveWebSocketClient {
     conn_id: Arc<ArcSwap<String>>,
     rate_limiter: Arc<WsRateLimiter>,
     socket_control: Option<SocketControl>,
+    reconnect_coverage: Option<Arc<Mutex<ReconnectCoverage>>>,
 }
 
 /// Cloneable command handle for Derive public market data subscriptions.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct DeriveWebSocketSubscriptionHandle {
     cmd_tx: Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
     subscriptions: Arc<SubscriptionState>,
@@ -198,7 +285,7 @@ pub struct DeriveWebSocketSubscriptionHandle {
 /// client's lifetime. The handle is transport-only: it sends the pre-signed
 /// body and surfaces the venue's JSON-RPC outcome. Session authorization is the
 /// client's responsibility (via `public/login`).
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct DeriveWsExecutionHandle {
     cmd_tx: Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
     auth_tracker: AuthTracker,
@@ -307,6 +394,7 @@ impl DeriveWebSocketClient {
             conn_id: Arc::new(ArcSwap::from_pointee(UUID4::new().to_string())),
             rate_limiter,
             socket_control: None,
+            reconnect_coverage: None,
         }
     }
 
@@ -321,6 +409,21 @@ impl DeriveWebSocketClient {
     pub fn with_socket_control(mut self, control: SocketControl) -> Self {
         self.socket_control = Some(control);
         self
+    }
+
+    #[must_use]
+    pub(crate) fn with_execution_recovery(mut self) -> Self {
+        self.reconnect_coverage = Some(Arc::new(Mutex::new(ReconnectCoverage::default())));
+        self
+    }
+
+    pub(crate) fn reconnect_socket(&self) -> Option<ReconnectSocket> {
+        Some(ReconnectSocket {
+            mode: self.connection_mode.load_full(),
+            epoch: self.connection_epoch.load_full(),
+            authenticated_epoch: Arc::clone(&self.authenticated_epoch),
+            coverage: self.reconnect_coverage.clone()?,
+        })
     }
 
     /// Returns the configured WebSocket URL.
@@ -384,7 +487,7 @@ impl DeriveWebSocketClient {
         self.authenticated_epoch
             .store(UNAUTHENTICATED_CONNECTION_EPOCH, Ordering::Release);
 
-        let (message_handler, raw_rx) = channel_message_handler();
+        let (epoch_handler, raw_rx) = channel_epoch_message_handler();
         let headers = create_standard_nautilus_headers();
 
         let cfg = WebSocketConfig {
@@ -413,13 +516,18 @@ impl DeriveWebSocketClient {
         // Rate limiting runs caller-side via `self.rate_limiter` before frames
         // are enqueued, so the network client's own limiter is left unconfigured
         // and never sleeps inside the single feed-handler task.
-        let client = WebSocketClient::builder()
+        let client = WebSocketClient::epoch_builder()
             .config(cfg)
-            .message_handler(message_handler)
-            .maybe_state_sink(self.socket_control.as_ref().map(SocketControl::sink))
+            .epoch_handler(epoch_handler)
+            .maybe_state_sink(self.transport_state_sink())
             .connect()
             .await
             .map_err(|e| DeriveWsError::transport(e.to_string()))?;
+
+        let transport_started = self.reconnect_coverage.as_ref().map(|coverage| {
+            coverage.lock().session_epoch = None;
+            get_atomic_clock_realtime().get_time_ns()
+        });
 
         // Register the tracker so the network controller clears
         // `is_authenticated()` on dead-socket detection, not just on the
@@ -459,6 +567,11 @@ impl DeriveWebSocketClient {
             connection_epoch: Arc::clone(&connection_epoch),
             credentials: self.credentials.clone(),
             signal: Arc::clone(&self.signal),
+            reconnect_coverage: self.reconnect_coverage.clone(),
+            reconnect_handle: self
+                .reconnect_coverage
+                .as_ref()
+                .map(|_| reconnect_handle.clone()),
         };
 
         let handler = FeedHandler::new_with_send_task(
@@ -493,8 +606,8 @@ impl DeriveWebSocketClient {
             control.register(move || reconnect_handle.request_reconnect());
         }
 
-        if let Some(creds) = self.credentials.clone()
-            && let Err(e) = login_via_handler(
+        if let Some(creds) = self.credentials.clone() {
+            let epoch = match login_via_handler(
                 &self.rate_limiter,
                 &cmd_tx,
                 &self.auth_tracker,
@@ -505,19 +618,48 @@ impl DeriveWebSocketClient {
                 self.request_timeout,
             )
             .await
-        {
-            // Without teardown, a retry connect() would short-circuit on
-            // is_active() and return Ok without a valid session.
-            log::warn!(
-                "Derive WebSocket login failed; tearing down transport: {}",
-                e.redacted_message()
-            );
-            self.teardown().await?;
-            return Err(e);
+            {
+                Ok(epoch) => epoch,
+                Err(e) => {
+                    // A retry must rebuild the unauthenticated transport
+                    log::warn!(
+                        "Derive WebSocket login failed; tearing down transport: {}",
+                        e.redacted_message()
+                    );
+                    self.teardown().await?;
+                    return Err(e);
+                }
+            };
+
+            if let (Some(coverage), Some(started)) = (&self.reconnect_coverage, transport_started) {
+                coverage.lock().record_session(epoch, started);
+            }
         }
 
         setup_guard.disarm();
         Ok(())
+    }
+
+    fn transport_state_sink(&self) -> Option<SocketStateSink> {
+        let Some(coverage) = self.reconnect_coverage.clone() else {
+            return self.socket_control.as_ref().map(SocketControl::sink);
+        };
+
+        let authenticated_epoch = Arc::clone(&self.authenticated_epoch);
+
+        let invalidate = move |state| {
+            if state == SocketState::Disconnected {
+                // Publish transport loss after any recovery commit already holding the window
+                let _coverage = coverage.lock();
+                authenticated_epoch.store(UNAUTHENTICATED_CONNECTION_EPOCH, Ordering::Release);
+            }
+        };
+
+        Some(if let Some(control) = &self.socket_control {
+            control.sink_with(invalidate)
+        } else {
+            SocketStateSink::new(invalidate)
+        })
     }
 
     pub(crate) fn begin_shutdown(&self) {
@@ -736,6 +878,24 @@ impl DeriveWebSocketClient {
             .await
     }
 
+    pub(crate) async fn subscribe_initial_channels(
+        &self,
+        channels: Vec<DeriveWsChannel>,
+    ) -> Result<()> {
+        time::timeout(self.request_timeout, self.subscribe_channels(channels))
+            .await
+            .map_err(|_| DeriveWsError::Timeout {
+                method: methods::PUBLIC_SUBSCRIBE.to_string(),
+            })?
+    }
+
+    pub(crate) async fn wait_for_authenticated_session(&self) -> bool {
+        self.auth_tracker
+            .wait_for_authenticated(self.request_timeout)
+            .await
+            && self.is_authenticated()
+    }
+
     /// Unsubscribes from a list of channel topics in a single
     /// `unsubscribe` frame.
     ///
@@ -882,6 +1042,8 @@ struct SessionRecovery {
     connection_epoch: Arc<AtomicU64>,
     credentials: Option<DeriveWsCredentials>,
     signal: Arc<AtomicBool>,
+    reconnect_coverage: Option<Arc<Mutex<ReconnectCoverage>>>,
+    reconnect_handle: Option<WebSocketReconnectHandle>,
 }
 
 async fn run_session_handler(
@@ -893,7 +1055,6 @@ async fn run_session_handler(
 ) {
     let (recovery_tx, recovery_rx) = tokio::sync::mpsc::unbounded_channel();
     let cmd_tx = recovery.cmd_tx.clone();
-    let connection_epoch = Arc::clone(&recovery.connection_epoch);
     if let Err(e) = recovery_task.spawn(recovery.run(recovery_rx, out_tx.clone())) {
         let _ = out_tx.send(DeriveWsMessage::SessionRecoveryFailed(format!(
             "failed to start recovery worker: {e}"
@@ -904,16 +1065,16 @@ async fn run_session_handler(
 
     loop {
         match handler.next().await {
-            Some(DeriveWsMessage::Reconnected) => {
+            Some((epoch, DeriveWsMessage::Reconnected)) => {
                 log::info!("Derive WebSocket re-establishing session after reconnect");
                 conn_id.store(Arc::new(UUID4::new().to_string()));
-                let epoch = connection_epoch.load(Ordering::Acquire);
+
                 if recovery_tx.send(epoch).is_err() {
                     log::error!("Derive WebSocket recovery task stopped unexpectedly");
                     let _ = cmd_tx.send(HandlerCommand::Disconnect);
                 }
             }
-            Some(msg) => {
+            Some((_, msg)) => {
                 if out_tx.send(msg).is_err() {
                     log::debug!("Derive outer receiver dropped, exiting stream loop");
                     break;
@@ -939,20 +1100,41 @@ impl SessionRecovery {
             return;
         }
 
-        while let Some(mut requested_epoch) = rx.recv().await {
-            take_latest_epoch(&mut rx, &mut requested_epoch);
+        while let Some(requested_epoch) = rx.recv().await {
+            let started = get_atomic_clock_realtime().get_time_ns();
+
             match self.recover_until_current(&mut rx, requested_epoch).await {
-                Ok(()) => {
+                Ok(epoch) => {
+                    if let Some(coverage) = &self.reconnect_coverage {
+                        let mut coverage = coverage.lock();
+
+                        if !session_connection_is_active(
+                            &self.connection_mode,
+                            &self.connection_epoch,
+                            epoch,
+                        ) {
+                            continue;
+                        }
+
+                        coverage.record_session(epoch, started);
+                    }
+
                     if out_tx.send(DeriveWsMessage::Reconnected).is_err() {
                         log::debug!("Derive outer receiver dropped during recovery");
                     }
                 }
+                Err(_) if self.signal.load(Ordering::Acquire) => return,
                 Err(e) => {
+                    let reason = e.to_string();
+                    self.authenticated_epoch
+                        .store(UNAUTHENTICATED_CONNECTION_EPOCH, Ordering::Release);
+                    self.auth_tracker.fail(reason.clone());
+
                     log::error!(
                         "Derive WebSocket session recovery failed: {}",
                         e.redacted_message()
                     );
-                    let _ = out_tx.send(DeriveWsMessage::SessionRecoveryFailed(e.to_string()));
+                    let _ = out_tx.send(DeriveWsMessage::SessionRecoveryFailed(reason));
                     let _ = self.cmd_tx.send(HandlerCommand::Disconnect);
                     return;
                 }
@@ -964,60 +1146,125 @@ impl SessionRecovery {
         &self,
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<u64>,
         mut requested_epoch: u64,
-    ) -> Result<()> {
+    ) -> Result<u64> {
+        let _guard = self.subscription.subscription_lock.lock().await;
+        let mut backoff = ExponentialBackoff::new(
+            RECONNECT_BASE_BACKOFF,
+            RECONNECT_MAX_BACKOFF,
+            RECONNECT_BACKOFF_FACTOR,
+            RECONNECT_JITTER_MS,
+            false,
+        )
+        .expect("valid Derive reconnect backoff");
+        let retry_on_replacement = self.reconnect_handle.is_some();
+        let mut failed_attempts = 0;
+
         loop {
-            match recover_session(
-                &self.subscription.rate_limiter,
-                &self.cmd_tx,
-                &self.auth_tracker,
-                &self.authenticated_epoch,
-                &self.connection_mode,
-                &self.connection_epoch,
-                self.credentials.as_ref(),
-                &self.subscription.subscriptions,
-                &self.subscription.subscription_lock,
-                self.subscription.request_timeout,
-            )
-            .await
+            while let Ok(epoch) = rx.try_recv() {
+                requested_epoch = requested_epoch.max(epoch);
+            }
+
+            if retry_on_replacement {
+                failed_attempts = 0;
+            }
+
+            let result = match recover_session(self, requested_epoch, &mut failed_attempts).await {
+                Err(e) if self.is_terminal_recovery_error(&e, failed_attempts) => return Err(e),
+                result => result,
+            };
+
+            if self.is_current(requested_epoch) {
+                match result {
+                    Ok(()) => return Ok(requested_epoch),
+                    Err(e) => {
+                        requested_epoch = self
+                            .retry_on_new_transport(rx, requested_epoch, &mut backoff, e)
+                            .await?;
+                    }
+                }
+            } else if self.signal.load(Ordering::Acquire)
+                || matches!(
+                    ConnectionMode::from_atomic(&self.connection_mode),
+                    ConnectionMode::Disconnect | ConnectionMode::Closed
+                )
             {
-                Ok(recovered_epoch) => {
-                    take_latest_epoch(rx, &mut requested_epoch);
-                    if requested_epoch > recovered_epoch
-                        || !session_connection_is_active(
-                            &self.connection_mode,
-                            &self.connection_epoch,
-                            recovered_epoch,
-                        )
-                    {
-                        continue;
-                    }
-
-                    return Ok(());
-                }
-                Err(e) => {
-                    if take_latest_epoch(rx, &mut requested_epoch) {
-                        continue;
-                    }
-
-                    return Err(e);
-                }
+                return Err(result.err().unwrap_or(DeriveWsError::NotConnected));
+            } else {
+                requested_epoch = next_recovery_epoch(rx, requested_epoch)
+                    .await
+                    .ok_or(DeriveWsError::NotConnected)?;
             }
         }
     }
-}
 
-fn take_latest_epoch(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<u64>,
-    requested_epoch: &mut u64,
-) -> bool {
-    let mut received = false;
-
-    while let Ok(epoch) = rx.try_recv() {
-        *requested_epoch = (*requested_epoch).max(epoch);
-        received = true;
+    fn is_terminal_recovery_error(&self, error: &DeriveWsError, failed_attempts: u32) -> bool {
+        (!matches!(error, DeriveWsError::NotConnected) && !should_retry_ws_error(error))
+            || (self.reconnect_handle.is_none() && failed_attempts == MAX_SESSION_RECOVERY_ATTEMPTS)
     }
 
-    received
+    async fn retry_on_new_transport(
+        &self,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<u64>,
+        epoch: u64,
+        backoff: &mut ExponentialBackoff,
+        cause: DeriveWsError,
+    ) -> Result<u64> {
+        let Some(reconnect_handle) = &self.reconnect_handle else {
+            return Err(cause);
+        };
+
+        if !should_retry_ws_error(&cause) {
+            return Err(cause);
+        }
+
+        let delay = backoff.next_duration();
+        log::warn!(
+            "Derive execution session recovery failed: {}; retrying on a new transport in {delay:?}",
+            cause.redacted_message()
+        );
+        tokio::select! {
+            biased;
+            next = next_recovery_epoch(rx, epoch) => return next.ok_or(cause),
+            () = time::sleep(delay) => {}
+        }
+
+        if self.signal.load(Ordering::Acquire) {
+            return Err(cause);
+        }
+
+        match ConnectionMode::from_atomic(&self.connection_mode) {
+            ConnectionMode::Active if self.is_current(epoch) => {
+                if !matches!(
+                    reconnect_handle.request_reconnect(),
+                    ReconnectRequestOutcome::Accepted
+                        | ReconnectRequestOutcome::AlreadyReconnecting
+                ) {
+                    return Err(cause);
+                }
+            }
+            ConnectionMode::Active | ConnectionMode::Reconnect => {}
+            ConnectionMode::Disconnect | ConnectionMode::Closed => return Err(cause),
+        }
+
+        next_recovery_epoch(rx, epoch).await.ok_or(cause)
+    }
+
+    fn is_current(&self, epoch: u64) -> bool {
+        session_connection_is_active(&self.connection_mode, &self.connection_epoch, epoch)
+    }
+}
+
+async fn next_recovery_epoch(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<u64>,
+    previous_epoch: u64,
+) -> Option<u64> {
+    while let Some(epoch) = rx.recv().await {
+        if epoch > previous_epoch {
+            return Some(epoch);
+        }
+    }
+
+    None
 }
 
 #[derive(Clone, Debug)]
@@ -1320,12 +1567,26 @@ impl DeriveWebSocketSubscriptionHandle {
     where
         C: Into<DeriveWsChannel>,
     {
-        let channels = channels.into_iter().map(Into::into).collect::<Vec<_>>();
+        let _guard = self.subscription_lock.lock().await;
+        self.send_unsubscribe_channels(channels.into_iter().map(Into::into).collect())
+            .await
+    }
+
+    pub(crate) async fn unsubscribe_ownerless_channels(
+        &self,
+        channels: &mut Vec<String>,
+        has_owners: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        let _guard = self.subscription_lock.lock().await;
+        channels.retain(|channel| !has_owners(channel) && self.has_subscription(channel));
+        self.send_unsubscribe_channels(channels.iter().cloned().map(Into::into).collect())
+            .await
+    }
+
+    async fn send_unsubscribe_channels(&self, channels: Vec<DeriveWsChannel>) -> Result<()> {
         if channels.is_empty() {
             return Ok(());
         }
-
-        let _guard = self.subscription_lock.lock().await;
 
         for topic in channel_topics(&channels) {
             self.subscriptions.mark_unsubscribe(&topic);
@@ -1351,7 +1612,62 @@ impl DeriveWebSocketSubscriptionHandle {
     }
 }
 
+pub(crate) enum BoundCancelAdmission<G> {
+    Send(G),
+    Activated,
+    Stop,
+}
+
 impl DeriveWsExecutionHandle {
+    pub(crate) async fn cancel_bound_order<G>(
+        &self,
+        params: &DeriveCancelParams,
+        trigger: Option<&DeriveCancelTriggerOrderParams>,
+        epoch: u64,
+        mut before_enqueue: impl FnMut(bool) -> BoundCancelAdmission<G>,
+    ) -> Result<Option<DeriveOrder>> {
+        let mut trigger = trigger;
+        loop {
+            let (method, instrument, body) = match trigger {
+                Some(trigger) => (
+                    methods::PRIVATE_CANCEL_TRIGGER_ORDER,
+                    None,
+                    serde_json::to_string(trigger)?,
+                ),
+                None => (
+                    methods::PRIVATE_CANCEL,
+                    Some(params.instrument_name),
+                    serde_json::to_string(params)?,
+                ),
+            };
+
+            self.require_authenticated(method).await?;
+            self.rate_limiter
+                .await_class_ready(rate_class_for_method(method), instrument.as_ref())
+                .await;
+            let cmd_tx = self.cmd_tx.read().await.clone();
+
+            let response = match before_enqueue(trigger.is_some()) {
+                BoundCancelAdmission::Send(_guard) => {
+                    enqueue_request(&cmd_tx, method, SecretString::from(body), Some(epoch))?
+                }
+                BoundCancelAdmission::Activated => {
+                    trigger = None;
+                    continue;
+                }
+                BoundCancelAdmission::Stop => return Ok(None),
+            };
+
+            let response = await_response(response, method, self.request_timeout).await?;
+            return if trigger.is_some() {
+                Ok(Some(serde_json::from_str(response.get())?))
+            } else {
+                decode_default_result::<DeriveEmptyResult>(&response)?;
+                Ok(None)
+            };
+        }
+    }
+
     /// Returns the current WebSocket connection id used by trigger orders.
     #[must_use]
     pub fn conn_id(&self) -> String {
@@ -1372,7 +1688,7 @@ impl DeriveWsExecutionHandle {
         let reservation = self
             .reserve_matching_request(methods::PRIVATE_ORDER, &params.instrument_name)
             .await?;
-        self.submit_order_after_rate_limit(params, reservation)
+        self.submit_order_after_rate_limit(params, reservation, || {})
             .await
             .map(|result| result.order)
     }
@@ -1381,12 +1697,14 @@ impl DeriveWsExecutionHandle {
         &self,
         params: &DeriveOrderParams,
         reservation: MatchingRateLimitReservation,
+        before_enqueue: impl FnOnce(),
     ) -> Result<DeriveOrderResult> {
         self.ensure_authenticated(methods::PRIVATE_ORDER)?;
         debug_assert_eq!(reservation.method, methods::PRIVATE_ORDER);
         let cmd_tx = self.cmd_tx.read().await.clone();
         self.ensure_authenticated(reservation.method)?;
         self.commit_matching_reservation(reservation)?;
+        before_enqueue();
         let result: DeriveOrderResult = send_request_typed_after_rate_limit(
             &self.rate_limiter,
             &cmd_tx,
@@ -1424,7 +1742,7 @@ impl DeriveWsExecutionHandle {
         params: &DeriveTriggerOrderParams,
         reservation: MatchingRateLimitReservation,
     ) -> Result<DeriveOrderResult> {
-        self.submit_order_after_rate_limit(&params.order, reservation)
+        self.submit_order_after_rate_limit(&params.order, reservation, || {})
             .await
     }
 
@@ -1439,7 +1757,7 @@ impl DeriveWsExecutionHandle {
         let reservation = self
             .reserve_matching_request(methods::PRIVATE_REPLACE, &params.order.instrument_name)
             .await?;
-        self.modify_order_after_rate_limit(params, reservation)
+        self.modify_order_after_rate_limit(params, reservation, || {})
             .await
             .and_then(|response| {
                 response
@@ -1464,12 +1782,14 @@ impl DeriveWsExecutionHandle {
         &self,
         params: &DeriveReplaceParams,
         reservation: MatchingRateLimitReservation,
+        before_enqueue: impl FnOnce(),
     ) -> Result<DeriveReplaceResponse> {
         self.ensure_authenticated(methods::PRIVATE_REPLACE)?;
         debug_assert_eq!(reservation.method, methods::PRIVATE_REPLACE);
         let cmd_tx = self.cmd_tx.read().await.clone();
         self.ensure_authenticated(reservation.method)?;
         self.commit_matching_reservation(reservation)?;
+        before_enqueue();
         let response = send_raw_after_rate_limit(
             &self.rate_limiter,
             &cmd_tx,
@@ -1697,7 +2017,7 @@ impl DeriveWsExecutionHandle {
 // Awaits the venue's raw `result`, bounded by `timeout`. A dropped responder
 // (handler torn down on reconnect) surfaces as `RequestCancelled`, a timeout as
 // `Timeout`; both leave a state-changing write's outcome ambiguous.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RequestRateLimit {
     /// Pace the request now, against the class buckets plus the carried
     /// instrument's per-instrument bucket when present.
@@ -1796,6 +2116,16 @@ where
             .await;
     }
 
+    let response = enqueue_request(cmd_tx, method, params, connection_epoch)?;
+    await_response(response, method, timeout).await
+}
+
+fn enqueue_request(
+    cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
+    method: &'static str,
+    params: SecretString,
+    connection_epoch: Option<u64>,
+) -> Result<tokio::sync::oneshot::Receiver<Result<Box<RawValue>>>> {
     let (response_tx, response_rx) = tokio::sync::oneshot::channel();
     cmd_tx
         .send(HandlerCommand::Request {
@@ -1807,6 +2137,14 @@ where
         })
         .map_err(|_| DeriveWsError::NotConnected)?;
 
+    Ok(response_rx)
+}
+
+async fn await_response(
+    response_rx: tokio::sync::oneshot::Receiver<Result<Box<RawValue>>>,
+    method: &'static str,
+    timeout: Duration,
+) -> Result<Box<RawValue>> {
     // On timeout the handler's `pending` entry leaks until the next reconnect's
     // `fail_pending` drains it; the later send to the dropped receiver is a
     // no-op logged at debug.
@@ -1975,7 +2313,7 @@ async fn login_via_handler(
     connection_epoch: &AtomicU64,
     creds: &DeriveWsCredentials,
     timeout: Duration,
-) -> Result<()> {
+) -> Result<u64> {
     let _receiver = auth_tracker.begin();
     let expected_epoch = connection_epoch.load(Ordering::Acquire);
 
@@ -1991,7 +2329,7 @@ async fn login_via_handler(
         {
             log::debug!("Derive WebSocket authenticated");
 
-            Ok(())
+            Ok(expected_epoch)
         }
         Ok(()) => {
             let e = DeriveWsError::transport(
@@ -2045,155 +2383,95 @@ async fn send_login_request(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "recovery state is passed explicitly for epoch fencing"
-)]
 async fn recover_session(
-    rate_limiter: &WsRateLimiter,
-    cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
-    auth_tracker: &AuthTracker,
-    authenticated_epoch: &AtomicU64,
-    connection_mode: &AtomicU8,
-    connection_epoch: &AtomicU64,
-    creds: Option<&DeriveWsCredentials>,
-    subscriptions: &SubscriptionState,
-    subscription_lock: &tokio::sync::Mutex<()>,
-    timeout: Duration,
-) -> Result<u64> {
-    let _guard = subscription_lock.lock().await;
-    let mut channels = subscriptions.reset_after_reconnect();
+    recovery: &SessionRecovery,
+    expected_epoch: u64,
+    failed_attempts: &mut u32,
+) -> Result<()> {
+    let subscription = &recovery.subscription;
+    let retry_on_replacement = recovery.reconnect_handle.is_some();
+    if !recovery.is_current(expected_epoch) {
+        return Err(DeriveWsError::NotConnected);
+    }
+
+    let mut channels = subscription.subscriptions.reset_after_reconnect();
     channels.sort();
-    let _receiver = creds.map(|_| auth_tracker.begin());
-
-    for attempt in 1..=MAX_SESSION_RECOVERY_ATTEMPTS {
-        let expected_epoch = wait_for_session_connection(connection_mode, connection_epoch).await?;
-
-        let result = recover_session_attempt(
-            rate_limiter,
-            cmd_tx,
-            connection_mode,
-            connection_epoch,
-            creds,
-            subscriptions,
-            channels.clone(),
-            timeout,
-            expected_epoch,
-        )
-        .await;
-
-        match result {
+    let creds = recovery.credentials.as_ref();
+    loop {
+        match recover_session_attempt(recovery, channels.clone(), expected_epoch).await {
             Ok(()) => {
-                if creds.is_some()
-                    && !complete_session_authentication(
-                        auth_tracker,
-                        authenticated_epoch,
-                        connection_mode,
-                        connection_epoch,
-                        expected_epoch,
-                    )
-                {
-                    continue;
-                }
-
                 if creds.is_some() {
+                    if !complete_session_authentication(
+                        &recovery.auth_tracker,
+                        &recovery.authenticated_epoch,
+                        &recovery.connection_mode,
+                        &recovery.connection_epoch,
+                        expected_epoch,
+                    ) {
+                        return Err(DeriveWsError::NotConnected);
+                    }
+
                     log::info!("Derive WebSocket session re-authenticated");
                 }
 
-                return Ok(expected_epoch);
+                return Ok(());
             }
-            Err(e) if attempt < MAX_SESSION_RECOVERY_ATTEMPTS && should_retry_ws_error(&e) => {
-                let multiplier = 1_u32 << (attempt - 1);
+            Err(e) if should_retry_ws_error(&e) => {
+                *failed_attempts += 1;
+
+                // Replacing the transport drains the abandoned response after a timeout
+                if *failed_attempts == MAX_SESSION_RECOVERY_ATTEMPTS
+                    || !recovery.is_current(expected_epoch)
+                    || (retry_on_replacement && matches!(e, DeriveWsError::Timeout { .. }))
+                {
+                    return Err(e);
+                }
+
+                let multiplier = 1_u32 << (*failed_attempts - 1);
                 let delay = RECONNECT_BASE_BACKOFF
                     .saturating_mul(multiplier)
                     .min(RECONNECT_MAX_BACKOFF);
                 log::warn!(
-                    "Derive WebSocket session recovery attempt {attempt}/{MAX_SESSION_RECOVERY_ATTEMPTS} failed: {}; retrying in {delay:?}",
+                    "Derive WebSocket session recovery attempt {failed_attempts}/{MAX_SESSION_RECOVERY_ATTEMPTS} failed: {}; retrying in {delay:?}",
                     e.redacted_message(),
                 );
                 time::sleep(delay).await;
             }
-            Err(e) => {
-                authenticated_epoch.store(UNAUTHENTICATED_CONNECTION_EPOCH, Ordering::Release);
-
-                if creds.is_some() {
-                    auth_tracker.fail(e.to_string());
-                }
-
-                return Err(e);
-            }
+            Err(e) => return Err(e),
         }
     }
-
-    let e = DeriveWsError::transport("WebSocket session changed while recovery completed");
-    authenticated_epoch.store(UNAUTHENTICATED_CONNECTION_EPOCH, Ordering::Release);
-
-    if creds.is_some() {
-        auth_tracker.fail(e.to_string());
-    }
-
-    Err(e)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a session attempt retains its fixed connection epoch and native replay context"
-)]
 async fn recover_session_attempt(
-    rate_limiter: &WsRateLimiter,
-    cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
-    connection_mode: &AtomicU8,
-    connection_epoch: &AtomicU64,
-    creds: Option<&DeriveWsCredentials>,
-    subscriptions: &SubscriptionState,
+    recovery: &SessionRecovery,
     channels: Vec<String>,
-    timeout: Duration,
     expected_epoch: u64,
 ) -> Result<()> {
-    if !session_connection_is_active(connection_mode, connection_epoch, expected_epoch) {
-        return Err(DeriveWsError::transport(
-            "connection changed before WebSocket session recovery",
-        ));
+    if !recovery.is_current(expected_epoch) {
+        return Err(DeriveWsError::NotConnected);
     }
 
-    if let Some(creds) = creds {
-        send_login_request(rate_limiter, cmd_tx, creds, timeout, expected_epoch).await?;
+    let subscription = &recovery.subscription;
+    if let Some(creds) = &recovery.credentials {
+        send_login_request(
+            &subscription.rate_limiter,
+            &recovery.cmd_tx,
+            creds,
+            subscription.request_timeout,
+            expected_epoch,
+        )
+        .await?;
     }
 
     subscribe_via_handler(
-        rate_limiter,
-        cmd_tx,
+        &subscription.rate_limiter,
+        &recovery.cmd_tx,
         channels,
-        timeout,
+        subscription.request_timeout,
         expected_epoch,
-        subscriptions,
+        &subscription.subscriptions,
     )
-    .await?;
-
-    if !session_connection_is_active(connection_mode, connection_epoch, expected_epoch) {
-        return Err(DeriveWsError::transport(
-            "connection changed during WebSocket session recovery",
-        ));
-    }
-
-    Ok(())
-}
-
-async fn wait_for_session_connection(
-    connection_mode: &AtomicU8,
-    connection_epoch: &AtomicU64,
-) -> Result<u64> {
-    loop {
-        match ConnectionMode::from_atomic(connection_mode) {
-            ConnectionMode::Active => return Ok(connection_epoch.load(Ordering::Acquire)),
-            ConnectionMode::Reconnect => time::sleep(RECONNECT_BASE_BACKOFF).await,
-            ConnectionMode::Disconnect | ConnectionMode::Closed => {
-                return Err(DeriveWsError::transport(
-                    "WebSocket closed during session recovery",
-                ));
-            }
-        }
-    }
+    .await
 }
 
 fn complete_session_authentication(
@@ -2341,8 +2619,7 @@ impl DeriveReplaceResponse {
             trades: Vec<Box<RawValue>>,
         }
         let trades = serde_json::from_str::<Trades>(response.get())
-            .map(|response| salvage_rows(response.trades))
-            .unwrap_or_default();
+            .map_or_default(|response| salvage_rows(response.trades));
         let result = serde_json::from_str(response.get()).map_err(|e| e.to_string());
         Self { result, trades }
     }
@@ -2369,6 +2646,168 @@ mod tests {
         },
         http::{DeriveHttpClient, client::DeriveCredentials},
     };
+
+    #[rstest]
+    fn test_reconnect_coverage_retains_first_outstanding_session() {
+        let mut coverage = ReconnectCoverage::default();
+        coverage.record_session(0, UnixNanos::from(10));
+
+        coverage.record_session(1, UnixNanos::from(50));
+        coverage.record_session(1, UnixNanos::from(90));
+        coverage.record_session(2, UnixNanos::from(100));
+        assert_eq!(
+            coverage.pending,
+            Some(ReconnectWindow {
+                epoch: 2,
+                start: UnixNanos::from(10),
+            })
+        );
+
+        coverage.pending = None;
+        coverage.record_session(3, UnixNanos::from(150));
+        assert_eq!(
+            coverage.pending,
+            Some(ReconnectWindow {
+                epoch: 3,
+                start: UnixNanos::from(100),
+            })
+        );
+    }
+
+    #[rstest]
+    fn test_reconnect_publication_requires_active_authenticated_epoch() {
+        let window = ReconnectWindow {
+            epoch: 1,
+            start: UnixNanos::from(20),
+        };
+
+        let socket = ReconnectSocket {
+            mode: Arc::new(AtomicU8::new(ConnectionMode::Reconnect as u8)),
+            epoch: Arc::new(AtomicU64::new(1)),
+            authenticated_epoch: Arc::new(AtomicU64::new(1)),
+            coverage: Arc::new(Mutex::new(ReconnectCoverage {
+                pending: Some(window),
+                ..Default::default()
+            })),
+        };
+
+        assert!(
+            !socket
+                .publish(window, true, || panic!("inactive session"))
+                .unwrap()
+        );
+        socket
+            .mode
+            .store(ConnectionMode::Active as u8, Ordering::Release);
+        socket.authenticated_epoch.store(0, Ordering::Release);
+        assert!(
+            !socket
+                .publish(window, true, || panic!("unauthenticated session"))
+                .unwrap()
+        );
+        socket.authenticated_epoch.store(1, Ordering::Release);
+        socket.epoch.store(2, Ordering::Release);
+        assert!(
+            !socket
+                .publish(window, true, || panic!("superseded session"))
+                .unwrap()
+        );
+        socket.epoch.store(1, Ordering::Release);
+        assert!(
+            socket
+                .publish(window, true, || anyhow::bail!("receiver closed"))
+                .is_err()
+        );
+        assert_eq!(socket.pending(), Some(window));
+        assert!(socket.publish(window, false, || Ok(())).unwrap());
+        assert_eq!(socket.pending(), Some(window));
+        assert!(socket.publish(window, true, || Ok(())).unwrap());
+        assert_eq!(socket.pending(), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_transport_loss_waits_for_admitted_recovery_commit() {
+        use nautilus_live::{SocketReconnectRegistry, SocketReconnectRequestOutcome};
+        use nautilus_model::identifiers::ClientId;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+                    while socket.next().await.is_some() {}
+                });
+            }
+        });
+
+        let registry = SocketReconnectRegistry::default();
+        let client_id = ClientId::from("DERIVE");
+        let endpoint = "derive-recovery-commit";
+        let mut client = DeriveWebSocketClient::new(
+            Some(url),
+            DeriveEnvironment::Testnet,
+            TransportBackend::default(),
+            None,
+        )
+        .with_socket_control(SocketControl::with_registry(
+            client_id, None, endpoint, &registry,
+        ))
+        .with_execution_recovery();
+        client.connect().await.unwrap();
+
+        let socket = client.reconnect_socket().unwrap();
+
+        let window = ReconnectWindow {
+            epoch: socket.epoch.load(Ordering::Acquire),
+            start: UnixNanos::from(20),
+        };
+
+        socket.coverage.lock().pending = Some(window);
+        socket
+            .authenticated_epoch
+            .store(window.epoch, Ordering::Release);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let committing_socket = socket.clone();
+        let commit = tokio::task::spawn_blocking(move || {
+            committing_socket.commit_recovery(window.epoch, || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            })
+        });
+
+        entered_rx.await.unwrap();
+
+        let handle = registry.handle(client_id, Ustr::from(endpoint)).unwrap();
+        let mut reconnect = tokio::task::spawn_blocking(move || handle.request_reconnect());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while socket.is_active(window.epoch) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("transport starts reconnecting");
+
+        let early = tokio::time::timeout(Duration::from_millis(100), &mut reconnect).await;
+        release_tx.send(()).unwrap();
+        assert_eq!(commit.await.unwrap(), Some(()));
+        assert!(
+            early.is_err(),
+            "loss was published during a recovery commit"
+        );
+        assert_eq!(
+            reconnect.await.unwrap(),
+            SocketReconnectRequestOutcome::Accepted
+        );
+        assert_eq!(
+            socket.commit_recovery(window.epoch, || panic!("stale window")),
+            None::<()>
+        );
+        client.disconnect().await.unwrap();
+        server.abort();
+    }
 
     #[tokio::test]
     async fn command_during_sender_publication_reaches_initialized_handler() {
@@ -2633,7 +3072,15 @@ mod tests {
             TransportBackend::default(),
             None,
         );
-        let handle = client.execution_handle();
+
+        let mut handle = client.execution_handle();
+        tokio::time::pause();
+
+        handle.rate_limiter = Arc::new(RequestLimiter::new(
+            RateLimits::new(None, None),
+            MonotonicClock,
+        ));
+
         let quota = handle
             .rate_limiter
             .reserve_matching_ready(&Ustr::from("ETH-PERP"))
@@ -3086,27 +3533,124 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_session_recovery_waits_for_reconnecting_transport() {
-        let connection_mode = Arc::new(AtomicU8::new(ConnectionMode::Reconnect as u8));
-        let connection_epoch = Arc::new(AtomicU64::new(1));
-        let mode_for_task = Arc::clone(&connection_mode);
-        let epoch_for_task = Arc::clone(&connection_epoch);
+    async fn test_session_recovery_waits_for_newer_epoch() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(1).unwrap();
+        tx.send(2).unwrap();
+        tx.send(3).unwrap();
+        drop(tx);
 
-        get_runtime().spawn(async move {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            epoch_for_task.store(2, Ordering::Release);
-            mode_for_task.store(ConnectionMode::Active as u8, Ordering::Release);
-        });
+        assert_eq!(next_recovery_epoch(&mut rx, 2).await, Some(3));
+        assert_eq!(next_recovery_epoch(&mut rx, 3).await, None);
+    }
 
-        let epoch = tokio::time::timeout(
-            Duration::from_secs(1),
-            wait_for_session_connection(&connection_mode, &connection_epoch),
-        )
+    #[rstest]
+    #[case::fatal_credentials(14026, 1)]
+    #[case::invalid_login_parameters(-32602, 1)]
+    #[case::standalone_retry_budget(9002, 3)]
+    #[tokio::test(start_paused = true)]
+    async fn test_session_recovery_errors_survive_socket_replacement(
+        #[case] code: i64,
+        #[case] attempts: u64,
+    ) {
+        let client = DeriveWebSocketClient::with_credentials(
+            None,
+            DeriveEnvironment::Testnet,
+            TransportBackend::default(),
+            None,
+            DeriveWsCredentials::new(
+                "0x000000000000000000000000000000000000aaaa",
+                "0x2ae8be44db8a590d20bffbe3b6872df9b569147d3bf6801a35a28281a4816bbd",
+            )
+            .unwrap(),
+            None,
+            None,
+        );
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (epoch_tx, mut epoch_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let recovery = SessionRecovery {
+            subscription: client.subscription_handle(),
+            cmd_tx,
+            auth_tracker: client.auth_tracker.clone(),
+            authenticated_epoch: Arc::clone(&client.authenticated_epoch),
+            connection_mode: Arc::new(AtomicU8::new(ConnectionMode::Active as u8)),
+            connection_epoch: Arc::new(AtomicU64::new(1)),
+            credentials: client.credentials.clone(),
+            signal: Arc::clone(&client.signal),
+            reconnect_coverage: None,
+            reconnect_handle: None,
+        };
+
+        let replies = async {
+            for epoch in 1..=attempts {
+                let HandlerCommand::Request {
+                    method,
+                    response_tx,
+                    ..
+                } = cmd_rx.recv().await.unwrap()
+                else {
+                    panic!("expected recovery login request")
+                };
+
+                assert_eq!(method, methods::PUBLIC_LOGIN);
+
+                recovery
+                    .connection_mode
+                    .store(ConnectionMode::Reconnect as u8, Ordering::Release);
+                response_tx
+                    .send(Err(DeriveWsError::JsonRpc {
+                        code,
+                        message: "login rejected".to_string(),
+                        data: None,
+                    }))
+                    .unwrap();
+
+                if epoch < attempts {
+                    recovery
+                        .connection_epoch
+                        .store(epoch + 1, Ordering::Release);
+                    recovery
+                        .connection_mode
+                        .store(ConnectionMode::Active as u8, Ordering::Release);
+                    epoch_tx.send(epoch + 1).unwrap();
+                }
+            }
+        };
+
+        let (result, ()) = time::timeout(Duration::from_secs(5), async {
+            tokio::join!(recovery.recover_until_current(&mut epoch_rx, 1), replies)
+        })
         .await
-        .expect("session recovery should resume after reconnect")
-        .expect("active replacement connection should be accepted");
+        .expect("recovery error must terminate without waiting for another transport");
 
-        assert_eq!(epoch, 2);
+        assert!(
+            matches!(result, Err(DeriveWsError::JsonRpc { code: actual, .. }) if actual == code)
+        );
+        assert!(recovery.subscription.subscription_lock.try_lock().is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_initial_subscription_times_out_waiting_for_session_recovery() {
+        let mut client = DeriveWebSocketClient::new(
+            None,
+            DeriveEnvironment::Testnet,
+            TransportBackend::default(),
+            None,
+        );
+
+        client.set_request_timeout(Duration::from_secs(1));
+        let _recovery = client.subscription_lock.lock().await;
+
+        let error = client
+            .subscribe_initial_channels(vec![DeriveWsChannel::orders(42)])
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            DeriveWsError::Timeout { method } if method == methods::PUBLIC_SUBSCRIBE
+        ));
     }
 
     #[rstest]
@@ -3230,11 +3774,42 @@ mod tests {
         assert!(matches!(result, Err(DeriveWsError::Serde(_))));
     }
 
+    #[tokio::test]
+    async fn test_unsubscribe_revalidates_ownership_after_waiting_for_subscription_lock() {
+        let client = DeriveWebSocketClient::new(
+            None,
+            DeriveEnvironment::Testnet,
+            TransportBackend::default(),
+            None,
+        );
+
+        let handle = client.subscription_handle();
+        let channel = "ticker_slim.ETH-PERP.1000";
+        handle.subscriptions.mark_subscribe(channel);
+        handle.subscriptions.confirm_subscribe(channel);
+        let mut channels = vec![channel.to_string()];
+        let ownership = AtomicBool::new(false);
+        let subscription = handle.subscription_lock.lock().await;
+        let unsubscribe = handle
+            .unsubscribe_ownerless_channels(&mut channels, |_| ownership.load(Ordering::Relaxed));
+        tokio::pin!(unsubscribe);
+        assert!(futures_util::poll!(unsubscribe.as_mut()).is_pending());
+
+        ownership.store(true, Ordering::Relaxed);
+        drop(subscription);
+        unsubscribe.await.unwrap();
+
+        assert!(handle.has_subscription(channel));
+    }
+
     #[rstest]
     #[case::pending(false)]
     #[case::fired_during_pacing(true)]
     #[tokio::test]
-    async fn test_trigger_cancel_selects_endpoint_after_pacing(#[case] fires: bool) {
+    async fn test_trigger_cancel_selects_endpoint_after_pacing(
+        #[case] fires: bool,
+        #[values(false, true)] check_binding: bool,
+    ) {
         let client = DeriveWebSocketClient::new(
             None,
             DeriveEnvironment::Testnet,
@@ -3268,8 +3843,27 @@ mod tests {
         let active = AtomicBool::new(false);
         let trigger = DeriveCancelTriggerOrderParams::new(42, "paced-trigger");
         let regular = DeriveCancelParams::new(42, "ETH-PERP", "paced-trigger");
-        let cancel = handle
-            .cancel_trigger_order_current(&trigger, &regular, || active.load(Ordering::Acquire));
+
+        let cancel = async {
+            if check_binding {
+                handle
+                    .cancel_bound_order(&regular, Some(&trigger), 2, |is_trigger| {
+                        if is_trigger && active.load(Ordering::Acquire) {
+                            BoundCancelAdmission::Activated
+                        } else {
+                            BoundCancelAdmission::Send(())
+                        }
+                    })
+                    .await
+            } else {
+                handle
+                    .cancel_trigger_order_current(&trigger, &regular, || {
+                        active.load(Ordering::Acquire)
+                    })
+                    .await
+            }
+        };
+
         tokio::pin!(cancel);
         assert!(futures_util::poll!(cancel.as_mut()).is_pending());
         assert!(cmd_rx.try_recv().is_err());
@@ -3288,6 +3882,7 @@ mod tests {
             let HandlerCommand::Request {
                 method,
                 params,
+                connection_epoch,
                 response_tx,
                 ..
             } = cmd_rx.recv().await.unwrap()
@@ -3304,6 +3899,7 @@ mod tests {
             };
 
             assert_eq!(method, expected_method);
+            assert_eq!(connection_epoch, check_binding.then_some(2));
             assert_eq!(params["subaccount_id"], serde_json::json!(42));
             assert_eq!(params["order_id"], serde_json::json!("paced-trigger"));
             assert_eq!(

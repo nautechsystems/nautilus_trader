@@ -17,7 +17,7 @@
 
 use thiserror::Error;
 
-#[derive(Debug, Clone, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum KrakenHttpError {
     #[error("Request not started: {0}")]
     RequestNotStarted(String),

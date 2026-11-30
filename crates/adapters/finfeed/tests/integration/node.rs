@@ -238,7 +238,22 @@ async fn bounded_live_data_tester_publishes_quotes_and_book_and_stops() {
     observed.unwrap();
     let quotes = cache.borrow().quotes(&instrument_id).unwrap();
     let book = cache.borrow().order_book(&instrument_id).unwrap().clone();
-    time::sleep(Duration::from_millis(350)).await;
+    let mut observations = tokio::time::interval(Duration::from_millis(10));
+    assert!(
+        time::timeout(Duration::from_millis(350), async {
+            loop {
+                observations.tick().await;
+                let cache = cache.borrow();
+                if cache.quotes(&instrument_id).unwrap() != quotes
+                    || cache.order_book(&instrument_id).unwrap() != &book
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .is_err()
+    );
     let now = get_atomic_clock_realtime().get_time_ns();
 
     assert_eq!(handle.state(), NodeState::Stopped);
@@ -359,10 +374,9 @@ fn data_tester_node(config: FinFeedDataClientConfig) -> LiveNode {
         .with_load_state(false)
         .with_save_state(false)
         .with_reconciliation(false)
-        .with_timeout_connection(timeout)
-        .with_timeout_portfolio(0)
+        .with_timeout_connection_secs(timeout)
+        .with_timeout_portfolio_secs(0)
         .with_delay_post_stop_secs(0)
-        .with_delay_shutdown_secs(0)
         .add_data_client(
             None,
             Box::new(FinFeedDataClientFactory::new()),

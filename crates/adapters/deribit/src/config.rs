@@ -53,7 +53,7 @@ fn validate_load_ids(load_ids: Option<&[InstrumentId]>) -> ConfigResult<()> {
 }
 
 /// Configuration for the Deribit data client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -194,7 +194,7 @@ impl DeribitDataClientConfig {
 }
 
 /// Configuration for the Deribit execution client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",

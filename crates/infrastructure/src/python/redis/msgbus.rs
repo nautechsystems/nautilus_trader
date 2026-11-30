@@ -115,7 +115,7 @@ impl RedisMessageBusConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[pyclass(
     name = "RedisMessageBusFactory",
     module = "nautilus_trader.infrastructure",

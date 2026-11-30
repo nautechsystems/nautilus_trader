@@ -35,7 +35,7 @@ static TOKEN_CURRENCIES: LazyLock<Mutex<AHashMap<Ustr, (Currency, TokenCurrency)
 /// Binds a readable currency code to one token contract.
 ///
 /// Precision and name belong to the associated [`Currency`]. Endpoint settings are not persisted.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenCurrency {
     pub chain_id: u32,
     pub address: String,
@@ -178,10 +178,15 @@ pub fn check(currency: Currency) -> CorrectnessResult<Option<TokenCurrency>> {
 pub fn instrument_codes(instrument: &dyn Instrument) -> CorrectnessResult<Vec<String>> {
     let mut codes = Vec::new();
 
-    for currency in instrument.base_currency().into_iter().chain([
-        instrument.quote_currency(),
-        instrument.settlement_currency(),
-    ]) {
+    for currency in instrument
+        .base_currency()
+        .into_iter()
+        .chain(instrument.strike_currency())
+        .chain([
+            instrument.quote_currency(),
+            instrument.settlement_currency(),
+        ])
+    {
         if check(currency)?.is_some() {
             codes.push(currency.code.to_string());
         }

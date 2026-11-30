@@ -154,7 +154,7 @@ pub(crate) fn partition_date(path: &Path) -> Option<Date> {
 }
 
 /// A price or size precision, fixed by the caller or inferred from the values seen.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Precision {
     pub(crate) value: u8,
     pub(crate) is_inferred: bool,

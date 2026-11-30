@@ -40,7 +40,7 @@ pub const PROTOCOL_FEE_BASIS_POINTS_DENOMINATOR: u32 = 10_000;
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")
 )]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PoolSnapshot {
     /// The instrument ID of the pool this snapshot represents.
     pub instrument_id: InstrumentId,
@@ -102,7 +102,7 @@ impl PoolSnapshot {
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")
 )]
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PoolState {
     /// Current tick position of the pool price.
     pub current_tick: i32,
@@ -210,7 +210,7 @@ impl Default for PoolState {
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")
 )]
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PoolAnalytics {
     /// Total amount of token0 deposited through mints.
     pub total_amount0_deposited: U256,

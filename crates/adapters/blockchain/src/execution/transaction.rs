@@ -29,7 +29,7 @@ const BPS_DENOMINATOR: u128 = 10_000;
 pub const EXECUTION_SCHEMA_VERSION: i16 = 2;
 
 /// The purpose of an execution transaction, persisted with the transaction record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransactionPurpose {
     /// WETH `deposit()` wrapping native currency into the wrapped native token.
     Wrap,
@@ -63,7 +63,7 @@ impl TransactionPurpose {
 }
 
 /// The observation status of a persisted execution transaction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransactionStatus {
     /// Intent persisted before nonce reservation or signing.
     Prepared,
@@ -179,7 +179,7 @@ pub(super) struct SignedTransactionIntent {
 }
 
 /// Authenticated fields decoded from one complete signed EIP-1559 transaction.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DecodedSignedTransaction {
     pub hash: B256,
     pub signer: Address,
@@ -430,7 +430,7 @@ mod tests {
         "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
     const EXPECTED_RAW_TX: &str = "02f87682a4b10783989680840bebc20082fde89482af49447d8a07e3bd95bd0d56f35241523fbab187038d7ea4c6800084d0e30db0c080a0ecbbf3b95a4509c94cf0fe219c93a404c09de776a7073f2765709fe04f32f024a07b6a1f8332b39ca80ad3e61d124147af984ffcba1dd5579dbcf11e921ea3cecb";
 
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum InvalidSignedField {
         Hash,
         Signer,
@@ -457,7 +457,7 @@ mod tests {
             200_000_000,
             10_000_000,
             address!("82aF49447D8a07e3bd95BD0d56f35241523fBab1"),
-            U256::from(1_000_000_000_000_000u64),
+            U256::from(1_000_000_000_000_000_u64),
             Bytes::from(hex::decode("d0e30db0").unwrap()),
         )
     }
@@ -472,7 +472,7 @@ mod tests {
             row_chain_id: 42161,
             nonce: 7,
             to: address!("82aF49447D8a07e3bd95BD0d56f35241523fBab1"),
-            value: U256::from(1_000_000_000_000_000u64),
+            value: U256::from(1_000_000_000_000_000_u64),
             input: Bytes::from(hex::decode("d0e30db0").unwrap()),
             gas_limit: 1_000_000,
             max_fee_per_gas: 1_000_000_000,
@@ -555,7 +555,7 @@ mod tests {
             200_000_000,
             10_000_000,
             to,
-            U256::from(1_000_000_000_000_000u64),
+            U256::from(1_000_000_000_000_000_u64),
             input.clone(),
         );
 
@@ -565,7 +565,7 @@ mod tests {
         assert_eq!(tx.max_fee_per_gas, 200_000_000);
         assert_eq!(tx.max_priority_fee_per_gas, 10_000_000);
         assert_eq!(tx.to, TxKind::Call(to));
-        assert_eq!(tx.value, U256::from(1_000_000_000_000_000u64));
+        assert_eq!(tx.value, U256::from(1_000_000_000_000_000_u64));
         assert!(tx.access_list.is_empty());
         assert_eq!(tx.input, input);
     }
@@ -585,7 +585,7 @@ mod tests {
             200_000_000,
             10_000_000,
             address!("82aF49447D8a07e3bd95BD0d56f35241523fBab1"),
-            U256::from(1_000_000_000_000_000u64),
+            U256::from(1_000_000_000_000_000_u64),
             Bytes::from(hex::decode("d0e30db0").unwrap()),
         );
 
@@ -741,7 +741,7 @@ mod tests {
             InvalidSignedField::Nonce => transaction.nonce = 8,
             InvalidSignedField::CallType => transaction.to = TxKind::Create,
             InvalidSignedField::Destination => transaction.to = TxKind::Call(other),
-            InvalidSignedField::Value => transaction.value = U256::from(2u64),
+            InvalidSignedField::Value => transaction.value = U256::from(2_u64),
             InvalidSignedField::Input => transaction.input = Bytes::from(vec![0x01]),
             InvalidSignedField::GasLimit => transaction.gas_limit = 1_000_001,
             InvalidSignedField::MaxFee => transaction.max_fee_per_gas = 1_000_000_001,

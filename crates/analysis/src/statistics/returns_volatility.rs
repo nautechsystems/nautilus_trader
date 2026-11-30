@@ -34,7 +34,7 @@ use crate::{Returns, statistic::PortfolioStatistic};
 /// - Hull, J. C. (2018). *Options, Futures, and Other Derivatives* (10th ed.). Pearson.
 /// - Fabozzi, F. J., et al. (2002). *The Handbook of Financial Instruments*. Wiley.
 #[repr(C)]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.analysis", from_py_object)
@@ -131,6 +131,22 @@ mod tests {
     fn test_custom_period() {
         let volatility = ReturnsVolatility::new(Some(365));
         assert_eq!(volatility.period, 365);
+    }
+
+    #[rstest]
+    fn test_constant_returns_have_zero_volatility() {
+        let stat = ReturnsVolatility::new(None);
+        let returns = create_returns(&[-0.1; 11]);
+
+        assert_eq!(stat.calculate_from_returns(&returns), Some(0.0));
+    }
+
+    #[rstest]
+    fn test_nearly_constant_returns_have_positive_volatility() {
+        let stat = ReturnsVolatility::new(None);
+        let returns = create_returns(&[-0.1, (-0.1_f64).next_up()]);
+
+        assert!(stat.calculate_from_returns(&returns).unwrap() > 0.0);
     }
 
     #[rstest]

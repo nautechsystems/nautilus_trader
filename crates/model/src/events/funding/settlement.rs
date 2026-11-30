@@ -24,7 +24,7 @@ use crate::{
 
 /// Represents a funding settlement for a perpetual swap instrument.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub struct FundingSettlement {
     /// The trader ID associated with the event.

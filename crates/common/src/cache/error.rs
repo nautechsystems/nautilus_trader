@@ -49,7 +49,7 @@ pub const ORDER_LIST_NOT_FOUND: &str = "order list not found in cache";
 pub const POSITION_NOT_FOUND: &str = "position not found in cache";
 
 /// Error returned when a venue order ID is already owned by another client order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 #[error(
     "Venue order ID {venue_order_id} is already owned by client order \
      {existing_client_order_id} and cannot be claimed by {claimant_client_order_id}"
@@ -64,7 +64,7 @@ pub struct VenueOrderIdOwnershipError {
 }
 
 /// Error returned when an account cannot be resolved from a cache or store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum AccountLookupError {
     /// The cache cannot be borrowed for this lookup.
     #[error(transparent)]
@@ -86,7 +86,7 @@ impl AccountLookupError {
 }
 
 /// Error returned when a currency cannot be resolved from a cache or store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum CurrencyLookupError {
     /// The cache cannot be borrowed for this lookup.
     #[error(transparent)]
@@ -108,7 +108,7 @@ impl CurrencyLookupError {
 }
 
 /// Error returned when an instrument cannot be resolved from a cache or store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum InstrumentLookupError {
     /// The cache cannot be borrowed for this lookup.
     #[error(transparent)]
@@ -130,7 +130,7 @@ impl InstrumentLookupError {
 }
 
 /// Error returned when a synthetic instrument cannot be resolved from a cache or store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum SyntheticInstrumentLookupError {
     /// The cache cannot be borrowed for this lookup.
     #[error(transparent)]
@@ -152,7 +152,7 @@ impl SyntheticInstrumentLookupError {
 }
 
 /// Error returned when an order book cannot be resolved from a cache or store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum OrderBookLookupError {
     /// The cache cannot be borrowed for this lookup.
     #[error(transparent)]
@@ -174,7 +174,7 @@ impl OrderBookLookupError {
 }
 
 /// Error returned when an own order book cannot be resolved from a cache or store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum OwnOrderBookLookupError {
     /// The cache cannot be borrowed for this lookup.
     #[error(transparent)]
@@ -196,7 +196,7 @@ impl OwnOrderBookLookupError {
 }
 
 /// Error returned when an order cannot be resolved from a cache or store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum OrderLookupError {
     /// The cache cannot be borrowed for this lookup.
     #[error(transparent)]
@@ -218,7 +218,7 @@ impl OrderLookupError {
 }
 
 /// Error returned when an order list cannot be resolved from a cache or store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum OrderListLookupError {
     /// The cache cannot be borrowed for this lookup.
     #[error(transparent)]
@@ -240,7 +240,7 @@ impl OrderListLookupError {
 }
 
 /// Error returned when a position cannot be resolved from a cache or store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum PositionLookupError {
     /// The cache cannot be borrowed for this lookup.
     #[error(transparent)]

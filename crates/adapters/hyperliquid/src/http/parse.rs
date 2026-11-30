@@ -56,7 +56,7 @@ use crate::{
 };
 
 /// Market type enumeration for normalized instrument definitions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HyperliquidMarketType {
     /// Perpetual futures contract.
     Perp,
@@ -72,7 +72,7 @@ pub enum HyperliquidMarketType {
 /// The venue's `outcomeMeta` payload is partial today (no precision or
 /// expiry fields), so unknown values are left as defaults until real venue
 /// payloads are available.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HyperliquidOutcomeMetadata {
     /// HIP-4 outcome index (`outcome` field from `outcomeMeta`).
     pub outcome_index: u32,
@@ -100,7 +100,7 @@ pub struct HyperliquidOutcomeMetadata {
 ///
 /// This deliberately avoids any tight coupling to Nautilus domain types.
 /// The InstrumentProvider can later convert this into Nautilus `Instrument`s.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HyperliquidInstrumentDef {
     /// Human-readable symbol (e.g., "BTC-USD-PERP", "PURR-USDC-SPOT").
     pub symbol: Ustr,
@@ -374,9 +374,8 @@ pub fn parse_outcome_instruments(
     meta: &OutcomeMeta,
 ) -> Result<Vec<HyperliquidInstrumentDef>, String> {
     let mut defs = Vec::with_capacity(meta.outcomes.len() * 2);
-
     for market in &meta.outcomes {
-        for side in 0u8..=1u8 {
+        for side in 0_u8..=1_u8 {
             defs.push(build_outcome_def(market, side, meta)?);
         }
     }
@@ -623,7 +622,7 @@ fn parse_outcome_expiry_ns(s: &str) -> Option<UnixNanos> {
 }
 
 /// Settlement state for a single HIP-4 outcome side token.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutcomeSettlement {
     /// Outcome index from `outcomeMeta`.
     pub outcome_index: u32,
@@ -1513,7 +1512,7 @@ mod tests {
             report.trade_id,
             make_fill_trade_id(
                 "0xquery-fill-a",
-                900029,
+                900_029,
                 dec!(90000),
                 dec!(0.0004),
                 1_700_000_001_000,
@@ -2961,7 +2960,7 @@ mod tests {
             "limitPx": "49000.0",
             "sz": "0.01",
             "oid": 42,
-            "timestamp": 1_754_000_000_000u64,
+            "timestamp": 1_754_000_000_000_u64,
             "triggerCondition": if is_trigger { "Price below 50000" } else { "N/A" },
             "isTrigger": is_trigger,
             "triggerPx": trigger_px,

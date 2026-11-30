@@ -33,7 +33,7 @@ use crate::enums::{
 ///
 /// Use [`Option<ContingencyType>`] for ordinary Rust optionality.
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, Display, Hash, PartialEq, Eq, AsRefStr, EnumString)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, AsRefStr, Display, EnumString)]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 pub enum ContingencyTypeOptional {
@@ -77,7 +77,7 @@ impl From<Option<ContingencyType>> for ContingencyTypeOptional {
 ///
 /// Use [`Option<OrderSide>`] for ordinary Rust optionality.
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, Display, Hash, PartialEq, Eq, AsRefStr, EnumString)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, AsRefStr, Display, EnumString)]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 pub enum OrderSideOptional {
@@ -117,7 +117,7 @@ impl From<Option<OrderSide>> for OrderSideOptional {
 ///
 /// Use [`Option<PositionSide>`] for ordinary Rust optionality.
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, Display, Hash, PartialEq, Eq, AsRefStr, EnumString)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, AsRefStr, Display, EnumString)]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 pub enum PositionSideOptional {
@@ -161,7 +161,7 @@ impl From<Option<PositionSide>> for PositionSideOptional {
 ///
 /// Use [`Option<TrailingOffsetType>`] for ordinary Rust optionality.
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, Display, Hash, PartialEq, Eq, AsRefStr, EnumString)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, AsRefStr, Display, EnumString)]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 pub enum TrailingOffsetTypeOptional {
@@ -209,7 +209,7 @@ impl From<Option<TrailingOffsetType>> for TrailingOffsetTypeOptional {
 ///
 /// Use [`Option<TriggerType>`] for ordinary Rust optionality.
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, Display, Hash, PartialEq, Eq, AsRefStr, EnumString)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, AsRefStr, Display, EnumString)]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 pub enum TriggerTypeOptional {

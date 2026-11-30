@@ -72,7 +72,7 @@ impl MarkerVerifier {
 }
 
 /// Structured report produced by [`MarkerVerifier`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarkerVerifyReport {
     /// The id of the run this marker sidecar belongs to.
     pub run_id: RunId,
@@ -99,7 +99,7 @@ impl MarkerVerifyReport {
 }
 
 /// Durable marker table kind used in hash findings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MarkerRecordKind {
     /// Cursor snapshot table.
     Snapshot,
@@ -112,7 +112,7 @@ pub enum MarkerRecordKind {
 }
 
 /// Marker manifest count field used in count-mismatch findings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MarkerCountKind {
     /// `snapshot_count`.
     Snapshot,
@@ -125,7 +125,7 @@ pub enum MarkerCountKind {
 }
 
 /// One non-fatal integrity finding from a marker verification scan.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MarkerFinding {
     /// A marker manifest count disagrees with the scanned table row count.
     ManifestCountMismatch {
@@ -208,12 +208,12 @@ pub enum MarkerFinding {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct ScannedRecord<T> {
     record: T,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct SequencedMarker {
     marker_seq: u64,
     event_seq_before: u64,
@@ -1105,13 +1105,13 @@ mod tests {
             .append_snapshot(&s1, compute_marker_hash(&s1))
             .expect("append s1");
         backend
-            .append_hifi(&m2, [0xBB; 32])
+            .append_hifi(&m2, [0xbb; 32])
             .expect("append bad hifi hash");
         backend
-            .append_gap(&g3, [0xCC; 32])
+            .append_gap(&g3, [0xcc; 32])
             .expect("append bad gap hash");
         backend
-            .put_dict(&d0, [0xDD; 32])
+            .put_dict(&d0, [0xdd; 32])
             .expect("put bad dict hash");
 
         let report = MarkerVerifier::scan(&backend, 1).expect("scan");
@@ -1159,7 +1159,7 @@ mod tests {
         let mut backend = open_backend();
         let s1 = snapshot(1, 1, 100, 1);
         backend
-            .append_snapshot(&s1, [0xAA; 32])
+            .append_snapshot(&s1, [0xaa; 32])
             .expect("append bad hash");
 
         let report = MarkerVerifier::scan(&backend, 1).expect("scan");

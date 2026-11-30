@@ -40,7 +40,7 @@ use crate::{
 };
 
 /// Represents a betting account that stakes on sports betting markets.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)

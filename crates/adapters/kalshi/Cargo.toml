@@ -55,7 +55,6 @@ cargo-fuzz = true
 [package.metadata.cargo-machete]
 ignored = [
   "ahash", # Used by the shared book stress tests the harness includes by path
-  "axum", # Used by the shared book stress tests the harness includes by path
   "parking_lot", # Used by the shared book stress tests the harness includes by path
   "rust_decimal_macros", # Used by the shared book stress tests the harness includes by path
 ]
@@ -92,9 +91,11 @@ url = { workspace = true }
 ustr = { workspace = true }
 zeroize = { workspace = true }
 
-madsim = { workspace = true, optional = true }
 pyo3 = { workspace = true, optional = true }
 pyo3-stub-gen = { workspace = true, optional = true }
+
+[target.'cfg(madsim)'.dependencies]
+madsim = { workspace = true, optional = true }
 
 [dev-dependencies]
 nautilus-data = { workspace = true }
@@ -111,6 +112,7 @@ criterion = { workspace = true }
 parking_lot = { workspace = true }
 rstest = { workspace = true }
 rust_decimal_macros = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite = { workspace = true }
 toml = { workspace = true }
 

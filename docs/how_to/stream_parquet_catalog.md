@@ -67,9 +67,21 @@ RotationConfig.scheduled_dates(
 `scheduled_dates` takes an interval duration in nanoseconds and a time of day in nanoseconds since
 midnight, in its IANA `timezone`, which defaults to `UTC`. Sizes and intervals must be positive.
 
-Rotation and interval-based promotion seal open Feather files and can split rows with the same `ts_init` across files.
-Unless the later rows are exact bar replays, promotion rejects the overlapping catalog interval and retains that source.
-Use no rotation and leave `promotion_interval_ms` unset when rows sharing a `ts_init` must stay in one file.
+Rotation follows the rows' `ts_init` rather than the wall clock. A file's first row sets its boundary:
+one interval after its `ts_init`, or the next scheduled time after it. The first row at or after the
+boundary opens the next file. Size rotation is deferred: a file that reaches its size limit stays open
+until a row with a later `ts_init` arrives, and that row opens the next file. A row whose `ts_init` is
+not later than the open file's latest row stays in that file whatever rotation is due, and rows
+written in one batch share one decision, so rotation never splits rows with the same `ts_init`.
+This holds only while each staged type's `ts_init` does not decrease, across all of its identifiers.
+Rotation compares a row with the open file alone, so a late row at or before a sealed file's last
+`ts_init` lands in a later file, which can then overlap the sealed file's interval and fail promotion.
+
+Interval-based promotion and explicit seals, such as the Rust `FeatherWriter::seal`, do not follow
+`ts_init`: they seal every open file when they run, so a row written afterward with the same
+`ts_init` as a sealed file's last row starts the next file. Unless the later rows are exact bar
+replays, promotion rejects the overlapping catalog interval and sets that source aside. Leave
+`promotion_interval_ms` unset when rows sharing a `ts_init` must stay in one file.
 
 ## Understand query visibility
 
@@ -118,6 +130,17 @@ the error before retrying. With `promote_on_close=False`, closing can intentiona
 run staged for later conversion through `ParquetDataCatalog.convert_stream_to_data()`. Pass the
 run's `environment`, such as `Environment.LIVE`, to convert a run outside the default backtest
 folder.
+
+Promotion sets aside a staged file whose rows overlap intervals already in the catalog: it renames
+the file to `.feather.refused`, numbering the name when an earlier refused file holds it, and later
+promotions skip it. The promotion that refuses a file fails and names it, and a writer starting on
+the run warns with every refused file. While a refused file remains, the run manifest records the
+run as `failed`, including when a writer reopens and closes the run. `read_live_run()` and
+`read_backtest()` still return the refused rows. When only the catalog's own files overlap, the
+staged file stays queued, so it promotes after the catalog is repaired. After resolving the overlap,
+remove the refused file's `.refused` suffix and restart the writer on the run, which promotes it. A
+running writer does not pick it up, and `ParquetDataCatalog.convert_stream_to_data()` stops at an
+earlier retained file the catalog already holds.
 
 A writer holds an exclusive lock on each `.feather.partial` file until it seals the file, so a
 crashed process leaves its open files unlocked. Recovery seals each unlocked regular partial file: it keeps

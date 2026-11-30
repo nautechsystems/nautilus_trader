@@ -36,6 +36,7 @@ use nautilus_core::string::secret::SecretString;
 use nautilus_live::book::snapshot::SnapshotGate;
 use nautilus_network::{
     Message, RECONNECTED, dst,
+    http::create_standard_nautilus_headers,
     websocket::{
         AuthTracker, MessageHandler, SubscriptionState, TransportBackend, WebSocketClient,
         WebSocketConfig, proxy::ProxyTarget, split_topic,
@@ -72,7 +73,7 @@ const HELLO_INTERVAL_MIN: dst::time::Duration = dst::time::Duration::from_secs(2
 const RESTART_INTERVAL_MIN: dst::time::Duration = dst::time::Duration::from_secs(5);
 
 /// Transport configuration for the raw WebSocket client.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct CoinApiWebSocketConfig {
     /// Endpoint URL; accepts local simulated peers.
     pub url: String,
@@ -371,15 +372,18 @@ impl CoinApiWebSocketClient {
     }
 
     async fn connect(&self) -> Result<Connection, Error> {
+        let mut headers = create_standard_nautilus_headers();
+        headers.extend([
+            (
+                "X-CoinAPI-Key".into(),
+                self.api_key.expose_secret().to_owned(),
+            ),
+            ("X-Referrer".into(), COINAPI_NAUTILUS_REFERRER.into()),
+        ]);
+
         let config = WebSocketConfig::builder()
             .url(self.config.url.clone())
-            .headers(vec![
-                (
-                    "X-CoinAPI-Key".into(),
-                    self.api_key.expose_secret().to_owned(),
-                ),
-                ("X-Referrer".into(), COINAPI_NAUTILUS_REFERRER.into()),
-            ])
+            .headers(headers)
             .idle_timeout_ms(IDLE_TIMEOUT_MS)
             .reconnect_delay_initial_ms(RECONNECT_DELAY_INITIAL_MS)
             .reconnect_delay_max_ms(RECONNECT_DELAY_MAX_MS)
@@ -580,7 +584,7 @@ pub(crate) struct StreamMessage {
     pub(crate) write: Option<Arc<BookWrite>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 enum StreamSender {
     Public(tokio::sync::mpsc::UnboundedSender<CoinApiWsMessage>),
     Bound(tokio::sync::mpsc::UnboundedSender<StreamMessage>),

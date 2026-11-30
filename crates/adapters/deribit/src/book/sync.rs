@@ -40,7 +40,7 @@ use crate::websocket::{enums::DeribitBookMsgType, error::DeribitWsError};
 type Book = BookSync<DeribitWsError, u64>;
 
 /// Key of one tracked Deribit book.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum BookKey {
     /// Raw delta channels of one instrument, sharing its `change_id` chain.
     Raw(Ustr),
@@ -87,7 +87,7 @@ impl BookKey {
 }
 
 /// Outcome of a subscribe acknowledgement for a tracked book.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SubscribedOutcome {
     /// The initial subscription write completed.
     Initial,
@@ -98,7 +98,7 @@ pub(crate) enum SubscribedOutcome {
 }
 
 /// Outcome of an unsubscribe acknowledgement for a tracked book.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum UnsubscribedOutcome {
     /// Every replacement channel is unsubscribed; resubscribe these.
     Resubscribe(Vec<String>),

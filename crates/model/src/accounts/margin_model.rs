@@ -129,7 +129,7 @@ impl MarginModel for MarginModelHandle {
 }
 
 /// Enum dispatch for [`MarginModel`] implementations.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum MarginModelAny {
     Standard(StandardMarginModel),
     Leveraged(LeveragedMarginModel),
@@ -239,7 +239,7 @@ impl From<MarginModelAny> for MarginModelHandle {
 /// Margin is calculated as `notional_value * margin_rate`, ignoring the
 /// account leverage. Appropriate for execution providers where margin
 /// requirements are fixed percentages of notional value.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
@@ -299,7 +299,7 @@ impl MarginModel for StandardMarginModel {
 /// Margin is calculated as `(notional_value / leverage) * margin_rate`.
 /// This is the default model, appropriate for crypto exchanges and venues
 /// where leverage directly reduces margin requirements.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)

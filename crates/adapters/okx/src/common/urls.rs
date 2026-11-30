@@ -45,7 +45,7 @@ const OKX_US_DEMO_WS_PRIVATE_URL: &str = "wss://wsuspap.okx.com/ws/v5/private";
 const OKX_US_DEMO_WS_BUSINESS_URL: &str = "wss://wsuspap.okx.com/ws/v5/business";
 
 /// OKX endpoint types for determining URL and authentication requirements.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OKXEndpointType {
     Public,
     Private,

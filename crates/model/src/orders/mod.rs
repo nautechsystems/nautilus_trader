@@ -97,6 +97,17 @@ use crate::{
     types::{Currency, Money, Price, Quantity},
 };
 
+/// Tags market orders the engine creates from standalone fill reports.
+///
+/// See [`OrderAny::is_fill_report_order`] for the classification requirements.
+pub const FILL_REPORT_ORDER_TAG: &str = "FILL_REPORT";
+
+/// Marks a zero limit price used to reconstruct an unfilled terminal external order.
+///
+/// The placeholder supplies neither an inferred fill price nor a slippage reference.
+/// An [`OrderUpdated`] with a price removes the tag.
+pub const RECONCILIATION_PRICE_UNKNOWN_TAG: &str = "RECONCILIATION_PRICE_UNKNOWN";
+
 /// Order types that have stop/trigger prices.
 pub const STOP_ORDER_TYPES: &[OrderType] = &[
     OrderType::StopMarket,
@@ -130,7 +141,10 @@ pub const LOCAL_ACTIVE_ORDER_STATUSES: &[OrderStatus] = &[
     OrderStatus::Released,
 ];
 
-#[derive(thiserror::Error, Debug)]
+// Shorter histories are scanned, which costs less than hashing each trade ID
+const FILL_INDEX_MIN_EVENTS: usize = 16;
+
+#[derive(Debug, thiserror::Error)]
 pub enum OrderError {
     #[error("Order not found: {0}")]
     NotFound(ClientOrderId),
@@ -581,61 +595,20 @@ pub trait Order: 'static + Send {
         .with_post_only(self.is_post_only())
         .with_reduce_only(self.is_reduce_only());
 
-        if let Some(price) = self.price() {
-            report = report.with_price(price);
-        }
-
-        if let Some(activation_price) = self.activation_price() {
-            report = report.with_activation_price(activation_price);
-        }
-
-        if let Some(trigger_price) = self.trigger_price() {
-            report = report.with_trigger_price(trigger_price);
-        }
-
-        if let Some(trigger_type) = self.trigger_type() {
-            report = report.with_trigger_type(trigger_type);
-        }
-
-        if let Some(limit_offset) = self.limit_offset() {
-            report = report.with_limit_offset(limit_offset);
-        }
-
-        if let Some(trailing_offset) = self.trailing_offset() {
-            report = report.with_trailing_offset(trailing_offset);
-        }
-
-        if let Some(trailing_offset_type) = self.trailing_offset_type() {
-            report = report.with_trailing_offset_type(trailing_offset_type);
-        }
-
-        if let Some(display_qty) = self.display_qty() {
-            report = report.with_display_qty(display_qty);
-        }
-
-        if let Some(expire_time) = self.expire_time() {
-            report = report.with_expire_time(expire_time);
-        }
-
-        if let Some(contingency_type) = self.contingency_type() {
-            report = report.with_contingency_type(contingency_type);
-        }
-
-        if let Some(order_list_id) = self.order_list_id() {
-            report = report.with_order_list_id(order_list_id);
-        }
-
-        if let Some(linked_order_ids) = self.linked_order_ids() {
-            report = report.with_linked_order_ids(linked_order_ids.iter().copied());
-        }
-
-        if let Some(parent_order_id) = self.parent_order_id() {
-            report = report.with_parent_order_id(parent_order_id);
-        }
-
-        if let Some(position_id) = self.position_id() {
-            report = report.with_venue_position_id(position_id);
-        }
+        report.price = self.price();
+        report.activation_price = self.activation_price();
+        report.trigger_price = self.trigger_price();
+        report.trigger_type = self.trigger_type();
+        report.limit_offset = self.limit_offset();
+        report.trailing_offset = self.trailing_offset();
+        report.trailing_offset_type = self.trailing_offset_type();
+        report.display_qty = self.display_qty();
+        report.expire_time = self.expire_time();
+        report.contingency_type = self.contingency_type();
+        report.order_list_id = self.order_list_id();
+        report.linked_order_ids = self.linked_order_ids().map(<[ClientOrderId]>::to_vec);
+        report.parent_order_id = self.parent_order_id();
+        report.venue_position_id = self.position_id();
 
         // The trait exposes no trigger or rejection metadata accessors,
         // recover the last occurrences from the event history.
@@ -650,19 +623,12 @@ pub trait Order: 'static + Send {
             }
         }
 
-        if let Some(ts_triggered) = ts_triggered {
-            report = report.with_ts_triggered(ts_triggered);
-        }
+        report.ts_triggered = ts_triggered;
 
         // `cancel_reason` is the report's only reason channel,
         // reconciliation reads it for rejected orders.
-        if let Some(reason) = rejected_reason {
-            report = report.with_cancel_reason(reason.to_string());
-        }
-
-        if let Some(avg_px) = self.avg_px() {
-            report = report.with_avg_px(avg_px);
-        }
+        report.cancel_reason = rejected_reason.map(|reason| reason.to_string());
+        report.avg_px = self.avg_px();
 
         Some(report)
     }
@@ -738,6 +704,8 @@ pub struct OrderCore {
     pending_previous_status: Option<OrderStatus>,
     #[serde(skip)]
     fill_totals: Option<FillTotals>,
+    #[serde(skip)]
+    fill_index: Option<AHashMap<TradeId, FillRecord>>,
     pub commissions: IndexMap<Currency, Money>,
     pub venue_order_ids: Vec<VenueOrderId>,
     pub trade_ids: Vec<TradeId>,
@@ -798,6 +766,7 @@ impl OrderCore {
             pending_commands: Vec::new(),
             pending_previous_status: None,
             fill_totals: Some(FillTotals::default()),
+            fill_index: None,
             commissions: IndexMap::new(),
             venue_order_ids: Vec::new(),
             trade_ids: Vec::new(),
@@ -852,27 +821,7 @@ impl OrderCore {
     /// A fill that overflows the filled quantity or cumulative commission is rejected
     /// without changing the order.
     pub fn apply(&mut self, event: OrderEventAny) -> Result<(), OrderError> {
-        if self.client_order_id != event.client_order_id() {
-            return Err(CorrectnessError::PredicateViolation {
-                message: format!(
-                    "Event client_order_id {} does not match order client_order_id {}",
-                    event.client_order_id(),
-                    self.client_order_id
-                ),
-            }
-            .into());
-        }
-
-        if self.strategy_id != event.strategy_id() {
-            return Err(CorrectnessError::PredicateViolation {
-                message: format!(
-                    "Event strategy_id {} does not match order strategy_id {}",
-                    event.strategy_id(),
-                    self.strategy_id
-                ),
-            }
-            .into());
-        }
+        self.validate_event_identity(&event)?;
 
         if let OrderEventAny::FillVoided(event) = &event {
             self.validate_fill_void(event)?;
@@ -882,10 +831,18 @@ impl OrderCore {
 
         // Check for duplicate fill before state transition to maintain consistency
         if let OrderEventAny::Filled(fill) = &event {
-            has_prior_fill_void = self.has_prior_fill_void(fill.trade_id);
-            if self.is_price_restatement_fill(fill)? {
-                self.restate_fill_price(event);
-                return Ok(());
+            let record = self.fill_record(fill.trade_id);
+            has_prior_fill_void = record.is_voided;
+
+            match record.last_px {
+                Some(price) if price == fill.last_px => {
+                    return Err(OrderError::DuplicateFill(fill.trade_id));
+                }
+                Some(_) => {
+                    self.restate_fill_price(event);
+                    return Ok(());
+                }
+                None => {}
             }
         }
 
@@ -912,50 +869,16 @@ impl OrderCore {
                         }) =>
             {
                 // Cache persistence writes last_event after every successful apply
-                self.events.push(event);
+                self.push_event(event);
                 return Ok(());
             }
             _ => {}
         }
 
-        let is_reclose_after_fill = self.status == OrderStatus::Canceled
-            && matches!(event, OrderEventAny::Canceled(_))
-            && self
-                .events
-                .iter()
-                .rev()
-                .take_while(|event| !matches!(event, OrderEventAny::Canceled(_)))
-                .any(|event| matches!(event, OrderEventAny::Filled(_)));
+        let new_status = self.transition_for_event(&event)?;
 
-        let new_status = if is_reclose_after_fill {
-            OrderStatus::Canceled
-        } else {
-            self.status.transition(&event)?
-        };
-
-        if let OrderEventAny::Filled(fill) = &event
-            && self.filled_qty.checked_add(fill.last_qty).is_none()
-        {
-            return Err(CorrectnessError::PredicateViolation {
-                message: format!(
-                    "filled quantity overflowed Quantity raw bounds: {} + {}",
-                    self.filled_qty, fill.last_qty
-                ),
-            }
-            .into());
-        }
-
-        if let OrderEventAny::Filled(fill) = &event
-            && let Some(commission) = fill.commission
-            && let Some(total) = self.commissions.get(&commission.currency)
-            && total.checked_add(commission).is_none()
-        {
-            return Err(CorrectnessError::PredicateViolation {
-                message: format!(
-                    "cumulative commission overflowed Money bounds: {total} + {commission}"
-                ),
-            }
-            .into());
+        if let OrderEventAny::Filled(fill) = &event {
+            self.validate_fill_totals(fill)?;
         }
 
         let rejection_status = if matches!(
@@ -968,24 +891,8 @@ impl OrderCore {
             self.status
         };
 
-        // Reject an update carrying fields the order type cannot hold before any
-        // mutation. Runs after the identity and transition checks so an identity
-        // mismatch or invalid transition is reported ahead of a field violation.
         if let OrderEventAny::Updated(update) = &event {
-            let invalid_fields = match self.order_type {
-                OrderType::Market => update.price.is_some() || update.trigger_price.is_some(),
-                OrderType::StopMarket
-                | OrderType::MarketIfTouched
-                | OrderType::TrailingStopMarket => update.price.is_some(),
-                OrderType::Limit | OrderType::MarketToLimit => update.trigger_price.is_some(),
-                OrderType::StopLimit | OrderType::LimitIfTouched | OrderType::TrailingStopLimit => {
-                    false
-                }
-            };
-
-            if invalid_fields {
-                return Err(OrderError::InvalidOrderEvent);
-            }
+            self.validate_update_fields(update)?;
         }
 
         let source_status = self.status;
@@ -1042,6 +949,114 @@ impl OrderCore {
         Ok(())
     }
 
+    fn validate_event_identity(&self, event: &OrderEventAny) -> Result<(), OrderError> {
+        if self.client_order_id != event.client_order_id() {
+            return Err(CorrectnessError::PredicateViolation {
+                message: format!(
+                    "Event client_order_id {} does not match order client_order_id {}",
+                    event.client_order_id(),
+                    self.client_order_id
+                ),
+            }
+            .into());
+        }
+
+        if self.strategy_id != event.strategy_id() {
+            return Err(CorrectnessError::PredicateViolation {
+                message: format!(
+                    "Event strategy_id {} does not match order strategy_id {}",
+                    event.strategy_id(),
+                    self.strategy_id
+                ),
+            }
+            .into());
+        }
+
+        if let OrderEventAny::Filled(fill) = event
+            && self.is_fill_report_order()
+            && (fill.instrument_id != self.instrument_id
+                || fill.order_side != self.side
+                || self.account_id != Some(fill.account_id)
+                || self.venue_order_id != Some(fill.venue_order_id))
+        {
+            return Err(OrderError::InvalidOrderEvent);
+        }
+
+        Ok(())
+    }
+
+    fn transition_for_event(&mut self, event: &OrderEventAny) -> Result<OrderStatus, OrderError> {
+        let is_reclose_after_fill = self.status == OrderStatus::Canceled
+            && matches!(event, OrderEventAny::Canceled(_))
+            && self
+                .events
+                .iter()
+                .rev()
+                .take_while(|event| !matches!(event, OrderEventAny::Canceled(_)))
+                .any(|event| matches!(event, OrderEventAny::Filled(_)));
+
+        let new_status = if is_reclose_after_fill {
+            OrderStatus::Canceled
+        } else if self.status == OrderStatus::Filled
+            && matches!(event, OrderEventAny::Filled(_))
+            && self.is_fill_report_order()
+        {
+            OrderStatus::Filled
+        } else {
+            self.status.transition(event)?
+        };
+
+        Ok(new_status)
+    }
+
+    fn validate_fill_totals(&self, fill: &OrderFilled) -> Result<(), OrderError> {
+        if self.filled_qty.checked_add(fill.last_qty).is_none() {
+            return Err(CorrectnessError::PredicateViolation {
+                message: format!(
+                    "filled quantity overflowed Quantity raw bounds: {} + {}",
+                    self.filled_qty, fill.last_qty
+                ),
+            }
+            .into());
+        }
+
+        if let Some(commission) = fill.commission
+            && let Some(total) = self.commissions.get(&commission.currency)
+            && total.checked_add(commission).is_none()
+        {
+            return Err(CorrectnessError::PredicateViolation {
+                message: format!(
+                    "cumulative commission overflowed Money bounds: {total} + {commission}"
+                ),
+            }
+            .into());
+        }
+
+        Ok(())
+    }
+
+    // Reject an update carrying fields the order type cannot hold before any
+    // mutation. Runs after the identity and transition checks so an identity
+    // mismatch or invalid transition is reported ahead of a field violation.
+    fn validate_update_fields(&self, update: &OrderUpdated) -> Result<(), OrderError> {
+        let invalid_fields = match self.order_type {
+            OrderType::Market => update.price.is_some() || update.trigger_price.is_some(),
+            OrderType::StopMarket | OrderType::MarketIfTouched | OrderType::TrailingStopMarket => {
+                update.price.is_some()
+            }
+            OrderType::Limit | OrderType::MarketToLimit => update.trigger_price.is_some(),
+            OrderType::StopLimit | OrderType::LimitIfTouched | OrderType::TrailingStopLimit => {
+                false
+            }
+        };
+
+        if invalid_fields {
+            return Err(OrderError::InvalidOrderEvent);
+        }
+
+        Ok(())
+    }
+
     fn record_event(&mut self, event: OrderEventAny, has_prior_fill_void: bool) {
         if self.status.is_closed() {
             self.pending_commands.clear();
@@ -1055,7 +1070,7 @@ impl OrderCore {
         }
 
         self.ts_last = event.ts_event();
-        self.events.push(event);
+        self.push_event(event);
     }
 
     fn denied(&mut self, event: &OrderDenied) {
@@ -1264,22 +1279,7 @@ impl OrderCore {
         }
 
         let Some(fill) = fill else {
-            if event.is_reopened {
-                return Err(OrderError::InvalidOrderEvent);
-            }
-
-            if !self.matches_fill_void_identity(event) {
-                return Err(OrderError::InvalidOrderEvent);
-            }
-
-            if event.voided_qty > self.quantity
-                || event
-                    .commission_voided
-                    .is_some_and(|commission| !commission.is_zero())
-            {
-                return Err(OrderError::OverVoid(event.trade_id));
-            }
-            return Ok(());
+            return self.validate_unrecorded_fill_void(event);
         };
 
         if fill.venue_order_id != event.venue_order_id
@@ -1299,6 +1299,22 @@ impl OrderCore {
         }
 
         self.validate_fill_void_commission(fill, event, previous)
+    }
+
+    fn validate_unrecorded_fill_void(&self, event: &OrderFillVoided) -> Result<(), OrderError> {
+        if event.is_reopened || !self.matches_fill_void_identity(event) {
+            return Err(OrderError::InvalidOrderEvent);
+        }
+
+        if event.voided_qty > self.quantity
+            || event
+                .commission_voided
+                .is_some_and(|commission| !commission.is_zero())
+        {
+            return Err(OrderError::OverVoid(event.trade_id));
+        }
+
+        Ok(())
     }
 
     fn matches_fill_void_identity(&self, event: &OrderFillVoided) -> bool {
@@ -1522,6 +1538,11 @@ impl OrderCore {
             .checked_add(event.last_qty)
             .expect("fill quantity bounds pre-checked");
 
+        if self.is_fill_report_order() && new_filled_qty > self.quantity {
+            self.quantity = new_filled_qty;
+            self.leaves_qty = event.last_qty;
+        }
+
         // Calculate overfill if any
         if new_filled_qty > self.quantity {
             let overfill = new_filled_qty - self.quantity;
@@ -1530,26 +1551,7 @@ impl OrderCore {
 
         let new_leaves_qty = self.leaves_qty.saturating_sub(event.last_qty);
 
-        if new_filled_qty >= self.quantity {
-            self.status = OrderStatus::Filled;
-            self.ts_closed = Some(event.ts_event);
-        } else if new_leaves_qty.is_zero() && !self.voided_qty.is_zero() {
-            self.status = OrderStatus::Voided;
-            self.ts_closed = Some(event.ts_event);
-        } else if matches!(source_status, OrderStatus::Canceled | OrderStatus::Expired) {
-            self.status = source_status;
-        } else {
-            self.status = OrderStatus::PartiallyFilled;
-
-            if matches!(
-                source_status,
-                OrderStatus::PendingUpdate | OrderStatus::PendingCancel,
-            ) {
-                self.previous_status = Some(self.status);
-                self.status = source_status;
-            }
-        }
-
+        self.update_fill_status(event, source_status, new_filled_qty, new_leaves_qty);
         let is_historical_venue_order_id = self.venue_order_id.is_some_and(|current| {
             current != event.venue_order_id && self.venue_order_ids.contains(&event.venue_order_id)
         });
@@ -1621,43 +1623,100 @@ impl OrderCore {
         );
     }
 
-    fn has_prior_fill_void(&self, trade_id: TradeId) -> bool {
-        self.events.iter().any(|candidate| {
-            matches!(
-                candidate,
-                OrderEventAny::FillVoided(existing) if existing.trade_id == trade_id
-            )
-        })
-    }
+    fn update_fill_status(
+        &mut self,
+        event: &OrderFilled,
+        source_status: OrderStatus,
+        new_filled_qty: Quantity,
+        new_leaves_qty: Quantity,
+    ) {
+        if new_filled_qty >= self.quantity {
+            self.status = OrderStatus::Filled;
+            self.ts_closed = Some(event.ts_event);
+        } else if new_leaves_qty.is_zero() && !self.voided_qty.is_zero() {
+            self.status = OrderStatus::Voided;
+            self.ts_closed = Some(event.ts_event);
+        } else if matches!(source_status, OrderStatus::Canceled | OrderStatus::Expired) {
+            self.status = source_status;
+        } else {
+            self.status = OrderStatus::PartiallyFilled;
 
-    fn is_price_restatement_fill(&self, fill: &OrderFilled) -> Result<bool, OrderError> {
-        let mut latest = None;
-
-        for candidate in &self.events {
-            let OrderEventAny::Filled(existing) = candidate else {
-                continue;
-            };
-
-            if existing.trade_id != fill.trade_id {
-                continue;
+            if self.is_fill_report_order() {
+                self.ts_closed = None;
             }
 
-            latest = Some(existing.last_px);
+            if matches!(
+                source_status,
+                OrderStatus::PendingUpdate | OrderStatus::PendingCancel,
+            ) {
+                self.previous_status = Some(self.status);
+                self.status = source_status;
+            }
+        }
+    }
+
+    fn is_fill_report_order(&self) -> bool {
+        self.order_type == OrderType::Market
+            && self.ts_submitted.is_none()
+            && matches!(self.events.first(), Some(OrderEventAny::Initialized(init))
+                if init.reconciliation && init.tags.as_ref().is_some_and(|tags|
+                    tags.contains(&Ustr::from(FILL_REPORT_ORDER_TAG))))
+    }
+
+    fn fill_record(&mut self, trade_id: TradeId) -> FillRecord {
+        if self.fill_index.is_none() && self.events.len() >= FILL_INDEX_MIN_EVENTS {
+            self.fill_index = Some(self.fill_index_from_events());
         }
 
-        match latest {
-            Some(price) if price == fill.last_px => Err(OrderError::DuplicateFill(fill.trade_id)),
-            Some(_) => Ok(true),
-            None => Ok(false),
+        if let Some(index) = &self.fill_index {
+            return index.get(&trade_id).copied().unwrap_or_default();
         }
+
+        let mut record = FillRecord::default();
+
+        for event in &self.events {
+            match event {
+                OrderEventAny::Filled(fill) if fill.trade_id == trade_id => {
+                    record.last_px = Some(fill.last_px);
+                }
+                OrderEventAny::FillVoided(void) if void.trade_id == trade_id => {
+                    record.is_voided = true;
+                }
+                _ => {}
+            }
+        }
+
+        record
+    }
+
+    fn fill_index_from_events(&self) -> AHashMap<TradeId, FillRecord> {
+        let mut index = AHashMap::<TradeId, FillRecord>::new();
+
+        for event in &self.events {
+            if let Some(trade_id) = fill_trade_id(event) {
+                index.entry(*trade_id).or_default().update(event);
+            }
+        }
+
+        index
     }
 
     fn restate_fill_price(&mut self, event: OrderEventAny) {
         self.ts_last = event.ts_event();
-        self.events.push(event);
+        self.push_event(event);
         let totals = self.fill_totals_from_events();
         self.avg_px = totals.average();
         self.fill_totals = Some(totals);
+    }
+
+    fn push_event(&mut self, event: OrderEventAny) {
+        if let Some(index) = &mut self.fill_index
+            && let Some(trade_id) = fill_trade_id(&event)
+        {
+            index.entry(*trade_id).or_default().update(&event);
+        }
+
+        self.events.push(event);
     }
 
     fn fill_totals_from_events(&self) -> FillTotals {
@@ -1812,6 +1871,7 @@ impl OrderCore {
     /// average-price fold from the combined history; other derived state is unchanged.
     pub fn prepend_events(&mut self, events: impl IntoIterator<Item = OrderEventAny>) {
         self.fill_totals = None;
+        self.fill_index = None;
         self.events.splice(..0, events);
     }
 
@@ -1851,6 +1911,35 @@ impl FillTotals {
 
     fn average(&self) -> Option<Decimal> {
         self.notional.checked_div(self.quantity)
+    }
+}
+
+// What `events` holds for one trade ID: the latest fill price and whether a fill void exists.
+// A present `fill_index` equals folding every fill and fill void in history order, and
+// `push_event` keeps it so. Deserialization and prepended history leave it absent; the next
+// fill then scans, or rebuilds it once history reaches `FILL_INDEX_MIN_EVENTS`.
+// Fill arithmetic stays with `FillTotals`.
+#[derive(Clone, Copy, Debug, Default)]
+struct FillRecord {
+    last_px: Option<Price>,
+    is_voided: bool,
+}
+
+impl FillRecord {
+    fn update(&mut self, event: &OrderEventAny) {
+        match event {
+            OrderEventAny::Filled(fill) => self.last_px = Some(fill.last_px),
+            OrderEventAny::FillVoided(_) => self.is_voided = true,
+            _ => {}
+        }
+    }
+}
+
+fn fill_trade_id(event: &OrderEventAny) -> Option<&TradeId> {
+    match event {
+        OrderEventAny::Filled(fill) => Some(&fill.trade_id),
+        OrderEventAny::FillVoided(void) => Some(&void.trade_id),
+        _ => None,
     }
 }
 
@@ -2074,12 +2163,29 @@ mod tests {
         order
     }
 
+    // Lengthens history with events that leave fill state unchanged
+    fn pad_history(order: &mut MarketOrder, count: usize) {
+        for _ in 0..count {
+            order
+                .apply(OrderEventAny::Updated(
+                    OrderUpdatedSpec::builder()
+                        .quantity(order.quantity())
+                        .build(),
+                ))
+                .unwrap();
+        }
+    }
+
+    // The initialized and accepted events complete the shortest indexed history
+    const INDEXED_PADDING: usize = FILL_INDEX_MIN_EVENTS - 2;
+
     #[rstest]
-    #[case::cloned("clone")]
-    #[case::snapshot("snapshot")]
-    #[case::replayed("replay")]
-    fn test_fill_totals_survive_corrections_and_restoration(#[case] restoration: &str) {
+    fn test_fill_totals_survive_corrections_and_restoration(
+        #[values("clone", "snapshot", "replay")] restoration: &str,
+        #[values(0, INDEXED_PADDING)] padding: usize,
+    ) {
         let mut order = market_order_with_fills(OrderSide::Buy, Quantity::from(20), &[]);
+        pad_history(&mut order, padding);
         let first = OrderFilledSpec::builder()
             .trade_id(TradeId::from("T-1"))
             .last_qty(Quantity::from(4))
@@ -2100,9 +2206,13 @@ mod tests {
             .last_qty(Quantity::from(2))
             .last_px(Price::from("0.15"))
             .build();
+        let mut restated = first.clone();
+        restated.last_px = Price::from("1.50");
+
         let steps = [
             (
                 OrderEventAny::Filled(first.clone()),
+                false,
                 4,
                 0,
                 16,
@@ -2110,6 +2220,39 @@ mod tests {
             ),
             (
                 OrderEventAny::Filled(second.clone()),
+                false,
+                6,
+                0,
+                14,
+                Some(dec!(1.3333333333333333333333333333)),
+            ),
+            (
+                OrderEventAny::Filled(first.clone()),
+                true,
+                6,
+                0,
+                14,
+                Some(dec!(1.3333333333333333333333333333)),
+            ),
+            (
+                OrderEventAny::Filled(restated.clone()),
+                false,
+                6,
+                0,
+                14,
+                Some(dec!(1.6666666666666666666666666667)),
+            ),
+            (
+                OrderEventAny::Filled(restated),
+                true,
+                6,
+                0,
+                14,
+                Some(dec!(1.6666666666666666666666666667)),
+            ),
+            (
+                OrderEventAny::Filled(first.clone()),
+                false,
                 6,
                 0,
                 14,
@@ -2117,6 +2260,7 @@ mod tests {
             ),
             (
                 OrderEventAny::FillVoided(matching_fill_void(&first, Quantity::from(1), None)),
+                false,
                 5,
                 1,
                 15,
@@ -2124,6 +2268,7 @@ mod tests {
             ),
             (
                 OrderEventAny::FillVoided(matching_fill_void(&first, Quantity::from(3), None)),
+                false,
                 3,
                 3,
                 17,
@@ -2131,6 +2276,7 @@ mod tests {
             ),
             (
                 OrderEventAny::Filled(third.clone()),
+                false,
                 4,
                 3,
                 16,
@@ -2138,6 +2284,15 @@ mod tests {
             ),
             (
                 OrderEventAny::FillVoided(matching_fill_void(&first, Quantity::from(4), None)),
+                false,
+                3,
+                4,
+                17,
+                Some(dec!(0.3333333333333333333333333333)),
+            ),
+            (
+                OrderEventAny::Filled(first.clone()),
+                true,
                 3,
                 4,
                 17,
@@ -2145,6 +2300,7 @@ mod tests {
             ),
             (
                 OrderEventAny::FillVoided(matching_fill_void(&second, Quantity::from(2), None)),
+                false,
                 1,
                 6,
                 19,
@@ -2152,16 +2308,24 @@ mod tests {
             ),
             (
                 OrderEventAny::FillVoided(matching_fill_void(&third, Quantity::from(1), None)),
+                false,
                 0,
                 7,
                 20,
                 None,
             ),
-            (OrderEventAny::Filled(fourth), 2, 7, 18, Some(dec!(0.15))),
+            (
+                OrderEventAny::Filled(fourth),
+                false,
+                2,
+                7,
+                18,
+                Some(dec!(0.15)),
+            ),
         ];
         let mut expected_events = OrderCore::events(&order).to_vec();
 
-        for (event, filled, voided, leaves, average) in steps {
+        for (event, is_duplicate, filled, voided, leaves, average) in steps {
             let mut restored = match restoration {
                 "clone" => order.clone(),
                 "snapshot" => {
@@ -2186,9 +2350,23 @@ mod tests {
                 _ => unreachable!(),
             };
 
-            order.apply(event.clone()).unwrap();
-            restored.apply(event.clone()).unwrap();
-            expected_events.push(event);
+            let result = order.apply(event.clone());
+            let restored_result = restored.apply(event.clone());
+
+            if is_duplicate {
+                assert!(matches!(
+                    result,
+                    Err(OrderError::DuplicateFill(trade_id)) if trade_id == first.trade_id
+                ));
+                assert!(matches!(
+                    restored_result,
+                    Err(OrderError::DuplicateFill(trade_id)) if trade_id == first.trade_id
+                ));
+            } else {
+                result.unwrap();
+                restored_result.unwrap();
+                expected_events.push(event);
+            }
 
             assert_eq!(restored.avg_px(), average);
             assert_eq!(restored.filled_qty(), Quantity::from(filled));
@@ -2201,15 +2379,47 @@ mod tests {
             );
             order = restored;
         }
+
+        let mut records: Vec<_> = order
+            .fill_index
+            .iter()
+            .flatten()
+            .map(|(trade_id, record)| (trade_id.to_string(), record.last_px, record.is_voided))
+            .collect();
+        records.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let expected_records = if padding == 0 {
+            vec![]
+        } else {
+            vec![
+                ("T-1".to_string(), Some(Price::from("1.00")), true),
+                ("T-2".to_string(), Some(Price::from("2.00")), true),
+                ("T-3".to_string(), Some(Price::from("-3.00")), true),
+                ("T-4".to_string(), Some(Price::from("0.15")), false),
+            ]
+        };
+
+        assert_eq!(order.fill_index.is_some(), padding == INDEXED_PADDING);
+        assert_eq!(records, expected_records);
     }
 
     #[rstest]
-    fn test_prepended_events_invalidate_fill_totals_without_applying_state() {
-        let mut order = market_order_with_fills(
-            OrderSide::Buy,
-            Quantity::from(10),
-            &[fill("T-CURRENT", "1", "2.00")],
-        );
+    #[case::scanned(0)]
+    #[case::indexed(INDEXED_PADDING)]
+    fn test_prepended_events_invalidate_fill_totals_without_applying_state(#[case] padding: usize) {
+        let mut order = market_order_with_fills(OrderSide::Buy, Quantity::from(10), &[]);
+        pad_history(&mut order, padding);
+        order
+            .apply(OrderEventAny::Filled(
+                OrderFilledSpec::builder()
+                    .trade_id(TradeId::from("T-CURRENT"))
+                    .last_qty(Quantity::from(1))
+                    .last_px(Price::from("2.00"))
+                    .build(),
+            ))
+            .unwrap();
+        assert_eq!(order.fill_index.is_some(), padding == INDEXED_PADDING);
+
         let historical = [
             OrderEventAny::Filled(
                 OrderFilledSpec::builder()
@@ -2228,11 +2438,16 @@ mod tests {
         ];
         let mut expected_events = historical.to_vec();
         expected_events.extend_from_slice(OrderCore::events(&order));
+        let duplicate = historical[0].clone();
         order.prepend_events(historical);
         assert_eq!(OrderCore::events(&order), expected_events);
         assert_eq!(order.avg_px(), Some(dec!(2)));
         assert_eq!(order.filled_qty(), Quantity::from(1));
         assert_eq!(order.leaves_qty(), Quantity::from(9));
+        assert!(matches!(
+            order.apply(duplicate),
+            Err(OrderError::DuplicateFill(trade_id)) if trade_id == TradeId::from("T-PAST-1")
+        ));
 
         let next = OrderEventAny::Filled(
             OrderFilledSpec::builder()
@@ -2278,8 +2493,11 @@ mod tests {
     }
 
     #[rstest]
-    fn test_restored_unknown_fill_void_applies_after_matching_fill() {
+    #[case::scanned(0)]
+    #[case::indexed(INDEXED_PADDING)]
+    fn test_restored_unknown_fill_void_applies_after_matching_fill(#[case] padding: usize) {
         let mut order = market_order_with_fills(OrderSide::Buy, Quantity::from(10), &[]);
+        pad_history(&mut order, padding);
         let first = OrderFilledSpec::builder()
             .trade_id(TradeId::from("T-RESTORED"))
             .last_qty(Quantity::from(4))
@@ -4474,6 +4692,7 @@ mod tests {
     fn test_fill_commission_overflow_rejected_without_mutation(
         #[case] increment: MoneyRaw,
         #[values(false, true)] negative: bool,
+        #[values(false, true)] fill_report_order: bool,
     ) {
         let usd = Currency::USD();
 
@@ -4487,7 +4706,9 @@ mod tests {
         let additional =
             Money::from_raw_checked(if negative { -increment } else { increment }, usd).unwrap();
         let init = OrderInitializedSpec::builder()
-            .quantity(Quantity::from(2))
+            .quantity(Quantity::from(if fill_report_order { 1 } else { 2 }))
+            .reconciliation(fill_report_order)
+            .maybe_tags(fill_report_order.then(|| vec![Ustr::from(FILL_REPORT_ORDER_TAG)]))
             .build();
         let mut order: MarketOrder = init.try_into().unwrap();
         order
@@ -6060,6 +6281,203 @@ mod tests {
         assert_eq!(order.status(), OrderStatus::PartiallyFilled);
         assert_eq!(order.quantity(), Quantity::from(80_000));
         assert_eq!(order.leaves_qty(), Quantity::from(40_000)); // 80k - 40k filled
+    }
+
+    #[rstest]
+    #[case::ordinary(false, false, OrderType::Market)]
+    #[case::submitted(true, true, OrderType::Market)]
+    #[case::limit(true, false, OrderType::Limit)]
+    fn test_fill_report_tag_does_not_extend_ordinary_accepted_order(
+        #[case] reconciliation: bool,
+        #[case] submitted: bool,
+        #[case] order_type: OrderType,
+    ) {
+        let init = OrderInitializedSpec::builder()
+            .quantity(Quantity::from(1))
+            .order_type(order_type)
+            .maybe_price((order_type == OrderType::Limit).then(|| Price::from("1.10")))
+            .reconciliation(reconciliation)
+            .tags(vec![Ustr::from(FILL_REPORT_ORDER_TAG)])
+            .build();
+        let mut order = OrderAny::try_from(init).unwrap();
+        if submitted {
+            order
+                .apply(OrderEventAny::Submitted(
+                    OrderSubmittedSpec::builder().build(),
+                ))
+                .unwrap();
+        }
+
+        order
+            .apply(OrderEventAny::Accepted(
+                OrderAcceptedSpec::builder().build(),
+            ))
+            .unwrap();
+        let first = OrderFilledSpec::builder()
+            .trade_id(TradeId::from("T-OWNED-1"))
+            .order_type(order_type)
+            .last_qty(Quantity::from(1))
+            .build();
+        let second = OrderFilledSpec::builder()
+            .trade_id(TradeId::from("T-OWNED-2"))
+            .order_type(order_type)
+            .last_qty(Quantity::from(1))
+            .build();
+        order.apply(OrderEventAny::Filled(first)).unwrap();
+        let before = serde_json::to_value(&order).unwrap();
+
+        let result = order.apply(OrderEventAny::Filled(second));
+
+        assert!(matches!(result, Err(OrderError::InvalidStateTransition)));
+        assert!(!order.is_fill_report_order());
+        assert_eq!(serde_json::to_value(&order).unwrap(), before);
+    }
+
+    #[rstest]
+    #[case::instrument("instrument")]
+    #[case::side("side")]
+    #[case::account("account")]
+    #[case::venue_order("venue")]
+    fn test_fill_report_order_rejects_mismatched_fill_identity(#[case] field: &str) {
+        let init = OrderInitializedSpec::builder()
+            .quantity(Quantity::from(1))
+            .reconciliation(true)
+            .tags(vec![Ustr::from(FILL_REPORT_ORDER_TAG)])
+            .build();
+        let mut order = OrderAny::try_from(init).unwrap();
+        order
+            .apply(OrderEventAny::Accepted(
+                OrderAcceptedSpec::builder().build(),
+            ))
+            .unwrap();
+        let first = OrderFilledSpec::builder()
+            .trade_id(TradeId::from("T-IDENTITY-1"))
+            .last_qty(Quantity::from(1))
+            .build();
+        order.apply(OrderEventAny::Filled(first.clone())).unwrap();
+        let before = serde_json::to_value(&order).unwrap();
+        let mut invalid = first;
+        invalid.event_id = UUID4::new();
+        invalid.trade_id = TradeId::from("T-IDENTITY-2");
+        match field {
+            "instrument" => invalid.instrument_id = InstrumentId::from("GBP/USD.SIM"),
+            "side" => invalid.order_side = OrderSide::Sell,
+            "account" => invalid.account_id = AccountId::from("OTHER-001"),
+            "venue" => invalid.venue_order_id = VenueOrderId::from("V-OTHER"),
+            _ => unreachable!(),
+        }
+
+        let result = order.apply(OrderEventAny::Filled(invalid));
+
+        assert!(matches!(result, Err(OrderError::InvalidOrderEvent)));
+        assert_eq!(serde_json::to_value(&order).unwrap(), before);
+    }
+
+    #[rstest]
+    fn test_fill_report_order_expands_and_replays() {
+        let init = OrderInitializedSpec::builder()
+            .quantity(Quantity::from(1))
+            .reconciliation(true)
+            .tags(vec![Ustr::from(FILL_REPORT_ORDER_TAG)])
+            .build();
+        let mut order = OrderAny::try_from(init).unwrap();
+        order
+            .apply(OrderEventAny::Accepted(
+                OrderAcceptedSpec::builder().build(),
+            ))
+            .unwrap();
+
+        for (trade_id, qty, price) in [("T-1", 1, "1.10"), ("T-2", 2, "1.20"), ("T-3", 3, "1.30")] {
+            let fill = OrderFilledSpec::builder()
+                .trade_id(TradeId::from(trade_id))
+                .last_qty(Quantity::from(qty))
+                .last_px(Price::from(price))
+                .commission(Money::from("0.10 USD"))
+                .build();
+            order.apply(OrderEventAny::Filled(fill)).unwrap();
+        }
+
+        let replayed =
+            OrderAny::from_events(order.events().into_iter().cloned().collect()).unwrap();
+
+        assert!(order.is_fill_report_order());
+        assert_eq!(order.quantity(), Quantity::from(6));
+        assert_eq!(order.filled_qty(), Quantity::from(6));
+        assert_eq!(order.leaves_qty(), Quantity::from(0));
+        assert_eq!(order.overfill_qty(), Quantity::from(0));
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert_eq!(
+            order.trade_ids(),
+            vec![
+                &TradeId::from("T-1"),
+                &TradeId::from("T-2"),
+                &TradeId::from("T-3")
+            ]
+        );
+        assert_eq!(
+            order.commissions().get(&Currency::USD()),
+            Some(&Money::from("0.30 USD"))
+        );
+        assert_eq!(
+            serde_json::to_value(&replayed).unwrap(),
+            serde_json::to_value(&order).unwrap()
+        );
+    }
+
+    #[rstest]
+    fn test_fill_report_order_partial_fill_clears_closed_timestamp() {
+        let init = OrderInitializedSpec::builder()
+            .quantity(Quantity::from(1))
+            .reconciliation(true)
+            .tags(vec![Ustr::from(FILL_REPORT_ORDER_TAG)])
+            .build();
+        let mut order = OrderAny::try_from(init).unwrap();
+        order
+            .apply(OrderEventAny::Accepted(
+                OrderAcceptedSpec::builder().build(),
+            ))
+            .unwrap();
+        order
+            .apply(OrderEventAny::Filled(
+                OrderFilledSpec::builder()
+                    .trade_id(TradeId::from("T-1"))
+                    .last_qty(Quantity::from(1))
+                    .ts_event(UnixNanos::from(10))
+                    .build(),
+            ))
+            .unwrap();
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert_eq!(order.ts_closed(), Some(UnixNanos::from(10)));
+        order
+            .apply(OrderEventAny::Updated(
+                OrderUpdatedSpec::builder()
+                    .quantity(Quantity::from(4))
+                    .reconciliation(true)
+                    .build(),
+            ))
+            .unwrap();
+
+        order
+            .apply(OrderEventAny::Filled(
+                OrderFilledSpec::builder()
+                    .trade_id(TradeId::from("T-2"))
+                    .last_qty(Quantity::from(1))
+                    .ts_event(UnixNanos::from(20))
+                    .build(),
+            ))
+            .unwrap();
+        let replayed =
+            OrderAny::from_events(order.events().into_iter().cloned().collect()).unwrap();
+
+        assert_eq!(order.quantity(), Quantity::from(4));
+        assert_eq!(order.filled_qty(), Quantity::from(2));
+        assert_eq!(order.leaves_qty(), Quantity::from(2));
+        assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+        assert_eq!(order.ts_closed(), None);
+        assert_eq!(
+            serde_json::to_value(&replayed).unwrap(),
+            serde_json::to_value(&order).unwrap()
+        );
     }
 
     #[rstest]

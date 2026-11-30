@@ -19,7 +19,10 @@ Exercise typed FinFeed REST bindings through a real Python event loop and HTTP p
 import ast
 import asyncio
 import json
+import os
 import runpy
+import subprocess
+import sys
 import threading
 from collections import deque
 from collections.abc import Iterator
@@ -35,9 +38,11 @@ import pytest
 from pandas import Timestamp
 
 from nautilus_trader.adapters import finfeed as ff
+from nautilus_trader.model import BarType
 from nautilus_trader.model import BookAction
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import RecordFlag
+from nautilus_trader.model import get_tick_scheme
 from nautilus_trader.persistence import ParquetDataCatalog
 
 
@@ -81,7 +86,7 @@ def _peer(responses, **controls: Any) -> Iterator:
             entered.set()
 
             if controls.get("block"):
-                release.wait(10)
+                release.wait()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -106,10 +111,13 @@ def _peer(responses, **controls: Any) -> Iterator:
         "max_retries": 0,
     }
 
+    if controls.get("kalshi_metadata"):
+        options["kalshi_metadata_url"] = base_url
+
     if controls.get("client_type") is ff.FinFeedDataLoader:
-        client = ff.FinFeedDataLoader(base_url=base_url, timeout_secs=2, **options)
+        client = ff.FinFeedDataLoader(base_url=base_url, timeout_secs=10, **options)
     else:
-        config = ff.FinFeedDataClientConfig(base_url_http=base_url, http_timeout_secs=2, **options)
+        config = ff.FinFeedDataClientConfig(base_url_http=base_url, http_timeout_secs=10, **options)
         client = ff.FinFeedHttpClient(config)
 
     try:
@@ -1152,8 +1160,9 @@ def test_loader_reuses_metadata_and_replays_catalog(
     Reuse one definition and preserve deltas through Parquet.
     """
     instrument_id = InstrumentId.from_str("TEST-OUTCOME_NO.FINFEED_POLYMARKET")
-    start = Timestamp("2026-10-11T00:00:05Z").value
-    end = Timestamp("2026-10-11T00:00:10Z").value
+    start = Timestamp("2026-10-11T00:00:05Z")
+    end = Timestamp("2026-10-11T00:00:10Z")
+    batch = Timestamp("2026-10-11T00:00:05.0000001Z")
 
     responses = [
         (200, _response("polymarket-market.json")),
@@ -1190,7 +1199,7 @@ def test_loader_reuses_metadata_and_replays_catalog(
     assert first == second
     assert first[0].instrument_id == instrument_id
     assert first[0].action == BookAction.CLEAR
-    assert first[0].ts_init == start
+    assert [delta.ts_init for delta in first] == [start.value] + [batch.value] * 3
     assert RecordFlag.F_LAST.matches(first[-1].flags)
     assert catalog.query_order_book_deltas(identifiers=[str(instrument_id)]) == first
     assert catalog.instruments(instrument_ids=[str(instrument_id)]) == [instrument]
@@ -1201,6 +1210,94 @@ def test_loader_reuses_metadata_and_replays_catalog(
         "nautilus",
     )
     assert requests[1] == requests[2]
+
+
+@pytest.mark.parametrize("outcome", ["YES", "NO"])
+def test_kalshi_catalog_reloads_in_fresh_process(tmp_path: Path, outcome: str) -> None:
+    """
+    Restore the exact Yes or complementary No grid after the metadata peer stops.
+    """
+    market = json.loads(_response("kalshi-market.json"))
+    market["market_id"] = f"TEST-KALSHI-30_{outcome}"
+    market["outcome_name"] = outcome.title()
+    native_market = json.loads(_response("kalshi-native-market.json"))
+
+    native_market["market"]["price_ranges"] = [
+        {"start": "0.0000", "end": "0.2000", "step": "0.0010"},
+        {"start": "0.2000", "end": "1.0000", "step": "0.0100"},
+    ]
+
+    instrument_id = InstrumentId.from_str(f"TEST-KALSHI-30_{outcome}.FINFEED_KALSHI")
+
+    responses = [
+        (200, json.dumps(market).encode()),
+        (200, json.dumps(native_market).encode()),
+        (200, _response("kalshi-native-event.json")),
+    ]
+
+    with _peer(responses, client_type=ff.FinFeedDataLoader, kalshi_metadata=True) as (
+        loader,
+        requests,
+        *_,
+    ):
+
+        async def collect():
+            return await loader.request_instrument(instrument_id)
+
+        instrument = asyncio.run(collect())
+
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_instruments([instrument])
+    expected = json.dumps(
+        {
+            "instrument": instrument.to_dict(),
+            "ticks": [str(tick) for tick in get_tick_scheme(instrument.tick_scheme).ticks],
+        },
+        default=str,
+    )
+    script = """
+import json
+import sys
+from nautilus_trader.model import get_tick_scheme
+from nautilus_trader.persistence import ParquetDataCatalog
+
+payload = json.loads(sys.stdin.read())
+expected = payload["instrument"]
+name = expected["tick_scheme"]
+try:
+    get_tick_scheme(name)
+except ValueError:
+    pass
+else:
+    raise AssertionError("tick scheme was already registered in the fresh process")
+
+[instrument] = ParquetDataCatalog(sys.argv[1]).instruments()
+assert json.loads(json.dumps(instrument.to_dict(), default=str)) == expected
+scheme = get_tick_scheme(name)
+assert scheme.price_precision == 6
+assert [str(tick) for tick in scheme.ticks] == payload["ticks"]
+assert str(instrument.next_bid_price(0.1055)) == ("0.105000" if expected["outcome"] == "Yes" else "0.100000")
+assert str(instrument.next_ask_price(0.1055)) == ("0.106000" if expected["outcome"] == "Yes" else "0.110000")
+print("restored")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        input=expected,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        env={
+            name: os.environ[name]
+            for name in ("HOME", "LANG", "LC_ALL", "LD_LIBRARY_PATH", "PATH", "SYSTEMROOT")
+            if name in os.environ
+        },
+        check=False,
+    )
+
+    assert len(requests) == 3
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "restored"
 
 
 def test_loader_failed_definition_refresh_preserves_metadata() -> None:
@@ -1239,11 +1336,97 @@ def test_loader_checks_metadata_and_limit_before_network(
     monkeypatch.delenv("FINFEED_API_KEY", raising=False)
     loader = ff.FinFeedDataLoader(api_key=api_key)
     instrument_id = InstrumentId.from_str("TEST-OUTCOME_NO.FINFEED_POLYMARKET")
+    start = Timestamp("2026-10-11T00:00:05Z")
+    end = Timestamp("2026-10-11T00:00:10Z")
 
     async def request():
         with pytest.raises(RuntimeError, match="No loaded instrument"):
-            await loader.request_trades(instrument_id, 1, 2)
+            await loader.request_trades(instrument_id, start, end)
         with pytest.raises(ValueError, match="number would be zero for non-zero type"):
-            await loader.request_book_deltas(instrument_id, 1, 2, limit=0)
+            await loader.request_book_deltas(instrument_id, start, end, limit=0)
 
     asyncio.run(request())
+
+
+@pytest.mark.parametrize(
+    ("start", "error", "match"),
+    [
+        (Timestamp("2026-10-11T00:00:05"), TypeError, "non-None tzinfo"),
+        (Timestamp("1969-12-31T23:59:59Z"), ValueError, "cannot be negative"),
+    ],
+)
+def test_loader_rejects_naive_and_pre_epoch_bounds(
+    start: Timestamp,
+    error: type[Exception],
+    match: str,
+) -> None:
+    """
+    Reject bounds without a time zone or before the UNIX epoch before any request.
+    """
+    loader = ff.FinFeedDataLoader(api_key="python-rest-secret")
+    instrument_id = InstrumentId.from_str("TEST-OUTCOME_NO.FINFEED_POLYMARKET")
+    end = Timestamp("2026-10-11T00:00:10Z")
+
+    async def request():
+        await loader.request_book_deltas(instrument_id, start, end)
+
+    with pytest.raises(error, match=match):
+        asyncio.run(request())
+
+
+@pytest.mark.parametrize(
+    ("method", "subject", "bodies", "start", "end", "expected"),
+    [
+        pytest.param(
+            "request_quotes",
+            InstrumentId.from_str("TEST-OUTCOME_NO.FINFEED_POLYMARKET"),
+            ["client-quotes.json"],
+            Timestamp("2026-10-11T00:00:01Z"),
+            Timestamp("2026-10-11T00:00:02Z"),
+            ["2026-10-11T00:00:01Z", "2026-10-11T00:00:02Z", "2026-10-11T00:00:02Z"],
+            id="quotes",
+        ),
+        pytest.param(
+            "request_trades",
+            InstrumentId.from_str("TEST-OUTCOME_NO.FINFEED_POLYMARKET"),
+            ["client-trades.json"],
+            Timestamp("2026-10-11T00:00:01Z"),
+            Timestamp("2026-10-11T00:00:02Z"),
+            ["2026-10-11T00:00:01Z", "2026-10-11T00:00:02Z", "2026-10-11T00:00:02Z"],
+            id="trades",
+        ),
+        pytest.param(
+            "request_bars",
+            BarType.from_str("TEST-OUTCOME_NO.FINFEED_POLYMARKET-1-MINUTE-LAST-EXTERNAL"),
+            ["periods.json", "client-bars.json"],
+            Timestamp("2020-10-11T00:00:00Z"),
+            Timestamp("2020-10-11T00:02:00Z"),
+            ["2020-10-11T00:01:00Z", "2020-10-11T00:02:00Z"],
+            id="bars",
+        ),
+    ],
+)
+def test_loader_history_keeps_records_within_datetime_bounds(
+    method: str,
+    subject: InstrumentId | BarType,
+    bodies: list[str],
+    start: Timestamp,
+    end: Timestamp,
+    expected: list[str],
+) -> None:
+    """
+    Apply both inclusive datetime bounds to quote, trade, and bar history.
+    """
+    instrument_id = InstrumentId.from_str("TEST-OUTCOME_NO.FINFEED_POLYMARKET")
+    responses = [(200, _response("polymarket-market.json"))]
+    responses += [(200, _response(body)) for body in bodies]
+
+    with _peer(responses, client_type=ff.FinFeedDataLoader) as (loader, *_):
+
+        async def collect():
+            await loader.request_instrument(instrument_id)
+            return await getattr(loader, method)(subject, start, end)
+
+        records = asyncio.run(collect())
+
+    assert [record.ts_init for record in records] == [Timestamp(ts).value for ts in expected]

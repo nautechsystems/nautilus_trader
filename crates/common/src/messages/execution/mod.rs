@@ -29,7 +29,6 @@ use nautilus_model::{
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
 };
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
-use strum::Display as StrumDisplay;
 
 pub use self::{
     cancel::{BatchCancelOrders, CancelAllOrders, CancelOrder},
@@ -64,6 +63,7 @@ impl Display for ExecutionReport {
             Self::Fill(report) => write!(f, "{report}"),
             Self::OrderWithFills(report, fills) => {
                 write!(f, "OrderWithFills(order={report}, fills=[")?;
+
                 for (index, fill) in fills.iter().enumerate() {
                     if index > 0 {
                         f.write_str(", ")?;
@@ -83,7 +83,7 @@ impl Display for ExecutionReport {
 /// Serializes as the contained command object. Deserialization requires its string `type` field to
 /// select the variant.
 #[expect(clippy::large_enum_variant)]
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, StrumDisplay)]
+#[derive(Clone, Debug, PartialEq, Eq, strum::Display, Serialize)]
 #[serde(untagged)]
 pub enum TradingCommand {
     #[strum(transparent)]

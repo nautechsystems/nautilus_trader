@@ -66,7 +66,7 @@ use crate::{
 };
 
 /// Represents a blockchain wallet account holding native and ERC-20 token balances.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)

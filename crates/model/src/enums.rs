@@ -45,19 +45,19 @@ pub trait FromU16 {
 /// An account type provided by a trading venue or execution provider.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -90,19 +90,19 @@ pub enum AccountType {
 /// An aggregation source for derived data.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -131,20 +131,20 @@ pub enum AggregationSource {
 /// The side for the aggressing order of a trade in a market.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -188,19 +188,19 @@ impl FromU8 for AggressorSide {
 /// A broad financial market asset class.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -246,20 +246,20 @@ impl FromU8 for AssetClass {
 /// How position reconciliation may use a venue-reported average entry price.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -292,19 +292,19 @@ pub enum AvgPxReconciliation {
 /// The aggregation method through which a bar is generated and closed.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -365,20 +365,20 @@ pub enum BarAggregation {
 /// The interval type for bar aggregation.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -408,19 +408,19 @@ pub enum BarIntervalType {
 /// Represents the side of a bet in a betting market.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -469,19 +469,19 @@ impl From<OrderSide> for BetSide {
 /// The type of order book action for an order book event.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -520,19 +520,19 @@ impl FromU8 for BookAction {
 /// The order book type, representing the type of levels granularity and delta updating heuristics.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -575,19 +575,19 @@ impl FromU8 for BookType {
 /// variant and may be removed in a future version.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -630,20 +630,20 @@ pub enum ContingencyType {
 ///   and require strictly positive prices.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -691,19 +691,19 @@ impl ContinuousFutureAdjustmentType {
 /// The broad currency type.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -731,22 +731,65 @@ pub enum CurrencyType {
     CommodityBacked = 3,
 }
 
-/// The instrument class.
+/// The exercise style of an option, independent of its kind and settlement type.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
+)]
+#[strum(ascii_case_insensitive)]
+#[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
+#[cfg_attr(
+    feature = "python",
+    pyo3::pyclass(
+        frozen,
+        eq,
+        eq_int,
+        module = "nautilus_trader.model",
+        from_py_object,
+        rename_all = "SCREAMING_SNAKE_CASE",
+    )
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.model")
+)]
+pub enum ExerciseStyle {
+    /// Exercisable at any time up to expiration.
+    American = 1,
+    /// Exercisable only at expiration.
+    European = 2,
+    /// Exercisable only on specified dates up to expiration.
+    Bermudan = 3,
+}
+
+/// The instrument class.
+#[repr(C)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    AsRefStr,
+    Display,
+    EnumIter,
+    EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -861,19 +904,19 @@ impl InstrumentClass {
 /// The type of event for an instrument close.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -897,6 +940,8 @@ pub enum InstrumentCloseType {
     EndOfSession = 1,
     /// When the instrument expiration was reached.
     ContractExpired = 2,
+    /// An official clearing settlement price during the life of the contract.
+    Settlement = 3,
 }
 
 /// Convert the given `value` to an [`InstrumentCloseType`].
@@ -909,19 +954,19 @@ impl FromU8 for InstrumentCloseType {
 /// The liquidity side for a trade.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -952,19 +997,19 @@ pub enum LiquiditySide {
 /// The status of an individual market on a trading venue.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -1001,19 +1046,19 @@ pub enum MarketStatus {
 /// An action affecting the status of an individual market on a trading venue.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -1077,20 +1122,20 @@ impl FromU16 for MarketStatusAction {
 /// The order management system (OMS) type for a trading venue or trading strategy.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -1124,19 +1169,19 @@ pub enum OmsType {
 /// The kind of option contract.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -1162,23 +1207,64 @@ pub enum OptionKind {
     Put = 2,
 }
 
-/// Selects which option kinds an option chain carries at each strike position.
+/// The timing of an option's premium and variation cash flows.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Default,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
+)]
+#[strum(ascii_case_insensitive)]
+#[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
+#[cfg_attr(
+    feature = "python",
+    pyo3::pyclass(
+        frozen,
+        eq,
+        eq_int,
+        module = "nautilus_trader.model",
+        from_py_object,
+        rename_all = "SCREAMING_SNAKE_CASE",
+    )
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.model")
+)]
+pub enum OptionPremiumStyle {
+    /// Transfers the premium at trade execution.
+    Upfront = 1,
+    /// Settles variation at clearing prices and defers the premium until exercise or expiration.
+    FuturesStyle = 2,
+}
+
+/// Selects which option kinds an option chain carries at each strike position.
+#[repr(C)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    AsRefStr,
+    Display,
+    EnumIter,
+    EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -1240,20 +1326,20 @@ impl OptionSideFilter {
 /// which rescales the delta/gamma input step rather than the numeraire.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -1283,20 +1369,20 @@ pub enum GreeksConvention {
 /// Defines when OTO (One-Triggers-Other) child orders are released.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -1329,19 +1415,19 @@ pub enum OtoTriggerMode {
 /// variant and may be removed in a future version.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -1401,19 +1487,19 @@ impl OrderSide {
 ///  - `VOIDED`
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -1523,19 +1609,19 @@ impl OrderStatus {
 /// The type of order.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -1578,19 +1664,19 @@ pub enum OrderType {
 /// The type of position adjustment.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -1628,19 +1714,19 @@ impl FromU8 for PositionAdjustmentType {
 /// variant and may be removed in a future version.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -1919,19 +2005,19 @@ where
 /// The type of price for an instrument in a market.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -1972,19 +2058,19 @@ pub enum PriceType {
 /// A record flag bit field, indicating event end and data information.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -2027,22 +2113,63 @@ impl RecordFlag {
     }
 }
 
-/// The 'Time in Force' instruction for an order.
+/// The contractual settlement of an option, independent of its exercise style.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
+)]
+#[strum(ascii_case_insensitive)]
+#[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
+#[cfg_attr(
+    feature = "python",
+    pyo3::pyclass(
+        frozen,
+        eq,
+        eq_int,
+        module = "nautilus_trader.model",
+        from_py_object,
+        rename_all = "SCREAMING_SNAKE_CASE",
+    )
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.model")
+)]
+pub enum SettlementType {
+    /// Pays the option's intrinsic value in its settlement currency.
+    Cash = 1,
+    /// Delivers a position in the contractual underlying instrument.
+    Physical = 2,
+}
+
+/// The 'Time in Force' instruction for an order.
+#[repr(C)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    AsRefStr,
+    Display,
+    EnumIter,
+    EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -2081,19 +2208,19 @@ pub enum TimeInForce {
 /// The trading state for a node.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -2127,19 +2254,19 @@ pub enum TradingState {
 /// variant and may be removed in a future version.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -2175,19 +2302,19 @@ pub enum TrailingOffsetType {
 /// and may be removed in a future version.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -2240,6 +2367,7 @@ enum_strum_serde!(BookType);
 enum_strum_serde!(ContingencyType);
 enum_strum_serde!(ContinuousFutureAdjustmentType);
 enum_strum_serde!(CurrencyType);
+enum_strum_serde!(ExerciseStyle);
 enum_strum_serde!(GreeksConvention);
 enum_strum_serde!(InstrumentClass);
 enum_strum_serde!(InstrumentCloseType);
@@ -2248,6 +2376,7 @@ enum_strum_serde!(MarketStatus);
 enum_strum_serde!(MarketStatusAction);
 enum_strum_serde!(OmsType);
 enum_strum_serde!(OptionKind);
+enum_strum_serde!(OptionPremiumStyle);
 enum_strum_serde!(OptionSideFilter);
 enum_strum_serde!(OrderSide);
 enum_strum_serde!(OrderStatus);
@@ -2257,6 +2386,7 @@ enum_strum_serde!(PositionAdjustmentType);
 enum_strum_serde!(PositionSide);
 enum_strum_serde!(PriceType);
 enum_strum_serde!(RecordFlag);
+enum_strum_serde!(SettlementType);
 enum_strum_serde!(TimeInForce);
 enum_strum_serde!(TradingState);
 enum_strum_serde!(TrailingOffsetType);
@@ -2697,6 +2827,7 @@ mod tests {
             ContingencyType,
             ContinuousFutureAdjustmentType,
             CurrencyType,
+            ExerciseStyle,
             GreeksConvention,
             InstrumentClass,
             InstrumentCloseType,
@@ -2705,6 +2836,7 @@ mod tests {
             MarketStatusAction,
             OmsType,
             OptionKind,
+            OptionPremiumStyle,
             OrderSide,
             OrderStatus,
             OrderType,
@@ -2713,6 +2845,7 @@ mod tests {
             PositionSide,
             PriceType,
             RecordFlag,
+            SettlementType,
             TimeInForce,
             TradingState,
             TrailingOffsetType,
@@ -2782,6 +2915,9 @@ mod tests {
         "CurrencyType::CommodityBacked=COMMODITY_BACKED",
         "CurrencyType::Crypto=CRYPTO",
         "CurrencyType::Fiat=FIAT",
+        "ExerciseStyle::American=AMERICAN",
+        "ExerciseStyle::Bermudan=BERMUDAN",
+        "ExerciseStyle::European=EUROPEAN",
         "GreeksConvention::BlackScholes=BLACK_SCHOLES",
         "GreeksConvention::PriceAdjusted=PRICE_ADJUSTED",
         "InstrumentClass::BinaryOption=BINARY_OPTION",
@@ -2798,6 +2934,7 @@ mod tests {
         "InstrumentClass::Warrant=WARRANT",
         "InstrumentCloseType::ContractExpired=CONTRACT_EXPIRED",
         "InstrumentCloseType::EndOfSession=END_OF_SESSION",
+        "InstrumentCloseType::Settlement=SETTLEMENT",
         "LiquiditySide::Maker=MAKER",
         "LiquiditySide::NoLiquiditySide=NO_LIQUIDITY_SIDE",
         "LiquiditySide::Taker=TAKER",
@@ -2828,6 +2965,8 @@ mod tests {
         "OmsType::Unspecified=UNSPECIFIED",
         "OptionKind::Call=CALL",
         "OptionKind::Put=PUT",
+        "OptionPremiumStyle::FuturesStyle=FUTURES_STYLE",
+        "OptionPremiumStyle::Upfront=UPFRONT",
         "OrderSide::Buy=BUY",
         "OrderSide::Sell=SELL",
         "OrderStatus::Accepted=ACCEPTED",
@@ -2872,6 +3011,8 @@ mod tests {
         "RecordFlag::F_TOB=F_TOB",
         "RecordFlag::RESERVED_1=RESERVED_1",
         "RecordFlag::RESERVED_2=RESERVED_2",
+        "SettlementType::Cash=CASH",
+        "SettlementType::Physical=PHYSICAL",
         "TimeInForce::AtTheClose=AT_THE_CLOSE",
         "TimeInForce::AtTheOpen=AT_THE_OPEN",
         "TimeInForce::Day=DAY",
@@ -2922,6 +3063,7 @@ mod tests {
             ContingencyType,
             ContinuousFutureAdjustmentType,
             CurrencyType,
+            ExerciseStyle,
             GreeksConvention,
             InstrumentClass,
             InstrumentCloseType,
@@ -2930,6 +3072,7 @@ mod tests {
             MarketStatusAction,
             OmsType,
             OptionKind,
+            OptionPremiumStyle,
             OrderSide,
             OrderStatus,
             OrderType,
@@ -2938,6 +3081,7 @@ mod tests {
             PositionSide,
             PriceType,
             RecordFlag,
+            SettlementType,
             TimeInForce,
             TradingState,
             TrailingOffsetType,
@@ -3026,6 +3170,7 @@ mod tests {
             InstrumentCloseType, from_u8, u8,
             1 => InstrumentCloseType::EndOfSession,
             2 => InstrumentCloseType::ContractExpired,
+            3 => InstrumentCloseType::Settlement,
         );
         assert_numeric_mapping!(
             PositionAdjustmentType, from_u8, u8,

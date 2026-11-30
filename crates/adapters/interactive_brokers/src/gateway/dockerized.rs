@@ -52,7 +52,7 @@ use crate::config::DockerizedIBGatewayConfig;
 use crate::config::{DockerizedIBGatewayConfig, TradingMode};
 
 /// Container status enumeration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(

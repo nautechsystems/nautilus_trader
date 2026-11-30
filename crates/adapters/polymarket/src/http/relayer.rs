@@ -98,7 +98,7 @@ pub struct RelayerTransaction {
 }
 
 /// HTTP client for Relayer nonce, submit, and transaction polling.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketRelayerHttpClient {
     client: HttpClient,
     base_url: String,
@@ -369,7 +369,7 @@ impl PolymarketRelayerHttpClient {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 enum RelayerAuthentication {
     Relayer(RelayerApiKey),
     Builder(Box<Credential>),
@@ -567,8 +567,8 @@ mod tests {
 
     #[rstest]
     fn test_parse_u256_decimal_and_hex() {
-        assert_eq!(parse_u256("12", "nonce").unwrap(), U256::from(12u64));
-        assert_eq!(parse_u256("0x0a", "nonce").unwrap(), U256::from(10u64));
+        assert_eq!(parse_u256("12", "nonce").unwrap(), U256::from(12_u64));
+        assert_eq!(parse_u256("0x0a", "nonce").unwrap(), U256::from(10_u64));
         assert!(parse_u256("", "nonce").is_err());
     }
 }

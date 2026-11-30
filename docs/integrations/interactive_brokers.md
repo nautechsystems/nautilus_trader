@@ -393,9 +393,12 @@ requests with both bounds. They deduplicate the boundary second that IB's second
 re-delivers. When one second holds a full page and the window cannot retreat, the request stops with a warning
 instead of looping.
 
-A bar request whose segment fails returns an error rather than a series with a silent hole. Historical trade
-ticks with IB's zero size are skipped before constructing the positive-quantity Nautilus type. Other invalid
-conversions still fail the request.
+A bar request with a start time returns the bars closing within `[start, end]`. The adapter fetches it in one
+request, or for one-second bars in consecutive requests of at most `2000 S`, IB's limit for that bar size. IB's
+pacing rules refuse six or more requests for one contract within two seconds, so a one-second range over about
+10,000 seconds can fail. If a request fails, the historical client returns an error and the data client
+responds with no bars. Historical trade ticks with IB's zero size are skipped before constructing the
+positive-quantity Nautilus type. Other invalid conversions still fail the request.
 
 IB controls pacing, available history, supported bar sizes, and regular-trading-hours filtering.
 For continuous futures, IB rejects an explicit bar end time. The adapter omits it and requests one
@@ -417,6 +420,14 @@ and end range.
 | `LIMIT_IF_TOUCHED`     | Limit if touched    | Limit and trigger prices.             |
 | `TRAILING_STOP_MARKET` | Trailing stop       | Trailing offset and optional trigger. |
 | `TRAILING_STOP_LIMIT`  | Trailing stop limit | Limit and trailing offsets.           |
+
+For individual contracts, including spread legs loaded from IB, `instrument.info["orderTypes"]`
+contains a comma-separated list of the order types IB reports. `ALGO` is a hint that the contract
+may support algo orders. Adaptive eligibility also depends on the specific order.
+
+Instruments restored from a provider cache written before this update lack `orderTypes`.
+To populate the field after upgrading, move the existing cache file (`cache_path`) aside and
+reload the instruments from IB.
 
 The adapter maps `DAY`, `GTC`, `IOC`, `FOK`, `GTD`, and `AT_THE_OPEN` time in force values. A market
 or limit order with `AT_THE_CLOSE` becomes the corresponding market-on-close or limit-on-close IB
@@ -509,6 +520,16 @@ Mass status requests query three independent IB sources:
 - Executions paired with commission reports produce fill reports.
 - Account positions produce position status reports.
 
+An execution without its commission report produces no fill report, and the adapter logs a warning. A fill
+report request fails when such an execution falls within its filters, so a position check does not
+synthesize the fill while it is pending. Startup requires an affected order to be confirmed terminal
+before omitting it and its fills. A completed account-specific position snapshot establishes that an
+omitted contract is flat, including each leg of a deferred spread. Startup checks that exposure and
+average cost stay stable through order and fill collection. Reconciliation uses the position
+reports and the other orders to restore the position or leave it unresolved. A bounded mass status
+reports the history as incomplete. This recovery requires position reconciliation for the affected
+instruments. When position reports are filtered out, startup cannot restore or verify their exposure.
+
 Position updates do not create synthetic order status reports. If IB returns a position without
 matching order or fill history, the execution engine can adopt the position from the position report
 alone by creating its internal reconciliation fill. This preserves the report boundary: the adapter
@@ -571,6 +592,13 @@ Replies to execution queries (`reqExecutions`) also arrive on IB's order update 
 treats only unsolicited execution details there as live fills, so startup and periodic execution
 queries do not apply the same fills again.
 
+A live fill waits for a confirmed commission report, except a combo-level fill, which carries no commission.
+IB sometimes sends a placeholder commission before it sends the fee.
+If the report has not arrived after about 5 seconds, the adapter uses zero commission as a fallback.
+For an untracked order, a fee received during order recovery can still be included before the adapter
+forwards the fill. Once a fill goes out with zero commission, a real fee that arrives later triggers a
+warning. The emitted fill cannot be amended.
+
 ## Symbology and instruments
 
 `InteractiveBrokersInstrumentProviderConfig.symbology_method` selects one of two public methods:
@@ -601,6 +629,11 @@ IDs stored in records.
 
 Keep `futures_year_digits=1` until working orders are canceled and positions opened with one-digit IDs are
 closed. Rebuild cached trading state before switching to two-digit IDs.
+
+Simplified stock IDs keep IB's share-class space by default, such as `BRK B.XNYS`, which matches
+Databento's IDs. Set `share_class_space=False` on `InteractiveBrokersInstrumentProviderConfig` to retain
+existing hyphenated IDs such as `BRK-B.XNYS`. Rebuild instrument caches after changing it, since cached
+contracts keep the IDs they were loaded with.
 
 The symbology method controls symbol conversion. Venue selection is a separate step with this
 precedence:
@@ -641,6 +674,7 @@ instrument cannot be resolved.
 | ------------------------------- | ------------ | ------------------------------------------------------- |
 | `symbology_method`              | `SIMPLIFIED` | Select simplified or raw symbol conversion.             |
 | `futures_year_digits`           | `2`          | Use two-digit years, or `1` for existing futures IDs.   |
+| `share_class_space`             | `True`       | Keep share-class spaces (`BRK B`), or use `BRK-B`.      |
 | `load_ids`                      | Empty        | Load Nautilus instrument IDs at startup.                |
 | `load_contracts`                | Empty        | Load IB contract dictionaries at startup.               |
 | `min_expiry_days`               | `None`       | Minimum relative expiry for chain loading.              |

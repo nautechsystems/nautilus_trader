@@ -27,12 +27,11 @@ mod stream;
 mod submit;
 
 use std::{
-    cell::RefCell,
     collections::{HashMap, HashSet},
     num::NonZeroU64,
     rc::Rc,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -48,6 +47,7 @@ use nautilus_common::{
         timer::LiveTimer,
     },
     messages::{DataEvent, execution::*},
+    msgbus::{InstrumentSubscription, TypedHandler, switchboard::get_instruments_pattern},
     runner::try_get_time_event_sender,
     timer::TimeEventCallback,
 };
@@ -82,7 +82,7 @@ use self::{
         collect_fills, collect_orders, collect_positions_current, collect_recovery_snapshot,
         collect_snapshot_at, load_definition, timestamp, validate_definition, validate_order_scope,
     },
-    stream::PrivateStream,
+    stream::{PrivateStream, PrivateStreamCommand},
 };
 pub use self::{
     context::{OrderPlan, PrivateState},
@@ -98,7 +98,9 @@ use crate::{
     config::{KalshiDataClientConfig, KalshiExecutionClientConfig},
     http::{
         client::KalshiHttpClient,
-        models::{Fill, HistoricalCutoff, Order as VenueOrder, OrderStatus as VenueOrderStatus},
+        models::{
+            Field, Fill, MarketPosition, Order as VenueOrder, OrderStatus as VenueOrderStatus,
+        },
         query::FillsQuery,
     },
     websocket::{
@@ -106,6 +108,8 @@ use crate::{
         messages::{KalshiChannel, KalshiSubscription},
     },
 };
+
+type InstrumentDefinitions = RwLock<HashMap<InstrumentId, BinaryOption>>;
 
 /// Submits GTC, IOC, FOK, and GTD limits, amends and cancels orders, recovers Kalshi execution
 /// and cash, and provides shard-scoped reports.
@@ -120,7 +124,7 @@ pub struct KalshiExecutionClient {
     config: KalshiExecutionClientConfig,
     http: KalshiHttpClient,
     emitter: ExecutionEventEmitter,
-    definitions: RefCell<HashMap<InstrumentId, BinaryOption>>,
+    definitions: Arc<InstrumentDefinitions>,
     transport: KalshiDataClientConfig,
     disposed: bool,
     private: Arc<Mutex<PrivateState>>,
@@ -128,13 +132,14 @@ pub struct KalshiExecutionClient {
     session_tasks: TaskGroup,
     command_tasks: TaskGroup,
     ws_client: Option<KalshiWebSocketClient>,
-    refresh: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    instrument_subscription: Option<InstrumentSubscription>,
+    refresh: Option<tokio::sync::mpsc::UnboundedSender<PrivateStreamCommand>>,
     settlement_registration: Option<Registration>,
     settlement_timer: Option<LiveTimer>,
 }
 
 impl KalshiExecutionClient {
-    /// Creates a disconnected execution client using primary-account credentials.
+    /// Creates a disconnected execution client for the configured subaccount and shard.
     ///
     /// # Errors
     ///
@@ -191,7 +196,7 @@ impl KalshiExecutionClient {
             config,
             http,
             emitter,
-            definitions: RefCell::new(HashMap::new()),
+            definitions: Arc::default(),
             transport,
             disposed: false,
             private: Arc::new(Mutex::new(PrivateState::new())),
@@ -199,20 +204,11 @@ impl KalshiExecutionClient {
             session_tasks: TaskGroup::new(),
             command_tasks: TaskGroup::new(),
             ws_client: None,
+            instrument_subscription: None,
             refresh: None,
             settlement_registration: None,
             settlement_timer: None,
         })
-    }
-
-    #[cfg(all(test, not(all(feature = "simulation", madsim))))]
-    pub(crate) fn config(&self) -> &KalshiExecutionClientConfig {
-        &self.config
-    }
-
-    #[cfg(all(test, not(all(feature = "simulation", madsim))))]
-    pub(crate) fn core(&self) -> &ExecutionClientCore {
-        &self.core
     }
 
     async fn finish_shutdown(&self) -> anyhow::Result<()> {
@@ -229,7 +225,13 @@ impl KalshiExecutionClient {
 
     async fn definition(&self, ticker: &str, ts_init: UnixNanos) -> anyhow::Result<BinaryOption> {
         let id = parse_instrument_id(ticker)?;
-        let known = self.definitions.borrow().get(&id).cloned();
+        let known = self
+            .definitions
+            .read()
+            .expect("instrument definitions lock is not poisoned")
+            .get(&id)
+            .cloned();
+
         if let Some(instrument) = known {
             return Ok(instrument);
         }
@@ -242,12 +244,30 @@ impl KalshiExecutionClient {
                 anyhow::bail!("Kalshi report requires a binary instrument");
             };
 
-            instrument
+            Ok(instrument)
         } else {
-            load_definition(&self.http, ticker, ts_init).await?
+            load_definition(&self.http, ticker, ts_init).await
         };
 
-        validate_definition(&instrument, self.config.exchange_index)?;
+        let instrument = instrument.and_then(|instrument| {
+            validate_definition(&instrument, self.config.exchange_index)?;
+            Ok(instrument)
+        });
+
+        let mut definitions = self
+            .definitions
+            .write()
+            .expect("instrument definitions lock is not poisoned");
+
+        if let Some(current) = definitions.get(&id)
+            && instrument
+                .as_ref()
+                .map_or(true, |loaded| current.ts_init >= loaded.ts_init)
+        {
+            return Ok(current.clone());
+        }
+
+        let instrument = instrument?;
         if unloaded && let Some(sender) = try_get_data_event_sender() {
             let data = InstrumentAny::BinaryOption(instrument.clone()).into();
             sender
@@ -255,7 +275,7 @@ impl KalshiExecutionClient {
                 .map_err(|_| anyhow::anyhow!("instrument receiver closed"))?;
         }
 
-        self.definitions.borrow_mut().insert(id, instrument.clone());
+        definitions.insert(id, instrument.clone());
         Ok(instrument)
     }
 
@@ -321,7 +341,7 @@ impl KalshiExecutionClient {
         value: &VenueOrder,
         ts_init: UnixNanos,
         max_pages: u32,
-        cutoff: Option<&HistoricalCutoff>,
+        snapshot: Option<&KalshiExecutionSnapshot>,
     ) -> anyhow::Result<Option<OrderStatusReport>> {
         let recovered = self
             .private
@@ -356,6 +376,17 @@ impl KalshiExecutionClient {
             && self.core.cache().client_order_id(&venue_order_id).is_none();
 
         if missing_context && !value.fill_count_fp.0.is_zero() {
+            if snapshot.is_some()
+                && recovered.is_none()
+                && matches!(
+                    value.status,
+                    VenueOrderStatus::Executed | VenueOrderStatus::Canceled
+                )
+                && value.remaining_count_fp.0.is_zero()
+            {
+                return Ok(None);
+            }
+
             let e = RecoveryContextError::Order;
             log::error!("Kalshi order recovery failed: {e}");
             return Err(e.into());
@@ -369,8 +400,8 @@ impl KalshiExecutionClient {
             "order command metadata or canceled total is not authoritative"
         );
 
-        let cutoff = match cutoff {
-            Some(cutoff) => cutoff.clone(),
+        let cutoff = match snapshot {
+            Some(snapshot) => snapshot.cutoff.clone(),
             None => self.http.get_historical_cutoff().await?,
         };
 
@@ -378,6 +409,7 @@ impl KalshiExecutionClient {
             ticker: Some(value.ticker.clone()),
             order_id: Some(value.order_id.clone()),
             exchange_index: self.config.exchange_index,
+            subaccount: self.config.subaccount,
             ..Default::default()
         };
 
@@ -387,6 +419,66 @@ impl KalshiExecutionClient {
             "external order recovery lacks command metadata for collected fills"
         );
         Ok(None)
+    }
+
+    fn historical_position_closed_at(
+        &self,
+        private: &PrivateState,
+        order: &VenueOrder,
+        snapshot: &KalshiExecutionSnapshot,
+        recovery_start: UnixNanos,
+    ) -> anyhow::Result<Option<UnixNanos>> {
+        let updated = timestamp(&order.last_update_time)?;
+        let created = timestamp(&order.created_time)?;
+
+        if snapshot.lookback_start.is_some_and(|start| created < start) {
+            return Ok(None);
+        }
+
+        let instrument_id = parse_instrument_id(&order.ticker)?;
+
+        if private.epoch.is_none()
+            || updated >= recovery_start.min(private.start)
+            || private.source_order(order)?.is_some()
+            || private
+                .positions
+                .get(&instrument_id)
+                .is_some_and(|qty| !qty.is_zero())
+        {
+            return Ok(None);
+        }
+
+        let cache = self.core.cache();
+        let client_id = self
+            .client_order_id(order)?
+            .unwrap_or_else(|| ClientOrderId::from(order.order_id.as_str()));
+
+        if cache.order_ref(&client_id).is_some()
+            || cache.venue_order_id(&client_id).is_some()
+            || !cache
+                .position_open_ids_view(
+                    None,
+                    Some(&instrument_id),
+                    None,
+                    Some(&self.core.account_id),
+                )
+                .is_empty()
+        {
+            return Ok(None);
+        }
+
+        let position = match position_by_ticker(&snapshot.positions, &order.ticker) {
+            Some(position) if position.position_fp.0.is_zero() => Some(position),
+            Some(_) => return Ok(None),
+            None => position_by_ticker(&snapshot.positions_settled, &order.ticker),
+        };
+
+        let Some(position) = position else {
+            return Ok(None);
+        };
+
+        let observed = timestamp(&Field::Value(position.last_updated_ts))?;
+        Ok((observed <= snapshot.ts_init).then_some(observed))
     }
 
     async fn fill_report(
@@ -417,13 +509,23 @@ impl KalshiExecutionClient {
         &self,
         orders: &[OrderStatusReport],
         fills: &[FillReport],
+        historical: Option<(&KalshiExecutionSnapshot, UnixNanos, &HashSet<VenueOrderId>)>,
     ) -> anyhow::Result<()> {
-        let result = self
+        let mut private = self
             .private
             .lock()
-            .expect("private state lock is not poisoned")
-            .admit_reports(&self.core.cache(), orders, fills);
+            .expect("private state lock is not poisoned");
 
+        let omissions = historical
+            .map(|(snapshot, start, omitted)| {
+                self.validate_historical_omissions(
+                    &private, snapshot, start, orders, fills, omitted,
+                )
+                .map(|through| (omitted, through))
+            })
+            .transpose()?;
+
+        let result = private.admit_reports(&self.core.cache(), orders, fills, omissions);
         if result.is_err() {
             self.ready.store(false, Ordering::Release);
         }
@@ -516,9 +618,11 @@ impl KalshiExecutionClient {
             if let Some(InstrumentAny::BinaryOption(definition)) =
                 cache.instrument(&order.instrument_id())
             {
-                self.definitions
-                    .borrow_mut()
-                    .insert(definition.id, definition.clone());
+                Self::apply_instrument(
+                    self.config.exchange_index,
+                    &self.definitions,
+                    InstrumentAny::BinaryOption(definition.clone()),
+                );
             }
 
             private.restore(order.cloned());
@@ -550,6 +654,69 @@ impl KalshiExecutionClient {
             .observe(&cache, self.core.account_id);
 
         Ok(())
+    }
+}
+
+impl KalshiExecutionClient {
+    fn subscribe_instruments(&mut self) {
+        if self.instrument_subscription.is_some() {
+            return;
+        }
+
+        let exchange_index = self.config.exchange_index;
+        let definitions = Arc::clone(&self.definitions);
+        self.instrument_subscription = Some(InstrumentSubscription::new(
+            get_instruments_pattern(self.venue()),
+            TypedHandler::from(move |instrument: &InstrumentAny| {
+                Self::apply_instrument(exchange_index, &definitions, instrument.clone());
+            }),
+        ));
+    }
+
+    fn apply_instrument(
+        exchange_index: u32,
+        definitions: &InstrumentDefinitions,
+        instrument: InstrumentAny,
+    ) {
+        let InstrumentAny::BinaryOption(instrument) = instrument else {
+            return;
+        };
+
+        if instrument.id.venue != *KALSHI_VENUE
+            || validate_definition(&instrument, exchange_index).is_err()
+        {
+            return;
+        }
+
+        let mut definitions = definitions
+            .write()
+            .expect("instrument definitions lock is not poisoned");
+
+        if definitions
+            .get(&instrument.id)
+            .is_none_or(|current| current.ts_init <= instrument.ts_init)
+        {
+            definitions.insert(instrument.id, instrument);
+        }
+    }
+
+    fn stop_session(&mut self) {
+        self.core.set_stopped();
+        self.core.set_disconnected();
+        self.ready.store(false, Ordering::Release);
+        self.private
+            .lock()
+            .expect("private state lock is not poisoned")
+            .invalidate();
+
+        if let Some(mut timer) = self.settlement_timer.take() {
+            timer.cancel();
+        }
+
+        self.session_tasks.begin_shutdown();
+        self.command_tasks.begin_shutdown();
+        self.refresh.take();
+        self.ws_client = None;
     }
 }
 
@@ -622,6 +789,10 @@ impl ExecutionClient for KalshiExecutionClient {
         *KALSHI_VENUE
     }
 
+    fn on_instrument(&mut self, instrument: InstrumentAny) {
+        Self::apply_instrument(self.config.exchange_index, &self.definitions, instrument);
+    }
+
     fn oms_type(&self) -> OmsType {
         OmsType::Netting
     }
@@ -677,32 +848,19 @@ impl ExecutionClient for KalshiExecutionClient {
 
         self.start_settlement_timer();
         self.core.set_started();
+        self.subscribe_instruments();
         Ok(())
     }
 
     fn stop(&mut self) -> anyhow::Result<()> {
-        self.core.set_stopped();
-        self.core.set_disconnected();
-        self.ready.store(false, Ordering::Release);
-        self.private
-            .lock()
-            .expect("private state lock is not poisoned")
-            .invalidate();
-
-        if let Some(mut timer) = self.settlement_timer.take() {
-            timer.cancel();
-        }
-
-        self.session_tasks.begin_shutdown();
-        self.command_tasks.begin_shutdown();
-        self.refresh = None;
-        self.ws_client = None;
+        self.instrument_subscription.take();
+        self.stop_session();
         Ok(())
     }
 
     fn reset(&mut self) -> anyhow::Result<()> {
         self.stop()?;
-        self.definitions.borrow_mut().clear();
+        self.definitions = Arc::default();
         Ok(())
     }
 
@@ -719,6 +877,7 @@ impl ExecutionClient for KalshiExecutionClient {
             self.emitter.is_initialized(),
             "Kalshi bootstrap requires an execution sender"
         );
+        self.subscribe_instruments();
 
         if self.core.is_connected()
             && self
@@ -729,7 +888,7 @@ impl ExecutionClient for KalshiExecutionClient {
             return Ok(());
         }
 
-        self.stop()?;
+        self.stop_session();
         self.finish_shutdown().await?;
         self.session_tasks.start_generation()?;
         self.command_tasks.start_generation()?;
@@ -761,7 +920,7 @@ impl ExecutionClient for KalshiExecutionClient {
             emitter: self.emitter.clone(),
             data_sender: try_get_data_event_sender(),
             state: Arc::clone(&self.private),
-            definitions: self.definitions.borrow().clone(),
+            definitions: Arc::clone(&self.definitions),
             instruments: self
                 .core
                 .cache()
@@ -836,7 +995,7 @@ impl ExecutionClient for KalshiExecutionClient {
 
         if let Err(e) = result {
             drop(guard);
-            self.stop()?;
+            self.stop_session();
             self.finish_shutdown().await?;
             return Err(e);
         }
@@ -848,7 +1007,7 @@ impl ExecutionClient for KalshiExecutionClient {
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
-        self.stop()?;
+        self.stop_session();
         self.finish_shutdown().await?;
         Ok(())
     }
@@ -1077,7 +1236,7 @@ impl ExecutionClient for KalshiExecutionClient {
         self.refresh
             .as_ref()
             .context("Kalshi account bootstrap is not active")?
-            .send(())
+            .send(PrivateStreamCommand::Refresh)
             .map_err(|_| anyhow::anyhow!("Kalshi account refresh stopped"))
     }
 
@@ -1114,7 +1273,7 @@ impl ExecutionClient for KalshiExecutionClient {
         self.refresh
             .as_ref()
             .context("Kalshi account bootstrap is not active")?
-            .send(())
+            .send(PrivateStreamCommand::Refresh)
             .map_err(|_| anyhow::anyhow!("Kalshi private recovery stopped"))
     }
 
@@ -1134,7 +1293,7 @@ impl ExecutionClient for KalshiExecutionClient {
 
         let ts_init = self.clock.get_time_ns();
         let records =
-            collect_orders(&self.http, self.config.exchange_index, None, max_pages).await?;
+            collect_orders(&self.http, &self.config.account_query(), None, max_pages).await?;
 
         let mut matches = Vec::new();
 
@@ -1175,7 +1334,7 @@ impl ExecutionClient for KalshiExecutionClient {
             .order_report(value, ts_init)
             .await?
             .context("order command metadata or canceled total is not authoritative")?;
-        self.admit_reports(std::slice::from_ref(&report), &[])?;
+        self.admit_reports(std::slice::from_ref(&report), &[], None)?;
         Ok(Some(report))
     }
 
@@ -1191,7 +1350,7 @@ impl ExecutionClient for KalshiExecutionClient {
         let ts_init = self.clock.get_time_ns();
         let records = collect_orders(
             &self.http,
-            self.config.exchange_index,
+            &self.config.account_query(),
             cmd.instrument_id.as_ref().map(|id| id.symbol.as_str()),
             max_pages,
         )
@@ -1230,7 +1389,7 @@ impl ExecutionClient for KalshiExecutionClient {
         }
 
         reports.sort_by_key(|report| report.venue_order_id);
-        self.admit_reports(&reports, &[])?;
+        self.admit_reports(&reports, &[], None)?;
         Ok(reports)
     }
 
@@ -1247,12 +1406,13 @@ impl ExecutionClient for KalshiExecutionClient {
         let cutoff = self.http.get_historical_cutoff().await?;
         let ticker = cmd.instrument_id.as_ref().map(|id| id.symbol.as_str());
         let orders =
-            collect_orders(&self.http, self.config.exchange_index, ticker, max_pages).await?;
+            collect_orders(&self.http, &self.config.account_query(), ticker, max_pages).await?;
 
         let query = FillsQuery {
             ticker: ticker.map(String::from),
             order_id: cmd.venue_order_id.map(|id| id.to_string()),
             exchange_index: self.config.exchange_index,
+            subaccount: self.config.subaccount,
             ..Default::default()
         };
 
@@ -1292,7 +1452,7 @@ impl ExecutionClient for KalshiExecutionClient {
         });
 
         validate_fill_coverage(selected_orders, &reports, cmd.start, cmd.end)?;
-        self.admit_reports(&[], &reports)?;
+        self.admit_reports(&[], &reports, None)?;
         Ok(reports)
     }
 
@@ -1308,7 +1468,7 @@ impl ExecutionClient for KalshiExecutionClient {
         let ts_init = self.clock.get_time_ns();
         let positions = collect_positions_current(
             &self.http,
-            self.config.exchange_index,
+            &self.config.account_query(),
             cmd.instrument_id.as_ref().map(|id| id.symbol.as_str()),
             max_pages,
         )
@@ -1340,6 +1500,11 @@ impl ExecutionClient for KalshiExecutionClient {
         lookback_mins: Option<u64>,
     ) -> anyhow::Result<Option<ExecutionMassStatus>> {
         let requested_at = self.clock.get_time_ns();
+        let recovery_start = self
+            .private
+            .lock()
+            .expect("private state lock is not poisoned")
+            .start;
         let start = lookback_mins
             .map(DurationNanos::try_from_mins)
             .transpose()?
@@ -1347,7 +1512,7 @@ impl ExecutionClient for KalshiExecutionClient {
         let max_pages = 100;
         let snapshot = collect_snapshot_at(
             &self.http,
-            self.config.exchange_index,
+            &self.config.account_query(),
             start,
             max_pages,
             requested_at,
@@ -1355,6 +1520,7 @@ impl ExecutionClient for KalshiExecutionClient {
         .await?;
         let mut orders = Vec::new();
         let mut omitted = 0;
+        let mut omitted_history = HashSet::new();
 
         for value in &snapshot.orders {
             anyhow::ensure!(
@@ -1363,10 +1529,13 @@ impl ExecutionClient for KalshiExecutionClient {
             );
 
             match self
-                .order_report_aggregate(value, snapshot.ts_init, max_pages, Some(&snapshot.cutoff))
+                .order_report_aggregate(value, snapshot.ts_init, max_pages, Some(&snapshot))
                 .await?
             {
                 Some(report) => orders.push(report),
+                None if !value.fill_count_fp.0.is_zero() => {
+                    omitted_history.insert(VenueOrderId::new_checked(&value.order_id)?);
+                }
                 None => omitted += 1,
             }
         }
@@ -1414,7 +1583,14 @@ impl ExecutionClient for KalshiExecutionClient {
             None,
         );
 
-        self.admit_reports(&orders, &fills)?;
+        let historical =
+            (!omitted_history.is_empty()).then_some((&snapshot, recovery_start, &omitted_history));
+        self.admit_reports(&orders, &fills, historical)
+            .inspect_err(|e| {
+                if e.is::<RecoveryContextError>() {
+                    log::error!("Kalshi order recovery failed: {e}");
+                }
+            })?;
 
         if omitted > 0 {
             log::warn!(
@@ -1422,12 +1598,131 @@ impl ExecutionClient for KalshiExecutionClient {
             );
         }
 
-        mass.set_report_window(start, omitted == 0);
+        if !omitted_history.is_empty() {
+            fills.retain(|fill| !omitted_history.contains(&fill.venue_order_id));
+            log::warn!(
+                "Kalshi mass status omits {} prior-session filled order(s) and their fills, command metadata unavailable",
+                omitted_history.len()
+            );
+        }
+
+        mass.set_report_window(start, omitted == 0 && omitted_history.is_empty());
         mass.add_order_reports(orders);
         mass.add_fill_reports(fills);
         mass.add_position_reports(positions);
         Ok(Some(mass))
     }
+}
+
+impl KalshiExecutionClient {
+    fn validate_historical_omissions(
+        &self,
+        private: &PrivateState,
+        snapshot: &KalshiExecutionSnapshot,
+        recovery_start: UnixNanos,
+        orders: &[OrderStatusReport],
+        fills: &[FillReport],
+        omitted: &HashSet<VenueOrderId>,
+    ) -> anyhow::Result<UnixNanos> {
+        let mut windows = HashMap::new();
+        let mut tickers = HashSet::new();
+        let mut through = UnixNanos::default();
+
+        for order in &snapshot.orders {
+            let id = VenueOrderId::new_checked(&order.order_id)?;
+            if !omitted.contains(&id) {
+                continue;
+            }
+
+            let closed_at = self
+                .historical_position_closed_at(private, order, snapshot, recovery_start)?
+                .ok_or(RecoveryContextError::Order)?;
+            let updated = timestamp(&order.last_update_time)?;
+
+            through = through.max(updated);
+            tickers.insert(order.ticker.as_str());
+            windows.insert(id, (timestamp(&order.created_time)?..=updated, closed_at));
+        }
+
+        anyhow::ensure!(
+            orders.iter().all(|order| order.filled_qty.is_zero()
+                || !tickers.contains(order.instrument_id.symbol.as_str())),
+            "cannot omit Kalshi history for a market with other filled order reports"
+        );
+
+        for fill in fills {
+            if let Some((window, closed_at)) = windows.get(&fill.venue_order_id) {
+                anyhow::ensure!(
+                    window.contains(&fill.ts_event),
+                    "historical fill timestamp outside the order lifetime"
+                );
+                anyhow::ensure!(fill.ts_event <= *closed_at, RecoveryContextError::Order);
+            }
+        }
+
+        self.check_historical_omission_coverage(snapshot, fills, omitted)?;
+        Ok(through)
+    }
+
+    fn check_historical_omission_coverage(
+        &self,
+        snapshot: &KalshiExecutionSnapshot,
+        fills: &[FillReport],
+        omitted: &HashSet<VenueOrderId>,
+    ) -> anyhow::Result<()> {
+        let cache = self.core.cache();
+
+        for fill in fills
+            .iter()
+            .filter(|fill| !omitted.contains(&fill.venue_order_id))
+        {
+            if let Some(position) =
+                position_by_ticker(&snapshot.positions, fill.instrument_id.symbol.as_str())
+            {
+                anyhow::ensure!(
+                    timestamp(&Field::Value(position.last_updated_ts))? >= fill.ts_event,
+                    "retained fill is newer than its position report"
+                );
+                continue;
+            }
+
+            // Incomplete bounded reports cannot apply closing fills without position coverage
+            if snapshot.lookback_start.is_none() {
+                continue;
+            }
+
+            let has_open_position = !cache
+                .position_open_ids_view(
+                    None,
+                    Some(&fill.instrument_id),
+                    None,
+                    Some(&fill.account_id),
+                )
+                .is_empty();
+            let applied = fill
+                .client_order_id
+                .and_then(|id| cache.order_ref(&id))
+                .is_some_and(|order| order.trade_ids().contains(&&fill.trade_id));
+
+            anyhow::ensure!(
+                !has_open_position || applied,
+                "cannot omit Kalshi history while fills may close a cached position"
+            );
+        }
+
+        Ok(())
+    }
+}
+
+fn position_by_ticker<'a>(
+    positions: &'a [MarketPosition],
+    ticker: &str,
+) -> Option<&'a MarketPosition> {
+    // Snapshot collectors sort position records by ticker
+    positions
+        .binary_search_by(|position| position.ticker.as_str().cmp(ticker))
+        .ok()
+        .map(|index| &positions[index])
 }
 
 fn position_qty(
@@ -1590,8 +1885,12 @@ impl KalshiExecutionClient {
             state.session.clone()
         };
 
-        let request = match submit::request(&order, cmd.params.as_ref(), self.config.exchange_index)
-        {
+        let request = match submit::request(
+            &order,
+            cmd.params.as_ref(),
+            self.config.exchange_index,
+            self.config.subaccount,
+        ) {
             Ok(request) => request,
             Err(reason) => {
                 self.private
@@ -1909,6 +2208,7 @@ impl KalshiExecutionClient {
             order,
             definition,
             shard: self.config.exchange_index,
+            subaccount: self.config.subaccount,
             http: self.http.clone(),
             state: Arc::clone(&self.private),
             emitter: self.emitter.clone(),
@@ -1939,6 +2239,8 @@ impl KalshiExecutionClient {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     #[cfg(not(all(feature = "simulation", madsim)))]
     use futures_util::StreamExt;
     use nautilus_common::{cache::Cache, messages::ExecutionEvent};
@@ -1952,6 +2254,17 @@ mod tests {
 
     use super::*;
 
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    impl KalshiExecutionClient {
+        pub(crate) fn config(&self) -> &KalshiExecutionClientConfig {
+            &self.config
+        }
+
+        pub(crate) fn core(&self) -> &ExecutionClientCore {
+            &self.core
+        }
+    }
+
     #[allow(dead_code, reason = "shared key fixtures serve multiple suites")]
     mod keys {
         include!(concat!(
@@ -1961,7 +2274,7 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn reset_preserves_unconsumed_submission_identity_and_funds() {
+    fn reset_isolates_retired_definitions_and_preserves_unconsumed_submission_identity_and_funds() {
         let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
         nautilus_common::live::runner::set_exec_event_sender(sender);
         let cache = Rc::new(RefCell::new(Cache::default()));
@@ -2009,7 +2322,18 @@ mod tests {
         }
 
         let balance = client.private.lock().unwrap().ledger.balance().unwrap();
+        let retired_definitions = Arc::clone(&client.definitions);
         client.reset().unwrap();
+
+        let mut retired = nautilus_model::instruments::stubs::binary_option();
+        retired.id = InstrumentId::from("RESET.KALSHI");
+        let retired_id = retired.id;
+        retired_definitions
+            .write()
+            .unwrap()
+            .insert(retired_id, retired);
+
+        assert!(!client.definitions.read().unwrap().contains_key(&retired_id));
         assert_eq!(
             cache.borrow().order(&id).unwrap().status(),
             OrderStatus::Initialized
@@ -2141,7 +2465,10 @@ mod tests {
             client.ready.load(Ordering::Acquire),
             dispatched == Some(false)
         );
-        assert_eq!(requests.try_recv(), Ok(()));
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(PrivateStreamCommand::Refresh)
+        ));
         assert!(requests.try_recv().is_err());
         assert_eq!(state.orders[&id].order.quantity(), Quantity::from("1.25"));
         assert_eq!(

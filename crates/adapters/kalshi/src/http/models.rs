@@ -29,11 +29,11 @@ use crate::common::enums::{
 };
 
 /// A fixed-point wire string, retaining its exact decimal value and scale.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FixedPoint(pub Decimal);
 
 /// An exact JSON number decoded from its source text without a binary float conversion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecimalNumber(pub Decimal);
 
 impl Serialize for DecimalNumber {
@@ -79,7 +79,7 @@ impl<'de> Deserialize<'de> for FixedPoint {
 }
 
 /// A wire field whose absence differs from explicit null and from a value.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Field<T> {
     #[default]
     Missing,
@@ -111,7 +111,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Field<T> {
 }
 
 /// The YES-price order-book side.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, EnumIter, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BookSide {
     Bid,
@@ -119,7 +119,7 @@ pub enum BookSide {
 }
 
 /// The contract outcome side.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, EnumIter, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OutcomeSide {
     Yes,
@@ -127,7 +127,7 @@ pub enum OutcomeSide {
 }
 
 /// A venue order state; unknown states require explicit domain rejection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, EnumIter, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OrderStatus {
     Resting,
@@ -138,7 +138,7 @@ pub enum OrderStatus {
 }
 
 /// Self-trade prevention policy accepted by V2 orders.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, EnumIter, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SelfTradePrevention {
     TakerAtCross,
@@ -146,7 +146,7 @@ pub enum SelfTradePrevention {
 }
 
 /// V2 time in force; expiration uses good-till-canceled with a timestamp.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, EnumIter, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TimeInForce {
     FillOrKill,
@@ -155,7 +155,7 @@ pub enum TimeInForce {
 }
 
 /// Public exchange availability, including per-shard state when supplied.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExchangeStatus {
     pub exchange_active: bool,
     pub trading_active: bool,
@@ -168,7 +168,7 @@ pub struct ExchangeStatus {
 }
 
 /// Availability of one exchange shard.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExchangeIndexStatus {
     pub exchange_index: i32,
     pub description: String,
@@ -178,7 +178,7 @@ pub struct ExchangeIndexStatus {
 }
 
 /// A fixed-point market price-grid interval.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PriceRange {
     pub start: FixedPoint,
     pub end: FixedPoint,
@@ -186,7 +186,7 @@ pub struct PriceRange {
 }
 
 /// Raw market metadata and exact quote, volume, and settlement values.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Market {
     pub ticker: String,
     pub event_ticker: String,
@@ -240,7 +240,7 @@ pub struct Market {
 }
 
 /// Event identity and collateral metadata, with optional nested markets.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
     pub event_ticker: String,
     pub series_ticker: String,
@@ -267,7 +267,7 @@ pub struct Event {
 }
 
 /// Provider settlement-source reference.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettlementSource {
     #[serde(default, skip_serializing_if = "Field::is_missing")]
     pub name: Field<String>,
@@ -276,7 +276,7 @@ pub struct SettlementSource {
 }
 
 /// Series metadata used by discovery and fee qualification.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Series {
     pub ticker: String,
     pub frequency: String,
@@ -302,14 +302,14 @@ pub struct Series {
 }
 
 /// Fixed-point YES and NO bid levels, each encoded as price and count.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Orderbook {
     pub yes_dollars: Vec<[FixedPoint; 2]>,
     pub no_dollars: Vec<[FixedPoint; 2]>,
 }
 
 /// Public trade with canonical taker-side fields.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Trade {
     pub trade_id: String,
     pub ticker: String,
@@ -323,7 +323,7 @@ pub struct Trade {
 }
 
 /// Bid or ask candle prices.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BidAskDistribution {
     pub open_dollars: FixedPoint,
     pub low_dollars: FixedPoint,
@@ -332,7 +332,7 @@ pub struct BidAskDistribution {
 }
 
 /// Trade candle prices; missing and null prices remain distinct.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PriceDistribution {
     #[serde(default, skip_serializing_if = "Field::is_missing")]
     pub open_dollars: Field<FixedPoint>,
@@ -353,7 +353,7 @@ pub struct PriceDistribution {
 }
 
 /// One candle; the period end is Unix time in seconds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Candlestick {
     pub end_period_ts: i64,
     pub yes_bid: BidAskDistribution,
@@ -364,7 +364,7 @@ pub struct Candlestick {
 }
 
 /// Archived bid/ask prices use unsuffixed dollar fields.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoricalBidAskDistribution {
     pub open: FixedPoint,
     pub low: FixedPoint,
@@ -373,7 +373,7 @@ pub struct HistoricalBidAskDistribution {
 }
 
 /// Archived trade prices are required nullable dollar fields.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoricalPriceDistribution {
     #[serde(deserialize_with = "Option::deserialize")]
     pub open: Option<FixedPoint>,
@@ -390,7 +390,7 @@ pub struct HistoricalPriceDistribution {
 }
 
 /// An archived candle with exact unsuffixed count strings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoricalCandlestick {
     pub end_period_ts: i64,
     pub yes_bid: HistoricalBidAskDistribution,
@@ -401,7 +401,7 @@ pub struct HistoricalCandlestick {
 }
 
 /// Archive partition cutoffs as exact timestamps.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoricalCutoff {
     pub market_settled_ts: Timestamp,
     pub trades_created_ts: Timestamp,
@@ -410,8 +410,8 @@ pub struct HistoricalCutoff {
     pub market_positions_last_updated_ts: Field<Timestamp>,
 }
 
-/// Primary-account collateral; integer amounts use venue cents.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Subaccount collateral; integer amounts use venue cents.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Balance {
     pub balance: i64,
     pub balance_dollars: FixedPoint,
@@ -422,14 +422,14 @@ pub struct Balance {
 }
 
 /// Dollar collateral for one exchange shard.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexedBalance {
     pub exchange_index: i32,
     pub balance: FixedPoint,
 }
 
 /// Signed market position and exact economics, without an inferred entry price.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarketPosition {
     pub ticker: String,
     pub exchange_index: i32,
@@ -442,7 +442,7 @@ pub struct MarketPosition {
 }
 
 /// Event-level position economics.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventPosition {
     pub event_ticker: String,
     pub total_cost_dollars: FixedPoint,
@@ -453,7 +453,7 @@ pub struct EventPosition {
 }
 
 /// A settlement record still available in the live tier.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settlement {
     pub ticker: String,
     pub exchange_index: i32,
@@ -471,7 +471,7 @@ pub struct Settlement {
 }
 
 /// A private fill with stable fill, trade, and order identities.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fill {
     pub fill_id: String,
     pub exchange_index: i32,
@@ -495,7 +495,7 @@ pub struct Fill {
 }
 
 /// A raw order report retaining exact costs, fees, and canonical sides.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Order {
     pub order_id: String,
     pub user_id: String,
@@ -552,7 +552,7 @@ impl Debug for VenueError {
 }
 
 /// A V2 create acknowledgement; absent average prices do not imply zero.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateOrderResponse {
     pub order_id: String,
     pub fill_count: FixedPoint,
@@ -567,7 +567,7 @@ pub struct CreateOrderResponse {
 }
 
 /// A V2 amend acknowledgement.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AmendOrderResponse {
     pub order_id: String,
     pub ts_ms: i64,
@@ -584,7 +584,7 @@ pub struct AmendOrderResponse {
 }
 
 /// A V2 decrease acknowledgement.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecreaseOrderResponse {
     pub order_id: String,
     pub remaining_count: FixedPoint,
@@ -594,7 +594,7 @@ pub struct DecreaseOrderResponse {
 }
 
 /// A V2 cancellation acknowledgement.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CancelOrderResponse {
     pub order_id: String,
     pub reduced_by: FixedPoint,
@@ -604,7 +604,7 @@ pub struct CancelOrderResponse {
 }
 
 /// One independent batch-create outcome, including venue rejection evidence.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchCreateOrder {
     #[serde(default, skip_serializing_if = "Field::is_missing")]
     pub order_id: Field<String>,
@@ -625,7 +625,7 @@ pub struct BatchCreateOrder {
 }
 
 /// One independent batch-cancel outcome.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchCancelOrder {
     pub order_id: String,
     pub reduced_by: FixedPoint,
@@ -638,14 +638,14 @@ pub struct BatchCancelOrder {
 }
 
 /// Token-bucket refill and capacity advertised by the venue.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BucketLimit {
     pub refill_rate: i64,
     pub bucket_capacity: i64,
 }
 
 /// A provider usage-level grant.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageGrant {
     pub exchange_instance: ExchangeInstance,
     pub level: ApiUsageTier,
@@ -655,7 +655,7 @@ pub struct UsageGrant {
 }
 
 /// Account token limits; enforcement belongs to the shared budget owner.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountLimits {
     pub usage_tier: ApiUsageTier,
     pub read: BucketLimit,
@@ -664,7 +664,7 @@ pub struct AccountLimits {
 }
 
 /// An endpoint's advertised token cost.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndpointCost {
     pub method: String,
     pub path: String,
@@ -672,20 +672,20 @@ pub struct EndpointCost {
 }
 
 /// Default and endpoint-specific token costs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndpointCosts {
     pub default_cost: i64,
     pub endpoint_costs: Vec<EndpointCost>,
 }
 
 /// A market response envelope.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarketResponse {
     pub market: Market,
 }
 
 /// A paginated markets response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarketsResponse {
     pub markets: Vec<Market>,
     #[serde(deserialize_with = "Field::deserialize")]
@@ -693,14 +693,14 @@ pub struct MarketsResponse {
 }
 
 /// An event response, including the separately returned markets.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventResponse {
     pub event: Event,
     pub markets: Vec<Market>,
 }
 
 /// A paginated events response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventsResponse {
     pub events: Vec<Event>,
     #[serde(deserialize_with = "Field::deserialize")]
@@ -708,25 +708,25 @@ pub struct EventsResponse {
 }
 
 /// A series response envelope.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeriesResponse {
     pub series: Series,
 }
 
 /// An unpaginated series response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeriesListResponse {
     pub series: Vec<Series>,
 }
 
 /// A REST order-book envelope.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrderbookResponse {
     pub orderbook_fp: Orderbook,
 }
 
 /// A paginated trades response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TradesResponse {
     pub trades: Vec<Trade>,
     #[serde(deserialize_with = "Field::deserialize")]
@@ -734,21 +734,21 @@ pub struct TradesResponse {
 }
 
 /// A live market's candles.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandlesticksResponse {
     pub ticker: String,
     pub candlesticks: Vec<Candlestick>,
 }
 
 /// An archived market's candles.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoricalCandlesticksResponse {
     pub ticker: String,
     pub candlesticks: Vec<HistoricalCandlestick>,
 }
 
 /// Market and event positions from one live or archived page.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PositionsResponse {
     pub market_positions: Vec<MarketPosition>,
     pub event_positions: Vec<EventPosition>,
@@ -757,7 +757,7 @@ pub struct PositionsResponse {
 }
 
 /// Collected market/event positions and explicit pagination completeness.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PositionPages {
     pub market_positions: Vec<MarketPosition>,
     pub event_positions: Vec<EventPosition>,
@@ -766,7 +766,7 @@ pub struct PositionPages {
 }
 
 /// A paginated settlements response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettlementsResponse {
     pub settlements: Vec<Settlement>,
     #[serde(default, skip_serializing_if = "Field::is_missing")]
@@ -774,7 +774,7 @@ pub struct SettlementsResponse {
 }
 
 /// A paginated private fills response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FillsResponse {
     pub fills: Vec<Fill>,
     #[serde(deserialize_with = "Field::deserialize")]
@@ -782,7 +782,7 @@ pub struct FillsResponse {
 }
 
 /// A paginated orders response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrdersResponse {
     pub orders: Vec<Order>,
     #[serde(deserialize_with = "Field::deserialize")]
@@ -790,19 +790,19 @@ pub struct OrdersResponse {
 }
 
 /// A single order report envelope.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrderResponse {
     pub order: Order,
 }
 
 /// Independent batch-create results.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchCreateResponse {
     pub orders: Vec<BatchCreateOrder>,
 }
 
 /// Independent selected-ID batch-cancel results.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchCancelResponse {
     pub orders: Vec<BatchCancelOrder>,
 }

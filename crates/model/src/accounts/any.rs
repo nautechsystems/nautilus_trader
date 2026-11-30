@@ -36,7 +36,7 @@ use crate::{
 };
 
 /// Represents any account type, so accounts can be held in one collection.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[enum_dispatch(Account)]
 pub enum AccountAny {
     /// A margin account holding leveraged positions.

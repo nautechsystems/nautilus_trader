@@ -20,7 +20,7 @@ use std::{fmt::Display, str::FromStr};
 use nautilus_model::enums::OptionKind;
 
 /// Interactive Brokers security type values used by the adapter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(try_from = "String", into = "String")]
 #[cfg_attr(
     feature = "python",
@@ -188,7 +188,7 @@ impl Display for IbSecurityType {
 }
 
 /// Interactive Brokers option right values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(

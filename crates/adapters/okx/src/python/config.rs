@@ -162,6 +162,9 @@ impl OKXExecutionClientConfig {
         instrument_families = None,
         contract_types = None,
         use_spot_margin = false,
+        order_request_ttl_ms = None,
+        use_spot_position_reports = false,
+        spot_positions_quote_currency = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -190,6 +193,9 @@ impl OKXExecutionClientConfig {
         instrument_families: Option<Vec<String>>,
         contract_types: Option<Vec<OKXContractType>>,
         use_spot_margin: bool,
+        order_request_ttl_ms: Option<u64>,
+        use_spot_position_reports: bool,
+        spot_positions_quote_currency: Option<String>,
     ) -> PyResult<Self> {
         let defaults = Self::default();
 
@@ -220,7 +226,11 @@ impl OKXExecutionClientConfig {
             auth_timeout_secs,
             transport_backend: transport_backend.unwrap_or(defaults.transport_backend),
             spot_trade_quote_ccy,
+            use_spot_position_reports,
+            spot_positions_quote_currency: spot_positions_quote_currency
+                .unwrap_or(defaults.spot_positions_quote_currency),
             max_reconciliation_history_pages,
+            order_request_ttl_ms,
         };
 
         config.validate().map_err(config_error_to_pyvalue_err)?;
@@ -517,6 +527,9 @@ mod tests {
             None,
             None,
             false,
+            Some(5_000),
+            true,
+            Some("USDC".to_string()),
         )
         .unwrap();
 
@@ -525,5 +538,90 @@ mod tests {
         assert_eq!(config.spot_trade_quote_ccy.as_deref(), Some("USD"));
         assert_eq!(config.oms_type, Some(OmsType::Hedging));
         assert_eq!(config.max_reconciliation_history_pages, Some(7));
+        assert_eq!(config.order_request_ttl_ms, Some(5_000));
+        assert!(config.use_spot_position_reports);
+        assert_eq!(config.spot_positions_quote_currency, "USDC");
+    }
+
+    #[rstest]
+    fn test_exec_config_python_spot_position_reports() {
+        Python::initialize();
+        Python::attach(|py| {
+            let kwargs = PyDict::new(py);
+            kwargs
+                .set_item(
+                    "account_id",
+                    Py::new(py, AccountId::from("OKX-001")).unwrap(),
+                )
+                .unwrap();
+            let config_type = py.get_type::<OKXExecutionClientConfig>();
+
+            let defaults = config_type.call((), Some(&kwargs)).unwrap();
+            kwargs.set_item("use_spot_position_reports", true).unwrap();
+            kwargs
+                .set_item("spot_positions_quote_currency", "USDC")
+                .unwrap();
+            let config = config_type.call((), Some(&kwargs)).unwrap();
+            kwargs.set_item("use_spot_margin", true).unwrap();
+            let margin_config = config_type.call((), Some(&kwargs)).unwrap();
+            kwargs
+                .set_item("spot_positions_quote_currency", "usdc")
+                .unwrap();
+            let err = config_type.call((), Some(&kwargs)).unwrap_err();
+
+            let read = |config: &Bound<'_, PyAny>| {
+                (
+                    config
+                        .getattr("use_spot_position_reports")
+                        .unwrap()
+                        .extract::<bool>()
+                        .unwrap(),
+                    config
+                        .getattr("spot_positions_quote_currency")
+                        .unwrap()
+                        .extract::<String>()
+                        .unwrap(),
+                )
+            };
+
+            assert_eq!(read(&defaults), (false, "USDT".to_string()));
+            assert_eq!(read(&config), (true, "USDC".to_string()));
+            assert_eq!(read(&margin_config), (true, "USDC".to_string()));
+            assert!(
+                margin_config
+                    .getattr("use_spot_margin")
+                    .unwrap()
+                    .extract::<bool>()
+                    .unwrap()
+            );
+            assert!(err.is_instance_of::<PyValueError>(py), "{err}");
+            assert!(
+                err.to_string().contains("spot_positions_quote_currency"),
+                "{err}"
+            );
+        });
+    }
+
+    #[rstest]
+    fn test_exec_config_python_rejects_zero_order_request_ttl() {
+        Python::initialize();
+        Python::attach(|py| {
+            let kwargs = PyDict::new(py);
+            kwargs
+                .set_item(
+                    "account_id",
+                    Py::new(py, AccountId::from("OKX-001")).unwrap(),
+                )
+                .unwrap();
+            kwargs.set_item("order_request_ttl_ms", 0_u64).unwrap();
+
+            let err = py
+                .get_type::<OKXExecutionClientConfig>()
+                .call((), Some(&kwargs))
+                .unwrap_err();
+
+            assert!(err.is_instance_of::<PyValueError>(py), "{err}");
+            assert!(err.to_string().contains("order_request_ttl_ms"), "{err}");
+        });
     }
 }

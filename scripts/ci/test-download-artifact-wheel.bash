@@ -69,25 +69,37 @@ printf '%s\n' "$*" >> "${MOCK_SLEEP_LOG:?}"
 MOCK
 chmod +x "${work_dir}/bin/sleep"
 
+delays=(10 30)
+backoff_log="${work_dir}/backoff.log"
 for attempt in 2 3; do
   backoff="${work_dir}/step-$((attempt * 2 - 2))"
+  delay="${delays[attempt - 2]}"
+  expected_warning="::warning::Wheel artifact download failed; retrying in ${delay}s"
   assert_line "$backoff" "      shell: bash"
   awk '/^      run: \|$/ { capture = 1; next } capture { sub(/^        /, ""); print }' \
     "$backoff" > "${work_dir}/backoff.bash"
   mkdir -p "${work_dir}/workspace/dist"
   printf 'unverified wheel\n' > "${work_dir}/workspace/dist/partial-${attempt}.whl"
   printf 'preserve\n' > "${work_dir}/workspace/other-file"
+  status=0
   (
-    cd "${work_dir}/workspace"
+    cd "${work_dir}/workspace" || exit
     PATH="${work_dir}/bin:$PATH" MOCK_SLEEP_LOG="${work_dir}/sleep.log" \
       GITHUB_WORKSPACE="$PWD" RUNNER_TEMP="$work_dir" \
       bash --noprofile --norc -eo pipefail "${work_dir}/backoff.bash"
-  )
+  ) > "$backoff_log" 2>&1 || status=$?
+
+  if [[ "$status" != "0" || "$(cat "$backoff_log")" != "$expected_warning" ]]; then
+    # GitHub Actions also parses legacy commands embedded anywhere on a line
+    tr '\r' '\n' < "$backoff_log" | sed 's/^/  | /; s/##\[/# #[/g' >&2
+    fail "Retry ${attempt} backoff exited with status ${status}, expected status 0 and '${expected_warning}'"
+  fi
   [[ ! -e "${work_dir}/workspace/dist" ]] || fail "Retry kept files from the failed download"
   [[ "$(cat "${work_dir}/workspace/other-file")" == "preserve" ]] ||
     fail "Download cleanup changed another workspace file"
 done
-[[ "$(cat "${work_dir}/sleep.log")" == $'10\n30' ]] || fail "Expected 10s and 30s backoffs"
+[[ "$(cat "${work_dir}/sleep.log")" == "$(printf '%s\n' "${delays[@]}")" ]] ||
+  fail "Expected backoffs of ${delays[*]} seconds"
 
 download="${work_dir}/download-step"
 awk '

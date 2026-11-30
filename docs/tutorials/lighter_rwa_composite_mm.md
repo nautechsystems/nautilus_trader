@@ -70,7 +70,7 @@ lifecycle, inventory, and quote state remain inside the same event-driven runtim
 
 ## Prerequisites
 
-- A Rust toolchain (MSRV 1.99.1 or newer).
+- A Rust toolchain (MSRV 1.100.0 or newer).
 - A Cargo project with the Nautilus, Lighter, and Databento crates as
   dependencies (see [Project setup](#project-setup)).
 - Python 3.13+ to regenerate the rendered panels.
@@ -408,7 +408,7 @@ directly on the Databento mid. Then check the Lighter BBO only for post-only and
 [RWA docs]: https://docs.lighter.xyz/trading/real-world-assets-rwas
 [market specifications]: https://docs.lighter.xyz/trading/real-world-assets-rwas/market-specifications
 [market details endpoint]: https://mainnet.zklighter.elliot.ai/api/v1/orderBookDetails
-[testnet market details]: https://testnet.zklighter.elliot.ai/api/v1/orderBookDetails
+[testnet market details]: https://api.testnet.lighter.xyz/api/v1/orderBookDetails
 [Databento US Equities]: https://databento.com/blog/introducing-databento-us-equities
 [example-script]: https://github.com/nautechsystems/nautilus_trader/blob/develop/examples/tutorials/src/bin/lighter_nvda_composite_mm.rs
 [python-example-script]: https://github.com/nautechsystems/nautilus_trader/blob/develop/examples/live/lighter/nvda_composite_mm.py

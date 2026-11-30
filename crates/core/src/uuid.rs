@@ -40,7 +40,7 @@ pub(crate) const UUID4_LEN: usize = 37;
 /// Represents a Universally Unique Identifier (UUID)
 /// version 4 based on a 128-bit label as specified in RFC 4122.
 #[repr(C)]
-#[derive(Copy, Clone, Hash, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.core", from_py_object)
@@ -61,6 +61,7 @@ impl UUID4 {
     #[must_use]
     pub fn new() -> Self {
         let bytes = Self::new_bytes();
+
         Self {
             value: format_uuid4_bytes(bytes),
         }
@@ -69,7 +70,8 @@ impl UUID4 {
     /// Creates raw `UUIDv4` bytes.
     #[must_use]
     pub fn new_bytes() -> [u8; 16] {
-        let mut bytes = [0u8; 16];
+        let mut bytes = [0_u8; 16];
+
         #[cfg(all(feature = "simulation", madsim))]
         {
             // Deterministic RNG when running inside a madsim runtime; otherwise
@@ -82,11 +84,12 @@ impl UUID4 {
                 rand::rng().fill_bytes(&mut bytes); // dst-ok: tests outside a madsim runtime
             }
         }
+
         #[cfg(not(all(feature = "simulation", madsim)))]
         rand::rng().fill_bytes(&mut bytes);
 
-        bytes[6] = (bytes[6] & 0x0F) | 0x40; // Set the version to 4
-        bytes[8] = (bytes[8] & 0x3F) | 0x80; // Set the variant to RFC 4122
+        bytes[6] = (bytes[6] & 0x0f) | 0x40; // Set the version to 4
+        bytes[8] = (bytes[8] & 0x3f) | 0x80; // Set the variant to RFC 4122
 
         bytes
     }
@@ -97,8 +100,9 @@ impl UUID4 {
     /// so any 16 bytes produce a valid v4 UUID.
     #[must_use]
     pub fn from_bytes(mut bytes: [u8; 16]) -> Self {
-        bytes[6] = (bytes[6] & 0x0F) | 0x40;
-        bytes[8] = (bytes[8] & 0x3F) | 0x80;
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+
         Self {
             value: format_uuid4_bytes(bytes),
         }
@@ -143,8 +147,8 @@ impl UUID4 {
         // Constructors normalize the text to lowercase, hyphenated ASCII.
         const BYTE_POSITIONS: [usize; 16] =
             [0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34];
-        let mut bytes = [0u8; 16];
-        let mut invalid_nibbles = 0u8;
+        let mut bytes = [0_u8; 16];
+        let mut invalid_nibbles = 0_u8;
 
         for (byte, pos) in bytes.iter_mut().zip(BYTE_POSITIONS) {
             let hi = DECODE_NIBBLE[self.value[pos] as usize];
@@ -158,6 +162,7 @@ impl UUID4 {
             | (self.value[13] ^ b'-')
             | (self.value[18] ^ b'-')
             | (self.value[23] ^ b'-');
+
         if (invalid_nibbles & 0xf0) | invalid_delimiters != 0 {
             return self.as_bytes_checked();
         }
@@ -197,6 +202,7 @@ impl UUID4 {
         if uuid.get_variant() != uuid::Variant::RFC4122 {
             return Err("UUID is not RFC 4122 variant".to_string());
         }
+
         Ok(())
     }
 
@@ -296,7 +302,7 @@ impl<'de> Deserialize<'de> for UUID4 {
 }
 
 fn format_uuid4_bytes(bytes: [u8; 16]) -> [u8; UUID4_LEN] {
-    let mut value = [0u8; UUID4_LEN];
+    let mut value = [0_u8; UUID4_LEN];
     let mut pos = 0;
 
     for (idx, byte) in bytes.into_iter().enumerate() {
@@ -649,6 +655,7 @@ mod tests {
             let text = uuid.to_cstr().to_str().expect("Valid UTF-8");
             *Uuid::parse_str(text).expect("Valid UUID4").as_bytes()
         });
+
         assert!(expected.is_err());
         assert_eq!(uuid_bytes_outcome(|| uuid.as_bytes()), expected);
     }
@@ -697,6 +704,7 @@ mod tests {
             0x2d, 0x89, 0x66, 0x6b, 0x1a, 0x1e, 0x4a, 0x75, 0xb1, 0x93, 0x4e, 0xb3, 0xb4, 0x54,
             0xc7, 0x57,
         ];
+
         let uuid = UUID4::from_bytes(bytes);
         assert_eq!(uuid.to_string(), "2d89666b-1a1e-4a75-b193-4eb3b454c757");
         assert_eq!(uuid.as_bytes(), bytes);
@@ -705,7 +713,7 @@ mod tests {
     #[rstest]
     fn test_from_bytes_normalizes_version() {
         // Input has version bits indicating v1 (0x10..): `from_bytes` must coerce to v4.
-        let mut bytes = [0u8; 16];
+        let mut bytes = [0_u8; 16];
         bytes[6] = 0x1a; // High nibble is version; 1 means v1
         bytes[8] = 0x80; // Already RFC 4122
         let uuid = UUID4::from_bytes(bytes);
@@ -717,7 +725,7 @@ mod tests {
     #[rstest]
     fn test_from_bytes_normalizes_variant() {
         // Input has variant bits indicating non-RFC-4122 (0x00..): `from_bytes` must coerce.
-        let mut bytes = [0u8; 16];
+        let mut bytes = [0_u8; 16];
         bytes[6] = 0x40; // Already v4
         bytes[8] = 0x00; // Non-RFC-4122 variant
         let uuid = UUID4::from_bytes(bytes);
@@ -727,7 +735,7 @@ mod tests {
 
     #[rstest]
     fn test_from_bytes_all_zero_is_valid_v4() {
-        let uuid = UUID4::from_bytes([0u8; 16]);
+        let uuid = UUID4::from_bytes([0_u8; 16]);
         // After normalization, byte 6 is 0x40 and byte 8 is 0x80, so the canonical representation
         // is "00000000-0000-4000-8000-000000000000", still a valid v4 UUID.
         assert_eq!(uuid.to_string(), "00000000-0000-4000-8000-000000000000");
@@ -735,7 +743,7 @@ mod tests {
 
     #[rstest]
     fn test_from_bytes_all_ones_is_valid_v4() {
-        let uuid = UUID4::from_bytes([0xFFu8; 16]);
+        let uuid = UUID4::from_bytes([0xff_u8; 16]);
         let parsed = Uuid::parse_str(uuid.as_str()).unwrap();
         assert_eq!(parsed.get_version(), Some(uuid::Version::Random));
         assert_eq!(parsed.get_variant(), uuid::Variant::RFC4122);

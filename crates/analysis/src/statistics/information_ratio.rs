@@ -38,7 +38,7 @@ use crate::{
 /// - Goodwin, T. H. (1998). "The Information Ratio". *Financial Analysts Journal*, 54(4), 34-43.
 /// - CFA Institute Investment Foundations, 3rd Edition
 #[repr(C)]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.analysis", from_py_object)

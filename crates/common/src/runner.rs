@@ -46,7 +46,7 @@ static NEXT_TIME_EVENT_CALLBACK_ID: AtomicU64 = AtomicU64::new(1);
 /// A monitored message channel feeding the runner event loop.
 ///
 /// Each variant identifies an engine-facing channel tracked by the queue monitor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -70,7 +70,7 @@ pub enum SystemChannel {
     DataCommands,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct TimeEventCallbackId(NonZeroU64);
 
 #[derive(Debug)]

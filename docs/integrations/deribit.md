@@ -134,6 +134,9 @@ Where:
 InstrumentId.from_str("BTC-25DEC26-100000-C.DERIBIT")
 ```
 
+The adapter sets `exercise_style` to `EUROPEAN` on every option, as the Deribit contract specification
+defines. `settlement_type` stays `None`; see [Options](../concepts/options.md).
+
 ### Spot
 
 Format: `{BaseCurrency}_{QuoteCurrency}`
@@ -608,14 +611,21 @@ self.subscribe_data(
 
 An order's instrument must be loaded by the execution client's `product_types` or `load_ids`.
 The adapter validates order parameters and queues `OrderSubmitted` before sending an order.
-If validation or event queuing fails, the adapter returns an error without sending the order.
-The execution engine handles that error as `OrderDenied`.
+For an unsupported order type, the adapter queues `OrderDenied` with `UNSUPPORTED_ORDER_TYPE`
+and returns `Ok(())` without sending the order. If any other validation fails or the adapter
+cannot queue an event, it returns an error without sending the order. The execution engine
+handles that error as `OrderDenied`.
 
-For order lists, the adapter validates every member and queues all `OrderSubmitted` events
-before sending any member. A validation or queuing failure prevents all venue requests for that list.
+For order lists, the adapter skips closed members. It validates the remaining members and queues
+all `OrderSubmitted` events before sending any member. A validation or queuing failure prevents
+all venue requests for that list. If the first validation failure is an unsupported order type,
+the adapter queues `OrderDenied` for each remaining member and returns `Ok(())` once all denials
+are queued. The offending member receives `UNSUPPORTED_ORDER_TYPE` and the other members receive
+`ORDER_LIST_DENIED`.
 
 Below are the order types, execution instructions, and time-in-force options supported on Deribit.
-Routed spot pairs have the additional restrictions listed under [Spot](#spot).
+Option combos accept only `LIMIT` orders. Routed spot pairs have the additional restrictions listed
+under [Spot](#spot).
 
 ### Order types
 
@@ -746,6 +756,22 @@ margin), not to Deribit's combined `user.changes` channel, so no position push r
 Live position state is maintained by Nautilus from the fills on `user.trades`, and
 `private/get_positions` supplies the venue snapshot that reconciliation compares against.
 
+#### Option expiry
+
+While connected, the execution client checks for confirmed delivery of expired options with open
+positions every 30 seconds, independently of startup reconciliation.
+
+- Nautilus **closes positions** at the intrinsic payout when the signed delivery quantity matches
+  cached account exposure. On a mismatch, it logs a discrepancy and leaves positions open.
+- Nautilus calculates **realized PnL** from trades and commissions recorded through normal
+  execution and reconciliation, using the payout as the exit price. Missing offsetting trades can
+  skew PnL. Deribit includes delivery fees in account balance updates.
+- **Delivery polling** follows `load_ids`. Match `reconciliation_instrument_ids` to that list to
+  align both scopes. Nautilus logs missing position reports for unexpired options with cached
+  open positions.
+- Nautilus blocks **late fills** from updating positions until the settled position is purged from
+  the cache.
+
 ### Order querying
 
 | Feature              | Supported | Notes                          |
@@ -798,8 +824,8 @@ server-side checks.
 
 ### HTTP limits
 
-Every HTTP request consumes the global bucket and a per-method bucket keyed `deribit:{method}` that uses the
-global quota. If the JSON-RPC method belongs to the order or account category, it also consumes that bucket.
+Every HTTP request consumes the global bucket and a `deribit:{method}` bucket. Per-method buckets
+default to the global quota. Order and account methods also consume their category bucket.
 
 | Bucket / key       | Adapter bucket        | Notes                                                          |
 | ------------------ | --------------------- | -------------------------------------------------------------- |
@@ -857,6 +883,7 @@ The Nautilus adapter implements broad token bucket rate limiters configured as:
 - `DERIBIT_HTTP_REST_QUOTA`: 20 req/sec with 100 burst (global and per-method HTTP)
 - `DERIBIT_HTTP_ORDER_QUOTA`: 5 req/sec with 20 burst (matching-engine HTTP)
 - `DERIBIT_HTTP_ACCOUNT_QUOTA`: 5 req/sec with 5 burst (account HTTP)
+- `DERIBIT_HTTP_TRANSACTION_LOG_QUOTA`: 1 req/sec (`private/get_transaction_log`)
 - `DERIBIT_WS_ORDER_QUOTA`: 5 req/sec with 20 burst (matching-engine WebSocket)
 - `DERIBIT_WS_SUBSCRIPTION_QUOTA`: 3 req/sec with 10 burst (subscribe, unsubscribe, and other non-order requests)
 
@@ -951,12 +978,12 @@ Each API key on Deribit is assigned a default access scope, which defines the ma
 Configure appropriate permissions when
 [creating your API key](https://docs.deribit.com/articles/creating-api-key):
 
-| Scope              | Required For                           |
-| ------------------ | -------------------------------------- |
-| `account:read`     | Account information, portfolio data.   |
-| `trade:read`       | View orders and positions.             |
-| `trade:read_write` | Place, modify, and cancel orders.      |
-| `wallet:read`      | View balances and transaction history. |
+| Scope              | Required For                                                  |
+| ------------------ | ------------------------------------------------------------- |
+| `account:read`     | Account information, portfolio data, and the transaction log. |
+| `trade:read`       | View orders and positions.                                    |
+| `trade:read_write` | Place, modify, and cancel orders.                             |
+| `wallet:read`      | View wallet balances and wallet transaction history.          |
 
 **Recommended minimum for trading**: `account:read`, `trade:read_write`, `wallet:read`
 
@@ -1020,9 +1047,9 @@ for the testnet through the testnet interface at [test.deribit.com](https://test
 | `max_retries`                      | `3`        | Maximum retry attempts for recoverable errors.                     |
 | `retry_delay_initial_ms`           | `1,000`    | Initial delay in milliseconds before retrying.                     |
 | `retry_delay_max_ms`               | `10,000`   | Maximum delay in milliseconds between retries.                     |
-| `heartbeat_interval_secs`          | `30`       | WebSocket heartbeat interval.                                      |
+| `heartbeat_interval_secs`          | `30`       | Interval (seconds) between WebSocket heartbeats.                   |
 | `auth_timeout_secs`                | `None`     | Seconds to await the WebSocket auth result; unset means 30.        |
-| `update_instruments_interval_mins` | `60`       | Instrument refresh interval in minutes; `0` disables it.           |
+| `update_instruments_interval_mins` | `60`       | Interval (minutes) between instrument refreshes. `0` disables it.  |
 | `book_snapshot_timeout_secs`       | `10`       | Snapshot wait bound in seconds; `0` disables it.                   |
 | `book_stale_threshold_secs`        | `120`      | Stale-feed threshold in seconds; `0` disables it.                  |
 | `auto_load_missing_instruments`    | `False`    | Lazy-load uncached instruments on subscribe.                       |

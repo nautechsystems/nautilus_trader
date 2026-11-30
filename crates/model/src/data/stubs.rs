@@ -461,7 +461,7 @@ impl OrderBookDeltaTestBuilder {
 }
 
 /// Stub custom data type for integration tests (e.g. Redis cache).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StubCustomData {
     pub ts_init: UnixNanos,
     pub value: i64,

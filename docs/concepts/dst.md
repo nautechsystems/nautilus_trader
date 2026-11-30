@@ -101,6 +101,12 @@ Plain `#[rstest]` bodies run outside a madsim runtime. In that context, the seam
 `SystemTime::now()`, which uses the same real syscall as a normal build. Production paths under
 simulation run inside a madsim runtime and receive virtual time.
 
+Use `nautilus_core::time::block_on_simulation` to give a run fresh state for the global realtime
+`AtomicTime`. All tasks polled during the call share this state. The previous state returns when
+the call ends or panics. Direct `Runtime::block_on` calls share the active clock scope or use
+process-wide state outside a scope. This also applies to the run started by `#[madsim::test]`.
+Use `block_on_simulation` for each nested runtime that needs its own clock scope.
+
 #### Monotonic time
 
 Monotonic reads route through `nautilus_common::live::dst::time::Instant`. Normal builds resolve
@@ -211,7 +217,8 @@ The hook excludes:
 
 - Files under `tests/`, `python/`, and `ffi/` directories.
 - Files named `tests.rs`, `*_test.rs`, or `*_tests.rs`.
-- Lines inside an inline `#[cfg(test)]` module.
+- Items gated by `#[cfg(test)]` or `#[cfg(all(..., test, ...))]` without nested
+  predicates before `test`.
 
 These paths are not part of the production DST contract.
 
@@ -551,7 +558,8 @@ deterministic scheduling contract.
 
 Rule 4 of the hook bans raw thread spawning outside three escape cases:
 
-- `#[cfg(test)]` test modules.
+- Items gated by `#[cfg(test)]` or `#[cfg(all(..., test, ...))]` without nested
+  predicates before `test`.
 - `#[cfg(not(madsim))]` or `#[cfg(not(all(feature = "simulation", madsim)))]` production
   sites (for example, the logging writer thread).
 - An inline `// dst-ok` marker.

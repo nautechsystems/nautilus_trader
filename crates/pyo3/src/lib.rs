@@ -38,8 +38,7 @@
 //! - `extension-module`: Builds as a Python extension module and is automatically enabled by
 //!   `maturin`.
 //! - `high-precision`: Uses 128-bit value types throughout the workspace.
-//! - `hypersync`: Enables [`hypersync-client`](https://crates.io/crates/hypersync-client)
-//!   support for the blockchain adapter.
+//! - `hypersync`: Enables HyperSync support for the blockchain adapter.
 //! - `mimalloc`: Sets [mimalloc](https://crates.io/crates/mimalloc) as Rust's global allocator.
 //! - `postgres`: Enables PostgreSQL (sqlx) back-ends in dependent crates.
 //! - `redis`: Enables Redis based infrastructure in dependent crates.
@@ -118,11 +117,6 @@ fn _libnautilus(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     let n = "common";
     let submodule = pyo3::wrap_pymodule!(nautilus_common::python::common);
-    m.add_wrapped(submodule)?;
-    sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
-
-    let n = "cryptography";
-    let submodule = pyo3::wrap_pymodule!(nautilus_cryptography::python::cryptography);
     m.add_wrapped(submodule)?;
     sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
 

@@ -52,7 +52,7 @@ const CATALOGUE_BATCH_SIZE: usize = 50;
 ///
 /// All fields use AND-logic: a market must match every provided filter.
 /// `None` fields impose no constraint.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct NavigationFilter {
     /// Event type IDs to include (e.g., "7" for Horse Racing).
     pub event_type_ids: Option<Vec<String>>,
@@ -181,7 +181,7 @@ impl NavigationFilter {
 }
 
 /// Context accumulated while descending the navigation tree.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 struct NavContext {
     event_type_id: Option<String>,
     event_type_name: Option<Ustr>,

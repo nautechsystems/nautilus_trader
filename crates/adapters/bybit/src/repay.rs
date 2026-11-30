@@ -53,7 +53,7 @@ pub(crate) struct RepayRequest {
     pub(crate) repayment_precision: u8,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RepayOutcome {
     Processing,
     Repaid,
@@ -293,7 +293,7 @@ mod tests {
             "retMsg": "OK",
             "result": {"resultStatus": result_status},
             "retExtInfo": {},
-            "time": 1704470400123i64
+            "time": 1_704_470_400_123_i64
         }))
         .into_response()
     }

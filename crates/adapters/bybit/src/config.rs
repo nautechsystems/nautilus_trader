@@ -15,28 +15,32 @@
 
 //! Configuration structures for the Bybit adapter.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, fmt::Debug};
 
 use nautilus_common::config::{ConfigError, ConfigResult, check_unique_values};
 #[cfg(test)]
 use nautilus_core::string::secret::REDACTED;
 use nautilus_core::string::secret::SecretString;
 use nautilus_live::book::DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS;
-use nautilus_model::identifiers::AccountId;
+use nautilus_model::identifiers::{AccountId, InstrumentId};
 use nautilus_network::websocket::TransportBackend;
 use serde::{Deserialize, Serialize};
 
 use crate::common::{
+    consts::BYBIT_VENUE,
     credential::credential_env_vars,
     enums::{
         BybitEnvironment, BybitMarginMode, BybitOrderSmpType, BybitPositionMode, BybitProductType,
     },
     parse::deserialize_optional_smp_type,
-    urls::{bybit_http_base_url, bybit_ws_private_url, bybit_ws_public_url, bybit_ws_trade_url},
+    urls::{
+        bybit_http_base_url, bybit_ws_private_url, bybit_ws_public_url, bybit_ws_trade_url,
+        diagnostic_origin,
+    },
 };
 
 /// Configuration for the Bybit live data client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -110,6 +114,75 @@ pub struct BybitDataClientConfig {
     pub bars_timestamp_on_close: bool,
 }
 
+pub(crate) fn diagnostic_credential(
+    explicit: Option<&SecretString>,
+    env_var: &str,
+) -> Option<SecretString> {
+    if let Some(value) = explicit {
+        return Some(value.clone());
+    }
+
+    std::env::var(env_var).ok().map(SecretString::from)
+}
+
+impl Debug for BybitDataClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (key_var, secret_var) = credential_env_vars(self.environment);
+        let api_key = diagnostic_credential(self.api_key.as_ref(), key_var);
+        let api_secret = diagnostic_credential(self.api_secret.as_ref(), secret_var);
+        let api_key = api_key.as_ref().map(SecretString::expose_secret);
+        let api_secret = api_secret.as_ref().map(SecretString::expose_secret);
+        f.debug_struct(stringify!(BybitDataClientConfig))
+            .field("api_key", &self.api_key)
+            .field("api_secret", &self.api_secret)
+            .field("product_types", &self.product_types)
+            .field("environment", &self.environment)
+            .field(
+                "base_url_http",
+                &self
+                    .base_url_http
+                    .as_deref()
+                    .map(|url| diagnostic_origin(url, api_key, api_secret)),
+            )
+            .field(
+                "base_url_ws_public",
+                &self
+                    .base_url_ws_public
+                    .as_deref()
+                    .map(|url| diagnostic_origin(url, api_key, api_secret)),
+            )
+            .field(
+                "base_url_ws_private",
+                &self
+                    .base_url_ws_private
+                    .as_deref()
+                    .map(|url| diagnostic_origin(url, api_key, api_secret)),
+            )
+            .field("proxy_url", &self.proxy_url)
+            .field("http_timeout_secs", &self.http_timeout_secs)
+            .field("max_retries", &self.max_retries)
+            .field("retry_delay_initial_ms", &self.retry_delay_initial_ms)
+            .field("retry_delay_max_ms", &self.retry_delay_max_ms)
+            .field("heartbeat_interval_secs", &self.heartbeat_interval_secs)
+            .field("recv_window_ms", &self.recv_window_ms)
+            .field(
+                "update_instruments_interval_mins",
+                &self.update_instruments_interval_mins,
+            )
+            .field(
+                "instrument_poll_interval_secs",
+                &self.instrument_poll_interval_secs,
+            )
+            .field(
+                "book_snapshot_timeout_secs",
+                &self.book_snapshot_timeout_secs,
+            )
+            .field("transport_backend", &self.transport_backend)
+            .field("bars_timestamp_on_close", &self.bars_timestamp_on_close)
+            .finish()
+    }
+}
+
 #[cfg(feature = "python")]
 nautilus_core::impl_pyo3_config_getters!(BybitDataClientConfig {
     product_types: Vec<BybitProductType>,
@@ -161,21 +234,6 @@ impl BybitDataClientConfig {
         self.api_key.is_some() && self.api_secret.is_some()
     }
 
-    pub(crate) fn resolved_api_credentials(&self) -> Option<(String, String)> {
-        let (key_var, secret_var) = credential_env_vars(self.environment);
-        // Keep each side in a zeroizing owner until both exist. An incomplete
-        // pair must not leave a plaintext secret on the heap.
-        let key = self
-            .api_key
-            .clone()
-            .or_else(|| std::env::var(key_var).ok().map(SecretString::from))?;
-        let secret = self
-            .api_secret
-            .clone()
-            .or_else(|| std::env::var(secret_var).ok().map(SecretString::from))?;
-        Some((key.into_inner(), secret.into_inner()))
-    }
-
     /// Returns the REST base URL, considering overrides and environment.
     #[must_use]
     pub fn http_base_url(&self) -> String {
@@ -223,7 +281,7 @@ impl BybitDataClientConfig {
 }
 
 /// Configuration for the Bybit live execution client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -288,8 +346,9 @@ pub struct BybitExecutionClientConfig {
     pub auto_repay_spot_borrows: bool,
     /// Whether to subscribe to the lower-latency `execution.fast` channel instead of the
     /// standard `execution` channel. Fast fills derive commissions from cached account fee
-    /// rates on a best-effort basis; derived values are not venue-authoritative. Demo mode
-    /// does not support this option.
+    /// rates; derived values are not venue-authoritative. The client skips a fast fill whose
+    /// commission it cannot derive. Demo mode and the Option product type do not support
+    /// this option.
     #[builder(default)]
     pub use_ws_execution_fast: bool,
     /// Leverage configuration for futures (symbol -> leverage).
@@ -305,6 +364,64 @@ pub struct BybitExecutionClientConfig {
     /// WebSocket transport backend (defaults to `Tungstenite`).
     #[builder(default)]
     pub transport_backend: TransportBackend,
+    /// Instruments included in reconciliation. `None` or empty includes all configured product types.
+    /// IDs must use the `BYBIT` venue, an uppercase symbol, and a configured product-type suffix.
+    pub load_ids: Option<Vec<InstrumentId>>,
+}
+
+impl Debug for BybitExecutionClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (key_var, secret_var) = credential_env_vars(self.environment);
+        let api_key = diagnostic_credential(self.api_key.as_ref(), key_var);
+        let api_secret = diagnostic_credential(self.api_secret.as_ref(), secret_var);
+        let api_key = api_key.as_ref().map(SecretString::expose_secret);
+        let api_secret = api_secret.as_ref().map(SecretString::expose_secret);
+        f.debug_struct(stringify!(BybitExecutionClientConfig))
+            .field("api_key", &self.api_key)
+            .field("api_secret", &self.api_secret)
+            .field("product_types", &self.product_types)
+            .field("environment", &self.environment)
+            .field(
+                "base_url_http",
+                &self
+                    .base_url_http
+                    .as_deref()
+                    .map(|url| diagnostic_origin(url, api_key, api_secret)),
+            )
+            .field(
+                "base_url_ws_private",
+                &self
+                    .base_url_ws_private
+                    .as_deref()
+                    .map(|url| diagnostic_origin(url, api_key, api_secret)),
+            )
+            .field(
+                "base_url_ws_trade",
+                &self
+                    .base_url_ws_trade
+                    .as_deref()
+                    .map(|url| diagnostic_origin(url, api_key, api_secret)),
+            )
+            .field("proxy_url", &self.proxy_url)
+            .field("http_timeout_secs", &self.http_timeout_secs)
+            .field("max_retries", &self.max_retries)
+            .field("retry_delay_initial_ms", &self.retry_delay_initial_ms)
+            .field("retry_delay_max_ms", &self.retry_delay_max_ms)
+            .field("heartbeat_interval_secs", &self.heartbeat_interval_secs)
+            .field("auth_timeout_secs", &self.auth_timeout_secs)
+            .field("recv_window_ms", &self.recv_window_ms)
+            .field("account_id", &self.account_id)
+            .field("use_spot_position_reports", &self.use_spot_position_reports)
+            .field("auto_repay_spot_borrows", &self.auto_repay_spot_borrows)
+            .field("use_ws_execution_fast", &self.use_ws_execution_fast)
+            .field("futures_leverages", &self.futures_leverages)
+            .field("position_mode", &self.position_mode)
+            .field("margin_mode", &self.margin_mode)
+            .field("smp_type", &self.smp_type)
+            .field("transport_backend", &self.transport_backend)
+            .field("load_ids", &self.load_ids)
+            .finish()
+    }
 }
 
 #[cfg(feature = "python")]
@@ -327,6 +444,7 @@ nautilus_core::impl_pyo3_config_getters!(BybitExecutionClientConfig {
     use_ws_execution_fast: bool,
     margin_mode: Option<BybitMarginMode>,
     transport_backend: TransportBackend,
+    load_ids: Option<Vec<InstrumentId>>,
 });
 
 impl Default for BybitExecutionClientConfig {
@@ -342,12 +460,15 @@ impl BybitExecutionClientConfig {
         Self::default()
     }
 
-    /// Validates configured product types and execution-stream selection.
+    /// Validates configured product types, reconciliation scope, and execution-stream selection.
     ///
     /// # Errors
     ///
-    /// Returns an error if `product_types` repeats a value or fast execution is enabled in Demo
-    /// mode.
+    /// Returns an error if:
+    /// - `product_types` repeats a value.
+    /// - Fast execution is enabled in Demo mode.
+    /// - Fast execution is enabled with the Option product type.
+    /// - `load_ids` contains duplicate or invalid instruments.
     pub fn validate(&self) -> ConfigResult<()> {
         if self.use_ws_execution_fast && self.environment == BybitEnvironment::Demo {
             return Err(ConfigError::unsupported_value(
@@ -356,7 +477,48 @@ impl BybitExecutionClientConfig {
             ));
         }
 
-        check_unique_values("product_types", &self.product_types)
+        if self.use_ws_execution_fast && self.product_types.contains(&BybitProductType::Option) {
+            return Err(ConfigError::unsupported_value(
+                "use_ws_execution_fast",
+                "execution.fast carries no fee inputs for the Option product type",
+            ));
+        }
+
+        check_unique_values("product_types", &self.product_types)?;
+
+        if let Some(load_ids) = &self.load_ids {
+            check_unique_values("load_ids", load_ids)?;
+
+            for instrument_id in load_ids {
+                let product_type = BybitProductType::from_suffix(instrument_id.symbol.as_str());
+                let configured = product_type.is_some_and(|product_type| {
+                    instrument_id.symbol.as_str().len() > product_type.suffix().len()
+                        && if self.product_types.is_empty() {
+                            product_type == BybitProductType::Linear
+                        } else {
+                            self.product_types.contains(&product_type)
+                        }
+                });
+
+                if instrument_id.venue != *BYBIT_VENUE
+                    || instrument_id
+                        .symbol
+                        .as_str()
+                        .bytes()
+                        .any(|b| b.is_ascii_lowercase())
+                    || !configured
+                {
+                    return Err(ConfigError::invalid_value(
+                        "load_ids",
+                        format!(
+                            "{instrument_id} is not an uppercase BYBIT instrument in a configured product type"
+                        ),
+                    ));
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// Returns `true` if both API key and secret are available.
@@ -403,6 +565,52 @@ mod tests {
 
     use super::*;
     use crate::{data::BybitDataClient, execution::BybitExecutionClient};
+
+    #[rstest]
+    #[case::none(None, vec![BybitProductType::Linear], true)]
+    #[case::empty(Some(vec![]), vec![], true)]
+    #[case::linear(Some(vec!["BTCUSDT-LINEAR.BYBIT"]), vec![], true)]
+    #[case::spot(Some(vec!["ETHUSDT-SPOT.BYBIT"]), vec![BybitProductType::Spot], true)]
+    #[case::foreign_venue(Some(vec!["BTCUSDT-LINEAR.BINANCE"]), vec![], false)]
+    #[case::unconfigured(Some(vec!["ETHUSDT-SPOT.BYBIT"]), vec![], false)]
+    #[case::no_suffix(Some(vec!["BTCUSDT.BYBIT"]), vec![], false)]
+    #[case::empty_linear_symbol(Some(vec!["-LINEAR.BYBIT"]), vec![], false)]
+    #[case::empty_spot_symbol(Some(vec!["-SPOT.BYBIT"]), vec![BybitProductType::Spot], false)]
+    #[case::empty_inverse_symbol(Some(vec!["-INVERSE.BYBIT"]), vec![BybitProductType::Inverse], false)]
+    #[case::empty_option_symbol(Some(vec!["-OPTION.BYBIT"]), vec![BybitProductType::Option], false)]
+    #[case::lowercase(Some(vec!["btcusdt-LINEAR.BYBIT"]), vec![], false)]
+    #[case::duplicate(Some(vec!["BTCUSDT-LINEAR.BYBIT", "BTCUSDT-LINEAR.BYBIT"]), vec![], false)]
+    fn test_execution_reconciliation_scope_validation(
+        #[case] ids: Option<Vec<&str>>,
+        #[case] product_types: Vec<BybitProductType>,
+        #[case] valid: bool,
+    ) {
+        let load_ids = ids.map(|ids| ids.into_iter().map(InstrumentId::from).collect());
+
+        let config = BybitExecutionClientConfig {
+            product_types,
+            load_ids,
+            ..Default::default()
+        };
+
+        let result = config.validate();
+
+        let expected = if valid {
+            Ok(())
+        } else if config.load_ids.as_ref().unwrap().len() > 1 {
+            Err(ConfigError::duplicate("load_ids", None))
+        } else {
+            let instrument_id = config.load_ids.as_ref().unwrap()[0];
+            Err(ConfigError::invalid_value(
+                "load_ids",
+                format!(
+                    "{instrument_id} is not an uppercase BYBIT instrument in a configured product type"
+                ),
+            ))
+        };
+
+        assert_eq!(result, expected);
+    }
 
     #[rstest]
     fn test_data_client_rejects_duplicate_types() {
@@ -452,16 +660,35 @@ mod tests {
     }
 
     #[rstest]
-    #[case::demo_fast(BybitEnvironment::Demo, true, true)]
-    #[case::demo_standard(BybitEnvironment::Demo, false, false)]
-    #[case::mainnet_fast(BybitEnvironment::Mainnet, true, false)]
-    #[case::testnet_fast(BybitEnvironment::Testnet, true, false)]
-    fn test_exec_config_fast_environment(
+    #[case::demo_fast(
+        BybitEnvironment::Demo,
+        vec![BybitProductType::Linear],
+        true,
+        Some("execution.fast is not supported in demo mode")
+    )]
+    #[case::demo_standard(BybitEnvironment::Demo, vec![BybitProductType::Linear], false, None)]
+    #[case::mainnet_fast(BybitEnvironment::Mainnet, vec![BybitProductType::Linear], true, None)]
+    #[case::testnet_fast(BybitEnvironment::Testnet, vec![BybitProductType::Linear], true, None)]
+    #[case::option_fast(
+        BybitEnvironment::Mainnet,
+        vec![BybitProductType::Linear, BybitProductType::Option],
+        true,
+        Some("execution.fast carries no fee inputs for the Option product type")
+    )]
+    #[case::option_standard(
+        BybitEnvironment::Mainnet,
+        vec![BybitProductType::Linear, BybitProductType::Option],
+        false,
+        None
+    )]
+    fn test_exec_config_fast_validation(
         #[case] environment: BybitEnvironment,
+        #[case] product_types: Vec<BybitProductType>,
         #[case] use_ws_execution_fast: bool,
-        #[case] expect_rejection: bool,
+        #[case] rejection: Option<&str>,
     ) {
         let config = BybitExecutionClientConfig {
+            product_types,
             environment,
             use_ws_execution_fast,
             ..Default::default()
@@ -469,17 +696,14 @@ mod tests {
 
         let result = config.validate();
 
-        if expect_rejection {
-            assert_eq!(
-                result,
-                Err(ConfigError::unsupported_value(
-                    "use_ws_execution_fast",
-                    "execution.fast is not supported in demo mode",
-                ))
-            );
-        } else {
-            assert_eq!(result, Ok(()));
-        }
+        let expected = rejection.map_or(Ok(()), |reason| {
+            Err(ConfigError::unsupported_value(
+                "use_ws_execution_fast",
+                reason,
+            ))
+        });
+
+        assert_eq!(result, expected);
     }
 
     #[rstest]
@@ -511,6 +735,74 @@ mod tests {
         ] {
             assert!(!formatted.contains(secret));
         }
+    }
+
+    #[rstest]
+    fn test_config_debug_shows_public_origin_and_redacts_secret_host() {
+        let data = BybitDataClientConfig {
+            api_key: Some("AbCdEfGh12345678".into()),
+            base_url_http: Some(
+                "https://user:http-secret@api.example.com:8443/http-path?token=http-query#http-frag"
+                    .to_string(),
+            ),
+            base_url_ws_public: Some(
+                "wss://AbCdEfGh12345678.example.com/ws-path?token=ws-query".to_string(),
+            ),
+            base_url_ws_private: Some("not a url".to_string()),
+            http_timeout_secs: 41,
+            ..Default::default()
+        };
+
+        let execution = BybitExecutionClientConfig {
+            base_url_ws_trade: Some(
+                "wss://trade.example.com/trade-path?token=trade-query".to_string(),
+            ),
+            recv_window_ms: 43,
+            ..Default::default()
+        };
+
+        let data_debug = format!("{data:?}");
+        let execution_debug = format!("{execution:?}");
+
+        assert!(data_debug.contains("base_url_http: Some(\"https://api.example.com:8443\")"));
+        assert!(data_debug.contains("base_url_ws_public: Some(\"<redacted>\")"));
+        assert!(data_debug.contains("base_url_ws_private: Some(\"<redacted>\")"));
+        assert!(data_debug.contains("http_timeout_secs: 41"));
+        assert!(execution_debug.contains("base_url_ws_trade: Some(\"wss://trade.example.com\")"));
+        assert!(execution_debug.contains("recv_window_ms: 43"));
+
+        for secret in [
+            "http-secret",
+            "http-path",
+            "http-query",
+            "http-frag",
+            "AbCdEfGh12345678",
+            "ws-path",
+            "ws-query",
+            "trade-path",
+            "trade-query",
+            "not a url",
+        ] {
+            assert!(!data_debug.contains(secret), "{secret} in {data_debug}");
+            assert!(
+                !execution_debug.contains(secret),
+                "{secret} in {execution_debug}"
+            );
+        }
+    }
+
+    #[rstest]
+    fn config_debug_redacts_a_host_containing_only_the_configured_key() {
+        let data = BybitDataClientConfig {
+            api_key: Some("secret99".into()),
+            base_url_ws_public: Some("wss://gateway-secret99.example.com/public".to_string()),
+            ..Default::default()
+        };
+
+        let data_debug = format!("{data:?}");
+
+        assert!(data_debug.contains("base_url_ws_public: Some(\"<redacted>\")"));
+        assert!(!data_debug.contains("secret99"), "{data_debug}");
     }
 
     #[rstest]

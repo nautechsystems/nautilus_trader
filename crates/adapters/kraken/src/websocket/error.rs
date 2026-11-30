@@ -17,7 +17,7 @@
 
 use thiserror::Error;
 
-#[derive(Debug, Clone, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum KrakenWsError {
     #[error("Connection error: {0}")]
     ConnectionError(String),

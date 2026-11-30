@@ -117,7 +117,7 @@ pub enum HeartbeatResponse {
 /// Handles HTTP transport, L2 HMAC-SHA256 auth signing, pagination, and raw
 /// API calls that closely match Polymarket endpoint specifications.
 /// Credential is always present: the CLOB API requires authentication.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketClobHttpClient {
     client: HttpClient,
     rate_limiter: Arc<PolymarketRateLimiter>,
@@ -696,7 +696,7 @@ impl PolymarketClobHttpClient {
 ///
 /// Unlike [`PolymarketClobHttpClient`], this client does not require credentials
 /// and is suitable for the data client which only needs public market data.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketClobPublicClient {
     client: HttpClient,
     base_url: String,
@@ -853,8 +853,8 @@ mod tests {
 
     fn build_book_from_response(resp: &ClobBookResponse) -> OrderBook {
         let instrument_id = InstrumentId::from("TEST.POLYMARKET");
-        let price_precision = 2u8;
-        let size_precision = 2u8;
+        let price_precision = 2_u8;
+        let size_precision = 2_u8;
         let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
 
         for (i, level) in resp.bids.iter().enumerate() {

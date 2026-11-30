@@ -56,7 +56,7 @@ use nautilus_trading::strategy::StrategyConfig;
 #[path = "contracts/active_future.rs"]
 mod active_future;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IbExecutionSpecProfile {
     Lifecycle,
     CancelModify,

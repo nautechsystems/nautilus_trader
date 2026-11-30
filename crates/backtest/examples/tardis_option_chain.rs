@@ -28,7 +28,7 @@
 #[cfg(feature = "mimalloc")]
 mod allocator;
 
-use std::{fmt::Debug, path::Path, str::FromStr};
+use std::{fmt::Debug, str::FromStr};
 
 use nautilus_backtest::{
     config::{BacktestDataConfig, BacktestRunConfig, BacktestVenueConfig},
@@ -65,7 +65,7 @@ const DELTA_TOLERANCE: f64 = 0.05;
 const TARGET_STRIKE: Option<&str> = None; // None selects the median strike
 const FEE_MODEL: &str = "capped"; // "capped" or "tiered"
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct OptionMetadata {
     instrument_id: InstrumentId,
     underlying: Ustr,
@@ -74,13 +74,13 @@ struct OptionMetadata {
     strike: Price,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum SelectionMode {
     Delta { target: f64, tolerance: f64 },
     Strike { strike: Price },
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct SelectedOption {
     instrument_id: InstrumentId,
     strike: Price,
@@ -331,7 +331,7 @@ fn load_option_metadata(
     venue: Venue,
     underlying: &str,
 ) -> anyhow::Result<Vec<OptionMetadata>> {
-    let catalog = ParquetDataCatalog::new(Path::new(catalog_path), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder().uri(catalog_path).build()?;
     let instruments = catalog.query_instruments(None)?;
 
     let options: Vec<OptionMetadata> = instruments
@@ -407,7 +407,7 @@ fn option_metadata(instrument: &InstrumentAny) -> Option<OptionMetadata> {
         InstrumentAny::OptionContract(option) => Some(OptionMetadata {
             instrument_id: option.id,
             underlying: option.underlying,
-            settlement_currency: option.currency.code,
+            settlement_currency: option.settlement_currency.code,
             expiration_ns: option.expiration_ns.as_u64(),
             strike: option.strike_price,
         }),

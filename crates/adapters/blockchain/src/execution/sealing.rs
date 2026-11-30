@@ -42,7 +42,7 @@ pub(crate) const MAX_SIGNED_TRANSACTION_BYTES: usize = 128 * 1024;
 pub(crate) const MAX_SEALED_TRANSACTION_BYTES: usize =
     ENVELOPE_HEADER_LEN + MAX_SIGNED_TRANSACTION_BYTES + TAG_LEN;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PayloadContext {
     pub deployment_id: String,
     pub chain_id: u32,
@@ -52,7 +52,7 @@ pub(crate) struct PayloadContext {
     pub transaction_hash: B256,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PayloadPolicy {
     pub chain_id: u32,
     pub signer: Address,

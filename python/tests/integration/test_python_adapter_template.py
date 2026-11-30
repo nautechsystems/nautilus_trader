@@ -33,6 +33,7 @@ from nautilus_trader.config import InstrumentProviderConfig
 from nautilus_trader.config import LiveNodeConfig
 from nautilus_trader.live import LiveNode
 from nautilus_trader.live import QuotesResponse
+from nautilus_trader.live.clients import ClientRuntime
 from nautilus_trader.live.clients import ExecutionClientFactory
 from nautilus_trader.model import AccountId
 from nautilus_trader.model import AccountType
@@ -160,6 +161,38 @@ def test_deterministic_template_runs_through_live_engines(launch) -> None:
     assert fill.liquidity_side == LiquiditySide.TAKER
     assert node.cache.order(strategy.order.client_order_id).status == OrderStatus.FILLED
     assert node.cache.quote(INSTRUMENT_ID).bid_price == Price.from_str("1.12345")
+
+
+def test_node_rejects_replacement_during_client_disposal(monkeypatch) -> None:
+    """
+    Keep process ownership while the wrapper drops its custom clients.
+    """
+    rejections = []
+    dispose = ClientRuntime.dispose
+
+    def dispose_and_try_replacement(runtime):
+        try:
+            LiveNode.build("REPLACEMENT")
+        except RuntimeError as e:
+            rejections.append(str(e))
+        finally:
+            dispose(runtime)
+
+    monkeypatch.setattr(ClientRuntime, "dispose", dispose_and_try_replacement)
+    node, _ = build_node()
+
+    del node
+
+    assert (
+        rejections
+        == [
+            "A LiveNode already exists or is being built in this process. "
+            "Drop it before building another LiveNode",
+        ]
+        * 2
+    )
+    replacement = LiveNode.build("REPLACEMENT")
+    replacement.dispose()
 
 
 @pytest.mark.parametrize(
@@ -346,7 +379,7 @@ def test_order_list_batch_fields_and_shutdown_cancellation(shutdown_cancel) -> N
     node = (
         LiveNode.builder("BATCH", TraderId("TEMPLATE-001"), Environment.SANDBOX)
         .with_delay_post_stop_secs(1 if shutdown_cancel else 0)
-        .with_timeout_connection(2)
+        .with_timeout_connection_secs(2)
         .with_timeout_disconnection_secs(1)
         .add_data_client(
             "TEMPLATE",
@@ -641,7 +674,7 @@ def test_execution_generated_event_reaches_core_and_strategy(kind, expected_stat
     node = (
         LiveNode.builder("EVENTS", TraderId("TEMPLATE-001"), Environment.SANDBOX)
         .with_delay_post_stop_secs(0)
-        .with_timeout_connection(2)
+        .with_timeout_connection_secs(2)
         .with_timeout_disconnection_secs(1)
         .add_data_client(
             "TEMPLATE",
@@ -1070,7 +1103,7 @@ def test_cancel_all_orders_preserves_filter_and_cancels_core_order(output) -> No
     node = (
         LiveNode.builder("CANCEL-ALL", TraderId("TEMPLATE-001"), Environment.SANDBOX)
         .with_delay_post_stop_secs(0)
-        .with_timeout_connection(2)
+        .with_timeout_connection_secs(2)
         .with_timeout_disconnection_secs(1)
         .add_data_client(
             "TEMPLATE",
@@ -1174,7 +1207,7 @@ def test_hosted_historical_callbacks_and_join(failed: bool) -> None:
     node = (
         LiveNode.builder("HISTORY", TraderId("TEMPLATE-001"), Environment.SANDBOX)
         .with_delay_post_stop_secs(0)
-        .with_timeout_connection(2)
+        .with_timeout_connection_secs(2)
         .with_timeout_disconnection_secs(1)
         .add_data_client(
             "TEMPLATE",

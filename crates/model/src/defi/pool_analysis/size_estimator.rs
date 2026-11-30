@@ -27,7 +27,7 @@ use crate::defi::tick_map::full_math::FullMath;
 ///
 /// Controls the behavior of the binary search algorithm including convergence
 /// criteria and adaptive bound expansion.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct EstimationConfig {
     /// Enable adaptive upper bound expansion during binary search (default: true).
     pub enable_adaptive_bounds: bool,
@@ -54,7 +54,7 @@ impl Default for EstimationConfig {
 ///
 /// Contains diagnostics about the binary search process including
 /// convergence information, iterations taken, bounds used, and final accuracy.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
@@ -109,7 +109,7 @@ impl SizeForImpactResult {
 /// Internal state from binary search algorithm.
 ///
 /// Captures all binary search tracking information without timing overhead.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct BinarySearchState {
     /// Final lower bound when search terminated.
     low: U256,
@@ -149,7 +149,7 @@ pub fn estimate_max_size_for_impact(
     }
 
     let sqrt_price = U256::from(profiler.state.price_sqrt_ratio_x96);
-    let q96 = U256::from(1u128) << 96;
+    let q96 = U256::from(1_u128) << 96;
     let liquidity_u256 = U256::from(liquidity);
     let impact_ratio = U256::from(impact_bps);
 
@@ -167,7 +167,7 @@ pub fn estimate_max_size_for_impact(
     // 2x safety factor, clamp to reasonable range
     let doubled = base * U256::from(2);
     let min_val = U256::from(1_000_000);
-    let max_val = U256::from(1_000_000_000_000_000_000_000_000_000_000u128);
+    let max_val = U256::from(1_000_000_000_000_000_000_000_000_000_000_u128);
 
     if doubled < min_val {
         min_val

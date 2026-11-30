@@ -501,9 +501,13 @@ def _check_recovery(root: Path) -> None:  # noqa: PLR0915
             patch(
                 "urllib.request.urlopen",
                 side_effect=urllib.error.HTTPError("", 404, "", {}, None),
-            ),
+            ) as urlopen,
         ):
             RECOVERY["_stage"](root)
+        request = urlopen.call_args.args[0]
+        checkout_version = json.loads((repo / "version.json").read_text())["message"]
+        assert request.full_url == "https://pypi.org/pypi/nautilus_trader/2.0.0rc8/json"
+        assert request.get_header("User-agent") == f"NautilusTrader/{checkout_version[1:]}"
         assert (root / "publish/dist" / name).read_bytes() == original.read_bytes()
         assert (
             root / "publish/dist" / (name + ".publish.attestation")

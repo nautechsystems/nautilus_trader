@@ -20,7 +20,7 @@ use std::error::Error;
 /// Errors returned by the HTTP client.
 ///
 /// Includes generic transport errors, timeouts, and proxy configuration errors.
-#[derive(thiserror::Error, Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum HttpClientError {
     #[error("HTTP error occurred: {0}")]
     Error(String),

@@ -13,8 +13,15 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::{collections::BTreeMap, num::NonZeroUsize, sync::atomic::Ordering, time::Duration};
+use std::{
+    collections::BTreeMap,
+    num::NonZeroUsize,
+    sync::{Arc, atomic::Ordering},
+    task::{Context, Wake, Waker},
+    time::Duration,
+};
 
+use futures_util::poll;
 use nautilus_common::{
     clients::DataClient,
     messages::{
@@ -182,7 +189,6 @@ async fn lifecycle_streams_selected_types_and_shares_demand_across_reconnect() {
 
         peer.revision.store(1, Ordering::SeqCst);
         peer.early.store(true, Ordering::SeqCst);
-        peer.actions.send(("close".into(), Value::Null)).unwrap();
         client.stop().unwrap();
         client.connect().await.unwrap();
 
@@ -236,7 +242,7 @@ async fn lifecycle_streams_selected_types_and_shares_demand_across_reconnect() {
 }
 
 #[tokio::test]
-async fn explicit_requests_refresh_context_and_preserve_correlation_filters_and_bounds() {
+async fn bounded_instrument_requests_preserve_correlation_filters_and_bounds() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let peer = Peer::new().await;
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
@@ -275,10 +281,6 @@ async fn explicit_requests_refresh_context_and_preserve_correlation_filters_and_
             );
 
             client.request_instrument(request).unwrap();
-            assert_eq!(
-                definition(&mut events).await.description.unwrap().as_str(),
-                format!("revision-{revision}")
-            );
 
             let DataEvent::Response(DataResponse::Instrument(response)) =
                 events.recv().await.unwrap()
@@ -319,8 +321,6 @@ async fn explicit_requests_refresh_context_and_preserve_correlation_filters_and_
             ))
             .unwrap();
 
-        assert_eq!(definition(&mut events).await.id, ids[1]);
-
         let DataEvent::Response(DataResponse::Instruments(response)) = events.recv().await.unwrap()
         else {
             panic!("expected correlated instruments");
@@ -335,7 +335,15 @@ async fn explicit_requests_refresh_context_and_preserve_correlation_filters_and_
             Some(UnixNanos::from(2_000_000_000_000_000_000))
         );
         assert_eq!(response.params, Some(params));
-        assert_eq!(response.data.len(), 2);
+        assert_eq!(
+            response
+                .data
+                .iter()
+                .map(InstrumentAny::id)
+                .collect::<Vec<_>>(),
+            ids,
+        );
+        assert!(events.try_recv().is_err());
         assert_eq!(peer.requests.load(Ordering::SeqCst), 9);
     })
     .await
@@ -382,9 +390,127 @@ async fn failed_bootstrap_canceled_connect_and_idle_closed_consumer_release_sess
 }
 
 #[tokio::test]
+async fn connect_fails_if_session_stops_after_startup_confirmation() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let mut peer = Peer::new().await;
+        peer.confirm.store(false, Ordering::SeqCst);
+        let ids = ids();
+        let id = ids[0];
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut client = KalshiDataClient::new(
+            *KALSHI_CLIENT_ID,
+            peer.config.clone(),
+            vec![id],
+            sender.into(),
+        )
+        .unwrap();
+        client.subscribe_quotes(quotes(id)).unwrap();
+
+        let result = {
+            let connect = client.connect();
+            tokio::pin!(connect);
+            let mut commands = tokio::select! {
+                commands = async { [peer.command().await, peer.command().await] } => commands,
+                result = &mut connect => panic!("connect completed before subscription acknowledgments: {result:?}"),
+            };
+            peer.response_gate.forget_permits(usize::MAX);
+            let wake = Arc::new(ConnectWake::default());
+            let waker = Waker::from(Arc::clone(&wake));
+            assert!(connect.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+
+            if commands[0]["params"]["channels"][0] == "ticker" {
+                commands.swap(0, 1);
+            }
+
+            for (command, channel, sid) in [
+                (&commands[0], "market_lifecycle_v2", 1),
+                (&commands[1], "ticker", 2),
+            ] {
+                assert_eq!(command["params"]["channels"][0], channel);
+                let acknowledgment = serde_json::json!({
+                    "type": "subscribed",
+                    "id": command["id"],
+                    "msg": {"channel": channel, "sid": sid},
+                });
+                peer.actions.send(("raw".into(), acknowledgment)).unwrap();
+            }
+
+            // Advance past transport readiness while the session's REST refresh is held
+            wake.0.notified().await;
+            peer.wait_requests(4).await;
+            assert!(poll!(&mut connect).is_pending());
+
+            let frames: Value =
+                serde_json::from_str(include_str!("../../test_data/lifecycle.json")).unwrap();
+            let mut malformed = frames["frames"][2].clone();
+            malformed["type"] = "market_lifecycle_v2".into();
+            malformed["sid"] = 1.into();
+            malformed["seq"] = 1.into();
+            malformed["msg"]["close_ts"] = "invalid".into();
+            peer.actions.send(("raw".into(), malformed)).unwrap();
+            peer.response_gate.add_permits(3);
+
+            // Keep connect suspended until the session closes the socket
+            assert_eq!(peer.commands.recv().await.unwrap()["cmd"], "closed");
+            assert_eq!(peer.requests.load(Ordering::SeqCst), 6);
+            connect.await
+        };
+
+        let error = result.expect_err("connect succeeded after the session closed");
+        assert_eq!(
+            error.to_string(),
+            "Kalshi data client lost readiness during connect"
+        );
+        assert!(client.is_disconnected());
+
+        while events.try_recv().is_ok() {}
+
+        let request_id = UUID4::new();
+
+        let request = RequestInstrument::new(
+            ids[1], None, None, None, request_id, UnixNanos::from(1), None,
+        );
+
+        peer.response_gate.add_permits(3);
+        client.request_instrument(request).unwrap();
+
+        let DataEvent::Response(DataResponse::Instrument(response)) = events.recv().await.unwrap()
+        else {
+            panic!("expected instrument response after failed connect");
+        };
+
+        assert_eq!(response.correlation_id, request_id);
+        assert_eq!(response.data.id(), ids[1]);
+
+        peer.confirm.store(true, Ordering::SeqCst);
+        peer.response_gate.add_permits(6);
+        client.connect().await.unwrap();
+        assert!(client.is_connected());
+        let command = std::iter::from_fn(|| peer.commands.try_recv().ok())
+            .find(|command| command["params"]["channels"][0] == "ticker")
+            .expect("quote subscription was not replayed");
+        assert_eq!(command["params"]["market_tickers"][0], id.symbol.as_str());
+        client.disconnect().await.unwrap();
+        assert!(client.is_disconnected());
+    })
+    .await
+    .unwrap();
+}
+
+#[derive(Default)]
+struct ConnectWake(tokio::sync::Notify);
+
+impl Wake for ConnectWake {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
+#[tokio::test]
 async fn blocked_command_is_canceled_without_emitting_a_response() {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let peer = Peer::new().await;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut peer = Peer::new().await;
+        peer.config.http_timeout_secs = 10;
         peer.revision.store(100, Ordering::SeqCst);
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let id = ids()[0];
@@ -404,7 +530,7 @@ async fn blocked_command_is_canceled_without_emitting_a_response() {
         }
 
         client.stop().unwrap();
-        tokio::time::timeout(Duration::from_secs(1), client.disconnect())
+        tokio::time::timeout(Duration::from_secs(5), client.disconnect())
             .await
             .unwrap()
             .unwrap();
@@ -638,12 +764,79 @@ async fn bulk_instrument_requests_respect_configured_and_explicit_selection(
 }
 
 #[rstest::rstest]
+#[tokio::test]
+async fn bounded_instrument_requests_reply_without_live_publication(
+    #[values(false, true)] bulk: bool,
+) {
+    let peer = Peer::new().await;
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let instrument_id = ids()[0];
+    let client = KalshiDataClient::new(
+        *KALSHI_CLIENT_ID,
+        peer.config.clone(),
+        vec![instrument_id],
+        sender.into(),
+    )
+    .unwrap();
+    let request_id = UUID4::new();
+    let start = Some(UnixNanos::default().to_datetime_utc());
+
+    if bulk {
+        client
+            .request_instruments(RequestInstruments::new(
+                start,
+                None,
+                None,
+                Some(*KALSHI_VENUE),
+                request_id,
+                UnixNanos::from(1),
+                None,
+            ))
+            .unwrap();
+    } else {
+        client
+            .request_instrument(RequestInstrument::new(
+                instrument_id,
+                start,
+                None,
+                None,
+                request_id,
+                UnixNanos::from(1),
+                None,
+            ))
+            .unwrap();
+    }
+
+    let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (correlation_id, instruments) = match event {
+        DataEvent::Response(DataResponse::Instruments(response)) if bulk => (
+            response.correlation_id,
+            response.data.iter().map(InstrumentAny::id).collect(),
+        ),
+        DataEvent::Response(DataResponse::Instrument(response)) if !bulk => {
+            (response.correlation_id, vec![response.data.id()])
+        }
+        event => panic!("expected correlated instrument response, received {event:?}"),
+    };
+
+    assert_eq!(correlation_id, request_id);
+    assert_eq!(instruments, [instrument_id]);
+}
+
+#[rstest::rstest]
 #[case(false)]
 #[case(true)]
 #[tokio::test]
 async fn venue_routed_requests_survive_connect_and_use_configured_source(#[case] bulk: bool) {
-    tokio::time::timeout(Duration::from_secs(8), async {
-        let peer = Peer::new().await;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut peer = Peer::new().await;
+        // The held request must outlive quota-limited lifecycle recovery
+        peer.config.http_timeout_secs = 10;
+        peer.config.ws_timeout_secs = 5;
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let selected = ids();
         let configured_id = "KALSHI-ALT".into();
@@ -683,9 +876,7 @@ async fn venue_routed_requests_survive_connect_and_use_configured_source(#[case]
                 .unwrap();
         }
 
-        while peer.requests.load(Ordering::SeqCst) == 0 {
-            tokio::task::yield_now().await;
-        }
+        peer.wait_requests(1).await;
 
         peer.revision.store(0, Ordering::SeqCst);
         client.connect().await.unwrap();
@@ -842,6 +1033,8 @@ async fn book_stream_recovers_gaps_without_false_multi_market_or_control_gaps() 
             }
         }
 
+        client.subscribe_quotes(quotes(ids[0])).unwrap();
+        assert_eq!(peer.command().await["params"]["channels"][0], "ticker");
         let stale = fixture_books()["steps"][0].clone();
         peer.actions
             .send((
@@ -854,7 +1047,13 @@ async fn book_stream_recovers_gaps_without_false_multi_market_or_control_gaps() 
                 }),
             ))
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        peer.emit("ticker", ids[0], false);
+
+        let DataEvent::Data(Data::Quote(tick)) = events.recv().await.unwrap() else {
+            panic!("expected quote after the ignored stale frame");
+        };
+
+        assert_eq!(tick.instrument_id, ids[0]);
         assert!(events.try_recv().is_err());
         assert!(peer.commands.try_recv().is_err());
 
@@ -1318,8 +1517,8 @@ async fn missed_lifecycle_settlement_recovers_from_rest(#[case] reconnect: bool)
         market["settlement_value_dollars"] = "0.67".into();
         market["settlement_ts"] = "2026-10-17T03:45:01.987654Z".into();
         *peer.market.lock().unwrap() = Some(market);
+
         if reconnect {
-            peer.actions.send(("close".into(), Value::Null)).unwrap();
             client.stop().unwrap();
             client.connect().await.unwrap();
             assert_eq!(
@@ -1357,108 +1556,6 @@ async fn missed_lifecycle_settlement_recovers_from_rest(#[case] reconnect: bool)
         assert_eq!(close.ts_event.as_u64(), 1_792_208_701_987_654_000);
         assert!(events.try_recv().is_err());
         client.disconnect().await.unwrap();
-    })
-    .await
-    .unwrap();
-}
-
-#[rstest::rstest]
-#[case::late_final(true, false)]
-#[case::bounded_non_final(false, false)]
-#[case::cancel(false, true)]
-#[tokio::test]
-async fn settlement_notification_rechecks_rest_until_final_or_bounded_stop(
-    #[case] finalize: bool,
-    #[case] cancel: bool,
-) {
-    tokio::time::timeout(Duration::from_secs(12), async {
-        let peer = Peer::new().await;
-        let values: Value =
-            serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
-        let mut market = values["definitions"]["live"]["market"].clone();
-        market["status"] = "determined".into();
-        market["updated_time"] = "2026-10-17T03:30:00Z".into();
-        *peer.market.lock().unwrap() = Some(market.clone());
-        let id = ids()[0];
-        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
-        let mut client = KalshiDataClient::new(
-            *KALSHI_CLIENT_ID,
-            peer.config.clone(),
-            vec![id],
-            sender.into(),
-        )
-        .unwrap();
-        client
-            .subscribe_instrument_close(SubscribeInstrumentClose::new(
-                id,
-                Some(*KALSHI_CLIENT_ID),
-                None,
-                UUID4::new(),
-                UnixNanos::from(1),
-                None,
-                None,
-            ))
-            .unwrap();
-
-        if cancel {
-            client.subscribe_quotes(quotes(id)).unwrap();
-        }
-
-        client.connect().await.unwrap();
-        let baseline = peer.requests.load(Ordering::SeqCst);
-        assert_eq!(definition(&mut events).await.id, id);
-        assert!(events.try_recv().is_err());
-        let frames: Value =
-            serde_json::from_str(include_str!("../../test_data/lifecycle.json")).unwrap();
-        let mut frame = frames["frames"][2].clone();
-        frame["type"] = "market_lifecycle_v2".into();
-        frame["sid"] = 1.into();
-        frame["seq"] = 1.into();
-        frame["msg"]["market_ticker"] = id.symbol.as_str().into();
-        frame["msg"]["event_type"] = "settled".into();
-        peer.actions.send(("raw".into(), frame)).unwrap();
-        while peer.request_paths.lock().unwrap().len() < baseline + 3 {
-            tokio::task::yield_now().await;
-        }
-
-        if cancel {
-            peer.emit("ticker", id, false);
-            assert!(matches!(
-                events.recv().await.unwrap(),
-                DataEvent::Data(Data::Quote(_))
-            ));
-            client.disconnect().await.unwrap();
-            assert_eq!(peer.requests.load(Ordering::SeqCst), baseline + 3);
-        } else if finalize {
-            market["status"] = "finalized".into();
-            market["updated_time"] = "2026-10-17T03:45:02.123456Z".into();
-            market["settlement_value_dollars"] = "0.67".into();
-            market["settlement_ts"] = "2026-10-17T03:45:01.987654Z".into();
-            *peer.market.lock().unwrap() = Some(market);
-            let final_definition = definition(&mut events).await;
-
-            let DataEvent::Data(Data::InstrumentClose(close)) = events.recv().await.unwrap() else {
-                panic!("expected final close")
-            };
-
-            assert_eq!(
-                final_definition.info.as_ref().unwrap()["market"]["status"],
-                "finalized"
-            );
-            assert_eq!(close.instrument_id, id);
-            assert_eq!(close.close_price.as_decimal(), "0.67".parse().unwrap());
-            assert_eq!(close.ts_event.as_u64(), 1_792_208_701_987_654_000);
-            assert_eq!(close.close_type, InstrumentCloseType::ContractExpired);
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            assert_eq!(peer.requests.load(Ordering::SeqCst), baseline + 6);
-            assert!(events.try_recv().is_err());
-            client.disconnect().await.unwrap();
-        } else {
-            tokio::time::sleep(Duration::from_secs(8)).await;
-            assert_eq!(peer.requests.load(Ordering::SeqCst), baseline + 15);
-            assert!(events.try_recv().is_err());
-            client.disconnect().await.unwrap();
-        }
     })
     .await
     .unwrap();

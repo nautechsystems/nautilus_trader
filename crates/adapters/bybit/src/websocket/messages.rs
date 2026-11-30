@@ -35,13 +35,14 @@ use crate::{
         parse::{
             deserialize_decimal_or_zero, deserialize_i32_or_string, deserialize_i64_or_string,
             deserialize_optional_decimal_or_zero, deserialize_optional_decimal_str,
+            deserialize_optional_market_unit,
         },
     },
     websocket::enums::BybitWsOperation,
 };
 
 /// Bybit WebSocket subscription message.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BybitSubscription {
     pub op: BybitWsOperation,
     pub args: Vec<String>,
@@ -77,7 +78,7 @@ impl Zeroize for BybitAuthRequest {
 ///
 /// Represents the raw protocol layer before the handler converts data
 /// variants into the public [`BybitWsMessage`] API.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum BybitWsFrame {
     /// Authentication acknowledgement.
     Auth(BybitWsAuthResponse),
@@ -116,7 +117,7 @@ pub enum BybitWsFrame {
 }
 
 /// High-level message emitted by the Bybit WebSocket client.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum BybitWsMessage {
     /// Authentication acknowledgement.
     Auth(BybitWsAuthResponse),
@@ -153,7 +154,7 @@ pub enum BybitWsMessage {
 }
 
 /// Represents an error event surfaced by the WebSocket client.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitWebSocketError {
     /// Error/return code reported by Bybit.
@@ -227,7 +228,7 @@ impl BybitWebSocketError {
 }
 
 /// Generic WebSocket request for Bybit trading commands.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitWsRequest<T> {
     /// Request ID for correlation (will be echoed back in response).
@@ -242,7 +243,7 @@ pub struct BybitWsRequest<T> {
 }
 
 /// Header for WebSocket trade requests.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "SCREAMING-KEBAB-CASE")]
 pub struct BybitWsHeader {
     /// Timestamp in milliseconds.
@@ -271,7 +272,7 @@ impl BybitWsHeader {
 }
 
 /// Parameters for placing an order via WebSocket.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitWsPlaceOrderParams {
     pub category: BybitProductType,
@@ -336,7 +337,7 @@ pub struct BybitWsPlaceOrderParams {
 }
 
 /// Parameters for amending an order via WebSocket.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitWsAmendOrderParams {
     pub category: BybitProductType,
@@ -364,7 +365,7 @@ pub struct BybitWsAmendOrderParams {
 }
 
 /// Item in a batch amend request (without category field).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitWsBatchAmendItem {
     pub symbol: Ustr,
@@ -391,14 +392,14 @@ pub struct BybitWsBatchAmendItem {
 }
 
 /// Arguments for batch amend order operation via WebSocket.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BybitWsBatchAmendOrderArgs {
     pub category: BybitProductType,
     pub request: Vec<BybitWsBatchAmendItem>,
 }
 
 /// Parameters for canceling an order via WebSocket.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitWsCancelOrderParams {
     pub category: BybitProductType,
@@ -410,7 +411,7 @@ pub struct BybitWsCancelOrderParams {
 }
 
 /// Item in a batch cancel request (without category field).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitWsBatchCancelItem {
     pub symbol: Ustr,
@@ -421,14 +422,14 @@ pub struct BybitWsBatchCancelItem {
 }
 
 /// Arguments for batch cancel order operation via WebSocket.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BybitWsBatchCancelOrderArgs {
     pub category: BybitProductType,
     pub request: Vec<BybitWsBatchCancelItem>,
 }
 
 /// Item in a batch place request (same as BybitWsPlaceOrderParams but without category).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitWsBatchPlaceItem {
     pub symbol: Ustr,
@@ -492,7 +493,7 @@ pub struct BybitWsBatchPlaceItem {
 }
 
 /// Arguments for batch place order operation via WebSocket.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BybitWsBatchPlaceOrderArgs {
     pub category: BybitProductType,
     pub request: Vec<BybitWsBatchPlaceItem>,
@@ -568,7 +569,7 @@ impl BybitWsOrderResponse {
             .as_ref()
             .and_then(|ext| ext.get("list"))
             .and_then(|list| list.as_array())
-            .map(|arr| {
+            .map_or_default(|arr| {
                 arr.iter()
                     .filter_map(|item| {
                         let code = item.get("code")?.as_i64()?;
@@ -577,7 +578,6 @@ impl BybitWsOrderResponse {
                     })
                     .collect()
             })
-            .unwrap_or_default()
     }
 }
 
@@ -595,11 +595,12 @@ pub struct BybitBatchOrderError {
 #[serde(rename_all = "camelCase")]
 pub struct BybitWsAuthResponse {
     pub op: BybitWsOperation,
-    #[serde(default)]
+    // The private stream sends snake_case names, the trade stream camelCase
+    #[serde(default, alias = "conn_id")]
     pub conn_id: Option<String>,
     #[serde(default)]
     pub ret_code: Option<i64>,
-    #[serde(default)]
+    #[serde(default, alias = "ret_msg")]
     pub ret_msg: Option<String>,
     #[serde(default)]
     pub success: Option<bool>,
@@ -853,6 +854,12 @@ pub struct BybitWsAccountOrder {
     pub cancel_type: BybitCancelType,
     pub price: String,
     pub qty: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_market_unit",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub market_unit: Option<BybitMarketUnit>,
     pub order_iv: String,
     pub time_in_force: BybitTimeInForce,
     pub order_status: BybitOrderStatus,

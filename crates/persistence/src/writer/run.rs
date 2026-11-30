@@ -35,7 +35,7 @@ impl FeatherSessionSource {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RunStatus {
     InProgress,
     Completed,

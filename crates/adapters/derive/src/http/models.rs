@@ -60,7 +60,7 @@ use crate::common::{
 /// Outbound JSON-RPC request frame. Used as-is by the WebSocket transport; the
 /// REST transport addresses the method by URL path and sends only `params` on
 /// the wire, but keeps the same `id` for telemetry.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct JsonRpcRequest<P> {
     /// JSON-RPC version tag; constant `"2.0"`.
     pub jsonrpc: &'static str,
@@ -87,7 +87,7 @@ impl<P> JsonRpcRequest<P> {
 
 /// Inbound JSON-RPC response frame. Exactly one of `result` or `error` is set
 /// by the venue.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(bound(deserialize = "R: Deserialize<'de>"))]
 pub struct JsonRpcResponse<R> {
     /// Correlator echoing the request `id`. The Derive REST API may omit this
@@ -129,7 +129,7 @@ where
 }
 
 /// JSON-RPC error object as returned by Derive on failed requests.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JsonRpcError {
     /// Numeric error code defined by the venue.
     pub code: i64,
@@ -153,7 +153,7 @@ pub struct DeriveOptionPublicDetails {
     /// Final settlement price, populated after expiry.
     #[serde(default, deserialize_with = "deserialize_optional_decimal")]
     pub settlement_price: Option<Decimal>,
-    /// Strike price in quote currency.
+    /// Strike price in the underlying index currency.
     #[serde(deserialize_with = "deserialize_decimal")]
     pub strike: Decimal,
 }
@@ -494,7 +494,7 @@ pub struct DeriveTicker {
 
 /// Order record returned by `private/order`, `private/get_open_orders`,
 /// `private/get_order_history`, and the `{subaccount_id}.orders` WS channel.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeriveOrder {
     /// Order amount in base units.
     #[serde(deserialize_with = "deserialize_decimal_token")]
@@ -937,7 +937,7 @@ pub struct DeriveSubaccount {
 }
 
 /// Pending vault-deposit reservation returned with a subaccount.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeriveVaultDepositHold {
     /// Reserved amount in native asset units.
     #[serde(
@@ -1081,7 +1081,7 @@ pub struct DerivePaginationInfo {
     pub num_pages: i64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub(crate) struct DeriveInstrumentsResult {
     pub(crate) instruments: Vec<DeriveInstrument>,
     pub(crate) pagination: DerivePaginationInfo,

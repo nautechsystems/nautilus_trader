@@ -24,6 +24,9 @@ use crate::{
     types::{AccountBalance, Currency, MarginBalance, balance::WalletAccountBalances},
 };
 
+/// The `AccountState.info` key which marks a complete balance snapshot.
+pub const BALANCES_SNAPSHOT_COMPLETE_INFO_KEY: &str = "balances_snapshot_complete";
+
 /// Represents an event which includes information on the state of the account.
 ///
 /// The optional `info` bag carries venue-specific account data that does not map
@@ -31,7 +34,7 @@ use crate::{
 /// available balance, or an account summary, so consumers can read the venue
 /// context that accompanied a given snapshot.
 #[repr(C)]
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)

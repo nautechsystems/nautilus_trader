@@ -44,10 +44,11 @@ use nautilus_model::{
     enums::{OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
     events::{
         OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
-        OrderEmulated, OrderEventAny, OrderExpired, OrderFillVoided, OrderFilled, OrderInitialized,
-        OrderModifyDenied, OrderModifyRejected, OrderPendingCancel, OrderPendingUpdate,
-        OrderRejected, OrderReleased, OrderSubmitted, OrderTriggered, OrderUpdated,
-        PositionChanged, PositionClosed, PositionEvent, PositionOpened,
+        OrderDeniedCode, OrderDeniedReason, OrderEmulated, OrderEventAny, OrderExpired,
+        OrderFillVoided, OrderFilled, OrderInitialized, OrderModifyDenied, OrderModifyRejected,
+        OrderPendingCancel, OrderPendingUpdate, OrderRejected, OrderReleased, OrderSubmitted,
+        OrderTriggered, OrderUpdated, PositionChanged, PositionClosed, PositionEvent,
+        PositionOpened,
     },
     identifiers::{
         AccountId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, PositionId, StrategyId,
@@ -242,7 +243,8 @@ pub trait Strategy: DataActor {
         };
 
         if should_deny {
-            self.deny_order_list(&orders, Ustr::from("MARKET_EXIT_IN_PROGRESS"));
+            let code = OrderDeniedCode::from(&OrderDeniedReason::MarketExitInProgress);
+            self.deny_order_list(&orders, Ustr::from(code.as_ref()));
             return Ok(());
         }
 
@@ -1112,12 +1114,12 @@ pub trait Strategy: DataActor {
             && local_count == 0
             && algo_count == 0
         {
-            let side_str = order_side.map(|s| format!(" {s}")).unwrap_or_default();
+            let side_str = order_side.map_or_default(|s| format!(" {s}"));
             log::info!("No {instrument_id} open, emulated, or inflight{side_str} orders to cancel");
             return Ok(());
         }
 
-        let side_str = order_side.map(|s| format!(" {s}")).unwrap_or_default();
+        let side_str = order_side.map_or_default(|s| format!(" {s}"));
 
         if open_count > 0 {
             log::info!(
@@ -1161,8 +1163,13 @@ pub trait Strategy: DataActor {
     ///
     /// # Errors
     ///
-    /// Returns an error if the strategy is not registered, a required instrument is not cached,
-    /// or position closing fails.
+    /// Returns an error if:
+    /// - The strategy is not registered.
+    /// - A required instrument is not cached.
+    /// - The closing quantity cannot be aligned to the instrument size increment.
+    /// - Market order validation fails for a position that requires a close order.
+    ///   [`TimeInForce::Gtd`] fails before any close order is submitted.
+    /// - A closing order cannot be submitted.
     #[expect(clippy::too_many_arguments)]
     fn close_position(
         &mut self,
@@ -1193,7 +1200,7 @@ pub trait Strategy: DataActor {
             return Ok(());
         };
 
-        let order = core.order_factory().market(
+        let order = core.order_factory().try_market(
             position.instrument_id,
             closing_side,
             quantity,
@@ -1204,7 +1211,7 @@ pub trait Strategy: DataActor {
             None,
             tags,
             None,
-        );
+        )?;
 
         self.submit_order(order, Some(position.id), client_id, params)
     }
@@ -1216,8 +1223,13 @@ pub trait Strategy: DataActor {
     ///
     /// # Errors
     ///
-    /// Returns an error if the strategy is not registered, a required instrument is not cached,
-    /// or position closing fails.
+    /// Returns an error if:
+    /// - The strategy is not registered.
+    /// - A required instrument is not cached.
+    /// - The closing quantity cannot be aligned to the instrument size increment.
+    /// - Market order validation fails for a position that requires a close order.
+    ///   [`TimeInForce::Gtd`] fails before any close order is submitted.
+    /// - A closing order cannot be submitted.
     #[expect(clippy::too_many_arguments)]
     fn close_all_positions(
         &mut self,
@@ -1245,7 +1257,7 @@ pub trait Strategy: DataActor {
             position_side,
         );
 
-        let side_str = position_side.map(|s| format!(" {s}")).unwrap_or_default();
+        let side_str = position_side.map_or_default(|s| format!(" {s}"));
 
         if positions_open.is_empty() {
             log::info!("No {instrument_id} open{side_str} positions to close");
@@ -1280,7 +1292,7 @@ pub trait Strategy: DataActor {
                 continue;
             };
 
-            let order = core.order_factory().market(
+            let order = core.order_factory().try_market(
                 pos_instrument_id,
                 closing_side,
                 quantity,
@@ -1291,7 +1303,7 @@ pub trait Strategy: DataActor {
                 None,
                 tags.clone(),
                 None,
-            );
+            )?;
 
             self.submit_order(order, Some(pos_id), client_id, params.clone())?;
         }
@@ -1504,6 +1516,7 @@ pub trait Strategy: DataActor {
                 }
                 OrderManagerAction::ModifyLocalQuantity { order, quantity } => {
                     let client_order_id = order.client_order_id();
+
                     if let Err(e) =
                         self.modify_order(client_order_id, Some(quantity), None, None, None, None)
                     {
@@ -2441,7 +2454,8 @@ where
     }
 
     if should_deny_for_market_exit {
-        strategy.deny_order(order, Ustr::from("MARKET_EXIT_IN_PROGRESS"));
+        let code = OrderDeniedCode::from(&OrderDeniedReason::MarketExitInProgress);
+        strategy.deny_order(order, Ustr::from(code.as_ref()));
         return Ok(());
     }
 
@@ -8439,7 +8453,11 @@ mod tests {
         let OrderEventAny::Denied(denied) = &event_messages[1] else {
             panic!("expected OrderDenied event");
         };
-        assert_eq!(denied.reason, Ustr::from("MARKET_EXIT_IN_PROGRESS"));
+
+        assert_eq!(
+            denied.reason,
+            Ustr::from(&OrderDeniedReason::MarketExitInProgress.to_string())
+        );
     }
 
     #[rstest]
@@ -8448,6 +8466,7 @@ mod tests {
         register_strategy(&mut strategy);
         start_strategy(&mut strategy);
         strategy.core.is_exiting = true;
+        let reason = Ustr::from(&OrderDeniedReason::MarketExitInProgress.to_string());
 
         let orders = vec![
             make_initialized_market_order("O-20250208-LIST-DENY-001"),
@@ -8473,14 +8492,14 @@ mod tests {
                         timeline.borrow_mut().push("init2");
                     }
                     OrderEventAny::Denied(e) if e.client_order_id == client_order_id1 => {
-                        assert_eq!(e.reason, Ustr::from("MARKET_EXIT_IN_PROGRESS"));
+                        assert_eq!(e.reason, reason);
                         let cache = cache_rc.borrow();
                         let cached_order = cache.order(&client_order_id1).unwrap();
                         assert_eq!(cached_order.status(), OrderStatus::Denied);
                         timeline.borrow_mut().push("denied1");
                     }
                     OrderEventAny::Denied(e) if e.client_order_id == client_order_id2 => {
-                        assert_eq!(e.reason, Ustr::from("MARKET_EXIT_IN_PROGRESS"));
+                        assert_eq!(e.reason, reason);
                         let cache = cache_rc.borrow();
                         let cached_order = cache.order(&client_order_id2).unwrap();
                         assert_eq!(cached_order.status(), OrderStatus::Denied);
@@ -8528,8 +8547,7 @@ mod tests {
         assert!(matches!(
             &event_messages[1],
             OrderEventAny::Denied(e)
-                if e.client_order_id == client_order_id1
-                    && e.reason == Ustr::from("MARKET_EXIT_IN_PROGRESS")
+                if e.client_order_id == client_order_id1 && e.reason == reason
         ));
         assert_eq!(
             event_messages[2],
@@ -8538,8 +8556,7 @@ mod tests {
         assert!(matches!(
             &event_messages[3],
             OrderEventAny::Denied(e)
-                if e.client_order_id == client_order_id2
-                    && e.reason == Ustr::from("MARKET_EXIT_IN_PROGRESS")
+                if e.client_order_id == client_order_id2 && e.reason == reason
         ));
         assert_eq!(
             timeline.borrow().as_slice(),

@@ -29,16 +29,16 @@ use crate::{
 
 /// A market data stream type accepted in `subscribe_data_type`.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Serialize,
-    Deserialize,
     strum::AsRefStr,
     strum::EnumString,
+    Serialize,
+    Deserialize,
 )]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
@@ -68,7 +68,7 @@ impl DataType {
 }
 
 /// A data type, plus its period for OHLCV.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Channel {
     pub data_type: DataType,
     /// Required for and only valid with [`DataType::Ohlcv`], for example `1MIN`.
@@ -96,7 +96,7 @@ impl Channel {
 }
 
 /// One symbol on one channel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Subscription {
     pub channel: Channel,
     /// Full CoinAPI `symbol_id`, matched exactly.
@@ -123,7 +123,7 @@ impl Subscription {
 }
 
 /// A change to the session scope, applied in order with others that share one `hello`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScopeChange {
     Subscribe(Subscription),
     Unsubscribe(Subscription),
@@ -186,7 +186,7 @@ impl Hello {
 /// An L2 book message from `book`, `book5`, `book20`, or `book50`.
 ///
 /// Only `book` carries `is_snapshot`; the fixed-depth types always list their top levels.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Book {
     #[serde(rename = "type")]
     pub data_type: DataType,
@@ -200,7 +200,7 @@ pub struct Book {
 }
 
 /// An order-by-order book snapshot or update.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct BookL3 {
     pub symbol_id: Ustr,
     pub sequence: u64,
@@ -212,7 +212,7 @@ pub struct BookL3 {
 }
 
 /// An order entry; a missing identifier marks an aggregated L2 fallback entry.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct BookL3Entry {
     pub id: Option<String>,
     #[serde(deserialize_with = "decimal::deserialize_json")]
@@ -224,7 +224,7 @@ pub struct BookL3Entry {
 }
 
 /// How an L3 update changes an order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BookUpdateType {
     Add,
@@ -237,7 +237,7 @@ pub enum BookUpdateType {
 }
 
 /// A best bid and ask update; zero sizes mean the size is unknown.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Quote {
     pub symbol_id: Ustr,
     pub sequence: u64,
@@ -254,7 +254,7 @@ pub struct Quote {
 }
 
 /// An executed trade.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Trade {
     pub symbol_id: Ustr,
     pub sequence: u64,
@@ -269,7 +269,7 @@ pub struct Trade {
 }
 
 /// An OHLCV period update, sent on close or while the period is still open.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Ohlcv {
     pub symbol_id: Ustr,
     pub sequence: u64,
@@ -292,20 +292,20 @@ pub struct Ohlcv {
 }
 
 /// A server notice that the connection closes before `before_time`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Reconnect {
     pub within_seconds: u64,
     pub before_time: Timestamp,
 }
 
 /// A terminal venue error; the server closes the connection after sending it.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct VenueError {
     pub message: String,
 }
 
 /// Messages emitted by [`CoinApiWebSocketClient`](super::client::CoinApiWebSocketClient).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoinApiWsMessage {
     Book(Book),
     BookL3(BookL3),
@@ -343,7 +343,7 @@ impl CoinApiWsMessage {
 }
 
 /// One decoded inbound text frame.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Frame {
     Data(CoinApiWsMessage),
     Heartbeat,

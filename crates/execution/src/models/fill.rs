@@ -241,7 +241,7 @@ fn default_std_rng() -> StdRng {
         // host RNG. Production paths under simulation always run inside a
         // runtime, so they continue to consume seeded bytes.
         if madsim::runtime::Handle::try_current().is_ok() {
-            let mut seed = [0u8; 32];
+            let mut seed = [0_u8; 32];
             madsim::rand::thread_rng().fill_bytes(&mut seed);
             return StdRng::from_seed(seed);
         }
@@ -278,7 +278,7 @@ pub(crate) fn is_price_tradable(instrument: &InstrumentAny, price: Price) -> boo
 }
 
 /// Fill model that uses fill and slippage probabilities with standard matching-engine liquidity.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.execution", unsendable, from_py_object)
@@ -345,7 +345,7 @@ impl FillModel for DefaultFillModel {
 }
 
 /// Fill model that executes all orders at the best available price with unlimited liquidity.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.execution", unsendable, from_py_object)
@@ -450,7 +450,7 @@ impl FillModel for BestPriceFillModel {
 }
 
 /// Fill model that forces exactly one tick of slippage for all orders.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.execution", unsendable, from_py_object)
@@ -531,7 +531,7 @@ impl FillModel for OneTickSlippageFillModel {
 }
 
 /// Fill model with 50/50 chance of best price fill or one tick slippage.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.execution", unsendable, from_py_object)
@@ -618,7 +618,7 @@ impl FillModel for ProbabilisticFillModel {
 }
 
 /// Fill model with two tiers: first 10 contracts at best price, remainder one tick worse.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.execution", unsendable, from_py_object)
@@ -715,7 +715,7 @@ impl FillModel for TwoTierFillModel {
 }
 
 /// Fill model with three tiers: 50 at best, 30 at +1 tick, 20 at +2 ticks.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.execution", unsendable, from_py_object)
@@ -829,7 +829,7 @@ impl FillModel for ThreeTierFillModel {
 }
 
 /// Fill model that simulates partial fills: max 5 contracts at best, unlimited one tick worse.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.execution", unsendable, from_py_object)
@@ -927,7 +927,7 @@ impl FillModel for LimitOrderPartialFillModel {
 
 /// Fill model that applies different execution based on order size.
 /// Small orders (<=10) get 50 contracts at best. Large orders get 10 at best, remainder at +1 tick.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.execution", unsendable, from_py_object)
@@ -1047,7 +1047,7 @@ impl FillModel for SizeAwareFillModel {
 }
 
 /// Fill model that reduces available liquidity by a factor to simulate market competition.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.execution", unsendable, from_py_object)
@@ -1141,7 +1141,7 @@ impl FillModel for CompetitionAwareFillModel {
 
 /// Fill model that adjusts liquidity based on recent trading volume.
 /// Uses 25% of recent volume at best price, unlimited one tick worse.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.execution", unsendable, from_py_object)
@@ -1252,7 +1252,7 @@ impl FillModel for VolumeSensitiveFillModel {
 
 /// Fill model that simulates varying conditions based on market hours.
 /// During low liquidity: wider spreads (one tick worse). Normal hours: standard liquidity.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.execution", unsendable, from_py_object)

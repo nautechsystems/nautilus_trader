@@ -41,14 +41,14 @@ use crate::common::enums::{
 };
 
 /// Response wrapper for markets endpoint.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MarketsResponse {
     /// Map of market ticker to perpetual market data.
     pub markets: HashMap<String, PerpetualMarket>,
 }
 
 /// Perpetual market definition.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PerpetualMarket {
     /// Unique identifier for the CLOB pair.
@@ -134,7 +134,7 @@ pub struct PerpetualMarket {
 }
 
 /// Orderbook snapshot response.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OrderbookResponse {
     /// Bids (buy orders).
     pub bids: Vec<OrderbookLevel>,
@@ -143,7 +143,7 @@ pub struct OrderbookResponse {
 }
 
 /// Single level in the orderbook.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OrderbookLevel {
     /// Price level.
     #[serde(with = "display_fromstr")]
@@ -154,14 +154,14 @@ pub struct OrderbookLevel {
 }
 
 /// Response wrapper for trades endpoint.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TradesResponse {
     /// List of trades.
     pub trades: Vec<Trade>,
 }
 
 /// Individual trade.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Trade {
     /// Unique trade ID.
@@ -185,14 +185,14 @@ pub struct Trade {
 }
 
 /// Response wrapper for candles endpoint.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CandlesResponse {
     /// List of candles.
     pub candles: Vec<Candle>,
 }
 
 /// OHLCV candle data.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Candle {
     /// Candle start time.
@@ -227,14 +227,14 @@ pub struct Candle {
 }
 
 /// Response for subaccount endpoint.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SubaccountResponse {
     /// Subaccount data.
     pub subaccount: Subaccount,
 }
 
 /// Subaccount information.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Subaccount {
     /// Subaccount address (dydx...).
@@ -266,7 +266,7 @@ pub struct Subaccount {
 }
 
 /// Perpetual position.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PerpetualPosition {
     /// Market ticker.
@@ -317,7 +317,7 @@ pub struct PerpetualPosition {
 }
 
 /// Asset position (e.g., USDC balance).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssetPosition {
     /// Asset symbol.
@@ -338,7 +338,7 @@ pub struct AssetPosition {
 pub type OrdersResponse = Vec<Order>;
 
 /// Order information.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Order {
     /// Unique order ID.
@@ -438,7 +438,7 @@ pub struct Order {
 }
 
 /// Response for fills endpoint - API returns wrapped in {"fills": [...]}.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FillsResponse {
     /// Array of fills.
@@ -446,7 +446,7 @@ pub struct FillsResponse {
 }
 
 /// Order fill information.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Fill {
     /// Unique fill ID.
@@ -484,14 +484,14 @@ pub struct Fill {
 }
 
 /// Response for transfers endpoint.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TransfersResponse {
     /// List of transfers.
     pub transfers: Vec<Transfer>,
 }
 
 /// Transfer information.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Transfer {
     /// Unique transfer ID.
@@ -518,7 +518,7 @@ pub struct Transfer {
 }
 
 /// Transfer account information.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransferAccount {
     /// Address.
@@ -528,7 +528,7 @@ pub struct TransferAccount {
 }
 
 /// Response wrapper for historical funding endpoint.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoricalFundingResponse {
     /// List of historical funding rate entries.
@@ -536,7 +536,7 @@ pub struct HistoricalFundingResponse {
 }
 
 /// Historical funding rate entry.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoricalFunding {
     /// Market ticker (e.g., "BTC-USD").
@@ -555,7 +555,7 @@ pub struct HistoricalFunding {
 }
 
 /// Response for time endpoint.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TimeResponse {
     /// Current ISO8601 timestamp.
     pub iso: Timestamp,
@@ -565,7 +565,7 @@ pub struct TimeResponse {
 }
 
 /// Response for height endpoint.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HeightResponse {
     /// Current blockchain height.
     #[serde(with = "display_fromstr")]
@@ -575,7 +575,7 @@ pub struct HeightResponse {
 }
 
 /// Request to place an order via Node API.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaceOrderRequest {
     /// Subaccount placing the order.
@@ -608,7 +608,7 @@ pub struct PlaceOrderRequest {
 }
 
 /// Subaccount identifier.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SubaccountId {
     /// Owner address.
     pub owner: String,
@@ -617,7 +617,7 @@ pub struct SubaccountId {
 }
 
 /// Request to cancel an order.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CancelOrderRequest {
     /// Subaccount ID.
@@ -634,7 +634,7 @@ pub struct CancelOrderRequest {
 }
 
 /// Transaction response from Node.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TransactionResponse {
     /// Transaction hash.
     pub tx_hash: String,

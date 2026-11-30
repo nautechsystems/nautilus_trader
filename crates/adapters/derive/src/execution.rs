@@ -28,7 +28,7 @@ use std::{
     future::Future,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -55,6 +55,7 @@ use nautilus_common::{
             ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
         },
     },
+    msgbus::{InstrumentSubscription, TypedHandler, switchboard::get_instruments_pattern},
     runner::{TimeEventMessage, TimeEventSender, try_get_time_event_sender},
     timer::{TimeEvent, TimeEventCallback},
 };
@@ -101,9 +102,10 @@ use crate::{
             DeriveTimeInForce,
         },
         parse::{
-            STRATEGY_REASON_MAX_CHARS, derive_order_type_to_nautilus_for_order,
-            derive_rejection_due_post_only, derive_status_to_nautilus, format_instrument_id,
-            format_venue_symbol, parse_derive_instrument_any, strategy_rejection_reason,
+            STRATEGY_REASON_MAX_CHARS, derive_order_side_to_nautilus,
+            derive_order_type_to_nautilus_for_order, derive_rejection_due_post_only,
+            derive_status_to_nautilus, format_instrument_id, format_venue_symbol,
+            parse_derive_instrument_any, strategy_rejection_reason,
         },
         retry::{http_retry_config, is_write_outcome_ambiguous_ws},
     },
@@ -115,7 +117,7 @@ use crate::{
             DeriveSubaccount, DeriveTrade,
         },
         parse::{
-            CommissionError, parse_derive_order_to_report_with_precision,
+            CommissionError, ms_to_nanos, parse_derive_order_to_report_with_precision,
             parse_derive_position_to_report_with_precision, parse_derive_subaccount_to_balances,
             parse_derive_trade_to_fill_report_with_precision,
         },
@@ -138,13 +140,24 @@ use crate::{
         DeriveOrdersSubscriptionData, DeriveTradesSubscriptionData, DeriveWebSocketClient,
         DeriveWsChannel, DeriveWsCredentials, DeriveWsError, DeriveWsExecutionHandle,
         DeriveWsMessage, OrderIdentity, WsDispatchState,
+        client::{BoundCancelAdmission, ReconnectSocket, ReconnectWindow},
         dispatch::{OrderBinding, ReplaceCompletion},
         parse::parse_ticker_quote_from_rest,
     },
 };
 
+const DERIVE_SUPPORTED_ORDER_TYPES: &[OrderType] = &[
+    OrderType::Market,
+    OrderType::Limit,
+    OrderType::StopMarket,
+    OrderType::StopLimit,
+    OrderType::MarketIfTouched,
+    OrderType::LimitIfTouched,
+];
+
 const DERIVE_PRIVATE_PAGE_SIZE: u32 = 500;
 const CANCEL_ON_DISCONNECT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(30);
+const RECONNECT_HISTORY_OVERLAP: DurationNanos = DurationNanos::from_mins(1);
 
 /// Live execution client for Derive.
 ///
@@ -162,6 +175,7 @@ pub struct DeriveExecutionClient {
     http_client: DeriveHttpClient,
     ws_client: DeriveWebSocketClient,
     ws_exec: DeriveWsExecutionHandle,
+    instrument_subscription: Option<InstrumentSubscription>,
     instruments: Arc<AtomicMap<InstrumentId, Arc<DeriveInstrument>>>,
     nonce_manager: Arc<NonceManager>,
     signing: SigningContext,
@@ -171,7 +185,9 @@ pub struct DeriveExecutionClient {
     pending_tasks: TaskGroup,
     shutdown_errors: Vec<String>,
     dispatch_state: Arc<WsDispatchState>,
+    local_order_writes: Arc<Mutex<AHashMap<ClientOrderId, LocalOrderWrite>>>,
     reconciliation_request: Mutex<Option<ReconciliationSnapshotRequest>>,
+    reconciliation_lookback: Arc<OnceLock<Option<DurationNanos>>>,
 }
 
 impl DeriveExecutionClient {
@@ -226,9 +242,13 @@ impl DeriveExecutionClient {
         )
         .context("failed to create Derive HTTP client")?;
 
-        let ws_client = create_ws_client(&config, &credential)?.with_socket_control(
-            SocketControl::new(core.client_id, Some(*DERIVE_VENUE), "derive-user-streams"),
-        );
+        let ws_client = create_ws_client(&config, &credential)?
+            .with_socket_control(SocketControl::new(
+                core.client_id,
+                Some(*DERIVE_VENUE),
+                "derive-user-streams",
+            ))
+            .with_execution_recovery();
 
         // The handle shares the client's command channel, which survives the
         // reconnect swap, so it stays valid for the client's lifetime.
@@ -264,6 +284,7 @@ impl DeriveExecutionClient {
             http_client,
             ws_client,
             ws_exec,
+            instrument_subscription: None,
             instruments: Arc::new(AtomicMap::new()),
             nonce_manager: Arc::new(NonceManager::new()),
             signing,
@@ -273,7 +294,9 @@ impl DeriveExecutionClient {
             pending_tasks,
             shutdown_errors: Vec::new(),
             dispatch_state,
+            local_order_writes: Arc::default(),
             reconciliation_request: Mutex::new(None),
+            reconciliation_lookback: Arc::new(OnceLock::new()),
         })
     }
 
@@ -303,13 +326,21 @@ impl DeriveExecutionClient {
     ///
     /// Returns an error if instrument identity or price and size increments are invalid.
     pub fn cache_instrument(&self, instrument: DeriveInstrument) -> anyhow::Result<()> {
-        let instrument_id = self.register_instrument_precision(&instrument)?;
-        self.instruments.insert(instrument_id, Arc::new(instrument));
+        Self::cache_execution_instrument(&self.instruments, &self.dispatch_state, instrument)
+    }
+
+    fn cache_execution_instrument(
+        instruments: &AtomicMap<InstrumentId, Arc<DeriveInstrument>>,
+        dispatch_state: &WsDispatchState,
+        instrument: DeriveInstrument,
+    ) -> anyhow::Result<()> {
+        let instrument_id = Self::register_instrument_precision(dispatch_state, &instrument)?;
+        instruments.insert(instrument_id, Arc::new(instrument));
         Ok(())
     }
 
     fn register_instrument_precision(
-        &self,
+        dispatch_state: &WsDispatchState,
         instrument: &DeriveInstrument,
     ) -> anyhow::Result<InstrumentId> {
         let instrument_id = format_instrument_id(instrument.instrument_name)?;
@@ -327,7 +358,7 @@ impl DeriveExecutionClient {
         let size_increment =
             Quantity::from_decimal_dp(instrument.amount_step, instrument.amount_step.scale() as u8)
                 .context("invalid Derive amount_step")?;
-        self.dispatch_state.register_instrument_precision(
+        dispatch_state.register_instrument_precision(
             instrument_id,
             price_increment.precision,
             size_increment.precision,
@@ -351,6 +382,400 @@ impl DeriveExecutionClient {
         if let Err(e) = self.pending_tasks.spawn(future) {
             log::warn!("Skipping Derive {description} after shutdown began: {e}");
         }
+    }
+
+    fn track_local_order_write(
+        &self,
+        client_order_id: ClientOrderId,
+        supersede: bool,
+    ) -> Option<LocalOrderWriteGuard> {
+        let mut writes = self.local_order_writes.lock();
+        if writes
+            .get(&client_order_id)
+            .is_some_and(|write| !supersede || write.cancel_pending)
+        {
+            return None;
+        }
+
+        let write = LocalOrderWrite::default();
+        let task = Arc::clone(&write.task);
+        writes.insert(client_order_id, write);
+        Some(LocalOrderWriteGuard {
+            writes: Arc::clone(&self.local_order_writes),
+            client_order_id,
+            task,
+        })
+    }
+
+    fn track_local_replace(
+        &self,
+        order: &OrderAny,
+        venue_order_id: VenueOrderId,
+        quantity: Quantity,
+        price: Option<Price>,
+    ) -> Option<LocalOrderWriteGuard> {
+        let client_order_id = order.client_order_id();
+        let state = &self.dispatch_state;
+        let _delivery = state.delivery_guard();
+        if ensure_order_binding_resolved(state, client_order_id).is_err()
+            || state.submit_binding_unproved(&client_order_id)
+            || state
+                .bound_venue_order_id(&client_order_id)
+                .is_some_and(|current| current != venue_order_id)
+        {
+            return None;
+        }
+
+        let write = self.track_local_order_write(client_order_id, true)?;
+        state.restore_order(order, false);
+        state.mark_pending_modify(client_order_id, venue_order_id);
+        state.record_modify_target(client_order_id, quantity, price);
+        Some(write)
+    }
+
+    fn defer_cancel_during_write(&self, cmd: CancelOrder) -> Option<CancelOrder> {
+        let duplicate = {
+            let mut writes = self.local_order_writes.lock();
+
+            let Some(write) = writes.get_mut(&cmd.client_order_id) else {
+                return Some(cmd);
+            };
+
+            std::mem::replace(&mut write.cancel_pending, true)
+        };
+
+        if !duplicate {
+            self.spawn_deferred_cancel(cmd, None);
+        } else if !self
+            .dispatch_state
+            .is_cancel_terminal(&cmd.client_order_id, cmd.instrument_id)
+        {
+            self.deny_duplicate_cancel(&cmd);
+        }
+
+        None
+    }
+
+    fn spawn_deferred_cancel(&self, mut cmd: CancelOrder, fallback: Option<(VenueOrderId, bool)>) {
+        cmd.strategy_id = self
+            .cancel_order_owner(&cmd)
+            .filter(|strategy_id| !strategy_id.is_external())
+            .unwrap_or(cmd.strategy_id);
+
+        let mut cancel = DeferredCancel {
+            cmd,
+            fallback,
+            writes: Arc::clone(&self.local_order_writes),
+            emitter: self.emitter.clone(),
+            clock: self.clock,
+            settled: false,
+            enqueued: false,
+        };
+
+        let Some(socket) = self.ws_client.reconnect_socket() else {
+            cancel.deny("Derive session is unavailable for deferred cancel");
+            return;
+        };
+
+        let Some(epoch) = socket.active_epoch() else {
+            cancel.deny("Derive session is unavailable for deferred cancel");
+            return;
+        };
+
+        let dispatch_state = Arc::clone(&self.dispatch_state);
+        let account_id = self.core.account_id;
+        let ws_exec = self.ws_exec.clone();
+        let subaccount_id = self.credential.subaccount_id();
+        let timeout = self
+            .config
+            .ws_timeout_secs
+            .map_or(WS_REQUEST_TIMEOUT, Duration::from_secs);
+
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            cancel.deny("Derive deferred cancel timeout is too large");
+            return;
+        };
+
+        self.spawn_task("deferred_cancel", async move {
+            let (venue_order_id, is_trigger) = match time::timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                cancel.wait_for_binding(&dispatch_state),
+            )
+            .await
+            {
+                Ok(Some(binding)) => binding,
+                Ok(None) => return Ok(()),
+                Err(_) => {
+                    let _delivery = dispatch_state.delivery_guard();
+                    if !cancel.settle_if_terminal(&dispatch_state) {
+                        cancel.deny("Derive deferred cancel expired before transmission");
+                    }
+
+                    return Ok(());
+                }
+            };
+
+            let venue_symbol = format_venue_symbol(&cancel.cmd.instrument_id)?;
+            let regular =
+                DeriveCancelParams::new(subaccount_id, venue_symbol.as_str(), venue_order_id.as_str());
+
+            let trigger = is_trigger.then(|| {
+                DeriveCancelTriggerOrderParams::new(subaccount_id, venue_order_id.as_str())
+            });
+
+            let outcome = ws_exec
+                .cancel_bound_order(&regular, trigger.as_ref(), epoch, |is_trigger| {
+                    cancel.check_enqueue(&dispatch_state, &socket, epoch, (venue_order_id, is_trigger))
+                })
+                .await;
+
+            match outcome {
+                Ok(Some(order)) => {
+                    cancel.settle();
+                    emit_trigger_cancel_result(
+                        &order, Some(venue_order_id), &cancel.cmd, &cancel.emitter, &dispatch_state,
+                        account_id, cancel.clock,
+                    )?;
+                }
+                Ok(None) => cancel.settle(),
+                Err(e) => {
+                    let (failure, _) = ws_command_failure(&e);
+                    if let CommandFailure::Ambiguous(reason) = &failure {
+                        let client_order_id = cancel.cmd.client_order_id;
+                        log::warn!("Derive deferred cancel for {client_order_id} returned ambiguous WS outcome: {reason}; awaiting reconciliation");
+                    }
+
+                    cancel.finish(Some(venue_order_id), failure);
+                }
+            }
+
+            Ok(())
+        });
+    }
+
+    fn cancel_individual_order_now(&self, cmd: CancelOrder) -> anyhow::Result<()> {
+        let state = &self.dispatch_state;
+        let client_order_id = cmd.client_order_id;
+        let current = state.bound_venue_order_id(&client_order_id);
+        let missing_binding = cmd.venue_order_id.is_none()
+            && current.is_none()
+            && state
+                .identity(&client_order_id)
+                .is_some_and(|identity| !is_derive_trigger_order_type(identity.order_type));
+
+        if missing_binding || state.submit_binding_unproved(&client_order_id) {
+            emit_cancel_failure(
+                &self.emitter,
+                cmd.strategy_id,
+                cmd.instrument_id,
+                client_order_id,
+                None,
+                CommandFailure::not_sent("Derive cancel could not prove the current venue order"),
+                self.clock.get_time_ns(),
+                Some(cmd.command_id),
+            );
+            return Ok(());
+        }
+
+        if (current.is_some() || cmd.venue_order_id.is_some())
+            && ensure_order_binding_resolved(state, client_order_id).is_ok()
+        {
+            let fallback = cmd.venue_order_id.map(|venue_order_id| {
+                let is_trigger = self
+                    .core
+                    .cache()
+                    .order(&client_order_id)
+                    .is_some_and(|order| is_derive_trigger_order_type(order.order_type()));
+                (venue_order_id, is_trigger)
+            });
+
+            self.local_order_writes.lock().insert(
+                client_order_id,
+                LocalOrderWrite {
+                    cancel_pending: true,
+                    task_finished: true,
+                    ..Default::default()
+                },
+            );
+
+            self.spawn_deferred_cancel(cmd, fallback);
+            return Ok(());
+        }
+
+        self.cancel_order_now(cmd)
+    }
+
+    fn cancel_order_now(&self, cmd: CancelOrder) -> anyhow::Result<()> {
+        if let Err(e) = ensure_order_binding_resolved(&self.dispatch_state, cmd.client_order_id) {
+            emit_cancel_failure(
+                &self.emitter,
+                cmd.strategy_id,
+                cmd.instrument_id,
+                cmd.client_order_id,
+                self.dispatch_state
+                    .bound_venue_order_id(&cmd.client_order_id)
+                    .or(cmd.venue_order_id),
+                CommandFailure::not_sent(e.to_string()),
+                self.clock.get_time_ns(),
+                Some(cmd.command_id),
+            );
+            return Ok(());
+        }
+
+        let http_client = self.http_client.clone();
+        let ws_exec = self.ws_exec.clone();
+        let subaccount_id = self.credential.subaccount_id();
+        let venue_symbol = format_venue_symbol(&cmd.instrument_id)?.to_string();
+        let emitter = self.emitter.clone();
+        let clock = self.clock;
+        let account_id = self.core.account_id;
+        let dispatch_state = self.dispatch_state.clone();
+        let strategy_id = cmd.strategy_id;
+        let instrument_id = cmd.instrument_id;
+        let client_order_id = cmd.client_order_id;
+        let venue_order_id = dispatch_state
+            .bound_venue_order_id(&client_order_id)
+            .or(cmd.venue_order_id);
+        let is_trigger_order = self
+            .core
+            .cache()
+            .order(&client_order_id)
+            .is_some_and(|order| is_derive_trigger_order_type(order.order_type()));
+
+        self.spawn_task("cancel_order", async move {
+            let venue_order_id = if venue_order_id.is_none() && is_trigger_order
+                && !dispatch_state.trigger_active(&client_order_id)
+            {
+                match resolve_trigger_cancel_id(&http_client, &dispatch_state, subaccount_id, client_order_id, venue_symbol.as_str()).await {
+                    Ok(id) => Some(id),
+                    Err(reason) => {
+                        log::warn!("Cannot cancel trigger order {client_order_id}: {reason}");
+                        emit_cancel_failure(
+                            &emitter,
+                            strategy_id,
+                            instrument_id,
+                            client_order_id,
+                            None,
+                            CommandFailure::not_sent(&reason),
+                            clock.get_time_ns(),
+                            Some(cmd.command_id),
+                        );
+                        return Ok(());
+                    }
+                }
+            } else { dispatch_state.bound_venue_order_id(&client_order_id).or(venue_order_id) };
+
+            let is_trigger_order = is_trigger_order && !dispatch_state.trigger_active(&client_order_id);
+            let expected_cancel_id = venue_order_id;
+            let outcome = match venue_order_id {
+                Some(venue_order_id) if is_trigger_order => {
+                    ws_exec
+                        .cancel_trigger_order_current(
+                            &DeriveCancelTriggerOrderParams::new(subaccount_id, venue_order_id.as_str()),
+                            &DeriveCancelParams::new(subaccount_id, venue_symbol.as_str(), venue_order_id.as_str()),
+                            || dispatch_state.trigger_active(&client_order_id),
+                        )
+                        .await
+                }
+                Some(venue_order_id) => ws_exec
+                    .cancel_order(&DeriveCancelParams::new(
+                        subaccount_id,
+                        venue_symbol.as_str(),
+                        venue_order_id.as_str(),
+                    ))
+                    .await
+                    .map(|()| None),
+                None => ws_exec
+                    .cancel_by_label(&DeriveCancelByLabelParams::new(
+                        subaccount_id,
+                        client_order_id.as_str(),
+                    ))
+                    .await
+                    .map(|result| {
+                        if result.cancelled_orders == 0 {
+                            let reason = "no open order matched the client_order_id label";
+                            log::debug!(
+                                "Derive rejected cancel for {client_order_id}: {reason}"
+                            );
+                            let ts = clock.get_time_ns();
+                            emit_cancel_failure(
+                                &emitter,
+                                strategy_id,
+                                instrument_id,
+                                client_order_id,
+                                None,
+                                CommandFailure::venue_rejected(reason),
+                                ts,
+                                Some(cmd.command_id),
+                            );
+                        }
+
+                        None
+                    }),
+            };
+
+            match outcome.map_err(|e| ws_command_failure(&e)) {
+                Ok(Some(canceled_order)) => {
+                    emit_trigger_cancel_result(&canceled_order, expected_cancel_id, &cmd, &emitter, &dispatch_state, account_id, clock)?;
+                }
+                Ok(None) => {}
+                // See docs/integrations/derive.md "Order rejection semantics".
+                Err((CommandFailure::Ambiguous(reason), _)) => {
+                    log::warn!(
+                        "Derive cancel for {client_order_id} returned ambiguous WS outcome: {reason}; awaiting reconciliation",
+                    );
+                }
+                Err((failure, _)) => {
+                    log::debug!("Derive rejected cancel for {client_order_id}: {failure:?}");
+                    let ts = clock.get_time_ns();
+                    emit_cancel_failure(
+                        &emitter,
+                        strategy_id,
+                        instrument_id,
+                        client_order_id,
+                        venue_order_id,
+                        failure,
+                        ts,
+                        Some(cmd.command_id),
+                    );
+                }
+            }
+
+            Ok(())
+        });
+
+        Ok(())
+    }
+
+    fn deny_duplicate_cancel(&self, cmd: &CancelOrder) {
+        emit_cancel_failure(
+            &self.emitter,
+            self.cancel_order_owner(cmd).unwrap_or(cmd.strategy_id),
+            cmd.instrument_id,
+            cmd.client_order_id,
+            cmd.venue_order_id,
+            CommandFailure::not_sent("A Derive cancel is already pending"),
+            self.clock.get_time_ns(),
+            Some(cmd.command_id),
+        );
+    }
+
+    fn cancel_order_owner(&self, cmd: &CancelOrder) -> Option<StrategyId> {
+        self.dispatch_state
+            .identity(&cmd.client_order_id)
+            .filter(|identity| identity.instrument_id == cmd.instrument_id)
+            .map(|identity| identity.strategy_id)
+            .or_else(|| {
+                let cache = self.core.cache();
+                cache
+                    .order(&cmd.client_order_id)
+                    .filter(|order| {
+                        order.instrument_id() == cmd.instrument_id
+                            && order.account_id() == Some(self.core.account_id)
+                            && cache.client_id(&cmd.client_order_id) == Some(&self.core.client_id)
+                    })
+                    .map(|order| order.strategy_id())
+            })
     }
 
     fn abort_pending_tasks(&self) {
@@ -405,7 +830,8 @@ impl DeriveExecutionClient {
         let result: anyhow::Result<()> = (|| {
             for instrument in &instruments {
                 let definition = Self::native_instrument(instrument)?;
-                let instrument_id = self.register_instrument_precision(&definition)?;
+                let instrument_id =
+                    Self::register_instrument_precision(&self.dispatch_state, &definition)?;
                 pending.push((instrument_id, Arc::new(definition)));
             }
 
@@ -422,7 +848,11 @@ impl DeriveExecutionClient {
         Ok(())
     }
 
-    async fn initialize_portfolio(&self) -> anyhow::Result<()> {
+    // LiveNode caches emitted instruments only after connect returns, so do not wait for them here
+    async fn initialize_portfolio(
+        &self,
+        emitted: &mut AHashSet<InstrumentId>,
+    ) -> anyhow::Result<()> {
         let snapshot = self
             .http_client
             .get_subaccount(&DeriveGetSubaccountParams::new(self.subaccount_id()))
@@ -465,11 +895,9 @@ impl DeriveExecutionClient {
 
         let mut names: Vec<_> = names.into_iter().collect();
         names.sort_unstable();
-        let mut required = Vec::with_capacity(names.len());
         for name in names {
             let id = format_instrument_id(name)?;
-            required.push(id);
-            if self.core.cache().instrument(&id).is_some() {
+            if emitted.contains(&id) || self.core.cache().instrument(&id).is_some() {
                 continue;
             }
 
@@ -490,36 +918,13 @@ impl DeriveExecutionClient {
                 .map_err(|e| {
                     anyhow::anyhow!("Failed to publish required Derive instrument {id}: {e}")
                 })?;
+
+            emitted.insert(id);
         }
 
-        self.await_instruments_registered(&required).await?;
         self.await_account_registered(DERIVE_ACCOUNT_REGISTRATION_TIMEOUT_SECS)
             .await?;
         Ok(())
-    }
-
-    async fn await_instruments_registered(&self, required: &[InstrumentId]) -> anyhow::Result<()> {
-        let started = Instant::now();
-        let timeout = Duration::from_secs_f64(DERIVE_ACCOUNT_REGISTRATION_TIMEOUT_SECS);
-
-        loop {
-            if required
-                .iter()
-                .all(|id| self.core.cache().instrument(id).is_some())
-            {
-                return Ok(());
-            }
-
-            anyhow::ensure!(
-                started.elapsed() < timeout,
-                "Timeout waiting for required Derive instruments to be registered"
-            );
-            time::sleep(Duration::from_millis(10)).await;
-        }
-    }
-
-    fn cache_native_instrument(&self, instrument: &InstrumentAny) -> anyhow::Result<()> {
-        self.cache_instrument(Self::native_instrument(instrument)?)
     }
 
     fn native_instrument(instrument: &InstrumentAny) -> anyhow::Result<DeriveInstrument> {
@@ -552,6 +957,8 @@ impl DeriveExecutionClient {
             terminal_revision,
             report_observations: None,
             load_ids: self.config.load_ids.clone(),
+            reconnect_position_instruments: AHashSet::new(),
+            recovery_session: None,
         }
     }
 
@@ -569,11 +976,12 @@ impl DeriveExecutionClient {
     {
         let _delivery = self.dispatch_state.delivery_guard();
 
-        // Resolving a pending replacement can emit events, so retain the inline path
+        // Resolving a pending write can emit events, so retain the inline path
         if self
             .dispatch_state
-            .unresolved_client_order_id(instrument_id)
+            .unresolved_client_order_id(instrument_id, true)
             .is_some()
+            || self.dispatch_state.has_unproved_submit(instrument_id)
         {
             return None;
         }
@@ -623,7 +1031,12 @@ impl DeriveExecutionClient {
     }
 
     fn validate_order(&self, order: &OrderAny) -> anyhow::Result<()> {
-        if is_derive_trigger_order_type(order.order_type()) {
+        let order_type = order.order_type();
+        if !DERIVE_SUPPORTED_ORDER_TYPES.contains(&order_type) {
+            anyhow::bail!(OrderDeniedReason::UnsupportedOrderType { order_type });
+        }
+
+        if is_derive_trigger_order_type(order_type) {
             validate_trigger_order_support(order)?;
         } else {
             validate_order_support(order)?;
@@ -664,7 +1077,7 @@ impl DeriveExecutionClient {
             if (order.is_open() || order.is_inflight())
                 && cache.client_id(&order.client_order_id()) == Some(&self.core.client_id)
             {
-                self.dispatch_state.restore_order(&order);
+                self.dispatch_state.restore_order(&order, true);
             }
         }
     }
@@ -813,6 +1226,25 @@ impl DeriveExecutionClient {
         }
     }
 
+    async fn finish_ws_startup(
+        &self,
+        rx: tokio::sync::mpsc::UnboundedReceiver<DeriveWsMessage>,
+        emitted_instruments: &mut AHashSet<InstrumentId>,
+    ) -> anyhow::Result<()> {
+        self.initialize_portfolio(emitted_instruments)
+            .await
+            .context("failed subscribed Derive portfolio refresh")?;
+        anyhow::ensure!(
+            self.ws_client.wait_for_authenticated_session().await,
+            "Derive execution WebSocket session unavailable at startup"
+        );
+
+        self.core.set_connected();
+        self.is_connected.store(true, Ordering::Release);
+        self.start_ws_dispatch(rx)
+            .context("failed to register Derive execution WebSocket dispatch task")
+    }
+
     fn start_ws_dispatch(
         &self,
         rx: tokio::sync::mpsc::UnboundedReceiver<DeriveWsMessage>,
@@ -822,7 +1254,9 @@ impl DeriveExecutionClient {
         let clock = self.clock;
         let cancellation = self.cancellation_token.clone();
         let dispatch_state = self.dispatch_state.clone();
-        let reconciliation = self.reconciliation_context();
+        let mut reconciliation = self.reconciliation_context();
+        reconciliation.reconnect_position_instruments =
+            reconnect_position_instruments(&self.core, reconciliation.load_ids.as_deref());
         let timeout = self
             .config
             .ws_timeout_secs
@@ -836,6 +1270,25 @@ impl DeriveExecutionClient {
         );
         *self.reconciliation_request.lock() = request.clone();
         let is_connected = Arc::clone(&self.is_connected);
+        let reconnect = Arc::new(tokio::sync::Notify::new());
+        let socket = self
+            .ws_client
+            .reconnect_socket()
+            .context("missing Derive reconnect socket")?;
+
+        if socket.pending().is_some() {
+            reconnect.notify_one();
+        }
+
+        self.session_tasks.spawn(run_reconnect_recovery(
+            Arc::clone(&reconnect),
+            cancellation.clone(),
+            request,
+            reconciliation.clone(),
+            Arc::clone(&self.reconciliation_lookback),
+            socket.clone(),
+        ))?;
+
         let session_spawner = self
             .session_tasks
             .spawner()
@@ -851,33 +1304,12 @@ impl DeriveExecutionClient {
                     maybe = rx.recv() => {
                         match maybe {
                             Some(DeriveWsMessage::Reconnected) => {
-                                let context = reconciliation.clone();
-                                let request = request.clone();
-                                let task_cancellation = cancellation.clone();
-
-                                if let Err(e) = session_spawner.spawn(async move {
-                                    tokio::select! {
-                                        biased;
-                                        () = task_cancellation.cancelled() => {}
-                                        result = async {
-                                            let (context, ts_init) = match request {
-                                                Some(request) => request.snapshot().await?,
-                                                None => (context, clock.get_time_ns()),
-                                            };
-                                            context.recover_after_reconnect(ts_init).await
-                                        } => {
-                                            if result.is_err() {
-                                                log::warn!("Derive post-reconnect recovery failed");
-                                            }
-                                        }
-                                    }
-                                }) {
-                                    log::warn!("Skipping Derive reconnect recovery after shutdown began: {e}");
-                                }
+                                reconnect.notify_one();
                             }
                             Some(DeriveWsMessage::SessionRecoveryFailed(_)) => {
-                                is_connected.store(false, Ordering::Release);
                                 log::error!("Derive execution WebSocket recovery failed");
+                                cancellation.cancel();
+                                break;
                             }
                             Some(DeriveWsMessage::Subscription(payload))
                                 if payload.channel == DeriveWsChannel::balances(dispatch_state.subaccount_id()).to_string() =>
@@ -899,24 +1331,38 @@ impl DeriveExecutionClient {
                                     log::warn!("Skipping Derive account refresh after shutdown began: {e}");
                                 }
                             }
-                            Some(message) => handle_ws_message(
-                                message,
-                                &emitter,
-                                account_id,
-                                clock,
-                                &dispatch_state,
-                            ),
+                            Some(message) => {
+                                let epoch = socket.active_epoch();
+                                for (client_order_id, instrument_id, venue_order_id) in handle_ws_message(
+                                    message, &emitter, account_id, clock, &dispatch_state,
+                                ) {
+                                    let Some(epoch) = epoch else { break };
+                                    let mut context = reconciliation.clone();
+                                    context.recovery_session = Some((socket.clone(), epoch));
+                                    let task_cancellation = cancellation.clone();
+                                    if let Err(e) = session_spawner.spawn(async move {
+                                        tokio::select! {
+                                            biased;
+                                            () = task_cancellation.cancelled() => {}
+                                            () = context.reconcile_submit_fill(Some(client_order_id), instrument_id, venue_order_id, &[], &[]) => {}
+                                        }
+                                    }) {
+                                        log::warn!("Skipping Derive fill verification after shutdown began: {e}");
+                                    }
+                                }
+                            }
                             None => break,
                         }
                     }
                 }
             }
 
-            is_connected.store(false, Ordering::Release);
-
             if !cancellation.is_cancelled() {
                 log::warn!("Derive execution WebSocket stream ended unexpectedly");
+                cancellation.cancel();
             }
+
+            is_connected.store(false, Ordering::Release);
         })?;
 
         Ok(())
@@ -964,6 +1410,35 @@ impl DeriveExecutionClient {
         }
 
         Some(cancels)
+    }
+}
+
+impl DeriveExecutionClient {
+    fn subscribe_instruments(&mut self) {
+        if self.instrument_subscription.is_some() {
+            return;
+        }
+
+        let instruments = Arc::clone(&self.instruments);
+        let dispatch_state = Arc::clone(&self.dispatch_state);
+        self.instrument_subscription = Some(InstrumentSubscription::new(
+            get_instruments_pattern(self.venue()),
+            TypedHandler::from(move |instrument: &InstrumentAny| {
+                Self::apply_instrument(&instruments, &dispatch_state, instrument);
+            }),
+        ));
+    }
+
+    fn apply_instrument(
+        instruments: &AtomicMap<InstrumentId, Arc<DeriveInstrument>>,
+        dispatch_state: &WsDispatchState,
+        instrument: &InstrumentAny,
+    ) {
+        if let Err(e) = Self::native_instrument(instrument).and_then(|native| {
+            Self::cache_execution_instrument(instruments, dispatch_state, native)
+        }) {
+            log::warn!("Cannot cache Derive instrument {}: {e:#}", instrument.id());
+        }
     }
 }
 
@@ -1069,11 +1544,13 @@ impl ExecutionClient for DeriveExecutionClient {
             && order.venue_order_id() == Some(venue_order_id)
             && cache.client_id(&client_order_id) == Some(&self.core.client_id)
         {
-            self.dispatch_state.restore_order(&order);
+            self.dispatch_state.restore_order(&order, true);
         }
     }
 
     fn start(&mut self) -> anyhow::Result<()> {
+        self.subscribe_instruments();
+
         self.emitter.set_sender(get_exec_event_sender());
         self.restore_active_orders();
         flush_pending_delivery(
@@ -1101,6 +1578,8 @@ impl ExecutionClient for DeriveExecutionClient {
     }
 
     fn stop(&mut self) -> anyhow::Result<()> {
+        self.instrument_subscription.take();
+
         if self.core.is_stopped()
             && self.cancellation_token.is_cancelled()
             && !self.session_tasks.is_open()
@@ -1132,6 +1611,8 @@ impl ExecutionClient for DeriveExecutionClient {
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
+        self.subscribe_instruments();
+
         if self.is_connected()
             && !self.cancellation_token.is_cancelled()
             && self.session_tasks.is_open()
@@ -1168,7 +1649,8 @@ impl ExecutionClient for DeriveExecutionClient {
         self.ensure_instruments_initialized()
             .await
             .context("failed to initialize Derive instruments")?;
-        self.initialize_portfolio()
+        let mut emitted_instruments = AHashSet::new();
+        self.initialize_portfolio(&mut emitted_instruments)
             .await
             .context("failed initial Derive account state refresh")?;
         self.restore_active_orders();
@@ -1209,7 +1691,7 @@ impl ExecutionClient for DeriveExecutionClient {
             DeriveWsChannel::balances(subaccount_id),
         ];
 
-        if let Err(e) = self.ws_client.subscribe_channels(channels).await {
+        if let Err(e) = self.ws_client.subscribe_initial_channels(channels).await {
             log::warn!(
                 "Derive private WS subscriptions failed: {}; tearing down",
                 e.redacted_message()
@@ -1224,22 +1706,16 @@ impl ExecutionClient for DeriveExecutionClient {
             return Err(anyhow::Error::new(e).context("failed Derive private WS subscriptions"));
         }
 
-        self.initialize_portfolio()
-            .await
-            .context("failed subscribed Derive portfolio refresh")?;
-
-        if let Err(e) = self.start_ws_dispatch(rx) {
+        if let Err(e) = self.finish_ws_startup(rx, &mut emitted_instruments).await {
             if let Err(teardown_error) = self.teardown_partial_connect().await {
                 return Err(e.context(format!(
                     "Derive execution startup teardown failed: {teardown_error}"
                 )));
             }
 
-            return Err(e.context("failed to register Derive execution WebSocket dispatch task"));
+            return Err(e);
         }
 
-        self.core.set_connected();
-        self.is_connected.store(true, Ordering::Release);
         setup_guard.disarm();
         log::info!(
             "Connected Derive execution client ({:?})",
@@ -1269,9 +1745,7 @@ impl ExecutionClient for DeriveExecutionClient {
     }
 
     fn on_instrument(&mut self, instrument: InstrumentAny) {
-        if let Err(e) = self.cache_native_instrument(&instrument) {
-            log::warn!("Cannot cache Derive instrument {}: {e:#}", instrument.id());
-        }
+        Self::apply_instrument(&self.instruments, &self.dispatch_state, &instrument);
     }
 
     fn generate_order_status_report_task(
@@ -1365,10 +1839,16 @@ impl ExecutionClient for DeriveExecutionClient {
         &self,
         lookback_mins: Option<u64>,
     ) -> anyhow::Result<Option<ExecutionMassStatus>> {
+        let lookback = lookback_mins
+            .map(DurationNanos::try_from_mins)
+            .transpose()?;
+        // The node supplies its startup policy before any on-demand mass status requests
+        self.reconciliation_lookback.get_or_init(|| lookback);
         let ts_init = self.clock.get_time_ns();
+        log::info!("Generating ExecutionMassStatus (lookback_mins={lookback_mins:?})");
         Box::pin(
             self.reconciliation_context()
-                .generate_mass_status(lookback_mins, ts_init, true),
+                .generate_mass_status(lookback, ts_init, true),
         )
         .await
         .map(Some)
@@ -1389,8 +1869,13 @@ impl ExecutionClient for DeriveExecutionClient {
         }
 
         let is_trigger_order = is_derive_trigger_order_type(order.order_type());
+        let signature_expiry_secs = if is_trigger_order {
+            TRIGGER_ORDER_SIGNATURE_TTL.as_secs()
+        } else {
+            self.signing.signature_expiry_secs
+        };
+
         let cancel_on_disconnect = self.config.cancel_on_disconnect;
-        let market_quote = (order.order_type() == OrderType::Market).then_some(());
 
         let venue_symbol = format_venue_symbol(&cmd.instrument_id)?.to_string();
         let http_client = self.http_client.clone();
@@ -1414,8 +1899,16 @@ impl ExecutionClient for DeriveExecutionClient {
             order_type: order.order_type(),
         };
 
+        let Some(write) = self.track_local_order_write(order.client_order_id(), false) else {
+            log::warn!(
+                "Ignoring duplicate Derive submit for {}",
+                order.client_order_id()
+            );
+            return Ok(());
+        };
+
         self.dispatch_state
-            .register_identity(order.client_order_id(), identity);
+            .register_submit(order.client_order_id(), identity);
         self.dispatch_state.record_order_shape(
             order.client_order_id(),
             order.quantity(),
@@ -1428,6 +1921,8 @@ impl ExecutionClient for DeriveExecutionClient {
         let dispatch_state = self.dispatch_state.clone();
 
         self.spawn_task("submit_order", async move {
+            let _write = write;
+
             let instrument = match cached_or_fetch_instrument(
                 &http_client,
                 &instruments,
@@ -1475,115 +1970,19 @@ impl ExecutionClient for DeriveExecutionClient {
                 return Ok(());
             }
 
-            // Avoid signing against a quote captured before instrument resolution
-            let explicit_price = if market_quote.is_some() {
-                let quote = match refresh_market_order_quote(
-                    &http_client,
-                    &venue_symbol,
-                    &instrument,
-                    clock,
-                )
-                .await
-                {
-                    Ok(quote) => quote,
-                    Err(e) => {
-                        let reason = format!(
-                            "market-order quote refresh failed for {}: {e}",
-                            order_for_task.client_order_id(),
-                        );
-                        log::warn!("{reason}");
-                        dispatch_state.forget(&order_for_task.client_order_id());
-                        let ts = clock.get_time_ns();
-                        emit_submit_failure(
-                            &emitter,
-                            &order_for_task,
-                            CommandFailure::not_sent(&reason),
-                            ts,
-                            false,
-                        );
-                        return Ok(());
-                    }
-                };
-
-                match market_order_limit_price(
-                    &quote,
-                    order_for_task.order_side(),
-                    slippage_bps,
-                    instrument.tick_size,
-                ) {
-                    Some(p) => Some(p),
-                    None => {
-                        let reason = format!(
-                            "market-order slippage bound is non-positive for {} ({} bps)",
-                            order_for_task.client_order_id(),
-                            slippage_bps,
-                        );
-                        log::warn!("{reason}");
-                        dispatch_state.forget(&order_for_task.client_order_id());
-                        let ts = clock.get_time_ns();
-                        emit_submit_failure(
-                            &emitter,
-                            &order_for_task,
-                            CommandFailure::not_sent(&reason),
-                            ts,
-                            false,
-                        );
-                        return Ok(());
-                    }
+            let explicit_price = match resolve_submit_price(
+                &http_client, &venue_symbol, &instrument, &order_for_task, clock, slippage_bps,
+            ).await {
+                Ok(price) => price,
+                Err(e) => {
+                    log::warn!("{e}");
+                    dispatch_state.forget(&order_for_task.client_order_id());
+                    emit_submit_failure(
+                        &emitter, &order_for_task, CommandFailure::not_sent(e.to_string()),
+                        clock.get_time_ns(), false,
+                    );
+                    return Ok(());
                 }
-            } else if matches!(
-                order_for_task.order_type(),
-                OrderType::StopMarket | OrderType::MarketIfTouched
-            ) {
-                let trigger_price = match order_for_task.trigger_price() {
-                    Some(price) => price.as_decimal(),
-                    None => {
-                        let reason = format!(
-                            "trigger market order {} is missing trigger_price",
-                            order_for_task.client_order_id(),
-                        );
-                        log::warn!("{reason}");
-                        dispatch_state.forget(&order_for_task.client_order_id());
-                        let ts = clock.get_time_ns();
-                        emit_submit_failure(
-                            &emitter,
-                            &order_for_task,
-                            CommandFailure::not_sent(&reason),
-                            ts,
-                            false,
-                        );
-                        return Ok(());
-                    }
-                };
-
-                match trigger_market_limit_price(
-                    trigger_price,
-                    order_for_task.order_side(),
-                    slippage_bps,
-                    instrument.tick_size,
-                ) {
-                    Some(p) => Some(p),
-                    None => {
-                        let reason = format!(
-                            "trigger market-order slippage bound is non-positive for {} ({} bps)",
-                            order_for_task.client_order_id(),
-                            slippage_bps,
-                        );
-                        log::warn!("{reason}");
-                        dispatch_state.forget(&order_for_task.client_order_id());
-                        let ts = clock.get_time_ns();
-                        emit_submit_failure(
-                            &emitter,
-                            &order_for_task,
-                            CommandFailure::not_sent(&reason),
-                            ts,
-                            false,
-                        );
-                        return Ok(());
-                    }
-                }
-            } else {
-                None
             };
 
             let matching_reservation = match ws_exec
@@ -1613,15 +2012,7 @@ impl ExecutionClient for DeriveExecutionClient {
                 }
             };
 
-            let expiry =
-                match normal_order_signature_expiry(
-                    clock,
-                    if is_trigger_order {
-                        TRIGGER_ORDER_SIGNATURE_TTL.as_secs()
-                    } else {
-                        signing.signature_expiry_secs
-                    },
-                ) {
+            let expiry = match normal_order_signature_expiry(clock, signature_expiry_secs) {
                     Ok(expiry) => expiry,
                     Err(e) => {
                         log::warn!(
@@ -1721,47 +2112,13 @@ impl ExecutionClient for DeriveExecutionClient {
                 payload.limit_price,
             );
 
-            match ws_exec
-                .submit_order_after_rate_limit(&payload, matching_reservation)
-                .await
-                .map_err(|e| ws_command_failure(&e))
-            {
-                Ok(result) => {
-                    dispatch_order_result(
-                        result,
-                        order_for_task.client_order_id(),
-                        &emitter,
-                        account_id,
-                        clock,
-                        &dispatch_state,
-                    );
-                    log::debug!(
-                        "Order submitted: client_order_id={}",
-                        order_for_task.client_order_id(),
-                    );
-                }
-                // See docs/integrations/derive.md "Order rejection semantics".
-                Err((CommandFailure::Ambiguous(reason), _)) => {
-                    log::warn!(
-                        "Derive submit for {} returned ambiguous WS outcome: {reason}; awaiting reconciliation",
-                        order_for_task.client_order_id(),
-                    );
-                }
-                Err((failure, due_post_only)) => {
-                    log::debug!(
-                        "Derive rejected order {}: {failure:?}",
-                        order_for_task.client_order_id(),
-                    );
+            let outcome = ws_exec
+                .submit_order_after_rate_limit(&payload, matching_reservation, || {
+                    dispatch_state.record_submit_nonce(order_for_task.client_order_id(), nonce);
+                })
+                .await;
 
-                    if dispatch_state
-                        .take_identity(&order_for_task.client_order_id())
-                        .is_some()
-                    {
-                        let ts = clock.get_time_ns();
-                        emit_submit_failure(&emitter, &order_for_task, failure, ts, due_post_only);
-                    }
-                }
-            }
+            dispatch_submit_outcome(outcome, &order_for_task, &emitter, account_id, clock, &dispatch_state);
 
             Ok(())
         });
@@ -1771,7 +2128,6 @@ impl ExecutionClient for DeriveExecutionClient {
 
     fn submit_order_list(&self, cmd: SubmitOrderList) -> anyhow::Result<()> {
         let orders = self.core.get_orders_for_list(&cmd.order_list)?;
-
         if orders.iter().any(|order| {
             order.is_contingency()
                 || order.is_child_order()
@@ -1825,144 +2181,25 @@ impl ExecutionClient for DeriveExecutionClient {
     }
 
     fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
-        if let Err(e) = ensure_order_binding_resolved(&self.dispatch_state, cmd.client_order_id) {
-            emit_cancel_failure(
-                &self.emitter,
-                cmd.strategy_id,
-                cmd.instrument_id,
-                cmd.client_order_id,
-                self.dispatch_state
-                    .bound_venue_order_id(&cmd.client_order_id)
-                    .or(cmd.venue_order_id),
-                CommandFailure::not_sent(e.to_string()),
-                self.clock.get_time_ns(),
-                Some(cmd.command_id),
-            );
+        let _delivery = self.dispatch_state.delivery_guard();
+
+        if self
+            .dispatch_state
+            .is_cancel_terminal(&cmd.client_order_id, cmd.instrument_id)
+            || self
+                .core
+                .cache()
+                .order(&cmd.client_order_id)
+                .is_some_and(|order| {
+                    order.instrument_id() == cmd.instrument_id && order.is_closed()
+                })
+        {
             return Ok(());
         }
 
-        let http_client = self.http_client.clone();
-        let ws_exec = self.ws_exec.clone();
-        let subaccount_id = self.credential.subaccount_id();
-        let venue_symbol = format_venue_symbol(&cmd.instrument_id)?.to_string();
-        let emitter = self.emitter.clone();
-        let clock = self.clock;
-        let account_id = self.core.account_id;
-        let dispatch_state = self.dispatch_state.clone();
-        let strategy_id = cmd.strategy_id;
-        let instrument_id = cmd.instrument_id;
-        let client_order_id = cmd.client_order_id;
-        let venue_order_id = dispatch_state
-            .bound_venue_order_id(&client_order_id)
-            .or(cmd.venue_order_id);
-        let is_trigger_order = self
-            .core
-            .cache()
-            .order(&client_order_id)
-            .is_some_and(|order| is_derive_trigger_order_type(order.order_type()));
-
-        self.spawn_task("cancel_order", async move {
-            let venue_order_id = if venue_order_id.is_none() && is_trigger_order
-                && !dispatch_state.trigger_active(&client_order_id)
-            {
-                match resolve_trigger_cancel_id(&http_client, &dispatch_state, subaccount_id, client_order_id, venue_symbol.as_str()).await {
-                    Ok(id) => Some(id),
-                    Err(reason) => {
-                        log::warn!("Cannot cancel trigger order {client_order_id}: {reason}");
-                        emit_cancel_failure(
-                            &emitter,
-                            strategy_id,
-                            instrument_id,
-                            client_order_id,
-                            None,
-                            CommandFailure::not_sent(&reason),
-                            clock.get_time_ns(),
-                            Some(cmd.command_id),
-                        );
-                        return Ok(());
-                    }
-                }
-            } else { dispatch_state.bound_venue_order_id(&client_order_id).or(venue_order_id) };
-
-            let is_trigger_order = is_trigger_order && !dispatch_state.trigger_active(&client_order_id);
-            let expected_cancel_id = venue_order_id;
-
-            let outcome = match venue_order_id {
-                Some(venue_order_id) if is_trigger_order => {
-                    ws_exec
-                        .cancel_trigger_order_current(
-                            &DeriveCancelTriggerOrderParams::new(subaccount_id, venue_order_id.as_str()),
-                            &DeriveCancelParams::new(subaccount_id, venue_symbol.as_str(), venue_order_id.as_str()),
-                            || dispatch_state.trigger_active(&client_order_id),
-                        )
-                        .await
-                }
-                Some(venue_order_id) => ws_exec
-                    .cancel_order(&DeriveCancelParams::new(
-                        subaccount_id,
-                        venue_symbol.as_str(),
-                        venue_order_id.as_str(),
-                    ))
-                    .await
-                    .map(|()| None),
-                None => ws_exec
-                    .cancel_by_label(&DeriveCancelByLabelParams::new(
-                        subaccount_id,
-                        client_order_id.as_str(),
-                    ))
-                    .await
-                    .map(|result| {
-                        if result.cancelled_orders == 0 {
-                            let reason = "no open order matched the client_order_id label";
-                            log::debug!(
-                                "Derive rejected cancel for {client_order_id}: {reason}"
-                            );
-                            let ts = clock.get_time_ns();
-                            emit_cancel_failure(
-                                &emitter,
-                                strategy_id,
-                                instrument_id,
-                                client_order_id,
-                                None,
-                                CommandFailure::venue_rejected(reason),
-                                ts,
-                                Some(cmd.command_id),
-                            );
-                        }
-
-                        None
-                    }),
-            };
-
-            match outcome.map_err(|e| ws_command_failure(&e)) {
-                Ok(Some(canceled_order)) => {
-                    emit_trigger_cancel_result(&canceled_order, expected_cancel_id, &cmd, &emitter, &dispatch_state, account_id, clock)?;
-                }
-                Ok(None) => {}
-                // See docs/integrations/derive.md "Order rejection semantics".
-                Err((CommandFailure::Ambiguous(reason), _)) => {
-                    log::warn!(
-                        "Derive cancel for {client_order_id} returned ambiguous WS outcome: {reason}; awaiting reconciliation",
-                    );
-                }
-                Err((failure, _)) => {
-                    log::debug!("Derive rejected cancel for {client_order_id}: {failure:?}");
-                    let ts = clock.get_time_ns();
-                    emit_cancel_failure(
-                        &emitter,
-                        strategy_id,
-                        instrument_id,
-                        client_order_id,
-                        venue_order_id,
-                        failure,
-                        ts,
-                        Some(cmd.command_id),
-                    );
-                }
-            }
-
-            Ok(())
-        });
+        if let Some(cmd) = self.defer_cancel_during_write(cmd) {
+            self.cancel_individual_order_now(cmd)?;
+        }
 
         Ok(())
     }
@@ -2058,7 +2295,11 @@ impl ExecutionClient for DeriveExecutionClient {
         }
 
         for inner in cmd.cancels {
-            self.cancel_order(inner)?;
+            let _delivery = self.dispatch_state.delivery_guard();
+
+            if let Some(inner) = self.defer_cancel_during_write(inner) {
+                self.cancel_order_now(inner)?;
+            }
         }
 
         Ok(())
@@ -2176,27 +2417,38 @@ impl ExecutionClient for DeriveExecutionClient {
         let stale_venue_order_id = venue_order_id;
         let account_id = self.core.account_id;
         let voi_str = venue_order_id.to_string();
+        let command_id = cmd.command_id;
 
-        {
-            let _delivery = dispatch_state.delivery_guard();
-            if !dispatch_state.mark_pending_modify(client_order_id, stale_venue_order_id) {
-                emit_modify_failure(
-                    &emitter,
-                    strategy_id,
-                    instrument_id,
-                    client_order_id,
-                    Some(stale_venue_order_id),
-                    CommandFailure::not_sent("Another modify is pending"),
-                    clock.get_time_ns(),
-                    Some(cmd.command_id),
-                );
-                return Ok(());
-            }
+        let Some(write) = self.track_local_replace(
+            &order_for_task,
+            stale_venue_order_id,
+            target_quantity,
+            target_price,
+        ) else {
+            emit_modify_failure(
+                &emitter,
+                strategy_id,
+                instrument_id,
+                client_order_id,
+                Some(stale_venue_order_id),
+                CommandFailure::not_sent("Another Derive order command is pending"),
+                clock.get_time_ns(),
+                Some(cmd.command_id),
+            );
+            return Ok(());
+        };
 
-            dispatch_state.record_modify_target(client_order_id, target_quantity, target_price);
-        }
+        let mut unsent = UnsentModify {
+            command: Some(cmd),
+            venue_order_id,
+            dispatch_state: Arc::clone(&dispatch_state),
+            emitter: emitter.clone(),
+            clock,
+        };
 
         self.spawn_task("modify_order", async move {
+            let _write = write;
+
             let instrument = match cached_or_fetch_instrument(
                 &http_client,
                 &instruments,
@@ -2208,19 +2460,7 @@ impl ExecutionClient for DeriveExecutionClient {
                 Ok(i) => i,
                 Err(e) => {
                     let reason = format!("instrument resolution failed: {e}");
-                    log::warn!("Cannot modify order {client_order_id}: {reason}");
-                    let ts = clock.get_time_ns();
-                    emit_modify_failure(
-                        &emitter,
-                        strategy_id,
-                        instrument_id,
-                        client_order_id,
-                        Some(stale_venue_order_id),
-                        CommandFailure::not_sent(&reason),
-                        ts,
-                        Some(cmd.command_id),
-                    );
-                    dispatch_state.clear_pending_modify(&client_order_id);
+                    unsent.reject(&reason);
                     return Ok(());
                 }
             };
@@ -2232,19 +2472,7 @@ impl ExecutionClient for DeriveExecutionClient {
                 Ok(reservation) => reservation,
                 Err(e) => {
                     let (reason, _) = ws_rejection_reason(&e);
-                    log::warn!("Cannot reserve Derive replace quota for {client_order_id}: {reason}");
-                    let ts = clock.get_time_ns();
-                    emit_modify_failure(
-                        &emitter,
-                        strategy_id,
-                        instrument_id,
-                        client_order_id,
-                        Some(stale_venue_order_id),
-                        CommandFailure::not_sent(&reason),
-                        ts,
-                        Some(cmd.command_id),
-                    );
-                    dispatch_state.clear_pending_modify(&client_order_id);
+                    unsent.reject(&reason);
                     return Ok(());
                 }
             };
@@ -2259,18 +2487,7 @@ impl ExecutionClient for DeriveExecutionClient {
             let (remaining_amount, expected_filled_amount) = match replacement_amounts(&http_client, &dispatch_state, client_order_id, identity, stale_venue_order_id, target_quantity.as_decimal()).await {
                 Ok(amounts) => amounts,
                 Err(e) => {
-                    log::warn!("Cannot prepare Derive replace for {client_order_id}: {e:#}");
-                    emit_modify_failure(
-                        &emitter,
-                        strategy_id,
-                        instrument_id,
-                        client_order_id,
-                        Some(stale_venue_order_id),
-                        CommandFailure::not_sent(e.to_string()),
-                        clock.get_time_ns(),
-                        Some(cmd.command_id),
-                    );
-                    dispatch_state.clear_pending_modify(&client_order_id);
+                    unsent.reject(&e.to_string());
                     return Ok(());
                 }
             };
@@ -2279,38 +2496,13 @@ impl ExecutionClient for DeriveExecutionClient {
                 Ok(expiry) => expiry,
                 Err(e) => {
                     let reason = format!("replace expiry validation failed: {e}");
-                    log::warn!("Cannot modify order {client_order_id}: {reason}");
-                    let ts = clock.get_time_ns();
-                    emit_modify_failure(
-                        &emitter,
-                        strategy_id,
-                        instrument_id,
-                        client_order_id,
-                        Some(stale_venue_order_id),
-                        CommandFailure::not_sent(&reason),
-                        ts,
-                        Some(cmd.command_id),
-                    );
-                    dispatch_state.clear_pending_modify(&client_order_id);
+                    unsent.reject(&reason);
                     return Ok(());
                 }
             };
 
-            let nonce = match resolve_modify_nonce(
-                nonce_manager.next_nonce(&wallet_str, signing.subaccount_id),
-                &emitter,
-                strategy_id,
-                instrument_id,
-                client_order_id,
-                stale_venue_order_id,
-                clock,
-                Some(cmd.command_id),
-            ) {
-                Some(nonce) => nonce,
-                None => {
-                    dispatch_state.clear_pending_modify(&client_order_id);
-                    return Ok(());
-                }
+            let Some(nonce) = unsent.resolve_nonce(nonce_manager.next_nonce(&wallet_str, signing.subaccount_id)) else {
+                return Ok(());
             };
 
             let mut payload = match order_replace_to_derive_payload(
@@ -2332,19 +2524,7 @@ impl ExecutionClient for DeriveExecutionClient {
                 Ok(p) => p,
                 Err(e) => {
                     let reason = format!("replace encoding failed: {e}");
-                    log::warn!("Cannot modify order {client_order_id}: {reason}");
-                    let ts = clock.get_time_ns();
-                    emit_modify_failure(
-                        &emitter,
-                        strategy_id,
-                        instrument_id,
-                        client_order_id,
-                        Some(stale_venue_order_id),
-                        CommandFailure::not_sent(&reason),
-                        ts,
-                        Some(cmd.command_id),
-                    );
-                    dispatch_state.clear_pending_modify(&client_order_id);
+                    unsent.reject(&reason);
                     return Ok(());
                 }
             };
@@ -2352,15 +2532,13 @@ impl ExecutionClient for DeriveExecutionClient {
             payload.expected_filled_amount = Some(expected_filled_amount);
             enable_resting_order_mmp(&mut payload.order, cancel_on_disconnect);
 
-            {
-                let _delivery = dispatch_state.delivery_guard();
-                dispatch_state.record_modify_nonce(client_order_id, nonce);
-            }
-
             let outcome = ws_exec
-                .modify_order_after_rate_limit(&payload, matching_reservation)
+                .modify_order_after_rate_limit(&payload, matching_reservation, || {
+                    unsent.record_nonce(client_order_id, nonce);
+                })
                 .await;
 
+            unsent.disarm();
             let _delivery = dispatch_state.delivery_guard();
 
             match outcome.map_err(|e| ws_command_failure(&e)) {
@@ -2408,7 +2586,7 @@ impl ExecutionClient for DeriveExecutionClient {
                         Some(stale_venue_order_id),
                         failure,
                         ts,
-                        Some(cmd.command_id),
+                        Some(command_id),
                     );
                 }
             }
@@ -2630,12 +2808,18 @@ impl Drop for DeriveExecutionClient {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct ReconciliationSnapshotRequest {
     sender: Arc<dyn TimeEventSender>,
-    next: Arc<Mutex<Option<PendingReconciliationSnapshot>>>,
+    slot: Arc<ReconciliationSnapshotSlot>,
     cancellation: CancellationToken,
     timeout: Duration,
+}
+
+#[derive(Debug, Default)]
+struct ReconciliationSnapshotSlot {
+    next: Mutex<Option<PendingReconciliationSnapshot>>,
+    armed: tokio::sync::Notify,
 }
 
 #[derive(Debug)]
@@ -2653,7 +2837,7 @@ impl ReconciliationSnapshotRequest {
     ) -> Option<Self> {
         let request = Self {
             sender: try_get_time_event_sender()?,
-            next: Arc::new(Mutex::new(None)),
+            slot: Arc::new(ReconciliationSnapshotSlot::default()),
             cancellation,
             timeout,
         };
@@ -2664,7 +2848,8 @@ impl ReconciliationSnapshotRequest {
 
     fn arm(&self, core: ExecutionClientCore, mut template: DeriveReconciliationContext) {
         template.orders = AHashMap::new();
-        let next = Arc::downgrade(&self.next);
+        template.reconnect_position_instruments.clear();
+        let slot = Arc::downgrade(&self.slot);
         let sender = Arc::clone(&self.sender);
         let cancellation = self.cancellation.clone();
         let timeout = self.timeout;
@@ -2677,7 +2862,7 @@ impl ReconciliationSnapshotRequest {
                 return;
             }
 
-            let Some(next) = next.upgrade() else {
+            let Some(slot) = slot.upgrade() else {
                 return;
             };
 
@@ -2687,10 +2872,12 @@ impl ReconciliationSnapshotRequest {
             let mut context = template.clone();
             context.orders = orders;
             context.terminal_revision = terminal_revision;
+            context.reconnect_position_instruments =
+                reconnect_position_instruments(&core, context.load_ids.as_deref());
 
             let request = Self {
                 sender: Arc::clone(&sender),
-                next,
+                slot,
                 cancellation: cancellation.clone(),
                 timeout,
             };
@@ -2711,28 +2898,37 @@ impl ReconciliationSnapshotRequest {
             ),
             callback,
         );
-        *self.next.lock() = Some(PendingReconciliationSnapshot { message, result });
+
+        *self.slot.next.lock() = Some(PendingReconciliationSnapshot { message, result });
+        self.slot.armed.notify_one();
     }
 
     async fn snapshot(&self) -> anyhow::Result<(DeriveReconciliationContext, UnixNanos)> {
-        let pending = self
-            .next
-            .lock()
-            .take()
-            .context("Derive cache snapshot refresh is already pending")?;
-        self.sender.send(pending.message);
+        let refresh = async {
+            let pending = loop {
+                if let Some(pending) = self.slot.next.lock().take() {
+                    break pending;
+                }
+
+                self.slot.armed.notified().await;
+            };
+
+            self.sender.send(pending.message);
+            pending
+                .result
+                .await
+                .context("Derive cache snapshot refresh stopped without a result")
+        };
+
         tokio::select! {
             biased;
             () = self.cancellation.cancelled() => anyhow::bail!("Derive cache snapshot refresh canceled"),
-            result = time::timeout(self.timeout, pending.result) => {
-                result.context("Derive cache snapshot refresh timed out")?
-                    .context("Derive cache snapshot refresh stopped without a result")
-            }
+            result = time::timeout(self.timeout, refresh) => result.context("Derive cache snapshot refresh timed out")?,
         }
     }
 
     fn close(&self) {
-        let pending = self.next.lock().take();
+        let pending = self.slot.next.lock().take();
         drop(pending);
     }
 }
@@ -2767,7 +2963,67 @@ fn cached_order_bindings(
     (orders, dispatch_state.terminal_revision())
 }
 
-#[derive(Debug, Clone)]
+fn reconnect_position_instruments(
+    core: &ExecutionClientCore,
+    load_ids: Option<&[InstrumentId]>,
+) -> AHashSet<InstrumentId> {
+    core.cache()
+        .positions_open(Some(&core.venue), None, None, Some(&core.account_id), None)
+        .into_iter()
+        .map(|position| position.instrument_id)
+        .filter(|id| load_ids.is_none_or(|ids| ids.is_empty() || ids.contains(id)))
+        .collect()
+}
+
+async fn run_reconnect_recovery(
+    reconnect: Arc<tokio::sync::Notify>,
+    cancellation: CancellationToken,
+    request: Option<ReconciliationSnapshotRequest>,
+    context: DeriveReconciliationContext,
+    lookback: Arc<OnceLock<Option<DurationNanos>>>,
+    socket: ReconnectSocket,
+) {
+    let recover = async {
+        loop {
+            reconnect.notified().await;
+
+            while let Some(window) = socket.pending() {
+                let snapshot = match &request {
+                    Some(request) => request.snapshot().await,
+                    None => Ok((context.clone(), context.clock.get_time_ns())),
+                };
+
+                let result = match snapshot {
+                    Ok((context, ts_init)) => {
+                        tokio::select! {
+                            biased;
+                            () = reconnect.notified() => continue,
+                            result = context.recover_after_reconnect(&lookback, &socket, window, ts_init) => result,
+                        }
+                    }
+                    Err(e) => Err(e),
+                };
+
+                if let Err(e) = result {
+                    log::warn!(
+                        "Derive post-reconnect recovery failed: {}",
+                        reconciliation_diagnostic(&e)
+                    );
+                }
+
+                break;
+            }
+        }
+    };
+
+    tokio::select! {
+        biased;
+        () = cancellation.cancelled() => {}
+        () = recover => {}
+    }
+}
+
+#[derive(Clone, Debug)]
 struct DeriveReconciliationContext {
     http_client: DeriveHttpClient,
     emitter: ExecutionEventEmitter,
@@ -2781,16 +3037,21 @@ struct DeriveReconciliationContext {
     terminal_revision: Arc<()>,
     report_observations: Option<Arc<Mutex<ReportObservations>>>,
     load_ids: Option<Vec<InstrumentId>>,
+    reconnect_position_instruments: AHashSet<InstrumentId>,
+    recovery_session: Option<(ReconnectSocket, u64)>,
 }
 
 impl DeriveReconciliationContext {
     async fn refresh_account_state(&self) -> anyhow::Result<()> {
-        let value = self
-            .http_client
+        let value = self.fetch_account_snapshot().await?;
+        self.emit_account_snapshot(&value)
+    }
+
+    async fn fetch_account_snapshot(&self) -> anyhow::Result<DeriveSubaccount> {
+        self.http_client
             .get_subaccount(&DeriveGetSubaccountParams::new(self.subaccount_id))
             .await
-            .context("failed to fetch Derive subaccount snapshot")?;
-        self.emit_account_snapshot(&value)
+            .context("failed to fetch Derive subaccount snapshot")
     }
 
     fn emit_account_snapshot(&self, snapshot: &DeriveSubaccount) -> anyhow::Result<()> {
@@ -2802,17 +3063,51 @@ impl DeriveReconciliationContext {
         Ok(())
     }
 
-    async fn recover_after_reconnect(&self, ts_init: UnixNanos) -> anyhow::Result<()> {
-        self.refresh_account_state().await?;
-        let mass_status = Box::pin(self.generate_mass_status(None, ts_init, false)).await?;
+    async fn recover_after_reconnect(
+        mut self,
+        lookback: &OnceLock<Option<DurationNanos>>,
+        socket: &ReconnectSocket,
+        window: ReconnectWindow,
+        ts_init: UnixNanos,
+    ) -> anyhow::Result<()> {
+        if !socket.is_active(window.epoch) {
+            return Ok(());
+        }
+
+        let account = self.fetch_account_snapshot().await?;
+
+        if !socket.is_active(window.epoch) {
+            return Ok(());
+        }
+
+        self.emit_account_snapshot(&account)?;
+        let start = window.start.saturating_sub(RECONNECT_HISTORY_OVERLAP);
+        let lookback = lookback
+            .get()
+            .copied()
+            .flatten()
+            .map(|lookback| lookback.max(ts_init.saturating_duration_since(start)));
+
+        let lookback_start = lookback.map(|lookback| ts_init.saturating_sub(lookback));
+        log::info!(
+            "Generating Derive reconnect ExecutionMassStatus (lookback_start={lookback_start:?})"
+        );
+        self.recovery_session = Some((socket.clone(), window.epoch));
+        let mass_status = Box::pin(self.generate_mass_status(lookback, ts_init, false)).await?;
         let order_count = mass_status.order_reports().len();
         let fill_count: usize = mass_status.fill_reports().values().map(Vec::len).sum();
         let position_count = mass_status.position_reports().len();
-        self.emitter
-            .send_execution_report(ExecutionReport::MassStatus(Box::new(mass_status)));
-        log::info!(
-            "Derive post-reconnect reconciliation submitted: orders={order_count}, fills={fill_count}, positions={position_count}",
-        );
+
+        let complete = mass_status.reports_complete();
+        if socket.publish(window, complete, || {
+            self.emitter
+                .try_send_execution_report(ExecutionReport::MassStatus(Box::new(mass_status)))
+        })? {
+            log::info!(
+                "Derive post-reconnect reconciliation submitted: orders={order_count}, fills={fill_count}, positions={position_count}, complete={complete}",
+            );
+        }
+
         Ok(())
     }
 
@@ -2872,7 +3167,9 @@ impl DeriveReconciliationContext {
         cmd: &GenerateOrderStatusReport,
     ) -> anyhow::Result<Option<OrderStatusReport>> {
         self.ensure_order_context()?;
-        self.resolve_pending_modifies(cmd.instrument_id).await?;
+        self.resolve_pending_modifies(cmd.instrument_id, false)
+            .await?;
+
         if cmd.venue_order_id.is_none() && cmd.client_order_id.is_none() {
             anyhow::bail!(
                 "Derive generate_order_status_report requires venue_order_id or client_order_id"
@@ -2893,17 +3190,28 @@ impl DeriveReconciliationContext {
         let client_order_id = ClientOrderId::new_checked(order.label)
             .ok()
             .or(cmd.client_order_id);
-
+        let instrument_id = format_instrument_id(order.instrument_name)?;
         if let Ok(venue_order_id) = VenueOrderId::new_checked(&order.order_id) {
-            self.validate_report_binding(
-                client_order_id,
-                venue_order_id,
-                format_instrument_id(order.instrument_name)?,
-            )?;
+            if let Some(cid) = client_order_id
+                && cmd.instrument_id.is_none_or(|id| id == instrument_id)
+                && cmd.venue_order_id.is_none_or(|id| id == venue_order_id)
+            {
+                let successors = self.collect_submit_successors(&order).await?;
+                self.reconcile_submit_order(
+                    &order,
+                    cid,
+                    instrument_id,
+                    venue_order_id,
+                    successors.iter(),
+                    &[],
+                );
+            }
+
+            self.validate_report_binding(client_order_id, venue_order_id, instrument_id)?;
         }
 
         if let Some(binding) = client_order_id.and_then(|cid| self.order_binding(cid))
-            && binding.identity.instrument_id == format_instrument_id(order.instrument_name)?
+            && binding.identity.instrument_id == instrument_id
             && let Some(current) = binding.venue_order_id
             && order.order_id != current.as_str()
         {
@@ -2966,6 +3274,7 @@ impl DeriveReconciliationContext {
             report = report.with_client_order_id(client_order_id);
         }
 
+        self.reconcile_submit(&order, &mut report, &[]);
         self.observe_trigger_order(&order, &report);
         self.project_order_report(&order, report, &[], false)
             .await
@@ -2986,7 +3295,8 @@ impl DeriveReconciliationContext {
             );
 
             self.ensure_order_context()?;
-            self.resolve_pending_modifies(cmd.instrument_id).await?;
+            self.resolve_pending_modifies(cmd.instrument_id, false)
+                .await?;
             let orders = self.collect_order_records(&cmd).await?;
             self.generate_order_status_reports_from_records(
                 &cmd,
@@ -3108,8 +3418,14 @@ impl DeriveReconciliationContext {
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<CollectedReports<OrderStatusReport>> {
         self.ensure_order_context()?;
-        self.resolve_pending_modifies(cmd.instrument_id).await?;
+        self.resolve_pending_modifies(cmd.instrument_id, false)
+            .await?;
         let orders = self.collect_scoped_order_records(cmd).await?;
+        let open = if cmd.open_only {
+            Vec::new()
+        } else {
+            self.collect_submit_open_orders(&orders).await?
+        };
 
         let mut reports = self
             .generate_order_status_reports_from_records(
@@ -3117,7 +3433,7 @@ impl DeriveReconciliationContext {
                 orders,
                 &AHashSet::new(),
                 false,
-                &[],
+                &open,
                 false,
             )
             .await?;
@@ -3168,6 +3484,7 @@ impl DeriveReconciliationContext {
                 ts_init,
             ) {
                 Ok(mut report) => {
+                    self.reconcile_submit(order, &mut report, &known_orders);
                     self.validate_report_binding(
                         report.client_order_id,
                         report.venue_order_id,
@@ -3226,6 +3543,7 @@ impl DeriveReconciliationContext {
     async fn resolve_pending_modifies(
         &self,
         instrument_id: Option<InstrumentId>,
+        allow_deferred_submits: bool,
     ) -> anyhow::Result<()> {
         if self.report_observations.is_some() {
             return ensure_bindings_resolved(&self.dispatch_state, instrument_id);
@@ -3234,7 +3552,7 @@ impl DeriveReconciliationContext {
         while let Some(client_order_id) = {
             let _delivery = self.dispatch_state.delivery_guard();
             self.dispatch_state
-                .unresolved_client_order_id(instrument_id)
+                .unresolved_client_order_id(instrument_id, !allow_deferred_submits)
         } {
             let identity = self
                 .dispatch_state
@@ -3573,8 +3891,18 @@ impl DeriveReconciliationContext {
         cmd: GenerateFillReports,
         retain_untracked: bool,
     ) -> anyhow::Result<CollectedReports<FillReport>> {
-        self.resolve_pending_modifies(cmd.instrument_id).await?;
-        let (all_trades, mut records_complete) = self.collect_trade_records(&cmd).await?;
+        let trades = self.collect_trade_records(&cmd).await?;
+        self.fill_reports_from_records(&cmd, trades, retain_untracked, &[])
+            .await
+    }
+
+    async fn fill_reports_from_records(
+        &self,
+        cmd: &GenerateFillReports,
+        (all_trades, mut records_complete): (Vec<DeriveTrade>, bool),
+        retain_untracked: bool,
+        order_sources: &[&[DeriveOrder]],
+    ) -> anyhow::Result<CollectedReports<FillReport>> {
         let mut complete = true;
 
         let ts_init = self.clock.get_time_ns();
@@ -3585,8 +3913,10 @@ impl DeriveReconciliationContext {
 
         let mut reports = Vec::with_capacity(all_trades.len());
         let mut seen_trade_ids = AHashSet::new();
+        let mut checked_submits = AHashSet::new();
+        let mut unresolved = None;
 
-        for trade in all_trades {
+        for trade in &all_trades {
             if !instrument_in_scope(trade.instrument_name.as_str(), self.load_ids.as_deref()) {
                 continue;
             }
@@ -3603,37 +3933,32 @@ impl DeriveReconciliationContext {
             complete &= price_precision.is_some();
 
             match parse_derive_trade_to_fill_report_with_precision(
-                &trade,
+                trade,
                 self.account_id,
                 Currency::USDC(),
                 price_precision,
                 size_precision,
                 ts_init,
             ) {
-                Ok(Some(report)) => {
-                    self.validate_report_binding(
-                        report.client_order_id,
-                        report.venue_order_id,
-                        report.instrument_id,
-                    )?;
-                    self.observe_trigger_fill(&report);
-                    let retain = retain_untracked
-                        && report
-                            .client_order_id
-                            .is_some_and(|id| self.order_binding(id).is_none());
-
-                    if self.dispatch_state.contains_trade(&report.trade_id) && !retain
-                        || !seen_trade_ids.insert(report.trade_id)
-                    {
-                        log::debug!(
-                            "Skipping duplicate Derive fill (trade_id={}) in generate_fill_reports",
-                            report.trade_id,
-                        );
-                        continue;
+                Ok(Some(report)) => match self
+                    .reconcile_fill_report(
+                        &report,
+                        order_sources,
+                        &all_trades,
+                        &mut checked_submits,
+                        retain_untracked,
+                    )
+                    .await
+                {
+                    Ok(true) if seen_trade_ids.insert(report.trade_id) => reports.push(report),
+                    Ok(_) => log::debug!(
+                        "Skipping duplicate Derive fill (trade_id={}) in generate_fill_reports",
+                        report.trade_id,
+                    ),
+                    Err(e) => {
+                        unresolved.get_or_insert(e);
                     }
-
-                    reports.push(report);
-                }
+                },
                 Ok(None) => records_complete = false,
                 Err(e) if e.is::<CommissionError>() => {
                     return Err(e.context(format!(
@@ -3656,6 +3981,10 @@ impl DeriveReconciliationContext {
             }
         }
 
+        if let Some(e) = unresolved {
+            return Err(e);
+        }
+
         Ok(CollectedReports {
             reports,
             complete: complete && records_complete,
@@ -3663,10 +3992,53 @@ impl DeriveReconciliationContext {
         })
     }
 
+    async fn reconcile_fill_report(
+        &self,
+        report: &FillReport,
+        order_sources: &[&[DeriveOrder]],
+        trades: &[DeriveTrade],
+        checked_submits: &mut AHashSet<(ClientOrderId, InstrumentId, VenueOrderId)>,
+        retain_untracked: bool,
+    ) -> anyhow::Result<bool> {
+        if let Some(client_order_id) = report.client_order_id
+            && self
+                .dispatch_state
+                .submit_binding_unproved(&client_order_id)
+            && checked_submits.insert((
+                client_order_id,
+                report.instrument_id,
+                report.venue_order_id,
+            ))
+        {
+            self.reconcile_submit_fill(
+                Some(client_order_id),
+                report.instrument_id,
+                report.venue_order_id,
+                order_sources,
+                trades,
+            )
+            .await;
+        }
+
+        self.validate_report_binding(
+            report.client_order_id,
+            report.venue_order_id,
+            report.instrument_id,
+        )?;
+        self.observe_trigger_fill(report);
+        let retain = retain_untracked
+            && report
+                .client_order_id
+                .is_some_and(|id| self.order_binding(id).is_none());
+        Ok(!self.dispatch_state.contains_trade(&report.trade_id) || retain)
+    }
+
     async fn collect_trade_records(
         &self,
         cmd: &GenerateFillReports,
     ) -> anyhow::Result<(Vec<DeriveTrade>, bool)> {
+        self.resolve_pending_modifies(cmd.instrument_id, true)
+            .await?;
         let mut records_complete = true;
         let instrument_name = cmd.instrument_id.map(|id| id.symbol.as_str().to_string());
         let mut pages = PaginationCursor::new();
@@ -3756,17 +4128,13 @@ impl DeriveReconciliationContext {
 
     async fn generate_mass_status(
         &self,
-        lookback_mins: Option<u64>,
+        lookback: Option<DurationNanos>,
         ts_now: UnixNanos,
-        recover_uncached: bool,
+        startup: bool,
     ) -> anyhow::Result<ExecutionMassStatus> {
         self.ensure_order_context()?;
-        log::info!("Generating ExecutionMassStatus (lookback_mins={lookback_mins:?})");
-
-        let start = lookback_mins
-            .map(DurationNanos::try_from_mins)
-            .transpose()?
-            .map(|lookback| ts_now.saturating_sub(lookback));
+        let start = lookback.map(|lookback| ts_now.saturating_sub(lookback));
+        let allow_partial = startup && start.is_some();
 
         let open_order_cmd = GenerateOrderStatusReports::new(
             UUID4::new(),
@@ -3794,10 +4162,10 @@ impl DeriveReconciliationContext {
         let position_cmd =
             GeneratePositionStatusReports::new(UUID4::new(), ts_now, None, None, None, None, None);
 
-        let (history, open, fills, positions) = tokio::join!(
+        let (history, open, trades, positions) = tokio::join!(
             async {
                 self.ensure_order_context()?;
-                self.resolve_pending_modifies(None).await?;
+                self.resolve_pending_modifies(None, true).await?;
                 self.collect_scoped_order_records(&history_order_cmd)
                     .await
                     .map(|reports| CollectedReports {
@@ -3808,7 +4176,7 @@ impl DeriveReconciliationContext {
             },
             async {
                 self.ensure_order_context()?;
-                self.resolve_pending_modifies(None).await?;
+                self.resolve_pending_modifies(None, true).await?;
                 self.collect_scoped_order_records(&open_order_cmd)
                     .await
                     .map(|reports| CollectedReports {
@@ -3817,40 +4185,25 @@ impl DeriveReconciliationContext {
                         records_complete: true,
                     })
             },
-            self.generate_fill_reports(fill_cmd, recover_uncached),
+            self.collect_trade_records(&fill_cmd),
             self.generate_position_status_snapshot(&position_cmd),
         );
-        let history = collect_mass_reports(history, "order history", start.is_some())?;
-        let open = collect_mass_reports(open, "open orders", start.is_some())?;
+        let mut history = collect_mass_reports(history, "order history", allow_partial)?;
+        let mut open = collect_mass_reports(open, "open orders", allow_partial)?;
+        self.detach_conflicting_submit_labels(history.reports.iter_mut().chain(&mut open.reports));
 
-        let fills = match fills {
-            Err(e)
-                if e.downcast_ref::<DeriveHttpError>().is_some_and(|cause| {
-                    matches!(
-                        cause,
-                        DeriveHttpError::Decode(_) | DeriveHttpError::Serde(_)
-                    )
-                }) =>
-            {
-                return Err(e);
-            }
-            other => collect_mass_reports(other, "fill history", start.is_some())?,
-        };
+        let fills = self
+            .collect_mass_fill_reports(
+                &fill_cmd,
+                trades,
+                &[&history.reports, &open.reports],
+                startup,
+                allow_partial,
+            )
+            .await?;
 
-        let positions_complete = positions.is_ok();
-
-        let position_snapshot = match positions {
-            Ok(snapshot) => snapshot,
-            Err(e) if start.is_some() && e.is::<DeriveHttpError>() => {
-                log::warn!("Derive position source failed: {e:#}");
-
-                PositionStatusSnapshot {
-                    reports: Vec::new(),
-                    instruments: AHashSet::new(),
-                }
-            }
-            Err(e) => return Err(e),
-        };
+        let (position_snapshot, positions_complete) =
+            PositionStatusSnapshot::for_mass_status(positions, allow_partial)?;
 
         let mut records_complete = history.records_complete
             && open.records_complete
@@ -3864,13 +4217,9 @@ impl DeriveReconciliationContext {
             .map(|report| report.venue_order_id)
             .collect();
         let companions = self
-            .collect_companion_order_records(
-                &history,
-                &open.reports,
-                &fill_reports,
-                start.is_some(),
-            )
-            .await?;
+            .collect_companion_order_records(&history, &open.reports, &fill_reports, allow_partial)
+            .await
+            .map_err(|e| reconnect_source_error(e, startup, "Derive fill companion orders"))?;
         reports_complete &= companions.complete;
         records_complete &= companions.records_complete;
         let ambiguous_client_order_ids = ambiguous_history_client_order_ids(
@@ -3896,7 +4245,7 @@ impl DeriveReconciliationContext {
             .collect();
 
         anyhow::ensure!(
-            !recover_uncached
+            !startup
                 || !open.reports.iter().any(|order| {
                     (order.replaced_order_id.is_some()
                         && ambiguous_client_order_ids.contains(&order.label)
@@ -3920,7 +4269,7 @@ impl DeriveReconciliationContext {
                 &ambiguous_client_order_ids,
                 false,
                 &ancestors,
-                recover_uncached,
+                startup,
             ),
             self.generate_order_status_reports_from_records(
                 &open_order_cmd,
@@ -3928,7 +4277,7 @@ impl DeriveReconciliationContext {
                 &ambiguous_open_client_order_ids,
                 false,
                 &ancestors,
-                recover_uncached,
+                startup,
             ),
             self.generate_order_status_reports_from_records(
                 &history_order_cmd,
@@ -3936,17 +4285,18 @@ impl DeriveReconciliationContext {
                 &ambiguous_client_order_ids,
                 true,
                 &ancestors,
-                recover_uncached,
+                startup,
             ),
         );
-        let history = collect_mass_reports(history, "order history", start.is_some())?;
-        let open = collect_mass_reports(open, "open orders", start.is_some())?;
-        let companions = companions?;
+        let history = collect_mass_reports(history, "order history", allow_partial)?;
+        let open = collect_mass_reports(open, "open orders", allow_partial)?;
+        let companions = companions
+            .map_err(|e| reconnect_source_error(e, startup, "Derive fill companion reports"))?;
         reports_complete &= history.complete && open.complete && companions.complete;
         records_complete &=
             history.records_complete && open.records_complete && companions.records_complete;
         anyhow::ensure!(
-            !recover_uncached
+            !startup
                 || records_complete
                 || !ancestors.iter().any(|order| {
                     order.replaced_order_id.is_some()
@@ -3963,13 +4313,14 @@ impl DeriveReconciliationContext {
         );
         let open_order_reports = open.reports;
 
-        if recover_uncached
+        if startup
             && let Some(earliest) =
                 self.replacement_lookback_start(start, &open_order_reports, &ancestors)
         {
-            let lookback = ts_now.saturating_duration_since(earliest).as_mins() + 1;
-            return Box::pin(self.generate_mass_status(Some(lookback), ts_now, recover_uncached))
-                .await;
+            let lookback = DurationNanos::try_from_mins(
+                ts_now.saturating_duration_since(earliest).as_mins() + 1,
+            )?;
+            return Box::pin(self.generate_mass_status(Some(lookback), ts_now, startup)).await;
         }
 
         let (mut history_order_reports, retained_companion_reports): (Vec<_>, Vec<_>) = history
@@ -4007,8 +4358,8 @@ impl DeriveReconciliationContext {
         }
 
         anyhow::ensure!(
-            start.is_some() || records_complete,
-            "incomplete unbounded Derive report coverage"
+            allow_partial || records_complete,
+            "incomplete Derive report coverage"
         );
 
         let detached_order_ids: AHashSet<VenueOrderId> = history_order_reports
@@ -4038,7 +4389,7 @@ impl DeriveReconciliationContext {
             position_snapshot.reports.len()
         );
 
-        let mut touched_instruments = AHashSet::new();
+        let mut touched_instruments = self.reconnect_position_instruments.clone();
         for report in history_order_reports
             .iter()
             .chain(open_order_reports.iter())
@@ -4056,7 +4407,7 @@ impl DeriveReconciliationContext {
         } = position_snapshot;
         let mut mass_status =
             ExecutionMassStatus::new(self.client_id, self.account_id, *DERIVE_VENUE, ts_now, None);
-        mass_status.set_report_window(start, reports_complete || start.is_none());
+        mass_status.set_report_window(start, reports_complete || (startup && start.is_none()));
 
         let order_reports = deduplicate_order_status_reports(
             history_order_reports
@@ -4065,7 +4416,7 @@ impl DeriveReconciliationContext {
                 .collect(),
         )?;
 
-        if recover_uncached {
+        if startup {
             self.ensure_replacement_fills(&order_reports, &fill_reports, &ancestors)?;
         }
 
@@ -4086,6 +4437,37 @@ impl DeriveReconciliationContext {
 
         self.ensure_order_context()?;
         Ok(mass_status)
+    }
+
+    async fn collect_mass_fill_reports(
+        &self,
+        cmd: &GenerateFillReports,
+        trades: anyhow::Result<(Vec<DeriveTrade>, bool)>,
+        order_sources: &[&[DeriveOrder]],
+        startup: bool,
+        allow_partial: bool,
+    ) -> anyhow::Result<CollectedReports<FillReport>> {
+        let fills = match trades {
+            Ok(records) => {
+                self.fill_reports_from_records(cmd, records, startup, order_sources)
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+
+        match fills {
+            Err(e)
+                if e.downcast_ref::<DeriveHttpError>().is_some_and(|cause| {
+                    matches!(
+                        cause,
+                        DeriveHttpError::Decode(_) | DeriveHttpError::Serde(_)
+                    )
+                }) =>
+            {
+                Err(reconnect_source_error(e, startup, "Derive fill history"))
+            }
+            other => collect_mass_reports(other, "fill history", allow_partial),
+        }
     }
 
     fn ensure_replacement_fills(
@@ -4224,17 +4606,16 @@ impl DeriveReconciliationContext {
                                 }) =>
                         {
                             if !allow_partial {
-                                return Err(
-                                    e.context("incomplete unbounded Derive report coverage")
-                                );
+                                return Err(e.context("incomplete Derive report coverage"));
                             }
 
                             records_complete = false;
                             queried_orders.insert(fill.venue_order_id, None);
                             log::warn!(
-                                "Derive fill companion {} on {} is unavailable: {e:#}",
+                                "Derive fill companion {} on {} is unavailable: {}",
                                 fill.venue_order_id,
                                 fill.instrument_id,
+                                reconciliation_diagnostic(&e),
                             );
                             continue;
                         }
@@ -4399,6 +4780,273 @@ impl DeriveReconciliationContext {
         Ok(())
     }
 
+    fn reconcile_submit(
+        &self,
+        order: &DeriveOrder,
+        report: &mut OrderStatusReport,
+        known_orders: &[&DeriveOrder],
+    ) {
+        let state = &self.dispatch_state;
+        let _delivery = state.delivery_guard();
+
+        let Some((client_order_id, _)) =
+            tracked_order_identity(report.client_order_id, report.instrument_id, state)
+        else {
+            return;
+        };
+
+        if state.submit_binding_unproved(&client_order_id)
+            && !self.reconcile_submit_order(
+                order,
+                client_order_id,
+                report.instrument_id,
+                report.venue_order_id,
+                known_orders.iter().copied(),
+                &[],
+            )
+        {
+            report.client_order_id = None;
+        }
+    }
+
+    fn detach_conflicting_submit_labels<'a>(
+        &self,
+        orders: impl Iterator<Item = &'a mut DeriveOrder>,
+    ) {
+        let state = &self.dispatch_state;
+        let _delivery = state.delivery_guard();
+        if !state.has_unproved_submit(None) {
+            return;
+        }
+
+        // A fill can confirm a pending submit and discard its nonce before order projection
+        for order in orders {
+            if let (Ok(cid), Ok(instrument_id)) = (
+                ClientOrderId::new_checked(order.label),
+                format_instrument_id(order.instrument_name),
+            ) && order.replaced_order_id.is_none()
+                && !state.submit_nonce_matches(&cid, order.nonce)
+                && tracked_order_identity(Some(cid), instrument_id, state).is_some()
+            {
+                order.label = Ustr::default();
+            }
+        }
+    }
+
+    async fn collect_submit_open_orders(
+        &self,
+        orders: &[DeriveOrder],
+    ) -> anyhow::Result<Vec<DeriveOrder>> {
+        if !orders
+            .iter()
+            .any(|order| self.submit_needs_successors(order))
+        {
+            return Ok(Vec::new());
+        }
+
+        Ok(self
+            .http_client
+            .get_open_orders(&DeriveGetOpenOrdersParams::new(self.subaccount_id))
+            .await?
+            .orders)
+    }
+
+    async fn collect_submit_successors(
+        &self,
+        order: &DeriveOrder,
+    ) -> anyhow::Result<Vec<DeriveOrder>> {
+        if !self.submit_needs_successors(order) {
+            return Ok(Vec::new());
+        }
+
+        let mut orders = self
+            .collect_submit_open_orders(std::slice::from_ref(order))
+            .await?;
+
+        if linked_submit_successor(order, orders.iter()).is_some() {
+            return Ok(orders);
+        }
+
+        let cmd = GenerateOrderStatusReports::new(
+            UUID4::new(),
+            self.clock.get_time_ns(),
+            false,
+            Some(format_instrument_id(order.instrument_name)?),
+            Some(ms_to_nanos(order.creation_timestamp)),
+            None,
+            None,
+            None,
+        );
+
+        orders.extend(self.collect_order_records(&cmd).await?);
+        Ok(orders)
+    }
+
+    fn submit_needs_successors(&self, order: &DeriveOrder) -> bool {
+        let state = &self.dispatch_state;
+        self.report_observations.is_none()
+            && order.order_status == DeriveOrderStatus::Cancelled
+            && ClientOrderId::new_checked(order.label).is_ok_and(|id| {
+                state.submit_binding_unproved(&id)
+                    && state.submit_nonce_matches(&id, order.nonce)
+                    && !VenueOrderId::new_checked(&order.order_id).is_ok_and(|venue_id| {
+                        state.binding_unresolved(&id) && state.knows_venue_leg(&id, venue_id)
+                    })
+            })
+    }
+
+    async fn reconcile_submit_fill(
+        &self,
+        client_order_id: Option<ClientOrderId>,
+        instrument_id: InstrumentId,
+        venue_order_id: VenueOrderId,
+        order_sources: &[&[DeriveOrder]],
+        trades: &[DeriveTrade],
+    ) {
+        let Some(client_order_id) = client_order_id else {
+            return;
+        };
+
+        let state = &self.dispatch_state;
+
+        if self.report_observations.is_some()
+            || !state.submit_binding_unproved(&client_order_id)
+            || tracked_order_identity(Some(client_order_id), instrument_id, state).is_none()
+        {
+            return;
+        }
+
+        let orders = order_sources.iter().flat_map(|orders| orders.iter());
+        if orders.clone().any(|order| {
+            order.order_id == venue_order_id.as_str()
+                && matches!(
+                    order.order_status,
+                    DeriveOrderStatus::Filled | DeriveOrderStatus::Cancelled
+                )
+                && self.reconcile_submit_order(
+                    order,
+                    client_order_id,
+                    instrument_id,
+                    venue_order_id,
+                    orders.clone(),
+                    trades,
+                )
+        }) {
+            return;
+        }
+
+        let order = fetch_order_record(
+            &self.http_client,
+            self.subaccount_id,
+            venue_order_id,
+            Some(instrument_id),
+        )
+        .await;
+
+        if let Ok(order) = order {
+            let successors = if order_sources.is_empty() {
+                let Ok(successors) = self.collect_submit_successors(&order).await else {
+                    return;
+                };
+
+                successors
+            } else {
+                Vec::new()
+            };
+
+            self.reconcile_submit_order(
+                &order,
+                client_order_id,
+                instrument_id,
+                venue_order_id,
+                orders.chain(successors.iter()),
+                trades,
+            );
+        }
+    }
+
+    fn reconcile_submit_order<'a>(
+        &self,
+        order: &DeriveOrder,
+        client_order_id: ClientOrderId,
+        instrument_id: InstrumentId,
+        venue_order_id: VenueOrderId,
+        known_orders: impl Iterator<Item = &'a DeriveOrder>,
+        trades: &[DeriveTrade],
+    ) -> bool {
+        let state = &self.dispatch_state;
+        let _delivery = state.delivery_guard();
+        if !state.submit_binding_unproved(&client_order_id)
+            || !state.submit_nonce_matches(&client_order_id, order.nonce)
+            || order.order_id != venue_order_id.as_str()
+            || !order_response_matches(order, client_order_id, instrument_id, state)
+            || !tracked_order_identity(Some(client_order_id), instrument_id, state).is_some_and(
+                |(_, identity)| {
+                    derive_order_side_to_nautilus(order.direction) == identity.order_side
+                },
+            )
+        {
+            return false;
+        }
+
+        if self.report_observations.is_some() {
+            return true;
+        }
+
+        let deliver = || {
+            if let Some(successor) = linked_submit_successor(order, known_orders) {
+                state.defer_binding(client_order_id, successor);
+            }
+
+            if state.binding_unresolved(&client_order_id)
+                && !self.prepare_submit_parent(order, client_order_id, venue_order_id, trades)
+            {
+                return;
+            }
+
+            dispatch_order_row(
+                order,
+                &self.emitter,
+                self.account_id,
+                self.clock,
+                state,
+                self.clock.get_time_ns(),
+            );
+        };
+
+        if let Some((socket, epoch)) = &self.recovery_session {
+            socket.commit_recovery(*epoch, deliver).is_some()
+        } else {
+            deliver();
+            true
+        }
+    }
+
+    fn prepare_submit_parent(
+        &self,
+        order: &DeriveOrder,
+        client_order_id: ClientOrderId,
+        venue_order_id: VenueOrderId,
+        trades: &[DeriveTrade],
+    ) -> bool {
+        let state = &self.dispatch_state;
+        state.record_venue_leg(client_order_id, venue_order_id);
+        for trade in trades
+            .iter()
+            .filter(|trade| trade.order_id == order.order_id && trade.label == order.label)
+        {
+            state.defer_trade(client_order_id, trade.clone());
+        }
+
+        if !state.has_deferred_trade(&client_order_id, venue_order_id) {
+            return false;
+        }
+
+        // Bind the proved parent to replay its fills while terminal status stays fenced
+        state.record_venue_order_id(client_order_id, venue_order_id);
+        true
+    }
+
     fn observe_trigger_order(&self, order: &DeriveOrder, report: &OrderStatusReport) {
         if let Some(observations) = &self.report_observations {
             if tracked_order_identity(
@@ -4433,6 +5081,26 @@ impl DeriveReconciliationContext {
             observe_trigger_fill(&self.dispatch_state, report);
         }
     }
+}
+
+fn linked_submit_successor<'a>(
+    parent: &DeriveOrder,
+    mut orders: impl Iterator<Item = &'a DeriveOrder>,
+) -> Option<VenueOrderId> {
+    orders.find_map(|order| {
+        if order.replaced_order_id.as_deref() == Some(parent.order_id.as_str())
+            && order.order_id != parent.order_id
+            && order.label == parent.label
+            && order.subaccount_id == parent.subaccount_id
+            && order.instrument_name == parent.instrument_name
+            && order.direction == parent.direction
+            && order.order_status != DeriveOrderStatus::Rejected
+        {
+            VenueOrderId::new_checked(&order.order_id).ok()
+        } else {
+            None
+        }
+    })
 }
 
 fn instrument_in_scope(instrument_name: &str, load_ids: Option<&[InstrumentId]>) -> bool {
@@ -4534,6 +5202,7 @@ fn validate_report_binding(
     if let Some((client_order_id, _)) =
         tracked_order_identity(client_order_id, instrument_id, dispatch_state)
         && !dispatch_state.knows_venue_leg(&client_order_id, venue_order_id)
+        && !dispatch_state.submit_binding_unproved(&client_order_id)
     {
         dispatch_state.defer_binding(client_order_id, venue_order_id);
     }
@@ -4568,7 +5237,7 @@ fn ensure_bindings_resolved(
     instrument_id: Option<InstrumentId>,
 ) -> anyhow::Result<()> {
     let _delivery = dispatch_state.delivery_guard();
-    if let Some(client_order_id) = dispatch_state.unresolved_client_order_id(instrument_id) {
+    if let Some(client_order_id) = dispatch_state.unresolved_client_order_id(instrument_id, true) {
         return Err(UnresolvedOrderBinding(client_order_id).into());
     }
 
@@ -4766,13 +5435,19 @@ fn collect_mass_reports<T>(
 ) -> anyhow::Result<CollectedReports<T>> {
     match result {
         Ok(collection) => Ok(collection),
+        Err(e) if !allow_partial && e.is::<DeriveHttpError>() => {
+            Err(e.context(format!("failed to fetch Derive {source}")))
+        }
         Err(e)
             if !allow_partial || e.is::<CommissionError>() || e.is::<UnresolvedOrderBinding>() =>
         {
             Err(e)
         }
         Err(e) => {
-            log::warn!("Derive {source} source failed: {e:#}");
+            log::warn!(
+                "Derive {source} source failed: {}",
+                reconciliation_diagnostic(&e)
+            );
             Ok(CollectedReports {
                 reports: Vec::new(),
                 complete: false,
@@ -4782,9 +5457,61 @@ fn collect_mass_reports<T>(
     }
 }
 
+fn reconnect_source_error(e: anyhow::Error, startup: bool, source: &str) -> anyhow::Error {
+    if startup {
+        e
+    } else {
+        e.context(format!("failed to collect {source}"))
+    }
+}
+
+fn reconciliation_diagnostic(e: &anyhow::Error) -> String {
+    let mut messages = Vec::new();
+
+    for cause in e.chain() {
+        if let Some(e) = cause.downcast_ref::<DeriveHttpError>() {
+            messages.push(e.redacted_message());
+            break;
+        }
+
+        messages.push(cause.to_string());
+    }
+
+    messages.join(": ")
+}
+
 struct PositionStatusSnapshot {
     reports: Vec<PositionStatusReport>,
     instruments: AHashSet<InstrumentId>,
+}
+
+impl PositionStatusSnapshot {
+    fn for_mass_status(
+        result: anyhow::Result<Self>,
+        allow_partial: bool,
+    ) -> anyhow::Result<(Self, bool)> {
+        match result {
+            Ok(snapshot) => Ok((snapshot, true)),
+            Err(e) if !allow_partial && e.is::<DeriveHttpError>() => {
+                Err(e.context("failed to fetch Derive positions"))
+            }
+            Err(e) if allow_partial && e.is::<DeriveHttpError>() => {
+                log::warn!(
+                    "Derive position source failed: {}",
+                    reconciliation_diagnostic(&e)
+                );
+
+                Ok((
+                    Self {
+                        reports: Vec::new(),
+                        instruments: AHashSet::new(),
+                    },
+                    false,
+                ))
+            }
+            Err(e) => Err(e),
+        }
+    }
 }
 
 fn ws_command_failure(error: &DeriveWsError) -> (CommandFailure, bool) {
@@ -4918,9 +5645,11 @@ fn ws_rejection_reason(error: &DeriveWsError) -> (String, bool) {
             derive_rejection_due_post_only(Some(*code), message),
         ),
         DeriveWsError::NotConnected => ("WebSocket client is not connected".to_string(), false),
-        DeriveWsError::Auth(_) | DeriveWsError::Authentication { .. } => {
-            ("Session authentication failed".to_string(), false)
-        }
+        DeriveWsError::Auth(_) => ("Session authentication failed".to_string(), false),
+        DeriveWsError::Authentication { .. } => (
+            "WebSocket execution session is unavailable".to_string(),
+            false,
+        ),
         DeriveWsError::MissingCredentials { .. } => {
             ("Session credentials are missing".to_string(), false)
         }
@@ -5003,7 +5732,7 @@ fn handle_ws_message(
     account_id: AccountId,
     clock: &'static AtomicTime,
     dispatch_state: &WsDispatchState,
-) {
+) -> AHashSet<(ClientOrderId, InstrumentId, VenueOrderId)> {
     flush_pending_delivery(emitter, account_id, clock, dispatch_state);
 
     let payload = match message {
@@ -5011,7 +5740,7 @@ fn handle_ws_message(
         DeriveWsMessage::Authenticated
         | DeriveWsMessage::Reconnected
         | DeriveWsMessage::SessionRecoveryFailed(_)
-        | DeriveWsMessage::BookSubscription { .. } => return,
+        | DeriveWsMessage::BookSubscription { .. } => return AHashSet::new(),
     };
 
     let channel = DeriveWsChannel::from(payload.channel.as_str());
@@ -5022,7 +5751,7 @@ fn handle_ws_message(
         && *subaccount_id != dispatch_state.subaccount_id()
     {
         log::warn!("Ignoring Derive private frame for an unexpected subaccount");
-        return;
+        return AHashSet::new();
     }
 
     let is_orders_channel = matches!(channel, DeriveWsChannel::Orders { .. });
@@ -5036,7 +5765,7 @@ fn handle_ws_message(
                     "Failed to decode Derive orders frame on channel {}: {e}",
                     payload.channel,
                 );
-                return;
+                return AHashSet::new();
             }
         };
 
@@ -5049,12 +5778,40 @@ fn handle_ws_message(
                     "Failed to decode Derive trades frame on channel {}: {e}",
                     payload.channel,
                 );
-                return;
+                return AHashSet::new();
             }
         };
 
+        let _delivery = dispatch_state.delivery_guard();
+        let verify = data
+            .trades
+            .iter()
+            .filter_map(|trade| unproved_trade_binding(dispatch_state, trade))
+            .collect();
         dispatch_trades_payload(data, emitter, account_id, clock, dispatch_state);
+        return verify;
     }
+
+    AHashSet::new()
+}
+
+fn unproved_trade_binding(
+    state: &WsDispatchState,
+    trade: &DeriveTrade,
+) -> Option<(ClientOrderId, InstrumentId, VenueOrderId)> {
+    let client_order_id = ClientOrderId::new_checked(trade.label).ok()?;
+    if !state.submit_binding_unproved(&client_order_id)
+        || !state.owns_subaccount(trade.subaccount_id)
+    {
+        return None;
+    }
+
+    let instrument_id = format_instrument_id(trade.instrument_name).ok()?;
+    let venue_order_id = VenueOrderId::new_checked(&trade.order_id).ok()?;
+    state
+        .identity(&client_order_id)
+        .filter(|identity| identity.instrument_id == instrument_id)?;
+    Some((client_order_id, instrument_id, venue_order_id))
 }
 
 /// Dispatches a parsed `{subaccount_id}.orders` payload to the execution event
@@ -5090,8 +5847,6 @@ fn dispatch_order_row(
         return;
     }
 
-    observe_order_binding(dispatch_state, order);
-
     let (price_precision, size_precision) =
         report_precision(dispatch_state, order.instrument_name.as_str());
 
@@ -5114,6 +5869,23 @@ fn dispatch_order_row(
         }
     };
 
+    let identity =
+        tracked_order_identity(report.client_order_id, report.instrument_id, dispatch_state);
+
+    let unproved_submit = identity.is_some_and(|(client_order_id, _)| {
+        dispatch_state.submit_binding_unproved(&client_order_id)
+    });
+
+    if unproved_submit
+        && let Some((client_order_id, identity)) = identity
+        && (!dispatch_state.submit_nonce_matches(&client_order_id, order.nonce)
+            || report.order_side != Some(identity.order_side))
+    {
+        dispatch_submit_conflict(dispatch_state, emitter, client_order_id, report);
+        return;
+    }
+
+    observe_order_binding(dispatch_state, order);
     observe_trigger_order(dispatch_state, order, &report);
     if report
         .client_order_id
@@ -5122,11 +5894,26 @@ fn dispatch_order_row(
         return;
     }
 
-    let identity =
-        tracked_order_identity(report.client_order_id, report.instrument_id, dispatch_state);
-
     match identity {
         Some((client_order_id, identity)) => {
+            let deferred_trades = if unproved_submit {
+                dispatch_verified_submit_fills(
+                    &report,
+                    client_order_id,
+                    identity,
+                    emitter,
+                    account_id,
+                    clock,
+                    dispatch_state,
+                )
+            } else {
+                Vec::new()
+            };
+
+            if dispatch_state.is_terminal(&client_order_id, report.instrument_id) {
+                return;
+            }
+
             dispatch_tracked_order_report(
                 order,
                 &report,
@@ -5138,6 +5925,19 @@ fn dispatch_order_row(
                 dispatch_state,
                 ts_init,
             );
+
+            if unproved_submit {
+                dispatch_state.confirm_submit_binding(&client_order_id, report.venue_order_id);
+                dispatch_submit_trades(
+                    deferred_trades,
+                    client_order_id,
+                    report.venue_order_id,
+                    emitter,
+                    account_id,
+                    clock,
+                    dispatch_state,
+                );
+            }
         }
         None => {
             if report.client_order_id.is_some_and(|cid| {
@@ -5151,6 +5951,99 @@ fn dispatch_order_row(
             emitter.send_order_status_report(report);
         }
     }
+}
+
+fn dispatch_submit_conflict(
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    client_order_id: ClientOrderId,
+    mut report: OrderStatusReport,
+) {
+    if !state.binding_deferred(&client_order_id, report.venue_order_id) {
+        report.client_order_id = None;
+        emitter.send_order_status_report(report);
+    }
+}
+
+fn dispatch_verified_submit_fills(
+    report: &OrderStatusReport,
+    client_order_id: ClientOrderId,
+    identity: OrderIdentity,
+    emitter: &ExecutionEventEmitter,
+    account_id: AccountId,
+    clock: &'static AtomicTime,
+    state: &WsDispatchState,
+) -> Vec<DeriveTrade> {
+    let trades = state.take_deferred_trades(&client_order_id);
+    let venue_order_id = report.venue_order_id;
+    if report.order_status == OrderStatus::Rejected
+        || state
+            .bound_venue_order_id(&client_order_id)
+            .is_some_and(|current| current != venue_order_id)
+        || !trades
+            .iter()
+            .any(|trade| trade.order_id == venue_order_id.as_str())
+    {
+        return trades;
+    }
+
+    state.record_venue_order_id(client_order_id, venue_order_id);
+    state.confirm_submit_binding(&client_order_id, venue_order_id);
+    ensure_accepted_emitted(
+        emitter,
+        state,
+        client_order_id,
+        identity,
+        venue_order_id,
+        account_id,
+        report.ts_accepted,
+        report.ts_init,
+    );
+    dispatch_submit_trades(
+        trades,
+        client_order_id,
+        venue_order_id,
+        emitter,
+        account_id,
+        clock,
+        state,
+    );
+    Vec::new()
+}
+
+fn dispatch_submit_trades(
+    mut trades: Vec<DeriveTrade>,
+    client_order_id: ClientOrderId,
+    venue_order_id: VenueOrderId,
+    emitter: &ExecutionEventEmitter,
+    account_id: AccountId,
+    clock: &'static AtomicTime,
+    dispatch_state: &WsDispatchState,
+) {
+    trades.sort_unstable_by(|a, b| (a.timestamp, &a.trade_id).cmp(&(b.timestamp, &b.trade_id)));
+    let mut ready = Vec::with_capacity(trades.len());
+    for mut trade in trades {
+        if trade.order_id != venue_order_id.as_str() {
+            if VenueOrderId::new_checked(&trade.order_id)
+                .is_ok_and(|id| dispatch_state.binding_deferred(&client_order_id, id))
+            {
+                dispatch_state.defer_trade(client_order_id, trade);
+                continue;
+            }
+
+            trade.label = Ustr::default();
+        }
+
+        ready.push(trade);
+    }
+
+    dispatch_trades_payload(
+        DeriveTradesSubscriptionData { trades: ready },
+        emitter,
+        account_id,
+        clock,
+        dispatch_state,
+    );
 }
 
 #[expect(
@@ -5344,6 +6237,14 @@ fn dispatch_trade_row(
     }
 
     if let Some((client_order_id, _)) = identity
+        && dispatch_state.submit_binding_unproved(&client_order_id)
+        && !dispatch_state.knows_venue_leg(&client_order_id, report.venue_order_id)
+    {
+        dispatch_state.defer_trade(client_order_id, trade);
+        return;
+    }
+
+    if let Some((client_order_id, _)) = identity
         && dispatch_state
             .bound_venue_order_id(&client_order_id)
             .is_some()
@@ -5397,24 +6298,25 @@ fn dispatch_trade_row(
         }
     };
 
-    if delivered {
-        dispatch_state.check_and_insert_trade(report.trade_id);
-
-        if let Some((client_order_id, _)) = identity
-            && dispatch_state.identity(&client_order_id).is_none()
-        {
-            dispatch_trades_payload(
-                DeriveTradesSubscriptionData {
-                    trades: dispatch_state.take_deferred_trades(&client_order_id),
-                },
-                emitter,
-                account_id,
-                clock,
-                dispatch_state,
-            );
-        }
-    } else {
+    if !delivered {
         dispatch_state.retain_trade(trade);
+        return;
+    }
+
+    dispatch_state.check_and_insert_trade(report.trade_id);
+
+    if let Some((client_order_id, _)) = identity
+        && dispatch_state.identity(&client_order_id).is_none()
+    {
+        dispatch_trades_payload(
+            DeriveTradesSubscriptionData {
+                trades: dispatch_state.take_deferred_trades(&client_order_id),
+            },
+            emitter,
+            account_id,
+            clock,
+            dispatch_state,
+        );
     }
 }
 
@@ -5881,6 +6783,53 @@ fn decode_replace_completion(
     }
 }
 
+fn dispatch_submit_outcome(
+    outcome: Result<DeriveOrderResult, DeriveWsError>,
+    order: &OrderAny,
+    emitter: &ExecutionEventEmitter,
+    account_id: AccountId,
+    clock: &'static AtomicTime,
+    dispatch_state: &WsDispatchState,
+) {
+    match outcome.map_err(|e| ws_command_failure(&e)) {
+        Ok(result) => {
+            dispatch_order_result(
+                result,
+                order.client_order_id(),
+                emitter,
+                account_id,
+                clock,
+                dispatch_state,
+            );
+            log::debug!(
+                "Order submitted: client_order_id={}",
+                order.client_order_id(),
+            );
+        }
+        // See docs/integrations/derive.md "Order rejection semantics".
+        Err((CommandFailure::Ambiguous(reason), _)) => {
+            log::warn!(
+                "Derive submit for {} returned ambiguous WS outcome: {reason}; awaiting reconciliation",
+                order.client_order_id(),
+            );
+        }
+        Err((failure, due_post_only)) => {
+            log::debug!(
+                "Derive rejected order {}: {failure:?}",
+                order.client_order_id(),
+            );
+
+            if dispatch_state
+                .take_identity(&order.client_order_id())
+                .is_some()
+            {
+                let ts = clock.get_time_ns();
+                emit_submit_failure(emitter, order, failure, ts, due_post_only);
+            }
+        }
+    }
+}
+
 fn dispatch_order_result(
     result: DeriveOrderResult,
     client_order_id: ClientOrderId,
@@ -5891,8 +6840,16 @@ fn dispatch_order_result(
 ) {
     let _delivery = dispatch_state.delivery_guard();
     let mut is_current = false;
+    let mut newly_proved = None;
 
     if let Some(identity) = dispatch_state.identity(&client_order_id) {
+        if !dispatch_state.submit_nonce_matches(&client_order_id, result.order.nonce) {
+            log::warn!(
+                "Derive submit response nonce does not match {client_order_id}; awaiting reconciliation"
+            );
+            return;
+        }
+
         if !order_response_matches(
             &result.order,
             client_order_id,
@@ -5906,14 +6863,13 @@ fn dispatch_order_result(
             is_current = dispatch_state
                 .bound_venue_order_id(&client_order_id)
                 .is_none_or(|bound| bound == venue_order_id);
-            if is_current
-                && !matches!(
-                    result.order.order_status,
-                    DeriveOrderStatus::Rejected | DeriveOrderStatus::Unknown
-                )
-            {
+            if is_current && submit_response_proves_binding(&result, venue_order_id) {
                 dispatch_state.record_venue_order_id(client_order_id, venue_order_id);
-                let ts = clock.get_time_ns();
+                newly_proved = dispatch_state
+                    .confirm_submit_binding(&client_order_id, venue_order_id)
+                    .then_some(venue_order_id);
+                let ts_event = ms_to_nanos(result.order.creation_timestamp);
+                let ts_init = clock.get_time_ns();
                 ensure_accepted_emitted(
                     emitter,
                     dispatch_state,
@@ -5921,8 +6877,8 @@ fn dispatch_order_result(
                     identity,
                     venue_order_id,
                     account_id,
-                    ts,
-                    ts,
+                    ts_event,
+                    ts_init,
                 );
             }
         } else {
@@ -5932,6 +6888,18 @@ fn dispatch_order_result(
                 identity.instrument_id.to_string(),
             );
         }
+    }
+
+    if let Some(venue_order_id) = newly_proved {
+        dispatch_submit_trades(
+            dispatch_state.take_deferred_trades(&client_order_id),
+            client_order_id,
+            venue_order_id,
+            emitter,
+            account_id,
+            clock,
+            dispatch_state,
+        );
     }
 
     dispatch_trades_payload(
@@ -5954,6 +6922,23 @@ fn dispatch_order_result(
             clock,
             dispatch_state,
         );
+    }
+}
+
+fn submit_response_proves_binding(
+    result: &DeriveOrderResult,
+    venue_order_id: VenueOrderId,
+) -> bool {
+    match result.order.order_status {
+        DeriveOrderStatus::Rejected => false,
+        DeriveOrderStatus::Unknown => result.trades.iter().any(|trade| {
+            trade.order_id == venue_order_id.as_str()
+                && trade.subaccount_id == result.order.subaccount_id
+                && trade.label == result.order.label
+                && trade.instrument_name == result.order.instrument_name
+                && trade.direction == result.order.direction
+        }),
+        _ => true,
     }
 }
 
@@ -6113,10 +7098,13 @@ fn emit_tracked_order_event(
         return;
     }
 
-    if matches!(
-        report.order_status,
-        OrderStatus::Accepted | OrderStatus::PartiallyFilled | OrderStatus::Filled
-    ) {
+    let record_binding = match report.order_status {
+        OrderStatus::Accepted | OrderStatus::PartiallyFilled | OrderStatus::Filled => true,
+        OrderStatus::Canceled => dispatch_state.submit_binding_unproved(&client_order_id),
+        _ => false,
+    };
+
+    if record_binding {
         dispatch_state.record_venue_order_id(client_order_id, venue_order_id);
     }
 
@@ -6426,37 +7414,238 @@ fn resolve_submit_nonce(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Failure emission retains order identity and command correlation"
-)]
-fn resolve_modify_nonce(
-    nonce: Result<u64, NonceError>,
-    emitter: &ExecutionEventEmitter,
-    strategy_id: StrategyId,
-    instrument_id: InstrumentId,
+#[derive(Debug, Default)]
+struct LocalOrderWrite {
+    task: Arc<()>,
+    task_finished: bool,
+    cancel_pending: bool,
+}
+
+struct LocalOrderWriteGuard {
+    writes: Arc<Mutex<AHashMap<ClientOrderId, LocalOrderWrite>>>,
     client_order_id: ClientOrderId,
-    venue_order_id: VenueOrderId,
-    clock: &'static AtomicTime,
-    causation_id: Option<UUID4>,
-) -> Option<u64> {
-    match nonce {
-        Ok(nonce) => Some(nonce),
-        Err(e) => {
-            let reason = format!("nonce allocation failed: {e}");
-            log::warn!("Cannot modify order {client_order_id}: {reason}");
-            emit_modify_failure(
-                emitter,
-                strategy_id,
-                instrument_id,
-                client_order_id,
-                Some(venue_order_id),
-                CommandFailure::not_sent(&reason),
-                clock.get_time_ns(),
-                causation_id,
-            );
-            None
+    task: Arc<()>,
+}
+
+impl Drop for LocalOrderWriteGuard {
+    fn drop(&mut self) {
+        let mut writes = self.writes.lock();
+        if let Some(write) = writes.get_mut(&self.client_order_id)
+            && Arc::ptr_eq(&self.task, &write.task)
+        {
+            if write.cancel_pending {
+                write.task_finished = true;
+            } else {
+                writes.remove(&self.client_order_id);
+            }
         }
+    }
+}
+
+struct DeferredCancel {
+    cmd: CancelOrder,
+    fallback: Option<(VenueOrderId, bool)>,
+    writes: Arc<Mutex<AHashMap<ClientOrderId, LocalOrderWrite>>>,
+    emitter: ExecutionEventEmitter,
+    clock: &'static AtomicTime,
+    settled: bool,
+    enqueued: bool,
+}
+
+impl DeferredCancel {
+    fn check_enqueue<'a>(
+        &mut self,
+        state: &'a WsDispatchState,
+        socket: &ReconnectSocket,
+        epoch: u64,
+        expected: (VenueOrderId, bool),
+    ) -> BoundCancelAdmission<parking_lot::ReentrantMutexGuard<'a, ()>> {
+        let delivery = state.delivery_guard();
+        let binding = self.binding(state);
+
+        if self.settled {
+            return BoundCancelAdmission::Stop;
+        }
+
+        if !socket.is_active(epoch) {
+            self.deny("Derive session changed before deferred cancel");
+            return BoundCancelAdmission::Stop;
+        }
+
+        if expected.1 && binding == Some((expected.0, false)) {
+            return BoundCancelAdmission::Activated;
+        }
+
+        if binding != Some(expected) {
+            self.deny("Derive order changed before deferred cancel");
+            return BoundCancelAdmission::Stop;
+        }
+
+        self.enqueued = true;
+        BoundCancelAdmission::Send(delivery)
+    }
+
+    async fn wait_for_binding(&mut self, state: &WsDispatchState) -> Option<(VenueOrderId, bool)> {
+        loop {
+            let updated = state.binding_updated();
+            let binding = self.binding(state);
+            if binding.is_some() || self.settled {
+                return binding;
+            }
+
+            updated.await;
+        }
+    }
+
+    fn binding(&mut self, state: &WsDispatchState) -> Option<(VenueOrderId, bool)> {
+        let _delivery = state.delivery_guard();
+        let client_order_id = self.cmd.client_order_id;
+
+        if self.settle_if_terminal(state) {
+            return None;
+        }
+
+        if state.submit_binding_unproved(&client_order_id)
+            || ensure_order_binding_resolved(state, client_order_id).is_err()
+        {
+            return None;
+        }
+
+        let binding = match state.identity(&client_order_id) {
+            Some(identity)
+                if identity.instrument_id == self.cmd.instrument_id
+                    && (identity.strategy_id == self.cmd.strategy_id
+                        || identity.strategy_id.is_external()) =>
+            {
+                state
+                    .bound_venue_order_id(&client_order_id)
+                    .map(|id| (id, is_derive_trigger_order_type(identity.order_type)))
+                    .or(self.fallback)
+            }
+            Some(_) => None,
+            None => self.fallback,
+        };
+
+        binding.map(|(id, trigger)| (id, trigger && !state.trigger_active(&client_order_id)))
+    }
+
+    fn settle_if_terminal(&mut self, state: &WsDispatchState) -> bool {
+        if state.is_cancel_terminal(&self.cmd.client_order_id, self.cmd.instrument_id) {
+            self.settle();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn deny(&mut self, reason: &str) {
+        self.finish(None, CommandFailure::not_sent(reason));
+    }
+
+    fn finish(&mut self, venue_order_id: Option<VenueOrderId>, failure: CommandFailure) {
+        self.settle();
+        emit_cancel_failure(
+            &self.emitter,
+            self.cmd.strategy_id,
+            self.cmd.instrument_id,
+            self.cmd.client_order_id,
+            venue_order_id,
+            failure,
+            self.clock.get_time_ns(),
+            Some(self.cmd.command_id),
+        );
+    }
+
+    fn settle(&mut self) {
+        if self.settled {
+            return;
+        }
+
+        self.settled = true;
+        let mut writes = self.writes.lock();
+        if let Some(write) = writes.get_mut(&self.cmd.client_order_id) {
+            if write.task_finished {
+                writes.remove(&self.cmd.client_order_id);
+            } else {
+                write.cancel_pending = false;
+            }
+        }
+    }
+}
+
+impl Drop for DeferredCancel {
+    fn drop(&mut self) {
+        if !self.settled && !self.enqueued {
+            self.deny("Derive deferred cancel stopped before transmission");
+        } else {
+            self.settle();
+        }
+    }
+}
+
+struct UnsentModify {
+    command: Option<ModifyOrder>,
+    venue_order_id: VenueOrderId,
+    dispatch_state: Arc<WsDispatchState>,
+    emitter: ExecutionEventEmitter,
+    clock: &'static AtomicTime,
+}
+
+impl UnsentModify {
+    fn resolve_nonce(&mut self, nonce: Result<u64, NonceError>) -> Option<u64> {
+        match nonce {
+            Ok(nonce) => Some(nonce),
+            Err(e) => {
+                self.reject(&format!("nonce allocation failed: {e}"));
+                None
+            }
+        }
+    }
+
+    fn record_nonce(&mut self, client_order_id: ClientOrderId, nonce: u64) {
+        // Once transmission can begin, reconciliation owns the pending marker
+        self.disarm();
+        let _delivery = self.dispatch_state.delivery_guard();
+        self.dispatch_state
+            .record_modify_nonce(client_order_id, nonce);
+    }
+
+    fn disarm(&mut self) {
+        self.command = None;
+    }
+
+    fn reject(&mut self, reason: &str) {
+        let Some(cmd) = self.command.take() else {
+            return;
+        };
+
+        let _delivery = self.dispatch_state.delivery_guard();
+
+        if !self
+            .dispatch_state
+            .take_pending_modify(&cmd.client_order_id, self.venue_order_id, None)
+        {
+            return;
+        }
+
+        self.dispatch_state.take_modify_target(&cmd.client_order_id);
+        log::warn!("Cannot modify order {}: {reason}", cmd.client_order_id);
+        emit_modify_failure(
+            &self.emitter,
+            cmd.strategy_id,
+            cmd.instrument_id,
+            cmd.client_order_id,
+            Some(self.venue_order_id),
+            CommandFailure::not_sent(reason),
+            self.clock.get_time_ns(),
+            Some(cmd.command_id),
+        );
+    }
+}
+
+impl Drop for UnsentModify {
+    fn drop(&mut self) {
+        self.reject("Derive modify stopped before transmission");
     }
 }
 
@@ -6492,6 +7681,43 @@ fn normal_order_signature_expiry(
             "signature expiry overflows Derive signature_expiry_sec: now {now_secs}s plus TTL {ttl_secs}s"
         )
     })
+}
+
+async fn resolve_submit_price(
+    http_client: &DeriveHttpClient,
+    venue_symbol: &str,
+    instrument: &DeriveInstrument,
+    order: &OrderAny,
+    clock: &'static AtomicTime,
+    slippage_bps: u32,
+) -> anyhow::Result<Option<Decimal>> {
+    let client_order_id = order.client_order_id();
+    let side = order.order_side();
+    let tick_size = instrument.tick_size;
+
+    match order.order_type() {
+        OrderType::Market => {
+            let quote = refresh_market_order_quote(http_client, venue_symbol, instrument, clock)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!("market-order quote refresh failed for {client_order_id}: {e}")
+                })?;
+
+            let price = market_order_limit_price(&quote, side, slippage_bps, tick_size)
+                .ok_or_else(|| anyhow::anyhow!("market-order slippage bound is non-positive for {client_order_id} ({slippage_bps} bps)"))?;
+            Ok(Some(price))
+        }
+        OrderType::StopMarket | OrderType::MarketIfTouched => {
+            let trigger_price = order.trigger_price().with_context(|| {
+                format!("trigger market order {client_order_id} is missing trigger_price")
+            })?;
+
+            let price = trigger_market_limit_price(trigger_price.as_decimal(), side, slippage_bps, tick_size)
+                .ok_or_else(|| anyhow::anyhow!("trigger market-order slippage bound is non-positive for {client_order_id} ({slippage_bps} bps)"))?;
+            Ok(Some(price))
+        }
+        _ => Ok(None),
+    }
 }
 
 async fn refresh_market_order_quote(
@@ -6547,8 +7773,17 @@ async fn cached_or_fetch_instrument(
         .get_instrument(venue_symbol)
         .await
         .with_context(|| format!("failed to fetch instrument {venue_symbol}"))?;
-    instruments.insert(*instrument_id, Arc::new(instrument.clone()));
-    Ok(instrument)
+    let fetched = Arc::new(instrument);
+    let mut current = Arc::clone(&fetched);
+    instruments.rcu(|cache| {
+        current = Arc::clone(
+            cache
+                .entry(*instrument_id)
+                .or_insert_with(|| Arc::clone(&fetched)),
+        );
+    });
+
+    Ok((*current).clone())
 }
 
 #[cfg(test)]
@@ -6681,7 +7916,7 @@ mod tests {
         false
     )]
     #[case::credentials(DeriveWsError::MissingCredentials { operation: "private/order".into() }, CommandFailure::not_sent("Session credentials are missing"), false)]
-    #[case::authentication(DeriveWsError::Authentication { operation: "private/order".into(), reason: "opaque sensitive detail".into() }, CommandFailure::not_sent("Session authentication failed"), false)]
+    #[case::session_unavailable(DeriveWsError::Authentication { operation: "private/order".into(), reason: "opaque sensitive detail".into() }, CommandFailure::not_sent("WebSocket execution session is unavailable"), false)]
     #[case::transport(
         DeriveWsError::transport("opaque sensitive URL"),
         CommandFailure::ambiguous("Transport outcome is unconfirmed"),
@@ -7052,6 +8287,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_snapshot_after_timeout_waits_for_runner_to_rearm() {
+        let client = DeriveExecutionClient::new(test_core(), test_config()).unwrap();
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        nautilus_common::runner::set_time_event_sender(Arc::new(ReconciliationTimeSender(sender)));
+        let request = ReconciliationSnapshotRequest::new(
+            client.core.clone(),
+            client.reconciliation_context(),
+            client.cancellation_token.clone(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        tokio::time::pause();
+
+        let (first, message) = tokio::join!(request.snapshot(), events.recv());
+        assert_eq!(
+            first.unwrap_err().to_string(),
+            "Derive cache snapshot refresh timed out"
+        );
+
+        let next = request.snapshot();
+        tokio::pin!(next);
+        assert!(futures_util::poll!(next.as_mut()).is_pending());
+        assert!(events.try_recv().is_err());
+        assert!(message.unwrap().dispatch());
+
+        let (next, ()) = tokio::join!(next, async {
+            assert!(events.recv().await.unwrap().dispatch());
+        });
+        assert!(next.is_ok());
+    }
+
+    #[tokio::test]
     async fn test_reconnect_context_rejects_evicted_replacement_proof() {
         let cache = Rc::new(RefCell::new(Cache::default()));
 
@@ -7125,7 +8392,7 @@ mod tests {
                 false,
             )))
             .unwrap();
-        client.dispatch_state.restore_order(&order);
+        client.dispatch_state.restore_order(&order, true);
         client.dispatch_state.forget(&cid);
         order
             .apply(OrderEventAny::Canceled(OrderCanceled::new(
@@ -7256,7 +8523,7 @@ mod tests {
             Duration::from_secs(1),
         )
         .unwrap();
-        let pending = request.next.lock().take().unwrap();
+        let pending = request.slot.next.lock().take().unwrap();
         client.cancellation_token.cancel();
         request.close();
         let cache_borrow = cache.borrow_mut();
@@ -7265,7 +8532,7 @@ mod tests {
 
         assert!(dispatched);
         assert!(pending.result.await.is_err());
-        assert!(request.next.lock().is_none());
+        assert!(request.slot.next.lock().is_none());
         assert_eq!(Rc::strong_count(&cache), 2);
     }
 
@@ -7449,19 +8716,38 @@ mod tests {
         let venue_order_id = VenueOrderId::from("ord-nonce-modify-1");
         let (emitter, mut rx) = test_emitter(clock);
 
-        let nonce = resolve_modify_nonce(
-            Err(NonceError::ClockBeforeEpoch),
-            &emitter,
+        let dispatch_state = Arc::new(WsDispatchState::new(123));
+        assert!(dispatch_state.mark_pending_modify(client_order_id, venue_order_id));
+
+        let command = ModifyOrder::new(
+            TraderId::from("TRADER-001"),
+            None,
             strategy_id,
             instrument_id,
             client_order_id,
-            venue_order_id,
-            clock,
-            Some(UUID4::default()),
+            Some(venue_order_id),
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
         );
+
+        let mut unsent = UnsentModify {
+            command: Some(command),
+            venue_order_id,
+            dispatch_state: Arc::clone(&dispatch_state),
+            emitter,
+            clock,
+        };
+
+        let nonce = unsent.resolve_nonce(Err(NonceError::ClockBeforeEpoch));
         let event = rx.try_recv().expect("OrderModifyDenied event");
 
         assert!(nonce.is_none());
+        assert_eq!(dispatch_state.pending_modify(&client_order_id), None);
 
         if let ExecutionEvent::Order(OrderEventAny::ModifyDenied(rejected)) = event {
             assert_eq!(rejected.client_order_id, client_order_id);
@@ -9930,23 +11216,28 @@ mod tests {
     }
 
     #[rstest]
-    fn test_report_tasks_keep_pending_replacement_inline() {
+    #[case::replacement(false)]
+    #[case::submit(true)]
+    fn test_report_tasks_keep_pending_write_inline(#[case] pending_submit: bool) {
         let client = test_client_with_instrument();
         let instrument_id = InstrumentId::from("ETH-PERP.DERIVE");
         let cid = ClientOrderId::from("PENDING-REPORT");
-        client.dispatch_state.register_identity(
-            cid,
-            OrderIdentity {
-                instrument_id,
-                strategy_id: StrategyId::from("REPORT-001"),
-                order_side: OrderSide::Buy,
-                order_type: OrderType::Limit,
-            },
-        );
 
-        client
-            .dispatch_state
-            .mark_pending_modify(cid, VenueOrderId::from("pending-native"));
+        let identity = OrderIdentity {
+            instrument_id,
+            strategy_id: StrategyId::from("REPORT-001"),
+            order_side: OrderSide::Buy,
+            order_type: OrderType::Limit,
+        };
+
+        if pending_submit {
+            client.dispatch_state.register_submit(cid, identity);
+        } else {
+            client.dispatch_state.register_identity(cid, identity);
+            client
+                .dispatch_state
+                .mark_pending_modify(cid, VenueOrderId::from("pending-native"));
+        }
 
         let single = GenerateOrderStatusReport::new(
             UUID4::new(),
@@ -9997,6 +11288,13 @@ mod tests {
                 .generate_position_status_reports_task(&positions)
                 .is_some()
         );
+
+        let unrelated = GenerateFillReports {
+            instrument_id: Some(InstrumentId::from("BTC-PERP.DERIVE")),
+            ..fills
+        };
+
+        assert!(client.generate_fill_reports_task(&unrelated).is_some());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

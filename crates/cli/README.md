@@ -17,6 +17,14 @@ system configuration, and operational utilities:
 - Configuration validation and setup utilities.
 - System administration and operational tools.
 
+The `nautilus-blockchain` binary provides block sync, DEX pool discovery, and pool analysis.
+Build it from the `nautilus-blockchain` crate with the `hypersync` feature.
+
+## Feature flags
+
+- `high-precision`: Builds catalog migration with 128-bit fixed-point values and up to 16 decimal
+  places. The published `nautilus` binary enables this feature.
+
 ## NautilusTrader
 
 [NautilusTrader](https://nautilustrader.io) is an open-source, production-grade, Rust-native
@@ -24,13 +32,6 @@ engine for multi-asset, multi-venue trading systems.
 
 The system spans research, deterministic simulation, and live execution within a single
 event-driven architecture, providing research-to-live semantic parity.
-
-## Feature flags
-
-This crate provides feature flags to control source code inclusion during compilation,
-depending on the intended use case:
-
-- `defi`: Enables blockchain/DeFi commands including block sync, DEX pool sync, and pool analysis.
 
 ## Documentation
 

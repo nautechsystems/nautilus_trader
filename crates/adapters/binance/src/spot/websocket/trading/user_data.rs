@@ -32,7 +32,7 @@ use crate::{
 };
 
 /// Spot-specific execution type for order updates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BinanceSpotExecutionType {
     /// New order accepted.
@@ -61,7 +61,7 @@ pub enum BinanceSpotExecutionType {
 /// # References
 ///
 /// - <https://developers.binance.com/docs/binance-spot-api-docs/user-data-stream/event-order-update>
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceSpotExecutionReport {
     /// Event type ("executionReport").
     #[serde(rename = "e")]
@@ -170,7 +170,7 @@ impl BinanceSpotExecutionReport {
 /// # References
 ///
 /// [Spot SBE schema 3:5](https://github.com/binance/binance-spot-api-docs/blob/master/sbe/schemas/spot_3_5.xml).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BinanceSpotListStatus {
     pub event_time_us: i64,
     pub transaction_time_us: i64,
@@ -186,7 +186,7 @@ pub struct BinanceSpotListStatus {
 }
 
 /// Child identity within a Spot order-list lifecycle event.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BinanceSpotListOrder {
     pub order_id: i64,
     pub symbol: Ustr,
@@ -200,7 +200,7 @@ pub struct BinanceSpotListOrder {
 /// # References
 ///
 /// - <https://developers.binance.com/docs/binance-spot-api-docs/user-data-stream/event-outbound-account-position>
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceSpotAccountPositionMsg {
     /// Event type ("outboundAccountPosition").
     #[serde(rename = "e")]
@@ -217,7 +217,7 @@ pub struct BinanceSpotAccountPositionMsg {
 }
 
 /// Individual balance entry within an account position update.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceSpotBalanceEntry {
     /// Asset name.
     #[serde(rename = "a")]
@@ -238,7 +238,7 @@ pub struct BinanceSpotBalanceEntry {
 /// # References
 ///
 /// - <https://developers.binance.com/docs/binance-spot-api-docs/user-data-stream/event-balance-update>
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceSpotBalanceUpdateMsg {
     /// Event type ("balanceUpdate").
     #[serde(rename = "e")]
@@ -273,7 +273,7 @@ mod tests {
         assert_eq!(msg.symbol.as_str(), "ETHBTC");
         assert_eq!(msg.execution_type, BinanceSpotExecutionType::New);
         assert_eq!(msg.order_status, BinanceOrderStatus::New);
-        assert_eq!(msg.order_id, 4293153);
+        assert_eq!(msg.order_id, 4_293_153);
         assert_eq!(msg.side, BinanceSide::Buy);
     }
 
@@ -284,7 +284,7 @@ mod tests {
 
         assert_eq!(msg.execution_type, BinanceSpotExecutionType::Trade);
         assert_eq!(msg.order_status, BinanceOrderStatus::Filled);
-        assert_eq!(msg.trade_id, 98765432);
+        assert_eq!(msg.trade_id, 98_765_432);
         assert_eq!(msg.last_filled_qty, "1.00000000");
         assert_eq!(msg.last_filled_price, "2500.00000000");
         assert!(msg.is_maker);

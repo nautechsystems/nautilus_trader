@@ -14,15 +14,12 @@
 | `nightly` | [![version](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fnautechsystems%2Fnautilus_trader%2Fnightly%2Fversion.json)](https://packages.nautechsystems.io/simple/nautilus-trader/index.html) | [![build](https://github.com/nautechsystems/nautilus_trader/actions/workflows/build.yml/badge.svg?branch=nightly)](https://github.com/nautechsystems/nautilus_trader/actions/workflows/build.yml) |
 | `develop` | [![version](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fnautechsystems%2Fnautilus_trader%2Fdevelop%2Fversion.json)](https://packages.nautechsystems.io/simple/nautilus-trader/index.html) | [![build](https://github.com/nautechsystems/nautilus_trader/actions/workflows/build.yml/badge.svg?branch=develop)](https://github.com/nautechsystems/nautilus_trader/actions/workflows/build.yml) |
 
-| Platform           | Rust   | Python    |
-| :----------------- | :----- | :-------- |
-| `Linux (x86_64)`   | 1.99.1 | 3.13-3.15 |
-| `Linux (ARM64)`    | 1.99.1 | 3.13-3.15 |
-| `macOS (ARM64)`    | 1.99.1 | 3.13-3.15 |
-| `Windows (x86_64)` | 1.99.1 | 3.13-3.15 |
-
-Python 3.15 requires a [source build](docs/getting_started/installation.md#from-source)
-or a development wheel until the next PyPI release.
+| Platform           | Rust    | Python    |
+| :----------------- | :------ | :-------- |
+| `Linux (x86_64)`   | 1.100.0 | 3.13-3.15 |
+| `Linux (ARM64)`    | 1.100.0 | 3.13-3.15 |
+| `macOS (ARM64)`    | 1.100.0 | 3.13-3.15 |
+| `Windows (x86_64)` | 1.100.0 | 3.13-3.15 |
 
 - **Docs**: <https://nautilustrader.io/docs/>
 - **Website**: <https://nautilustrader.io>
@@ -114,13 +111,13 @@ The following integrations are available or planned; see [docs/integrations/](ht
 | [Binance](https://binance.com)                             | `BINANCE`             | Crypto Exchange (CEX)   | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/binance.md)             |
 | [Blockchain](docs/integrations/blockchain.md)              | `BLOCKCHAIN`          | DeFi Data Provider      | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/blockchain.md)          |
 | [Bybit](https://www.bybit.com)                             | `BYBIT`               | Crypto Exchange (CEX)   | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/bybit.md)               |
-| [CoinAPI](https://www.coinapi.io/?ref=nautilus)            | `COINAPI`             | Data Provider           | ![status](https://img.shields.io/badge/beta-yellow)  | [Guide](docs/integrations/coinapi.md)             |
+| [CoinAPI](https://www.coinapi.io/?ref=nautilus)            | `COINAPI`             | Data Provider           | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/coinapi.md)             |
 | [Coinbase](https://coinbase.com)                           | `COINBASE`            | Crypto Exchange (CEX)   | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/coinbase.md)            |
 | [Databento](https://databento.com)                         | `DATABENTO`           | Data Provider           | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/databento.md)           |
 | [Deribit](https://www.deribit.com)                         | `DERIBIT`             | Crypto Exchange (CEX)   | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/deribit.md)             |
 | [Derive](https://www.derive.xyz)                           | `DERIVE`              | Crypto Exchange (DEX)   | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/derive.md)              |
 | [dYdX](https://dydx.trade)                                 | `DYDX`                | Crypto Exchange (DEX)   | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/dydx.md)                |
-| [FinFeed](https://www.finfeedapi.com/?ref=nautilus)        | `FINFEED`             | Data Provider           | ![status](https://img.shields.io/badge/beta-yellow)  | [Guide](docs/integrations/finfeed.md)             |
+| [FinFeed](https://www.finfeedapi.com/?ref=nautilus)        | `FINFEED`             | Data Provider           | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/finfeed.md)             |
 | [Hyperliquid](https://hyperliquid.xyz)                     | `HYPERLIQUID`         | Crypto Exchange (DEX)   | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/hyperliquid.md)         |
 | [Interactive Brokers](https://www.interactivebrokers.com)  | `INTERACTIVE_BROKERS` | Brokerage (multi-venue) | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/interactive_brokers.md) |
 | [Kalshi](https://kalshi.com)                               | `KALSHI`              | Prediction Market (CEX) | ![status](https://img.shields.io/badge/beta-yellow)  | [Guide](docs/integrations/kalshi.md)              |
@@ -256,7 +253,7 @@ nautilus-model = { version = "*", features = ["high-precision"] }
 
 ## Installation
 
-For PyPI binary wheels, use Python 3.14. Install [nautilus_trader](https://pypi.org/project/nautilus_trader/)
+For PyPI binary wheels, use Python 3.13-3.15. Install [nautilus_trader](https://pypi.org/project/nautilus_trader/)
 in a virtual environment to isolate dependencies.
 
 **There are two supported ways to install**:
@@ -526,9 +523,10 @@ See the **Redis** section of the [Installation Guide](https://nautilustrader.io/
 
 A `Makefile` is provided to automate most installation and build tasks for development. Some of the targets include:
 
-- `make install`: Installs in `release` build mode with all dependency groups and extras.
+- `make install`: Syncs development dependencies and installs the package in `release` mode.
 - `make install-debug`: Same as `make install` but with `debug` build mode.
-- `make sync`: Installs Python dependencies without building the package.
+- `make sync`: Installs Python development and test dependencies without building the package.
+- `make sync-python-docs`: Installs the documentation dependencies on any supported Python version.
 - `make build`: Builds and installs the package in `release` mode (default).
 - `make build-debug`: Builds and installs the package in `debug` mode.
 - `make build-wheel`: Builds a wheel in `release` mode.
@@ -607,7 +605,8 @@ recorded in `.nautilus-engineering.lock`; project-specific policy and CI wiring 
 
 > [!TIP]
 >
-> Run `make build-debug` to compile after Rust changes for the most efficient development workflow.
+> Run `make build-debug` after Rust changes. Python-only edits take effect on the next import from
+> the editable installation.
 
 After changes to PyO3 bindings, stub annotations, or wrapped Rust docs, regenerate the
 generated Python artifacts from the repository root:
@@ -678,6 +677,12 @@ remain welcome. Keep those reports focused on the core behavior.
 ## License
 
 The source code for NautilusTrader is available on GitHub under the [GNU Lesser General Public License v3.0](https://www.gnu.org/licenses/lgpl-3.0.en.html).
+
+Python wheels and other builds with the `hypersync` feature include code from Envio's HyperSync SDK under MPL-2.0.
+Use the [NautilusTrader source release](https://github.com/nautechsystems/nautilus_trader/releases)
+that matches your build to obtain the modified source in `crates/adapters/blockchain/src/hypersync/types.rs`
+and the license in `crates/adapters/blockchain/licenses/`.
+
 Contributions to the project are welcome and require the completion of a standard [Contributor License Agreement (CLA)](https://github.com/nautechsystems/nautilus_trader/blob/develop/CLA.md).
 
 ---

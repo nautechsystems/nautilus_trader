@@ -15,12 +15,8 @@
 
 //! Conversion functions that translate AX API schemas into Nautilus types.
 
-use std::{
-    io::{Cursor, Write},
-    sync::LazyLock,
-};
+use std::io::{Cursor, Write};
 
-use ahash::RandomState;
 use anyhow::Context;
 use nautilus_core::nanos::UnixNanos;
 pub use nautilus_core::serialization::{
@@ -146,7 +142,7 @@ pub fn create_architect_trade_id(
     };
 
     // One-shot hashing avoids streaming setup for this fixed-size trade identity
-    let mut input = [0u8; TRADE_ID_DOMAIN.len() + 8 + 16 + 4 + 16 + 4 + 1];
+    let mut input = [0_u8; TRADE_ID_DOMAIN.len() + 8 + 16 + 4 + 16 + 4 + 1];
     let mut offset = 0;
     for part in [
         TRADE_ID_DOMAIN,
@@ -162,30 +158,16 @@ pub fn create_architect_trade_id(
         offset = end;
     }
 
-    let hash = blake3::hash(&input);
-
-    let mut digest = [0u8; 8];
-    digest.copy_from_slice(&hash.as_bytes()[..8]);
-    let suffix = u64::from_be_bytes(digest);
+    let suffix = blake3_prefix(&input);
 
     // Hold even a 20-digit timestamp so TradeId still rejects IDs beyond its capacity
-    let mut buffer = [0u8; 37];
+    let mut buffer = [0_u8; 37];
     let mut cursor = Cursor::new(buffer.as_mut_slice());
     write!(cursor, "{}-{suffix:016x}", ts_event.as_u64()).context(FAILED)?;
     let len = cursor.position() as usize;
 
     TradeId::from_bytes(&buffer[..len]).context(FAILED)
 }
-
-/// Cached hasher state for deterministic client order ID to cid conversion
-static CID_HASHER: LazyLock<RandomState> = LazyLock::new(|| {
-    RandomState::with_seeds(
-        0x517cc1b727220a95,
-        0x9b5c18c90c3c314d,
-        0x5851f42d4c957f2d,
-        0x14057b7ef767814f,
-    )
-});
 
 /// Maps a Nautilus [`BarSpecification`] to an [`AxCandleWidth`].
 ///
@@ -233,7 +215,14 @@ pub fn quantity_to_contracts(quantity: Quantity) -> anyhow::Result<u64> {
 /// Inbound WebSocket `cid` values remain `u64` because venue messages can exceed `int64`.
 #[must_use]
 pub fn client_order_id_to_cid(client_order_id: &ClientOrderId) -> u64 {
-    CID_HASHER.hash_one(client_order_id.inner()) & i64::MAX as u64
+    blake3_prefix(client_order_id.as_str().as_bytes()) & i64::MAX as u64
+}
+
+fn blake3_prefix(input: &[u8]) -> u64 {
+    let hash = blake3::hash(input);
+    let mut digest = [0_u8; 8];
+    digest.copy_from_slice(&hash.as_bytes()[..8]);
+    u64::from_be_bytes(digest)
 }
 
 /// Creates a [`ClientOrderId`] from a cid value.
@@ -397,16 +386,13 @@ mod tests {
     }
 
     #[rstest]
-    fn test_client_order_id_to_cid_deterministic() {
-        let coid = ClientOrderId::new("O-20240101-000001");
+    fn test_client_order_id_to_cid_stable_wire_value() {
+        let client_order_id = ClientOrderId::new("O-20240101-000001");
 
-        // Must produce same result across multiple calls
-        let cid1 = client_order_id_to_cid(&coid);
-        let cid2 = client_order_id_to_cid(&coid);
-        let cid3 = client_order_id_to_cid(&coid);
-
-        assert_eq!(cid1, cid2);
-        assert_eq!(cid2, cid3);
+        assert_eq!(
+            client_order_id_to_cid(&client_order_id),
+            8_319_973_616_005_520_571
+        );
     }
 
     #[rstest]
@@ -585,13 +571,13 @@ mod tests {
     #[rstest]
     fn test_ax_timestamp_s_to_unix_nanos_valid() {
         let result = ax_timestamp_s_to_unix_nanos(1_000).unwrap();
-        assert_eq!(result, UnixNanos::from(1_000_000_000_000u64));
+        assert_eq!(result, UnixNanos::from(1_000_000_000_000_u64));
     }
 
     #[rstest]
     fn test_ax_timestamp_s_to_unix_nanos_zero() {
         let result = ax_timestamp_s_to_unix_nanos(0).unwrap();
-        assert_eq!(result, UnixNanos::from(0u64));
+        assert_eq!(result, UnixNanos::from(0_u64));
     }
 
     #[rstest]
@@ -602,7 +588,7 @@ mod tests {
     #[rstest]
     fn test_ax_timestamp_ns_to_unix_nanos_valid() {
         let result = ax_timestamp_ns_to_unix_nanos(1_000_000_000).unwrap();
-        assert_eq!(result, UnixNanos::from(1_000_000_000u64));
+        assert_eq!(result, UnixNanos::from(1_000_000_000_u64));
     }
 
     #[rstest]
@@ -613,13 +599,13 @@ mod tests {
     #[rstest]
     fn test_ax_timestamp_stn_to_unix_nanos_combines_seconds_and_nanos() {
         let result = ax_timestamp_stn_to_unix_nanos(1_000, 500).unwrap();
-        assert_eq!(result, UnixNanos::from(1_000_000_000_500u64));
+        assert_eq!(result, UnixNanos::from(1_000_000_000_500_u64));
     }
 
     #[rstest]
     fn test_ax_timestamp_stn_to_unix_nanos_zero_nanos() {
         let result = ax_timestamp_stn_to_unix_nanos(1_000, 0).unwrap();
-        assert_eq!(result, UnixNanos::from(1_000_000_000_000u64));
+        assert_eq!(result, UnixNanos::from(1_000_000_000_000_u64));
     }
 
     #[rstest]
@@ -630,6 +616,6 @@ mod tests {
     #[rstest]
     fn test_ax_timestamp_stn_to_unix_nanos_negative_nanos_clamps_to_zero() {
         let result = ax_timestamp_stn_to_unix_nanos(1_000, -1).unwrap();
-        assert_eq!(result, UnixNanos::from(1_000_000_000_000u64));
+        assert_eq!(result, UnixNanos::from(1_000_000_000_000_u64));
     }
 }

@@ -24,7 +24,7 @@ use indexmap::IndexMap;
 use jiff::Timestamp;
 use nautilus_common::{
     cache::fifo::FifoCache,
-    clients::ExecutionClient,
+    clients::{ExecutionClient, ExecutionReportTask},
     enums::LogLevel,
     live::runner::get_exec_event_sender,
     messages::execution::{
@@ -34,6 +34,7 @@ use nautilus_common::{
         GeneratePositionStatusReportsBuilder, ModifyOrder, QueryAccount, QueryOrder, SubmitOrder,
         SubmitOrderList,
     },
+    msgbus::{InstrumentSubscription, TypedHandler, switchboard::get_instruments_pattern},
 };
 use nautilus_core::{
     DurationNanos, Params, UUID4, UnixNanos,
@@ -141,7 +142,7 @@ const WS_RECONNECT_SETUP_RETRY_DELAY: Duration = Duration::from_secs(1);
 pub struct BinanceSpotExecutionClient {
     core: ExecutionClientCore,
     clock: &'static AtomicTime,
-    config: BinanceExecutionClientConfig,
+    config: Arc<BinanceExecutionClientConfig>,
     emitter: ExecutionEventEmitter,
     dispatch_state: Arc<WsDispatchState>,
     lifecycle_lock: Arc<Mutex<()>>,
@@ -151,6 +152,7 @@ pub struct BinanceSpotExecutionClient {
     ws_trading_dispatch: Option<TaskRef>,
     ws_user_data_client: Arc<Mutex<Option<BinanceSpotWsTradingClient>>>,
     ws_user_data_dispatch: Option<TaskRef>,
+    instrument_subscription: Option<InstrumentSubscription>,
     listen_key: Option<SecretString>,
     us_credentials: Option<(SecretString, SecretString)>,
     ws_authenticated: Arc<tokio::sync::Notify>,
@@ -247,7 +249,7 @@ impl BinanceSpotExecutionClient {
         Ok(Self {
             core,
             clock,
-            config,
+            config: Arc::new(config),
             emitter,
             dispatch_state: Arc::new(WsDispatchState::default()),
             lifecycle_lock: Arc::new(Mutex::new(())),
@@ -257,6 +259,7 @@ impl BinanceSpotExecutionClient {
             ws_trading_dispatch: None,
             ws_user_data_client: Arc::new(Mutex::new(None)),
             ws_user_data_dispatch: None,
+            instrument_subscription: None,
             listen_key: None,
             us_credentials,
             ws_authenticated: Arc::new(tokio::sync::Notify::new()),
@@ -928,6 +931,53 @@ impl BinanceSpotExecutionClient {
     }
 }
 
+impl BinanceSpotExecutionClient {
+    fn subscribe_instruments(&mut self) {
+        if self.instrument_subscription.is_some() {
+            return;
+        }
+
+        let http_client = self.http_client.clone();
+        let config = self.config.clone();
+        self.instrument_subscription = Some(InstrumentSubscription::new(
+            get_instruments_pattern(self.venue()),
+            TypedHandler::from(move |instrument: &InstrumentAny| {
+                Self::apply_instrument(&http_client, &config, instrument.clone());
+            }),
+        ));
+    }
+
+    fn apply_instrument(
+        http_client: &BinanceSpotHttpClient,
+        config: &BinanceExecutionClientConfig,
+        instrument: InstrumentAny,
+    ) {
+        let InstrumentAny::CurrencyPair(pair) = &instrument else {
+            return;
+        };
+
+        if pair.id.venue != *BINANCE_VENUE {
+            return;
+        }
+
+        let Ok(selector) =
+            BinanceInstrumentSelector::new(&config.instrument_provider, config.product_type)
+        else {
+            return;
+        };
+
+        if selector.includes(
+            pair.id,
+            pair.raw_symbol.as_str(),
+            pair.base_currency.code.as_str(),
+            pair.quote_currency.code.as_str(),
+            None,
+        ) {
+            http_client.cache_execution_instrument(instrument);
+        }
+    }
+}
+
 #[async_trait(?Send)]
 impl ExecutionClient for BinanceSpotExecutionClient {
     fn is_connected(&self) -> bool {
@@ -946,6 +996,10 @@ impl ExecutionClient for BinanceSpotExecutionClient {
         *BINANCE_VENUE
     }
 
+    fn on_instrument(&mut self, instrument: InstrumentAny) {
+        Self::apply_instrument(&self.http_client, &self.config, instrument);
+    }
+
     fn oms_type(&self) -> OmsType {
         self.core.oms_type
     }
@@ -960,6 +1014,8 @@ impl ExecutionClient for BinanceSpotExecutionClient {
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
+        self.subscribe_instruments();
+
         if self.core.is_connected() && self.session_tasks.is_open() && self.pending_tasks.is_open()
         {
             return Ok(());
@@ -1009,7 +1065,6 @@ impl ExecutionClient for BinanceSpotExecutionClient {
                 log::warn!("No instruments returned for Binance Spot");
             } else {
                 log::debug!("Loaded {} Spot instruments", instruments.len());
-                self.http_client.cache_instruments(instruments);
             }
 
             self.core.set_instruments_initialized();
@@ -1207,14 +1262,14 @@ impl ExecutionClient for BinanceSpotExecutionClient {
             }
         }
 
-        let refresh_secs = self.config.instrument_refresh_interval_secs;
-        if refresh_secs > 0 {
+        let refresh_mins = self.config.update_instruments_interval_mins;
+        if refresh_mins > 0 {
             let http_client = self.http_client.clone();
             let provider = self.config.instrument_provider.clone();
             let us = self.config.us;
 
             self.session_tasks.spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_secs(refresh_secs));
+                let mut interval = tokio::time::interval(Duration::from_secs(refresh_mins.saturating_mul(60)));
                 interval.tick().await;
 
                 loop {
@@ -1317,6 +1372,8 @@ impl ExecutionClient for BinanceSpotExecutionClient {
     }
 
     fn start(&mut self) -> anyhow::Result<()> {
+        self.subscribe_instruments();
+
         if self.core.is_started() {
             return Ok(());
         }
@@ -1338,7 +1395,6 @@ impl ExecutionClient for BinanceSpotExecutionClient {
                     if instruments.is_empty() {
                         log::warn!("No instruments returned for Binance Spot");
                     } else {
-                        http_client.cache_instruments(instruments);
                         log::debug!("Instruments initialized");
                     }
                 }
@@ -1360,6 +1416,8 @@ impl ExecutionClient for BinanceSpotExecutionClient {
     }
 
     fn stop(&mut self) -> anyhow::Result<()> {
+        self.instrument_subscription.take();
+
         let was_started = self.core.is_started();
         self.core.set_stopped();
         self.begin_generation_shutdown();
@@ -1371,308 +1429,74 @@ impl ExecutionClient for BinanceSpotExecutionClient {
     }
 
     fn reset(&mut self) -> anyhow::Result<()> {
+        self.instrument_subscription.take();
+
         self.begin_generation_shutdown();
         Ok(())
     }
 
     fn dispose(&mut self) -> anyhow::Result<()> {
+        self.instrument_subscription.take();
+
         self.begin_generation_shutdown();
         Ok(())
+    }
+
+    fn generate_order_status_report_task(
+        &self,
+        cmd: &GenerateOrderStatusReport,
+    ) -> Option<ExecutionReportTask<Option<OrderStatusReport>>> {
+        let client = self.report_client();
+        let command = cmd.clone();
+        Some(ExecutionReportTask::new(
+            async move { client.collect_order_status_report(&command).await },
+            Ok,
+        ))
+    }
+
+    fn generate_order_status_reports_task(
+        &self,
+        cmd: &GenerateOrderStatusReports,
+    ) -> Option<ExecutionReportTask<Vec<OrderStatusReport>>> {
+        let client = self.report_client();
+        let command = cmd.clone();
+        Some(ExecutionReportTask::new(
+            async move { client.collect_order_status_reports(&command).await },
+            Ok,
+        ))
+    }
+
+    fn generate_fill_reports_task(
+        &self,
+        cmd: &GenerateFillReports,
+    ) -> Option<ExecutionReportTask<Vec<FillReport>>> {
+        let client = self.report_client();
+        let command = cmd.clone();
+        Some(ExecutionReportTask::new(
+            async move { client.collect_fill_reports(command).await },
+            Ok,
+        ))
     }
 
     async fn generate_order_status_report(
         &self,
         cmd: &GenerateOrderStatusReport,
     ) -> anyhow::Result<Option<OrderStatusReport>> {
-        let Some(instrument_id) = cmd.instrument_id else {
-            log::warn!("generate_order_status_report requires instrument_id: {cmd}");
-            return Ok(None);
-        };
-
-        anyhow::ensure!(
-            !self.config.instrument_provider.excludes(instrument_id),
-            "Cannot query Binance Spot order for excluded instrument {instrument_id}"
-        );
-
-        // Convert ClientOrderId to VenueOrderId if provided (API naming quirk)
-        let venue_order_id = cmd
-            .venue_order_id
-            .as_ref()
-            .map(|id| VenueOrderId::new(id.inner()));
-
-        let report = self
-            .http_client
-            .request_order_status_report(
-                self.core.account_id,
-                instrument_id,
-                venue_order_id,
-                cmd.client_order_id,
-            )
-            .await?;
-
-        Ok(report.map(|mut report| {
-            normalize_spot_order_status_report(&mut report, self.config.treat_expired_as_canceled);
-            report
-        }))
+        self.report_client().collect_order_status_report(cmd).await
     }
 
     async fn generate_order_status_reports(
         &self,
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
-        let start_dt = cmd.start.map(|nanos| nanos.to_datetime_utc());
-        let end_dt = cmd.end.map(|nanos| nanos.to_datetime_utc());
-
-        let mut reports = self
-            .http_client
-            .request_order_status_reports_scoped(
-                self.core.account_id,
-                cmd.instrument_id,
-                start_dt,
-                end_dt,
-                cmd.open_only,
-                None, // limit
-                Some(&self.config.instrument_provider),
-            )
-            .await?;
-
-        normalize_spot_order_status_reports(&mut reports, self.config.treat_expired_as_canceled);
-
-        crate::common::execution::log_report_receipt(
-            reports.len(),
-            "OrderStatusReport",
-            cmd.log_receipt_level,
-        );
-        Ok(reports)
+        self.report_client().collect_order_status_reports(cmd).await
     }
 
     async fn generate_fill_reports(
         &self,
         cmd: GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
-        let Some(instrument_id) = cmd.instrument_id else {
-            log::warn!("generate_fill_reports requires instrument_id for Binance Spot");
-            return Ok(Vec::new());
-        };
-
-        if self.config.instrument_provider.excludes(instrument_id) {
-            log::debug!("Dropping out-of-scope Binance Spot report request for {instrument_id}");
-            return Ok(Vec::new());
-        }
-
-        // Convert ClientOrderId to VenueOrderId if provided (API naming quirk)
-        let venue_order_id = cmd
-            .venue_order_id
-            .as_ref()
-            .map(|id| VenueOrderId::new(id.inner()));
-        let requested_start_time = cmd
-            .start
-            .map(|start| start.as_i64() / NANOSECONDS_IN_MILLISECOND as i64);
-        let requested_end_time = cmd
-            .end
-            .map(|end| end.as_i64() / NANOSECONDS_IN_MILLISECOND as i64);
-        if let (Some(start), Some(end)) = (requested_start_time, requested_end_time) {
-            anyhow::ensure!(
-                start <= end,
-                "fill report start time must not exceed end time"
-            );
-        }
-
-        let mut reports = Vec::new();
-        let mut seen_trade_ids = AHashSet::new();
-
-        if venue_order_id.is_some() {
-            let mut from_id = 0;
-
-            loop {
-                let page = self
-                    .http_client
-                    .request_fill_reports_with_cursor(
-                        self.core.account_id,
-                        instrument_id,
-                        venue_order_id,
-                        None,
-                        None,
-                        Some(from_id),
-                        Some(ACCOUNT_TRADES_PAGE_LIMIT),
-                    )
-                    .await?;
-
-                if page.is_empty() {
-                    break;
-                }
-
-                let page_len = page.len();
-                let max_trade_id = max_trade_id(&page)?;
-                let passed_end = requested_end_time.is_some_and(|end_time| {
-                    page.iter().any(|report| report_time_ms(report) > end_time)
-                });
-
-                reports.extend(page.into_iter().filter(|report| {
-                    requested_start_time
-                        .is_none_or(|start_time| report_time_ms(report) >= start_time)
-                        && requested_end_time
-                            .is_none_or(|end_time| report_time_ms(report) <= end_time)
-                        && seen_trade_ids.insert(report.trade_id)
-                }));
-
-                if page_len < ACCOUNT_TRADES_PAGE_LIMIT as usize || passed_end {
-                    break;
-                }
-
-                let next_from_id = max_trade_id
-                    .checked_add(1)
-                    .context("Binance Spot trade ID overflow during pagination")?;
-                anyhow::ensure!(
-                    next_from_id > from_id,
-                    "Binance Spot account-trades pagination made no progress"
-                );
-                from_id = next_from_id;
-            }
-        } else if let Some(query_start_time) = requested_start_time {
-            let query_end_time = requested_end_time.unwrap_or_else(|| {
-                self.clock.get_time_ns().as_i64() / NANOSECONDS_IN_MILLISECOND as i64
-            });
-            anyhow::ensure!(
-                query_start_time <= query_end_time,
-                "fill report start time must not exceed end time"
-            );
-            let mut window_start = query_start_time;
-
-            loop {
-                let window_end = window_start
-                    .saturating_add(ACCOUNT_TRADES_MAX_INTERVAL_MS)
-                    .min(query_end_time);
-                let mut from_id = None;
-
-                loop {
-                    let start = if from_id.is_none() {
-                        Some(
-                            Timestamp::from_millisecond(window_start)
-                                .context("invalid Binance Spot account-trades start time")?,
-                        )
-                    } else {
-                        None
-                    };
-                    let end = if from_id.is_none() {
-                        Some(
-                            Timestamp::from_millisecond(window_end)
-                                .context("invalid Binance Spot account-trades end time")?,
-                        )
-                    } else {
-                        None
-                    };
-                    let page = self
-                        .http_client
-                        .request_fill_reports_with_cursor(
-                            self.core.account_id,
-                            instrument_id,
-                            None,
-                            start,
-                            end,
-                            from_id,
-                            Some(ACCOUNT_TRADES_PAGE_LIMIT),
-                        )
-                        .await?;
-
-                    if page.is_empty() {
-                        break;
-                    }
-
-                    let page_len = page.len();
-                    let max_trade_id = max_trade_id(&page)?;
-                    let passed_window_end = page
-                        .iter()
-                        .any(|report| report_time_ms(report) > window_end);
-
-                    reports.extend(page.into_iter().filter(|report| {
-                        let report_time = report_time_ms(report);
-                        report_time >= window_start
-                            && report_time <= window_end
-                            && seen_trade_ids.insert(report.trade_id)
-                    }));
-
-                    if page_len < ACCOUNT_TRADES_PAGE_LIMIT as usize || passed_window_end {
-                        break;
-                    }
-
-                    let next_from_id = max_trade_id
-                        .checked_add(1)
-                        .context("Binance Spot trade ID overflow during pagination")?;
-                    anyhow::ensure!(
-                        from_id.is_none_or(|cursor| next_from_id > cursor),
-                        "Binance Spot account-trades pagination made no progress"
-                    );
-                    from_id = Some(next_from_id);
-                }
-
-                if window_end >= query_end_time {
-                    break;
-                }
-                window_start = window_end.saturating_add(1);
-            }
-        } else {
-            let mut from_id = 0;
-
-            loop {
-                let page = self
-                    .http_client
-                    .request_fill_reports_with_cursor(
-                        self.core.account_id,
-                        instrument_id,
-                        None,
-                        None,
-                        None,
-                        Some(from_id),
-                        Some(ACCOUNT_TRADES_PAGE_LIMIT),
-                    )
-                    .await?;
-
-                if page.is_empty() {
-                    break;
-                }
-
-                let page_len = page.len();
-                let max_trade_id = max_trade_id(&page)?;
-                let passed_end = requested_end_time.is_some_and(|end_time| {
-                    page.iter().any(|report| report_time_ms(report) > end_time)
-                });
-
-                reports.extend(page.into_iter().filter(|report| {
-                    requested_end_time.is_none_or(|end_time| report_time_ms(report) <= end_time)
-                        && seen_trade_ids.insert(report.trade_id)
-                }));
-
-                if page_len < ACCOUNT_TRADES_PAGE_LIMIT as usize || passed_end {
-                    break;
-                }
-
-                let next_from_id = max_trade_id
-                    .checked_add(1)
-                    .context("Binance Spot trade ID overflow during pagination")?;
-                anyhow::ensure!(
-                    next_from_id > from_id,
-                    "Binance Spot account-trades pagination made no progress"
-                );
-                from_id = next_from_id;
-            }
-        }
-
-        let mut reports_with_trade_ids = reports
-            .into_iter()
-            .map(|report| parse_trade_id(&report).map(|trade_id| (report, trade_id)))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        reports_with_trade_ids
-            .sort_unstable_by_key(|(report, trade_id)| (report.ts_event, *trade_id));
-        crate::common::execution::log_report_receipt(
-            reports_with_trade_ids.len(),
-            "FillReport",
-            cmd.log_receipt_level,
-        );
-        Ok(reports_with_trade_ids
-            .into_iter()
-            .map(|(report, _)| report)
-            .collect())
+        self.report_client().collect_fill_reports(cmd).await
     }
 
     async fn generate_position_status_reports(
@@ -1696,7 +1520,6 @@ impl ExecutionClient for BinanceSpotExecutionClient {
         log::info!("Generating ExecutionMassStatus (lookback_mins={lookback_mins:?})");
 
         let ts_now = self.clock.get_time_ns();
-
         let start = lookback_mins
             .map(DurationNanos::try_from_mins)
             .transpose()?
@@ -1726,6 +1549,7 @@ impl ExecutionClient for BinanceSpotExecutionClient {
             .iter()
             .map(|report| report.instrument_id)
             .collect();
+
         {
             let cache = self.core.cache();
             instrument_ids.extend(cache.external_order_claim_instrument_ids(None));
@@ -1771,6 +1595,7 @@ impl ExecutionClient for BinanceSpotExecutionClient {
             &self.config.instrument_provider,
             self.config.product_type,
         )?;
+
         instrument_ids.extend(
             self.http_client
                 .instrument_ids_reconciliation()
@@ -1883,7 +1708,6 @@ impl ExecutionClient for BinanceSpotExecutionClient {
 
     fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
         let order = self.core.cache().try_order_owned(&cmd.client_order_id)?;
-
         if order.is_closed() {
             let client_order_id = order.client_order_id();
             log::warn!("Cannot submit closed order {client_order_id}");
@@ -1910,6 +1734,7 @@ impl ExecutionClient for BinanceSpotExecutionClient {
                     let reason = OrderDeniedReason::ValidationFailed {
                         detail: e.to_string(),
                     };
+
                     self.emitter.emit_order_denied(&order, &reason.to_string());
                     return Ok(());
                 }
@@ -1933,16 +1758,15 @@ impl ExecutionClient for BinanceSpotExecutionClient {
         self.ensure_ws_user_data_active()?;
 
         let orders = self.core.get_orders_for_list(&cmd.order_list)?;
-
         if let Some(reason) = orders
             .iter()
             .find_map(|order| validate_order(order, self.config.use_gtd).err())
         {
             let reason = reason.to_string();
-
             for order in &orders {
                 self.emitter.emit_order_denied(order, &reason);
             }
+
             return Ok(());
         }
 
@@ -2279,11 +2103,11 @@ impl ExecutionClient for BinanceSpotExecutionClient {
         if self.ws_order_transport_active() {
             let ws_client = self.ws_trading_client.as_ref().unwrap().clone();
             let symbol = cmd.instrument_id.symbol.to_string();
-
             self.spawn_task("cancel_all_orders_ws", async move {
                 if let Err(e) = ws_client.cancel_all_orders(symbol).await {
                     log::error!("WS cancel_all_orders failed: {e}");
                 }
+
                 // Individual cancel confirmations dispatched via WS trading message loop
                 Ok(())
             });
@@ -2332,6 +2156,7 @@ impl ExecutionClient for BinanceSpotExecutionClient {
                     );
                     continue;
                 }
+
                 let strategy_id = strategy_lookup
                     .get(&client_order_id)
                     .copied()
@@ -2380,12 +2205,345 @@ impl ExecutionClient for BinanceSpotExecutionClient {
     }
 }
 
+const BINANCE_SPOT_SUPPORTED_ORDER_TYPES: &[OrderType] = &[
+    OrderType::Market,
+    OrderType::Limit,
+    OrderType::StopMarket,
+    OrderType::StopLimit,
+    OrderType::MarketIfTouched,
+    OrderType::LimitIfTouched,
+];
+
+impl BinanceSpotExecutionClient {
+    fn report_client(&self) -> SpotReportClient {
+        SpotReportClient {
+            clock: self.clock,
+            account_id: self.core.account_id,
+            http_client: self.http_client.clone(),
+            config: Arc::clone(&self.config),
+        }
+    }
+}
+
+struct SpotReportClient {
+    clock: &'static AtomicTime,
+    account_id: AccountId,
+    http_client: BinanceSpotHttpClient,
+    config: Arc<BinanceExecutionClientConfig>,
+}
+
+impl SpotReportClient {
+    async fn collect_order_status_report(
+        &self,
+        cmd: &GenerateOrderStatusReport,
+    ) -> anyhow::Result<Option<OrderStatusReport>> {
+        let Some(instrument_id) = cmd.instrument_id else {
+            log::warn!("generate_order_status_report requires instrument_id: {cmd}");
+            return Ok(None);
+        };
+
+        anyhow::ensure!(
+            !self.config.instrument_provider.excludes(instrument_id),
+            "Cannot query Binance Spot order for excluded instrument {instrument_id}"
+        );
+
+        // Convert ClientOrderId to VenueOrderId if provided (API naming quirk)
+        let venue_order_id = cmd
+            .venue_order_id
+            .as_ref()
+            .map(|id| VenueOrderId::new(id.inner()));
+
+        let report = self
+            .http_client
+            .request_order_status_report(
+                self.account_id,
+                instrument_id,
+                venue_order_id,
+                cmd.client_order_id,
+            )
+            .await?;
+
+        Ok(report.map(|mut report| {
+            normalize_spot_order_status_report(&mut report, self.config.treat_expired_as_canceled);
+            report
+        }))
+    }
+
+    async fn collect_order_status_reports(
+        &self,
+        cmd: &GenerateOrderStatusReports,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        let start_dt = cmd.start.map(|nanos| nanos.to_datetime_utc());
+        let end_dt = cmd.end.map(|nanos| nanos.to_datetime_utc());
+
+        let mut reports = self
+            .http_client
+            .request_order_status_reports_scoped(
+                self.account_id,
+                cmd.instrument_id,
+                start_dt,
+                end_dt,
+                cmd.open_only,
+                None, // limit
+                Some(&self.config.instrument_provider),
+            )
+            .await?;
+
+        normalize_spot_order_status_reports(&mut reports, self.config.treat_expired_as_canceled);
+
+        crate::common::execution::log_report_receipt(
+            reports.len(),
+            "OrderStatusReport",
+            cmd.log_receipt_level,
+        );
+        Ok(reports)
+    }
+
+    async fn collect_fill_reports(
+        &self,
+        cmd: GenerateFillReports,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        let Some(instrument_id) = cmd.instrument_id else {
+            log::warn!("generate_fill_reports requires instrument_id for Binance Spot");
+            return Ok(Vec::new());
+        };
+
+        if self.config.instrument_provider.excludes(instrument_id) {
+            log::debug!("Dropping out-of-scope Binance Spot report request for {instrument_id}");
+            return Ok(Vec::new());
+        }
+
+        // Convert ClientOrderId to VenueOrderId if provided (API naming quirk)
+        let venue_order_id = cmd
+            .venue_order_id
+            .as_ref()
+            .map(|id| VenueOrderId::new(id.inner()));
+        let requested_start_time = cmd
+            .start
+            .map(|start| start.as_i64() / NANOSECONDS_IN_MILLISECOND as i64);
+        let requested_end_time = cmd
+            .end
+            .map(|end| end.as_i64() / NANOSECONDS_IN_MILLISECOND as i64);
+
+        if let (Some(start), Some(end)) = (requested_start_time, requested_end_time) {
+            anyhow::ensure!(
+                start <= end,
+                "fill report start time must not exceed end time"
+            );
+        }
+
+        let mut reports = Vec::new();
+        let mut seen_trade_ids = AHashSet::new();
+
+        if venue_order_id.is_some() {
+            let mut from_id = 0;
+
+            loop {
+                let page = self
+                    .http_client
+                    .request_fill_reports_with_cursor(
+                        self.account_id,
+                        instrument_id,
+                        venue_order_id,
+                        None,
+                        None,
+                        Some(from_id),
+                        Some(ACCOUNT_TRADES_PAGE_LIMIT),
+                    )
+                    .await?;
+
+                if page.is_empty() {
+                    break;
+                }
+
+                let page_len = page.len();
+                let max_trade_id = max_trade_id(&page)?;
+
+                let passed_end = requested_end_time.is_some_and(|end_time| {
+                    page.iter().any(|report| report_time_ms(report) > end_time)
+                });
+
+                reports.extend(page.into_iter().filter(|report| {
+                    requested_start_time
+                        .is_none_or(|start_time| report_time_ms(report) >= start_time)
+                        && requested_end_time
+                            .is_none_or(|end_time| report_time_ms(report) <= end_time)
+                        && seen_trade_ids.insert(report.trade_id)
+                }));
+
+                if page_len < ACCOUNT_TRADES_PAGE_LIMIT as usize || passed_end {
+                    break;
+                }
+
+                let next_from_id = max_trade_id
+                    .checked_add(1)
+                    .context("Binance Spot trade ID overflow during pagination")?;
+                anyhow::ensure!(
+                    next_from_id > from_id,
+                    "Binance Spot account-trades pagination made no progress"
+                );
+                from_id = next_from_id;
+            }
+        } else if let Some(query_start_time) = requested_start_time {
+            let query_end_time = requested_end_time.unwrap_or_else(|| {
+                self.clock.get_time_ns().as_i64() / NANOSECONDS_IN_MILLISECOND as i64
+            });
+
+            anyhow::ensure!(
+                query_start_time <= query_end_time,
+                "fill report start time must not exceed end time"
+            );
+            let mut window_start = query_start_time;
+            loop {
+                let window_end = window_start
+                    .saturating_add(ACCOUNT_TRADES_MAX_INTERVAL_MS)
+                    .min(query_end_time);
+                let mut from_id = None;
+                loop {
+                    let start = if from_id.is_none() {
+                        Some(
+                            Timestamp::from_millisecond(window_start)
+                                .context("invalid Binance Spot account-trades start time")?,
+                        )
+                    } else {
+                        None
+                    };
+
+                    let end = if from_id.is_none() {
+                        Some(
+                            Timestamp::from_millisecond(window_end)
+                                .context("invalid Binance Spot account-trades end time")?,
+                        )
+                    } else {
+                        None
+                    };
+
+                    let page = self
+                        .http_client
+                        .request_fill_reports_with_cursor(
+                            self.account_id,
+                            instrument_id,
+                            None,
+                            start,
+                            end,
+                            from_id,
+                            Some(ACCOUNT_TRADES_PAGE_LIMIT),
+                        )
+                        .await?;
+
+                    if page.is_empty() {
+                        break;
+                    }
+
+                    let page_len = page.len();
+                    let max_trade_id = max_trade_id(&page)?;
+                    let passed_window_end = page
+                        .iter()
+                        .any(|report| report_time_ms(report) > window_end);
+
+                    reports.extend(page.into_iter().filter(|report| {
+                        let report_time = report_time_ms(report);
+                        report_time >= window_start
+                            && report_time <= window_end
+                            && seen_trade_ids.insert(report.trade_id)
+                    }));
+
+                    if page_len < ACCOUNT_TRADES_PAGE_LIMIT as usize || passed_window_end {
+                        break;
+                    }
+
+                    let next_from_id = max_trade_id
+                        .checked_add(1)
+                        .context("Binance Spot trade ID overflow during pagination")?;
+                    anyhow::ensure!(
+                        from_id.is_none_or(|cursor| next_from_id > cursor),
+                        "Binance Spot account-trades pagination made no progress"
+                    );
+                    from_id = Some(next_from_id);
+                }
+
+                if window_end >= query_end_time {
+                    break;
+                }
+
+                window_start = window_end.saturating_add(1);
+            }
+        } else {
+            let mut from_id = 0;
+
+            loop {
+                let page = self
+                    .http_client
+                    .request_fill_reports_with_cursor(
+                        self.account_id,
+                        instrument_id,
+                        None,
+                        None,
+                        None,
+                        Some(from_id),
+                        Some(ACCOUNT_TRADES_PAGE_LIMIT),
+                    )
+                    .await?;
+
+                if page.is_empty() {
+                    break;
+                }
+
+                let page_len = page.len();
+                let max_trade_id = max_trade_id(&page)?;
+
+                let passed_end = requested_end_time.is_some_and(|end_time| {
+                    page.iter().any(|report| report_time_ms(report) > end_time)
+                });
+
+                reports.extend(page.into_iter().filter(|report| {
+                    requested_end_time.is_none_or(|end_time| report_time_ms(report) <= end_time)
+                        && seen_trade_ids.insert(report.trade_id)
+                }));
+
+                if page_len < ACCOUNT_TRADES_PAGE_LIMIT as usize || passed_end {
+                    break;
+                }
+
+                let next_from_id = max_trade_id
+                    .checked_add(1)
+                    .context("Binance Spot trade ID overflow during pagination")?;
+                anyhow::ensure!(
+                    next_from_id > from_id,
+                    "Binance Spot account-trades pagination made no progress"
+                );
+                from_id = next_from_id;
+            }
+        }
+
+        let mut reports_with_trade_ids = reports
+            .into_iter()
+            .map(|report| parse_trade_id(&report).map(|trade_id| (report, trade_id)))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        reports_with_trade_ids
+            .sort_unstable_by_key(|(report, trade_id)| (report.ts_event, *trade_id));
+        crate::common::execution::log_report_receipt(
+            reports_with_trade_ids.len(),
+            "FillReport",
+            cmd.log_receipt_level,
+        );
+        Ok(reports_with_trade_ids
+            .into_iter()
+            .map(|(report, _)| report)
+            .collect())
+    }
+}
+
 fn validate_order(order: &impl Order, use_gtd: bool) -> Result<(), OrderDeniedReason> {
     if order.is_reduce_only() {
         return Err(OrderDeniedReason::UnsupportedReduceOnly);
     }
 
     let order_type = order.order_type();
+    if !BINANCE_SPOT_SUPPORTED_ORDER_TYPES.contains(&order_type) {
+        return Err(OrderDeniedReason::UnsupportedOrderType { order_type });
+    }
+
     let venue_type = order_type_to_binance_spot(order_type, order.is_post_only())
         .map_err(|_| OrderDeniedReason::UnsupportedOrderType { order_type })?;
 
@@ -5024,7 +5182,7 @@ mod tests {
         let (emitter, mut rx) = create_test_emitter(clock);
         let client = create_test_http_client(clock);
         let account_id = AccountId::from("BINANCE-001");
-        let ts_init = UnixNanos::from(1_734_300_000_999_888_000u64);
+        let ts_init = UnixNanos::from(1_734_300_000_999_888_000_u64);
         let seen = Arc::new(Mutex::new(FifoCache::new()));
         let json = crate::common::testing::load_fixture_string(
             "spot/user_data_json/execution_report_new.json",
@@ -5863,7 +6021,7 @@ mod tests {
         );
         let mut report: BinanceSpotExecutionReport = serde_json::from_str(&json).unwrap();
         report.execution_type = terminal_type;
-        let ts_init = UnixNanos::from(1_734_300_000_999_888_000u64);
+        let ts_init = UnixNanos::from(1_734_300_000_999_888_000_u64);
 
         let dispatch = |report: &BinanceSpotExecutionReport| {
             dispatch_execution_report(
@@ -5927,7 +6085,7 @@ mod tests {
             LiquiditySide::Maker,
             Some(cid),
             None,
-            UnixNanos::from(1_709_654_401_000_000_000u64),
+            UnixNanos::from(1_709_654_401_000_000_000_u64),
             ts_init,
             Some(fill.report_id),
         );
@@ -6304,7 +6462,7 @@ mod tests {
                 false,
                 &state,
                 &seen_trade_ids,
-                UnixNanos::from(1709654402000000000),
+                UnixNanos::from(1_709_654_402_000_000_000),
             );
         };
 
@@ -6727,7 +6885,7 @@ mod tests {
         .unwrap();
 
         assert!(cancel_id.len() <= 36);
-        assert_eq!(params.cancel_order_id, Some(12345678));
+        assert_eq!(params.cancel_order_id, Some(12_345_678));
         assert_eq!(
             params.cancel_new_client_order_id.as_deref(),
             Some(cancel_id.as_str())
@@ -6949,7 +7107,7 @@ mod tests {
                 assert_eq!(event.venue_order_id, Some(VenueOrderId::from("12345678")));
                 assert_eq!(
                     event.ts_event,
-                    UnixNanos::from(1_709_654_402_000_000_000u64)
+                    UnixNanos::from(1_709_654_402_000_000_000_u64)
                 );
             }
             other => panic!("Expected OrderCanceled, was {other:?}"),
@@ -7047,7 +7205,7 @@ mod tests {
                 assert_eq!(report.order_status, OrderStatus::Canceled);
                 assert_eq!(
                     report.ts_last,
-                    UnixNanos::from(1_709_654_402_000_000_000u64)
+                    UnixNanos::from(1_709_654_402_000_000_000_u64)
                 );
             }
             other => panic!("Expected order status report, was {other:?}"),

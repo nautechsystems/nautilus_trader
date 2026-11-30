@@ -23,7 +23,7 @@ use std::{
     collections::VecDeque,
     net::SocketAddr,
     rc::Rc,
-    sync::{LazyLock, atomic::Ordering},
+    sync::{Arc, LazyLock, atomic::Ordering},
     time::Duration,
 };
 
@@ -324,6 +324,72 @@ async fn test_exec_client_bulk_position_coverage_by_product_type(
         client.provides_bulk_position_coverage(InstrumentId::from(instrument_id)),
         expected
     );
+}
+
+#[rstest]
+#[case::excluded(
+    true,
+    log::Level::Debug,
+    "Skipping out-of-scope fill report for UNLOADEDUSDT-LINEAR.BYBIT"
+)]
+#[case::missing(
+    false,
+    log::Level::Warn,
+    "Instrument UNLOADEDUSDT-LINEAR.BYBIT missing from reconciliation cache, history is incomplete"
+)]
+#[tokio::test]
+async fn test_reconciliation_instrument_miss_log_level(
+    #[case] scoped: bool,
+    #[case] level: log::Level,
+    #[case] message: &str,
+) {
+    let _capture = client_logging::capture_logs().await;
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut config = create_test_exec_config(addr);
+    if scoped {
+        config.load_ids = Some(vec![InstrumentId::from("ETHUSDT-LINEAR.BYBIT")]);
+    }
+
+    let (mut client, _rx, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+    client.connect().await.unwrap();
+    let mut response = load_test_data("http_get_executions.json");
+    response["result"]["nextPageCursor"] = json!("");
+    response["result"]["list"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    response["result"]["list"][0]["symbol"] = json!("UNLOADEDUSDT");
+    *state.execution_response.lock().await = Some(response);
+
+    let command = GenerateFillReports::new(
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let result = client.generate_fill_reports(command).await;
+
+    if scoped {
+        assert_eq!(result.unwrap(), vec![]);
+    } else {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "in-scope historical instruments missing from reconciliation cache"
+        );
+    }
+
+    let relevant: Vec<_> = client_logging::messages()
+        .into_iter()
+        .filter(|(_, text)| text == message)
+        .collect();
+    assert_eq!(relevant, vec![(level, message.to_string())]);
+    client.disconnect().await.unwrap();
 }
 
 #[rstest]
@@ -633,15 +699,7 @@ async fn test_exec_client_connect_disconnect(
     );
     drop(subs);
 
-    if use_ws_execution_fast {
-        wait_until_async(
-            || async { state.fee_rate_requests.load(Ordering::Relaxed) == 1 },
-            Duration::from_secs(5),
-        )
-        .await;
-    } else {
-        assert_eq!(state.fee_rate_requests.load(Ordering::Relaxed), 0);
-    }
+    assert_eq!(state.fee_rate_requests.load(Ordering::Relaxed), 1);
 
     client.disconnect().await.unwrap();
     assert!(!client.is_connected());
@@ -650,6 +708,204 @@ async fn test_exec_client_connect_disconnect(
             .iter()
             .all(|endpoint| registry.handle(*BYBIT_CLIENT_ID, *endpoint).is_none())
     );
+}
+
+#[rstest]
+#[case::venue_error(false)]
+#[case::timeout(true)]
+#[tokio::test]
+async fn test_connect_awaits_concurrent_fee_requests_and_tolerates_category_failure(
+    #[case] stall_spot: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut config = create_test_exec_config(addr);
+    config.product_types = vec![BybitProductType::Spot, BybitProductType::Linear];
+    let (mut client, _rx, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+
+    let http = client.http_client.clone();
+    let spot_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *state.spot_fee_rate_gate.lock().await = Some(spot_gate.clone());
+    let mut fees = load_test_data("http_get_fee_rate.json");
+    fees["result"]["list"][0]["makerFeeRate"] = json!("-0.0001");
+    let denied = json!({"retCode":10005, "retMsg":"Permission denied", "result":{}});
+    state.fee_rate_responses.lock().await.extend([
+        (
+            "spot".to_string(),
+            if stall_spot { fees.clone() } else { denied },
+        ),
+        ("linear".to_string(), fees),
+    ]);
+
+    {
+        let mut connect = std::pin::pin!(client.connect());
+        tokio::select! {
+            result = &mut connect => panic!("Connection completed while spot fee request was pending: {result:?}"),
+            () = wait_until_async(
+                || async {
+                    state.fee_rate_requests.load(Ordering::Relaxed) == 2
+                        && http.has_maker_rebate(BybitProductType::Linear, "BTCUSDT")
+                },
+                Duration::from_secs(5),
+            ) => {}
+        }
+
+        if stall_spot {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::time::resume();
+        } else {
+            spot_gate.add_permits(1);
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), connect)
+            .await
+            .expect("fee lookup held startup past its deadline")
+            .unwrap();
+    }
+
+    assert!(client.is_connected());
+    assert!(
+        client
+            .http_client
+            .has_maker_rebate(BybitProductType::Linear, "BTCUSDT")
+    );
+    assert!(
+        !client
+            .http_client
+            .has_maker_rebate(BybitProductType::Spot, "BTCUSDT")
+    );
+
+    if stall_spot {
+        spot_gate.add_permits(1);
+        wait_until_async(
+            || async { http.has_maker_rebate(BybitProductType::Spot, "BTCUSDT") },
+            Duration::from_secs(3),
+        )
+        .await;
+    }
+
+    assert_eq!(state.fee_rate_requests.load(Ordering::Relaxed), 2);
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_fast_connect_rejects_missing_fees_while_sibling_lookup_is_pending() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut config = create_test_exec_config(addr);
+    config.product_types = vec![BybitProductType::Spot, BybitProductType::Linear];
+    config.use_ws_execution_fast = true;
+    let (mut client, _rx, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+    *state.spot_fee_rate_gate.lock().await = Some(Arc::new(tokio::sync::Semaphore::new(0)));
+    state.fee_rate_responses.lock().await.insert(
+        "linear".to_string(),
+        json!({"retCode":10005, "retMsg":"Permission denied", "result":{}}),
+    );
+
+    let error = tokio::time::timeout(Duration::from_secs(3), client.connect())
+        .await
+        .expect("failed fast fee lookup waited for stalled spot response")
+        .unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .starts_with("failed to request Linear execution fee rates: "),
+        "{error}"
+    );
+    assert!(!client.is_connected());
+}
+
+#[rstest]
+#[case::stop(ExecutionClient::stop)]
+#[case::reset(ExecutionClient::reset)]
+#[case::dispose(ExecutionClient::dispose)]
+#[tokio::test]
+async fn test_exec_client_shutdown_after_direct_connect(
+    #[case] shutdown: fn(&mut BybitExecutionClient) -> anyhow::Result<()>,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+    client.connect().await.unwrap();
+
+    shutdown(&mut client).unwrap();
+    shutdown(&mut client).unwrap();
+
+    assert!(!client.is_connected());
+    assert!(!client.pending_tasks.is_open());
+    assert!(!client.session_tasks.is_open());
+    assert!(!client.ws_private.is_active());
+    assert!(!client.ws_trade.is_active());
+    client.disconnect().await.unwrap();
+    wait_until_async(
+        || async { *state.ws_connection_count.lock().await == 0 },
+        Duration::from_secs(2),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_exec_client_restart_reloads_instruments() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut config = create_test_exec_config(addr);
+    config.product_types = vec![BybitProductType::Spot, BybitProductType::Linear];
+    let (mut client, mut rx, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+    state.instruments_empty.store(true, Ordering::Relaxed);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    assert!(client.http_client.instruments_cache.is_empty());
+
+    client.stop().unwrap();
+    client.disconnect().await.unwrap();
+    state.instruments_empty.store(false, Ordering::Relaxed);
+    let execution = load_test_data("ws_account_execution.json");
+    *state.subscription_execution.lock().await = Some(execution);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let fill = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = rx.recv().await.unwrap() {
+                break fill;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let instruments = client.http_client.instruments_cache.load();
+    let mut symbols: Vec<_> = instruments.keys().map(Ustr::as_str).collect();
+    symbols.sort_unstable();
+    assert_eq!(
+        state
+            .private_connections_at_instrument_request
+            .lock()
+            .await
+            .as_slice(),
+        [0, 0, 1, 1]
+    );
+    assert_eq!(
+        fill.instrument_id,
+        InstrumentId::from("BTCUSDT-LINEAR.BYBIT")
+    );
+    assert_eq!(
+        fill.trade_id,
+        TradeId::from("0ab1bdf7-4219-438b-b30a-32ec863018f7")
+    );
+    assert_eq!(
+        symbols,
+        [
+            "BTCUSDT-LINEAR",
+            "BTCUSDT-SPOT",
+            "ETHUSDT-LINEAR",
+            "ETHUSDT-SPOT",
+            "SOLUSDT-LINEAR"
+        ]
+    );
+    client.disconnect().await.unwrap();
 }
 
 #[rstest]
@@ -1702,6 +1958,104 @@ async fn test_query_account_unknown_action_refreshes_account_state() {
     client.disconnect().await.unwrap();
 }
 
+#[tokio::test]
+async fn test_submit_order_list_correlates_rejection_in_split_rebate_batch() {
+    use nautilus_common::messages::execution::SubmitOrderList;
+    use nautilus_model::orders::OrderList;
+
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    let mut fees = load_test_data("http_get_fee_rate.json");
+    fees["result"]["list"][0]["makerFeeRate"] = json!("-0.0001");
+    state
+        .fee_rate_responses
+        .lock()
+        .await
+        .insert("linear".to_string(), fees);
+    state.create_batch_results.lock().await.extend([
+        json!([{"code":0,"msg":"OK"}]),
+        json!([{"code":0,"msg":"OK"},{"code":110_017,"msg":"Reduce-only rule not satisfied"}]),
+    ]);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+    client.connect().await.unwrap();
+    client.start().unwrap();
+    let instrument = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+    let ids = ["limit", "market-first", "market-rejected"].map(ClientOrderId::from);
+    let strategy = StrategyId::from("S-001");
+    let mut inits = Vec::new();
+
+    for (id, order_type) in
+        ids.into_iter()
+            .zip([OrderType::Limit, OrderType::Market, OrderType::Market])
+    {
+        let mut builder = OrderTestBuilder::new(order_type);
+        builder
+            .instrument_id(instrument)
+            .client_order_id(id)
+            .strategy_id(strategy)
+            .quantity(Quantity::from("0.01"))
+            .side(OrderSide::Buy);
+
+        if order_type == OrderType::Limit {
+            builder.price(Price::from("50000"));
+        }
+
+        let order = builder.build();
+        inits.push(order.init_event().clone());
+        cache
+            .borrow_mut()
+            .add_order(order, None, Some(*BYBIT_CLIENT_ID), false)
+            .unwrap();
+    }
+
+    let list = OrderList::new(
+        OrderListId::from("split-fees"),
+        instrument,
+        strategy,
+        ids.to_vec(),
+        UnixNanos::default(),
+    );
+
+    client
+        .submit_order_list(SubmitOrderList::new(
+            TraderId::from("TESTER-001"),
+            Some(*BYBIT_CLIENT_ID),
+            strategy,
+            list,
+            inits,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap();
+
+    let rejection = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let ExecutionEvent::Order(OrderEventAny::Rejected(event)) = rx.recv().await.unwrap()
+            {
+                break event;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(rejection.client_order_id, ids[2]);
+    assert_eq!(rejection.reason.as_str(), "Reduce-only rule not satisfied");
+    let payloads = state.trade_order_payloads.lock().await;
+    assert_eq!(payloads.len(), 2);
+    assert!(payloads[0]["header"].get("Referer").is_none());
+    assert_eq!(payloads[1]["header"]["Referer"], "Qy000878");
+    drop(payloads);
+    assert!(client.dispatch_state.order_identities.contains_key(&ids[0]));
+    assert!(client.dispatch_state.order_identities.contains_key(&ids[1]));
+    assert!(!client.dispatch_state.order_identities.contains_key(&ids[2]));
+    client.disconnect().await.unwrap();
+}
+
 #[rstest]
 #[tokio::test]
 async fn test_exec_client_submit_order_list_demo() {
@@ -2171,6 +2525,7 @@ async fn test_exec_client_demo_cancel_filled_confirmation_emits_no_event() {
 
 #[rstest]
 #[tokio::test]
+#[allow(clippy::unreadable_literal, reason = "Bybit error codes")]
 async fn test_exec_client_demo_batch_cancel_failure_preserves_owning_strategies() {
     let (addr, state) = start_test_server().await.unwrap();
     let (mut client, mut rx, cache) = create_test_demo_execution_client(addr);
@@ -2691,6 +3046,7 @@ async fn test_exec_client_batch_modify_orders_payload(#[values(true, false)] dem
 
 #[rstest]
 #[tokio::test]
+#[allow(clippy::unreadable_literal, reason = "Bybit error codes")]
 async fn test_exec_client_batch_modify_venue_rejection_uses_amend_correlation() {
     let (addr, state) = start_test_server().await.unwrap();
     let (mut client, mut rx, cache) = create_test_execution_client(addr);

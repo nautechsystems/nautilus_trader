@@ -36,7 +36,7 @@ const DEDUP_CAPACITY: usize = 10_000;
 
 /// Order identity context stored at submission time, used by the WS dispatch
 /// task to produce proper order events without Cache access.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct OrderIdentity {
     pub instrument_id: InstrumentId,
     pub strategy_id: StrategyId,

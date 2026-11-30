@@ -511,16 +511,6 @@ impl PolymarketPolyBoltFeed {
         !self.inner.subscriptions.is_empty()
     }
 
-    #[cfg(test)]
-    pub(crate) fn proxy_url(&self) -> Option<&ProxyUrl> {
-        self.inner.proxy_url.as_ref()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_authenticated(&self) -> bool {
-        self.inner.auth.is_authenticated()
-    }
-
     pub(crate) fn track_subscribe(&self, data_type: DataType) -> anyhow::Result<bool> {
         let parsed = ParsedSubscription::from_data_type(&data_type)?;
 
@@ -943,19 +933,6 @@ impl PolymarketPolyBoltFeed {
             None => true,
             Some(ws) => ws.is_disconnected(),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn tracked_subscription_count(&self) -> usize {
-        self.inner.subscriptions.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn tracked_data_type_count(&self, key: &str) -> usize {
-        self.inner
-            .subscriptions
-            .get(key)
-            .map_or(0, |entry| entry.data_types.len())
     }
 
     fn current_ws(&self) -> Option<Arc<WebSocketClient>> {
@@ -1986,17 +1963,13 @@ impl PolymarketPolyBoltFeed {
 
     fn matching_data_types(&self, channel: PolyBoltChannel, symbol_lower: &str) -> Vec<DataType> {
         let key = tracked_key(channel, symbol_lower);
-        self.inner
-            .subscriptions
-            .get(&key)
-            .map(|entry| {
-                entry
-                    .data_types
-                    .values()
-                    .map(|tracked| tracked.data_type.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.inner.subscriptions.get(&key).map_or_default(|entry| {
+            entry
+                .data_types
+                .values()
+                .map(|tracked| tracked.data_type.clone())
+                .collect()
+        })
     }
 
     fn has_channel_subscription(&self, channel: PolyBoltChannel) -> bool {
@@ -2280,6 +2253,25 @@ pub(crate) mod testing {
     }
 
     impl PolymarketPolyBoltFeed {
+        pub(crate) fn proxy_url(&self) -> Option<&ProxyUrl> {
+            self.inner.proxy_url.as_ref()
+        }
+
+        pub(super) fn is_authenticated(&self) -> bool {
+            self.inner.auth.is_authenticated()
+        }
+
+        pub(crate) fn tracked_subscription_count(&self) -> usize {
+            self.inner.subscriptions.len()
+        }
+
+        pub(crate) fn tracked_data_type_count(&self, key: &str) -> usize {
+            self.inner
+                .subscriptions
+                .get(key)
+                .map_or(0, |entry| entry.data_types.len())
+        }
+
         pub(crate) fn new(
             url: String,
             transport_backend: TransportBackend,
@@ -2364,7 +2356,7 @@ mod tests {
     const ERROR_AUTH_INVALID_FIXTURE: &str =
         include_str!("../test_data/polybolt_error_auth_invalid.json");
 
-    const TWAP_OBSERVATION_TS: u64 = 1791355667000;
+    const TWAP_OBSERVATION_TS: u64 = 1_791_355_667_000;
     const SEQUENCE_GAP_STEP: u64 = 1000;
 
     fn crypto_twap_data_type_without_window(symbol: &str) -> DataType {
@@ -2491,7 +2483,7 @@ mod tests {
         assert_eq!(envelope.v, 1);
         assert_eq!(envelope.channel, "price.crypto");
         assert_eq!(envelope.seq, 2);
-        assert_eq!(envelope.ts, 1791355667000);
+        assert_eq!(envelope.ts, 1_791_355_667_000);
         assert!(!envelope.snapshot);
         assert_eq!(envelope.dropped, None);
         assert_eq!(
@@ -2500,7 +2492,7 @@ mod tests {
                 "full_accuracy_value": "84290.833784311415570432",
                 "source": "chainlink",
                 "symbol": "btcusd",
-                "timestamp": 1791355667000_u64,
+                "timestamp": 1_791_355_667_000_u64,
                 "value": 84290.83378431141,
             })
         );
@@ -2820,7 +2812,7 @@ mod tests {
         assert_eq!(payload.window_seconds, 60);
         assert_eq!(payload.value, dec!(84291.577380840025358336));
         assert_eq!(payload.observation_timestamp_ms, TWAP_OBSERVATION_TS);
-        assert_eq!(payload.message_timestamp_ms, 1791355667000);
+        assert_eq!(payload.message_timestamp_ms, 1_791_355_667_000);
         assert_eq!(
             payload.ts_event,
             UnixNanos::from_millis(TWAP_OBSERVATION_TS)
@@ -2838,9 +2830,9 @@ mod tests {
             .expect("valid TWAP snapshot");
 
         let expected = [
-            (1791355549000_u64, dec!(84308.348647635372998656)),
-            (1791355550000_u64, dec!(84308.296819943225163776)),
-            (1791355666000_u64, dec!(84291.78433204316536832)),
+            (1_791_355_549_000_u64, dec!(84308.348647635372998656)),
+            (1_791_355_550_000_u64, dec!(84308.296819943225163776)),
+            (1_791_355_666_000_u64, dec!(84291.78433204316536832)),
         ];
 
         for (timestamp, value) in expected {
@@ -2848,7 +2840,7 @@ mod tests {
             let payload = twap_payload(&custom);
             assert_eq!(payload.observation_timestamp_ms, timestamp);
             assert_eq!(payload.value, value);
-            assert_eq!(payload.message_timestamp_ms, 1791355666000);
+            assert_eq!(payload.message_timestamp_ms, 1_791_355_666_000);
             assert_eq!(payload.window_seconds, 60);
         }
 
@@ -2884,7 +2876,7 @@ mod tests {
         assert!(error.to_string().contains("full_accuracy_value"), "{error}");
         assert_eq!(
             twap_payload(&next_custom(&mut rx)).observation_timestamp_ms,
-            1791355549000,
+            1_791_355_549_000,
             "points before the malformed one are still emitted",
         );
         assert!(rx.try_recv().is_err());
@@ -3273,7 +3265,7 @@ mod tests {
             "v": 1,
             "channel": "price.crypto.twap",
             "seq": 3,
-            "ts": 1791355667000_u64
+            "ts": 1_791_355_667_000_u64
         });
 
         let error = feed
@@ -3292,7 +3284,7 @@ mod tests {
         let (feed, mut rx) = make_feed();
         feed.track_subscribe(crypto_twap_data_type("btcusd", 60))
             .expect("track 60-second TWAP");
-        let frame = json!({"ts": 1791355667000_u64, "payload": {}});
+        let frame = json!({"ts": 1_791_355_667_000_u64, "payload": {}});
 
         let error = feed
             .handle_text_message(&frame.to_string(), 0)
@@ -3310,7 +3302,7 @@ mod tests {
         let (feed, mut rx) = make_feed();
         feed.track_subscribe(crypto_twap_data_type("btcusd", 60))
             .expect("track 60-second TWAP");
-        let frame = json!({"v": 1, "channel": "price.polymarket", "ts": 1791355667000_u64});
+        let frame = json!({"v": 1, "channel": "price.polymarket", "ts": 1_791_355_667_000_u64});
 
         feed.handle_text_message(&frame.to_string(), 0)
             .expect("malformed unrelated channel remains ignorable");
@@ -3325,7 +3317,7 @@ mod tests {
             "v": 1,
             "channel": "price.polymarket",
             "seq": 1,
-            "ts": 1791355667000_u64,
+            "ts": 1_791_355_667_000_u64,
             "payload": {}
         });
 
@@ -3351,9 +3343,9 @@ mod tests {
         assert_eq!(payload.symbol, "btcusd");
         assert_eq!(payload.source, "chainlink");
         assert_eq!(payload.value, dec!(84290.833784311415570432));
-        assert_eq!(payload.price_timestamp_ms, 1791355667000);
-        assert_eq!(payload.message_timestamp_ms, 1791355667000);
-        assert_eq!(payload.ts_event, UnixNanos::from_millis(1791355667000));
+        assert_eq!(payload.price_timestamp_ms, 1_791_355_667_000);
+        assert_eq!(payload.message_timestamp_ms, 1_791_355_667_000);
+        assert_eq!(payload.ts_event, UnixNanos::from_millis(1_791_355_667_000));
     }
 
     #[rstest]
@@ -3404,8 +3396,8 @@ mod tests {
         let mut update = fixture_json(CRYPTO_UPDATE_FIXTURE);
         update["payload"]["symbol"] = json!("ethusd");
         update["payload"]["full_accuracy_value"] = json!("2450.110000000000000000");
-        update["payload"]["timestamp"] = json!(1791355670000_u64);
-        update["ts"] = json!(1791355670004_u64);
+        update["payload"]["timestamp"] = json!(1_791_355_670_000_u64);
+        update["ts"] = json!(1_791_355_670_004_u64);
 
         feed.handle_text_message(&update.to_string(), 0)
             .expect("valid crypto update");
@@ -3415,8 +3407,8 @@ mod tests {
         assert_eq!(custom.data_type, eth_data_type);
         assert_eq!(payload.symbol, "ethusd");
         assert_eq!(payload.value, dec!(2450.110000000000000000));
-        assert_eq!(payload.price_timestamp_ms, 1791355670000);
-        assert_eq!(payload.message_timestamp_ms, 1791355670004);
+        assert_eq!(payload.price_timestamp_ms, 1_791_355_670_000);
+        assert_eq!(payload.message_timestamp_ms, 1_791_355_670_004);
         assert!(rx.try_recv().is_err());
     }
 
@@ -3521,9 +3513,9 @@ mod tests {
             .expect("valid crypto snapshot");
 
         let expected = [
-            (1791355549000_u64, dec!(84307.27064946722471936)),
-            (1791355550000_u64, dec!(84307.023637929491693568)),
-            (1791355666000_u64, dec!(84290.764561459730972672)),
+            (1_791_355_549_000_u64, dec!(84307.27064946722471936)),
+            (1_791_355_550_000_u64, dec!(84307.023637929491693568)),
+            (1_791_355_666_000_u64, dec!(84290.764561459730972672)),
         ];
 
         for (timestamp, value) in expected {
@@ -3534,7 +3526,7 @@ mod tests {
             assert_eq!(payload.source, "chainlink");
             assert_eq!(payload.value, value);
             assert_eq!(payload.price_timestamp_ms, timestamp);
-            assert_eq!(payload.message_timestamp_ms, 1791355666000);
+            assert_eq!(payload.message_timestamp_ms, 1_791_355_666_000);
         }
 
         assert!(rx.try_recv().is_err());
@@ -3560,9 +3552,9 @@ mod tests {
         assert_eq!(payload.symbol, "aapl");
         assert_eq!(payload.source, "pyth");
         assert_eq!(payload.value, dec!(333.81));
-        assert_eq!(payload.price_timestamp_ms, 1791355668000);
-        assert_eq!(payload.message_timestamp_ms, 1791355668000);
-        assert_eq!(payload.received_at_ms, Some(1791355668000));
+        assert_eq!(payload.price_timestamp_ms, 1_791_355_668_000);
+        assert_eq!(payload.message_timestamp_ms, 1_791_355_668_000);
+        assert_eq!(payload.received_at_ms, Some(1_791_355_668_000));
         assert!(!payload.is_carried_forward);
     }
 
@@ -3613,9 +3605,9 @@ mod tests {
         let mut update = fixture_json(EQUITY_UPDATE_FIXTURE);
         update["payload"]["symbol"] = json!("msft");
         update["payload"]["full_accuracy_value"] = json!("432.1537");
-        update["payload"]["timestamp"] = json!(1791355669000_u64);
-        update["payload"]["received_at"] = json!(1791355669007_u64);
-        update["ts"] = json!(1791355669020_u64);
+        update["payload"]["timestamp"] = json!(1_791_355_669_000_u64);
+        update["payload"]["received_at"] = json!(1_791_355_669_007_u64);
+        update["ts"] = json!(1_791_355_669_020_u64);
 
         feed.handle_text_message(&update.to_string(), 0)
             .expect("valid equity update");
@@ -3625,9 +3617,9 @@ mod tests {
         assert_eq!(custom.data_type, msft_data_type);
         assert_eq!(payload.symbol, "msft");
         assert_eq!(payload.value, dec!(432.1537));
-        assert_eq!(payload.price_timestamp_ms, 1791355669000);
-        assert_eq!(payload.message_timestamp_ms, 1791355669020);
-        assert_eq!(payload.received_at_ms, Some(1791355669007));
+        assert_eq!(payload.price_timestamp_ms, 1_791_355_669_000);
+        assert_eq!(payload.message_timestamp_ms, 1_791_355_669_020);
+        assert_eq!(payload.received_at_ms, Some(1_791_355_669_007));
         assert!(rx.try_recv().is_err());
     }
 
@@ -3641,7 +3633,7 @@ mod tests {
         feed.handle_text_message(EQUITY_SNAPSHOT_FIXTURE, 0)
             .expect("valid equity snapshot");
 
-        for timestamp in [1791355548200_u64, 1791355548400, 1791355667800] {
+        for timestamp in [1_791_355_548_200_u64, 1_791_355_548_400, 1_791_355_667_800] {
             let custom = next_custom(&mut rx);
             let payload = equity_payload(&custom);
             assert_eq!(custom.data_type, data_type);
@@ -3649,7 +3641,7 @@ mod tests {
             assert_eq!(payload.source, "pyth");
             assert_eq!(payload.value, dec!(333.81));
             assert_eq!(payload.price_timestamp_ms, timestamp);
-            assert_eq!(payload.message_timestamp_ms, 1791355667800);
+            assert_eq!(payload.message_timestamp_ms, 1_791_355_667_800);
             assert_eq!(payload.received_at_ms, None);
             assert!(!payload.is_carried_forward);
         }
@@ -4903,6 +4895,44 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
+    async fn test_spent_auth_budget_moves_to_a_fresh_connection() {
+        let state = TestServerState::default();
+        state
+            .unavailable_auth_remaining
+            .store(POLYBOLT_AUTH_FRAME_BUDGET as usize, Ordering::Relaxed);
+        let addr = start_polybolt_server(state.clone()).await;
+        let (feed, _rx) = make_server_feed(addr);
+        feed.track_subscribe(crypto_data_type("btcusd")).unwrap();
+
+        // Drive each retry directly; retry cadence is covered by the public client tests
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in 0..POLYBOLT_AUTH_FRAME_BUDGET {
+                let error = feed.reconcile_once(false).await.unwrap_err();
+                assert!(
+                    error.downcast_ref::<ReconcileRetryable>().is_some(),
+                    "{error}"
+                );
+            }
+
+            feed.reconcile_once(false).await.unwrap();
+        })
+        .await
+        .expect("authentication budget recovery stalled");
+
+        wait_for_op(&state, "subscribe").await;
+
+        assert_eq!(*state.auth_counts.lock(), vec![8, 1]);
+        assert_eq!(state.connection_count().await, 2);
+        let expected_ops = std::iter::repeat_n("auth", 9)
+            .chain(["subscribe"])
+            .collect::<Vec<_>>();
+        assert_eq!(ops(&state.payloads().await), expected_ops);
+        assert!(feed.is_authenticated());
+        feed.disconnect().await.unwrap();
+    }
+
+    #[rstest]
+    #[tokio::test]
     async fn test_spent_auth_budget_prevents_ninth_frame_before_reauth() {
         let state = TestServerState::default();
         let addr = start_polybolt_server(state.clone()).await;
@@ -5022,8 +5052,45 @@ mod tests {
         )
         .await;
 
-        let received = std::time::Instant::now();
+        // Fence subscription writes at the server before comparing the final snapshot ledger
+        let wire_guard = feed.inner.wire_mutex.lock().await;
         let elapsed = started.elapsed();
+        let mut received = std::time::Instant::now();
+        feed.current_ws()
+            .unwrap()
+            .send_text(json!({"op": "test_barrier"}).to_string(), None)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                while !rx.is_empty() {
+                    observations.push(price_observation(&next_custom(&mut rx)));
+                    received = std::time::Instant::now();
+                }
+
+                if state
+                    .payloads()
+                    .await
+                    .iter()
+                    .any(|p| p["op"] == "test_barrier")
+                {
+                    frames = state.sent_frames.lock().clone();
+                    let mut expected = frame_observations(&frames);
+                    expected.sort();
+                    observations.sort();
+                    if observations == expected {
+                        break;
+                    }
+                }
+
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        drop(wire_guard);
+
         feed.disconnect().await.unwrap();
         assert!(rx.try_recv().is_err());
         let payloads = state.payloads().await;

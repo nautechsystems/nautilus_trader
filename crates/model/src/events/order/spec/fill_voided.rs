@@ -28,7 +28,7 @@ use crate::{
 };
 
 /// Test-only fluent spec for [`OrderFillVoided`].
-#[derive(Debug, Clone, bon::Builder)]
+#[derive(Clone, Debug, bon::Builder)]
 #[builder(finish_fn = into_spec)]
 pub struct OrderFillVoidedSpec {
     #[builder(default = TraderId::test_default())]

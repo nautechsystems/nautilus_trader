@@ -20,7 +20,7 @@ use thiserror::Error;
 use tokio_tungstenite::tungstenite;
 
 /// Error types for the Deribit WebSocket client.
-#[derive(Debug, Clone, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum DeribitWsError {
     /// Client is not connected.
     #[error("Not connected")]

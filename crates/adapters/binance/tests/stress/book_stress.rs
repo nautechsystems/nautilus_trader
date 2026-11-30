@@ -844,7 +844,7 @@ impl StressVenue for Binance {
             base_url_http: Some(format!("http://{proxy}")),
             base_url_ws: Some(format!("ws://{proxy}/ws")),
             spot_market_data_mode: self.product.market_data_mode,
-            instrument_refresh_interval_secs: 0,
+            update_instruments_interval_mins: 0,
             instrument_status_poll_secs: 0,
             book_snapshot_timeout_secs: args.timeout_secs(),
             // Boundary probes count recovery attempts by REST requests, so requests must not retry
@@ -1305,7 +1305,7 @@ async fn rest(State(wire): State<Arc<BinanceWire>>, uri: Uri, headers: HeaderMap
 }
 
 // One raw diff as the venue sent it, before adapter parsing
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct WireDiff {
     first: u64,
     last: u64,
@@ -1335,8 +1335,7 @@ fn json_diff(frame: &Value) -> Option<(String, WireDiff)> {
     let levels = |side: &str| {
         payload[side]
             .as_array()
-            .map(|rows| rows.iter().filter_map(json_level).collect())
-            .unwrap_or_default()
+            .map_or_default(|rows| rows.iter().filter_map(json_level).collect())
     };
 
     let diff = WireDiff {
@@ -1604,7 +1603,7 @@ fn push_bounded<T>(queue: &mut VecDeque<T>, item: T, max: usize) {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct View {
     update_id: u64,
     bids: BTreeMap<Decimal, Decimal>,
@@ -1670,13 +1669,12 @@ impl Oracle {
             data[primary]
                 .as_array()
                 .or_else(|| data[secondary].as_array())
-                .map(|rows| {
+                .map_or_default(|rows| {
                     rows.iter()
                         .filter_map(json_level)
                         .filter(|(_, size)| !size.is_zero())
                         .collect::<BTreeMap<_, _>>()
                 })
-                .unwrap_or_default()
         };
 
         let view = View {

@@ -23,7 +23,7 @@ use crate::defi::tick_map::{
     },
 };
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct SwapStepResult {
     pub sqrt_ratio_next_x96: U160,
     pub amount_in: U256,

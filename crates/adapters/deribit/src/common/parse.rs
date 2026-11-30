@@ -25,7 +25,9 @@ use nautilus_core::{
 };
 use nautilus_model::{
     data::{Bar, BarType, BookOrder, TradeTick},
-    enums::{AccountType, AggressorSide, BookType, InstrumentClass, OptionKind, OrderSide},
+    enums::{
+        AccountType, AggressorSide, BookType, ExerciseStyle, InstrumentClass, OptionKind, OrderSide,
+    },
     events::AccountState,
     identifiers::{AccountId, InstrumentId, Symbol, TradeId},
     instruments::{
@@ -383,12 +385,18 @@ fn parse_option_instrument(
 
     let multiplier = deribit_amount_quantity_multiplier();
     let min_trade_amount = parse_min_trade_amount(instrument)?;
+    let strike_currency = match instrument.counter_currency {
+        Some(code) => code.as_str().parse()?,
+        None if is_inverse || quote_currency == underlying => Currency::USD(),
+        None => quote_currency,
+    };
 
     let option = CryptoOption::builder()
         .instrument_id(instrument_id)
         .raw_symbol(instrument.instrument_name.into())
         .underlying(underlying)
         .quote_currency(quote_currency)
+        .strike_currency(strike_currency)
         .settlement_currency(settlement_currency)
         .is_inverse(is_inverse)
         .option_kind(option_kind)
@@ -402,6 +410,7 @@ fn parse_option_instrument(
         .multiplier(multiplier)
         .lot_size(min_trade_amount)
         .min_quantity(min_trade_amount)
+        .exercise_style(ExerciseStyle::European)
         .ts_event(ts_event)
         .ts_init(ts_init)
         .build()?;
@@ -1239,11 +1248,11 @@ mod tests {
         // Verify timestamps
         assert_eq!(
             future.activation_ns(),
-            Some(UnixNanos::from(1719561600000_u64 * 1_000_000))
+            Some(UnixNanos::from(1_719_561_600_000_u64 * 1_000_000))
         );
         assert_eq!(
             future.expiration_ns(),
-            Some(UnixNanos::from(1735300800000_u64 * 1_000_000))
+            Some(UnixNanos::from(1_735_300_800_000_u64 * 1_000_000))
         );
         assert_eq!(future.price_precision(), 1);
         assert_eq!(future.size_precision(), 0);
@@ -1280,18 +1289,22 @@ mod tests {
         );
         assert_eq!(option.raw_symbol(), Symbol::from("BTC-27DEC24-100000-C"));
         assert_eq!(option.underlying.code, "BTC");
+        assert_eq!(option.underlying_instrument_id, None);
+        assert_eq!(option.exercise_style, Some(ExerciseStyle::European));
+        assert_eq!(option.settlement_type, None);
         assert_eq!(option.quote_currency.code, "BTC");
         assert_eq!(option.settlement_currency.code, "BTC");
         assert!(option.is_inverse);
         assert_eq!(option.option_kind, OptionKind::Call);
         assert_eq!(option.strike_price, Price::from("100000"));
+        assert_eq!(option.strike_currency, Currency::USD());
         assert_eq!(
             option.activation_ns,
-            UnixNanos::from(1719561600000_u64 * 1_000_000)
+            UnixNanos::from(1_719_561_600_000_u64 * 1_000_000)
         );
         assert_eq!(
             option.expiration_ns,
-            UnixNanos::from(1735300800000_u64 * 1_000_000)
+            UnixNanos::from(1_735_300_800_000_u64 * 1_000_000)
         );
         assert_eq!(option.price_precision, 4);
         assert_eq!(option.price_increment, Price::from("0.0005"));
@@ -1371,7 +1384,8 @@ mod tests {
         assert!(account_state.is_reported);
 
         // Verify ts_event matches server timestamp (us_out = 1687352432005000 microseconds)
-        let expected_ts_event = UnixNanos::from(1687352432005000_u64 * NANOSECONDS_IN_MICROSECOND);
+        let expected_ts_event =
+            UnixNanos::from(1_687_352_432_005_000_u64 * NANOSECONDS_IN_MICROSECOND);
         assert_eq!(
             account_state.ts_event, expected_ts_event,
             "ts_event should match server timestamp from response"
@@ -1460,7 +1474,7 @@ mod tests {
 
         let raw_trade = &result.trades[0];
         let instrument_id = InstrumentId::from("ETH-PERPETUAL.DERIBIT");
-        let ts_init = UnixNanos::from(1766335632425576_u64 * 1000); // from usOut
+        let ts_init = UnixNanos::from(1_766_335_632_425_576_u64 * 1000); // from usOut
 
         let trade = parse_trade_tick(raw_trade, instrument_id, 1, 0, ts_init)
             .expect("Should parse trade tick");
@@ -1473,7 +1487,7 @@ mod tests {
         // timestamp 1766332040636 ms -> ns
         assert_eq!(
             trade.ts_event,
-            UnixNanos::from(1766332040636_u64 * 1_000_000)
+            UnixNanos::from(1_766_332_040_636_u64 * 1_000_000)
         );
         assert_eq!(trade.ts_init, ts_init);
     }
@@ -1598,7 +1612,7 @@ mod tests {
         let chart_data = response.result.expect("Test data must have result");
 
         let bar_type = BarType::from("BTC-PERPETUAL.DERIBIT-1-MINUTE-LAST-EXTERNAL");
-        let ts_init = UnixNanos::from(1766487086146245_u64 * NANOSECONDS_IN_MICROSECOND);
+        let ts_init = UnixNanos::from(1_766_487_086_146_245_u64 * NANOSECONDS_IN_MICROSECOND);
 
         let bars =
             parse_bars(&chart_data, bar_type, 1, 8, false, ts_init).expect("Should parse bars");
@@ -1615,7 +1629,7 @@ mod tests {
         assert_eq!(first_bar.volume, Quantity::from("2.94375216"));
         assert_eq!(
             first_bar.ts_event,
-            UnixNanos::from(1766483460000_u64 * NANOSECONDS_IN_MILLISECOND)
+            UnixNanos::from(1_766_483_460_000_u64 * NANOSECONDS_IN_MILLISECOND)
         );
         assert_eq!(first_bar.ts_init, ts_init);
 
@@ -1628,7 +1642,7 @@ mod tests {
         assert_eq!(last_bar.volume, Quantity::from("0.1018798"));
         assert_eq!(
             last_bar.ts_event,
-            UnixNanos::from(1766483700000_u64 * NANOSECONDS_IN_MILLISECOND)
+            UnixNanos::from(1_766_483_700_000_u64 * NANOSECONDS_IN_MILLISECOND)
         );
     }
 
@@ -1640,7 +1654,7 @@ mod tests {
         let chart_data = response.result.expect("Test data must have result");
 
         let bar_type = BarType::from("BTC-PERPETUAL.DERIBIT-1-MINUTE-LAST-EXTERNAL");
-        let ts_init = UnixNanos::from(1766487086146245_u64 * NANOSECONDS_IN_MICROSECOND);
+        let ts_init = UnixNanos::from(1_766_487_086_146_245_u64 * NANOSECONDS_IN_MICROSECOND);
 
         // Cost path picks `cost` (USD), matching trade `amount` on inverse perps/futures.
         let bars =
@@ -1692,7 +1706,7 @@ mod tests {
         let order_book_data = response.result.expect("Test data must have result");
 
         let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
-        let ts_init = UnixNanos::from(1766554855146274_u64 * NANOSECONDS_IN_MICROSECOND);
+        let ts_init = UnixNanos::from(1_766_554_855_146_274_u64 * NANOSECONDS_IN_MICROSECOND);
 
         let book = parse_order_book(&order_book_data, instrument_id, 1, 0, ts_init)
             .expect("Should parse order book");
@@ -1906,11 +1920,11 @@ mod tests {
         assert_eq!(spread.lot_size, Quantity::from("0.1"));
         assert_eq!(
             spread.expiration_ns,
-            UnixNanos::from(1779177600000_u64 * 1_000_000)
+            UnixNanos::from(1_779_177_600_000_u64 * 1_000_000)
         );
         assert_eq!(
             spread.activation_ns,
-            UnixNanos::from(1779100724000_u64 * 1_000_000)
+            UnixNanos::from(1_779_100_724_000_u64 * 1_000_000)
         );
     }
 
@@ -2122,7 +2136,7 @@ mod tests {
         assert_eq!(spread.lot_size, Quantity::from("10"));
         assert_eq!(
             spread.expiration_ns,
-            UnixNanos::from(1779177600000_u64 * 1_000_000)
+            UnixNanos::from(1_779_177_600_000_u64 * 1_000_000)
         );
     }
 
@@ -2219,7 +2233,7 @@ mod tests {
 
         // Test parsing to AccountState
         let account_id = AccountId::new("DERIBIT-master");
-        let ts_init = UnixNanos::from(1700000000000000000_u64);
+        let ts_init = UnixNanos::from(1_700_000_000_000_000_000_u64);
 
         let account_state =
             parse_portfolio_to_account_state(&portfolio, account_id, ts_init).unwrap();

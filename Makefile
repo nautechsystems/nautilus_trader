@@ -7,28 +7,28 @@ GIT_TAG:=$(shell git rev-parse --abbrev-ref HEAD)
 IMAGE_FULL?=$(IMAGE):$(GIT_TAG)
 
 # Shared and NautilusTrader-specific Cargo tool versions
-CARGO_AUDIT_VERSION := $(shell bash scripts/cargo-tool-version.sh cargo-audit)
-CARGO_BINSTALL_VERSION := $(shell bash scripts/cargo-tool-version.sh cargo-binstall)
-CARGO_CODSPEED_VERSION := $(shell bash scripts/cargo-tool-version.sh cargo-codspeed)
-CARGO_DENY_VERSION := $(shell bash scripts/cargo-tool-version.sh cargo-deny)
-CARGO_EDIT_VERSION := $(shell bash scripts/cargo-tool-version.sh cargo-edit)
-CARGO_FUZZ_VERSION := $(shell bash scripts/cargo-tool-version.sh cargo-fuzz)
-CARGO_HAWK_VERSION := $(shell bash scripts/cargo-tool-version.sh cargo-hawk)
-CARGO_LLVM_COV_VERSION := $(shell bash scripts/cargo-tool-version.sh cargo-llvm-cov)
-CARGO_MACHETE_VERSION := $(shell bash scripts/cargo-tool-version.sh cargo-machete)
-CARGO_NEXTEST_VERSION := $(shell bash scripts/cargo-tool-version.sh cargo-nextest)
-CARGO_VET_VERSION := $(shell bash scripts/cargo-tool-version.sh cargo-vet)
-RUST_CODE_ANALYSIS_VERSION := $(shell bash scripts/cargo-tool-version.sh rust-code-analysis-cli)
-CBINDGEN_VERSION := $(shell bash scripts/cargo-tool-version.sh cbindgen)
-FLAMEGRAPH_VERSION := $(shell bash scripts/cargo-tool-version.sh flamegraph)
-LYCHEE_VERSION := $(shell bash scripts/cargo-tool-version.sh lychee)
+CARGO_AUDIT_VERSION = $(shell bash scripts/cargo-tool-version.sh cargo-audit)
+CARGO_BINSTALL_VERSION = $(shell bash scripts/cargo-tool-version.sh cargo-binstall)
+CARGO_CODSPEED_VERSION = $(shell bash scripts/cargo-tool-version.sh cargo-codspeed)
+CARGO_DENY_VERSION = $(shell bash scripts/cargo-tool-version.sh cargo-deny)
+CARGO_EDIT_VERSION = $(shell bash scripts/cargo-tool-version.sh cargo-edit)
+CARGO_FUZZ_VERSION = $(shell bash scripts/cargo-tool-version.sh cargo-fuzz)
+CARGO_HAWK_VERSION = $(shell bash scripts/cargo-tool-version.sh cargo-hawk)
+CARGO_LLVM_COV_VERSION = $(shell bash scripts/cargo-tool-version.sh cargo-llvm-cov)
+CARGO_MACHETE_VERSION = $(shell bash scripts/cargo-tool-version.sh cargo-machete)
+CARGO_NEXTEST_VERSION = $(shell bash scripts/cargo-tool-version.sh cargo-nextest)
+CARGO_VET_VERSION = $(shell bash scripts/cargo-tool-version.sh cargo-vet)
+RUST_CODE_ANALYSIS_VERSION = $(shell bash scripts/cargo-tool-version.sh rust-code-analysis-cli)
+CBINDGEN_VERSION = $(shell bash scripts/cargo-tool-version.sh cbindgen)
+FLAMEGRAPH_VERSION = $(shell bash scripts/cargo-tool-version.sh flamegraph)
+LYCHEE_VERSION = $(shell bash scripts/cargo-tool-version.sh lychee)
 # Shared and NautilusTrader-specific tool versions
-PREK_VERSION := $(shell bash scripts/tool-version.sh prek)
-NIGHTLY_TOOLCHAIN := $(shell bash scripts/tool-version.sh miri) # Pinned nightly, shared with Miri
-DOCSRS_TOOLCHAIN := $(shell bash scripts/tool-version.sh nightly)
-SOCKET_CLI_VERSION := $(shell bash scripts/tool-version.sh socket-cli)
-TOKEI_VERSION := $(shell bash scripts/tool-version.sh tokei)
-UV_VERSION := $(shell bash scripts/uv-version.sh)
+PREK_VERSION = $(shell bash scripts/tool-version.sh prek)
+NIGHTLY_TOOLCHAIN = $(shell bash scripts/tool-version.sh miri) # Pinned nightly, shared with Miri
+DOCSRS_TOOLCHAIN = $(shell bash scripts/tool-version.sh nightly)
+SOCKET_CLI_VERSION = $(shell bash scripts/tool-version.sh socket-cli)
+TOKEI_VERSION = $(shell bash scripts/tool-version.sh tokei)
+UV_VERSION = $(shell bash scripts/uv-version.sh)
 UV_REQUIRED_SPEC := $(shell awk -F'"' '\
 	/^\[tool\.uv\]/ { in_section=1; next } \
 	/^\[/ { in_section=0 } \
@@ -52,8 +52,7 @@ endif
 
 TEST_ENV := bash "$(CURDIR)/scripts/strip-adapter-env.bash"
 
-# UV_SYNC_FLAGS controls whether uv keeps packages not managed by this project
-# Set UV_SYNC_FLAGS= to make uv prune packages not in python/uv.lock
+# Set UV_SYNC_FLAGS= on standalone make sync to prune packages outside its groups
 UV_SYNC_FLAGS ?= --inexact
 
 # TARGET_DIR controls where Cargo places build artifacts
@@ -152,7 +151,10 @@ PY_STUB_INPUT_LIST_COMMAND = { \
 	find patches/pyo3-stub-gen -type f; \
 	find python/nautilus_trader -type f \( -name '*.py' -o -name '*.pyi' \); \
 }
+# Collect stub prerequisites only when Make can reach the stamp
+ifneq ($(filter $(abspath py-stubs $(PY_STUB_STAMP)),$(abspath $(MAKECMDGOALS))),)
 PY_STUB_INPUTS := $(shell $(PY_STUB_INPUT_LIST_COMMAND))
+endif
 
 # Select the appropriate flag for `cargo nextest` depending on FAIL_FAST.
 ifeq ($(FAIL_FAST),true)
@@ -209,11 +211,13 @@ STANDARD_PRECISION_ARGS := --workspace --exclude nautilus-blockchain --no-defaul
 SIM_PACKAGES := -p nautilus-common -p nautilus-core -p nautilus-event-store \
 	-p nautilus-network -p nautilus-execution -p nautilus-live
 SIM_ADAPTER_PACKAGES := -p nautilus-okx -p nautilus-coinapi -p nautilus-derive -p nautilus-finfeed -p nautilus-kalshi
-SIM_ADAPTER_FILTERSET := test(dst::) + package(nautilus-finfeed) + package(nautilus-kalshi)
+SIM_MODULE_FILTER := test(dst::)
+SIM_ADAPTER_FILTERSET := $(SIM_MODULE_FILTER) + package(nautilus-finfeed) + package(nautilus-kalshi)
 SIM_FILTERSET := package(nautilus-common) + package(nautilus-event-store) + \
 	package(nautilus-network) + \
 	package(nautilus-execution) + \
 	(package(nautilus-live) & test(test_startup_reconciliation_times_out_waiting_for_mass_status)) + \
+	(package(nautilus-live) & $(SIM_MODULE_FILTER)) + \
 	(package(nautilus-live) & test(~task::tests)) + \
 	(package(nautilus-live) & test(test_bulk_report_acceptance)) + \
 	(package(nautilus-live) & test(test_position_report_acceptance)) + \
@@ -221,15 +225,9 @@ SIM_FILTERSET := package(nautilus-common) + package(nautilus-event-store) + \
 	(package(nautilus-core) & test(~virtual_time))
 SIM_HIGH_PRECISION_PACKAGES := -p nautilus-common -p nautilus-execution
 
-# The simulation cfg travels through RUSTFLAGS, not `--config` target rustflags:
-# an exported RUSTFLAGS replaces every config rustflags value, and CI exports
-# RUSTFLAGS="-D warnings" from setup-rust-toolchain, which silently dropped the
-# cfg and compiled all cfg(madsim) code out of the build. Prepending composes
-# with inherited flags so the cfg survives any environment. The env var also
-# displaces the .cargo/config.toml rustflags for these lanes (the Linux link
-# flags); CI already built under that override, and no sim-lane target needs
-# them to link.
-SIM_RUSTFLAGS := --cfg madsim
+# RUSTFLAGS replaces Cargo's configured target flags, including -Dwarnings.
+# Keep the simulation cfg and warning policy when the caller supplies RUSTFLAGS.
+SIM_RUSTFLAGS := --cfg madsim -Dwarnings
 
 CARGO_BUILD_JOB_TARGETS := install install-debug build build-debug build-wheel py-stubs check-code \
 	check-code-sim check-code-standard-precision \
@@ -308,14 +306,27 @@ CYAN   := \033[0;36m
 GRAY   := \033[0;37m
 RESET  := \033[0m
 
+checking = @printf "$(BLUE)> Checking %s ...$(RESET)\n" "$(1)"
+
 .DEFAULT_GOAL := help
 
 # Requires GNU Make across all platforms (Windows users should install it via MSYS2 or WSL).
 
 #== Installation
 
-.PHONY: sync
-sync:  #-- Sync Python dependencies without building the package
+.PHONY: sync sync-python-dev sync-python-docs
+PYTHON_ADDITIVE_SYNCS := sync-python-dev sync-python-docs
+ifneq ($(filter pytest-collect-fast pytest-isolated,$(MAKECMDGOALS)),)
+PYTHON_ADDITIVE_SYNCS += sync
+endif
+$(PYTHON_ADDITIVE_SYNCS): override UV_SYNC_FLAGS := $(strip $(filter-out --inexact,$(UV_SYNC_FLAGS)) --inexact)
+
+sync: PYTHON_SYNC_GROUPS := --group dev --group test --extra visualization
+sync:  #-- Sync Python development and test dependencies
+sync-python-dev: PYTHON_SYNC_GROUPS := --group dev
+sync-python-docs: PYTHON_SYNC_GROUPS := --group docs
+sync-python-docs:  #-- Sync Python documentation dependencies
+sync sync-python-dev sync-python-docs:
 	@if [ -z "$(UV_REQUIRED_SPEC)" ]; then \
 		printf "$(RED)ERROR: Could not find required-version in python/pyproject.toml$(RESET)\n"; \
 		exit 1; \
@@ -325,8 +336,8 @@ sync:  #-- Sync Python dependencies without building the package
 		printf "$(RED)ERROR: uv not found, $(UV_REQUIRED_SPEC) required; run \`make install-uv\` to install $(UV_VERSION).$(RESET)\n"; \
 		exit 1; \
 	fi
-	$(info $(M) Syncing Python dependencies...)
-	$Q cd python && VIRTUAL_ENV= uv sync --all-groups --all-extras --no-install-package nautilus-trader $(UV_SYNC_FLAGS)
+	$(call checking,Python dependencies)
+	$Q cd python && VIRTUAL_ENV= uv sync --locked $(PYTHON_SYNC_GROUPS) --no-install-project $(UV_SYNC_FLAGS)
 
 .PHONY: install
 install: check-cargo-cooldown build  #-- Install the package in release mode
@@ -336,20 +347,36 @@ install-debug: check-cargo-cooldown build-debug  #-- Install the package in debu
 
 #== Build
 
+PYTHON_DEBUG_CHECK_GOALS := pytest pytest-doctest pytest-memray ty
+PYTHON_EDITABLE_BUILDS := $(filter install install-debug build build-debug,$(MAKECMDGOALS)) \
+	$(if $(filter $(PYTHON_DEBUG_CHECK_GOALS),$(MAKECMDGOALS)),build-debug)
+
+# Share the dependency sync across combined build and check goals
+ifneq ($(filter sync $(PYTHON_DEBUG_CHECK_GOALS) pytest-isolated \
+	$(if $(strip $(PYTHON_EXTENSION_PATH) $(PYTHON_EDITABLE_BUILDS)),pytest-collect-fast),$(MAKECMDGOALS)),)
+PYTHON_BUILD_SYNC := sync
+else
+PYTHON_BUILD_SYNC := sync-python-dev
+endif
+
 .PHONY: build
-build: check-cargo-cooldown py-stubs  #-- Build and install the package in release mode
+build: check-cargo-cooldown check-package-version $(PYTHON_BUILD_SYNC)  #-- Build and install the package in release mode
 	$(info $(M) Building the Python extension in release mode...)
-	$Q cd python && VIRTUAL_ENV= CARGO_TARGET_DIR=$(TARGET_DIR) uv run --no-sync maturin develop --release --locked
+	$Q cd python && VIRTUAL_ENV= CARGO_TARGET_DIR="$(TARGET_DIR)" uv run --no-sync maturin develop --release --locked
 
 .PHONY: build-debug
-build-debug: check-cargo-cooldown py-stubs  #-- Build and install the package in debug mode
-	$(info $(M) Building the Python extension in debug mode...)
-	$Q cd python && VIRTUAL_ENV= CARGO_TARGET_DIR=$(TARGET_DIR) uv run --no-sync maturin develop --profile $(CARGO_CI_PROFILE) --locked
+build-debug: check-cargo-cooldown check-package-version $(PYTHON_BUILD_SYNC)  #-- Build and install the package in debug mode
+	$(call checking,Python debug build)
+	$Q cd python && VIRTUAL_ENV= CARGO_TARGET_DIR="$(TARGET_DIR)" uv run --no-sync maturin develop --profile $(CARGO_CI_PROFILE) --locked
 
 .PHONY: build-wheel
-build-wheel: check-cargo-cooldown sync  #-- Build a wheel distribution in release mode
+build-wheel: check-cargo-cooldown check-package-version $(PYTHON_BUILD_SYNC)  #-- Build a wheel distribution in release mode
 	$(info $(M) Building the Python wheel in release mode...)
-	$Q cd python && VIRTUAL_ENV= CARGO_TARGET_DIR=$(TARGET_DIR) uv run --no-sync maturin build --release --locked --out ../dist
+	$Q cd python && VIRTUAL_ENV= CARGO_TARGET_DIR="$(TARGET_DIR)" uv run --no-sync maturin build --release --locked --out ../dist
+
+ifneq ($(filter py-stubs,$(MAKECMDGOALS)),)
+build build-debug build-wheel: py-stubs
+endif
 
 .PHONY: py-stub-input-list-force
 py-stub-input-list-force:
@@ -364,18 +391,23 @@ $(PY_STUB_INPUT_LIST): py-stub-input-list-force
 		rm "$$py_stub_input_tmp"; \
 	fi
 
-$(PY_STUB_STAMP): $(PY_STUB_INPUTS) $(PY_STUB_INPUT_LIST) | check-cargo-cooldown sync
-	$(info $(M) Generating Python type stubs...)
+$(PY_STUB_STAMP): $(PY_STUB_INPUTS) $(PY_STUB_INPUT_LIST) | check-cargo-cooldown $(PYTHON_BUILD_SYNC)
+	$(call checking,Python stub generation)
 	$Q mkdir -p "$(dir $(PY_STUB_STAMP))"
 	$Q cd python && VIRTUAL_ENV= NAUTILUS_STUB_PROFILE=$(CARGO_CI_PROFILE) \
-		CARGO_TARGET_DIR=$(TARGET_DIR) uv run --no-sync python generate_stubs.py
+		CARGO_TARGET_DIR="$(TARGET_DIR)" uv run --no-sync python generate_stubs.py
 	$Q touch "$(PY_STUB_STAMP)"
 
 .PHONY: py-stubs
 py-stubs: check-cargo-cooldown $(PY_STUB_STAMP)  #-- Regenerate Python type stubs when their inputs change
 
+.PHONY: check-package-version
+check-package-version:
+	$Q bash scripts/package-version.sh --check >/dev/null
+
 .PHONY: check-generated-drift
 check-generated-drift:  #-- Check generated stubs and docstrings are committed
+	$(call checking,generated stubs and docstrings)
 	$Q bash scripts/ci/check-generated-drift.bash
 
 #== Clean
@@ -440,16 +472,16 @@ distclean: clean  #-- Nuclear clean - remove all untracked files (requires FORCE
 
 .PHONY: format
 format:  #-- Format Rust (with nightly) and Python code
+	$(call checking,Rust formatting)
 	cargo +nightly fmt
+	$(call checking,Python formatting)
 	VIRTUAL_ENV= uv run --project python --no-sync ruff format . --config python/pyproject.toml --force-exclude
+	$(call checking,Python statement formatting)
 	VIRTUAL_ENV= uv run --project python --no-sync python scripts/format-python.py --fix .
 
 .PHONY: pre-commit
 pre-commit: check-cargo-cooldown  #-- Run all pre-commit hooks on all files
-	@$(timer_start) \
-		CHANGED_BASE_SHA="$${CHANGED_BASE_SHA:-origin/develop}" \
-			bash .pre-commit-hooks/check_formatting_rs.sh \
-		&& prek run --all-files \
+	@$(timer_start) prek run --all-files \
 	$(call timer_end,Pre-commit)
 
 # The check-code target uses CARGO_FEATURES which is controlled by the HYPERSYNC flag.
@@ -470,16 +502,41 @@ check-code-standard-precision: check-cargo-cooldown  #-- Run clippy on lib/test 
 .PHONY: check-code-sim
 check-code-sim: export RUSTFLAGS := $(SIM_RUSTFLAGS) $(RUSTFLAGS)
 check-code-sim: check-cargo-cooldown  #-- Run clippy on DST simulation lib/test targets
-	$(info $(M) Running DST simulation code quality checks...)
+	$(call checking,Rust DST lints)
 	@cargo clippy --locked $(SIM_PACKAGES) --lib --tests --features simulation --profile nextest -- -D warnings
+	$(call checking,Rust adapter DST lints)
 	@cargo clippy --locked $(SIM_ADAPTER_PACKAGES) --lib --tests --no-default-features --features simulation --profile nextest -- -D warnings
 	@printf "$(GREEN)DST simulation checks passed$(RESET)\n"
 
 .PHONY: check-all-targets
 check-all-targets: check-cargo-cooldown  #-- Run clippy on all targets including bins and examples (nightly)
-	$(info $(M) Running full clippy on all targets...)
+	$(call checking,Rust lints on all targets ($(or $(filter-out host-tuple,$(CARGO_BUILD_TARGET)),host)))
 	@cargo clippy --locked --workspace --all-targets --features "$(CARGO_FEATURES),examples" --profile nextest -- -D warnings
 	@printf "$(GREEN)All-targets check passed$(RESET)\n"
+
+.PHONY: check-all-targets-macos
+check-all-targets-macos:  #-- Check all Rust targets for macOS (Linux requires MACOS_SDKROOT)
+ifeq ($(HOST_OS),Darwin)
+	@$(MAKE) --no-print-directory check-all-targets \
+		CARGO_BUILD_TARGET=host-tuple CARGO_TARGET_DIR="$(TARGET_DIR)/macos"
+else ifeq ($(HOST_OS),Linux)
+ifneq ($(strip $(MACOS_SDKROOT)),)
+	@if [ ! -d "$$MACOS_SDKROOT" ]; then \
+		printf 'macOS SDK directory not found: %s\n' "$$MACOS_SDKROOT" >&2; \
+		exit 1; \
+	fi
+	@CC_aarch64_apple_darwin="$${CC_aarch64_apple_darwin:-clang}" \
+		CXX_aarch64_apple_darwin="$${CXX_aarch64_apple_darwin:-clang++}" \
+		AR_aarch64_apple_darwin="$${AR_aarch64_apple_darwin:-llvm-ar}" \
+		$(MAKE) --no-print-directory check-all-targets \
+		CARGO_BUILD_TARGET=aarch64-apple-darwin CARGO_TARGET_DIR="$(TARGET_DIR)/macos" \
+		PYO3_CROSS_PYTHON_VERSION=3.13 SDKROOT="$$MACOS_SDKROOT"
+else
+	@printf '%s\n' 'Skipping macOS all-targets check. Set MACOS_SDKROOT to enable it on Linux.'
+endif
+else
+	@printf '%s\n' 'Skipping macOS all-targets check. It runs on macOS or a configured Linux host.'
+endif
 
 # Time a block of make sub-targets. Use as:
 #   @$(timer_start) \
@@ -499,7 +556,7 @@ endef
 .PHONY: pre-flight
 pre-flight: export CARGO_TARGET_DIR=$(TARGET_DIR)
 pre-flight:  #-- Run pre-flight checks (format, tests, build, generated drift, and audit)
-	$(info $(M) Running pre-flight checks...)
+	$(call checking,pre-flight readiness)
 	@if ! git diff --quiet; then \
 		printf "$(RED)ERROR: You have unstaged changes$(RESET)\n"; \
 		printf "$(YELLOW)Stage your changes first:$(RESET) git add .\n"; \
@@ -514,23 +571,28 @@ pre-flight-steps:
 	@$(timer_start) \
 		$(MAKE) --no-print-directory sync \
 		&& $(MAKE) --no-print-directory format \
+		&& $(MAKE) --no-print-directory check-jiff-features \
 		&& $(MAKE) --no-print-directory test-scripts-quiet \
-		&& $(MAKE) --no-print-directory check-cargo-cooldown \
-		&& $(MAKE) --no-print-directory check-code EXTRA_FEATURES="hypersync,nautilus-common/sbe" \
+		&& $(MAKE) --no-print-directory check-all-targets \
+			CARGO_BUILD_TARGET=host-tuple EXTRA_FEATURES="hypersync,nautilus-common/sbe" \
+		&& $(MAKE) --no-print-directory ruff \
+		&& { [ "$(HOST_OS)" = Darwin ] || $(MAKE) --no-print-directory check-all-targets-macos; } \
 		&& $(MAKE) --no-print-directory check-code-sim \
 		&& $(MAKE) --no-print-directory cargo-test-sim \
 		&& $(MAKE) --no-print-directory cargo-test-extras \
 		&& $(MAKE) --no-print-directory cargo-test-postgres-changed \
-		&& $(MAKE) --no-print-directory build-debug \
+		&& $(MAKE) --no-print-directory -o sync-python-dev py-stubs \
 		&& $(MAKE) --no-print-directory check-generated-drift \
-		&& $(MAKE) --no-print-directory pytest \
-		&& $(MAKE) --no-print-directory pytest-doctest ty \
-		&& $(MAKE) --no-print-directory pytest-isolated \
+		&& $(MAKE) --no-print-directory -o sync-python-dev build-debug \
+		&& $(MAKE) --no-print-directory -o build-debug pytest \
+		&& $(MAKE) --no-print-directory -o build-debug pytest-doctest ty \
+		&& $(MAKE) --no-print-directory -o sync pytest-isolated \
 		&& $(MAKE) --no-print-directory security-audit \
 	$(call timer_end,Pre-flight)
 
 .PHONY: ruff
 ruff:  #-- Run ruff linter with automatic fixes
+	$(call checking,Python lints)
 	VIRTUAL_ENV= uv run --project python --no-sync ruff check . --config python/pyproject.toml --fix --force-exclude
 
 .PHONY: clippy
@@ -565,6 +627,7 @@ clippy-pedantic-crate-%: check-cargo-cooldown check-clippy-allowances  #-- Audit
 
 .PHONY: check-clippy-allowances
 check-clippy-allowances:  #-- Check generated workspace allowances after source pedantic opt-ins
+	$(call checking,generated Clippy allowances)
 	python3 -B scripts/update-clippy-allowances.py --check
 
 check-code check-code-standard-precision check-code-sim check-all-targets \
@@ -642,7 +705,7 @@ check-security-tools:  #-- Verify supply-chain tools match the shared catalog
 
 .PHONY: security-audit
 security-audit:  #-- Run comprehensive security audit (cargo-audit, cargo-deny, cargo-vet, pip-audit, osv-scanner)
-	$(info $(M) Running security audit...)
+	$(call checking,dependency security)
 	VIRTUAL_ENV= uv run --project python --no-sync --no-build -- python scripts/security-audit.py run
 
 .PHONY: cargo-deny
@@ -671,7 +734,7 @@ socket-scan:  #-- Scan dependency manifests with Socket and report alerts withou
 docs: check-cargo-cooldown docs-python docs-rust  #-- Build all documentation (Python and Rust)
 
 .PHONY: docs-python
-docs-python:  #-- Build Python documentation with Sphinx
+docs-python: sync-python-docs  #-- Build Python documentation with Sphinx
 	VIRTUAL_ENV= uv run --project python --no-sync sphinx-build -M html ./docs/api_reference ./api_reference
 
 # Path to extra HTML injected into every rustdoc <head>. Left empty here so the
@@ -754,6 +817,7 @@ cargo-build: check-cargo-cooldown  #-- Build Rust crates in release mode
 
 .PHONY: check-cargo-cooldown
 check-cargo-cooldown:  #-- Check all resolved registry versions before Rust compilation
+	$(call checking,Cargo dependency cooldown)
 	$Q bash scripts/check-cargo-cooldown.sh --all --cache "$(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),$(TARGET_DIR))/.cargo-cooldown.json"
 
 .PHONY: cargo-update
@@ -887,7 +951,7 @@ check-github-action-pins:  #-- Check GitHub Action pins
 
 .PHONY: check-jiff-features
 check-jiff-features:  #-- Check jiff features
-	$(info $(M) Checking jiff features...)
+	$(call checking,Jiff dependency features)
 	$Q bash .pre-commit-hooks/check_jiff_features.sh
 
 .PHONY: check-dependency-features
@@ -895,74 +959,78 @@ check-dependency-features:  #-- Check dependency feature policy
 	$(info $(M) Checking dependency features...)
 	$Q python3 -B .pre-commit-hooks/check_dependency_features.py
 
+# The quiet runner preserves stdout on descriptor 9 for progress dots
+run_script_test = $Q $(1) $(if $(filter 1,$(SCRIPT_TEST_PROGRESS)),&& printf '.' >&9)
+
 .PHONY: test-scripts
 test-scripts: export CI = true
 test-scripts:  #-- Run repository script tests
 	$(info $(M) Running script tests...)
-	$Q bash .pre-commit-hooks/test_cargo_machete.sh
-	$Q bash .pre-commit-hooks/test_check_cargo_conventions.sh
-	$Q bash .pre-commit-hooks/test_check_comparison_locale.bash
-	$Q bash .pre-commit-hooks/test_check_copyright_year.bash
-	$Q python3 -B .pre-commit-hooks/test_check_dependency_features.py
-	$Q bash .pre-commit-hooks/test_check_docs_conventions.sh
-	$Q bash .pre-commit-hooks/test_check_dst_conventions.sh
-	$Q bash .pre-commit-hooks/test_check_formatting_py.sh
-	$Q bash .pre-commit-hooks/test_check_formatting_rs.sh
-	$Q bash .pre-commit-hooks/test_check_jiff_features.sh
-	$Q bash .pre-commit-hooks/test_check_logging_conventions.sh
-	$Q bash .pre-commit-hooks/test_check_nautilus_conventions.bash
-	$Q bash .pre-commit-hooks/test_check_pyo3_conventions.sh
-	$Q bash .pre-commit-hooks/test_check_typos.sh
-	$Q bash .pre-commit-hooks/test_check_unicode_typography.sh
-	$Q bash .pre-commit-hooks/test_check_ustr_conventions.sh
-	$Q bash scripts/ci/test-build-artifact-reuse.bash
-	$Q bash scripts/test-native-path.bash
-	$Q bash scripts/test-adapter-env.bash
-	$Q bash scripts/ci/test-wheel-isolation.bash
-	$Q bash scripts/ci/test-python-isolation-setup.bash
-	$Q bash scripts/ci/test-check-docker-toolchain-pins.bash
-	$Q bash scripts/ci/test-check-miri-toolchain.bash
-	$Q bash scripts/ci/test-check-nightly-merge-status.bash
-	$Q bash scripts/ci/test-check-python-result.bash
-	$Q bash scripts/ci/test-check-workspace-test-coverage.bash
-	$Q bash scripts/ci/test-configure-r2-aws.bash
-	$Q bash scripts/ci/test-docker-workflow-scripts.bash
-	$Q bash scripts/ci/test-download-artifact-wheel.bash
-	$Q bash scripts/ci/test-nightly-merge-workflow.bash
-	$Q bash scripts/ci/test-package-cli-artifact.bash
-	$Q bash scripts/ci/test-plan.bash
-	$Q bash scripts/ci/test-publish-cargo-crates-check.bash
-	$Q bash scripts/ci/test-publish-cli-r2-upload-installer.bash
-	$Q bash scripts/ci/test-publish-wheels.bash
-	$Q bash scripts/ci/test-release-github-assets.bash
-	$Q python3 -B scripts/ci/test_recover_release.py
-	$Q bash scripts/ci/test-release-verification-retry.bash
-	$Q bash scripts/ci/test-select-attestation-bundle.bash
-	$Q bash scripts/ci/test-tool-version-scripts.bash
-	$Q bash scripts/ci/test-validate-wheel-upload.bash
-	$Q bash scripts/ci/test-verify-published-registries-crates.bash
-	$Q bash scripts/test-check-cargo-cooldown.bash
-	$Q bash scripts/test-cargo-ci-benches.bash
-	$Q bash scripts/test-clippy-strict-audit.bash
-	$Q python3 -B scripts/test-security-audit.py
-	$Q python3 -B scripts/ci/test_clippy_allowances.py
-	$Q bash scripts/test-update-cargo-dependencies.bash
-	$Q python3 -B scripts/ci/test_check_commit_message.py
-	$Q python3 -B scripts/ci/test_check_test_network.py
-	$Q python3 -B scripts/ci/check_test_network.py
+	$(call run_script_test,bash .pre-commit-hooks/test_cargo_machete.sh)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_cargo_conventions.sh)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_comparison_locale.bash)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_copyright_year.bash)
+	$(call run_script_test,python3 -B .pre-commit-hooks/test_check_dependency_features.py)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_docs_conventions.sh)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_dst_conventions.sh)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_formatting_py.sh)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_formatting_rs.sh)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_jiff_features.sh)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_logging_conventions.sh)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_nautilus_conventions.bash)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_pyo3_conventions.sh)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_typos.sh)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_unicode_typography.sh)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_ustr_conventions.sh)
+	$(call run_script_test,bash scripts/ci/test-build-artifact-reuse.bash)
+	$(call run_script_test,bash scripts/test-native-path.bash)
+	$(call run_script_test,bash scripts/test-adapter-env.bash)
+	$(call run_script_test,bash scripts/ci/test-wheel-isolation.bash)
+	$(call run_script_test,bash scripts/ci/test-python-isolation-setup.bash)
+	$(call run_script_test,bash scripts/ci/test-check-docker-toolchain-pins.bash)
+	$(call run_script_test,bash scripts/ci/test-check-miri-toolchain.bash)
+	$(call run_script_test,bash scripts/ci/test-check-nightly-merge-status.bash)
+	$(call run_script_test,bash scripts/ci/test-check-python-result.bash)
+	$(call run_script_test,bash scripts/ci/test-check-workspace-test-coverage.bash)
+	$(call run_script_test,bash scripts/ci/test-configure-r2-aws.bash)
+	$(call run_script_test,bash scripts/ci/test-docker-workflow-scripts.bash)
+	$(call run_script_test,bash scripts/ci/test-download-artifact-wheel.bash)
+	$(call run_script_test,bash scripts/ci/test-nightly-merge-workflow.bash)
+	$(call run_script_test,bash scripts/ci/test-package-cli-artifact.bash)
+	$(call run_script_test,bash scripts/ci/test-plan.bash)
+	$(call run_script_test,bash scripts/ci/test-publish-cargo-crates-check.bash)
+	$(call run_script_test,bash scripts/ci/test-publish-cli-r2-upload-installer.bash)
+	$(call run_script_test,bash scripts/ci/test-publish-wheels.bash)
+	$(call run_script_test,bash scripts/ci/test-release-github-assets.bash)
+	$(call run_script_test,python3 -B scripts/ci/test_recover_release.py)
+	$(call run_script_test,bash scripts/ci/test-release-verification-retry.bash)
+	$(call run_script_test,bash scripts/ci/test-select-attestation-bundle.bash)
+	$(call run_script_test,bash scripts/ci/test-tool-version-scripts.bash)
+	$(call run_script_test,bash scripts/ci/test-validate-wheel-upload.bash)
+	$(call run_script_test,bash scripts/ci/test-verify-published-registries-crates.bash)
+	$(call run_script_test,bash scripts/test-check-cargo-cooldown.bash)
+	$(call run_script_test,bash scripts/test-cargo-ci-benches.bash)
+	$(call run_script_test,bash scripts/test-clippy-strict-audit.bash)
+	$(call run_script_test,python3 -B scripts/test-security-audit.py)
+	$(call run_script_test,python3 -B scripts/ci/test_clippy_allowances.py)
+	$(call run_script_test,bash scripts/test-update-cargo-dependencies.bash)
+	$(call run_script_test,python3 -B scripts/ci/test_check_commit_message.py)
+	$(call run_script_test,python3 -B scripts/ci/test_check_test_network.py)
+	$(call run_script_test,python3 -B scripts/ci/check_test_network.py)
 	@printf "$(GREEN)Script tests passed$(RESET)\n"
 
 .PHONY: test-scripts-quiet
 test-scripts-quiet:
-	@test_scripts_log="$$(mktemp "$${TMPDIR:-/tmp}/nautilus-script-tests.XXXXXX")"; \
+	$(call checking,repository scripts)
+	@test_scripts_log="$$(mktemp "$${TMPDIR:-/tmp}/nautilus-script-tests.XXXXXX")" || exit $$?; \
 	trap 'rm -f "$$test_scripts_log"' EXIT; \
-	if $(MAKE) --no-print-directory test-scripts > "$$test_scripts_log" 2>&1; then \
-		:; \
-	else \
-		status=$$?; \
+	status=0; \
+	$(MAKE) --no-print-directory test-scripts SCRIPT_TEST_PROGRESS=1 9>&1 > "$$test_scripts_log" 2>&1 || status=$$?; \
+	printf '\n'; \
+	if [ "$$status" -ne 0 ]; then \
 		cat "$$test_scripts_log" >&2; \
-		exit $$status; \
-	fi
+	fi; \
+	exit "$$status"
 
 #== Rust Testing
 
@@ -970,23 +1038,18 @@ test-scripts-quiet:
 cargo-test: export RUST_BACKTRACE=1
 cargo-test: check-cargo-cooldown check-nextest-installed
 cargo-test:  #-- Run all Rust tests (use EXTRA_FEATURES="feature1 feature2" or HYPERSYNC=true)
-ifeq ($(NEXTEST_VERBOSE),true)
-	$(info $(M) Running Rust tests with verbose output...)
+	$(call checking,Rust workspace tests)
 	$(TEST_ENV) cargo nextest run --locked --workspace --lib --tests --features "$(CARGO_FEATURES)" $(FAIL_FAST_FLAG) --profile $(NEXTEST_PROFILE) --cargo-profile $(CARGO_CI_PROFILE) $(NEXTEST_OUTPUT_ARGS)
-else
-	$(info $(M) Running Rust tests (showing summary and failures only)...)
-	$(TEST_ENV) cargo nextest run --locked --workspace --lib --tests --features "$(CARGO_FEATURES)" $(FAIL_FAST_FLAG) --profile $(NEXTEST_PROFILE) --cargo-profile $(CARGO_CI_PROFILE) $(NEXTEST_OUTPUT_ARGS)
-endif
 
 .PHONY: cargo-test-extras
-cargo-test-extras: check-cargo-cooldown  #-- Run all Rust tests with HyperSync and SBE support (convenience shortcut)
+cargo-test-extras:  #-- Run all Rust tests with HyperSync and SBE support (convenience shortcut)
 	$(MAKE) cargo-test EXTRA_FEATURES="hypersync,nautilus-common/sbe"
 
 .PHONY: cargo-test-postgres-ci
 cargo-test-postgres-ci: export RUST_BACKTRACE=1
 cargo-test-postgres-ci: check-cargo-cooldown check-nextest-installed
 cargo-test-postgres-ci:  #-- Run focused PostgreSQL tests with the CI bootstrap role split
-	$(info $(M) Running PostgreSQL bootstrap tests...)
+	$(call checking,PostgreSQL bootstrap tests)
 	NEXTEST_PROFILE="$(NEXTEST_PROFILE)" \
 	NEXTEST_VERBOSE="$(NEXTEST_VERBOSE)" \
 	CARGO_CI_PROFILE="$(CARGO_CI_PROFILE)" \
@@ -1091,11 +1154,11 @@ cargo-test-sim: export RUST_BACKTRACE=1
 cargo-test-sim: export RUSTFLAGS := $(SIM_RUSTFLAGS) $(RUSTFLAGS)
 cargo-test-sim: check-cargo-cooldown check-nextest-installed
 cargo-test-sim:  #-- Run DST simulation smoke tests (cfg madsim + simulation feature)
-	$(info $(M) Running in-scope DST tests under simulation...)
+	$(call checking,Rust DST tests)
 	$(TEST_ENV) cargo nextest run --locked $(SIM_PACKAGES) --lib --tests --features simulation -E '$(SIM_FILTERSET)' $(FAIL_FAST_FLAG) --profile $(NEXTEST_PROFILE) --cargo-profile $(CARGO_CI_PROFILE) $(NEXTEST_OUTPUT_ARGS)
-	$(info $(M) Running adapter DST integration tests under simulation...)
+	$(call checking,Rust adapter DST integration tests)
 	$(TEST_ENV) cargo nextest run --locked $(SIM_ADAPTER_PACKAGES) --lib --test integration --no-default-features --features simulation -E '$(SIM_ADAPTER_FILTERSET)' $(FAIL_FAST_FLAG) --profile $(NEXTEST_PROFILE) --cargo-profile $(CARGO_CI_PROFILE) $(NEXTEST_OUTPUT_ARGS)
-	$(info $(M) Running precision-sensitive DST tests under simulation + high-precision...)
+	$(call checking,Rust high-precision DST tests)
 	$(TEST_ENV) cargo nextest run --locked $(SIM_HIGH_PRECISION_PACKAGES) --lib --tests --features "simulation,high-precision" $(FAIL_FAST_FLAG) --profile $(NEXTEST_PROFILE) --cargo-profile $(CARGO_CI_PROFILE) $(NEXTEST_OUTPUT_ARGS)
 
 .PHONY: cargo-test-core-debug
@@ -1207,7 +1270,11 @@ MIRI_PROPTEST_CASES ?= 4
 # pointer/integer code where Miri provides the most signal. Miri runs ~10-100x
 # slower than native, so we narrow the default scope; pass the override above
 # (or `MIRI_CORE_FILTER=`) to widen it.
-MIRI_CORE_FILTER ?= -E 'test(/^(string::stack_str|nanos|uuid|hex|correctness|datetime)::/)'
+# Exhaustive date and byte sweeps are inexpensive natively and costly under Miri
+MIRI_CORE_FILTER ?= -E 'test(/^(string::stack_str|nanos|uuid|hex|correctness|datetime)::/) \
+	and not test(=datetime::tests::test_formatters_match_jiff_on_every_representable_utc_day) \
+	and not test(=hex::tests::test_decode_checks_every_byte_across_wide_chunks) \
+	and not test(=nanos::tests::test_digit_parser_validates_every_byte_position)'
 # `collections::` covers AtomicMap/AtomicSet, which are backed by arc-swap.
 # arc-swap runs Miri with permissive provenance, so use the same provenance
 # policy for this slice while keeping strict provenance for in-tree pointer code.
@@ -1425,8 +1492,12 @@ export PYTEST_XDIST_AUTO_NUM_WORKERS := $(shell \
 endif
 
 .PHONY: pytest-collect-fast
+ifneq ($(strip $(PYTHON_EXTENSION_PATH) $(PYTHON_EDITABLE_BUILDS)),)
+pytest-collect-fast: sync
+endif
+pytest-collect-fast pytest-isolated: $(PYTHON_EDITABLE_BUILDS)
 pytest-collect-fast:  #-- Collect Python tests against the existing extension
-	@if [ -z "$(PYTHON_EXTENSION_PATH)" ]; then \
+	@if [ -z "$(strip $(PYTHON_EXTENSION_PATH) $(PYTHON_EDITABLE_BUILDS))" ]; then \
 		printf "$(YELLOW)Skipping Python test collection: run \`make build-debug\` first$(RESET)\n"; \
 	else \
 		printf "$(M) Collecting Python tests without rebuilding...\n"; \
@@ -1435,17 +1506,19 @@ pytest-collect-fast:  #-- Collect Python tests against the existing extension
 
 .PHONY: pytest
 pytest: build-debug  #-- Run Python tests
-	$(info $(M) Running Python tests...)
+	$(call checking,Python tests)
 	$Q cd python && $(PYTHON_TEST_ENV) VIRTUAL_ENV= $(TEST_ENV) uv run --no-sync pytest -qq -rfE -n logical tests/ --ignore=tests/unit/test_live_node.py
+	$(call checking,Python live node tests)
 	$Q cd python && $(PYTHON_TEST_ENV) VIRTUAL_ENV= $(TEST_ENV) uv run --no-sync pytest -qq -rfE tests/unit/test_live_node.py
 
 .PHONY: pytest-isolated
-pytest-isolated:  #-- Check the existing Python build outside the source checkout
-	$Q $(TEST_ENV) bash scripts/test-python-isolation.bash
+pytest-isolated: sync  #-- Check the existing Python build outside the source checkout
+	$(call checking,Python package isolation)
+	$Q CHECKING_COLOR="$(BLUE)" CHECKING_RESET="$(RESET)" $(TEST_ENV) bash scripts/test-python-isolation.bash
 
 .PHONY: pytest-doctest
 pytest-doctest: build-debug  #-- Run supported Python doctests
-	$(info $(M) Running supported Python doctests...)
+	$(call checking,Python doctests)
 	$Q $(TEST_ENV) bash scripts/ci/test-python-doctests.bash "$(CURDIR)/python"
 
 .PHONY: pytest-memray
@@ -1455,7 +1528,7 @@ pytest-memray: build-debug  #-- Run Python memory leak tests with Memray
 
 .PHONY: ty
 ty: build-debug  #-- Type-check Python examples
-	$(info $(M) Type-checking Python examples...)
+	$(call checking,Python example types)
 	$Q bash scripts/ci/check-python-types.bash python examples
 
 #== CLI Tools

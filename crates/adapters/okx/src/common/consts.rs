@@ -334,7 +334,7 @@ pub(crate) fn validate_regular_order_params(
 /// - OKX implements IOC and FOK as order types rather than separate time-in-force parameters.
 /// - FOK is only supported with Limit orders (Market + FOK is not supported).
 /// - IOC with Market orders uses `OptimalLimitIoc`, with Limit orders uses Ioc.
-/// - GTD is supported via `expire_time` parameter.
+/// - GTD is not supported: OKX `expTime` is a request deadline, not an order expiry.
 pub const OKX_SUPPORTED_TIME_IN_FORCE: &[TimeInForce] = &[
     TimeInForce::Gtc, // Good Till Cancel (default)
     TimeInForce::Ioc, // Immediate or Cancel (mapped to OKXOrderType::Ioc or OptimalLimitIoc)
@@ -657,6 +657,8 @@ mod tests {
 
     #[rstest]
     #[case("O20260101000000ABC1", true)]
+    #[case("c023d8c0bdfd8399b101689255a6217b", true)] // compact UUID spawn ID
+    #[case("O202611200910100010002-E1", false)] // hyphenated spawned order ID rejected
     #[case("aB9", true)]
     #[case("abcdefghij0123456789ABCDEFGHIJ12", true)] // exactly 32 chars
     #[case("abcdefghij0123456789ABCDEFGHIJ123", false)] // 33 chars

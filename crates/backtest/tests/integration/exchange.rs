@@ -40,7 +40,7 @@ use nautilus_common::{
     clock::VirtualClock,
     messages::execution::{CancelOrder, ModifyOrder, SubmitOrder, SubmitOrderList, TradingCommand},
     msgbus::{
-        self, MessagingSwitchboard,
+        self, MessagingSwitchboard, ShareableMessageHandler,
         stubs::{
             TypedIntoMessageSavingHandler, get_any_saving_handler,
             get_typed_into_message_saving_handler, get_typed_message_saving_handler,
@@ -58,6 +58,8 @@ use nautilus_execution::{
         latency::{LatencyModelHandle, StaticLatencyModel},
     },
 };
+#[cfg(feature = "defi")]
+use nautilus_model::enums::CurrencyType;
 use nautilus_model::{
     accounts::{Account, AccountAny, CashAccount, MarginAccount},
     data::{
@@ -89,7 +91,8 @@ use nautilus_model::{
     position::Position,
     stubs::TestDefault,
     types::{
-        AccountBalance, Currency, MarginBalance, Money, Price, Quantity, money::MONEY_RAW_MAX,
+        AccountBalance, Currency, MarginBalance, Money, Price, Quantity,
+        money::{MONEY_RAW_MAX, MoneyRaw},
         price::PRICE_UNDEF,
     },
 };
@@ -431,7 +434,8 @@ fn test_liquidation_closes_all_breached_currencies_in_one_pass(
     let _ = clock.borrow_mut().advance_time(UnixNanos::from(3), true);
     exchange
         .borrow_mut()
-        .process_liquidations(UnixNanos::from(3));
+        .process_liquidations(UnixNanos::from(3))
+        .unwrap();
 
     let mut liquidated = saving_handler
         .get_messages()
@@ -640,6 +644,122 @@ fn test_liquidation_bar_fallback_refreshes_between_checks(audusd_sim: CurrencyPa
     assert_eq!(actual, vec![false, true]);
 }
 
+#[rstest]
+#[case(-1, true)]
+#[case(0, true)]
+#[case(1, false)]
+fn test_liquidation_at_fixed_point_threshold(
+    audusd_sim: CurrencyPair,
+    #[case] equity_offset: i8,
+    #[case] liquidated: bool,
+) {
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim);
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let (exchange, cache) = liquidation_fallback_exchange(&instrument, OrderSide::Buy, &clock);
+    let currency = Currency::USD();
+    let maintenance = Money::from_mantissa_exponent(1_000_000_000, 0, currency);
+    let total = Money::from_raw(maintenance.raw() + MoneyRaw::from(equity_offset), currency);
+    let balance = AccountBalance::new(total, Money::zero(currency), total);
+
+    let Some(AccountAny::Margin(mut account)) = cache
+        .borrow()
+        .account_for_venue_owned(&instrument.id().venue)
+    else {
+        panic!("expected margin account");
+    };
+
+    account.base.balances.insert(currency, balance);
+    account.update_margin(MarginBalance::new(
+        Money::zero(currency),
+        maintenance,
+        Some(instrument.id()),
+    ));
+    cache
+        .borrow_mut()
+        .update_account_owned(AccountAny::Margin(account))
+        .unwrap();
+    add_fx_quote(&exchange, &cache, instrument.id(), "1.00000", "1.00010");
+
+    let actual = run_liquidation_check(&exchange, &clock, UnixNanos::from(3));
+
+    assert_eq!(actual, liquidated);
+}
+
+#[cfg(feature = "defi")]
+#[rstest]
+#[case(16, true)]
+#[case(17, false)]
+#[case(18, false)]
+fn test_liquidation_checks_money_precision(
+    mut audusd_sim: CurrencyPair,
+    #[case] precision: u8,
+    #[case] supported: bool,
+    #[values("balance", "maintenance margin", "unrealized PnL")] field: &str,
+) {
+    let usd = Currency::USD();
+    let currency = Currency::new("USD", precision, 840, "US Dollar", CurrencyType::Fiat);
+    if field == "unrealized PnL" {
+        audusd_sim.quote_currency = currency;
+    }
+
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim);
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let (exchange, cache) = liquidation_fallback_exchange(&instrument, OrderSide::Buy, &clock);
+    let account = cache.borrow().account_for_venue_owned(&Venue::from("SIM"));
+
+    let Some(AccountAny::Margin(mut account)) = account else {
+        panic!("expected margin account");
+    };
+
+    let source = match field {
+        "balance" => {
+            let total = Money::from_decimal(1000.into(), currency).unwrap();
+            let balance = AccountBalance::new(total, Money::zero(currency), total);
+            account.base.balances.insert(usd, balance);
+            "balance for SIM-001 (USD)".to_string()
+        }
+        "maintenance margin" => {
+            // The margin's currency and the maintenance amount share a code, with distinct scales
+            account
+                .margins
+                .get_mut(&instrument.id())
+                .unwrap()
+                .maintenance = Money::from_decimal(10.into(), currency).unwrap();
+            format!("maintenance margin for {} (USD)", instrument.id())
+        }
+        "unrealized PnL" => {
+            format!(
+                "value for P-T-LIQUIDATION-FALLBACK ({}, USD)",
+                instrument.id()
+            )
+        }
+        _ => unreachable!(),
+    };
+
+    cache
+        .borrow_mut()
+        .update_account_owned(AccountAny::Margin(account))
+        .unwrap();
+    add_fx_quote(&exchange, &cache, instrument.id(), "0.99000", "0.99010");
+    let saver = register_order_event_saving_handler();
+    let ts = UnixNanos::from(3);
+    let _ = clock.borrow_mut().advance_time(ts, true);
+
+    let result = exchange.borrow_mut().process_liquidations(ts);
+    if supported {
+        result.unwrap();
+        assert_eq!(saver.get_messages().iter().filter(|event| matches!(event, OrderEventAny::Filled(fill) if fill.client_order_id.as_str().starts_with("LIQUIDATION-"))).count(), 1);
+    } else {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!(
+                "Cannot check liquidation {source}: Fixed-point precision {precision} exceeds maximum float precision 16"
+            ),
+        );
+        assert!(saver.get_messages().is_empty());
+    }
+}
+
 // Opens 100,000 AUD/USD at 1.00000 on `side` against 1,000 USD and 10 USD maintenance margin,
 // so the account is safe at 1.00000 and a 0.01000 adverse move takes equity to zero.
 fn liquidation_fallback_exchange(
@@ -721,7 +841,7 @@ fn run_liquidation_check(
 ) -> bool {
     let saving_handler = register_order_event_saving_handler();
     let _ = clock.borrow_mut().advance_time(ts_now, true);
-    exchange.borrow_mut().process_liquidations(ts_now);
+    exchange.borrow_mut().process_liquidations(ts_now).unwrap();
 
     saving_handler.get_messages().iter().any(|event| {
         matches!(
@@ -994,17 +1114,25 @@ fn test_same_timestamp_fills_follow_matching_engine_registration_order(
 }
 
 #[rstest]
-fn test_exchange_process_quote_tick(crypto_perpetual_ethusdt: CryptoPerpetual) {
+#[case::registered(true)]
+#[case::lazy(false)]
+fn test_exchange_process_quote_tick(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[case] registered: bool,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt.clone());
+    let mut cache = Cache::default();
+    cache.add_instrument(instrument.clone()).unwrap();
     let exchange = get_exchange(
         Venue::new("BINANCE"),
         AccountType::Margin,
         BookType::L1_MBP,
-        None,
+        Some(Rc::new(RefCell::new(cache))),
     );
-    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt.clone());
 
-    // register instrument
-    exchange.borrow_mut().add_instrument(instrument).unwrap();
+    if registered {
+        exchange.borrow_mut().add_instrument(instrument).unwrap();
+    }
 
     // process tick
     let quote_tick = QuoteTick::new(
@@ -1605,9 +1733,11 @@ fn matching_option_contract(kind: OptionKind) -> InstrumentAny {
             .underlying(Ustr::from("AAPL"))
             .option_kind(kind)
             .strike_price(Price::from("150.00"))
-            .currency(Currency::USD())
+            .quote_currency(Currency::USD())
+            .settlement_currency(Currency::USD())
+            .strike_currency(Currency::USD())
             .activation_ns(UnixNanos::default())
-            .expiration_ns(UnixNanos::from(2_000_000_000_000_000_000u64))
+            .expiration_ns(UnixNanos::from(2_000_000_000_000_000_000_u64))
             .price_precision(2)
             .price_increment(Price::from("0.01"))
             .multiplier(Quantity::from(100))
@@ -1631,12 +1761,13 @@ fn matching_crypto_option(kind: OptionKind) -> InstrumentAny {
             .raw_symbol(Symbol::from(symbol))
             .underlying(Currency::from("BTC"))
             .quote_currency(Currency::from("USD"))
+            .strike_currency(Currency::from("USD"))
             .settlement_currency(Currency::from("BTC"))
             .is_inverse(false)
             .option_kind(kind)
             .strike_price(Price::from("50000.00"))
             .activation_ns(UnixNanos::default())
-            .expiration_ns(UnixNanos::from(2_000_000_000_000_000_000u64))
+            .expiration_ns(UnixNanos::from(2_000_000_000_000_000_000_u64))
             .price_precision(2)
             .size_precision(1)
             .price_increment(Price::from("0.01"))
@@ -2304,12 +2435,42 @@ fn test_process_funding_rate_settles_open_position(crypto_perpetual_ethusdt: Cry
         .unwrap();
 
     let cache = Rc::new(RefCell::new(cache));
+    let publication_order = Rc::new(RefCell::new(Vec::new()));
     let (account_handler, account_saver) = get_typed_message_saving_handler::<AccountState>(None);
+    let account_order = publication_order.clone();
+    let account_cache = cache.clone();
+
+    let account_handler = TypedHandler::from(move |state: &AccountState| {
+        assert_eq!(
+            account_cache
+                .borrow()
+                .position(&position_id)
+                .unwrap()
+                .realized_pnl,
+            Some(Money::from("-1 USDT")),
+        );
+        account_order.borrow_mut().push("account");
+        account_handler.handle(state);
+    });
+
     msgbus::register_account_state_endpoint("Portfolio.update_account".into(), account_handler);
     let (position_handler, position_saver) =
         get_typed_message_saving_handler::<PositionEvent>(None);
+    let position_order = publication_order.clone();
+    let position_handler = TypedHandler::from(move |event: &PositionEvent| {
+        position_order.borrow_mut().push("position");
+        position_handler.handle(event);
+    });
+
     msgbus::subscribe_position_events("events.position.*".into(), position_handler, None);
     let (settlement_handler, settlement_saver) = get_any_saving_handler::<FundingSettlement>(None);
+    let settlement_order = publication_order.clone();
+    let settlement_handler =
+        ShareableMessageHandler::from_typed(move |event: &FundingSettlement| {
+            settlement_order.borrow_mut().push("settlement");
+            settlement_handler.handle(event);
+        });
+
     msgbus::subscribe_any(
         "events.funding_settlements.*".into(),
         settlement_handler,
@@ -2377,6 +2538,10 @@ fn test_process_funding_rate_settles_open_position(crypto_perpetual_ethusdt: Cry
     assert_eq!(adjustment.adjustment_type, PositionAdjustmentType::Funding);
     assert_eq!(adjustment.pnl_change, Some(Money::from("-1 USDT")));
     assert_eq!(account_state.balances[0].total, Money::from("999 USDT"));
+    assert_eq!(
+        *publication_order.borrow(),
+        ["account", "settlement", "position"]
+    );
 }
 
 // Opens a 1 ETH long at 1000 USDT on a single-currency margin account holding `balance`,
@@ -4491,7 +4656,7 @@ struct AdjustmentSimulationModule {
     sequence: Rc<RefCell<Vec<String>>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FailingModuleHook {
     PreProcess,
     Process,
@@ -5020,7 +5185,7 @@ fn add_fx_position_with_side(
         Some(Price::from(price)),
         Some(Quantity::from(quantity)),
         None,
-        Some(Money::new(0.0, instrument.quote_currency())),
+        Some(Money::zero(instrument.quote_currency())),
         Some(UnixNanos::from(1)),
         Some(AccountId::from("SIM-001")),
     );
@@ -5174,6 +5339,80 @@ fn test_cfd_swap_exact_long_short_and_triple_roll_balances(
     assert_eq!(state.balances[0].total, Money::from(expected_balance));
     assert_eq!(state.balances[0].free, Money::from(expected_balance));
     assert_eq!(state.balances[0].locked, Money::from("0 USD"));
+}
+
+#[rstest]
+#[case::new_york_standard_time("America/New_York", 17, 0, "2020-01-15T22:00:00Z", "-1.20 USD")]
+#[case::new_york_daylight_saving_time(
+    "America/New_York",
+    17,
+    0,
+    "2020-07-15T21:00:00Z",
+    "-1.20 USD"
+)]
+#[case::local_date_ahead_of_utc("Asia/Tokyo", 7, 0, "2020-01-14T22:00:00Z", "-1.20 USD")]
+#[case::rollover_time_in_gap("Africa/Cairo", 0, 30, "2024-04-25T22:30:00Z", "-0.40 USD")]
+#[case::rollover_time_in_fold("Africa/Cairo", 23, 30, "2024-10-31T20:30:00Z", "-0.40 USD")]
+fn test_cfd_swap_rolls_over_at_local_time_in_time_zone(
+    #[case] time_zone: &str,
+    #[case] hour: i8,
+    #[case] minute: i8,
+    #[case] rollover: &str,
+    #[case] expected_swap: &str,
+) {
+    let instrument = InstrumentAny::Cfd(cfd_gold());
+    let instrument_id = instrument.id();
+    let module = CfdSwapModule::new_with_time_zone(
+        vec![CfdSwapRate::new(
+            instrument_id,
+            Decimal::from_str("-0.0001").unwrap(),
+            Decimal::from_str("0.0002").unwrap(),
+        )],
+        Time::constant(hour, minute, 0, 0),
+        Weekday::Wednesday,
+        get_timezone(time_zone).unwrap(),
+    );
+    let exchange = get_exchange(
+        Venue::new("SIM"),
+        AccountType::Margin,
+        BookType::L1_MBP,
+        None,
+    );
+    let cache = exchange.borrow().cache().clone();
+    add_cfd_position(&mut cache.borrow_mut(), &instrument, OrderSide::Buy);
+    exchange
+        .borrow_mut()
+        .add_instrument(instrument.clone())
+        .unwrap();
+    add_fx_quote(&exchange, &cache, instrument_id, "1999.00", "2001.00");
+    let instruments = AHashMap::from_iter([(instrument_id, instrument)]);
+    let rollover = UnixNanos::from(rollover);
+
+    let process = |ts_now| {
+        let exchange = exchange.borrow();
+        let cache = cache.borrow();
+        module
+            .process(
+                ts_now,
+                &ExchangeContext {
+                    venue: Venue::new("SIM"),
+                    base_currency: None,
+                    instruments: &instruments,
+                    matching_engines: exchange.get_matching_engines(),
+                    cache: &cache,
+                },
+            )
+            .unwrap()
+    };
+
+    assert_eq!(
+        process(rollover - DurationNanos::from_mins(1)),
+        SimulationModuleResult::NotReady
+    );
+    assert_eq!(
+        process(rollover),
+        SimulationModuleResult::Completed(vec![Money::from(expected_swap)])
+    );
 }
 
 #[rstest]

@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use super::machine::types::{ReplayNormalizedRequestOptions, StreamNormalizedRequestOptions};
 
 /// Determines the output format for Tardis `book_snapshot_*` messages.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BookSnapshotOutput {
     /// Convert book snapshots to `OrderBookDeltas` and write to `order_book_deltas/`.
@@ -36,7 +36,7 @@ pub enum BookSnapshotOutput {
 }
 
 /// Determines the compression codec for Parquet files written by Tardis replay.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ParquetCompression {
     /// Use Zstandard compression with level 3.
@@ -69,7 +69,7 @@ impl ParquetCompression {
 }
 
 /// Provides a configuration for a Tardis Machine -> Nautilus data -> Parquet replay run.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(deny_unknown_fields)]
 pub struct TardisReplayConfig {
     /// The Tardis HTTP API base URL override.
@@ -103,7 +103,7 @@ pub struct TardisReplayConfig {
 }
 
 /// Configuration for the Tardis data client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",

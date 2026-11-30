@@ -38,7 +38,7 @@ use crate::{Returns, statistic::PortfolioStatistic};
 /// - Joanes, D. N., & Gill, C. A. (1998). Comparing measures of sample skewness
 ///   and kurtosis. *Journal of the Royal Statistical Society: Series D*, 47(1), 183-189.
 #[repr(C)]
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.analysis", from_py_object)
@@ -149,7 +149,7 @@ mod tests {
     #[rstest]
     fn test_zero_dispersion() {
         let skewness = ReturnsSkewness::new();
-        let returns = create_returns(&[0.01, 0.01, 0.01, 0.01]);
+        let returns = create_returns(&[-0.1; 11]);
         let result = skewness.calculate_from_returns(&returns);
         assert!(result.is_some());
         assert!(result.unwrap().is_nan());

@@ -16,7 +16,7 @@
 //! Data structures modeling OKX WebSocket request and response payloads.
 
 use derive_builder::Builder;
-use nautilus_core::string::secret::SecretString;
+use nautilus_core::{UnixNanos, string::secret::SecretString};
 use nautilus_model::{
     data::{Data, FundingRateUpdate, InstrumentStatus, OrderBookDeltas},
     events::{
@@ -39,22 +39,24 @@ use super::enums::{OKXWsChannel, OKXWsOperation};
 use crate::{
     common::{
         enums::{
-            OKXAlgoOrderStatus, OKXAlgoOrderType, OKXBookAction, OKXCandleConfirm, OKXExecType,
-            OKXInstrumentType, OKXMarginMode, OKXOrderCategory, OKXOrderStatus, OKXOrderType,
-            OKXPositionSide, OKXPriceType, OKXQuickMarginType, OKXSelfTradePreventionMode,
-            OKXSettlementState, OKXSide, OKXTargetCurrency, OKXTradeMode, OKXTriggerType,
+            OKXAdvanceOrderType, OKXAlgoOrderStatus, OKXAlgoOrderType, OKXBookAction,
+            OKXCandleConfirm, OKXExecType, OKXInstrumentType, OKXMarginMode, OKXOrderCategory,
+            OKXOrderStatus, OKXOrderType, OKXPositionSide, OKXPriceType, OKXQuickMarginType,
+            OKXSelfTradePreventionMode, OKXSettlementState, OKXSide, OKXTargetCurrency,
+            OKXTradeMode, OKXTriggerType,
         },
-        models::{OKXInstrument, OKXRpiBookLevel},
+        models::{OKXChaseParams, OKXInstrument, OKXRpiBookLevel},
         parse::{
             deserialize_empty_string_as_none, deserialize_empty_ustr_as_none,
-            deserialize_string_to_u64, deserialize_target_currency_as_none,
+            deserialize_optional_order_enum, deserialize_string_to_u64,
+            deserialize_target_currency_as_none,
         },
     },
     http::models::OKXSpreadOrder,
     websocket::enums::OKXSubscriptionEvent,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum NautilusWsMessage {
     Data(Vec<Data>),
     Deltas(OrderBookDeltas),
@@ -79,7 +81,7 @@ pub enum NautilusWsMessage {
 }
 
 /// Represents an OKX WebSocket error.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OKXWebSocketError {
     /// Error code from OKX (e.g., "50101").
     pub code: String,
@@ -91,7 +93,7 @@ pub struct OKXWebSocketError {
     pub timestamp: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[allow(
     clippy::large_enum_variant,
     reason = "the variant size gap only crosses the threshold when high-precision widens the raw types"
@@ -172,6 +174,49 @@ pub enum OKXWsMessage {
     Authenticated,
 }
 
+#[derive(Debug)]
+pub(crate) enum OKXWsInbound<T> {
+    Standard(T),
+    Timestamped {
+        message: T,
+        received_at: UnixNanos,
+    },
+    MarketData {
+        inst_id: Option<Ustr>,
+        data: OKXMarketData,
+    },
+}
+
+impl<T> OKXWsInbound<T> {
+    pub(crate) fn into_standard(self) -> Option<T> {
+        match self {
+            Self::Standard(message) | Self::Timestamped { message, .. } => Some(message),
+            Self::MarketData { .. } => None,
+        }
+    }
+}
+
+impl<T> From<T> for OKXWsInbound<T> {
+    fn from(message: T) -> Self {
+        Self::Standard(message)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum OKXMarketData {
+    Bbo(Vec<OKXBookMsg>),
+    Trades(Vec<OKXTradeMsg>),
+}
+
+impl OKXMarketData {
+    pub(crate) fn channel(&self) -> OKXWsChannel {
+        match self {
+            Self::Bbo(_) => OKXWsChannel::BboTbt,
+            Self::Trades(_) => OKXWsChannel::Trades,
+        }
+    }
+}
+
 /// Generic WebSocket request for OKX trading commands.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -227,6 +272,11 @@ impl Serialize for OKXSubscriptionArg {
 
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("channel", &self.channel)?;
+
+        if self.channel == OKXWsChannel::Positions {
+            // Periodic snapshots would keep restarting the position reconciliation grace window
+            map.serialize_entry("extraParams", r#"{"updateInterval":"0"}"#)?;
+        }
 
         if let Some(inst_type) = &self.inst_type {
             map.serialize_entry("instType", inst_type)?;
@@ -309,7 +359,31 @@ impl<'de> Deserialize<'de> for OKXWsFrame {
     where
         D: serde::Deserializer<'de>,
     {
-        deserializer.deserialize_map(OKXWsFrameVisitor)
+        deserializer
+            .deserialize_map(OKXWsFrameVisitor { market_data: false })?
+            .into_standard()
+            .ok_or_else(|| D::Error::custom("expected a standard OKX frame"))
+    }
+}
+
+impl OKXWsInbound<OKXWsFrame> {
+    pub(crate) fn decode(raw: &str, market_data: bool) -> serde_json::Result<Self> {
+        if market_data {
+            // Retry when a late control key or an unexpected payload invalidates the typed decode
+            serde_json::from_str::<Self>(raw)
+                .or_else(|_| serde_json::from_str(raw).map(Self::Standard))
+        } else {
+            serde_json::from_str(raw).map(Self::Standard)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for OKXWsInbound<OKXWsFrame> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_map(OKXWsFrameVisitor { market_data: true })
     }
 }
 
@@ -357,6 +431,7 @@ enum OKXWsFrameData {
     Value(serde_json::Value),
     Book(Vec<OKXBookMsg>),
     RpiBook(Vec<OKXRpiBookMsg>),
+    MarketData(OKXMarketData),
 }
 
 impl OKXWsFrameData {
@@ -366,14 +441,17 @@ impl OKXWsFrameData {
             Self::Book(_) | Self::RpiBook(_) => {
                 Err(E::custom("invalid data: book levels in a non-book frame"))
             }
+            Self::MarketData(_) => Err(E::custom("invalid data: expected generic payload")),
         }
     }
 }
 
-struct OKXWsFrameVisitor;
+struct OKXWsFrameVisitor {
+    market_data: bool,
+}
 
 impl<'de> Visitor<'de> for OKXWsFrameVisitor {
-    type Value = OKXWsFrame;
+    type Value = OKXWsInbound<OKXWsFrame>;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
         formatter.write_str("JSON object for OKXWsFrame")
@@ -395,7 +473,7 @@ impl<'de> Visitor<'de> for OKXWsFrameVisitor {
                     &mut fields.arg
                 }
                 OKXWsFrameKey::Data => {
-                    fields.data = Some(fields.next_data(&mut map)?);
+                    fields.data = Some(fields.next_data(&mut map, self.market_data)?);
                     continue;
                 }
                 OKXWsFrameKey::Code => &mut fields.code,
@@ -421,20 +499,28 @@ impl OKXWsFrameFields {
     fn next_data<'de, A: MapAccess<'de>>(
         &mut self,
         map: &mut A,
+        market_data: bool,
     ) -> Result<OKXWsFrameData, A::Error> {
         let invalid_data = |e: A::Error| A::Error::custom(format!("invalid data: {e}"));
 
         if self.event.is_none()
             && self.op.is_none()
-            && self.action.is_some()
+            && (self.action.is_some() || market_data)
             && let Some(raw) = self.arg.as_deref()
         {
             let arg: OKXWebSocketArg = parse_raw(raw, "arg")?;
-
-            let data = if arg.channel == OKXWsChannel::BooksRpi {
-                OKXWsFrameData::RpiBook(map.next_value().map_err(invalid_data)?)
-            } else {
-                OKXWsFrameData::Book(map.next_value().map_err(invalid_data)?)
+            let data = match (self.action.is_some(), &arg.channel) {
+                (true, OKXWsChannel::BooksRpi) => {
+                    OKXWsFrameData::RpiBook(map.next_value().map_err(invalid_data)?)
+                }
+                (true, _) => OKXWsFrameData::Book(map.next_value().map_err(invalid_data)?),
+                (false, OKXWsChannel::BboTbt) => OKXWsFrameData::MarketData(OKXMarketData::Bbo(
+                    map.next_value().map_err(invalid_data)?,
+                )),
+                (false, OKXWsChannel::Trades) => OKXWsFrameData::MarketData(OKXMarketData::Trades(
+                    map.next_value().map_err(invalid_data)?,
+                )),
+                (false, _) => OKXWsFrameData::Value(map.next_value()?),
             };
 
             self.arg_decoded = Some(arg);
@@ -451,17 +537,19 @@ impl OKXWsFrameFields {
         }
     }
 
-    fn into_frame<E: serde::de::Error>(self) -> Result<OKXWsFrame, E> {
+    fn into_frame<E: serde::de::Error>(self) -> Result<OKXWsInbound<OKXWsFrame>, E> {
         // Check discriminant fields in priority order
 
         // 1. "event" field - Login, Subscription, ChannelConnCount, or Error
         if let Some(event) = self.event.as_deref().and_then(raw_as_string) {
             match event.as_str() {
-                "login" => return parse_login(self),
-                "subscribe" | "unsubscribe" => return parse_subscription(self),
-                "error" => return parse_error(self),
+                "login" => return parse_login(self).map(OKXWsInbound::Standard),
+                "subscribe" | "unsubscribe" => {
+                    return parse_subscription(self).map(OKXWsInbound::Standard);
+                }
+                "error" => return parse_error(self).map(OKXWsInbound::Standard),
                 _ if self.channel.is_some() && self.conn_count.is_some() => {
-                    return parse_channel_conn_count(self);
+                    return parse_channel_conn_count(self).map(OKXWsInbound::Standard);
                 }
                 _ => {}
             }
@@ -469,12 +557,12 @@ impl OKXWsFrameFields {
 
         // 2. "op" field - OrderResponse
         if self.op.is_some() {
-            return parse_order_response(self);
+            return parse_order_response(self).map(OKXWsInbound::Standard);
         }
 
         // 3. "action" + "arg" - BookData
         if self.action.is_some() && self.arg.is_some() {
-            return parse_book_data(self);
+            return parse_book_data(self).map(OKXWsInbound::Standard);
         }
 
         // 4. "arg" + "data" without "action" - Data
@@ -484,7 +572,7 @@ impl OKXWsFrameFields {
 
         // 5. Fallback to Error if it has "code" and "msg"
         if self.code.is_some() && self.msg.is_some() {
-            return parse_error(self);
+            return parse_error(self).map(OKXWsInbound::Standard);
         }
 
         Err(E::custom("cannot determine OKXWsFrame variant"))
@@ -601,14 +689,23 @@ fn parse_book_data<E: serde::de::Error>(mut fields: OKXWsFrameFields) -> Result<
     Ok(OKXWsFrame::BookData { arg, action, data })
 }
 
-fn parse_data<E: serde::de::Error>(mut fields: OKXWsFrameFields) -> Result<OKXWsFrame, E> {
+fn parse_data<E: serde::de::Error>(
+    mut fields: OKXWsFrameFields,
+) -> Result<OKXWsInbound<OKXWsFrame>, E> {
     let arg = fields.take_arg()?;
-    let data = fields
-        .data
-        .ok_or_else(|| E::missing_field("data"))?
-        .into_value()?;
-
-    Ok(OKXWsFrame::Data { arg, data })
+    match fields.data.ok_or_else(|| E::missing_field("data"))? {
+        OKXWsFrameData::MarketData(data) if arg.channel == data.channel() => {
+            Ok(OKXWsInbound::MarketData {
+                inst_id: arg.inst_id,
+                data,
+            })
+        }
+        data => Ok(OKXWsFrame::Data {
+            arg,
+            data: data.into_value()?,
+        }
+        .into()),
+    }
 }
 
 fn parse_error<E: serde::de::Error>(mut fields: OKXWsFrameFields) -> Result<OKXWsFrame, E> {
@@ -1241,7 +1338,7 @@ pub struct OKXOrderMsg {
 }
 
 /// Represents an algo order message from WebSocket updates.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OKXAlgoOrderMsg {
     /// Algorithm ID.
@@ -1353,13 +1450,19 @@ pub struct OKXAlgoOrderMsg {
     /// Fee currency.
     #[serde(default, deserialize_with = "deserialize_empty_ustr_as_none")]
     pub fee_ccy: Option<Ustr>,
-    /// Trigger order type (fok, ioc).
-    #[serde(default, deserialize_with = "deserialize_empty_string_as_none")]
-    pub advance_ord_type: Option<String>,
+    /// Execution type selected by the trigger.
+    #[serde(default, deserialize_with = "deserialize_optional_order_enum")]
+    pub advance_ord_type: Option<OKXAdvanceOrderType>,
+    /// Chase parameters for a trigger that spawns a chase order.
+    #[serde(default)]
+    pub adv_chase_params: Vec<OKXChaseParams>,
+    /// Spawned algo order IDs, including the chase algo ID after a chase trigger fires.
+    #[serde(default)]
+    pub sub_algo_id_list: Vec<String>,
 }
 
 /// Parameters for WebSocket place order operation.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -1406,7 +1509,7 @@ pub struct WsAttachAlgoOrdParams {
 }
 
 /// Parameters for WebSocket place order operation.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
 pub struct WsPostOrderParams {
@@ -1495,7 +1598,7 @@ pub struct WsPostOrderParams {
 }
 
 /// Parameters for WebSocket cancel order operation (instType not included).
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -1511,7 +1614,7 @@ pub struct WsCancelOrderParams {
 }
 
 /// Parameters for WebSocket mass cancel operation.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -1523,7 +1626,7 @@ pub struct WsMassCancelParams {
 }
 
 /// Parameters for WebSocket amend order operation (instType not included).
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -1561,7 +1664,7 @@ pub struct WsAmendOrderParams {
 }
 
 /// Parameters for WebSocket algo order placement.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
 pub struct WsPostAlgoOrderParams {
@@ -1617,7 +1720,7 @@ pub struct WsPostAlgoOrderParams {
 }
 
 /// Parameters for WebSocket cancel algo order operation.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
 pub struct WsCancelAlgoOrderParams {
@@ -2254,7 +2357,7 @@ mod tests {
         use crate::common::enums::{OKXOrderType, OKXSide, OKXTradeMode};
 
         let params = WsPostOrderParamsBuilder::default()
-            .inst_id_code(10459u64)
+            .inst_id_code(10459_u64)
             .td_mode(OKXTradeMode::Cross)
             .side(OKXSide::Buy)
             .ord_type(OKXOrderType::Limit)
@@ -2275,7 +2378,7 @@ mod tests {
         use crate::common::enums::{OKXOrderType, OKXSide, OKXTradeMode};
 
         let params = WsPostOrderParamsBuilder::default()
-            .inst_id_code(10459u64)
+            .inst_id_code(10459_u64)
             .td_mode(OKXTradeMode::Cross)
             .side(OKXSide::Buy)
             .ord_type(OKXOrderType::Market)
@@ -2294,7 +2397,7 @@ mod tests {
         use crate::common::enums::{OKXOrderType, OKXSide, OKXTradeMode};
 
         let params = WsPostOrderParamsBuilder::default()
-            .inst_id_code(10459u64)
+            .inst_id_code(10459_u64)
             .td_mode(OKXTradeMode::Cross)
             .side(OKXSide::Buy)
             .ord_type(OKXOrderType::Market)
@@ -2313,7 +2416,7 @@ mod tests {
         use crate::common::enums::{OKXOrderType, OKXSide, OKXTradeMode};
 
         let params = WsPostOrderParamsBuilder::default()
-            .inst_id_code(20459u64)
+            .inst_id_code(20459_u64)
             .td_mode(OKXTradeMode::Cash)
             .side(OKXSide::Buy)
             .ord_type(OKXOrderType::Limit)
@@ -2335,7 +2438,7 @@ mod tests {
         use crate::common::enums::{OKXOrderType, OKXSide, OKXTradeMode};
 
         let params = WsPostOrderParamsBuilder::default()
-            .inst_id_code(20459u64)
+            .inst_id_code(20459_u64)
             .td_mode(OKXTradeMode::Cash)
             .side(OKXSide::Buy)
             .ord_type(OKXOrderType::Limit)
@@ -2355,7 +2458,7 @@ mod tests {
         use crate::common::enums::{OKXOrderType, OKXSide, OKXTradeMode, OKXTriggerType};
 
         let params = WsPostOrderParamsBuilder::default()
-            .inst_id_code(10459u64)
+            .inst_id_code(10459_u64)
             .td_mode(OKXTradeMode::Cross)
             .side(OKXSide::Buy)
             .ord_type(OKXOrderType::Limit)
@@ -2396,7 +2499,7 @@ mod tests {
         use super::WsCancelOrderParamsBuilder;
 
         let params = WsCancelOrderParamsBuilder::default()
-            .inst_id_code(10461u64)
+            .inst_id_code(10461_u64)
             .ord_id("12345678".to_string())
             .build()
             .unwrap();
@@ -2413,7 +2516,7 @@ mod tests {
         use super::WsAmendOrderParamsBuilder;
 
         let params = WsAmendOrderParamsBuilder::default()
-            .inst_id_code(10459u64)
+            .inst_id_code(10459_u64)
             .cl_ord_id("client123".to_string())
             .new_px("51000".to_string())
             .build()
@@ -2432,7 +2535,7 @@ mod tests {
         use crate::common::enums::{OKXAlgoOrderType, OKXSide, OKXTradeMode, OKXTriggerType};
 
         let params = WsPostAlgoOrderParamsBuilder::default()
-            .inst_id_code(10459u64)
+            .inst_id_code(10459_u64)
             .td_mode(OKXTradeMode::Cross)
             .side(OKXSide::Buy)
             .ord_type(OKXAlgoOrderType::Trigger)
@@ -2469,7 +2572,7 @@ mod tests {
         use super::WsCancelAlgoOrderParamsBuilder;
 
         let by_cl_ord_id = WsCancelAlgoOrderParamsBuilder::default()
-            .inst_id_code(10459u64)
+            .inst_id_code(10459_u64)
             .algo_cl_ord_id("Odstalgocancel0000001".to_string())
             .build()
             .unwrap();
@@ -2478,7 +2581,7 @@ mod tests {
         assert!(json.get("algoId").is_none());
 
         let by_algo_id = WsCancelAlgoOrderParamsBuilder::default()
-            .inst_id_code(10459u64)
+            .inst_id_code(10459_u64)
             .algo_id("987654321".to_string())
             .build()
             .unwrap();
@@ -2493,7 +2596,7 @@ mod tests {
         use crate::common::enums::{OKXOrderType, OKXSide, OKXTradeMode};
 
         let params = WsPostOrderParamsBuilder::default()
-            .inst_id_code(10459u64)
+            .inst_id_code(10459_u64)
             .td_mode(OKXTradeMode::Cross)
             .side(OKXSide::Buy)
             .ord_type(OKXOrderType::Limit)
@@ -2514,7 +2617,7 @@ mod tests {
         use crate::common::enums::{OKXOrderType, OKXSide, OKXTradeMode};
 
         let params = WsPostOrderParamsBuilder::default()
-            .inst_id_code(10459u64)
+            .inst_id_code(10459_u64)
             .td_mode(OKXTradeMode::Cross)
             .side(OKXSide::Buy)
             .ord_type(OKXOrderType::Limit)
@@ -2534,7 +2637,7 @@ mod tests {
         use super::WsAmendOrderParamsBuilder;
 
         let params = WsAmendOrderParamsBuilder::default()
-            .inst_id_code(10459u64)
+            .inst_id_code(10459_u64)
             .cl_ord_id("client123".to_string())
             .new_px_usd("105.0".to_string())
             .build()
@@ -2551,7 +2654,7 @@ mod tests {
         use super::WsAmendOrderParamsBuilder;
 
         let params = WsAmendOrderParamsBuilder::default()
-            .inst_id_code(10459u64)
+            .inst_id_code(10459_u64)
             .cl_ord_id("client123".to_string())
             .new_px_vol("0.60".to_string())
             .build()
@@ -2578,7 +2681,7 @@ mod tests {
         use crate::common::enums::{OKXOrderType, OKXSide, OKXTradeMode};
 
         let params = WsPostOrderParamsBuilder::default()
-            .inst_id_code(10459u64)
+            .inst_id_code(10459_u64)
             .td_mode(OKXTradeMode::Cash)
             .side(OKXSide::Buy)
             .ord_type(OKXOrderType::Limit)
@@ -2599,7 +2702,7 @@ mod tests {
         use super::WsAmendOrderParamsBuilder;
 
         let params = WsAmendOrderParamsBuilder::default()
-            .inst_id_code(10459u64)
+            .inst_id_code(10459_u64)
             .cl_ord_id("event-1".to_string())
             .new_px("0.43".to_string())
             .build()
@@ -2639,6 +2742,35 @@ mod tests {
         assert_eq!(json["newCallbackSpread"], "25");
         assert_eq!(json["newActivePx"], "65000");
         assert!(json.get("callbackSpread").is_none());
+    }
+
+    #[rstest]
+    #[case::positions(
+        OKXWsChannel::Positions,
+        serde_json::json!({
+            "channel":"positions",
+            "instType":"SWAP",
+            "extraParams":serde_json::json!({"updateInterval":"0"}).to_string(),
+        }),
+    )]
+    #[case::orders(
+        OKXWsChannel::Orders,
+        serde_json::json!({"channel":"orders", "instType":"SWAP"}),
+    )]
+    fn test_subscription_arg_update_interval(
+        #[case] channel: OKXWsChannel,
+        #[case] expected: serde_json::Value,
+    ) {
+        let arg = OKXSubscriptionArg {
+            channel,
+            inst_type: Some(OKXInstrumentType::Swap),
+            inst_family: None,
+            inst_id: None,
+        };
+
+        let actual = serde_json::to_value(&arg).unwrap();
+
+        assert_eq!(actual, expected);
     }
 
     #[rstest]

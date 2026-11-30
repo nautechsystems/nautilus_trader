@@ -34,7 +34,7 @@ use crate::http::models::FeeSchedule;
 /// Taker fills pay the market's fee-equivalent amount. Maker fills receive a
 /// per-fill approximation of the daily maker rebate by applying the market's
 /// configured rebate rate to that fee-equivalent amount.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")

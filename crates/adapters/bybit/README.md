@@ -41,7 +41,7 @@ Feature flags control code inclusion for Rust builds and Python bindings:
 ## Integrator attribution
 
 HTTP requests use `X-Referer`, and WebSocket orders use `Referer`, for NautilusTrader's integration ID.
-Post-only orders omit attribution when background detection identifies the account as a market maker.
+Limit orders omit attribution when the instrument's cached maker fee is negative. Market orders retain attribution.
 
 ## Documentation
 
@@ -49,6 +49,13 @@ Post-only orders omit attribution when background detection identifies the accou
 - [Integration guide](../../../docs/integrations/bybit.md)
 - [Rust examples](examples/)
 - [Python examples](../../../examples/live/bybit/)
+
+## Test fixtures
+
+`test_data/http_get_order_iv_canceled.json` contains one order from Bybit mainnet
+`GET /v5/order/history?category=option`, captured on 2026-11-17. The `orderId` and `orderLinkId`
+values are replaced; all other fields retain their venue values, including the empty `price` and
+`avgPrice` fields.
 
 ## License
 

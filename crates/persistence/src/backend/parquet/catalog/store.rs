@@ -39,7 +39,10 @@ use crate::{
     catalog::types::{
         CatalogDataType, catalog_data_type_from_path, parquet_catalog_data_type_path_prefixes,
     },
-    common::{paths::normalize_path_separators, storage::StorageBackend},
+    common::{
+        paths::{escape_local_file_uri, normalize_path_separators},
+        storage::StorageBackend,
+    },
 };
 
 impl ParquetDataCatalog {
@@ -81,13 +84,9 @@ impl ParquetDataCatalog {
     /// use nautilus_model::data::NautilusDataType;
     /// use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
     ///
-    /// let mut catalog = ParquetDataCatalog::new(
-    ///     std::path::Path::new("/tmp/nautilus_data"),
-    ///     None,
-    ///     None,
-    ///     None,
-    ///     None,
-    /// );
+    /// let mut catalog = ParquetDataCatalog::builder()
+    ///     .uri("/tmp/nautilus_data")
+    ///     .build()?;
     ///
     /// // Extend a file's range backwards or forwards
     /// catalog.extend_file_name(
@@ -258,13 +257,9 @@ impl ParquetDataCatalog {
     /// ```rust,no_run
     /// use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
     ///
-    /// let mut catalog = ParquetDataCatalog::new(
-    ///     std::path::Path::new("/tmp/nautilus_data"),
-    ///     None,
-    ///     None,
-    ///     None,
-    ///     None,
-    /// );
+    /// let mut catalog = ParquetDataCatalog::builder()
+    ///     .uri("/tmp/nautilus_data")
+    ///     .build()?;
     /// let files = catalog.list_parquet_files("data/quotes/EURUSD")?;
     ///
     /// for file in files {
@@ -399,10 +394,39 @@ impl ParquetDataCatalog {
         Ok(all_files)
     }
 
+    fn is_windows_local(&self) -> bool {
+        cfg!(target_os = "windows") && !self.is_remote_uri()
+    }
+
+    /// Encodes colons as `%3A` in an [`ObjectPath`] for Windows local filesystem compatibility.
+    pub(crate) fn encode_windows_colon_path(path: &ObjectPath) -> ObjectPath {
+        if path.as_ref().contains(':')
+            && let Ok(encoded) = ObjectPath::parse(path.as_ref().replace(':', "%3A"))
+        {
+            encoded
+        } else {
+            path.clone()
+        }
+    }
+
+    /// Converts a directory path to an [`ObjectPath`] listing prefix.
+    ///
+    /// On Windows local filesystem catalogs, colons in instrument identifiers are encoded
+    /// as `%3A` to match the on-disk directory names stored by `object_store::local::LocalFileSystem`.
+    pub(super) fn directory_listing_prefix(&self, dir: &str) -> ObjectPath {
+        let prefix = ObjectPath::from(format!("{dir}/"));
+
+        if self.is_windows_local() {
+            Self::encode_windows_colon_path(&prefix)
+        } else {
+            prefix
+        }
+    }
+
     /// Recursively lists all objects under `{dir}/` in the object store.
     pub(crate) fn list_objects(&self, dir: &str) -> anyhow::Result<Vec<ObjectMeta>> {
+        let prefix = self.directory_listing_prefix(dir);
         self.execute_async(|| async {
-            let prefix = ObjectPath::from(format!("{dir}/"));
             let mut stream = self.object_store.list(Some(&prefix));
             let mut objects = Vec::new();
             while let Some(object) = stream.next().await {
@@ -436,7 +460,9 @@ impl ParquetDataCatalog {
         })
     }
 
-    /// Helper method to reconstruct full URI for remote object store paths
+    /// Reconstructs a local filesystem path or a remote object-store URI.
+    ///
+    /// Local catalog roots retain literal `%`, `#`, and `?` in directory names.
     #[must_use]
     pub fn reconstruct_full_uri(&self, path_str: &str) -> String {
         if path_str.contains("://") {
@@ -454,7 +480,7 @@ impl ParquetDataCatalog {
         // For local paths, extract the directory from the original URI
         if self.original_uri.starts_with("file://") {
             // Extract the path from the file:// URI
-            if let Ok(url) = url::Url::parse(&self.original_uri)
+            if let Ok(url) = url::Url::parse(&escape_local_file_uri(&self.original_uri))
                 && let Ok(base_path) = url.to_file_path()
             {
                 // Use platform-appropriate path separator for display
@@ -502,7 +528,7 @@ impl ParquetDataCatalog {
         }
 
         if self.original_uri.starts_with("file://") {
-            return append_path_to_file_uri(&self.original_uri, path);
+            return append_path_to_file_uri(&escape_local_file_uri(&self.original_uri), path);
         }
 
         self.reconstruct_full_uri(path)
@@ -591,13 +617,9 @@ impl ParquetDataCatalog {
     /// ```rust,no_run
     /// use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
     ///
-    /// let mut catalog = ParquetDataCatalog::new(
-    ///     std::path::Path::new("/tmp/nautilus_data"),
-    ///     None,
-    ///     None,
-    ///     None,
-    ///     None,
-    /// );
+    /// let mut catalog = ParquetDataCatalog::builder()
+    ///     .uri("/tmp/nautilus_data")
+    ///     .build()?;
     ///
     /// // Path for all quote data
     /// let quotes_path = catalog.make_path("quotes", None)?;
@@ -699,7 +721,14 @@ impl ParquetDataCatalog {
     /// # Ok::<(), anyhow::Error>(())
     /// ```
     pub fn to_object_path(&self, path: &str) -> anyhow::Result<ObjectPath> {
-        Ok(ObjectPath::from(self.object_store_path(path)?))
+        let store_path = self.object_store_path(path)?;
+        let object_path = ObjectPath::from(store_path);
+
+        if self.is_windows_local() {
+            Ok(Self::encode_windows_colon_path(&object_path))
+        } else {
+            Ok(object_path)
+        }
     }
 
     /// Converts a path string to [`ObjectPath`] using parse (no percent-encoding).
@@ -857,13 +886,9 @@ impl ParquetDataCatalog {
     /// ```rust,no_run
     /// use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
     ///
-    /// let mut catalog = ParquetDataCatalog::new(
-    ///     std::path::Path::new("/tmp/nautilus_data"),
-    ///     None,
-    ///     None,
-    ///     None,
-    ///     None,
-    /// );
+    /// let mut catalog = ParquetDataCatalog::builder()
+    ///     .uri("/tmp/nautilus_data")
+    ///     .build()?;
     ///
     /// // List all data types
     /// let data_types = catalog.list_directory_stems("data")?;
@@ -937,13 +962,9 @@ impl ParquetDataCatalog {
     /// ```rust,no_run
     /// use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
     ///
-    /// let mut catalog = ParquetDataCatalog::new(
-    ///     std::path::Path::new("/tmp/nautilus_data"),
-    ///     None,
-    ///     None,
-    ///     None,
-    ///     None,
-    /// );
+    /// let mut catalog = ParquetDataCatalog::builder()
+    ///     .uri("/tmp/nautilus_data")
+    ///     .build()?;
     ///
     /// // List all data types
     /// let data_types = catalog.list_data_types()?;
@@ -995,13 +1016,9 @@ impl ParquetDataCatalog {
     /// ```rust,no_run
     /// use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
     ///
-    /// let mut catalog = ParquetDataCatalog::new(
-    ///     std::path::Path::new("/tmp/nautilus_data"),
-    ///     None,
-    ///     None,
-    ///     None,
-    ///     None,
-    /// );
+    /// let mut catalog = ParquetDataCatalog::builder()
+    ///     .uri("/tmp/nautilus_data")
+    ///     .build()?;
     ///
     /// // List all backtest runs
     /// let runs = catalog.list_backtest_runs()?;
@@ -1034,13 +1051,9 @@ impl ParquetDataCatalog {
     /// ```rust,no_run
     /// use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
     ///
-    /// let mut catalog = ParquetDataCatalog::new(
-    ///     std::path::Path::new("/tmp/nautilus_data"),
-    ///     None,
-    ///     None,
-    ///     None,
-    ///     None,
-    /// );
+    /// let mut catalog = ParquetDataCatalog::builder()
+    ///     .uri("/tmp/nautilus_data")
+    ///     .build()?;
     ///
     /// // List all live runs
     /// let runs = catalog.list_live_runs()?;
@@ -1182,5 +1195,41 @@ mod tests {
                 .unwrap(),
             ["BTC€.SIM"]
         );
+    }
+
+    #[rstest]
+    #[case::local(false)]
+    #[case::remote(true)]
+    fn test_directory_listing_prefix_matches_object_path(#[case] remote: bool) {
+        let mut catalog = memory_catalog("");
+        if remote {
+            catalog.original_uri = "s3://test-bucket".to_string();
+        }
+
+        let directory = "data/trades/io:ANTH-USD-PERP.HYPERLIQUID";
+        let prefix = catalog.directory_listing_prefix(directory);
+        let target = catalog.to_object_path(directory).unwrap();
+
+        let expected = if cfg!(target_os = "windows") && !remote {
+            "data/trades/io%3AANTH-USD-PERP.HYPERLIQUID"
+        } else {
+            directory
+        };
+
+        assert_eq!(prefix.as_ref(), expected);
+        assert_eq!(target, prefix);
+    }
+
+    #[rstest]
+    #[case(
+        "data/trades/io:ANTH-USD-PERP.HYPERLIQUID",
+        "data/trades/io%3AANTH-USD-PERP.HYPERLIQUID"
+    )]
+    #[case("data/quotes/BTC€.SIM", "data/quotes/BTC%E2%82%AC.SIM")]
+    #[case("data/quotes/EURUSD", "data/quotes/EURUSD")]
+    fn test_encode_windows_colon_path(#[case] input: &str, #[case] expected: &str) {
+        let path = ObjectPath::from(input);
+        let encoded = ParquetDataCatalog::encode_windows_colon_path(&path);
+        assert_eq!(encoded.as_ref(), expected);
     }
 }

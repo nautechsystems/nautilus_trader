@@ -32,7 +32,6 @@ pub(super) use ahash::{AHashMap, AHashSet};
 pub(super) use anyhow::Context;
 pub(super) use ibapi::{
     Notice, NoticeCategory,
-    accounts::PositionUpdate,
     client::Client,
     contracts::{Contract, Exchange, SecurityType},
     orders::{
@@ -42,6 +41,7 @@ pub(super) use ibapi::{
     prelude::{StreamExt, SubscriptionItemStreamExt},
     subscriptions::SubscriptionItem,
 };
+use nautilus_common::msgbus::{InstrumentSubscription, TypedHandler};
 pub(super) use nautilus_common::{
     cache::{Cache, fifo::FifoCacheMap},
     clients::{ExecutionClient, ExecutionReportTask},
@@ -107,10 +107,14 @@ pub(super) use super::{
         ib_venue_order_id, parse_execution_time, parse_execution_to_fill_report,
         parse_order_status_to_report,
     },
-    reports::{IbReportClient, IbReportContext},
+    reports::{IbReportClient, IbReportContext, OrderEvidence},
     transform::nautilus_order_to_ib_order,
 };
-use super::{incarnations::OrderIncarnationGroup, parse::parse_order_data_to_report};
+use super::{
+    incarnations::OrderIncarnationGroup,
+    parse::{FillEvidence, parse_order_data_to_report},
+};
+use crate::common::spreads::parse_spread_instrument_id_to_legs;
 pub(super) use crate::{
     common::shared_client::{SharedClientHandle, get_or_connect},
     config::InteractiveBrokersExecutionClientConfig,
@@ -151,6 +155,7 @@ pub struct InteractiveBrokersExecutionClient {
     pub(super) is_connected: Arc<AtomicBool>,
     /// IB API client (shared per host/port/client_id when both data and execution connect).
     pub(super) ib_client: Option<SharedClientHandle>,
+    instrument_subscription: Option<InstrumentSubscription>,
     /// Tasks serving execution commands.
     pub(super) pending_tasks: TaskGroup,
     /// Tasks serving the active connection session.
@@ -170,8 +175,16 @@ pub struct InteractiveBrokersExecutionClient {
 }
 
 pub(super) type CommissionCache = FifoCacheMap<String, (f64, String), 10_000>;
+
 pub(super) type PendingExecutionCache =
     FifoCacheMap<String, (tokio::time::Instant, ExecutionData), 10_000>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CommissionTimeout {
+    OrderRecovery(Option<Money>),
+    Emitted,
+    Recovered,
+}
 
 #[derive(Clone)]
 pub(super) struct OrderTracker {
@@ -192,12 +205,29 @@ pub(super) struct OrderTrackerState {
     /// Fills held for untracked orders while their details resolve; a key marks a resolution
     /// in flight.
     pub(super) fills_held: AHashMap<IbOrderSelector, Vec<FillReport>>,
+    pub(super) commission_timeouts: FifoCacheMap<String, CommissionTimeout, 10_000>,
     /// Orders whose submission is under way but not yet tracked (while their price magnifier
     /// loads, say). A cancel takes an order from here, and its submission then stops before IB.
     pub(super) awaiting_submission: AHashMap<ClientOrderId, AwaitingSubmission>,
 }
 
 impl OrderTrackerState {
+    pub(super) fn record_held_commission(
+        &mut self,
+        execution_id: &String,
+        commission: f64,
+        currency: &str,
+    ) -> anyhow::Result<()> {
+        if let Some(CommissionTimeout::OrderRecovery(fee)) =
+            self.commission_timeouts.get_mut(execution_id)
+        {
+            let currency = Currency::from_str(currency)?;
+            *fee = Some(Money::new_checked(commission, currency)?);
+        }
+
+        Ok(())
+    }
+
     pub(super) fn order(&self, order_id: i32) -> Option<&TrackedOrder> {
         self.active_orders
             .get(&order_id)
@@ -272,6 +302,7 @@ impl OrderTracker {
                 active_orders: AHashMap::new(),
                 terminal_orders: FifoCacheMap::new(),
                 fills_held: AHashMap::new(),
+                commission_timeouts: FifoCacheMap::new(),
                 awaiting_submission: AHashMap::new(),
             })),
         }
@@ -352,12 +383,15 @@ pub(super) struct HeldSpreadFills {
 
 /// Requested modify values in IB units, kept until an openOrder reflects them or the
 /// modify is rejected, so unrelated openOrder refreshes cannot clear the pending flag.
+///
+/// Only fields the modify writes are set; `None` leaves a field unchecked. IB reports
+/// fields an order type does not use (such as a limit or trail stop price on a plain stop)
+/// with undocumented values that can change between openOrder messages.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct PendingModifyValues {
-    pub(super) total_quantity: f64,
+    pub(super) total_quantity: Option<f64>,
     pub(super) limit_price: Option<f64>,
     pub(super) aux_price: Option<f64>,
-    /// Requested trailing stop trigger; `None` leaves the venue-moved trigger unchecked.
     pub(super) trail_stop_price: Option<f64>,
 }
 
@@ -366,24 +400,20 @@ impl PendingModifyValues {
         const EPS: f64 = 1e-9;
         let approx = |a: f64, b: f64| (a - b).abs() <= EPS;
 
-        let approx_opt = |a: Option<f64>, b: Option<f64>| match (a, b) {
-            (Some(a), Some(b)) => approx(a, b),
-            (None, None) => true,
-            _ => false,
+        let reflects = |requested: Option<f64>, reported: Option<f64>| {
+            requested.is_none_or(|requested| {
+                reported.is_some_and(|reported| approx(requested, reported))
+            })
         };
 
-        approx(self.total_quantity, order.total_quantity)
-            && approx_opt(self.limit_price, order.limit_price)
-            && approx_opt(self.aux_price, order.aux_price)
-            && self.trail_stop_price.is_none_or(|requested| {
-                order
-                    .trail_stop_price
-                    .is_some_and(|current| approx(requested, current))
-            })
+        reflects(self.total_quantity, Some(order.total_quantity))
+            && reflects(self.limit_price, order.limit_price)
+            && reflects(self.aux_price, order.aux_price)
+            && reflects(self.trail_stop_price, order.trail_stop_price)
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum IbOrderSelector {
     OrderId(i32),
     PermId(i64),
@@ -465,6 +495,7 @@ impl InteractiveBrokersExecutionClient {
             instrument_provider,
             is_connected: Arc::new(AtomicBool::new(false)),
             ib_client: None,
+            instrument_subscription: None,
             pending_tasks,
             session_tasks,
             next_order_id: Arc::new(Mutex::new(0)),
@@ -554,7 +585,14 @@ impl InteractiveBrokersExecutionClient {
                 {
                     executions.insert(data.execution.execution_id.clone(), data);
                 }
-                Executions::CommissionReport(commission) => {
+                Executions::CommissionReport(commission)
+                    if !parse::is_pending_commission(commission.commission) =>
+                {
+                    orders.lock()?.record_held_commission(
+                        &commission.execution_id,
+                        commission.commission,
+                        &commission.currency,
+                    )?;
                     commissions.insert(
                         commission.execution_id,
                         (commission.commission, commission.currency),
@@ -820,10 +858,10 @@ impl InteractiveBrokersExecutionClient {
                     continue;
                 }
 
-                if let Some(existing) = state.venue_order_id_map.get(&data.order_id) {
-                    if *existing != *id {
-                        continue;
-                    }
+                if let Some(existing) = state.venue_order_id_map.get(&data.order_id)
+                    && *existing != *id
+                {
+                    continue;
                 }
 
                 state.order_id_map.insert(*id, data.order_id);
@@ -957,6 +995,29 @@ impl InteractiveBrokersExecutionClient {
         self.core.set_disconnected();
         tasks_result
     }
+
+    fn subscribe_instruments(&mut self) {
+        if self.instrument_subscription.is_some() {
+            return;
+        }
+
+        let core = self.core.clone();
+        let provider = Arc::clone(&self.instrument_provider);
+
+        let handler = TypedHandler::from(move |instrument: &InstrumentAny| {
+            let venue = instrument.id().venue;
+            if venue == core.venue
+                || core.cache().client_id_for_venue(&venue) == Some(&core.client_id)
+            {
+                provider.update_cached_instrument(instrument.clone());
+            }
+        });
+
+        self.instrument_subscription = Some(InstrumentSubscription::new(
+            "data.instrument.*".into(),
+            handler,
+        ));
+    }
 }
 
 // Implementation of ExecutionClient trait
@@ -982,6 +1043,11 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
     // contract transformation remains the authority for actual venue support.
     fn handles_order_venue(&self, _venue: Venue) -> bool {
         true
+    }
+
+    fn on_instrument(&mut self, instrument: InstrumentAny) {
+        self.instrument_provider
+            .update_cached_instrument(instrument);
     }
 
     fn oms_type(&self) -> OmsType {
@@ -1020,11 +1086,12 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
     }
 
     fn start(&mut self) -> anyhow::Result<()> {
-        // Start is handled by connect() for live clients
+        self.subscribe_instruments();
         Ok(())
     }
 
     fn stop(&mut self) -> anyhow::Result<()> {
+        self.instrument_subscription.take();
         self.begin_task_shutdown();
         Ok(())
     }
@@ -1108,6 +1175,8 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
+        self.subscribe_instruments();
+
         if self.is_connected.load(Ordering::Relaxed)
             && self.session_tasks.is_open()
             && self.pending_tasks.is_open()
@@ -1453,42 +1522,26 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
             .map_err(|e| anyhow::anyhow!("{e}"))?;
 
         let report_client = self.report_client()?;
-        let (mut order_reports, fill_evidence, mut position_reports) = tokio::try_join!(
-            self.generate_order_status_reports(&order_cmd),
+        let (order_evidence, fill_evidence, position_reports) = tokio::try_join!(
+            report_client.generate_order_evidence(&order_cmd),
             report_client.generate_fill_evidence(fill_cmd),
             self.generate_position_status_reports(&position_cmd),
         )?;
 
-        tracing::info!(
-            "generate_mass_status: {} order reports, {} fill reports, {} position reports",
-            order_reports.len(),
-            fill_evidence.reports.len(),
-            position_reports.len()
-        );
+        if !fill_evidence.missing_commissions.is_empty() {
+            let confirmed = report_client
+                .generate_position_status_reports(&position_cmd)
+                .await?;
+            Self::confirm_positions_stable(&position_reports, &confirmed)?;
+        }
 
-        let mut mass_status = ExecutionMassStatus::new(
-            self.core.client_id,
-            self.core.account_id,
-            self.core.venue,
+        let mass_status = self.assemble_mass_status(
             ts_now,
-            Some(UUID4::new()),
-        );
-        // IB `reqExecutions` and completed orders are session-scoped, so without a
-        // configured lookback the actual venue bound is unknown and the report set
-        // cannot be claimed complete.
-        mass_status.set_report_window(start, start.is_some());
-
-        parse::fill_missing_avg_px(&mut order_reports, &fill_evidence.reports);
-        parse::fill_position_avg_px_from_fills(
-            &mut position_reports,
-            &fill_evidence,
-            &self.instrument_provider,
-        );
-        let fill_reports = fill_evidence.reports;
-        mass_status.add_order_reports(order_reports);
-        mass_status.add_fill_reports(fill_reports);
-        mass_status.add_position_reports(position_reports);
-
+            start,
+            order_evidence,
+            fill_evidence,
+            position_reports,
+        )?;
         Ok(Some(mass_status))
     }
 
@@ -1675,7 +1728,9 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
                         {
                             execution_data.insert(data.execution.execution_id.clone(), data);
                         }
-                        Ok(Executions::CommissionReport(commission)) => {
+                        Ok(Executions::CommissionReport(commission))
+                            if !parse::is_pending_commission(commission.commission) =>
+                        {
                             commissions.insert(
                                 commission.execution_id,
                                 (commission.commission, commission.currency),
@@ -2197,7 +2252,24 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
     }
 }
 
+const IB_SUPPORTED_ORDER_TYPES: &[OrderType] = &[
+    OrderType::Market,
+    OrderType::Limit,
+    OrderType::StopMarket,
+    OrderType::StopLimit,
+    OrderType::MarketToLimit,
+    OrderType::MarketIfTouched,
+    OrderType::LimitIfTouched,
+    OrderType::TrailingStopMarket,
+    OrderType::TrailingStopLimit,
+];
+
 fn validate_order(order: &impl Order) -> Result<(), OrderDeniedReason> {
+    let order_type = order.order_type();
+    if !IB_SUPPORTED_ORDER_TYPES.contains(&order_type) {
+        return Err(OrderDeniedReason::UnsupportedOrderType { order_type });
+    }
+
     if order.is_reduce_only() {
         return Err(OrderDeniedReason::UnsupportedReduceOnly);
     }
@@ -2241,6 +2313,145 @@ impl InteractiveBrokersExecutionClient {
                 tracing::warn!("Failed to send account state: {e}");
             }
         }
+    }
+
+    fn confirm_positions_stable(
+        before: &[PositionStatusReport],
+        after: &[PositionStatusReport],
+    ) -> anyhow::Result<()> {
+        let exposure = |reports: &[PositionStatusReport]| {
+            reports
+                .iter()
+                .filter(|report| !report.signed_decimal_qty.is_zero())
+                .map(|report| {
+                    (
+                        report.instrument_id,
+                        (report.signed_decimal_qty, report.avg_px_open),
+                    )
+                })
+                .collect::<AHashMap<_, _>>()
+        };
+
+        // Use the original snapshot so the refresh cannot absorb fills queued during startup
+        anyhow::ensure!(
+            exposure(before) == exposure(after),
+            "IB positions changed while reconciling executions missing commission reports",
+        );
+
+        Ok(())
+    }
+
+    pub(super) fn assemble_mass_status(
+        &self,
+        ts_now: UnixNanos,
+        start: Option<UnixNanos>,
+        order_evidence: OrderEvidence,
+        mut fill_evidence: FillEvidence,
+        mut position_reports: Vec<PositionStatusReport>,
+    ) -> anyhow::Result<ExecutionMassStatus> {
+        let OrderEvidence {
+            reports: mut order_reports,
+            open_order_ids,
+        } = order_evidence;
+        let deferred_orders = fill_evidence.orders_missing_commission();
+        if !deferred_orders.is_empty() {
+            let positions_affected = Self::deferred_order_instruments(
+                &order_reports,
+                &open_order_ids,
+                &deferred_orders,
+            )?;
+            let reported_instruments: AHashSet<InstrumentId> = position_reports
+                .iter()
+                .map(|report| report.instrument_id)
+                .collect();
+            let context =
+                IbReportContext::new(self.instrument_provider.clone(), self.core.account_id);
+
+            // PositionMultiEnd confirms coverage, including contracts omitted because they are flat
+            for &instrument_id in positions_affected.difference(&reported_instruments) {
+                let report = context.flat_position_report(instrument_id, ts_now);
+                position_reports.push(report);
+            }
+
+            tracing::warn!(
+                orders = ?deferred_orders,
+                "Deferring IB orders with executions missing commission reports",
+            );
+            order_reports.retain(|report| !deferred_orders.contains(&report.venue_order_id));
+            fill_evidence
+                .reports
+                .retain(|report| !deferred_orders.contains(&report.venue_order_id));
+        }
+
+        tracing::info!(
+            "generate_mass_status: {} order reports, {} fill reports, {} position reports",
+            order_reports.len(),
+            fill_evidence.reports.len(),
+            position_reports.len()
+        );
+
+        let mut mass_status = ExecutionMassStatus::new(
+            self.core.client_id,
+            self.core.account_id,
+            self.core.venue,
+            ts_now,
+            Some(UUID4::new()),
+        );
+        // IB `reqExecutions` and completed orders are session-scoped, so without a
+        // configured lookback the actual venue bound is unknown and the report set
+        // cannot be claimed complete. Nor can it when an order was deferred.
+        mass_status.set_report_window(
+            start,
+            start.is_some() && fill_evidence.missing_commissions.is_empty(),
+        );
+
+        parse::fill_missing_avg_px(&mut order_reports, &fill_evidence.reports);
+        parse::fill_position_avg_px_from_fills(
+            &mut position_reports,
+            &fill_evidence,
+            &self.instrument_provider,
+        );
+        let fill_reports = fill_evidence.reports;
+        mass_status.add_order_reports(order_reports);
+        mass_status.add_fill_reports(fill_reports);
+        mass_status.add_position_reports(position_reports);
+
+        Ok(mass_status)
+    }
+
+    fn deferred_order_instruments(
+        order_reports: &[OrderStatusReport],
+        open_order_ids: &AHashSet<VenueOrderId>,
+        deferred_orders: &AHashSet<VenueOrderId>,
+    ) -> anyhow::Result<AHashSet<InstrumentId>> {
+        let mut instruments = AHashSet::new();
+
+        for venue_order_id in deferred_orders {
+            anyhow::ensure!(
+                !open_order_ids.contains(venue_order_id),
+                "Cannot reconcile working IB order {venue_order_id} with a missing commission report",
+            );
+
+            let report = order_reports
+                .iter()
+                .find(|report| report.venue_order_id == *venue_order_id)
+                .with_context(|| format!(
+                    "Cannot confirm IB order {venue_order_id} with a missing commission report is terminal",
+                ))?;
+
+            anyhow::ensure!(
+                report.order_status.is_closed(),
+                "Cannot reconcile working IB order {venue_order_id} with a missing commission report",
+            );
+
+            if let Ok(legs) = parse_spread_instrument_id_to_legs(&report.instrument_id) {
+                instruments.extend(legs.into_iter().map(|(instrument_id, _)| instrument_id));
+            } else {
+                instruments.insert(report.instrument_id);
+            }
+        }
+
+        Ok(instruments)
     }
 
     // Returns an error while disconnected, so the report hooks fall back to the inline path

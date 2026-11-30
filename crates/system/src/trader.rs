@@ -75,7 +75,7 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StrategyCommand {
     ExitMarket,
 }
@@ -270,6 +270,17 @@ impl Trader {
         self.clocks_snapshot
             .get_or_init(|| self.clocks.values().cloned().collect())
             .clone()
+    }
+
+    /// Returns component IDs and shared clocks in registration order.
+    ///
+    /// Each clock shares its current state with the registered component.
+    pub fn get_component_clocks_with_ids(
+        &self,
+    ) -> impl Iterator<Item = (ComponentId, Rc<RefCell<dyn Clock>>)> + '_ {
+        self.clocks
+            .iter()
+            .map(|(id, clock)| (*id, Rc::clone(clock)))
     }
 
     /// Returns the total number of registered components.
@@ -882,6 +893,7 @@ impl Trader {
 
         for exec_algorithm_id in exec_algorithm_ids {
             log::debug!("Starting execution algorithm {exec_algorithm_id}");
+
             match self.start_exec_algorithm_if_not_running(exec_algorithm_id) {
                 Ok(true) => restored_exec_algorithm_ids.push(exec_algorithm_id),
                 Ok(false) => {}
@@ -1148,6 +1160,7 @@ impl Trader {
 
         for actor_id in &self.actor_ids {
             log::debug!("Stopping actor {actor_id} after startup failure");
+
             if let Err(e) = Self::stop_component_if_active(actor_id.inner()) {
                 errors.push(format!("actor {actor_id}: {e:#}"));
             }
@@ -1155,6 +1168,7 @@ impl Trader {
 
         for exec_algorithm_id in self.exec_algorithm_ids.clone() {
             log::debug!("Stopping execution algorithm {exec_algorithm_id} after startup failure");
+
             if let Err(e) = Self::stop_component_if_active(exec_algorithm_id.inner()) {
                 errors.push(format!("execution algorithm {exec_algorithm_id}: {e:#}"));
             }
@@ -1168,6 +1182,7 @@ impl Trader {
 
         for strategy_id in &self.strategy_ids {
             log::debug!("Stopping strategy {strategy_id} after startup failure");
+
             if let Err(e) = Self::stop_component_if_active(strategy_id.inner()) {
                 errors.push(format!("strategy {strategy_id}: {e:#}"));
             }
@@ -2225,7 +2240,7 @@ mod tests {
             .as_any_mut()
             .downcast_mut::<VirtualClock>()
             .expect("test default clock must be VirtualClock");
-        test_clock.set_time(1_000_000_000u64.into());
+        test_clock.set_time(1_000_000_000_u64.into());
         drop(clock_ref);
         let msgbus = Rc::new(RefCell::new(MessageBus::new(
             trader_id,
@@ -3936,7 +3951,7 @@ mod tests {
             .as_any_mut()
             .downcast_mut::<VirtualClock>()
             .unwrap()
-            .set_time(3_000_000_000u64.into());
+            .set_time(3_000_000_000_u64.into());
 
         let result = if after_start_failure {
             trader.stop_after_start_failure()
@@ -3954,7 +3969,7 @@ mod tests {
 
         assert_eq!(error.to_string(), format!("{prefix}: {expected_error}"));
         assert_eq!(trader.state(), ComponentState::Stopped);
-        assert_eq!(trader.ts_stopped(), Some(3_000_000_000u64.into()));
+        assert_eq!(trader.ts_stopped(), Some(3_000_000_000_u64.into()));
 
         for (component_id, fail_stop) in components {
             let expected = if fail_stop {
@@ -4421,6 +4436,46 @@ mod tests {
     }
 
     #[rstest]
+    fn test_get_component_clocks_with_ids_tracks_owners_and_membership() {
+        let (_msgbus, cache, portfolio, _data_engine, _risk_engine, _exec_engine, clock_factory) =
+            create_trader_components();
+
+        let mut trader = Trader::new(
+            TraderId::test_default(),
+            UUID4::new(),
+            Environment::Backtest,
+            clock_factory,
+            cache,
+            portfolio,
+        );
+
+        let empty_count = trader.get_component_clocks_with_ids().count();
+        let ids = [ComponentId::new("STRATEGY-Z"), ComponentId::new("ACTOR-A")];
+        let clocks = ids.map(|id| trader.create_component_clock(id));
+        let original: Vec<_> = trader.get_component_clocks_with_ids().collect();
+
+        let replacement = trader.create_component_clock(ids[0]);
+        let replaced: Vec<_> = trader.get_component_clocks_with_ids().collect();
+
+        trader.release_component_clock(ids[1]);
+        let remaining: Vec<_> = trader.get_component_clocks_with_ids().collect();
+
+        assert_eq!(empty_count, 0);
+        assert_eq!(original.iter().map(|(id, _)| *id).collect::<Vec<_>>(), ids);
+
+        for ((_, actual), expected) in original.iter().zip(&clocks) {
+            assert!(Rc::ptr_eq(actual, expected));
+        }
+
+        assert_eq!(replaced.iter().map(|(id, _)| *id).collect::<Vec<_>>(), ids);
+        assert!(Rc::ptr_eq(&replaced[0].1, &replacement));
+        assert!(Rc::ptr_eq(&replaced[1].1, &clocks[1]));
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].0, ids[0]);
+        assert!(Rc::ptr_eq(&remaining[0].1, &replacement));
+    }
+
+    #[rstest]
     fn test_component_clock_snapshot_tracks_membership() {
         let (_msgbus, cache, portfolio, _data_engine, _risk_engine, _exec_engine, clock_factory) =
             create_trader_components();
@@ -4495,7 +4550,7 @@ mod tests {
     fn test_create_component_clock_live_uses_factory_with_distinct_instances() {
         let (_msgbus, cache, portfolio, _data_engine, _risk_engine, _exec_engine, _clock_factory) =
             create_trader_components();
-        let calls = Rc::new(Cell::new(0usize));
+        let calls = Rc::new(Cell::new(0_usize));
         let calls_in_closure = calls.clone();
         let clock_factory = ClockFactory::new(move || {
             calls_in_closure.set(calls_in_closure.get() + 1);
@@ -6337,7 +6392,7 @@ class ModuleStrategy(Strategy):
     }
 
     /// One trader operation applied by the retirement property test.
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum TraderOp {
         AddActor(u8),
         RemoveActor(u8),
@@ -6473,20 +6528,20 @@ class ModuleStrategy(Strategy):
         fn prop_trader_bookkeeping_matches_registries(
             ops in proptest::collection::vec(
                 proptest::prop_oneof![
-                    (0u8..3).prop_map(TraderOp::AddActor),
-                    (0u8..3).prop_map(TraderOp::RemoveActor),
+                    (0_u8..3).prop_map(TraderOp::AddActor),
+                    (0_u8..3).prop_map(TraderOp::RemoveActor),
                     proptest::prelude::Just(TraderOp::ClearActors),
-                    (0u8..3).prop_map(TraderOp::AddStrategy),
-                    (0u8..3).prop_map(TraderOp::RemoveStrategy),
+                    (0_u8..3).prop_map(TraderOp::AddStrategy),
+                    (0_u8..3).prop_map(TraderOp::RemoveStrategy),
                     proptest::prelude::Just(TraderOp::ClearStrategies),
-                    (0u8..3).prop_map(TraderOp::AddExecutionAlgorithm),
+                    (0_u8..3).prop_map(TraderOp::AddExecutionAlgorithm),
                     proptest::prelude::Just(TraderOp::ClearExecutionAlgorithms),
                     proptest::prelude::Just(TraderOp::DisposeComponents),
                 ],
-                1..12usize,
+                1..12_usize,
             ),
         ) {
-            let slots: Vec<u8> = (0u8..3).collect();
+            let slots: Vec<u8> = (0_u8..3).collect();
 
             // Reset up front: a case which fails mid-way never reaches its teardown, and stale
             // registry entries would otherwise corrupt every later shrink iteration

@@ -26,7 +26,7 @@ use rust_decimal::Decimal;
 use crate::strategy::StrategyConfig;
 
 /// Configuration for the current-book imbalance strategy.
-#[derive(Debug, Clone, bon::Builder)]
+#[derive(Clone, Debug, bon::Builder)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.trading", from_py_object)

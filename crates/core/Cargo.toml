@@ -22,7 +22,7 @@ crate-type = ["rlib", "staticlib"]
 [features]
 default = []
 simulation = ["madsim"]
-extension-module = ["python", "pyo3/extension-module"]
+extension-module = ["python", "pyo3/extension-module", "dep:toml"]
 ffi = []
 python = ["pyo3", "pyo3-stub-gen", "strum"]
 
@@ -54,7 +54,6 @@ ustr = { workspace = true }
 uuid = { workspace = true }
 zeroize = { workspace = true }
 
-madsim = { workspace = true, optional = true }
 pyo3 = { workspace = true, optional = true }
 pyo3-stub-gen = { workspace = true, optional = true }
 strum = { workspace = true, optional = true }
@@ -69,7 +68,10 @@ rstest = { workspace = true }
 rust_decimal_macros = { workspace = true }
 
 [build-dependencies]
-toml = { workspace = true }
+toml = { workspace = true, optional = true }
+
+[target.'cfg(madsim)'.dependencies]
+madsim = { workspace = true, optional = true }
 
 [[bench]]
 name = "correctness"

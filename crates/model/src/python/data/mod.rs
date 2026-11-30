@@ -55,7 +55,7 @@ use crate::{
 
 const ERROR_MONOTONICITY: &str = "`data` was not monotonically increasing by the `ts_init` field";
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[pyclass(frozen, name = "NautilusDataType", module = "nautilus_trader.model")]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")]
 pub struct PyNautilusDataType {
@@ -171,7 +171,7 @@ impl PyNautilusDataType {
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[pyclass(frozen, name = "NautilusRecordType", module = "nautilus_trader.model")]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")]
 pub struct PyNautilusRecordType {
@@ -858,7 +858,7 @@ mod tests {
             Ustr::from("0x0000000000000000000000000000000000000000"),
             100_000,
             50_000,
-            UnixNanos::from(1_700_000_000u64),
+            UnixNanos::from(1_700_000_000_u64),
             Some(Blockchain::Ethereum),
         );
 

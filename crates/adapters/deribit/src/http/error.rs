@@ -20,7 +20,7 @@ use thiserror::Error;
 use crate::common::consts::should_retry_error_code;
 
 /// Represents HTTP client errors for the Deribit adapter.
-#[derive(Debug, Clone, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum DeribitHttpError {
     /// Missing API credentials
     #[error("Missing API credentials")]

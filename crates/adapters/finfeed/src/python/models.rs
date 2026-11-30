@@ -29,7 +29,7 @@ use crate::http::{
 };
 
 /// Provider exchange identity and metadata, retaining nullable fields.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[pyclass(
     name = "FinFeedExchange",
     module = "nautilus_trader.adapters.finfeed",
@@ -70,7 +70,7 @@ impl From<Exchange> for PyFinFeedExchange {
 }
 
 /// Provider outcome metadata, with exact decimals and a separate checked Nautilus mapping.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[pyclass(
     name = "FinFeedMarket",
     module = "nautilus_trader.adapters.finfeed",
@@ -168,6 +168,7 @@ impl PyFinFeedMarket {
     /// Polymarket uses pUSD and six-decimal shares, matching the native adapter's conventions.
     /// Unavailable activation uses its zero timestamp convention. `EndDateIso` sets the simulated
     /// trading cutoff; it does not prove actual venue closure or authoritative settlement.
+    /// `FinFeedDataLoader` fetches the public metadata needed for Kalshi definitions.
     /// Other venue families fail until their required field rules are verified.
     ///
     /// # Errors
@@ -191,7 +192,7 @@ impl From<Market> for PyFinFeedMarket {
 }
 
 /// A cursor listing envelope; a missing next cursor establishes termination.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[pyclass(
     name = "FinFeedMarketsPage",
     module = "nautilus_trader.adapters.finfeed",
@@ -229,7 +230,7 @@ impl From<MarketsPage> for PyFinFeedMarketsPage {
 }
 
 /// A provider trade with exact price and quantity, without aggressor-side inference.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[pyclass(
     name = "FinFeedTrade",
     module = "nautilus_trader.adapters.finfeed",
@@ -294,7 +295,7 @@ impl From<Trade> for PyFinFeedTrade {
 }
 
 /// Exact quote prices and sizes, retaining both provider timestamps.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[pyclass(
     name = "FinFeedQuote",
     module = "nautilus_trader.adapters.finfeed",
@@ -353,7 +354,7 @@ impl From<Quote> for PyFinFeedQuote {
 }
 
 /// The latest trade and quote, each independently optional.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[pyclass(
     name = "FinFeedActivityCurrent",
     module = "nautilus_trader.adapters.finfeed",
@@ -388,7 +389,7 @@ impl From<ActivityCurrent> for PyFinFeedActivityCurrent {
 }
 
 /// Latest activity lists, retaining the distinction between absent and empty lists.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[pyclass(
     name = "FinFeedActivityBatch",
     module = "nautilus_trader.adapters.finfeed",
@@ -429,7 +430,7 @@ impl From<ActivityBatch> for PyFinFeedActivityBatch {
 }
 
 /// A snapshot price level with exact size.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[pyclass(
     name = "FinFeedBookLevel",
     module = "nautilus_trader.adapters.finfeed",
@@ -464,7 +465,7 @@ impl From<BookLevel> for PyFinFeedBookLevel {
 }
 
 /// A raw current snapshot with nullable sides, without continuity or recovery inference.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[pyclass(
     name = "FinFeedBook",
     module = "nautilus_trader.adapters.finfeed",
@@ -529,7 +530,7 @@ impl From<Book> for PyFinFeedBook {
 }
 
 /// A raw historical book event with uninterpreted numeric actions and provider ordering.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[pyclass(
     name = "FinFeedBookEvent",
     module = "nautilus_trader.adapters.finfeed",
@@ -600,7 +601,7 @@ impl From<BookEvent> for PyFinFeedBookEvent {
 }
 
 /// A provider OHLCV period definition.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[pyclass(
     name = "FinFeedOhlcvPeriod",
     module = "nautilus_trader.adapters.finfeed",
@@ -659,7 +660,7 @@ impl From<OhlcvPeriod> for PyFinFeedOhlcvPeriod {
 }
 
 /// A provider bar with nullable prices, exact aggregate volume, and an optional raw market identifier.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[pyclass(
     name = "FinFeedOhlcv",
     module = "nautilus_trader.adapters.finfeed",
@@ -748,7 +749,7 @@ impl From<Ohlcv> for PyFinFeedOhlcv {
 }
 
 /// Provider lifecycle labels, without settlement inference.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[pyclass(
     module = "nautilus_trader.adapters.finfeed",
     frozen,
@@ -783,7 +784,7 @@ impl From<MarketStatus> for FinFeedMarketStatus {
 }
 
 /// Provider outcome classifications, independent of Nautilus mapping support.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[pyclass(
     module = "nautilus_trader.adapters.finfeed",
     frozen,
@@ -815,7 +816,7 @@ impl From<OutcomeType> for FinFeedOutcomeType {
 }
 
 /// Provider trade-side labels, without aggressor-side inference.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[pyclass(
     module = "nautilus_trader.adapters.finfeed",
     frozen,

@@ -33,7 +33,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 ///
 /// Maximum length is 36 characters.
 #[repr(C)]
-#[derive(Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
@@ -182,7 +182,7 @@ mod tests {
     #[rstest]
     #[should_panic(expected = "String is empty")]
     fn test_trade_id_single_null_byte() {
-        TradeId::from_bytes(&[0u8] as &[u8]).unwrap();
+        TradeId::from_bytes(&[0_u8] as &[u8]).unwrap();
     }
 
     #[rstest]

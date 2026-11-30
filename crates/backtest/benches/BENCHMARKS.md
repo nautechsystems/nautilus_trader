@@ -1,16 +1,14 @@
 # Backtest Engine Benchmarks
 
 This document records the native canonical benchmark, its dated optimization decisions, the
-v1.231.0 and v2 comparison, and the benchmark's CI role. Use the native sections to reproduce the
-workload or evaluate another optimization under equivalent controls. Use the version comparison to
-inspect the released Cython and Rust/PyO3 results and their raw evidence.
+v1.231.0 and v2 comparison, account-history retention measurements, HEDGING position-update
+measurements, and the benchmark's CI role.
+Use the native sections to reproduce a workload or evaluate an optimization under equivalent controls.
+Use the version comparison to inspect the released Cython and Rust/PyO3 results and their raw evidence.
 
-The latest native profile, collected on 2026-11-02 at commit
-`25217eea5d3b1ccad4c41c2765400c577541180f`, confirmed `BookLadder::replace_l1` as the largest
-single production lead. That day's rounds removed the measured L1 cache-hash candidate and left
-the empty command-queue fast path unimplemented after its realistic estimate fell below the fresh
-admission thresholds. The dated records remain relevant because they define retained
-optimizations, rejected variants, and the conditions required to reconsider them.
+The November 29 changes reduced preloaded replay time by 28.13% with legacy inputs and 27.07% with typed inputs.
+The full legacy workload, including data loading and setup, took 21.47% less time.
+See the [idle matching, L1 cache, and batch registration measurements](#2026-11-29-idle-matching-l1-order-cache-and-batch-registration).
 
 ## Native canonical benchmark
 
@@ -198,6 +196,8 @@ artifact identity. A profile share selects a target; it never establishes an ela
 | 2026-09-04 | Typed batch input                       |    Per-row baseline band | Typed within legacy round bands        | Retained               |
 | 2026-11-02 | L1 cache map ahash swap                 |             3.241947562% | 4.27% median regression                | Removed                |
 | 2026-11-02 | Empty command-queue fast path           |            13.510776671% | 0.932517798% estimated removable share | Not implemented        |
+| 2026-11-28 | L1, depth, and queue-position updates   |   Disjoint session bands | 18.08% less preloaded replay time      | Retained               |
+| 2026-11-29 | Idle matching, L1 cache, and data setup |   Disjoint session bands | 28.13% less preloaded replay time      | Retained               |
 
 ### 2026-08-29: L1 replacement
 
@@ -962,6 +962,140 @@ produced. Reconsider an empty command-queue fast path after a material replay-lo
 queue-implementation change regrows the direct drain share, or after a calibration establishes a
 protocol that resolves end-to-end effects below 1% on this host.
 
+### 2026-11-28: L1 replacement, depth snapshots, and queue-position updates
+
+One-millisecond `gprofng` sampling identified two order book hotspots at baseline revision
+`3891d59f82d88ae7e2422f53a0b0cf92599d13bb`. A second replay profile after both ladder changes
+identified the queue-position update. CPU percentages use the timed `BacktestEngine::run` stack
+for each workload. Each elapsed-time comparison isolates one change against its immediate predecessor.
+
+| Workload              | Function                                           | Run CPU | Change                                               | Time reduction   |
+| --------------------- | -------------------------------------------------- | ------: | ---------------------------------------------------- | ---------------: |
+| Canonical replay      | `BookLadder::replace_l1`                           | 32.35%  | Keep the B-tree root allocation across price changes | 16.35% (3 pairs) |
+| 1,000 depth snapshots | `BookLadder::add`                                  | 66.53%  | Combine order ID and price-level lookups             | 6.65% (8 pairs)  |
+| Canonical replay      | `OrderMatchingEngine::decrement_l1_queue_on_quote` | 6.45%   | Skip updates when no orders are tracked              | 5.25% (3 pairs)  |
+
+The [August same-price experiment](#2026-08-29-rejected-same-price-l1-node-reuse) updated a level
+only when the incoming price matched. This change still removes and reinserts the level at any price.
+Allocation and free accounted for 0.439 of the 0.962 seconds sampled in L1 replacement.
+
+Three sessions on the original baseline had a 1.57% spread for replay and 1.92% for depth.
+The isolated depth comparison used the build with only the L1 change as its baseline. In the
+first three pairs, the 5.00% median reduction was within the 5.92% spread of that build's depth
+times. Five additional pairs brought the median reduction to 6.65%. All eight pairs improved,
+by 3.03% to 9.65%, and the baseline and candidate session ranges did not overlap.
+
+Three separate pairs compared the combined changes directly with the original baseline. Each
+pair measured `run()` with preloaded data and the full CSV load, engine build, data registration,
+and run. All eight scenario and input combinations matched their checked-in
+references. Baseline and candidate produced byte-identical [result exports](../../../docs/developer_guide/benchmarking.md#canonical-backtest-workloads).
+For every row and timing boundary, the slowest candidate session was faster than the fastest baseline.
+
+| Scenario                | Input  | Preloaded baseline (ms) | Candidate (ms) | Reduction | Full baseline (ms) | Candidate (ms) | Reduction |
+| ----------------------- | ------ | ----------------------: | -------------: | --------: | -----------------: | -------------: | --------: |
+| Replay only             | Legacy | 10.899                  | 8.929          | 18.08%    | 15.757             | 14.139         | 10.26%    |
+| Replay only             | Typed  | 11.537                  | 9.295          | 19.44%    | 16.455             | 14.053         | 14.60%    |
+| Scheduled market orders | Legacy | 11.918                  | 10.105         | 15.21%    | 17.090             | 15.064         | 11.85%    |
+| Scheduled market orders | Typed  | 12.579                  | 10.451         | 16.92%    | 17.621             | 15.288         | 13.24%    |
+| Passive limit orders    | Legacy | 21.006                  | 18.020         | 14.22%    | 26.086             | 22.802         | 12.59%    |
+| Passive limit orders    | Typed  | 21.744                  | 18.591         | 14.50%    | 26.995             | 23.401         | 13.31%    |
+| Bar EMA cross           | Legacy | 18.493                  | 16.372         | 11.47%    | 23.999             | 22.178         | 7.59%     |
+| Bar EMA cross           | Typed  | 19.037                  | 16.762         | 11.95%    | 24.707             | 22.509         | 8.90%     |
+
+Legacy preloaded replay ranged from 10.738 to 10.942 ms at baseline and 8.870 to 9.064 ms with
+the changes. The share of replay CPU in L1 replacement fell to 21.13%.
+
+In the 20,000-event synthetic workloads, single-stream replay took 19.65% less time, four-stream
+replay across two instruments took 19.16% less, and alternating market orders took 8.18% less.
+For 1,000 depth snapshots the reduction was 9.98%. The session ranges overlapped for 1,000 L2
+delta events and for 4,000 accumulating market orders.
+
+The 20,000-event passive-order case improved by 2.47%. Its baseline spent 34.42% of run CPU in
+`queue_order_side`. The matcher looks up indexed orders in the cache to get their side and remove
+closed or missing orders.
+
+| Executable identity | Baseline                                                           | Combined candidate                                                 |
+| ------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------ |
+| Source tree         | `6832da8290c9f41b0a6a30292e8fa9f12341df9e`                         | `08b6e26e4daac469e4c47d099494dd7e9d1f47f6`                         |
+| SHA-256             | `bf05b25d5421bbf27a095b81066d5365a80dc0aacc6605727b35bfbdbd0b6729` | `0438e7b95e0778ec33bf1df5b1ebc94176334be7e565faa8e146a2c73e651838` |
+| ELF build ID        | `fc9f016aec23f1e96efbd410a203e0a3d8bc370f`                         | `98afe3a2412304a6c1e0e48886a730edc1e42675`                         |
+
+Rust 1.100.0 built all five executables with standard precision and the `bench-lto` profile.
+The Threadripper 9980X ran Linux 7.0.0-43-generic with the `powersave` governor, SMT and boost
+enabled, and ASLR disabled per process. Each process used CPU 40 and `RAYON_NUM_THREADS=1`.
+Across the six combined timing sessions, the host averaged 97.75% idle and CPU 40's SMT sibling
+averaged 99.75% idle. No host sample recorded a build process.
+
+To repeat the comparison, use the [matrix build command](#reproduce-the-matrix) and save the executable
+from `target/bench-lto/deps/engine-*` for each revision. Run both executables in three pairs,
+baseline first in pairs one and three. Set `ENGINE` to the saved executable path and
+export `CRITERION_HOME` with a separate directory for each session. Read `median.point_estimate` from
+each session's `new/estimates.json` and take the median of the three sessions for each executable.
+
+```bash
+cases='canonical/(run_preloaded|load_build_run)/|data_routes/(depth|l2_deltas)/1000$'
+cases+='|position_history/accumulating_market_orders/4000$'
+cases+='|run/(market_data_replay(_4_streams_2_instruments)?|passive_limit_orders|alternating_market_orders)/20000$'
+RAYON_NUM_THREADS=1 taskset -c 40 setarch "$(uname -m)" -R "$ENGINE" --bench "$cases" \
+    --warm-up-time 1 --measurement-time 2 --sample-size 15 --noplot
+```
+
+### 2026-11-29: Idle matching, L1 order cache, and batch registration
+
+The baseline revision was `159a0510f8a71c1beb4843a0fc03e43f5fee406c`.
+One-millisecond GNU `gprofng` samples under the canonical benchmark's timed `BacktestEngine::run` calls attributed
+24.02% of CPU to `BookLadder::replace_l1`, 16.46% to `OrderMatchingEngine::iterate_with_mode`,
+and 7.85% to `BacktestDataIterator::peek`.
+
+Each isolated comparison used three pairs of runs against the preceding implementation.
+
+- **Idle matching.** The matcher skips order maintenance and matching when there are no orders, pending state,
+  price overrides, or expirations to process. It still processes trade queues and synchronizes both book prices.
+  The first idle check probed the price-time order iterator and slowed passive-order replay by 6.94%. Checking the
+  six order collections directly removed that regression and cut preloaded replay time by 20.48% against the baseline.
+- **L1 order cache.** After the matching change, inserting the order ID into the ladder cache consumed 6.87% of replay
+  CPU. Updating the sole entry in place when its ID matches cut a further 8.12% from preloaded replay time.
+- **Batch registration.** With both replay changes, market-data client registration checks accounted for 0.184 of the
+  0.317 seconds sampled in engine construction during full typed replay. Reusing the previous instrument within each
+  batch cut 6.16% from full legacy replay, against a 0.67% baseline spread. Full typed replay improved 4.56% at the
+  median, with one slower pair.
+
+Each time below is the median of three session medians, in milliseconds. For all 16 canonical cases, the slowest
+candidate session finished ahead of the fastest baseline session. The baseline and candidate produced byte-identical
+[result and reference exports](../../../docs/developer_guide/benchmarking.md#canonical-backtest-workloads)
+for all 13 exported workloads.
+
+| Scenario                | Input  | Preloaded baseline | Candidate | Reduction | Full baseline | Candidate | Reduction |
+| ----------------------- | ------ | -----------------: | --------: | --------: | ------------: | --------: | --------: |
+| Replay only             | Legacy |              9.339 |     6.712 |    28.13% |        14.503 |    11.389 |    21.47% |
+| Replay only             | Typed  |              9.952 |     7.258 |    27.07% |        14.875 |    11.577 |    22.17% |
+| Scheduled market orders | Legacy |             10.420 |     7.990 |    23.32% |        15.902 |    12.683 |    20.24% |
+| Scheduled market orders | Typed  |             11.144 |     8.544 |    23.33% |        15.974 |    12.821 |    19.73% |
+| Passive limit orders    | Legacy |             18.729 |    17.507 |     6.52% |        24.056 |    22.284 |     7.36% |
+| Passive limit orders    | Typed  |             19.332 |    17.870 |     7.56% |        24.240 |    23.032 |     4.99% |
+| Bar EMA cross           | Legacy |             16.986 |    14.380 |    15.35% |        22.898 |    19.987 |    12.71% |
+| Bar EMA cross           | Typed  |             17.388 |    15.019 |    13.63% |        23.021 |    20.231 |    12.12% |
+
+In the 20,000-event controls, single-stream replay took 22.91% less time, four-stream replay across two instruments
+took 22.45% less, and alternating market orders took 10.24% less. The reductions were 16.28% for 1,000 L2 deltas and
+2.83% for 4,000 accumulating market orders. Session ranges overlapped for 1,000 depth snapshots and 20,000-event
+passive orders. In the latter control, `OrderMatchingEngine::queue_order_side` consumed 36.13% of baseline run CPU.
+Its callers use the order side and remove stale queue entries for missing or closed orders.
+
+| Executable identity | Baseline                                                           | Combined candidate                                                 |
+| ------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------ |
+| Source tree         | `f0e5713c59802f45615bbd3f06d568ea1373ccd6`                         | `6bb8afe66f0d3679bdfe8d9c79299b898052a4e3`                         |
+| SHA-256             | `43f92673f62ba49ffa5cb6770ba97ff07057b680db5b52885e75ab41e16f1f36` | `9241ba298e0313b3754deb5177daf9211588c15fa76b65b237b195cbfcb9616a` |
+| ELF build ID        | `aef020a6fe73fb333334d6cbc9220653d2d7e19c`                         | `a4b80d40982730542a15c6647d2aad9217af81af`                         |
+
+Rust 1.100.0 built all six executables with standard precision and `bench-lto`. The Threadripper 9980X ran Linux
+7.0.0-43-generic. Each session switched CPU 16 from `powersave` to `performance` and restored it afterward.
+Five-second samples across the six combined sessions recorded 98.26% average host idle time and 99.32% idle time
+on CPU 16's SMT sibling. No sample recorded a Cargo, rustc, rust-lld, or Clang process.
+
+To repeat the comparison, use the [November 28 procedure](#2026-11-28-l1-replacement-depth-snapshots-and-queue-position-updates)
+with `taskset -c 16` and the `performance` governor on that CPU.
+
 ## v1.231.0 and v2 comparison
 
 The 2026-08-27 comparison used the Python
@@ -1112,6 +1246,245 @@ boundary remains dominated by `run()`.
 The wall-clock tables above remain the performance evidence. Together, the profiles identify
 position ownership and cloning as the first target for a separate optimization pass. No production
 behavior changed during this profiling pass.
+
+## Account history retention
+
+The 2026-11-14 comparison uses existing hourly account-event purging with a 60-minute lookback,
+without production changes. Orders, positions, and market data remain retained, so reducing
+account-event history does not produce the same reduction in total process memory.
+
+Production source is commit `b9e6f468f8dc35088a06742aadb1866e9c274328`, with the added
+`tests/account_retention.rs` workload, SHA-256
+`0298e4f3b2b7e5b73a5240db00b17a8b9bc3669f706884c0db367dd27d90d30a`. The measured executable has
+SHA-256 `34f46c756af0b430426ae8587153ca41230cc60e661cfcb550d84c76ec5a2b52`.
+
+### Workload and collection
+
+`tests/account_retention.rs` runs a margin account with 1,000,000 USDT, market buys at 100 USDT,
+market sells at 102 USDT, quantity 1, and a 0.1% fee on each fill. Day indices congruent to 1 modulo
+3 stay flat. Other days submit 100 or 1,000 round trips, beginning at 00:01 UTC at one fill per
+second. Each day also has opening and closing quotes. Every round trip earns exactly 1.798 USDT
+after 0.202 USDT commission.
+
+No latency model is configured, so simulated command latency is zero.
+
+Each row uses three fresh processes per configuration and collection mode. Configuration order
+alternates between full/purged, purged/full, and full/purged. All 72 processes produce the same
+financial fingerprint for their workload, covering balances, commissions, PnL, order and position
+counts, daily snapshots, return series, and backtest statistics. Full history remains the default;
+the comparison changes only the purge interval and lookback.
+
+- **Peak RSS**: Linux `VmHWM` after `BacktestEngine::run()`, including fixture construction, engine
+  setup, replay, and end-of-run analysis. Collection precedes test verification and teardown.
+- **Elapsed time**: `BacktestEngine::run()` only, including end-of-run analysis, in separate
+  processes that do not read RSS. Setup, test verification, and teardown stay outside this interval.
+- **Environment**: AMD Ryzen 9 7950X, Linux 6.8.0-149-generic, rustc 1.100.0
+  (`0ef1bc386`, 2026-11-09), standard precision, and `bench-lto` with fat LTO and one code generation
+  unit. Recorded controls: `powersave` governor and enabled ASLR. Collection runs without concurrent
+  builds. These are local configuration comparisons, not fixed-host throughput baselines.
+
+### Memory and retained events
+
+Values show median peak RSS with the observed [minimum, maximum] in MiB. Event counts are retained
+account events at the end of the run, not the largest count between purges.
+
+| Days | Round trips per active day | Fills  | Events: full/purged | Full RSS, MiB           | Purged RSS, MiB         |
+| ---- | -------------------------- | ------ | ------------------- | ----------------------- | ----------------------- |
+| 2    | 100                        | 200    | 201 / 1             | 14.72 [14.54, 14.92]    | 14.59 [14.57, 14.66]    |
+| 2    | 1,000                      | 2,000  | 2,001 / 1           | 32.91 [32.67, 33.04]    | 32.18 [32.05, 32.40]    |
+| 7    | 100                        | 1,000  | 1,001 / 1           | 24.02 [23.92, 24.09]    | 23.57 [23.45, 23.64]    |
+| 7    | 1,000                      | 10,000 | 10,001 / 1          | 92.34 [92.18, 92.48]    | 88.26 [88.23, 88.36]    |
+| 30   | 100                        | 4,000  | 4,001 / 1           | 48.26 [48.09, 48.31]    | 46.38 [46.36, 46.50]    |
+| 30   | 1,000                      | 40,000 | 40,001 / 1          | 325.35 [325.21, 325.46] | 307.75 [294.30, 308.53] |
+
+The largest case reduces median peak RSS by 17.59 MiB (5.4%). Its purged samples span 14.23 MiB,
+but every purged sample is below every full-history sample. The full and purged ranges overlap in
+the smallest case. These results do not establish a general memory reduction for other fill rates,
+lookbacks, data layouts, or allocators.
+
+### Separately collected elapsed time
+
+Values show median seconds with the observed [minimum, maximum]. These short local samples do
+not establish a throughput improvement.
+
+| Days | Round trips per active day | Full run, seconds          | Purged run, seconds        |
+| ---- | -------------------------- | -------------------------- | -------------------------- |
+| 2    | 100                        | 0.00589 [0.00585, 0.00597] | 0.00596 [0.00541, 0.00602] |
+| 2    | 1,000                      | 0.04859 [0.04781, 0.04951] | 0.04898 [0.04813, 0.04900] |
+| 7    | 100                        | 0.02625 [0.02570, 0.02655] | 0.02555 [0.02528, 0.02555] |
+| 7    | 1,000                      | 0.22728 [0.22529, 0.22829] | 0.22562 [0.22270, 0.22684] |
+| 30   | 100                        | 0.09392 [0.09223, 0.09466] | 0.09332 [0.09268, 0.09523] |
+| 30   | 1,000                      | 0.92866 [0.92790, 0.94389] | 0.90494 [0.89870, 0.90969] |
+
+### Retention and report contract
+
+The [account history retention guide](../../../docs/concepts/backtesting/accounts-and-margin.md#account-history-retention)
+defines the contract, including the limits of report-backed Python tearsheets.
+
+- **Rust tests**: Default retention and zero-, 60-, 1,440-, and 10,000-minute lookbacks at hourly
+  cadence preserve exact single- and multi-currency balances, account and position commissions,
+  per-position realized PnL, daily equity through flat periods, and return-source selection. Separate
+  full/purged cases verify overnight unrealized equity and daily returns. Standard and high-precision
+  tests pass. Rust statistics retain position-return fallback when snapshots cannot supply returns.
+- **Python report tests**: Every column of the retained rows matches the full-history report for
+  single- and multi-currency cash and margin accounts. Cutoff cases verify removal at or before the
+  cutoff, latest-event preservation, and full reports when the lookback covers the run.
+
+### Reproduce on Linux
+
+Run from the repository root. The ignored measurement test prints one JSON object per process.
+`peak_rss_kib` is populated only in memory mode, and `run_elapsed_secs` only in time mode. Compare
+the `fingerprint` field across configurations and modes for each duration and fill density.
+
+```bash
+(
+    set -e
+    retention_dir=$(mktemp -d)
+    CARGO_BUILD_JOBS=8 cargo test --locked --profile bench-lto -p nautilus-backtest \
+        --test account_retention --no-run --message-format=json > "$retention_dir/build.jsonl"
+    retention_binary=$(python3 - "$retention_dir/build.jsonl" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as source:
+    for line in source:
+        item = json.loads(line)
+        if item.get("target", {}).get("name") == "account_retention" and item.get("executable"):
+            print(item["executable"])
+            break
+PY
+    )
+    for mode in time memory; do
+        for days in 2 7 30; do
+            for pairs in 100 1000; do
+                for round in 1 2 3; do
+                    order="full purged"
+                    if [ "$round" = 2 ]; then order="purged full"; fi
+                    for policy in $order; do
+                        (
+                            unset RETENTION_MEMORY RETENTION_LOOKBACK_MINS
+                            if [ "$mode" = memory ]; then export RETENTION_MEMORY=1; fi
+                            if [ "$policy" = purged ]; then export RETENTION_LOOKBACK_MINS=60; fi
+                            RETENTION_DAYS=$days RETENTION_PAIRS=$pairs "$retention_binary" \
+                                --ignored --exact measure_account_retention --nocapture
+                        ) > "$retention_dir/$mode-$days-$pairs-$round-$policy.log"
+                    done
+                done
+            done
+        done
+    done
+    printf 'Samples: %s\n' "$retention_dir"
+)
+```
+
+## HEDGING position updates
+
+The 2026-11-16 round measures `Portfolio::update_position` as HEDGING positions accumulate on one
+instrument. It retains cached sort keys in `Cache` position queries that return more than 32
+positions.
+
+### Workload and collection
+
+The `portfolio/update_position` matrix in
+[`crates/portfolio/benches/portfolio.rs`](../../portfolio/benches/portfolio.rs) holds 10, 100, or
+1,000 positions on one instrument in one margin account, either all open or all closed. In each
+cycle, one probe position opens, reduces, and closes. Each case times only the `update_position`
+call for one event kind. Cache updates, the probe purge, and the account-event purge stay outside
+the timed interval. Before timing, each position set checks exact net position, unrealized and
+realized PnL, maintenance margin, balance, and last account state over two probe cycles.
+
+- **Environment**: AMD Ryzen 9 7950X, Linux 6.8.0-149-generic, rustc 1.100.0
+  (`0ef1bc386`, 2026-11-09), standard precision, the default empty `nautilus-portfolio` feature
+  set, and `bench-lto`. Recorded controls: `powersave` governor, per-process ASLR disablement, and
+  an unpinned benchmark thread, without concurrent builds. These are local comparisons, not
+  fixed-host baselines.
+- **Sampling**: Three sessions per executable in the order baseline, candidate, candidate,
+  baseline, baseline, candidate. Each session uses an isolated Criterion home, a 1-second warm-up,
+  a 3-second measurement target, and 30 samples. Tables report the median of the three session
+  medians. Spread is `(maximum - minimum) / median`.
+- **Noise band**: Queries that return 32 or fewer positions run unchanged code. Rows with that
+  shape differed between the two executables by -4.4% to +3.0%, so a change inside that range is
+  no measurable change.
+
+| Item                | Baseline                                                           | Candidate                                                          |
+| ------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------ |
+| Repository revision | `12982032fb970cabc085f00169c720792c3edecf` plus the benchmark      | Baseline plus the retained patch                                   |
+| Executable SHA-256  | `725c94b1fb433ebd235a471ab47be8558b226679a54c59cb8969d918a64ef9ac` | `b9d281ad4d66e32fc4e6c39e32d797e196c1093a10d3d4e62905ae2371b7bccc` |
+| ELF build ID        | `2229d135806e92deba9f37e158cd7c60010c8784`                         | `7cc8a9d71b02b08b5eee6888a2ae770dd58444ec`                         |
+
+### Profile
+
+A one-millisecond `gprofng` profile of the baseline `change/open_positions/1000` case captured
+2.033 seconds of CPU samples. The profile also samples fixture construction, the open and close
+probe events, and the purges, so the shares locate work and do not isolate the timed event.
+
+- **Open positions**: Of all samples, `update_position` accounted for 87.1% inclusive,
+  `Cache::get_positions_for_ids` for 54.0%, its sort by `PositionId` for 49.6%, and
+  `query_positions_in_bucket` for 13.4%.
+- **Closed positions**: In the `change/closed_positions/1000` case, `calculate_realized_pnl`
+  accounted for 87.5% of all samples inclusive and `get_positions_for_ids` for 63.2%.
+
+In this benchmark, each probe event runs four sorted position queries for the instrument: three
+over open positions for net position, unrealized PnL, and margin, and one over all positions for
+realized PnL. The sort read each position's ID again on every comparison.
+
+### Retained change
+
+`Cache::get_positions_for_ids` sorts with cached keys when a query returns more than 32 positions,
+as `get_orders_for_ids` does. The returned order does not change.
+
+Lower is better. Rows show the `change` event; `open` and `close` rows moved within 0.6
+percentage points of them. Session spread was at most 1.0% in every row.
+
+| Positions | Count | Baseline median | Candidate median | Change  |
+| --------- | ----: | --------------: | ---------------: | ------: |
+| Open      |    10 |        4.795 us |         4.757 us |  -0.80% |
+| Open      |   100 |       37.586 us |        35.047 us |  -6.76% |
+| Open      | 1,000 |      474.889 us |       377.791 us | -20.45% |
+| Closed    |    10 |        2.237 us |         2.228 us |  -0.42% |
+| Closed    |   100 |        8.533 us |         7.818 us |  -8.37% |
+| Closed    | 1,000 |       98.050 us |        73.378 us | -25.16% |
+
+The 10-position rows are inside the noise band. The 100-position and 1,000-position rows clear it.
+
+Supporting checks used the same production patch and alternating session orders:
+
+- **Cutoff**: A scratch matrix at 33, 48, and 64 positions measured the candidate 1.7% to 4.7%
+  faster in all 18 rows. No regression appeared just above 32 positions.
+- **Other callers**: The existing portfolio query benchmarks at 100 positions measured the
+  candidate 1.0% to 7.1% faster.
+- **Canonical timing**: Preloaded `run()` measured -1.33% for bar EMA cross and +0.28% for replay
+  only, neither separated from its baseline range. Scheduled market orders first read +3.19% over
+  three sessions per executable. Six further sessions per executable measured +0.78% with
+  overlapping ranges, so the first read did not reproduce. The canonical workloads use NETTING, so
+  their position queries stay at or below 32 entries.
+- **Canonical correctness**: The canonical correctness test passed with every fingerprint
+  unchanged.
+- **HEDGING end to end**: A scratch patch, not retained, set the engine `position_history` venue
+  to HEDGING so that each of 250 or 1,000 market orders opens a position. Preloaded `run()`
+  improved from 25.074 ms to 22.689 ms (-9.51%) and from 413.235 ms to 339.749 ms (-17.78%), with
+  spreads at or below 0.37%. Both executables exported byte-identical canonical results.
+
+### Next lead
+
+A profile of the candidate on the same cases attributes 43.8% (open) and 54.5% (closed) of samples
+to `get_positions_for_ids`, and 17.5% and 21.3% to `query_positions_in_bucket`. The four sorted
+queries per event remain, and three of them return the same open positions. Profile the committed
+baseline again before selecting a candidate for them.
+
+### Reproduce
+
+Check the exact outcomes, then run one session of the matrix:
+
+```bash
+CARGO_BUILD_JOBS=16 cargo bench --locked -p nautilus-portfolio \
+    --bench portfolio -- update_position --test
+
+CARGO_BUILD_JOBS=16 setarch "$(uname -m)" -R \
+    cargo bench --locked -p nautilus-portfolio --profile bench-lto \
+    --bench portfolio -- update_position \
+    --warm-up-time 1 --measurement-time 3 --sample-size 30 --noplot
+```
 
 ## CI policy
 

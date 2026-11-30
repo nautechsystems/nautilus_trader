@@ -1317,7 +1317,7 @@ fn build_payload_entry(seq: u64, ts_init: u64, payload: &[u8]) -> EventStoreEntr
     )
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 enum GeneratedReplayAction {
     Account { balance: u32 },
     Order { stage: u8 },
@@ -1526,8 +1526,8 @@ fn observed_cache_state(
 ) -> ObservedCacheState {
     let account_events = cache
         .account_owned(account_id)
-        .map(|account| account.events())
-        .unwrap_or_default();
+        .map_or_default(|account| account.events());
+
     let orders = client_order_ids
         .iter()
         .filter_map(|client_order_id| {
@@ -1729,13 +1729,13 @@ fn iter_index_keys_enumerates_first_write_wins_pairs() {
     client.sort();
     assert_eq!(
         client,
-        vec![("O-1".to_string(), 1u64), ("O-2".to_string(), 2u64)],
+        vec![("O-1".to_string(), 1_u64), ("O-2".to_string(), 2_u64)],
     );
 
     let venue = backend
         .iter_index_keys(IndexKind::VenueOrderId)
         .expect("iter");
-    assert_eq!(venue, vec![("V-1".to_string(), 1u64)]);
+    assert_eq!(venue, vec![("V-1".to_string(), 1_u64)]);
 }
 
 #[rstest]

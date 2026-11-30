@@ -60,7 +60,7 @@ use crate::{
 };
 
 /// Signed EIP-712 envelope shared by `private/order` and `private/replace`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 pub struct DeriveSignedEnvelope {
     /// Owning subaccount identifier.
     pub subaccount_id: u64,
@@ -92,7 +92,7 @@ impl DeriveSignedEnvelope {
 }
 
 /// Params for `private/order`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 pub struct DeriveOrderParams {
     /// Signed action envelope.
     #[serde(flatten)]
@@ -150,7 +150,7 @@ pub struct DeriveOrderParams {
 }
 
 /// Trigger order params for `private/order`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 pub struct DeriveTriggerOrderParams {
     /// New signed trigger order body.
     #[serde(flatten)]
@@ -164,7 +164,7 @@ pub struct DeriveTriggerOrderParams {
 }
 
 /// Params for `private/replace`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 pub struct DeriveReplaceParams {
     /// New signed order body.
     #[serde(flatten)]
@@ -183,7 +183,7 @@ pub struct DeriveReplaceParams {
 }
 
 /// Params for `private/cancel_trigger_order`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 pub struct DeriveCancelTriggerOrderParams {
     /// Owning subaccount identifier.
     pub subaccount_id: u64,
@@ -202,7 +202,7 @@ impl DeriveCancelTriggerOrderParams {
 }
 
 /// Params for `private/cancel`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 pub struct DeriveCancelParams {
     /// Owning subaccount identifier.
     pub subaccount_id: u64,
@@ -228,7 +228,7 @@ impl DeriveCancelParams {
 }
 
 /// Params for `private/cancel_by_instrument`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 pub struct DeriveCancelByInstrumentParams {
     /// Owning subaccount identifier.
     pub subaccount_id: u64,
@@ -247,7 +247,7 @@ impl DeriveCancelByInstrumentParams {
 }
 
 /// Params for `private/cancel_all`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 pub struct DeriveCancelAllParams {
     /// Owning subaccount identifier.
     pub subaccount_id: u64,
@@ -273,7 +273,7 @@ impl DeriveCancelAllParams {
 }
 
 /// Params for `private/cancel_by_label`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 pub struct DeriveCancelByLabelParams {
     /// Owning subaccount identifier.
     pub subaccount_id: u64,
@@ -292,7 +292,7 @@ impl DeriveCancelByLabelParams {
 }
 
 /// Params for `private/get_subaccount`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 pub struct DeriveGetSubaccountParams {
     /// Owning subaccount identifier.
     pub subaccount_id: u64,
@@ -306,7 +306,7 @@ impl DeriveGetSubaccountParams {
 }
 
 /// Params for `private/get_open_orders`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 pub struct DeriveGetOpenOrdersParams {
     /// Owning subaccount identifier.
     pub subaccount_id: u64,
@@ -320,7 +320,7 @@ impl DeriveGetOpenOrdersParams {
 }
 
 /// Params for `private/get_trigger_orders`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 pub struct DeriveGetTriggerOrdersParams {
     /// Owning subaccount identifier.
     pub subaccount_id: u64,
@@ -334,7 +334,7 @@ impl DeriveGetTriggerOrdersParams {
 }
 
 /// Params for `private/get_order`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 pub struct DeriveGetOrderParams {
     /// Owning subaccount identifier.
     pub subaccount_id: u64,
@@ -353,7 +353,7 @@ impl DeriveGetOrderParams {
 }
 
 /// Params for `private/get_order_history`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 pub struct DeriveGetOrderHistoryParams {
     /// Owning subaccount identifier.
     pub subaccount_id: u64,
@@ -404,7 +404,7 @@ impl DeriveGetOrderHistoryParams {
 }
 
 /// Params for `private/get_trade_history`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 pub struct DeriveGetTradeHistoryParams {
     /// Owning subaccount identifier.
     pub subaccount_id: u64,
@@ -455,7 +455,7 @@ impl DeriveGetTradeHistoryParams {
 }
 
 /// Params for `private/get_positions`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 pub struct DeriveGetPositionsParams {
     /// Owning subaccount identifier.
     pub subaccount_id: u64,
@@ -731,7 +731,7 @@ fn resolve_limit_price(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DeriveTriggerFields {
     trigger_price: Decimal,
     trigger_price_type: DeriveTriggerPriceType,

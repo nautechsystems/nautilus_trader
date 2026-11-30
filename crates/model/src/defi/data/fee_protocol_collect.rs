@@ -29,7 +29,7 @@ use crate::{
 /// Emitted by `CollectProtocol`, this carries the protocol-fee amounts withdrawn to the recipient.
 /// The amounts decrement the pool's accrued protocol-fee balances, leaving the on-chain remainder
 /// (Uniswap V3 keeps one wei in each slot to save gas).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)

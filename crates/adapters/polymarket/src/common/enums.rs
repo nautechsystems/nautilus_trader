@@ -20,7 +20,7 @@ use std::fmt::{Debug, Display};
 use nautilus_model::enums::{AggressorSide, OrderSide, OrderStatus, TimeInForce};
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
-use strum::{Display as StrumDisplay, EnumString};
+use strum::EnumString;
 use ustr::Ustr;
 
 /// Role of the private key used to sign orders, independent of the wallet signature format.
@@ -38,7 +38,7 @@ use ustr::Ustr;
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.polymarket")
 )]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PolymarketSignerType {
     #[default]
     Owner,
@@ -87,7 +87,7 @@ pub enum PolymarketSignatureType {
 /// Every Polymarket market has exactly two outcome tokens; this holds
 /// whichever label the API assigns to one of them.
 #[repr(C)]
-#[derive(Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PolymarketOutcome(Ustr);
 
 impl PolymarketOutcome {
@@ -148,7 +148,7 @@ impl From<Ustr> for PolymarketOutcome {
 
 /// Order side on the Polymarket CLOB.
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, Hash, StrumDisplay, EnumString, Serialize, Deserialize,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, strum::Display, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -159,7 +159,7 @@ pub enum PolymarketOrderSide {
 
 /// Liquidity side for fills.
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, Hash, StrumDisplay, EnumString, Serialize, Deserialize,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, strum::Display, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -170,7 +170,7 @@ pub enum PolymarketLiquiditySide {
 
 /// Order type (time-in-force variant) on the Polymarket CLOB.
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, Hash, StrumDisplay, EnumString, Serialize, Deserialize,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, strum::Display, EnumString, Serialize, Deserialize,
 )]
 pub enum PolymarketOrderType {
     FOK,
@@ -182,7 +182,7 @@ pub enum PolymarketOrderType {
 
 /// WebSocket event type for user channel messages.
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, Hash, StrumDisplay, EnumString, Serialize, Deserialize,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, strum::Display, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -195,7 +195,7 @@ pub enum PolymarketEventType {
 }
 
 /// Order status on the Polymarket CLOB.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, StrumDisplay, EnumString, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, strum::Display, EnumString, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 pub enum PolymarketOrderStatus {
@@ -257,7 +257,7 @@ impl<'de> Deserialize<'de> for PolymarketOrderStatus {
 
 /// Trade settlement status on the Polymarket exchange.
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, Hash, StrumDisplay, EnumString, Serialize, Deserialize,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, strum::Display, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]

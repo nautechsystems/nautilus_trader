@@ -58,7 +58,7 @@ use crate::common::{
 ///
 /// Deserializing a raw JSON line into this enum replaces the Python
 /// `stream_decode()` function from `betfair_parser`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "op")]
 pub enum StreamMessage {
     #[serde(rename = "connection")]
@@ -76,7 +76,7 @@ pub enum StreamMessage {
 }
 
 /// Connection confirmation sent on stream connect.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Connection {
     pub id: Option<u64>,
@@ -84,7 +84,7 @@ pub struct Connection {
 }
 
 /// Status response for errors or informational messages.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
     pub id: Option<u64>,
@@ -97,7 +97,7 @@ pub struct Status {
 }
 
 /// Market Change Message (MCM) - price/market data updates.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct MCM {
     pub id: Option<u64>,
     /// Publish time (epoch millis).
@@ -131,7 +131,7 @@ impl MCM {
 }
 
 /// Order Change Message (OCM) - order/position updates.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct OCM {
     pub id: Option<u64>,
     /// Publish time (epoch millis).
@@ -159,7 +159,7 @@ impl OCM {
 }
 
 /// Delta update for a single market.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct MarketChange {
     /// Market identifier.
     pub id: MarketId,
@@ -179,7 +179,7 @@ pub struct MarketChange {
 }
 
 /// Delta update for a single runner (selection).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct RunnerChange {
     /// Selection identifier.
     #[serde(deserialize_with = "deserialize_selection_id")]
@@ -303,7 +303,7 @@ fn is_non_finite_decimal(value: &str) -> bool {
 }
 
 /// Full market definition snapshot.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarketDefinition {
     pub bet_delay: Option<i32>,
@@ -355,7 +355,7 @@ pub struct MarketDefinition {
 }
 
 /// Runner (selection) definition within a market definition.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunnerDefinition {
     #[serde(deserialize_with = "deserialize_selection_id")]
@@ -373,7 +373,7 @@ pub struct RunnerDefinition {
 }
 
 /// Price ladder definition within a market definition.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct PriceLadderDefinition {
     #[serde(rename = "type")]
     pub ladder_type: Option<PriceLadderType>,
@@ -383,7 +383,7 @@ pub struct PriceLadderDefinition {
 // [level, price, volume] respectively.
 
 /// Price-volume pair, serialized as a JSON array `[price, volume]`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PV {
     pub price: Decimal,
     pub volume: Decimal,
@@ -420,7 +420,7 @@ impl Serialize for PV {
 }
 
 /// Level-price-volume triple, serialized as a JSON array `[level, price, volume]`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LPV {
     pub level: u32,
     pub price: Decimal,
@@ -451,7 +451,7 @@ impl Serialize for LPV {
 }
 
 /// Order changes for a single market.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct OrderMarketChange {
     /// Market identifier.
     pub id: MarketId,
@@ -465,7 +465,7 @@ pub struct OrderMarketChange {
 }
 
 /// Order changes for a single runner within a market.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct OrderRunnerChange {
     /// Selection identifier.
     #[serde(deserialize_with = "deserialize_selection_id")]
@@ -486,7 +486,7 @@ pub struct OrderRunnerChange {
 }
 
 /// Matched order (price-size pair), serialized as `[price, size]`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MatchedOrder {
     pub price: Decimal,
     pub size: Decimal,
@@ -515,7 +515,7 @@ impl Serialize for MatchedOrder {
 }
 
 /// Strategy-level match changes.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct StrategyMatchChange {
     /// Matched backs.
     pub mb: Option<Vec<MatchedOrder>>,
@@ -524,7 +524,7 @@ pub struct StrategyMatchChange {
 }
 
 /// Unmatched order on the streaming API.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct UnmatchedOrder {
     /// Bet identifier.
     pub id: String,
@@ -587,7 +587,7 @@ pub struct UnmatchedOrder {
 }
 
 /// Authentication request sent on stream connect.
-#[derive(Debug, Clone, Serialize, Zeroize)]
+#[derive(Clone, Debug, Serialize, Zeroize)]
 pub struct Authentication {
     pub op: String,
     pub id: Option<u64>,
@@ -625,7 +625,7 @@ impl Authentication {
 }
 
 /// Market subscription request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarketSubscription {
     pub op: String,
@@ -645,7 +645,7 @@ pub struct MarketSubscription {
 }
 
 /// Order subscription request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrderSubscription {
     pub op: String,
@@ -665,7 +665,7 @@ pub struct OrderSubscription {
 }
 
 /// Race stream subscription request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RaceSubscription {
     pub op: String,
@@ -683,7 +683,7 @@ impl RaceSubscription {
 }
 
 /// Cricket stream subscription request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CricketSubscription {
     pub op: String,
@@ -701,7 +701,7 @@ impl CricketSubscription {
 }
 
 /// Heartbeat request to keep the connection alive.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct StreamHeartbeat {
     pub op: String,
     pub id: Option<u64>,
@@ -724,7 +724,7 @@ impl Default for StreamHeartbeat {
 }
 
 /// Market filter for streaming subscriptions.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamMarketFilter {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -750,7 +750,7 @@ pub struct StreamMarketFilter {
 }
 
 /// Market data filter for streaming subscriptions.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarketDataFilter {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -760,7 +760,7 @@ pub struct MarketDataFilter {
 }
 
 /// Order filter for streaming subscriptions.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrderFilter {
     #[serde(default = "default_true")]
@@ -789,7 +789,7 @@ fn default_true() -> bool {
 }
 
 /// Race Change Message (RCM) - live GPS tracking data (Total Performance Data).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct RCM {
     pub id: Option<u64>,
     /// Publish time (epoch millis).
@@ -801,7 +801,7 @@ pub struct RCM {
 }
 
 /// Delta update for a single race within an RCM.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct RaceChange {
     /// Race identifier (e.g. "28587288.1650").
     pub id: Option<String>,
@@ -814,7 +814,7 @@ pub struct RaceChange {
 }
 
 /// GPS tracking data for a single runner.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct RaceRunnerChange {
     /// Feed time (epoch millis).
     pub ft: Option<u64>,
@@ -842,7 +842,7 @@ pub struct RaceRunnerChange {
 }
 
 /// Race-level progress summary.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct RaceProgressChange {
     /// Feed time (epoch millis).
     pub ft: Option<u64>,
@@ -868,7 +868,7 @@ pub struct RaceProgressChange {
 }
 
 /// Cricket Change Message (CCM) - live cricket match data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct CCM {
     /// Subscription identifier.
     pub id: Option<u64>,
@@ -881,7 +881,7 @@ pub struct CCM {
 }
 
 /// Delta update for a single cricket match within a CCM.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CricketChange {
     /// Betfair event identifier.
@@ -902,7 +902,7 @@ pub struct CricketChange {
 }
 
 /// Jump obstacle location data.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Jump {
     /// Jump number.
     #[serde(rename = "J")]
@@ -1060,7 +1060,7 @@ mod tests {
                 runner.atb,
                 Some(vec![PV {
                     price: expected_price,
-                    volume: Decimal::from(9_007_199_254_740_993u64)
+                    volume: Decimal::from(9_007_199_254_740_993_u64)
                 }])
             );
             assert_eq!(
@@ -1105,11 +1105,12 @@ mod tests {
 
     #[rstest]
     fn test_matched_order_decimal_routes() {
-        let value = serde_json::json!(["0.1234567890123456789012345678", 9007199254740993u64]);
+        let value =
+            serde_json::json!(["0.1234567890123456789012345678", 9_007_199_254_740_993_u64]);
 
         let expected = MatchedOrder {
             price: Decimal::from_str_exact("0.1234567890123456789012345678").unwrap(),
-            size: Decimal::from(9_007_199_254_740_993u64),
+            size: Decimal::from(9_007_199_254_740_993_u64),
         };
 
         assert_eq!(
@@ -1427,7 +1428,7 @@ mod tests {
 
                 let runners = race.rrc.as_ref().unwrap();
                 assert_eq!(runners.len(), 1);
-                assert_eq!(runners[0].id, Some(7390417));
+                assert_eq!(runners[0].id, Some(7_390_417));
                 assert!((runners[0].lat.unwrap() - 51.4189543).abs() < 1e-6);
                 assert!((runners[0].spd.unwrap() - 17.8).abs() < 1e-6);
                 assert!((runners[0].sfq.unwrap() - 2.07).abs() < 1e-6);
@@ -1439,7 +1440,7 @@ mod tests {
 
                 let order = progress.ord.as_ref().unwrap();
                 assert_eq!(order.len(), 5);
-                assert_eq!(order[0], 7390417);
+                assert_eq!(order[0], 7_390_417);
 
                 let jumps = progress.jumps.as_ref().unwrap();
                 assert_eq!(jumps.len(), 2);
@@ -1461,7 +1462,10 @@ mod tests {
                 assert_eq!(runners.len(), 5);
 
                 let ids: Vec<i64> = runners.iter().filter_map(|r| r.id).collect();
-                assert_eq!(ids, vec![35467839, 24947967, 299569, 31422647, 41694785]);
+                assert_eq!(
+                    ids,
+                    vec![35_467_839, 24_947_967, 299_569, 31_422_647, 41_694_785]
+                );
             }
             other => panic!("Expected RaceChange, was {other:?}"),
         }

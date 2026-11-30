@@ -120,7 +120,7 @@ impl Debug for DeriveCredentials {
 /// the id is preserved for logs and reused by the upcoming WebSocket client.
 /// Each call routes through a [`RetryManager`] that re-signs auth headers on
 /// every attempt, so retries never replay a stale `X-DeriveTimestamp`.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct DeriveHttpClient {
     client: HttpClient,
     base_url: ConnectionUrl,
@@ -868,7 +868,7 @@ impl DeriveHttpClient {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct TickerRequest<'a> {
     instrument_type: DeriveInstrumentType,
     currency: &'a str,

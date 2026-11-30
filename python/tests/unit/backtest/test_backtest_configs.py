@@ -29,6 +29,8 @@ from nautilus_trader.backtest import BacktestDataConfig
 from nautilus_trader.backtest import BacktestEngineConfig
 from nautilus_trader.backtest import BacktestRunConfig
 from nautilus_trader.backtest import BacktestVenueConfig
+from nautilus_trader.backtest import CfdSwapModule
+from nautilus_trader.backtest import CfdSwapRate
 from nautilus_trader.backtest import FXRolloverInterestModule
 from nautilus_trader.backtest import InterestRateRecord
 from nautilus_trader.common import CacheConfig
@@ -79,7 +81,11 @@ def test_engine_config_defaults() -> None:
     assert config.shutdown_on_error is False
     assert config.bypass_logging is False
     assert config.run_analysis is True
-    assert config.timeout_connection == 60.0
+    assert config.timeout_connection_secs == 60.0
+    assert config.timeout_reconciliation_secs == 30.0
+    assert config.timeout_portfolio_secs == 10.0
+    assert config.timeout_disconnection_secs == 10.0
+    assert config.delay_post_stop_secs == 10.0
 
 
 def test_engine_config_with_params() -> None:
@@ -95,6 +101,11 @@ def test_engine_config_with_params() -> None:
         shutdown_on_error=True,
         bypass_logging=True,
         run_analysis=False,
+        timeout_connection_secs=11,
+        timeout_reconciliation_secs=22,
+        timeout_portfolio_secs=33,
+        timeout_disconnection_secs=44,
+        delay_post_stop_secs=55,
         logging=logging,
         instance_id=instance_id,
     )
@@ -104,6 +115,11 @@ def test_engine_config_with_params() -> None:
     assert config.shutdown_on_error is True
     assert config.bypass_logging is True
     assert config.run_analysis is False
+    assert config.timeout_connection_secs == 11.0
+    assert config.timeout_reconciliation_secs == 22.0
+    assert config.timeout_portfolio_secs == 33.0
+    assert config.timeout_disconnection_secs == 44.0
+    assert config.delay_post_stop_secs == 55.0
     assert config.logging.print_config is True
     assert config.instance_id == instance_id
 
@@ -1144,3 +1160,22 @@ def test_run_config_chunk_size_zero_rejected() -> None:
 
     with pytest.raises(ValueError, match="chunk_size"):
         BacktestRunConfig(venues=[venue], data=[data], chunk_size=0)
+
+
+def test_cfd_swap_module_rollover_time_zone() -> None:
+    """
+    Test CFD swap module rollover time zone.
+    """
+    rates = [
+        CfdSwapRate(
+            instrument_id=InstrumentId.from_str("GOLD-CFD.SIM"),
+            long_rate=Decimal("-0.0001"),
+            short_rate=Decimal("0.0002"),
+        ),
+    ]
+
+    module = CfdSwapModule(rates=rates, rollover_time_zone="America/New_York")
+
+    assert "America/New_York" in repr(module)
+    with pytest.raises(ValueError, match="Not/A_Zone"):
+        CfdSwapModule(rates=rates, rollover_time_zone="Not/A_Zone")

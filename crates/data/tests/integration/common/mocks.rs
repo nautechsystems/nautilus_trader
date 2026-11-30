@@ -74,7 +74,7 @@ pub(crate) struct MockDataClient {
     cache: Rc<RefCell<Cache>>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MockSubscribeFailure {
     BookDeltas,
     BookDepth,

@@ -204,7 +204,7 @@ fn book_frame(kind: &str, payload: &Value, seq: u64) -> Vec<u8> {
         "type": kind,
         "sid": BOOK_SID,
         "seq": seq,
-        "sending_ts_ms": 1_700_000_000_001u64,
+        "sending_ts_ms": 1_700_000_000_001_u64,
         "msg": payload,
     })
     .to_string()
@@ -253,7 +253,7 @@ pub(crate) fn limit_order(instrument: &BinaryOption) -> OrderAny {
 }
 
 pub(crate) fn sign_submit(credential: &KalshiCredential, order: &OrderAny) -> (Vec<u8>, usize) {
-    let built = request(black_box(order), None, 0).unwrap();
+    let built = request(black_box(order), None, 0, 0).unwrap();
     validate_create(&built).unwrap();
     let body = stable_object_key_bytes(serde_json::to_value(&built).unwrap()).unwrap();
     let headers = credential

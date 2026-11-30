@@ -44,7 +44,7 @@ impl ClientConfig for DatabentoDataClientConfig {
 }
 
 /// Factory for creating Databento data clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.databento", from_py_object)

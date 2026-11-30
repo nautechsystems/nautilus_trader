@@ -57,7 +57,7 @@ use crate::stream::error::BetfairStreamError;
 
 type Book = BookSync<BetfairStreamError>;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct BookSyncTracker {
     books: Arc<Mutex<AHashMap<String, Book>>>,
     image_requested: Arc<Mutex<Option<Instant>>>,

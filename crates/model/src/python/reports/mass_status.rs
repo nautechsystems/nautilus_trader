@@ -16,7 +16,10 @@
 use indexmap::IndexMap;
 use nautilus_core::{
     UUID4,
-    python::{IntoPyObjectNautilusExt, serialization::from_dict_pyo3},
+    python::{
+        IntoPyObjectNautilusExt,
+        serialization::{from_dict_pyo3, to_pyobject_pyo3},
+    },
 };
 use pyo3::{basic::CompareOp, prelude::*, types::PyDict};
 
@@ -190,6 +193,55 @@ impl ExecutionMassStatus {
         }
         dict.set_item("position_reports", position_reports_dict)?;
 
+        if !self.option_deliveries().is_empty() {
+            let deliveries = to_pyobject_pyo3(py, &self.option_deliveries())?;
+            dict.set_item("option_deliveries", deliveries)?;
+        }
+
         Ok(dict.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use rust_decimal_macros::dec;
+
+    use super::*;
+    use crate::{
+        data::InstrumentClose, enums::InstrumentCloseType, reports::mass_status::OptionDelivery,
+        types::Price,
+    };
+
+    #[rstest]
+    fn test_execution_mass_status_python_dict_round_trip_preserves_option_delivery() {
+        let mut status = ExecutionMassStatus::new(
+            ClientId::from("DERIBIT"),
+            AccountId::from("DERIBIT-001"),
+            Venue::from("DERIBIT"),
+            120.into(),
+            None,
+        );
+
+        let close = InstrumentClose::new(
+            InstrumentId::from("BTC-27DEC24-100000-C.DERIBIT"),
+            Price::from("0.02"),
+            InstrumentCloseType::ContractExpired,
+            100.into(),
+            110.into(),
+        );
+
+        status.set_option_deliveries(vec![OptionDelivery {
+            close,
+            signed_qty: dec!(-0.1),
+        }]);
+
+        Python::initialize();
+        Python::attach(|py| {
+            let values = status.py_to_dict(py).unwrap();
+            let restored =
+                ExecutionMassStatus::py_from_dict(py, values.extract(py).unwrap()).unwrap();
+            assert_eq!(restored, status);
+        });
     }
 }

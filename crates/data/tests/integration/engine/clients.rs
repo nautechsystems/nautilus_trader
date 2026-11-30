@@ -499,6 +499,12 @@ async fn test_data_engine_connect_reports_failing_client(
         "Failed to connect data clients: FAILING_CLIENT"
     );
     assert_eq!(e.chain().count(), 1);
+    assert_eq!(data_engine.client_connection_failures(), [client_id]);
+
+    data_engine.deregister_client(&client_id);
+    data_engine.connect().await.unwrap();
+
+    assert!(data_engine.client_connection_failures().is_empty());
 }
 
 #[rstest]
@@ -1328,13 +1334,12 @@ fn test_data_request_failure_preserves_only_safe_reason(
     let directory = planned.then(|| CatalogTempDir::new("request-rejection"));
     if let Some(directory) = &directory {
         engine.register_catalog(
-            Box::new(ParquetDataCatalog::new(
-                directory.path(),
-                None,
-                None,
-                None,
-                None,
-            )),
+            Box::new(
+                ParquetDataCatalog::builder()
+                    .uri(directory.path())
+                    .build()
+                    .unwrap(),
+            ),
             Some("history"),
         );
     }

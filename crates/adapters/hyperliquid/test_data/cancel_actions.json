@@ -106,5 +106,21 @@
       },
       "msgpack": "83a474797065ad63616e63656c6279636c6f6964a763616e63656c739182a5617373657407a5636c6f6964d92230783031323334353637383961626364656630313233343536373839616263646566a166c3"
     }
+  },
+  "responses": {
+    "accepted": {
+      "status": "ok",
+      "response": {
+        "type": "cancel",
+        "data": { "statuses": ["success"] }
+      }
+    },
+    "rejected": {
+      "status": "ok",
+      "response": {
+        "type": "cancel",
+        "data": { "statuses": [{ "error": "Order not found" }] }
+      }
+    }
   }
 }

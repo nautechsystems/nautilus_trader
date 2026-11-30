@@ -52,7 +52,8 @@ use nautilus_common::{
     cache::{
         CacheConfig,
         database::{
-            CacheDatabaseAdapter, CacheDatabaseFactory, CacheMap, register_loaded_currencies,
+            CacheDatabaseAdapter, CacheDatabaseFactory, CacheMap, POSITION_OMS_KEY_PREFIX,
+            register_loaded_currencies,
         },
     },
     enums::SerializationEncoding,
@@ -80,16 +81,20 @@ use nautilus_model::{
     orderbook::OrderBook,
     orders::{Order, OrderAny},
     position::Position,
-    types::{Currency, Money},
+    types::{Currency, Money, Price},
 };
-use redis::{AsyncCommands, Pipeline, aio::ConnectionManager};
+use redis::{AsyncCommands, Pipeline, RedisResult, aio::ConnectionManager};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use ustr::Ustr;
 
-use super::{REDIS_DELIMITER, REDIS_FLUSHDB, get_index_key};
+use super::{ORDER_ACTIVATIONS, REDIS_DELIMITER, REDIS_FLUSHDB, flush_redis, get_index_key};
 use crate::redis::{
     RedisConnectionConfig, create_redis_connection,
-    queries::{CurrencyRecord, DatabaseQueries},
+    queries::{
+        CurrencyRecord, DatabaseQueries, INDEX_POSITIONS_REPLAY_SOURCE, OrderActivationRecord,
+        POSITION_SNAPSHOTS_PREFIX, account_key,
+    },
 };
 
 // Task and connection names
@@ -270,10 +275,19 @@ pub enum DatabaseOperation {
     Insert,
     Update,
     UpdateOrder,
+    UpdateOrderActivation,
     ReplaceList,
+    WritePosition {
+        position_id: PositionId,
+        replace_fills: bool,
+    },
     Delete,
     DeletePositionIndex,
-    Flush(SyncSender<()>),
+    PurgeAccountEvents {
+        ts_now: UnixNanos,
+        lookback_secs: u64,
+    },
+    Flush(SyncSender<RedisResult<()>>),
     Close,
 }
 
@@ -426,7 +440,9 @@ impl RedisCacheDatabase {
     ///
     /// # Errors
     ///
-    /// Returns an error if the command channel is closed or the reply is lost.
+    /// Returns an error if:
+    /// - The Redis `FLUSHDB` command fails.
+    /// - The command channel is closed or the reply is lost.
     pub fn flushdb_sync(&self) -> anyhow::Result<()> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let cmd = DatabaseCommand {
@@ -437,8 +453,9 @@ impl RedisCacheDatabase {
         self.tx
             .send(cmd)
             .map_err(|e| anyhow::anyhow!("{FAILED_TX_CHANNEL}: {e}"))?;
-        blocking_recv(&reply_rx).map_err(|e| anyhow::anyhow!("Failed to flush database: {e}"))?;
-        Ok(())
+        blocking_recv(&reply_rx)
+            .context("failed to receive Redis flush result")?
+            .context("failed to flush Redis database")
     }
 
     /// Retrieves all keys matching the given `pattern` from Redis for this trader.
@@ -452,6 +469,9 @@ impl RedisCacheDatabase {
     }
 
     /// Reads the value(s) associated with `key` for this trader from Redis.
+    ///
+    /// Raw account lists include any recovery checkpoint. Use [`CacheDatabaseAdapter::load_account`]
+    /// to restore account state.
     ///
     /// # Errors
     ///
@@ -513,11 +533,31 @@ impl RedisCacheDatabase {
     ///
     /// Returns an error if the command cannot be sent to the background task channel.
     pub fn insert(&self, key: String, payload: Option<Vec<Bytes>>) -> anyhow::Result<()> {
-        let op = DatabaseCommand::new(DatabaseOperation::Insert, key, payload);
+        let operation = payload
+            .as_deref()
+            .and_then(|payload| self.replay_snapshot_position_id(&key, payload))
+            .map_or(DatabaseOperation::Insert, |position_id| {
+                DatabaseOperation::WritePosition {
+                    position_id,
+                    replace_fills: false,
+                }
+            });
+
+        let op = DatabaseCommand::new(operation, key, payload);
         match self.tx.send(op) {
             Ok(()) => Ok(()),
             Err(e) => anyhow::bail!("{FAILED_TX_CHANNEL}: {e}"),
         }
+    }
+
+    fn replay_snapshot_position_id(&self, key: &str, payload: &[Bytes]) -> Option<PositionId> {
+        let position_id = key.strip_prefix(POSITION_SNAPSHOTS_PREFIX)?;
+        let snapshot: Value =
+            DatabaseQueries::deserialize_payload(self.encoding, payload.first()?).ok()?;
+        snapshot
+            .get("replay_state")
+            .filter(|state| !state.is_null())?;
+        PositionId::new_checked(position_id).ok()
     }
 
     /// Stores custom data in Redis (key format: `custom:<ts_init_020>:<uuid>`, value: full JSON).
@@ -666,11 +706,9 @@ impl RedisCacheDatabase {
             .send(op)
             .map_err(|e| anyhow::anyhow!("Failed to send delete position command: {e}"))?;
 
+        self.delete_key(format!("{POSITION_SNAPSHOTS_PREFIX}{position_id}"))?;
         self.delete_key(format!(
-            "{SNAPSHOTS}{REDIS_DELIMITER}{POSITIONS}{REDIS_DELIMITER}{position_id}"
-        ))?;
-        self.delete_key(format!(
-            "{GENERAL}{REDIS_DELIMITER}position_oms:{position_id}"
+            "{GENERAL}{REDIS_DELIMITER}{POSITION_OMS_KEY_PREFIX}{position_id}"
         ))?;
 
         // Delete from all position indexes
@@ -678,6 +716,7 @@ impl RedisCacheDatabase {
             INDEX_POSITIONS,
             INDEX_POSITIONS_OPEN,
             INDEX_POSITIONS_CLOSED,
+            INDEX_POSITIONS_REPLAY_SOURCE,
         ];
 
         for index_key in &index_keys {
@@ -706,12 +745,13 @@ impl RedisCacheDatabase {
             .map_err(|e| anyhow::anyhow!("Failed to send delete command: {e}"))
     }
 
-    /// Logs an account-event deletion request and retains the full history for replay.
+    /// Logs an individual account-event deletion request. Use persisted account purging to remove
+    /// expired events.
     ///
     /// Always returns success.
     #[expect(
         clippy::missing_errors_doc,
-        reason = "account-event deletion is a logged no-op"
+        reason = "individual account-event deletion is a logged no-op"
     )]
     pub fn delete_account_event(
         &self,
@@ -719,9 +759,23 @@ impl RedisCacheDatabase {
         event_id: &str,
     ) -> anyhow::Result<()> {
         log::warn!(
-            "Deleting account events currently a no-op (pending redesign), {account_id}: {event_id}"
+            "Individual Redis account-event deletion is unavailable, {account_id}: {event_id}"
         );
         Ok(())
+    }
+
+    fn account_event_command(
+        &self,
+        account_id: AccountId,
+        operation: DatabaseOperation,
+    ) -> anyhow::Result<()> {
+        self.tx
+            .send(DatabaseCommand::new(
+                operation,
+                format!("{ACCOUNTS}{REDIS_DELIMITER}{account_id}"),
+                None,
+            ))
+            .map_err(|e| anyhow::anyhow!("{FAILED_TX_CHANNEL}: {e}"))
     }
 }
 
@@ -771,7 +825,7 @@ async fn process_commands(
                     buffer_interval,
                     &mut con,
                     &trader_key,
-                    config.encoding,
+                    &config,
                 ).await;
 
                 if result.is_break() {
@@ -783,7 +837,7 @@ async fn process_commands(
                     &mut buffer,
                     &mut con,
                     &trader_key,
-                    config.encoding,
+                    &config,
                     &mut flush_timer,
                     buffer_interval,
                 ).await;
@@ -793,7 +847,7 @@ async fn process_commands(
 
     // Drain any remaining messages
     if !buffer.is_empty() {
-        drain_buffer(&mut con, &trader_key, config.encoding, &mut buffer).await;
+        drain_buffer(&mut con, &trader_key, &config, &mut buffer).await;
     }
 
     log_task_stopped(CACHE_PROCESS);
@@ -806,7 +860,7 @@ async fn handle_command(
     buffer_interval: Duration,
     con: &mut ConnectionManager,
     trader_key: &str,
-    encoding: SerializationEncoding,
+    config: &CacheConfig,
 ) -> ControlFlow<()> {
     let Some(cmd) = maybe_cmd else {
         log::debug!("Command channel closed");
@@ -824,7 +878,7 @@ async fn handle_command(
             reply,
         } => {
             if !buffer.is_empty() {
-                drain_buffer(con, trader_key, encoding, buffer).await;
+                drain_buffer(con, trader_key, config, buffer).await;
             }
 
             let result = match (cmd.key, cmd.payload) {
@@ -832,7 +886,7 @@ async fn handle_command(
                     DatabaseQueries::write_defi(
                         con,
                         trader_key,
-                        encoding,
+                        config.encoding,
                         &key,
                         &codes,
                         &payloads,
@@ -849,28 +903,25 @@ async fn handle_command(
         }
         DatabaseOperation::Close => {
             if !buffer.is_empty() {
-                drain_buffer(con, trader_key, encoding, buffer).await;
+                drain_buffer(con, trader_key, config, buffer).await;
             }
             return ControlFlow::Break(());
         }
         DatabaseOperation::Flush(reply_tx) => {
             if !buffer.is_empty() {
-                drain_buffer(con, trader_key, encoding, buffer).await;
+                drain_buffer(con, trader_key, config, buffer).await;
             }
 
-            if let Err(e) = redis::cmd(REDIS_FLUSHDB).query_async::<()>(con).await {
-                log::error!("Failed to flush database: {e:?}");
-            }
-            let _ = reply_tx.send(());
+            let result = flush_redis(con).await;
+            let _ = reply_tx.send(result);
             return ControlFlow::Continue(());
         }
         _ => {}
     }
 
     buffer.push_back(cmd);
-
     if buffer_interval.is_zero() {
-        drain_buffer(con, trader_key, encoding, buffer).await;
+        drain_buffer(con, trader_key, config, buffer).await;
     }
 
     ControlFlow::Continue(())
@@ -880,12 +931,12 @@ async fn flush_buffer(
     buffer: &mut VecDeque<DatabaseCommand>,
     con: &mut ConnectionManager,
     trader_key: &str,
-    encoding: SerializationEncoding,
+    config: &CacheConfig,
     flush_timer: &mut Pin<&mut tokio::time::Sleep>,
     buffer_interval: Duration,
 ) {
     if !buffer.is_empty() {
-        drain_buffer(con, trader_key, encoding, buffer).await;
+        drain_buffer(con, trader_key, config, buffer).await;
     }
     flush_timer
         .as_mut()
@@ -895,7 +946,7 @@ async fn flush_buffer(
 async fn drain_buffer(
     conn: &mut ConnectionManager,
     trader_key: &str,
-    encoding: SerializationEncoding,
+    config: &CacheConfig,
     buffer: &mut VecDeque<DatabaseCommand>,
 ) {
     let mut pipe = redis::pipe();
@@ -907,35 +958,65 @@ async fn drain_buffer(
             log::error!("Null key found for message: {msg:?}");
             continue;
         };
-        let collection = match get_collection_key(&key) {
-            Ok(collection) => collection,
+
+        let (collection, id) = match split_collection_key(&key) {
+            Ok(parts) => parts,
             Err(e) => {
                 log::error!("{e}");
                 continue;
             }
         };
 
+        if collection == ACCOUNTS
+            && matches!(
+                msg.op_type,
+                DatabaseOperation::Insert
+                    | DatabaseOperation::Update
+                    | DatabaseOperation::PurgeAccountEvents { .. }
+            )
+        {
+            flush_pending_pipeline(conn, &mut pipe, &mut has_pending_ops).await;
+
+            if let Err(e) =
+                execute_account_command(conn, config, trader_key, id, msg.op_type, msg.payload)
+                    .await
+            {
+                log::error!("Failed to persist account {id}: {e:#}");
+            }
+
+            continue;
+        }
+
         let key = format!("{trader_key}{REDIS_DELIMITER}{key}");
 
         let result = match msg.op_type {
             DatabaseOperation::UpdateOrder | DatabaseOperation::DeletePositionIndex => {
                 flush_pending_pipeline(conn, &mut pipe, &mut has_pending_ops).await;
-                execute_state_command(conn, trader_key, encoding, &key, msg.op_type, msg.payload)
-                    .await
+                execute_state_command(
+                    conn,
+                    trader_key,
+                    config.encoding,
+                    &key,
+                    msg.op_type,
+                    msg.payload,
+                )
+                .await
             }
             #[cfg(feature = "defi")]
             DatabaseOperation::Defi { .. } => unreachable!("DeFi writes execute before buffering"),
             DatabaseOperation::Close => panic!("Close command should not be drained"),
             DatabaseOperation::Flush(_) => panic!("Flush command should not be drained"),
             operation => {
-                match append_pipeline_command(&mut pipe, collection, &key, &operation, msg.payload)
-                {
-                    Ok(()) => {
-                        has_pending_ops = true;
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
-                }
+                let result = append_pipeline_command(
+                    &mut pipe,
+                    trader_key,
+                    collection,
+                    &key,
+                    &operation,
+                    msg.payload,
+                );
+                has_pending_ops |= result.is_ok();
+                result
             }
         };
 
@@ -947,15 +1028,138 @@ async fn drain_buffer(
     flush_pending_pipeline(conn, &mut pipe, &mut has_pending_ops).await;
 }
 
+async fn execute_account_command(
+    conn: &mut ConnectionManager,
+    config: &CacheConfig,
+    trader_key: &str,
+    account_id: &str,
+    operation: DatabaseOperation,
+    payload: Option<Vec<Bytes>>,
+) -> anyhow::Result<()> {
+    let account = AccountKey::new(trader_key, AccountId::new_checked(account_id)?);
+
+    let insert = match operation {
+        DatabaseOperation::Insert => true,
+        DatabaseOperation::Update => false,
+        DatabaseOperation::PurgeAccountEvents {
+            ts_now,
+            lookback_secs,
+        } => {
+            return account
+                .purge(conn, config, trader_key, ts_now, lookback_secs)
+                .await;
+        }
+        _ => unreachable!("only account event operations are dispatched here"),
+    };
+
+    let payload = payload
+        .as_deref()
+        .and_then(<[_]>::first)
+        .context("missing account event payload")?;
+    account.append(conn, config.encoding, payload, insert).await
+}
+
+struct AccountKey {
+    key: String,
+    id: AccountId,
+}
+
+impl AccountKey {
+    fn new(trader_key: &str, id: AccountId) -> Self {
+        Self {
+            key: account_key(trader_key, id),
+            id,
+        }
+    }
+
+    async fn append(
+        &self,
+        conn: &mut ConnectionManager,
+        encoding: SerializationEncoding,
+        payload: &Bytes,
+        insert: bool,
+    ) -> anyhow::Result<()> {
+        let incoming = DatabaseQueries::account_event_id(encoding, payload, &self.key, self.id)?;
+        let rows: Vec<Bytes> = conn.lrange(&self.key, -1, -1).await?;
+        if let Some(last) = rows.first() {
+            let event = DatabaseQueries::account_event_id(encoding, last, &self.key, self.id)?;
+            if event == incoming {
+                return Ok(());
+            }
+        }
+
+        if insert {
+            conn.rpush::<_, _, ()>(&self.key, payload.as_ref()).await?;
+        } else {
+            conn.rpush_exists::<_, _, ()>(&self.key, payload.as_ref())
+                .await?;
+        }
+
+        Ok(())
+    }
+
+    async fn purge(
+        &self,
+        conn: &mut ConnectionManager,
+        config: &CacheConfig,
+        trader_key: &str,
+        ts_now: UnixNanos,
+        lookback_secs: u64,
+    ) -> anyhow::Result<()> {
+        let rows: Vec<Bytes> = conn.lrange(&self.key, 0, -1).await?;
+
+        let compact = || {
+            DatabaseQueries::compact_account_events(
+                &rows,
+                config,
+                &self.key,
+                self.id,
+                ts_now,
+                lookback_secs,
+            )
+        };
+
+        let replacement = match compact() {
+            Ok(replacement) => replacement,
+            Err(e) => {
+                register_persisted_currencies(
+                    conn,
+                    trader_key,
+                    config.encoding,
+                    config.bulk_read_batch_size.unwrap_or(usize::MAX),
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "Failed to load Redis currencies after account compaction failed: {e:#}"
+                    )
+                })?;
+
+                compact()?
+            }
+        };
+
+        if let Some(replacement) = replacement {
+            let mut pipe = redis::pipe();
+            pipe.atomic();
+            replace_list(&mut pipe, &self.key, replacement);
+            pipe.query_async::<()>(conn).await?;
+        }
+
+        Ok(())
+    }
+}
+
 fn append_pipeline_command(
     pipe: &mut Pipeline,
+    trader_key: &str,
     collection: &str,
     key: &str,
     operation: &DatabaseOperation,
     payload: Option<Vec<Bytes>>,
 ) -> anyhow::Result<()> {
     if matches!(operation, DatabaseOperation::Delete) {
-        return delete(pipe, collection, key, payload);
+        return delete(pipe, trader_key, collection, key, payload);
     }
 
     let payload = payload.ok_or_else(|| anyhow::anyhow!("Null `payload` for {operation:?}"))?;
@@ -964,9 +1168,59 @@ fn append_pipeline_command(
     match operation {
         DatabaseOperation::Insert => insert(pipe, collection, key, &payload),
         DatabaseOperation::Update => update(pipe, collection, key, &payload),
-        DatabaseOperation::ReplaceList => replace_list_operation(pipe, collection, key, &payload),
+        DatabaseOperation::UpdateOrderActivation => {
+            check_slice_not_empty(&payload, stringify!(payload))?;
+            let activations = full_redis_key(trader_key, ORDER_ACTIVATIONS);
+            insert_hset(pipe, &activations, key.as_bytes(), payload[0].as_ref());
+            Ok(())
+        }
+        DatabaseOperation::ReplaceList => {
+            replace_list_operation(pipe, trader_key, collection, key, &payload)
+        }
+        DatabaseOperation::WritePosition {
+            position_id,
+            replace_fills,
+        } => write_position(
+            pipe,
+            trader_key,
+            key,
+            *position_id,
+            *replace_fills,
+            &payload,
+        ),
         _ => unreachable!("only pipeline operations are appended"),
     }
+}
+
+fn write_position(
+    pipe: &mut Pipeline,
+    trader_key: &str,
+    key: &str,
+    position_id: PositionId,
+    replace_fills: bool,
+    payload: &[Bytes],
+) -> anyhow::Result<()> {
+    let (fill, snapshot) = match (replace_fills, payload) {
+        (true, [fill]) => (Some(fill), None),
+        (true, [fill, snapshot]) => (Some(fill), Some(snapshot)),
+        (false, [snapshot, ..]) => (None, Some(snapshot)),
+        _ => anyhow::bail!("Invalid position write payload"),
+    };
+
+    if let Some(fill) = fill {
+        replace_list(pipe, key, fill.as_ref());
+    }
+
+    if let Some(snapshot) = snapshot {
+        let snapshot_key =
+            format!("{trader_key}{REDIS_DELIMITER}{POSITION_SNAPSHOTS_PREFIX}{position_id}");
+        insert_list(pipe, &snapshot_key, snapshot);
+    }
+
+    let source_key = full_redis_key(trader_key, INDEX_POSITIONS_REPLAY_SOURCE);
+    pipe.hset(source_key, position_id.to_string(), snapshot.is_some());
+
+    Ok(())
 }
 
 async fn execute_state_command(
@@ -1141,13 +1395,14 @@ fn insert_list(pipe: &mut Pipeline, key: &str, value: &[u8]) {
     pipe.rpush(key, value);
 }
 
-fn replace_list(pipe: &mut Pipeline, key: &str, value: &[u8]) {
+fn replace_list(pipe: &mut Pipeline, key: &str, value: impl redis::ToRedisArgs) {
     pipe.del(key);
     pipe.rpush(key, value);
 }
 
 fn replace_list_operation(
     pipe: &mut Pipeline,
+    trader_key: &str,
     collection: &str,
     key: &str,
     value: &[Bytes],
@@ -1157,6 +1412,10 @@ fn replace_list_operation(
     match collection {
         ACCOUNTS | ORDERS | POSITIONS => {
             replace_list(pipe, key, value[0].as_ref());
+            if collection == ORDERS {
+                delete_order_activation(pipe, trader_key, key);
+            }
+
             Ok(())
         }
         _ => anyhow::bail!("Unsupported operation: `replace_list` for collection '{collection}'"),
@@ -1181,6 +1440,7 @@ fn update_list(pipe: &mut Pipeline, key: &str, value: &[u8]) {
 
 fn delete(
     pipe: &mut Pipeline,
+    trader_key: &str,
     collection: &str,
     key: &str,
     value: Option<Vec<Bytes>>,
@@ -1196,6 +1456,10 @@ fn delete(
         INDEX => delete_from_index(pipe, key, value),
         ORDERS | POSITIONS | ACCOUNTS | ACTORS | STRATEGIES | SNAPSHOTS | GENERAL => {
             delete_string(pipe, key);
+            if collection == ORDERS {
+                delete_order_activation(pipe, trader_key, key);
+            }
+
             Ok(())
         }
         _ => anyhow::bail!("Unsupported operation: `delete` for collection '{collection}'"),
@@ -1223,7 +1487,7 @@ fn delete_from_index(
             remove_from_set(pipe, key, value[0].as_ref());
             Ok(())
         }
-        INDEX_ORDER_POSITION | INDEX_ORDER_CLIENT => {
+        INDEX_ORDER_POSITION | INDEX_ORDER_CLIENT | INDEX_POSITIONS_REPLAY_SOURCE => {
             remove_from_hash(pipe, key, value[0].as_ref());
             Ok(())
         }
@@ -1245,6 +1509,11 @@ fn delete_string(pipe: &mut Pipeline, key: &str) {
 
 fn full_redis_key(trader_key: &str, key: &str) -> String {
     format!("{trader_key}{REDIS_DELIMITER}{key}")
+}
+
+fn delete_order_activation(pipe: &mut Pipeline, trader_key: &str, order_key: &str) {
+    let activations = full_redis_key(trader_key, ORDER_ACTIVATIONS);
+    remove_from_hash(pipe, &activations, order_key.as_bytes());
 }
 
 fn update_order_indexes(pipe: &mut Pipeline, trader_key: &str, order: &OrderAny) {
@@ -1339,12 +1608,10 @@ fn get_trader_key(trader_id: TraderId, instance_id: UUID4, config: &CacheConfig)
     key
 }
 
-fn get_collection_key(key: &str) -> anyhow::Result<&str> {
-    key.split_once(REDIS_DELIMITER)
-        .map(|(collection, _)| collection)
-        .ok_or_else(|| {
-            anyhow::anyhow!("Invalid `key`, missing a '{REDIS_DELIMITER}' delimiter, was {key}")
-        })
+fn split_collection_key(key: &str) -> anyhow::Result<(&str, &str)> {
+    key.split_once(REDIS_DELIMITER).ok_or_else(|| {
+        anyhow::anyhow!("Invalid `key`, missing a '{REDIS_DELIMITER}' delimiter, was {key}")
+    })
 }
 
 #[derive(Debug)]
@@ -1942,12 +2209,23 @@ impl CacheDatabaseAdapter for RedisCacheDatabaseAdapter {
         let position_id = position.id;
         let key = format!("{POSITIONS}{REDIS_DELIMITER}{position_id}");
 
-        let payload = self.serialize_position_event(position)?;
-        self.replace_list(key, payload)?;
+        let fill = self.serialize_position_event(position)?;
+        let mut payload = vec![fill];
 
         if position.requires_replay_state() {
-            self.add_position_snapshot(&PositionSnapshot::from_replay_state(position, None))?;
+            let snapshot = PositionSnapshot::from_replay_state(position, None);
+            let snapshot_payload = self.database.serialize_payload(&snapshot)?;
+            payload.push(Bytes::from(snapshot_payload));
         }
+
+        self.send_command(
+            DatabaseOperation::WritePosition {
+                position_id,
+                replace_fills: true,
+            },
+            key,
+            Some(payload),
+        )?;
 
         let position_id_bytes = Bytes::from(position_id.to_string());
         self.database.insert(
@@ -1968,12 +2246,23 @@ impl CacheDatabaseAdapter for RedisCacheDatabaseAdapter {
     }
 
     fn add_position_snapshot(&self, snapshot: &PositionSnapshot) -> anyhow::Result<()> {
-        let key = format!(
-            "{SNAPSHOTS}{REDIS_DELIMITER}{POSITIONS}{REDIS_DELIMITER}{}",
-            snapshot.position_id
-        );
+        let position_id = snapshot.position_id;
+        let key = format!("{POSITION_SNAPSHOTS_PREFIX}{position_id}");
         let payload = self.database.serialize_payload(snapshot)?;
-        self.database.insert(key, Some(vec![Bytes::from(payload)]))
+        let payload = Some(vec![Bytes::from(payload)]);
+
+        if snapshot.replay_state.is_some() {
+            self.send_command(
+                DatabaseOperation::WritePosition {
+                    position_id,
+                    replace_fills: false,
+                },
+                key,
+                payload,
+            )
+        } else {
+            self.send_command(DatabaseOperation::Insert, key, payload)
+        }
     }
 
     fn add_order_book(&self, _order_book: &OrderBook) -> anyhow::Result<()> {
@@ -2032,6 +2321,22 @@ impl CacheDatabaseAdapter for RedisCacheDatabaseAdapter {
 
     fn delete_account_event(&self, account_id: &AccountId, event_id: &str) -> anyhow::Result<()> {
         self.database.delete_account_event(account_id, event_id)
+    }
+
+    fn purge_account_events(
+        &self,
+        account_id: &AccountId,
+        _removed_event_ids: &[UUID4],
+        ts_now: UnixNanos,
+        lookback_secs: u64,
+    ) -> anyhow::Result<()> {
+        self.database.account_event_command(
+            *account_id,
+            DatabaseOperation::PurgeAccountEvents {
+                ts_now,
+                lookback_secs,
+            },
+        )
     }
 
     fn index_venue_order_id(
@@ -2117,6 +2422,27 @@ impl CacheDatabaseAdapter for RedisCacheDatabaseAdapter {
             .map_err(|e| anyhow::anyhow!("{FAILED_TX_CHANNEL}: {e}"))
     }
 
+    fn store_trailing_stop_activation(
+        &self,
+        client_order_id: ClientOrderId,
+        init_id: UUID4,
+        activation_price: Price,
+    ) -> anyhow::Result<()> {
+        let key = format!("{ORDERS}{REDIS_DELIMITER}{client_order_id}");
+
+        let record = OrderActivationRecord {
+            init_id,
+            activation_price,
+        };
+
+        let payload = self.database.serialize_payload(&record)?;
+        self.send_command(
+            DatabaseOperation::UpdateOrderActivation,
+            key,
+            Some(vec![Bytes::from(payload)]),
+        )
+    }
+
     fn update_position(&self, position: &Position) -> anyhow::Result<()> {
         let position_id = position.id;
         if position.requires_replay_state() {
@@ -2186,10 +2512,19 @@ async fn load_instrument(
     encoding: SerializationEncoding,
     batch_size: usize,
 ) -> anyhow::Result<Option<InstrumentAny>> {
+    register_persisted_currencies(con, trader_key, encoding, batch_size).await?;
+    DatabaseQueries::load_instrument(con, trader_key, instrument_id, encoding).await
+}
+
+async fn register_persisted_currencies(
+    con: &ConnectionManager,
+    trader_key: &str,
+    encoding: SerializationEncoding,
+    batch_size: usize,
+) -> anyhow::Result<()> {
     let mut currencies =
         DatabaseQueries::load_currencies_batched(con, trader_key, encoding, batch_size).await?;
-    register_loaded_currencies(&mut currencies)?;
-    DatabaseQueries::load_instrument(con, trader_key, instrument_id, encoding).await
+    register_loaded_currencies(&mut currencies)
 }
 
 #[cfg(test)]
@@ -2213,14 +2548,17 @@ mod tests {
     }
 
     #[rstest]
-    fn test_get_collection_key_valid() {
-        let key = "collection:123";
-        assert_eq!(get_collection_key(key).unwrap(), "collection");
+    fn test_split_collection_key_valid() {
+        let key = "collection:123:456";
+        assert_eq!(
+            split_collection_key(key).unwrap(),
+            ("collection", "123:456")
+        );
     }
 
     #[rstest]
-    fn test_get_collection_key_invalid() {
+    fn test_split_collection_key_invalid() {
         let key = "no_delimiter";
-        assert!(get_collection_key(key).is_err());
+        assert!(split_collection_key(key).is_err());
     }
 }

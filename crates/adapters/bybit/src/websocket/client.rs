@@ -21,6 +21,7 @@ use std::{
     collections::HashSet,
     fmt::Debug,
     num::NonZeroU32,
+    ops::Range,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
@@ -28,10 +29,14 @@ use std::{
     time::Duration,
 };
 
+use ahash::AHashMap;
 use arc_swap::ArcSwap;
 #[cfg(test)]
 use nautilus_common::live::get_runtime;
-use nautilus_core::{AtomicMap, AtomicSet, UUID4, string::secret::SecretString};
+use nautilus_core::{
+    AtomicMap, AtomicSet, UUID4,
+    string::secret::{REDACTED, SecretString},
+};
 use nautilus_live::{
     SocketControl,
     book::snapshot::SnapshotGate,
@@ -65,8 +70,8 @@ use crate::{
         credential::Credential,
         enums::{
             BybitBboSideType, BybitEnvironment, BybitOrderSide, BybitOrderSmpType, BybitOrderType,
-            BybitPositionIdx, BybitProductType, BybitTimeInForce, BybitTpSlMode,
-            BybitWsOrderRequestOp, resolve_trigger_type,
+            BybitPositionIdx, BybitProductType, BybitTpSlMode, BybitWsOrderRequestOp,
+            resolve_trigger_type,
         },
         parse::{
             bar_spec_to_bybit_interval, extract_base_coin, extract_raw_symbol, map_time_in_force,
@@ -77,7 +82,7 @@ use crate::{
             websocket_connection_key, websocket_connection_limiter,
         },
         symbol::BybitSymbol,
-        urls::{bybit_ws_private_url, bybit_ws_public_url, bybit_ws_trade_url},
+        urls::{bybit_ws_private_url, bybit_ws_public_url, bybit_ws_trade_url, diagnostic_origin},
     },
     http::client::BybitHttpClient,
     websocket::{
@@ -127,6 +132,7 @@ pub struct BybitWebSocketClient {
     cancellation_token: Arc<ArcSwap<CancellationToken>>,
     proxy_url: Option<SecretString>,
     socket_control: Option<SocketControl>,
+    redact_origin: bool,
 }
 
 struct ConnectRollback {
@@ -164,7 +170,7 @@ impl Drop for ConnectRollback {
 impl Debug for BybitWebSocketClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct(stringify!(BybitWebSocketClient))
-            .field("url", &self.url)
+            .field("url", &self.diagnostic_url())
             .field("environment", &self.environment)
             .field("product_type", &self.product_type)
             .field("requires_auth", &self.requires_auth)
@@ -205,6 +211,7 @@ impl Clone for BybitWebSocketClient {
             cancellation_token: Arc::clone(&self.cancellation_token),
             proxy_url: self.proxy_url.clone(),
             socket_control: self.socket_control.clone(),
+            redact_origin: self.redact_origin,
         }
     }
 }
@@ -235,6 +242,9 @@ impl BybitWebSocketClient {
 
     /// Sets the timeout for waiting on (re)authentication before failing an
     /// authenticated operation. Defaults to `AUTH_WAIT_TIMEOUT` (5s).
+    ///
+    /// An authentication request that gets no venue reply within this timeout fails, and the
+    /// client discards the messages it holds for replay after a reconnect.
     pub fn set_auth_wait_timeout(&mut self, timeout: Duration) {
         self.auth_wait_timeout = timeout;
     }
@@ -291,7 +301,38 @@ impl BybitWebSocketClient {
             cancellation_token: Arc::new(ArcSwap::from_pointee(CancellationToken::new())),
             proxy_url: proxy_url.map(SecretString::from),
             socket_control: None,
+            redact_origin: false,
         }
+    }
+
+    /// Marks diagnostics redacted when configured credentials make this origin secret.
+    ///
+    /// Public clients do not store those credentials, so the caller that has them
+    /// applies the same classification as config `Debug`.
+    #[must_use]
+    pub(crate) fn redact_secret_origin(
+        mut self,
+        api_key: Option<&str>,
+        api_secret: Option<&str>,
+    ) -> Self {
+        if diagnostic_origin(self.url.expose(), api_key, api_secret) == REDACTED {
+            self.redact_origin = true;
+        }
+
+        self
+    }
+
+    fn diagnostic_url(&self) -> String {
+        if self.redact_origin {
+            return REDACTED.to_string();
+        }
+
+        let api_key = self.credential.as_ref().map(Credential::api_key);
+        let api_secret = self
+            .credential
+            .as_ref()
+            .and_then(Credential::api_secret_str);
+        diagnostic_origin(self.url.expose(), api_key, api_secret)
     }
 
     /// Configures socket state reporting and reconnect control.
@@ -360,13 +401,13 @@ impl BybitWebSocketClient {
             cancellation_token: Arc::new(ArcSwap::from_pointee(CancellationToken::new())),
             proxy_url: proxy_url.map(SecretString::from),
             socket_control: None,
+            redact_origin: false,
         }
     }
 
     /// Creates a new Bybit trade WebSocket client for order operations.
     ///
-    /// Uses the HTTP client's credentials and detects the market-maker level
-    /// in the background through its API-key information endpoint on first use.
+    /// Shares the HTTP client's credentials and maker fee cache.
     #[must_use]
     pub fn new_trade(
         environment: BybitEnvironment,
@@ -418,6 +459,7 @@ impl BybitWebSocketClient {
             cancellation_token: Arc::new(ArcSwap::from_pointee(CancellationToken::new())),
             proxy_url: proxy_url.map(SecretString::from),
             socket_control: None,
+            redact_origin: false,
         }
     }
 
@@ -449,10 +491,6 @@ impl BybitWebSocketClient {
         let cancellation_token = CancellationToken::new();
         self.cancellation_token
             .store(Arc::new(cancellation_token.clone()));
-
-        if let Some(http_client) = &self.http_client {
-            http_client.start_mm_detection();
-        }
 
         let (raw_handler, raw_rx) = channel_message_handler();
 
@@ -497,6 +535,7 @@ impl BybitWebSocketClient {
             self.proxy_url.as_ref().map(SecretString::expose_secret),
         );
         let connection_rate_keys: Arc<[Ustr]> = Arc::from([websocket_connection_key()]);
+
         let client = WebSocketClient::builder()
             .config(config.clone())
             .message_handler(raw_handler.clone())
@@ -504,14 +543,14 @@ impl BybitWebSocketClient {
             .connection_rate_limiter(Arc::clone(&connection_rate_limiter))
             .connection_rate_keys(Arc::clone(&connection_rate_keys))
             .initial_connect_retry_policy(Self::initial_connect_retry_policy())
-            .cancellation_token(cancellation_token)
+            .cancellation_token(cancellation_token.clone())
             .maybe_state_sink(self.socket_control.as_ref().map(SocketControl::sink))
             .connect()
             .await
             .map_err(|e| {
                 BybitWsError::Transport(format!(
                     "WebSocket connection failed: {}: {}",
-                    self.url.origin(),
+                    self.diagnostic_url(),
                     e.redacted_message()
                 ))
             })?;
@@ -546,22 +585,22 @@ impl BybitWebSocketClient {
         let requires_auth = self.requires_auth;
         let cmd_tx_for_reconnect = cmd_tx.clone();
         let auth_tracker = self.auth_tracker.clone();
-        let auth_tracker_for_handler = auth_tracker.clone();
-        let rate_limiter = self.rate_limiter.clone();
-        let recv_window_ms = Arc::clone(&self.recv_window_ms);
+
+        let mut handler = BybitWsFeedHandler::new(
+            cancellation_token,
+            cmd_rx,
+            raw_rx,
+            out_tx.clone(),
+            auth_tracker.clone(),
+            self.auth_wait_timeout,
+            subscriptions.clone(),
+            self.rate_limiter.clone(),
+            Arc::clone(&self.recv_window_ms),
+        );
+
         let mut rollback = ConnectRollback::new(self);
 
         if let Err(e) = self.task_handle.spawn(async move {
-            let mut handler = BybitWsFeedHandler::new(
-                signal.clone(),
-                cmd_rx,
-                raw_rx,
-                auth_tracker_for_handler,
-                subscriptions.clone(),
-                rate_limiter,
-                recv_window_ms,
-            );
-
             // Resubscribe all tracked subscriptions after reconnection
             let resubscribe_all = || async {
                 let topics = subscriptions.all_topics();
@@ -882,7 +921,7 @@ impl BybitWebSocketClient {
             // Returns true if this is the first subscription (ref count 0 -> 1)
             if self.subscriptions.add_reference(&topic) {
                 self.subscriptions.mark_subscribe(&topic);
-                topics_to_send.push(topic.clone());
+                topics_to_send.push(topic);
             } else {
                 log::debug!("Already subscribed to {topic}, skipping duplicate subscription");
             }
@@ -926,7 +965,7 @@ impl BybitWebSocketClient {
             // Returns true if this was the last subscription (ref count 1 -> 0)
             if self.subscriptions.remove_reference(&topic) {
                 self.subscriptions.mark_unsubscribe(&topic);
-                topics_to_send.push(topic.clone());
+                topics_to_send.push(topic);
             } else {
                 log::debug!("Topic {topic} still has active subscriptions, not unsubscribing");
             }
@@ -1532,11 +1571,9 @@ impl BybitWebSocketClient {
         self.require_authenticated().await?;
         let category = params.category;
 
-        let referer = if self.include_referer_header(params.time_in_force) {
-            Some(BYBIT_NAUTILUS_BROKER_ID.to_string())
-        } else {
-            None
-        };
+        let referer = self
+            .include_referer(&params)
+            .then(|| BYBIT_NAUTILUS_BROKER_ID.to_string());
 
         let command = BybitWsOrderCommand {
             req_id,
@@ -1614,61 +1651,65 @@ impl BybitWebSocketClient {
         &self,
         orders: Vec<BybitWsPlaceOrderParams>,
     ) -> BybitWsResult<Vec<String>> {
+        self.batch_place_orders_tracked(orders, |_, _| {}).await
+    }
+
+    pub(crate) async fn batch_place_orders_tracked(
+        &self,
+        orders: Vec<BybitWsPlaceOrderParams>,
+        mut register: impl FnMut(&str, Range<usize>),
+    ) -> BybitWsResult<Vec<String>> {
         self.require_authenticated().await?;
 
         if orders.is_empty() {
-            log::warn!("Batch place orders called with empty orders list");
-            return Ok(vec![]);
+            return Ok(Vec::new());
         }
 
         let category = Self::batch_category(orders.iter().map(|order| order.category))?;
-        let req_ids = Self::batch_request_ids(category, orders.len());
-        self.batch_place_orders_with_ids(orders, req_ids.clone())
+        let limit = batch_send_limit(category);
+        let mut limit_attribution = AHashMap::new();
+        let mut chunks: Vec<(bool, Vec<BybitWsPlaceOrderParams>)> = Vec::new();
+
+        for order in orders {
+            let include = order.order_type != BybitOrderType::Limit
+                || *limit_attribution
+                    .entry(order.symbol)
+                    .or_insert_with(|| self.include_referer(&order));
+
+            match chunks.last_mut() {
+                Some((previous, chunk)) if *previous == include && chunk.len() < limit => {
+                    chunk.push(order);
+                }
+                _ => chunks.push((include, vec![order])),
+            }
+        }
+
+        let mut commands = Vec::with_capacity(chunks.len());
+        let mut req_ids = Vec::with_capacity(chunks.len());
+        let mut start = 0;
+        for (include, chunk) in chunks {
+            let end = start + chunk.len();
+            let req_id = UUID4::new().to_string();
+            commands.push(self.build_batch_place_command(chunk, req_id.clone(), include)?);
+            register(&req_id, start..end);
+            req_ids.push(req_id);
+            start = end;
+        }
+
+        self.send_cmd(HandlerCommand::SendOrders { commands })
             .await?;
         Ok(req_ids)
-    }
-
-    pub(crate) async fn batch_place_orders_with_ids(
-        &self,
-        orders: Vec<BybitWsPlaceOrderParams>,
-        req_ids: Vec<String>,
-    ) -> BybitWsResult<()> {
-        self.require_authenticated().await?;
-        let category = Self::batch_category(orders.iter().map(|order| order.category))?;
-        let chunk_limit = batch_send_limit(category);
-        if req_ids.len() != orders.len().div_ceil(chunk_limit) {
-            return Err(BybitWsError::ClientError(
-                "Batch request ID count does not match order chunks".to_string(),
-            ));
-        }
-
-        let mut commands = Vec::with_capacity(req_ids.len());
-        for (orders, req_id) in orders.chunks(chunk_limit).zip(req_ids) {
-            commands.push(self.build_batch_place_command(orders.to_vec(), req_id)?);
-        }
-        self.send_cmd(HandlerCommand::SendOrders { commands }).await
     }
 
     fn build_batch_place_command(
         &self,
         orders: Vec<BybitWsPlaceOrderParams>,
         req_id: String,
+        include_referer: bool,
     ) -> BybitWsResult<BybitWsOrderCommand> {
         let category = orders[0].category;
         let order_count = orders.len();
-
-        let mm_level = self
-            .http_client
-            .as_ref()
-            .map_or(0, BybitHttpClient::mm_level);
-        let has_non_post_only = orders
-            .iter()
-            .any(|o| !matches!(o.time_in_force, Some(BybitTimeInForce::PostOnly)));
-        let referer = if has_non_post_only || mm_level == 0 {
-            Some(BYBIT_NAUTILUS_BROKER_ID.to_string())
-        } else {
-            None
-        };
+        let referer = include_referer.then(|| BYBIT_NAUTILUS_BROKER_ID.to_string());
 
         let request_items: Vec<BybitWsBatchPlaceItem> = orders
             .into_iter()
@@ -2193,13 +2234,12 @@ impl BybitWebSocketClient {
         })
     }
 
-    fn include_referer_header(&self, time_in_force: Option<BybitTimeInForce>) -> bool {
-        let is_post_only = matches!(time_in_force, Some(BybitTimeInForce::PostOnly));
-        let mm_level = self
-            .http_client
-            .as_ref()
-            .map_or(0, BybitHttpClient::mm_level);
-        !(is_post_only && mm_level > 0)
+    fn include_referer(&self, order: &BybitWsPlaceOrderParams) -> bool {
+        !(order.order_type == BybitOrderType::Limit
+            && self
+                .http_client
+                .as_ref()
+                .is_some_and(|http| http.has_maker_rebate(order.category, order.symbol.as_str())))
     }
 
     fn default_headers() -> Vec<(String, String)> {
@@ -2273,13 +2313,18 @@ fn orderbook_topic(instrument_id: InstrumentId, depth: u32) -> String {
 
 #[cfg(test)]
 mod tests {
-    use futures_util::StreamExt;
+    use futures_util::{SinkExt, StreamExt};
+    use nautilus_common::testing::wait_until_async;
+    use nautilus_network::websocket::auth::AuthState;
     use nautilus_testkit::connection::race_command_with_publication;
     use rstest::rstest;
 
     use super::*;
     use crate::{
-        common::{enums::BybitMarketUnit, testing::load_test_json},
+        common::{
+            enums::{BybitMarketUnit, BybitTimeInForce},
+            testing::load_test_json,
+        },
         websocket::{messages::BybitWsFrame, parse_bybit_ws_frame},
     };
 
@@ -2338,11 +2383,24 @@ mod tests {
         "wss://SYN-user:SYN-password@stream.example.com:9443/SYN-path?token=SYN-query#SYN-fragment",
         "wss://stream.example.com:9443"
     )]
+    #[case("https://ab12cd34ef56gh78.example.com/SYN-path", "<redacted>")]
     fn test_debug_preserves_url_origin(#[case] url: &str, #[case] origin: &str) {
         let client = BybitWebSocketClient::new_public(Some(url.to_string()), 30);
         let debug = format!("{client:?}");
         assert!(debug.contains(&format!("url: {origin:?}")));
         assert!(!debug.contains("SYN-"));
+        assert_eq!(client.url.expose(), url);
+    }
+
+    #[rstest]
+    fn test_debug_keeps_configured_secret_origin_redacted_without_stored_credential() {
+        let url = "wss://secret99.example.com/v5/public/linear";
+        let client = BybitWebSocketClient::new_public(Some(url.to_string()), 30)
+            .redact_secret_origin(Some("secret99"), None);
+        let debug = format!("{client:?}");
+
+        assert!(debug.contains("url: \"<redacted>\""));
+        assert!(!debug.contains("secret99"));
         assert_eq!(client.url.expose(), url);
     }
 
@@ -2362,6 +2420,152 @@ mod tests {
 
         assert!(!cancellation_token.is_cancelled());
         assert!(!client.task_handle.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_batch_quota_wait_rejects_unwritten_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (requests_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+
+            while let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) =
+                socket.next().await
+            {
+                let payload: Value = serde_json::from_str(&text).unwrap();
+                if payload["op"] == "auth" {
+                    socket
+                        .send(tokio_tungstenite::tungstenite::Message::text(
+                            load_test_json("ws_auth_success.json"),
+                        ))
+                        .await
+                        .unwrap();
+                } else {
+                    requests_tx
+                        .send(payload["reqId"].as_str().unwrap().to_string())
+                        .unwrap();
+                }
+            }
+        });
+
+        let mut client = BybitWebSocketClient::new_private(
+            BybitEnvironment::Testnet,
+            Some("shutdown-batch-key".to_string()),
+            Some("test-secret".to_string()),
+            Some(url),
+            30,
+            TransportBackend::default(),
+            None,
+        );
+        client.connect().await.unwrap();
+        let mut messages = std::pin::pin!(client.stream());
+        client.rate_limiter.observe_account(
+            "/v5/order/create-batch",
+            Some(BybitProductType::Linear),
+            1,
+            1,
+            None,
+        );
+
+        let batch = |id: &str| BybitWsOrderCommand {
+            req_id: id.to_string(),
+            op: BybitWsOrderRequestOp::CreateBatch,
+            category: BybitProductType::Linear,
+            weight: 1,
+            referer: None,
+            args: vec![serde_json::json!({"category": "linear"})],
+        };
+
+        client
+            .send_cmd(HandlerCommand::SendOrders {
+                commands: vec![batch("first"), batch("second")],
+            })
+            .await
+            .unwrap();
+
+        let first = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap();
+        assert_eq!(first.as_deref(), Some("first"));
+        client.begin_shutdown();
+
+        let rejected = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut rejected = Vec::new();
+
+            while let Some(message) = messages.next().await {
+                if let BybitWsMessage::OrderNotSent { request_id, .. } = message {
+                    rejected.push(request_id);
+                }
+            }
+
+            rejected
+        })
+        .await
+        .unwrap();
+
+        client.close().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(requests.recv().await, None);
+        assert_eq!(rejected, ["second"]);
+    }
+
+    #[tokio::test]
+    async fn test_reauthentication_without_reply_fails_authentication() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (reauth_tx, reauth_rx) = tokio::sync::oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let (first, _) = listener.accept().await.unwrap();
+            let mut first = tokio_tungstenite::accept_async(first).await.unwrap();
+            first.next().await.unwrap().unwrap();
+            first
+                .send(tokio_tungstenite::tungstenite::Message::text(
+                    load_test_json("ws_auth_success.json"),
+                ))
+                .await
+                .unwrap();
+            drop(first);
+            let (replacement, _) = listener.accept().await.unwrap();
+            let mut replacement = tokio_tungstenite::accept_async(replacement).await.unwrap();
+            // The venue never replies to re-authentication
+            reauth_tx
+                .send(replacement.next().await.unwrap().unwrap())
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let mut client = BybitWebSocketClient::new_private(
+            BybitEnvironment::Testnet,
+            Some("test_api_key".to_string()),
+            Some("test_api_secret".to_string()),
+            Some(format!("ws://{addr}")),
+            20,
+            TransportBackend::default(),
+            None,
+        );
+        client.set_auth_wait_timeout(Duration::from_millis(200));
+        client.connect().await.unwrap();
+        let reauth = tokio::time::timeout(Duration::from_secs(10), reauth_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let payload: Value = serde_json::from_str(reauth.to_text().unwrap()).unwrap();
+        wait_until_async(
+            || async { client.auth_tracker.auth_state() == AuthState::Failed },
+            Duration::from_secs(2),
+        )
+        .await;
+
+        assert_eq!(payload["op"], "auth");
+        client.close().await.unwrap();
+        server.abort();
     }
 
     // An unconnected client rejects every command, so success proves nothing was sent
@@ -2693,13 +2897,8 @@ mod tests {
                 ..place_template.clone()
             })
             .collect::<Vec<_>>();
-        let place_req_ids =
-            BybitWebSocketClient::batch_request_ids(BybitProductType::Option, place_orders.len());
 
-        client
-            .batch_place_orders_with_ids(place_orders, place_req_ids.clone())
-            .await
-            .unwrap();
+        let place_req_ids = client.batch_place_orders(place_orders).await.unwrap();
 
         let command = cmd_rx.recv().await.expect("expected place batch command");
         let HandlerCommand::SendOrders { commands } = command else {
@@ -2909,7 +3108,7 @@ mod tests {
             .collect::<Vec<_>>();
 
         let command = client
-            .build_batch_place_command(orders, "req-smp-batch".to_string())
+            .build_batch_place_command(orders, "req-smp-batch".to_string(), true)
             .expect("failed to build batch command");
 
         let items = batch_nested_items(&command);

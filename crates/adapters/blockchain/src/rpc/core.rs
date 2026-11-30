@@ -113,7 +113,7 @@ impl Debug for CoreBlockchainRpcClient {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct RpcSubscription {
     name: String,
     filter: Option<serde_json::Value>,

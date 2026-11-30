@@ -77,14 +77,14 @@ const POOL_EVENT_SYNC_VERSION_PROTOCOL_FEE: u32 = 1;
 const POOL_EVENT_SYNC_VERSION: u32 = POOL_EVENT_SYNC_VERSION_PROTOCOL_FEE;
 // Block-scoped RPC snapshots include the whole block, so same-block replay must skip every log.
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct PoolEventFamily {
     name: &'static str,
     signature: String,
     introduced_version: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct PoolEventSyncRange {
     from_block: u64,
     families: Vec<PoolEventFamily>,
@@ -119,7 +119,7 @@ pub struct BlockchainDataClientCore {
 }
 
 /// Outcome of validating a pool snapshot against on-chain state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotValidation {
     /// Hydrated from chain and matched the profiler state.
     OnChain,
@@ -406,11 +406,6 @@ impl BlockchainDataClientCore {
             total_blocks.separate_with_commas()
         );
 
-        // Enable performance settings for sync operations
-        if let Err(e) = self.cache.toggle_performance_settings(true).await {
-            log::warn!("Failed to enable performance settings: {e}");
-        }
-
         let blocks_stream = self
             .hypersync_client
             .request_blocks_stream(from_block, Some(to_block))
@@ -471,11 +466,6 @@ impl BlockchainDataClientCore {
         };
 
         sync_result?;
-
-        // Restore default safe settings after sync completion
-        if let Err(e) = self.cache.toggle_performance_settings(false).await {
-            log::warn!("Failed to restore default settings: {e}");
-        }
 
         Ok(())
     }

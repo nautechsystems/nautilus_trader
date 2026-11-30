@@ -180,6 +180,13 @@ history can instead use [order-only fill projection](#order-only-fill-projection
 | `OrderWithFills`       | Order state plus fills.  | Creates an order, applies fills, and infers residue. |
 | `PositionStatusReport` | Venue position snapshot. | Logs the report. Positions stay fill-derived.        |
 
+When a `FillReport` has no cached order, the execution engine creates a market order tagged `FILL_REPORT`.
+Each distinct trade can increase its quantity, including after an earlier fill closes the order.
+Status reports do not generate inferred fills for these orders or cap their quantity against later distinct trades.
+Replaying an unchanged fill leaves order and position totals unchanged.
+Orders without this marker retain their existing overfill checks.
+Older versions that reject additional fills on filled orders cannot replay these order histories.
+
 Clients that require authoritative fills, such as OKX, do not infer executions from order status.
 Missing fills and dependent status transitions wait for venue fill reports or private fill events.
 An uncached runtime order status creates and accepts the order while its executions remain pending.
@@ -265,6 +272,21 @@ and retained-fill rules.
 When a report references an order that is absent from the cache, the engine creates an **external
 order**. This covers venue-initiated ADL, liquidation, or settlement, orders placed by another
 process, and orders not yet observed locally.
+
+**Missing limit prices.** When creating an external limit order from a report that omits the price,
+reconciliation sets the limit price to `0` and adds the `RECONCILIATION_PRICE_UNKNOWN` tag if all
+three conditions hold.
+
+- The reported status is canceled, rejected, or expired.
+- The reported filled quantity is zero.
+- No accompanying fill has a nonzero quantity.
+
+Later reconciliation reports leave the tagged placeholder in place. While the tag is present,
+the order skips slippage calculations, and reconciliation excludes the placeholder from inferred
+fill prices. Reconciliation also excludes a reported limit price of zero because it may echo the
+cached placeholder. A reported average fill price, including zero, remains valid fill evidence.
+
+If the order is already cached, a report that omits the price leaves the cached limit price in place.
 
 The naming distinguishes configuration intent from live ownership state:
 
@@ -381,7 +403,7 @@ continue managing the recovered state.
 
 | Order source                  | Unclaimed                        | Claimed                                 |
 | ----------------------------- | -------------------------------- | --------------------------------------- |
-| Venue order                   | `EXTERNAL`, tag `VENUE`          | Claiming strategy, no tag               |
+| Venue order                   | `EXTERNAL`, tag `VENUE`          | Claiming strategy, no origin tag        |
 | Position reconciliation order | `EXTERNAL`, tag `RECONCILIATION` | Claiming strategy, tag `RECONCILIATION` |
 
 :::tip
@@ -392,15 +414,18 @@ fills still follow the [bounded history safety](#bounded-history-safety) rules w
 
 ### Submission recovery
 
-`submission_recovery_policy` defaults to `ResolveLocally`. Selecting `RetainUnresolved` enables:
+`submission_recovery_policy` defaults to `RetainUnresolved`, which enables:
 
 - Submission identity tracking.
 - Exhaustion diagnostics.
 - Preservation of the submission's recovery budget until acknowledgement.
 
 Exhausted unacknowledged submissions stay unresolved, with further automatic per-order recovery queries
-stopped. Clients can also require this protection independently of the configured policy. Polymarket enables
-this protection automatically.
+stopped. Select `ResolveLocally` to close them through the local resolution rules instead. Clients can also
+require retention when `ResolveLocally` is selected. Polymarket enables this protection automatically.
+
+The policy also selects how [in-flight checks](#in-flight-checks) resolve a pending cancel or update on an
+accepted order.
 
 Retained submissions also affect the [node shutdown result](../live.md#submission-recovery-at-shutdown).
 Rust `LiveNode::stop` and `run`, and hosted runs, report unresolved client order IDs after teardown
@@ -464,7 +489,7 @@ The existing limits and coverage checks still apply:
 
 - **In-flight checks**: `inflight_check_retries` counts checks. A limit of `N` permits `N - 1`
   intermediate order queries before exhaustion.
-- **Missing-order checks**: use `open_check_missing_retries` and require completed, matching client
+- **Full-history missing-order checks**: use `open_check_missing_retries` and require completed, matching client
   coverage plus a successful targeted query with no order found before reporting exhaustion. Failed
   or deferred targeted queries do not produce that diagnostic.
 
@@ -507,7 +532,7 @@ flowchart TD
     Fills --> Pos[Position Reconciliation<br/>compare net positions per instrument]
     Pos --> Match{Positions<br/>match venue?}
     Match -->|Yes| Done[Reconciliation complete<br/>system ready for trading]
-    Match -->|No| Gen[Generate missing orders<br/>strategy: EXTERNAL, tag: RECONCILIATION]
+    Match -->|No| Gen[Generate missing orders<br/>Claiming strategy or EXTERNAL<br/>Tag RECONCILIATION]
     Gen --> Recovered{In-scope reports match<br/>within tolerances?}
     Recovered -->|Yes| Done
     Recovered -->|No| Abort[Startup fails<br/>actors and strategies do not start]
@@ -572,8 +597,9 @@ Ordering changes only when events apply. Each event keeps its reported timestamp
   the account's quantity tolerance.
 - Generates external order events when order reconciliation leaves a position that differs from
   the venue.
-- When `generate_missing_orders` is enabled (default: True), generates orders with strategy ID
-  `EXTERNAL` and tag `RECONCILIATION` to align discrepancies.
+- When `generate_missing_orders` is enabled (default: True), generates orders tagged
+  `RECONCILIATION` to align discrepancies. The orders belong to the claiming strategy for the
+  instrument, or to `EXTERNAL` if there is no active claim.
 - Logs a warning when NETTING ownership is split across multiple strategies for the same account
   and instrument, since venue position reports are account-level net positions.
 
@@ -582,7 +608,11 @@ Ordering changes only when events apply. Each event keeps its reported timestamp
 Reconciliation generates synthetic MARKET order reports and fills with a known price:
 
 - Opening from flat uses the reported `avg_px_open`.
-- Increasing an existing position uses a calculated price targeting the reported entry average.
+- Increasing an existing position uses a calculated price targeting the reported entry average. For
+  a non-premium inverse instrument with a comparable reported average, reconciliation warns and skips
+  the fill if pricing it within the instrument's bounds leaves the average outside tolerance. It also
+  skips the increase when cached legs oppose each other or the required quantity rounds at the
+  instrument's size precision.
 - Reducing an existing position uses the reported entry average, falling back to the cached average
   when the report omits it. A reduction does not change the remaining position's entry average.
 - Closing to flat uses the cached entry average.
@@ -661,8 +691,9 @@ For an open position with a reported `avg_px_open`, startup also checks the entr
 fill-adjustment relative tolerance of 0.01%. Average entry prices can fall between instrument price ticks. The
 comparison does not round them to instrument price precision.
 
-NETTING reports use quantity-weighted entry averages for each reported side. If a side spans several
-reports, all contributing reports must supply an average to establish that side's price target. A
+NETTING reports use quantity-weighted entry averages for each reported side. For non-premium inverse
+instruments, the average uses a harmonic mean. If a side spans several reports, all contributing
+reports must supply an average to establish that side's price target. A
 report can skip this check or widen its tolerance, as described in
 [reported entry averages](#reported-entry-averages).
 
@@ -678,7 +709,7 @@ keep the behavior described above.
 
 - `avg_px_open_reconciliation`: `MATCH` (default) compares the average with the cached entry average and
   prices synthetic fills from it. `OPENING_ONLY` marks an average computed by a different method, such as the
-  remaining FIFO lots. This average legitimately differs from the cached quantity-weighted average once a
+  remaining FIFO lots. This average can differ from the cached entry average once a
   position has been reduced.
 - `avg_px_open_precision`: the decimal places the venue kept when it rounds or truncates the
   average. When unset, comparisons add no allowance.
@@ -720,6 +751,12 @@ The following conditions govern fill adjustment:
 - A declared `lookback_start` does not skip the adjustment.
 - Without a reported `avg_px_open`, the engine preserves the original orders and fills instead of
   inventing a price for synthetic fill adjustment.
+- For non-premium inverse instruments with a comparable reported average, a synthetic opening or
+  lifecycle replacement must use a quantity representable at the instrument's size precision and
+  reach the reported average within tolerance after price bounding. Otherwise, the engine keeps the
+  original orders and fills.
+- When an inverse position closes to flat and reopens at the same timestamp, the engine keeps the
+  original fills so the reopening stays in the replay.
 - Setting `filter_position_reports` skips fill adjustment for both declared and undeclared windows.
 
 Fill adjustment uses these terms:
@@ -848,12 +885,24 @@ After exhausting the configured retries, the in-flight checker resolves timed-ou
 unless the order has never been accepted and submission retention applies:
 
 - `SUBMITTED`: rejects the order with reason `INFLIGHT_TIMEOUT`.
-- `PENDING_CANCEL` or `PENDING_UPDATE`: resolves the order to `CANCELED`.
+- `PENDING_CANCEL` or `PENDING_UPDATE` under `ResolveLocally`: resolves the order to `CANCELED` with reason
+  `INFLIGHT_TIMEOUT`.
+- `PENDING_CANCEL` or `PENDING_UPDATE` under `RetainUnresolved`: rejects the pending command with reason
+  `INFLIGHT_TIMEOUT` and restores the order's status from before the command. The order stays open
+  for later venue evidence.
 
 For orders that have never been accepted, `SubmissionRecoveryPolicy::RetainUnresolved` requires
 retention, as does Polymarket regardless of the configured policy. Retention stops automatic
 per-order recovery queries while allowing later venue evidence to resolve the order. See
 [Submission recovery](#submission-recovery) for the retention rules.
+
+:::warning[Restored orders rely on later venue evidence]
+Under `RetainUnresolved`, no order closes on a timeout alone. If a venue cancel event is lost, the restored
+order needs a later event or report to close it. When periodic open-order checks are enabled, either mode
+can obtain that report; open-only checks use a targeted query, subject to the adapter's report semantics and
+the configured lookback. Use full-history checks when an adapter supplies closed orders only through bulk
+history. See [Open-only mode](#open-only-mode).
+:::
 
 [Terminal reconciliation provenance](policies.md#terminal-reconciliation-provenance) distinguishes
 local policy resolutions from venue-reported outcomes.
@@ -892,9 +941,10 @@ itself prove a pending modify or cancel outcome. Thus, these checks leave those 
 another check can determine the venue state.
 
 :::info[Full-history checks]
-The *Not found* rows apply only in full-history mode (`open_check_open_only=False`). Open-only mode is the
-default. Submission retention also applies here: an unacknowledged `SUBMITTED` order stays unresolved when the
-policy or its client requires retention.
+The *Not found* resolutions apply only in full-history mode (`open_check_open_only=False`), after a targeted
+query confirms absence. The default [open-only mode](#open-only-mode) also queries missing orders outside
+in-flight recovery, but leaves a "not found" result unresolved. In full-history mode, an unacknowledged
+`SUBMITTED` order stays unresolved when the policy or its client requires retention.
 :::
 
 | Cache status       | Venue status | Resolution   | Rationale                                                                |
@@ -911,9 +961,31 @@ policy or its client requires retention.
 
 #### Open-only mode
 
-Venue "open orders" endpoints exclude closed orders by design, making it impossible to distinguish missing
-orders from recently closed ones. Pending cancel/update orders stay unresolved when a missing-order check
-cannot prove the final venue state.
+Venue "open orders" endpoints exclude recently filled or canceled orders, so bulk absence alone cannot
+distinguish missing orders from recently closed ones. After `open_check_missing_retries` eligible missing
+checks with complete client coverage, the engine issues a targeted `GenerateOrderStatusReport` query.
+In-flight statuses and orders registered for in-flight recovery are excluded from missing-order queries.
+The in-flight checker handles registered commands. After a timeout restores an order's prior status, it
+becomes eligible for missing-order queries. Persisted in-flight orders without a registered command are also
+excluded; they still need a returned report, venue event, or full-history reconciliation.
+
+Recent local activity and query recency defer the query. Orders whose last update predates
+`open_check_lookback_mins` are skipped. With the default 60-minute window, an order with no update for an
+hour remains unqueried through this path.
+
+A returned report reconciles status and fills normally. If the targeted query returns no report or fails,
+the engine keeps the order open; it generates no `NOT_FOUND_AT_VENUE` rejection or synthetic cancel from
+that result. Adapter report semantics still apply, including any adapter-local status inference.
+
+Sending a missing-order query resets the retry counter, including when collection later times out.
+Persistent absence can therefore trigger another query after `open_check_missing_retries` eligible checks.
+The existing `max_single_order_queries_per_cycle` cap and query spacing apply to logical status requests;
+an adapter can make several HTTP requests to produce one report.
+
+Some adapters time-filter bulk open-order reports. For example, Bybit filters by the venue's last-update
+time. After a local timeout restore, a still-open order can remain absent from bulk reports while targeted
+queries repeatedly find it open. Each positive report clears the missing-order counter, but this can repeat
+until the cached last update falls outside the lookback window.
 
 #### Recent order protection
 
@@ -957,15 +1029,15 @@ instead of treating missing reports as flat.
 
 ### Retry coordination
 
-The in-flight loop increments its own per-order retry count against `inflight_check_retries` and mirrors that
-value into missing-order tracking. The open-order loop increments the missing-order count against
-`open_check_missing_retries`. Each loop applies its own limit. Neither setting automatically overrides the
-other.
+The in-flight loop counts per-order retries against `inflight_check_retries` and mirrors that count into
+missing-order tracking. The open-order loop uses `open_check_missing_retries`. In open-only mode, missing-order
+queries skip in-flight orders and registered in-flight checks, so they neither consume nor reset the in-flight
+budget. Timeout exhaustion clears the tracking before later checks query a restored order.
 
-When the open-order loop exhausts retries, the engine issues one targeted `GenerateOrderStatusReport` probe.
-It does this before applying a terminal state or leaving an ambiguous pending cancel/update unresolved. If the
-venue returns the order, reconciliation proceeds and missing-order tracking clears. If a pending state stays
-unresolved, the engine also resets the in-flight count before checking again after the configured threshold.
+Full-history checks can query missing in-flight orders. Each loop applies its own limit; neither setting
+automatically overrides the other. A returned targeted report reconciles normally and clears missing-order
+tracking. If missing-order resolution leaves a pending cancel or update unresolved, it resets the in-flight
+count before checking again after the configured threshold.
 
 When `RetainUnresolved` or the registered client requires retention, a tracked submission that has not been
 acknowledged keeps its original in-flight budget instead of resetting it. Repeated missing-order checks cannot
@@ -1014,17 +1086,19 @@ checks, open-order polls, own-books audits), fill adjustment, and bounded histor
 
 ### Runtime scenarios
 
-| Scenario                            | Description                                               | System behavior                                 |
-| ----------------------------------- | --------------------------------------------------------- | ----------------------------------------------- |
-| **In-flight submit timeout**        | `SUBMITTED` stays unconfirmed beyond retry exhaustion.    | Resolves to `REJECTED` with `INFLIGHT_TIMEOUT`. |
-| **In-flight cancel/update timeout** | `PENDING_CANCEL` or `PENDING_UPDATE` exceeds the retries. | Resolves to `CANCELED` through reconciliation.  |
-| **Open orders check discrepancy**   | Periodic poll detects a venue state change.               | Confirms status and applies transitions.        |
-| **Position check discrepancy**      | Periodic poll detects a position mismatch.                | Generates reconciliation events when eligible.  |
-| **Commission construction failure** | A required fill commission cannot be represented.         | Defers the affected work to a later cycle.      |
-| **Own books audit mismatch**        | Own order books diverge from venue public books.          | Audits and logs inconsistencies.                |
+| Scenario                            | Description                                               | System behavior                                   |
+| ----------------------------------- | --------------------------------------------------------- | ------------------------------------------------- |
+| **In-flight submit timeout**        | `SUBMITTED` stays unconfirmed beyond retry exhaustion.    | `ResolveLocally` rejects with `INFLIGHT_TIMEOUT`. |
+| **In-flight cancel/update timeout** | `PENDING_CANCEL` or `PENDING_UPDATE` exceeds the retries. | `ResolveLocally` cancels with `INFLIGHT_TIMEOUT`. |
+| **Open orders check discrepancy**   | Periodic poll detects a venue state change.               | Confirms status and applies transitions.          |
+| **Position check discrepancy**      | Periodic poll detects a position mismatch.                | Generates reconciliation events when eligible.    |
+| **Commission construction failure** | A required fill commission cannot be represented.         | Defers the affected work to a later cycle.        |
+| **Own books audit mismatch**        | Own order books diverge from venue public books.          | Audits and logs inconsistencies.                  |
 
 The in-flight timeout rows do not apply to an unacknowledged order when the policy or its client requires
-submission retention. That order stays unresolved. See [In-flight checks](#in-flight-checks).
+submission retention. That order stays unresolved. Under `RetainUnresolved`, a cancel or update timeout on
+an accepted order rejects the pending command and keeps the order open. See
+[In-flight checks](#in-flight-checks).
 
 ### Fill adjustment scenarios
 
@@ -1033,9 +1107,9 @@ These scenarios apply whether or not the mass status declares a `lookback_start`
 | Scenario                                  | Description                                             | System behavior                                                                                                                                                                                |
 | ----------------------------------------- | ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Complete lifecycle**                    | All fills from opening to current state are captured.   | No adjustment.                                                                                                                                                                                 |
-| **Incomplete single lifecycle**           | Reports miss opening fills, with no zero-crossings.     | Adds a synthetic opening fill with calculated price.                                                                                                                                           |
+| **Incomplete single lifecycle**           | Reports miss opening fills, with no zero-crossings.     | May add a synthetic opening fill under the [fill adjustment rules](#fill-adjustment).                                                                                                          |
 | **Multiple lifecycles, current matches**  | Zero-crossings separate earlier and current lifecycles. | Filters out old lifecycles and keeps the current one. An order whose fills span the crossing keeps its earlier fills, projected onto order state only, so its filled quantity is not inferred. |
-| **Multiple lifecycles, current mismatch** | The current lifecycle differs from the venue position.  | Generates a synthetic position fill and preserves reported orders for replay deduplication, projecting their earlier fills onto order state only.                                              |
+| **Multiple lifecycles, current mismatch** | The current lifecycle differs from the venue position.  | May replace the lifecycle with a synthetic fill. On replacement, keeps orders for replay deduplication and their earlier fills as order-only. See [fill adjustment](#fill-adjustment).         |
 | **Flat position**                         | The venue reports flat regardless of fill history.      | Makes no adjustment.                                                                                                                                                                           |
 | **No fills**                              | The report set contains no fills.                       | Returns the empty fill set.                                                                                                                                                                    |
 

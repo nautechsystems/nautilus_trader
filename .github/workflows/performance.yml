@@ -169,7 +169,6 @@ jobs:
             codspeed.io:443
             gql.codspeed.io:443
             api.codspeed.io:443
-            *.s3.eu-west-1.amazonaws.com:443
 
       - name: Checkout repository
         # https://github.com/actions/checkout
@@ -209,7 +208,7 @@ jobs:
 
       - name: Run CodSpeed benchmarks
         # https://github.com/CodSpeedHQ/action
-        uses: CodSpeedHQ/action@821a40cd6c80e3cfe387caf55668287addd808da # v5.5.0
+        uses: CodSpeedHQ/action@af75f77f17a054769abefaa42fe8dc2975469b5f # v5.6.3
         env:
           CURL_HOME: ${{ steps.codspeed-downloads.outputs.curl-home }}
         with:

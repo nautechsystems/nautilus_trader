@@ -18,6 +18,9 @@ Test backtest node behavior.
 
 from __future__ import annotations
 
+import subprocess
+import sys
+import textwrap
 from decimal import Decimal
 from pathlib import Path
 
@@ -93,6 +96,65 @@ def test_node_construction() -> None:
     config = BacktestRunConfig(venues=[venue], data=[data])
     node = BacktestNode([config])
     assert node is not None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Exercises forked workers on Linux")
+def test_node_reports_inherited_logging_thread() -> None:
+    """
+    Test that the default run config reports inherited logger errors.
+    """
+    script = textwrap.dedent(
+        """
+        import multiprocessing
+
+        from nautilus_trader.backtest import BacktestEngine
+        from nautilus_trader.backtest import BacktestEngineConfig
+        from nautilus_trader.backtest import BacktestNode
+        from nautilus_trader.backtest import BacktestRunConfig
+        from nautilus_trader.backtest import BacktestVenueConfig
+        from nautilus_trader.common import LogLevel
+        from nautilus_trader.common import LoggerConfig
+
+
+        def run_node():
+            venue = BacktestVenueConfig(
+                name="SIM",
+                oms_type="NETTING",
+                account_type="CASH",
+                starting_balances=["1_000 USD"],
+            )
+            node = BacktestNode([BacktestRunConfig(venues=[venue], data=[])])
+            try:
+                node.run()
+            except RuntimeError as e:
+                return str(e)
+            raise AssertionError("Expected an error for the inherited logging thread")
+
+
+        config = BacktestEngineConfig(logging=LoggerConfig(stdout_level=LogLevel.OFF))
+        engine = BacktestEngine(config)
+        engine.dispose()
+        del engine
+
+        with multiprocessing.get_context("fork").Pool(1) as pool:
+            error = pool.apply_async(run_node).get(timeout=5)
+            assert error == (
+                "Logging was initialized in another process. "
+                "Use the 'spawn' multiprocessing start method"
+            ), error
+        """,
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        check=False,
+        text=True,
+        encoding="utf-8",
+        timeout=10,
+    )
+
+    assert result.returncode == 0, result.stderr
 
 
 def test_node_installs_configured_margin_model() -> None:
@@ -184,7 +246,7 @@ def test_node_applies_configured_latency_model(tmp_path: Path) -> None:
     catalog = ParquetDataCatalog(str(catalog_path))
     quotes = _whipsaw_quotes(instrument, count=10)
     catalog.write_instruments([instrument])
-    catalog.write_quote_ticks(quotes)
+    catalog.write_quotes(quotes)
 
     venue = BacktestVenueConfig(
         name="BINANCE",
@@ -600,7 +662,7 @@ def test_engine_streaming_promotes_into_separate_catalog(tmp_path: Path) -> None
 
     try:
         engine.run()
-        promoted = ParquetDataCatalog(str(catalog_path)).query_quote_ticks()
+        promoted = ParquetDataCatalog(str(catalog_path)).query_quotes()
 
         assert promoted == quotes
         assert (writer_path / "backtest" / str(instance_id) / "quotes").is_dir()
@@ -684,7 +746,7 @@ def test_node_run_fails_when_fill_cost_exceeds_cash_balance(
     instrument = TestInstrumentProvider.aapl_equity()
     catalog = ParquetDataCatalog(str(tmp_path))
     catalog.write_instruments([instrument])
-    catalog.write_quote_ticks(
+    catalog.write_quotes(
         [
             TestDataProviderPyo3.quote_tick(
                 instrument_id=instrument.id,
@@ -958,7 +1020,7 @@ def test_node_post_run_inspection_retains_exact_engine_state(tmp_path: Path) -> 
     catalog = ParquetDataCatalog(str(catalog_path))
     quotes = _whipsaw_quotes(instrument, count=30)
     catalog.write_instruments([instrument])
-    catalog.write_quote_ticks(quotes)
+    catalog.write_quotes(quotes)
     node, config = _build_ema_cross_node(
         str(catalog_path),
         instrument,
@@ -1021,7 +1083,7 @@ def test_result_tearsheet_rejects_default_disposed_node_state(
     catalog_path.mkdir()
     catalog = ParquetDataCatalog(str(catalog_path))
     catalog.write_instruments([instrument])
-    catalog.write_quote_ticks(_whipsaw_quotes(instrument, count=30))
+    catalog.write_quotes(_whipsaw_quotes(instrument, count=30))
     node, config = _build_ema_cross_node(str(catalog_path), instrument, chunk_size=7)
 
     try:
@@ -1053,7 +1115,7 @@ def test_node_streaming_matches_oneshot_from_local_catalog(tmp_path: Path) -> No
     catalog = ParquetDataCatalog(str(catalog_path))
     quotes = _whipsaw_quotes(instrument, count=30)
     catalog.write_instruments([instrument])
-    catalog.write_quote_ticks(quotes)
+    catalog.write_quotes(quotes)
 
     oneshot = _run_ema_cross_node(str(catalog_path), instrument, chunk_size=None)
     streaming = _run_ema_cross_node(str(catalog_path), instrument, chunk_size=7)
@@ -1089,7 +1151,7 @@ def _build_component_node(
     catalog = ParquetDataCatalog(str(catalog_path))
     quotes = _whipsaw_quotes(instrument, count=quote_count)
     catalog.write_instruments([instrument])
-    catalog.write_quote_ticks(quotes)
+    catalog.write_quotes(quotes)
 
     venue = BacktestVenueConfig(
         name="BINANCE",

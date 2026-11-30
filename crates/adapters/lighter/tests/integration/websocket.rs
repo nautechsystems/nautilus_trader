@@ -233,8 +233,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
                         let channel = value
                             .get("channel")
                             .and_then(Value::as_str)
-                            .map(|s| s.replace('/', ":"))
-                            .unwrap_or_default();
+                            .map_or_default(|s| s.replace('/', ":"));
 
                         let mode = if channel.starts_with("order_book:") {
                             state.book_ack_mode.load(Ordering::SeqCst)
@@ -291,10 +290,10 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
                         let channel = value
                             .get("channel")
                             .and_then(Value::as_str)
-                            .map(|s| s.replace('/', ":"))
-                            .unwrap_or_default();
+                            .map_or_default(|s| s.replace('/', ":"));
 
                         let ack = json!({"type":"unsubscribed", "channel": channel});
+
                         if sink
                             .send(Message::Text(ack.to_string().into()))
                             .await
@@ -484,7 +483,7 @@ fn book_snapshot_frame_for_market(market_index: i64) -> Value {
 fn book_update_frame_for_market(market_index: i64) -> Value {
     let mut frame = json!({
         "channel": "order_book:0",
-        "last_updated_at": 1778138389656150_u64,
+        "last_updated_at": 1_778_138_389_656_150_u64,
         "offset": 2165,
         "order_book": {
             "code": 0,
@@ -497,11 +496,11 @@ fn book_update_frame_for_market(market_index: i64) -> Value {
                 {"price": "1999.00", "size": "0.0100"}
             ],
             "offset": 2165,
-            "nonce": 904846,
-            "last_updated_at": 1778138389656150_u64,
-            "begin_nonce": 904845
+            "nonce": 904_846,
+            "last_updated_at": 1_778_138_389_656_150_u64,
+            "begin_nonce": 904_845
         },
-        "timestamp": 1778138583602_u64,
+        "timestamp": 1_778_138_583_602_u64,
         "type": "update/order_book"
     });
     frame["channel"] = json!(format!("order_book:{market_index}"));
@@ -513,7 +512,7 @@ fn book_update_frame_with_cached_changes() -> Value {
 }
 
 fn assert_depth_matches_cached_changes(depth: &OrderBookDepth) {
-    assert_eq!(depth.sequence, 904846);
+    assert_eq!(depth.sequence, 904_846);
     assert_eq!(depth.bids[0].price, Price::from("2000.00"));
     assert_eq!(depth.bids[0].size, Quantity::from("0.0500"));
     assert_eq!(depth.bids[1].price, Price::from("1999.00"));
@@ -1404,7 +1403,7 @@ async fn test_order_book_depth_nonce_gap_drops_update_and_resubscribes() {
         panic!("expected snapshot Depth, was {snapshot_event:?}");
     };
     assert_eq!(depth.instrument_id, id);
-    assert_eq!(depth.sequence, 904845);
+    assert_eq!(depth.sequence, 904_845);
 
     state
         .enqueue_push(load_json("ws_order_book_update.json"))
@@ -1429,7 +1428,7 @@ async fn test_order_book_depth_nonce_gap_drops_update_and_resubscribes() {
     };
 
     assert_eq!(depth.instrument_id, id);
-    assert_eq!(depth.sequence, 904845);
+    assert_eq!(depth.sequence, 904_845);
 
     let order_book_subs = state
         .subscribes()
@@ -2163,13 +2162,19 @@ async fn test_subscribe_account_includes_auth_field() {
     harness.client.disconnect().await.expect("disconnect");
 }
 
+#[rstest]
+#[case::snapshot("subscribed/height")]
+#[case::update("update/height")]
 #[tokio::test]
-async fn test_height_subscription_routes_through_raw() {
+async fn test_height_subscription_routes_original_frame_through_raw(#[case] frame_type: &str) {
     let state = Arc::new(TestServerState::default());
     let addr = start_ws_server(state.clone()).await;
     let mut harness = ClientHarness::build(addr).await;
+    let mut frame = load_json("ws_height_update.json");
+    frame["type"] = json!(frame_type);
+    frame["unmodeled_sentinel"] = json!({"kept": [1, "two"]});
 
-    state.enqueue_push(load_json("ws_height_update.json")).await;
+    state.enqueue_push(frame.clone()).await;
     harness
         .client
         .subscribe_height()
@@ -2182,11 +2187,8 @@ async fn test_height_subscription_routes_through_raw() {
     let NautilusWsMessage::Raw(value) = event else {
         panic!("expected Raw, was {event:?}");
     };
-    // Pin the payload contents so a regression that ships the wrong frame
-    // through the Raw arm or corrupts fields gets caught.
-    assert_eq!(value["type"].as_str(), Some("update/height"));
-    assert_eq!(value["channel"].as_str(), Some("height"));
-    assert_eq!(value["height"].as_i64(), Some(227_535_532));
+
+    assert_eq!(value, frame);
 
     harness.client.disconnect().await.expect("disconnect");
 }

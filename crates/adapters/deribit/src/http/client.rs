@@ -34,19 +34,21 @@ use nautilus_core::{
     time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
-    data::{Bar, BarType, TradeTick},
-    enums::{AggregationSource, BarAggregation},
+    data::{Bar, BarType, InstrumentClose, TradeTick},
+    enums::{AggregationSource, BarAggregation, InstrumentCloseType, OptionKind},
     events::AccountState,
     identifiers::{AccountId, InstrumentId, Symbol, VenueOrderId},
-    instruments::{Instrument, InstrumentAny},
+    instruments::{CryptoOption, Instrument, InstrumentAny},
     orderbook::OrderBook,
-    reports::{FillReport, OrderStatusReport, PositionStatusReport},
+    reports::{FillReport, OrderStatusReport, PositionStatusReport, mass_status::OptionDelivery},
+    types::Price,
 };
 use nautilus_network::{
     http::{HttpClient, HttpRedirectPolicy, Method, create_standard_nautilus_headers},
     ratelimiter::quota::Quota,
     retry::{RetryConfig, RetryError, RetryManager},
 };
+use rust_decimal::Decimal;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 use strum::IntoEnumIterator;
@@ -57,9 +59,10 @@ use super::{
     error::DeribitHttpError,
     models::{
         DeribitAccountSummariesResponse, DeribitBookSummaryRaw, DeribitCombo, DeribitCurrency,
-        DeribitExpirationsResponse, DeribitInstrument, DeribitJsonRpcRequest,
-        DeribitJsonRpcResponse, DeribitPosition, DeribitProductType, DeribitTicker,
-        DeribitUserTradesResponse,
+        DeribitDeliveryInstrument, DeribitDeliveryPrices, DeribitExpirationsResponse,
+        DeribitInstrument, DeribitJsonRpcRequest, DeribitJsonRpcResponse, DeribitOptionType,
+        DeribitPosition, DeribitProductType, DeribitTicker, DeribitTransaction,
+        DeribitTransactionLog, DeribitUserTradesResponse,
     },
     query::{
         DeribitExpirationKind, GetAccountSummariesParams, GetBookSummaryByCurrencyParams,
@@ -80,7 +83,8 @@ use crate::{
         consts::{
             DERIBIT_ACCOUNT_RATE_KEY, DERIBIT_API_PATH, DERIBIT_GLOBAL_RATE_KEY,
             DERIBIT_HTTP_ACCOUNT_QUOTA, DERIBIT_HTTP_ORDER_QUOTA, DERIBIT_HTTP_REST_QUOTA,
-            DERIBIT_ORDER_RATE_KEY, DERIBIT_VENUE, JSONRPC_VERSION,
+            DERIBIT_HTTP_TRANSACTION_LOG_QUOTA, DERIBIT_ORDER_RATE_KEY, DERIBIT_VENUE,
+            JSONRPC_VERSION,
         },
         credential::{Credential, credential_env_vars},
         enums::DeribitEnvironment,
@@ -110,6 +114,8 @@ use crate::{
 pub const DERIBIT_HISTORICAL_TRADES_MAX_COUNT: u32 = 1000;
 
 const ORDER_HISTORY_PAGE_SIZE: u32 = 100;
+const INSTRUMENT_METHOD: &str = "public/get_instrument";
+const TRANSACTION_LOG_METHOD: &str = "private/get_transaction_log";
 
 /// Low-level Deribit HTTP client for raw API operations.
 ///
@@ -202,6 +208,10 @@ impl DeribitRawHttpClient {
             (
                 DERIBIT_ACCOUNT_RATE_KEY.to_string(),
                 *DERIBIT_HTTP_ACCOUNT_QUOTA,
+            ),
+            (
+                format!("deribit:{TRANSACTION_LOG_METHOD}"),
+                *DERIBIT_HTTP_TRANSACTION_LOG_QUOTA,
             ),
         ]
     }
@@ -551,8 +561,7 @@ impl DeribitRawHttpClient {
         &self,
         params: GetInstrumentParams,
     ) -> Result<DeribitJsonRpcResponse<DeribitInstrument>, DeribitHttpError> {
-        self.send_request("public/get_instrument", params, false)
-            .await
+        self.send_request(INSTRUMENT_METHOD, params, false).await
     }
 
     /// Gets combo definitions for a currency.
@@ -958,13 +967,12 @@ impl DeribitHttpClient {
             GetInstrumentsParams::new(currency)
         };
 
-        // Call raw client
+        let ts_init = self.generate_ts_init();
         let full_response = self.inner.get_instruments(params).await?;
         let result = full_response
             .result
             .ok_or_else(|| anyhow::anyhow!("No result in response"))?;
         let ts_event = extract_server_timestamp(full_response.us_out)?;
-        let ts_init = self.generate_ts_init();
         let combo_by_id = self.combo_map_for_instruments(currency, &result).await;
 
         // Parse each instrument
@@ -1029,13 +1037,12 @@ impl DeribitHttpClient {
             instrument_name: instrument_id.symbol.to_string(),
         };
 
+        let ts_init = self.generate_ts_init();
         let full_response = self.inner.get_instrument(params).await?;
         let response = full_response
             .result
             .ok_or_else(|| anyhow::anyhow!("No result in response"))?;
         let ts_event = extract_server_timestamp(full_response.us_out)?;
-        let ts_init = self.generate_ts_init();
-
         match parse_deribit_instrument_any(&response, ts_init, ts_event)? {
             Some(mut instrument) => {
                 if Self::is_combo_kind(response.kind) {
@@ -1058,6 +1065,176 @@ impl DeribitHttpClient {
                 response.kind
             ),
         }
+    }
+
+    pub(crate) async fn request_option_delivery(
+        &self,
+        option: &CryptoOption,
+    ) -> anyhow::Result<Option<OptionDelivery>> {
+        let Some(close) = self.request_option_close(option).await? else {
+            return Ok(None);
+        };
+
+        let mut delivery_qty = None;
+        let mut continuations = AHashSet::new();
+        let mut continuation = None;
+        let start_ms = close.ts_event.as_millis();
+        let end = self.generate_ts_init();
+
+        loop {
+            let mut params = json!({
+                "currency": option.settlement_currency.code.as_str(),
+                "start_timestamp": start_ms,
+                "end_timestamp": end.as_millis(),
+                "count": 1000,
+            });
+
+            if let Some(continuation) = continuation {
+                params["continuation"] = json!(continuation);
+            }
+
+            let response: DeribitJsonRpcResponse<DeribitTransactionLog> = self
+                .inner
+                .send_request(TRANSACTION_LOG_METHOD, params, true)
+                .await?;
+            let page = response
+                .result
+                .context("missing account transaction log result")?;
+
+            for row in page.logs {
+                if row.instrument_name != Some(option.raw_symbol.inner())
+                    || row.timestamp < start_ms
+                {
+                    continue;
+                }
+
+                match row.kind.as_str() {
+                    "expiry" | "exercise" | "assignment" | "delivery" => {
+                        let signed_qty = signed_delivery_qty(&row)?;
+                        anyhow::ensure!(
+                            delivery_qty.replace(signed_qty).is_none(),
+                            "multiple account delivery records for the option",
+                        );
+                    }
+                    "position move"
+                    | "ADL transfer"
+                    | "LSP transfer"
+                    | "liquidation transfer"
+                    | "correction" => {
+                        anyhow::bail!("unreconciled option transaction: {}", row.kind)
+                    }
+                    _ => {}
+                }
+            }
+
+            let Some(next) = page.continuation else {
+                break;
+            };
+
+            anyhow::ensure!(
+                continuations.insert(next),
+                "repeated transaction log continuation"
+            );
+            continuation = Some(next);
+        }
+
+        Ok(delivery_qty.map(|signed_qty| OptionDelivery { close, signed_qty }))
+    }
+
+    async fn request_option_close(
+        &self,
+        option: &CryptoOption,
+    ) -> anyhow::Result<Option<InstrumentClose>> {
+        let expiration = option.expiration_ns;
+        if expiration > self.generate_ts_init() {
+            return Ok(None);
+        }
+
+        let params = GetInstrumentParams {
+            instrument_name: option.raw_symbol.to_string(),
+        };
+
+        let response: DeribitJsonRpcResponse<DeribitDeliveryInstrument> = self
+            .inner
+            .send_request(INSTRUMENT_METHOD, params, false)
+            .await?;
+        let definition = response.result.context("missing option definition")?;
+
+        if !matches!(
+            definition.state.as_deref(),
+            Some("delivered" | "archivized")
+        ) {
+            return Ok(None);
+        }
+
+        let expiry_ms = i64::try_from(expiration.as_millis())?;
+
+        let option_type = match option.option_kind {
+            OptionKind::Call => DeribitOptionType::Call,
+            OptionKind::Put => DeribitOptionType::Put,
+        };
+
+        let instrument_type = if option.is_inverse {
+            "reversed"
+        } else {
+            "linear"
+        };
+
+        anyhow::ensure!(
+            definition.instrument_name == option.raw_symbol.inner()
+                && definition.kind == DeribitProductType::Option
+                && definition.expiration_timestamp == Some(expiry_ms)
+                && definition.option_type == Some(option_type)
+                && definition.instrument_type.as_deref() == Some(instrument_type)
+                && definition.strike == Some(option.strike_price.as_decimal())
+                && definition
+                    .settlement_currency
+                    .unwrap_or(definition.base_currency)
+                    == option.settlement_currency.code
+                && option.cost_currency() == option.settlement_currency,
+            "delivery definition differs from cached option",
+        );
+
+        let index_name = definition
+            .price_index
+            .context("missing option delivery index")?;
+        let expiry_date = Timestamp::from_millisecond(expiry_ms)?
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .date()
+            .to_string();
+        let params = json!({
+            "index_name": index_name,
+            "start_timestamp": expiry_ms,
+            "end_timestamp": expiry_ms,
+            "count": 2,
+        });
+        let response: DeribitJsonRpcResponse<DeribitDeliveryPrices> = self
+            .inner
+            .send_request("public/get_delivery_prices", params, false)
+            .await?;
+        let result = response
+            .result
+            .context("missing option delivery price result")?;
+
+        let [delivery] = result.data.as_slice() else {
+            return Ok(None);
+        };
+
+        if delivery.date != expiry_date {
+            return Ok(None);
+        }
+
+        let close_price = option_payout(option, delivery.delivery_price)?;
+
+        let close = InstrumentClose::new(
+            option.id(),
+            close_price,
+            InstrumentCloseType::ContractExpired,
+            expiration,
+            self.generate_ts_init(),
+        );
+
+        Ok(Some(close))
     }
 
     async fn combo_map_for_instruments(
@@ -1121,10 +1298,7 @@ impl DeribitHttpClient {
             _ => return,
         };
 
-        let mut merged = info
-            .as_ref()
-            .map(|info| IndexMap::clone(info))
-            .unwrap_or_default();
+        let mut merged = info.as_ref().map_or_default(|info| IndexMap::clone(info));
 
         let legs = combo
             .legs
@@ -2330,8 +2504,48 @@ impl TradePaginator {
     }
 }
 
+fn signed_delivery_qty(row: &DeribitTransaction) -> anyhow::Result<Decimal> {
+    let amount = row.amount.context("missing delivered option amount")?.abs();
+    anyhow::ensure!(
+        amount > Decimal::ZERO,
+        "nonpositive delivered option amount"
+    );
+
+    match row.side.as_deref() {
+        Some("close sell" | "long") => Ok(amount),
+        Some("close buy" | "short") => Ok(-amount),
+        _ => anyhow::bail!("unknown delivered option side: {:?}", row.side),
+    }
+}
+
+fn option_payout(option: &CryptoOption, delivery_price: Decimal) -> anyhow::Result<Price> {
+    anyhow::ensure!(
+        delivery_price > Decimal::ZERO,
+        "option delivery price must be positive",
+    );
+
+    let strike = option.strike_price.as_decimal();
+    let intrinsic = match option.option_kind {
+        OptionKind::Call => delivery_price.checked_sub(strike),
+        OptionKind::Put => strike.checked_sub(delivery_price),
+    }
+    .context("cannot calculate option intrinsic value")?
+    .max(Decimal::ZERO);
+
+    let payout = if option.is_inverse {
+        intrinsic
+            .checked_div(delivery_price)
+            .context("cannot convert inverse option payout to settlement currency")?
+    } else {
+        intrinsic
+    };
+
+    Ok(Price::from_decimal(payout)?)
+}
+
 #[cfg(test)]
 mod tests {
+    use nautilus_model::instruments::stubs::crypto_option_btc_deribit;
     use nautilus_testkit::http::assert_http_redirect_rejected;
     use rstest::rstest;
 
@@ -2340,6 +2554,130 @@ mod tests {
         consts::{DERIBIT_ACCOUNT_RATE_KEY, DERIBIT_GLOBAL_RATE_KEY, DERIBIT_ORDER_RATE_KEY},
         testing::routed_spot_instrument,
     };
+
+    #[rstest]
+    #[case::inverse_put(true, OptionKind::Put, "12500", "0.28")]
+    #[case::inverse_call(true, OptionKind::Call, "20000", "0.20")]
+    #[case::inverse_worthless(true, OptionKind::Call, "12500", "0")]
+    #[case::linear_put(false, OptionKind::Put, "12500.25", "3499.75")]
+    #[case::linear_call(false, OptionKind::Call, "20000.25", "4000.25")]
+    #[case::linear_worthless(false, OptionKind::Put, "20000", "0")]
+    fn option_delivery_payout(
+        mut crypto_option_btc_deribit: CryptoOption,
+        #[case] is_inverse: bool,
+        #[case] kind: OptionKind,
+        #[case] delivery_price: Decimal,
+        #[case] expected: Decimal,
+    ) {
+        crypto_option_btc_deribit.is_inverse = is_inverse;
+        crypto_option_btc_deribit.option_kind = kind;
+
+        let payout = option_payout(&crypto_option_btc_deribit, delivery_price).unwrap();
+
+        assert_eq!(payout.as_decimal(), expected);
+    }
+
+    #[rstest]
+    #[case::confirmed("archivized", "2024-12-27", true, true)]
+    #[case::not_delivered("settlement", "2024-12-27", true, false)]
+    #[case::wrong_date("delivered", "2024-12-26", true, false)]
+    #[case::no_account_evidence("delivered", "2024-12-27", false, false)]
+    #[tokio::test]
+    async fn option_delivery_requires_instrument_price_and_account_evidence(
+        #[case] state: &'static str,
+        #[case] date: &'static str,
+        #[case] account_evidence: bool,
+        #[case] delivered: bool,
+    ) {
+        let fixture = include_str!("../../test_data/http_get_instrument_option.json");
+        let mut definition: serde_json::Value = serde_json::from_str(fixture).unwrap();
+        let definition = definition["result"].as_object_mut().unwrap();
+        definition.insert("state".to_string(), json!(state));
+        let definition = serde_json::Value::Object(definition.clone());
+        let symbol = "BTC-27DEC24-100000-C";
+        let expiry_ms = 1_735_300_800_000_u64;
+        let expiry = UnixNanos::from_millis(expiry_ms);
+        let wire = serde_json::to_string(&definition).unwrap();
+        let model: DeribitInstrument = serde_json::from_str(&wire).unwrap();
+
+        let Some(InstrumentAny::CryptoOption(option)) =
+            parse_deribit_instrument_any(&model, expiry, expiry).unwrap()
+        else {
+            panic!("expected a crypto option");
+        };
+
+        let route =
+            axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+                let definition = definition.clone();
+
+                async move {
+                    let result = match request["method"].as_str().unwrap() {
+                        "public/get_instrument" => {
+                            assert_eq!(request["params"]["instrument_name"], symbol);
+                            definition
+                        }
+                        "public/get_delivery_prices" => {
+                            assert_eq!(request["params"]["index_name"], "btc_usd");
+                            assert_eq!(request["params"]["start_timestamp"], expiry_ms);
+                            assert_eq!(request["params"]["end_timestamp"], expiry_ms);
+                            json!({"data": [{"date": date, "delivery_price": 125_000.01}]})
+                        }
+                        "private/get_transaction_log" => {
+                            assert_eq!(request["params"]["currency"], "BTC");
+                            assert_eq!(request["params"]["start_timestamp"], expiry_ms);
+                            let mut logs = Vec::new();
+                            if account_evidence {
+                                logs.push(json!({
+                                    "instrument_name": symbol,
+                                    "type": "exercise",
+                                    "side": "close sell",
+                                    "amount": 0.2,
+                                    "timestamp": expiry_ms,
+                                }));
+                            }
+
+                            json!({"logs": logs, "continuation": null})
+                        }
+                        method => panic!("unexpected method {method}"),
+                    };
+
+                    axum::Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+                }
+            });
+
+        let app = axum::Router::new().route("/api/v2", route);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = DeribitHttpClient::new_with_env(
+            Some("test-key".to_string()),
+            Some("test-secret".to_string()),
+            Some(format!("http://{addr}/api/v2")),
+            DeribitEnvironment::Testnet,
+            1,
+            0,
+            1,
+            1,
+            None,
+        )
+        .unwrap();
+        let delivery = client.request_option_delivery(&option).await.unwrap();
+        if delivered {
+            let delivery = delivery.unwrap();
+            let expected: Decimal = "0.20000006399999488".parse().unwrap();
+            assert_eq!(
+                delivery.close.close_price,
+                Price::from_decimal(expected).unwrap()
+            );
+            assert_eq!(delivery.close.ts_event, expiry);
+            assert_eq!(delivery.close.instrument_id, option.id());
+            assert_eq!(delivery.signed_qty, "0.2".parse::<Decimal>().unwrap());
+        } else {
+            assert!(delivery.is_none());
+        }
+
+        server.abort();
+    }
 
     #[tokio::test]
     async fn routed_spot_rejects_trade_and_bar_history_before_http() {

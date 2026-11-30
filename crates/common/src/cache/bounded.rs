@@ -25,7 +25,7 @@ use super::config::check_cache_data_capacity;
 ///
 /// Uses a `VecDeque` internally with runtime-configured capacity.
 /// When capacity is exceeded on `push_front`, the oldest entry (back) is automatically evicted.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct BoundedVecDeque<T> {
     inner: VecDeque<T>,
     capacity: usize,
@@ -308,7 +308,7 @@ mod tests {
     proptest! {
         #[rstest]
         fn prop_len_never_exceeds_capacity(
-            capacity in 1usize..64,
+            capacity in 1_usize..64,
             items in proptest::collection::vec(any::<u16>(), 0..256),
         ) {
             let mut deque = BoundedVecDeque::new(capacity);
@@ -321,7 +321,7 @@ mod tests {
 
         #[rstest]
         fn prop_retains_latest_items_in_newest_first_order(
-            capacity in 1usize..64,
+            capacity in 1_usize..64,
             items in proptest::collection::vec(any::<u16>(), 0..256),
         ) {
             let mut deque = BoundedVecDeque::new(capacity);

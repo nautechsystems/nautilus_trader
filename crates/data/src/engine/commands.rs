@@ -22,7 +22,7 @@ use nautilus_model::identifiers::{InstrumentId, OptionSeriesId};
 ///
 /// Components that lack direct `DataClientAdapter` access (handlers, timers)
 /// push commands here; the `DataEngine` drains on each data tick.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) enum DeferredCommand {
     Subscribe(SubscribeCommand),
     Unsubscribe(UnsubscribeCommand),

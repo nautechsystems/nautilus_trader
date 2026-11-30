@@ -34,7 +34,7 @@ use serde::{
 };
 
 /// Configuration for `SandboxExecutionClient` instances.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",

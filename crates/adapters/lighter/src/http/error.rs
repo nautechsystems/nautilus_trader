@@ -24,7 +24,7 @@ use thiserror::Error;
 pub type LighterHttpResult<T> = Result<T, LighterHttpError>;
 
 /// Errors emitted by the Lighter HTTP client.
-#[derive(Debug, Clone, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum LighterHttpError {
     /// Network-level failure (transport, DNS, TLS).
     #[error("network error: {0}")]

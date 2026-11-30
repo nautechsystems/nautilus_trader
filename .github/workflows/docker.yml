@@ -29,10 +29,10 @@ jobs:
         include:
           - platform: linux/amd64
             runner: [self-hosted, Linux, X64, self-hosted-linux-x86]
+            cache-scope: nautilus_trader-linux-amd64
           - platform: linux/arm64
-            runner: depot-ubuntu-22.04-arm-8
-    env:
-      BUILD_MODE: release
+            runner: ${{ github.ref_name == 'nightly' && 'ubuntu-22.04-arm' || 'depot-ubuntu-22.04-arm-8' }}
+            build-args: ${{ github.ref_name == 'nightly' && 'CARGO_PROFILE_RELEASE_LTO=thin' || '' }}
     steps:
       # https://github.com/step-security/harden-runner
       - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
@@ -92,7 +92,7 @@ jobs:
 
       - name: Login to GHCR
         # https://github.com/docker/login-action
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
@@ -102,11 +102,6 @@ jobs:
         id: branch-name
         run: |
           echo "current_branch=${GITHUB_REF#refs/heads/}" >> "$GITHUB_OUTPUT"
-
-      - name: Generate platform slug
-        id: platform-slug
-        run: |
-          echo "slug=$(echo '${{ matrix.platform }}' | sed 's/\//-/g')" >> "$GITHUB_OUTPUT"
 
       - name: Prepare Docker metadata
         id: meta
@@ -128,8 +123,13 @@ jobs:
           platforms: ${{ matrix.platform }}
           pull: false
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=nautilus_trader-${{ steps.platform-slug.outputs.slug }}
-          cache-to: type=gha,mode=max,ignore-error=true,scope=nautilus_trader-${{ steps.platform-slug.outputs.slug }}
+          build-args: ${{ matrix.build-args }}
+          # ARM64 builds rarely reuse cached layers across runs
+          cache-from: >-
+            ${{ matrix.cache-scope && format('type=gha,scope={0}', matrix.cache-scope) || '' }}
+          cache-to: >-
+            ${{ matrix.cache-scope &&
+            format('type=gha,mode=max,ignore-error=true,scope={0}', matrix.cache-scope) || '' }}
           # yamllint disable-line rule:line-length
           outputs: type=image,name=ghcr.io/${{ github.repository_owner }}/nautilus_trader,push-by-digest=true, name-canonical=true,push=true
 
@@ -191,7 +191,7 @@ jobs:
 
       - name: Login to GHCR
         # https://github.com/docker/login-action
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
@@ -274,8 +274,6 @@ jobs:
             runner: [self-hosted, Linux, X64, self-hosted-linux-x86]
           - platform: linux/arm64
             runner: ubuntu-22.04-arm
-    env:
-      BUILD_MODE: release
     steps:
       # https://github.com/step-security/harden-runner
       - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
@@ -337,7 +335,7 @@ jobs:
 
       - name: Login to GHCR
         # https://github.com/docker/login-action
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
@@ -435,7 +433,7 @@ jobs:
 
       - name: Login to GHCR
         # https://github.com/docker/login-action
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}

@@ -26,7 +26,7 @@ use super::types::SignerId;
 use crate::http::error::{Error, Result};
 
 /// Time-based nonce in Unix milliseconds for Hyperliquid.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TimeNonce(pub i128);
 
 impl TimeNonce {
@@ -60,7 +60,7 @@ impl Display for TimeNonce {
 }
 
 /// Nonce policy configuration for Hyperliquid.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct NoncePolicy {
     pub past_ms: i64,
     pub future_ms: i64,
@@ -271,8 +271,8 @@ mod tests {
 
     #[rstest]
     fn test_time_nonce_creation() {
-        let nonce_ms = TimeNonce::from_millis(1640995200000);
-        assert_eq!(nonce_ms.as_millis(), 1640995200000);
+        let nonce_ms = TimeNonce::from_millis(1_640_995_200_000);
+        assert_eq!(nonce_ms.as_millis(), 1_640_995_200_000);
     }
 
     #[rstest]

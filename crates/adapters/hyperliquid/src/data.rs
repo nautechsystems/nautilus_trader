@@ -28,25 +28,29 @@ use jiff::Timestamp;
 use nautilus_common::{
     cache::InstrumentLookupError,
     clients::{DataClient, execute_bar_subscriptions, execute_instrument_subscriptions},
-    live::{dst::time::Instant, runner::get_data_event_sender, sender::EventSender},
+    live::{
+        dst::time::{Instant, timeout},
+        runner::get_data_event_sender,
+        sender::EventSender,
+    },
     messages::{
         DataEvent,
         data::{
-            BarsResponse, BookResponse, CustomDataResponse, DataResponse, FundingRatesResponse,
-            InstrumentResponse, InstrumentsResponse, RequestBars, RequestBookSnapshot,
-            RequestCustomData, RequestFundingRates, RequestInstrument, RequestInstruments,
-            RequestTrades, SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth,
-            SubscribeCustomData, SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrument,
-            SubscribeInstrumentStatus, SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades,
-            TradesResponse, UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth,
-            UnsubscribeCustomData, UnsubscribeFundingRates, UnsubscribeIndexPrices,
-            UnsubscribeInstrument, UnsubscribeInstrumentStatus, UnsubscribeInstruments,
-            UnsubscribeMarkPrices, UnsubscribeQuotes, UnsubscribeTrades,
+            BarsResponse, BookResponse, CustomDataResponse, DataRequestFailed, DataResponse,
+            FundingRatesResponse, InstrumentResponse, InstrumentsResponse, RequestBars,
+            RequestBookSnapshot, RequestCustomData, RequestFundingRates, RequestInstrument,
+            RequestInstruments, RequestTrades, SubscribeBars, SubscribeBookDeltas,
+            SubscribeBookDepth, SubscribeCustomData, SubscribeFundingRates, SubscribeIndexPrices,
+            SubscribeInstrument, SubscribeInstrumentStatus, SubscribeMarkPrices, SubscribeQuotes,
+            SubscribeTrades, TradesResponse, UnsubscribeBars, UnsubscribeBookDeltas,
+            UnsubscribeBookDepth, UnsubscribeCustomData, UnsubscribeFundingRates,
+            UnsubscribeIndexPrices, UnsubscribeInstrument, UnsubscribeInstrumentStatus,
+            UnsubscribeInstruments, UnsubscribeMarkPrices, UnsubscribeQuotes, UnsubscribeTrades,
         },
     },
 };
 use nautilus_core::{
-    AtomicMap, Params, UnixNanos,
+    AtomicMap, Params, UUID4, UnixNanos,
     datetime::{datetime_to_unix_nanos, unix_nanos_to_iso8601},
     time::{AtomicTime, get_atomic_clock_realtime},
 };
@@ -75,7 +79,7 @@ use crate::{
         parse::{bar_type_to_interval, millis_to_nanos},
         status::InstrumentStatusState,
     },
-    config::HyperliquidDataClientConfig,
+    config::{HyperliquidBookFeed, HyperliquidDataClientConfig},
     data_types::register_hyperliquid_custom_data,
     http::{
         client::HyperliquidHttpClient,
@@ -83,7 +87,10 @@ use crate::{
         parse::parse_recent_trade,
     },
     websocket::{
-        DATA_STREAMS_ENDPOINT, client::HyperliquidWebSocketClient, messages::NautilusWsMessage,
+        DATA_STREAMS_ENDPOINT,
+        book::{BookStreamOptions, BookStreamUse},
+        client::HyperliquidWebSocketClient,
+        messages::NautilusWsMessage,
     },
 };
 
@@ -107,6 +114,8 @@ pub struct HyperliquidDataClient {
     instrument_status: Arc<Mutex<InstrumentStatusState>>,
     stream_health: Arc<Mutex<MarketDataStreamHealthMonitor>>,
     book_sync: BookSyncTracker,
+    compact_book_publications: AHashMap<(InstrumentId, BookStreamUse), CancellationToken>,
+    compact_book_command_tail: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 impl HyperliquidDataClient {
@@ -155,12 +164,13 @@ impl HyperliquidDataClient {
         }
 
         let ws_url = config.base_url_ws.clone();
-        let ws_client = HyperliquidWebSocketClient::new(
+        let ws_client = HyperliquidWebSocketClient::new_with_book_feed(
             ws_url,
             config.environment,
             None,
             config.transport_backend,
             proxy_url,
+            config.book_feed,
         );
         let ws_client = ws_client.with_socket_control(SocketControl::new(
             client_id,
@@ -171,6 +181,8 @@ impl HyperliquidDataClient {
             Duration::from_secs(config.stale_stream_receive_timeout_secs),
             Duration::from_secs(config.stale_stream_warning_cooldown_secs),
         );
+
+        stream_health_monitor.compact_books = config.book_feed == HyperliquidBookFeed::L2;
 
         if config.stale_stream_recovery_enabled {
             if config.stale_stream_recovery_cooldown_secs > 0 {
@@ -209,6 +221,8 @@ impl HyperliquidDataClient {
             instrument_status: Arc::new(Mutex::new(InstrumentStatusState::default())),
             stream_health,
             book_sync: BookSyncTracker::default(),
+            compact_book_publications: AHashMap::new(),
+            compact_book_command_tail: None,
         })
     }
 
@@ -225,6 +239,139 @@ impl HyperliquidDataClient {
         if let Err(e) = self.pending_tasks.spawn(future) {
             log::warn!("Skipping Hyperliquid {description} after shutdown began: {e}");
         }
+    }
+
+    fn spawn_instrument_request(
+        &self,
+        request_id: UUID4,
+        request: impl std::future::Future<Output = anyhow::Result<DataResponse>> + Send + 'static,
+    ) -> anyhow::Result<()> {
+        let tasks = self.pending_tasks.spawner()?;
+        let cancelled = tasks.cancellation_token();
+        let sender = self.data_sender.clone();
+
+        // Bound the whole refresh, including time queued behind another instrument update
+        let deadline = Duration::from_secs(self.config.http_timeout_secs);
+
+        tasks.spawn(async move {
+            let result = tokio::select! {
+                biased;
+                () = cancelled.cancelled() => Err(anyhow::anyhow!("Hyperliquid instrument request cancelled")),
+                result = timeout(deadline, request) => match result {
+                    Ok(result) => result,
+                    Err(_) => Err(anyhow::anyhow!("Hyperliquid instrument request timed out")),
+                },
+            };
+
+            let event = match result {
+                Ok(response) => DataEvent::Response(response),
+                Err(e) => DataEvent::RequestFailed(DataRequestFailed {
+                    request_id,
+                    reason: format!("{e:#}"),
+                    response: None,
+                }),
+            };
+
+            if let Err(e) = sender.send(event) {
+                log::error!("Failed to complete instrument request {request_id}: {e}");
+            }
+        })?;
+
+        Ok(())
+    }
+
+    // Preserve the data client's command order without holding up the next command for a snapshot
+    fn chain_compact_book_command<F>(
+        &mut self,
+        command: F,
+    ) -> impl std::future::Future<Output = F::Output> + Send + 'static
+    where
+        F: std::future::Future + Send + 'static,
+    {
+        let (done, next) = tokio::sync::oneshot::channel();
+        let previous = self.compact_book_command_tail.replace(next);
+        async move {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+
+            let result = command.await;
+            let _ = done.send(());
+            result
+        }
+    }
+
+    fn subscribe_compact_book(
+        &mut self,
+        instrument_id: InstrumentId,
+        stream_use: BookStreamUse,
+        options: BookStreamOptions,
+    ) {
+        let Ok(tasks) = self.pending_tasks.spawner() else {
+            return;
+        };
+        let publication = self
+            .compact_book_publications
+            .entry((instrument_id, stream_use))
+            .or_default()
+            .clone();
+        let ws = self.ws_client.clone();
+        let book_sync = self.book_sync.clone();
+        let snapshot_timeout = self.book_snapshot_timeout();
+        let command = self.chain_compact_book_command({
+            let ws = ws.clone();
+            let book_sync = book_sync.clone();
+            async move {
+                ws.subscribe_compact_book(
+                    instrument_id,
+                    stream_use,
+                    options,
+                    publication,
+                    &book_sync,
+                )
+                .await
+            }
+        });
+        self.spawn_task("subscribe_compact_book", async move {
+            if let Some(write) = command.await? {
+                book::recovery::watch_compact_subscription(
+                    instrument_id,
+                    write,
+                    &book_sync,
+                    ws,
+                    snapshot_timeout,
+                    &tasks,
+                )
+                .await;
+            }
+
+            Ok(())
+        });
+    }
+
+    fn unsubscribe_compact_book(&mut self, instrument_id: InstrumentId, stream_use: BookStreamUse) {
+        if let Some(publication) = self
+            .compact_book_publications
+            .remove(&(instrument_id, stream_use))
+        {
+            self.book_sync.retire_compact_publication(&publication);
+        }
+
+        let ws = self.ws_client.clone();
+        let book_sync = self.book_sync.clone();
+        let command = self.chain_compact_book_command(async move {
+            ws.unsubscribe_compact_book(instrument_id, stream_use, &book_sync)
+                .await
+        });
+        self.spawn_task("unsubscribe_compact_book", command);
+    }
+
+    fn clear_book_sync(&mut self) {
+        for (_, publication) in self.compact_book_publications.drain() {
+            publication.cancel();
+        }
+
+        self.book_sync.clear();
     }
 
     fn abort_pending_tasks(&self) {
@@ -254,7 +401,7 @@ impl HyperliquidDataClient {
             self.shutdown_errors.push(e.to_string());
         }
         self.clear_stream_health();
-        self.book_sync.clear();
+        self.clear_book_sync();
         self.is_connected.store(false, Ordering::Release);
 
         if !self.shutdown_errors.is_empty() {
@@ -565,6 +712,52 @@ impl HyperliquidDataClient {
                                         log::error!("Failed to send order book deltas: {e}");
                                     }
                                 }
+                                NautilusWsMessage::CompactBook {
+                                    deltas, depth, is_snapshot, output_gate,
+                                } => {
+                                    // Keep retirement serialized with synchronization and publication
+                                    let output = output_gate.lock();
+
+                                    if output.is_closed() {
+                                        continue;
+                                    }
+
+                                    record_stream_receive(
+                                        &stream_health,
+                                        MarketDataChannel::Deltas,
+                                        deltas.instrument_id,
+                                        deltas.ts_event,
+                                    );
+                                    book_sync.record_compact(
+                                        deltas.instrument_id,
+                                        is_snapshot,
+                                        Instant::now(),
+                                        |publish_deltas, publish_depth| {
+                                            if publish_deltas
+                                                && let Err(e) = data_sender.send(DataEvent::Data(
+                                                    Data::BookDeltas(Box::new(deltas)),
+                                                ))
+                                            {
+                                                log::error!("Failed to send compact book snapshot: {e}");
+                                            }
+
+                                            if publish_depth && let Some(depth) = depth {
+                                                record_stream_receive(
+                                                    &stream_health,
+                                                    MarketDataChannel::Depth,
+                                                    depth.instrument_id,
+                                                    depth.ts_event,
+                                                );
+
+                                                if let Err(e) = data_sender.send(
+                                                    DataEvent::Data(Data::BookDepth(depth)),
+                                                ) {
+                                                    log::error!("Failed to send compact book depth: {e}");
+                                                }
+                                            }
+                                        },
+                                    );
+                                }
                                 NautilusWsMessage::Depth(depth) => {
                                     if let Err(e) =
                                         data_sender.send(DataEvent::Data(Data::BookDepth(depth)))
@@ -572,7 +765,13 @@ impl HyperliquidDataClient {
                                         log::error!("Failed to send order book depth: {e}");
                                     }
                                 }
-                                NautilusWsMessage::BookInvalid(instrument_id) => {
+                                NautilusWsMessage::BookInvalid { instrument_id, output_gate } => {
+                                    let output = output_gate.as_ref().map(|gate| gate.lock());
+
+                                    if output.as_ref().is_some_and(|gate| gate.is_closed()) {
+                                        continue;
+                                    }
+
                                     book::recovery::reject_snapshot(
                                         instrument_id,
                                         &book_sync,
@@ -729,7 +928,7 @@ impl DataClient for HyperliquidDataClient {
                 .await
                 .context("failed to tear down Hyperliquid WebSocket before reconnect")?;
             self.ws_client.reset_runtime_state();
-            self.book_sync.clear();
+            self.clear_book_sync();
             self.abort_session_tasks();
             self.abort_pending_tasks();
             let (session_result, pending_result) =
@@ -1004,6 +1203,18 @@ impl DataClient for HyperliquidDataClient {
             let (n_sig_figs, mantissa) = parse_book_precision_params(subscription.params.as_ref())?;
             self.register_stream_health(MarketDataChannel::Deltas, instrument_id);
 
+            if self.config.book_feed == HyperliquidBookFeed::L2 {
+                self.subscribe_compact_book(
+                    instrument_id,
+                    BookStreamUse::Deltas,
+                    BookStreamOptions {
+                        n_sig_figs,
+                        mantissa,
+                    },
+                );
+                return Ok(());
+            }
+
             match self.pending_tasks.spawner() {
                 Ok(tasks) => book::recovery::spawn_subscription_task(
                     instrument_id,
@@ -1037,6 +1248,19 @@ impl DataClient for HyperliquidDataClient {
             let ws = self.ws_client.clone();
             let (n_sig_figs, mantissa) = parse_book_precision_params(subscription.params.as_ref())?;
             self.register_stream_health(MarketDataChannel::Depth, instrument_id);
+
+            if self.config.book_feed == HyperliquidBookFeed::L2 {
+                self.subscribe_compact_book(
+                    instrument_id,
+                    BookStreamUse::Depth,
+                    BookStreamOptions {
+                        n_sig_figs,
+                        mantissa,
+                    },
+                );
+                return Ok(());
+            }
+
             self.spawn_task("subscribe_book_depth", async move {
                 ws.subscribe_book_depth_with_options(instrument_id, n_sig_figs, mantissa)
                     .await
@@ -1167,6 +1391,12 @@ impl DataClient for HyperliquidDataClient {
 
             let ws = self.ws_client.clone();
             self.remove_stream_health(MarketDataChannel::Deltas, instrument_id);
+
+            if self.config.book_feed == HyperliquidBookFeed::L2 {
+                self.unsubscribe_compact_book(instrument_id, BookStreamUse::Deltas);
+                return Ok(());
+            }
+
             self.book_sync.remove(instrument_id);
             self.spawn_task("unsubscribe_book_deltas", async move {
                 ws.unsubscribe_book(instrument_id).await
@@ -1185,6 +1415,12 @@ impl DataClient for HyperliquidDataClient {
 
             let ws = self.ws_client.clone();
             self.remove_stream_health(MarketDataChannel::Depth, instrument_id);
+
+            if self.config.book_feed == HyperliquidBookFeed::L2 {
+                self.unsubscribe_compact_book(instrument_id, BookStreamUse::Depth);
+                return Ok(());
+            }
+
             self.spawn_task("unsubscribe_book_depth", async move {
                 ws.unsubscribe_book_depth(instrument_id).await
             });
@@ -1277,29 +1513,31 @@ impl DataClient for HyperliquidDataClient {
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let venue = self.venue();
+        let publish = request.start.is_none() && request.end.is_none();
         let start_nanos = datetime_to_unix_nanos(request.start);
         let end_nanos = datetime_to_unix_nanos(request.end);
         let params = request.params;
         let clock = self.clock;
 
-        self.spawn_task("request_instruments", async move {
-            // the fetched universe also feeds the cache the periodic refresh diffs
-            // against, so it must be published like a refresh pass or a market first
-            // seen here would never reach execution
-            let refresh = refresh_instruments(
-                &update_lock,
-                &http,
-                &ws,
-                &instruments_cache,
-                &coin_map,
-                &instrument_status,
-                &sender,
-            )
-            .await?;
-            refresh.log(client_id);
-            let instruments = refresh.fetched;
+        self.spawn_instrument_request(request_id, async move {
+            let instruments = if publish {
+                let refresh = refresh_instruments(
+                    &update_lock,
+                    &http,
+                    &ws,
+                    &instruments_cache,
+                    &coin_map,
+                    &instrument_status,
+                    &sender,
+                )
+                .await?;
+                refresh.log(client_id);
+                refresh.fetched
+            } else {
+                http.fetch_instruments().await?
+            };
 
-            let response = DataResponse::Instruments(InstrumentsResponse::new(
+            Ok(DataResponse::Instruments(InstrumentsResponse::new(
                 request_id,
                 client_id,
                 venue,
@@ -1308,15 +1546,8 @@ impl DataClient for HyperliquidDataClient {
                 end_nanos,
                 clock.get_time_ns(),
                 params,
-            ));
-
-            if let Err(e) = sender.send(DataEvent::Response(response)) {
-                log::error!("Failed to send instruments response: {e}");
-            }
-            Ok(())
-        });
-
-        Ok(())
+            )))
+        })
     }
 
     fn request_instrument(&self, request: RequestInstrument) -> anyhow::Result<()> {
@@ -1333,52 +1564,45 @@ impl DataClient for HyperliquidDataClient {
         let instrument_status = Arc::clone(&self.instrument_status);
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
+        let publish = request.start.is_none() && request.end.is_none();
         let start_nanos = datetime_to_unix_nanos(request.start);
         let end_nanos = datetime_to_unix_nanos(request.end);
         let params = request.params;
         let clock = self.clock;
 
-        self.spawn_task("request_instrument", async move {
-            // the venue only serves the whole universe, so a single-instrument request
-            // can discover other new markets and must publish them like a refresh pass
-            let refresh = refresh_instruments(
-                &update_lock,
-                &http,
-                &ws,
-                &instruments_cache,
-                &coin_map,
-                &instrument_status,
-                &sender,
-            )
-            .await?;
-            refresh.log(client_id);
-            let all_instruments = refresh.fetched;
+        self.spawn_instrument_request(request_id, async move {
+            let instruments = if publish {
+                let refresh = refresh_instruments(
+                    &update_lock,
+                    &http,
+                    &ws,
+                    &instruments_cache,
+                    &coin_map,
+                    &instrument_status,
+                    &sender,
+                )
+                .await?;
+                refresh.log(client_id);
+                refresh.fetched
+            } else {
+                http.fetch_instruments().await?
+            };
 
-            if let Some(instrument) = all_instruments
+            let instrument = instruments
                 .into_iter()
                 .find(|i| i.id() == instrument_id)
-            {
-                let response = DataResponse::Instrument(Box::new(InstrumentResponse::new(
-                    request_id,
-                    client_id,
-                    instrument.id(),
-                    instrument,
-                    start_nanos,
-                    end_nanos,
-                    clock.get_time_ns(),
-                    params,
-                )));
-
-                if let Err(e) = sender.send(DataEvent::Response(response)) {
-                    log::error!("Failed to send instrument response: {e}");
-                }
-            } else {
-                log::error!("Instrument not found: {instrument_id}");
-            }
-            Ok(())
-        });
-
-        Ok(())
+                .with_context(|| format!("Hyperliquid instrument {instrument_id} not found"))?;
+            Ok(DataResponse::Instrument(Box::new(InstrumentResponse::new(
+                request_id,
+                client_id,
+                instrument_id,
+                instrument,
+                start_nanos,
+                end_nanos,
+                clock.get_time_ns(),
+                params,
+            ))))
+        })
     }
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
@@ -1855,7 +2079,7 @@ fn changed_definitions(
         .filter(|instrument| {
             instruments_by_id
                 .get_cloned(&instrument.id())
-                .is_none_or(|cached| !instrument_definitions_match(&cached, instrument))
+                .is_none_or(|cached| !cached.same_definition(instrument))
         })
         .cloned()
         .collect()
@@ -1878,35 +2102,7 @@ fn added_symbols(
         .collect()
 }
 
-/// Returns `true` when two instruments carry the same tradable definition,
-/// ignoring event timestamps.
-///
-/// Comparison runs on the serialized form so every venue field, including the
-/// free-form `info` metadata, participates without listing each field.
-fn instrument_definitions_match(a: &InstrumentAny, b: &InstrumentAny) -> bool {
-    fn normalized(instrument: &InstrumentAny) -> Option<serde_json::Value> {
-        let mut value = serde_json::to_value(instrument).ok()?;
-
-        if let Some(definition) = value
-            .as_object_mut()
-            .and_then(|obj| obj.values_mut().next())
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            definition.remove("ts_event");
-            definition.remove("ts_init");
-        }
-
-        Some(value)
-    }
-
-    // A serialization failure compares as changed so updates are never suppressed
-    match (normalized(a), normalized(b)) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum MarketDataChannel {
     Deltas,
     Depth,
@@ -1925,7 +2121,7 @@ impl MarketDataChannel {
 
 type MarketDataStreamKey = (MarketDataChannel, InstrumentId);
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct MarketDataStreamHealth {
     last_receive_at: Instant,
     last_venue_ts_event: Option<UnixNanos>,
@@ -1982,7 +2178,7 @@ impl MarketDataStreamHealth {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct StreamRecoveryConfig {
     cooldown: Duration,
     max_targeted_resubscribes: u32,
@@ -1991,6 +2187,7 @@ struct StreamRecoveryConfig {
 #[derive(Debug)]
 struct MarketDataStreamHealthMonitor {
     stale_receive_threshold: Duration,
+    compact_books: bool,
     warning_cooldown: Duration,
     recovery: Option<StreamRecoveryConfig>,
     streams: AHashMap<MarketDataStreamKey, MarketDataStreamHealth>,
@@ -2000,6 +2197,7 @@ impl MarketDataStreamHealthMonitor {
     fn new(stale_receive_threshold: Duration, warning_cooldown: Duration) -> Self {
         Self {
             stale_receive_threshold,
+            compact_books: false,
             warning_cooldown,
             recovery: None,
             streams: AHashMap::new(),
@@ -2102,7 +2300,8 @@ impl MarketDataStreamHealthMonitor {
                     let book_recovery = matches!(
                         channel,
                         MarketDataChannel::Deltas | MarketDataChannel::Depth
-                    ) && delta_book_instruments.contains(instrument_id);
+                    ) && (self.compact_books
+                        || delta_book_instruments.contains(instrument_id));
                     let action = stream.record_recovery(
                         now,
                         book_recovery,
@@ -2148,7 +2347,7 @@ impl MarketDataStreamHealthMonitor {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StaleStreamAction {
     Warn,
     Recover,
@@ -2167,7 +2366,7 @@ impl StaleStreamAction {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct MarketDataStaleEvent {
     channel: MarketDataChannel,
     instrument_id: InstrumentId,
@@ -3132,7 +3331,7 @@ mod tests {
             coin: Ustr::from("BTC"),
             funding_rate: dec!(0.0000125),
             premium: Some(dec!(0.00029005)),
-            time: 1769908800000,
+            time: 1_769_908_800_000,
         };
         let instrument_id = btc_perp_id();
 
@@ -3142,7 +3341,10 @@ mod tests {
         assert_eq!(update.rate, dec!(0.0000125));
         assert_eq!(update.interval, Some(60));
         assert!(update.next_funding_ns.is_none());
-        assert_eq!(update.ts_event, UnixNanos::from(1769908800000 * 1_000_000));
+        assert_eq!(
+            update.ts_event,
+            UnixNanos::from(1_769_908_800_000 * 1_000_000)
+        );
         assert_eq!(update.ts_init, update.ts_event);
     }
 
@@ -3152,7 +3354,7 @@ mod tests {
             coin: Ustr::from("BTC"),
             funding_rate: dec!(-0.0000081),
             premium: None,
-            time: 1769912400000,
+            time: 1_769_912_400_000,
         };
         let update = funding_entry_to_update(&entry, btc_perp_id());
         assert_eq!(update.rate, dec!(-0.0000081));
@@ -3242,7 +3444,7 @@ mod tests {
                     level("98453.00", "0.5"),
                 ],
             ],
-            time: 1769908800000,
+            time: 1_769_908_800_000,
         }
     }
 
@@ -3276,7 +3478,7 @@ mod tests {
     fn test_parse_l2_book_snapshot_uses_venue_time_as_ts_event() {
         let book_data = sample_l2_book();
         let book = parse_l2_book_snapshot(&book_data, btc_perp_id(), 2, 4, None);
-        let expected_ts = UnixNanos::from(1769908800000_u64 * 1_000_000);
+        let expected_ts = UnixNanos::from(1_769_908_800_000_u64 * 1_000_000);
 
         // ts_last reflects the last applied delta; every added order
         // carries the venue time after the ms->ns conversion.
@@ -3291,7 +3493,7 @@ mod tests {
                 vec![level("98450.50", "2.5"), level("98449.00", "0")],
                 vec![level("98451.00", "0"), level("98452.00", "1.5")],
             ],
-            time: 1769908800000,
+            time: 1_769_908_800_000,
         };
         let book = parse_l2_book_snapshot(&book_data, btc_perp_id(), 2, 4, None);
 
@@ -3308,7 +3510,7 @@ mod tests {
                 vec![level("98448.00", "0.0"), level("98449.00", "1.2")],
                 vec![level("98451.00", "0.0"), level("98452.00", "1.5")],
             ],
-            time: 1769908800000,
+            time: 1_769_908_800_000,
         };
         let book = parse_l2_book_snapshot(&book_data, btc_perp_id(), 2, 4, None);
 
@@ -3323,7 +3525,7 @@ mod tests {
         let book_data = HyperliquidL2Book {
             coin: Ustr::from("BTC"),
             levels: vec![],
-            time: 1769908800000,
+            time: 1_769_908_800_000,
         };
         let book = parse_l2_book_snapshot(&book_data, btc_perp_id(), 2, 4, None);
 
@@ -3356,7 +3558,7 @@ mod tests {
             load_test_data("http_recent_trades_btc.json");
         assert_eq!(raw.len(), 3);
         // Fixture is newest-first as the venue returns it.
-        assert_eq!(raw[0].tid, 300003);
+        assert_eq!(raw[0].tid, 300_003);
 
         let meta: crate::http::models::PerpMeta = load_test_data("http_meta_perp_sample.json");
         let defs = crate::http::parse::parse_perp_instruments(&meta, 0).unwrap();

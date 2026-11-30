@@ -80,7 +80,7 @@ pub struct RpcError {
 ///
 /// Note: `log_index`, `transaction_index`, `transaction_hash`, `block_hash`, and
 /// `block_number` can be null for pending logs, but are always present for confirmed logs.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RpcLog {
     /// Whether the log was removed due to chain reorganization.

@@ -21,14 +21,14 @@ use serde::Serialize;
 use crate::common::enums::DydxCandleResolution;
 
 /// Query parameters for fetching orderbook.
-#[derive(Debug, Clone, Default, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Builder)]
 #[builder(setter(into, strip_option), default)]
 pub struct GetOrderbookParams {
     pub ticker: String,
 }
 
 /// Query parameters for fetching trades.
-#[derive(Debug, Clone, Default, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Builder)]
 #[builder(setter(into, strip_option), default)]
 pub struct GetTradesParams {
     pub ticker: String,
@@ -37,7 +37,7 @@ pub struct GetTradesParams {
 }
 
 /// Query parameters for fetching candles.
-#[derive(Debug, Clone, Default, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Builder)]
 #[builder(setter(into, strip_option), default)]
 pub struct GetCandlesParams {
     pub ticker: String,
@@ -47,7 +47,7 @@ pub struct GetCandlesParams {
 }
 
 /// Query parameters for fetching subaccount.
-#[derive(Debug, Clone, Default, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Builder)]
 #[builder(setter(into, strip_option), default)]
 pub struct GetSubaccountParams {
     pub address: String,

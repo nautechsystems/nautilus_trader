@@ -254,7 +254,7 @@ impl<C: Clock> Drop for RateReservation<C> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RateClass {
     NonMatching,
     Matching,
@@ -262,7 +262,7 @@ pub(crate) enum RateClass {
     CancelByLabel,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct RateLimits {
     matching: u32,
     instrument: u32,
@@ -411,7 +411,7 @@ impl<C: Clock> RateState<C> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct RateScope {
     authority: String,
     wallet: Option<String>,
@@ -455,7 +455,7 @@ impl RateLedger {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct RequestCell {
     window: u64,
     consumed: u32,
@@ -496,7 +496,7 @@ pub(crate) fn rate_class_for_method(method: &str) -> RateClass {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum RequestBucket {
     NonMatching,
     Matching,

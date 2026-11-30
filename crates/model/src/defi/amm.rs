@@ -62,7 +62,7 @@ use crate::{
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")
 )]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Pool {
     /// The blockchain network where this pool exists.
     pub chain: SharedChain,
@@ -320,7 +320,7 @@ mod tests {
             .parse()
             .unwrap();
         let pool_identifier = PoolIdentifier::from_address(pool_address);
-        let ts_init = UnixNanos::from(1_234_567_890_000_000_000u64);
+        let ts_init = UnixNanos::from(1_234_567_890_000_000_000_u64);
 
         let pool = Pool::new(
             Arc::clone(&chain),

@@ -16,6 +16,7 @@
 //! CRC32 checksum validation for Kraken `level3` book updates.
 
 use ahash::AHashMap;
+use nautilus_core::nanos::UnixNanos;
 use nautilus_model::enums::OrderSide;
 use rust_decimal::Decimal;
 
@@ -26,19 +27,19 @@ use crate::websocket::spot_v2::checksum::{crc32_ieee, format_raw};
 ///
 /// Iterates individual orders at the top-10 ask price levels (ascending) then the
 /// top-10 bid price levels (descending). Within each price level orders are sorted
-/// by insertion sequence (FIFO queue priority). Each order contributes
+/// by queue priority (order timestamp, then arrival order). Each order contributes
 /// `format_raw(price_raw) + format_raw(size_raw)` to the string.
 pub(crate) fn build_checksum_string(open_orders: &AHashMap<u64, CachedL3Order>) -> String {
-    let mut asks: Vec<(Decimal, u64, &str, &str)> = open_orders
+    let mut asks: Vec<CheckedOrder> = open_orders
         .iter()
         .filter(|(_, v)| v.side == OrderSide::Sell)
-        .map(|(_, v)| (v.price, v.seq, v.price_raw.as_str(), v.size_raw.as_str()))
+        .map(|(_, v)| checked_order(v))
         .collect();
 
-    let mut bids: Vec<(Decimal, u64, &str, &str)> = open_orders
+    let mut bids: Vec<CheckedOrder> = open_orders
         .iter()
         .filter(|(_, v)| v.side == OrderSide::Buy)
-        .map(|(_, v)| (v.price, v.seq, v.price_raw.as_str(), v.size_raw.as_str()))
+        .map(|(_, v)| checked_order(v))
         .collect();
 
     asks.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
@@ -51,15 +52,27 @@ pub(crate) fn build_checksum_string(open_orders: &AHashMap<u64, CachedL3Order>) 
     s
 }
 
+/// An order's price, queue priority (timestamp, arrival), and raw checksum fields.
+type CheckedOrder<'a> = (Decimal, (UnixNanos, u64), &'a str, &'a str);
+
+fn checked_order(order: &CachedL3Order) -> CheckedOrder<'_> {
+    (
+        order.price,
+        (order.timestamp, order.seq),
+        order.price_raw.as_str(),
+        order.size_raw.as_str(),
+    )
+}
+
 /// Computes the Kraken `level3` CRC32 checksum from the open-order cache.
 pub(crate) fn compute_checksum(open_orders: &AHashMap<u64, CachedL3Order>) -> u32 {
     let s = build_checksum_string(open_orders);
     crc32_ieee(s.as_bytes())
 }
 
-/// Appends the top-10 price levels (all orders per level, FIFO) to `s`.
-fn append_top_10_levels(sorted: &[(Decimal, u64, &str, &str)], s: &mut String) {
-    let mut level_count = 0u32;
+/// Appends the top-10 price levels (all orders per level, in queue order) to `s`.
+fn append_top_10_levels(sorted: &[CheckedOrder], s: &mut String) {
+    let mut level_count = 0_u32;
     let mut last_price: Option<Decimal> = None;
 
     for &(price, _, price_raw, size_raw) in sorted {
@@ -86,7 +99,7 @@ mod tests {
     #[rstest]
     fn test_crc32_ieee_known_value() {
         // CRC32 of b"123456789" == 0xCBF43926 (standard check value)
-        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
     }
 
     #[rstest]
@@ -129,7 +142,7 @@ mod tests {
         // BID side - 10 levels, 21 orders total, descending price
         // Level 1: 44939.4 × 8 orders
         for (key, (size_raw, seq)) in [
-            ("0.88968699", 1u64),
+            ("0.88968699", 1_u64),
             ("0.45210000", 2),
             ("0.10000000", 3),
             ("0.14296323", 4),
@@ -149,6 +162,7 @@ mod tests {
                     size: Decimal::ZERO,
                     size_raw: (*size_raw).to_string(),
                     side: OrderSide::Buy,
+                    timestamp: UnixNanos::default(),
                     seq: *seq,
                 },
             );
@@ -163,6 +177,7 @@ mod tests {
                 size: Decimal::ZERO,
                 size_raw: "0.3346877".to_string(),
                 side: OrderSide::Buy,
+                timestamp: UnixNanos::default(),
                 seq: 9,
             },
         );
@@ -175,12 +190,14 @@ mod tests {
                 size: Decimal::ZERO,
                 size_raw: "0.35630000".to_string(),
                 side: OrderSide::Buy,
+                timestamp: UnixNanos::default(),
                 seq: 10,
             },
         );
+
         // Level 4: 44930.2 × 5
         for (size_raw, seq) in [
-            ("0.22734299", 11u64),
+            ("0.22734299", 11_u64),
             ("0.1000000", 12),
             ("0.5550000", 13),
             ("0.70000000", 14),
@@ -194,6 +211,7 @@ mod tests {
                     size: Decimal::ZERO,
                     size_raw: size_raw.to_string(),
                     side: OrderSide::Buy,
+                    timestamp: UnixNanos::default(),
                     seq,
                 },
             );
@@ -207,6 +225,7 @@ mod tests {
                 size: Decimal::ZERO,
                 size_raw: "0.105240".to_string(),
                 side: OrderSide::Buy,
+                timestamp: UnixNanos::default(),
                 seq: 16,
             },
         );
@@ -219,6 +238,7 @@ mod tests {
                 size: Decimal::ZERO,
                 size_raw: "0.33870000".to_string(),
                 side: OrderSide::Buy,
+                timestamp: UnixNanos::default(),
                 seq: 17,
             },
         );
@@ -231,6 +251,7 @@ mod tests {
                 size: Decimal::ZERO,
                 size_raw: "0.7610000".to_string(),
                 side: OrderSide::Buy,
+                timestamp: UnixNanos::default(),
                 seq: 18,
             },
         );
@@ -243,6 +264,7 @@ mod tests {
                 size: Decimal::ZERO,
                 size_raw: "0.35630000".to_string(),
                 side: OrderSide::Buy,
+                timestamp: UnixNanos::default(),
                 seq: 19,
             },
         );
@@ -255,6 +277,7 @@ mod tests {
                 size: Decimal::ZERO,
                 size_raw: "0.6690000".to_string(),
                 side: OrderSide::Buy,
+                timestamp: UnixNanos::default(),
                 seq: 20,
             },
         );
@@ -267,6 +290,7 @@ mod tests {
                 size: Decimal::ZERO,
                 size_raw: "0.88982".to_string(),
                 side: OrderSide::Buy,
+                timestamp: UnixNanos::default(),
                 seq: 21,
             },
         );
@@ -274,7 +298,7 @@ mod tests {
         // ASK side - 10 levels, 14 orders total, ascending price
         // Level 1: 44939.5 × 4 orders
         for (size_raw, seq) in [
-            ("4.52308393", 22u64),
+            ("4.52308393", 22_u64),
             ("0.00111261", 23),
             ("0.00100000", 24),
             ("0.01000000", 25),
@@ -287,6 +311,7 @@ mod tests {
                     size: Decimal::ZERO,
                     size_raw: size_raw.to_string(),
                     side: OrderSide::Sell,
+                    timestamp: UnixNanos::default(),
                     seq,
                 },
             );
@@ -300,6 +325,7 @@ mod tests {
                 size: Decimal::ZERO,
                 size_raw: "1.0334926".to_string(),
                 side: OrderSide::Sell,
+                timestamp: UnixNanos::default(),
                 seq: 26,
             },
         );
@@ -312,6 +338,7 @@ mod tests {
                 size: Decimal::ZERO,
                 size_raw: "0.64537".to_string(),
                 side: OrderSide::Sell,
+                timestamp: UnixNanos::default(),
                 seq: 27,
             },
         );
@@ -324,6 +351,7 @@ mod tests {
                 size: Decimal::ZERO,
                 size_raw: "0.250000".to_string(),
                 side: OrderSide::Sell,
+                timestamp: UnixNanos::default(),
                 seq: 28,
             },
         );
@@ -336,6 +364,7 @@ mod tests {
                 size: Decimal::ZERO,
                 size_raw: "0.35630000".to_string(),
                 side: OrderSide::Sell,
+                timestamp: UnixNanos::default(),
                 seq: 29,
             },
         );
@@ -347,6 +376,7 @@ mod tests {
                 size: Decimal::ZERO,
                 size_raw: "0.35630000".to_string(),
                 side: OrderSide::Sell,
+                timestamp: UnixNanos::default(),
                 seq: 30,
             },
         );
@@ -359,6 +389,7 @@ mod tests {
                 size: Decimal::ZERO,
                 size_raw: "3.38072".to_string(),
                 side: OrderSide::Sell,
+                timestamp: UnixNanos::default(),
                 seq: 31,
             },
         );
@@ -371,6 +402,7 @@ mod tests {
                 size: Decimal::ZERO,
                 size_raw: "0.88967575".to_string(),
                 side: OrderSide::Sell,
+                timestamp: UnixNanos::default(),
                 seq: 32,
             },
         );
@@ -383,6 +415,7 @@ mod tests {
                 size: Decimal::ZERO,
                 size_raw: "3.14392283".to_string(),
                 side: OrderSide::Sell,
+                timestamp: UnixNanos::default(),
                 seq: 33,
             },
         );
@@ -395,6 +428,7 @@ mod tests {
                 size: Decimal::ZERO,
                 size_raw: "0.6778960".to_string(),
                 side: OrderSide::Sell,
+                timestamp: UnixNanos::default(),
                 seq: 34,
             },
         );
@@ -407,6 +441,7 @@ mod tests {
                 size: Decimal::ZERO,
                 size_raw: "0.35630000".to_string(),
                 side: OrderSide::Sell,
+                timestamp: UnixNanos::default(),
                 seq: 35,
             },
         );
@@ -419,7 +454,7 @@ mod tests {
             format!("{expected_asks}{expected_bids}"),
             "checksum string mismatch\ngot:      {result}\nexpected: {expected_asks}{expected_bids}",
         );
-        assert_eq!(compute_checksum(&orders), 1_063_832_831u32);
+        assert_eq!(compute_checksum(&orders), 1_063_832_831_u32);
     }
 
     #[rstest]
@@ -434,6 +469,7 @@ mod tests {
                 size: dec!(0.5),
                 size_raw: "0.50000000".to_string(),
                 side: OrderSide::Sell,
+                timestamp: UnixNanos::default(),
                 seq: 0,
             },
         );
@@ -446,6 +482,7 @@ mod tests {
                 size: dec!(0.3),
                 size_raw: "0.30000000".to_string(),
                 side: OrderSide::Buy,
+                timestamp: UnixNanos::default(),
                 seq: 1,
             },
         );

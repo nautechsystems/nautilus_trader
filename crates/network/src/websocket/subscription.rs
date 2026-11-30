@@ -59,7 +59,7 @@ pub(crate) static CHANNEL_LEVEL_MARKER: LazyLock<Ustr> = LazyLock::new(|| Ustr::
 /// let mut confirmed = state.confirmed();
 /// confirmed.clear();
 /// ```
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SubscriptionSnapshot(AHashMap<Ustr, AHashSet<Ustr>>);
 
 impl Deref for SubscriptionSnapshot {
@@ -2060,7 +2060,7 @@ mod tests {
 
         use super::*;
 
-        #[derive(Debug, Clone)]
+        #[derive(Clone, Debug)]
         enum Operation {
             MarkSubscribe(String),
             ConfirmSubscribe(String),
@@ -2072,7 +2072,7 @@ mod tests {
             Clear,
         }
 
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum ModelState {
             Confirmed,
             PendingSubscribe,
@@ -2243,7 +2243,7 @@ mod tests {
                 for op in &ops {
                     match op {
                         Operation::AddReference(topic) => {
-                            let count = expected.entry(topic.clone()).or_insert(0usize);
+                            let count = expected.entry(topic.clone()).or_insert(0_usize);
                             let should_subscribe = *count == 0;
                             *count += 1;
                             prop_assert_eq!(state.add_reference(topic), should_subscribe);

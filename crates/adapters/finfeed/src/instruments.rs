@@ -30,7 +30,7 @@ use crate::{
     http::{
         client::FinFeedHttpClient,
         error::Error,
-        parse::{TOKEN_ID_KEY, parse_instrument},
+        parse::{TOKEN_ID_KEY, kalshi_identity, parse_instrument, parse_kalshi},
     },
 };
 
@@ -38,7 +38,7 @@ use crate::{
 ///
 /// IDs come from discovery or are supplied directly. Loading does not implicitly include
 /// other outcomes of the same market or event.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -61,7 +61,7 @@ pub struct FinFeedInstrumentSelection {
 /// always fetch full metadata and replace only their requested definition after validation.
 /// Errors preserve the prior catalog. Returned definitions are the publication boundary;
 /// this provider does not own a message bus or a native adapter's instrument definitions.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct FinFeedInstrumentProvider {
     http: Arc<FinFeedHttpClient>,
     instruments: HashMap<InstrumentId, BinaryOption>,
@@ -175,7 +175,13 @@ pub(crate) async fn fetch_instrument(
         });
     }
 
-    parse_instrument(&market, ts_init)
+    if exchange_id == "KALSHI" {
+        let (ticker, event_ticker) = kalshi_identity(&market)?;
+        let (native, event) = http.kalshi_metadata(&ticker, &event_ticker).await?;
+        parse_kalshi(&market, &native, &event, ts_init)
+    } else {
+        parse_instrument(&market, ts_init)
+    }
 }
 
 pub(crate) fn selected_ids(
@@ -211,6 +217,7 @@ pub(crate) fn check_duplicate_outcome(
         .info
         .as_ref()
         .and_then(|info| info.get(TOKEN_ID_KEY));
+
     if instruments.values().any(|existing| {
         existing.id != instrument.id
             && token.is_some()

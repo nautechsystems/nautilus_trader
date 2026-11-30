@@ -24,7 +24,7 @@ use thiserror::Error;
 use crate::common::consts::{DECIMAL_PRECISION, DECIMAL_SCALE};
 
 /// Errors raised by [`parse_address_const`] / [`parse_b256_const`].
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Error)]
 pub enum HexConstError {
     /// The constant still holds the `<paste_from_docs.derive.xyz_*>` placeholder.
     #[error(

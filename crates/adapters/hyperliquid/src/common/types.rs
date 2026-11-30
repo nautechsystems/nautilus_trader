@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 /// - Spot: `10_000 + index` in spotMeta.universe (`10_000..100_000`)
 /// - Builder perps: `100_000 + dex_index * 10_000 + meta_index` (`100_000..100_000_000`)
 /// - Outcomes (HIP-4): `100_000_000 + 10 * outcome + side` where side is `0` or `1`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HyperliquidAssetId(pub u32);
 
 const HIP_1_SPOT_BASE: u32 = 10_000;
@@ -245,7 +245,7 @@ mod tests {
         // tuple field or deserialized from JSON could carry an invalid side
         // digit (2..=9); these must not classify as a valid outcome and the
         // accessors must not return them.
-        for side_digit in 2..=9u32 {
+        for side_digit in 2..=9_u32 {
             let raw = HyperliquidAssetId(100_000_000 + side_digit);
             assert!(!raw.is_outcome(), "side digit {side_digit} must reject");
             assert_eq!(raw.outcome_index(), None);

@@ -1109,7 +1109,7 @@ struct InstrumentIndex {
     state: ArcSwap<InstrumentIndexState>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 struct InstrumentIndexState {
     by_symbol_id: AHashMap<Ustr, InstrumentAny>,
     symbol_ids: AHashMap<InstrumentId, Ustr>,

@@ -27,7 +27,7 @@ use nautilus_common::{
     live::{dst::time, sender::EventSender},
     messages::DataEvent,
 };
-use nautilus_core::UnixNanos;
+use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
     enums::OrderSide,
@@ -39,10 +39,10 @@ use rust_decimal::Decimal;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    KalshiExecutionSnapshot,
-    account::ReservationId,
+    InstrumentDefinitions, KalshiExecutionSnapshot,
+    account::{RefreshTicket, ReservationId},
     collect_recovery_snapshot,
-    context::{OrderPlan, PrivateState, RecoveryContextError, Settlement},
+    context::{OrderPlan, PrivateState, RecoveryContextError, RecoveryNotices, Settlement},
     load_definition, reports, timestamp,
 };
 use crate::{
@@ -59,13 +59,17 @@ use crate::{
     },
 };
 
+pub(super) enum PrivateStreamCommand {
+    Refresh,
+}
+
 pub(super) struct PrivateStream {
     pub(super) config: KalshiExecutionClientConfig,
     pub(super) http: KalshiHttpClient,
     pub(super) emitter: ExecutionEventEmitter,
     pub(super) data_sender: Option<EventSender<DataEvent>>,
     pub(super) state: Arc<Mutex<PrivateState>>,
-    pub(super) definitions: HashMap<InstrumentId, BinaryOption>,
+    pub(super) definitions: Arc<InstrumentDefinitions>,
     pub(super) instruments: HashSet<InstrumentId>,
     pub(super) ready: Arc<AtomicBool>,
     pub(super) ws_client: KalshiWebSocketClient,
@@ -73,9 +77,9 @@ pub(super) struct PrivateStream {
 
 impl PrivateStream {
     pub(super) async fn run(
-        mut self,
+        self,
         mut receiver: tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
-        mut requests: tokio::sync::mpsc::UnboundedReceiver<()>,
+        mut requests: tokio::sync::mpsc::UnboundedReceiver<PrivateStreamCommand>,
         cancellation: CancellationToken,
         startup: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     ) {
@@ -87,6 +91,10 @@ impl PrivateStream {
             let recover = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => break,
+                request = requests.recv() => match request {
+                    Some(PrivateStreamCommand::Refresh) => true,
+                    None => break,
+                },
                 event = receiver.recv() => match event {
                     Some(KalshiWsEvent::Ready { .. }) => {
                         self.ready.store(false, Ordering::Release);
@@ -100,12 +108,14 @@ impl PrivateStream {
                         false
                     }
                     Some(KalshiWsEvent::Message { message, .. }) => {
-                        self.notice(&message)
+                        self.notice(&message, None).unwrap_or_else(|e| {
+                            log::warn!("Kalshi private notification requires authoritative recovery: {e}");
+                            true
+                        })
                     },
                     Some(_) => false,
                     None => break,
                 },
-                request = requests.recv() => if request.is_some() { true } else { break },
                 _ = interval.tick() => self.ws_client.is_active(),
             };
 
@@ -154,7 +164,7 @@ impl PrivateStream {
     }
 
     async fn recover(
-        &mut self,
+        &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
     ) -> anyhow::Result<()> {
         let epoch = self
@@ -163,20 +173,29 @@ impl PrivateStream {
             .context("private transport is not active")?;
         self.scope_position_notices().await?;
 
-        let query = AccountQuery {
-            subaccount: 0,
-            exchange_index: self.config.exchange_index,
-        };
+        let query = self.config.account_query();
 
-        let (start, refresh_ticket) = {
+        let (refresh_ticket, cash_initialized) = {
             let state = self
                 .state
                 .lock()
                 .expect("private state lock is not poisoned");
-            (state.start, state.ledger.begin_refresh())
+
+            (
+                state.ledger.begin_refresh(),
+                !state.ledger.total_is_unknown(),
+            )
         };
 
-        let (balance, snapshot) = self.collect(receiver, &query, start).await?;
+        let mut notices = RecoveryNotices::default();
+        let CollectedRecovery {
+            balance,
+            cash_changed,
+            snapshot,
+            started_at,
+        } = self
+            .collect(receiver, &query, cash_initialized, &mut notices)
+            .await?;
         anyhow::ensure!(
             balance.balance_dollars.0 >= Decimal::ZERO
                 && balance.balance_dollars.0.normalize().scale() <= 4,
@@ -187,49 +206,68 @@ impl PrivateStream {
             .checked_mul(1_000_000_000)
             .context("account timestamp overflow")?;
         let ts_event = UnixNanos::from(nanos);
-        let settlements = self.prepare_settlements(&snapshot).await?;
-        self.load_definitions(&snapshot, &settlements).await?;
-        let (plans, mut holds) = self.prepare_orders(&snapshot).await?;
 
-        let missing: Vec<_> = {
-            let state = self
-                .state
-                .lock()
-                .expect("private state lock is not poisoned");
-            state
-                .orders
-                .values()
-                .map(|context| &context.order)
-                .filter(|order| !order.is_closed())
-                .filter(|order| {
-                    !snapshot.orders.iter().any(|source| {
-                        source.client_order_id == order.client_order_id().as_str()
-                            || order
-                                .venue_order_id()
-                                .is_some_and(|id| id.as_str() == source.order_id)
+        let (settlements, plans, mut holds) = async {
+            let settlements = self.prepare_settlements(&snapshot).await?;
+            self.load_definitions(&snapshot, &settlements).await?;
+            let (plans, mut holds) = retry_if_cash_changed(
+                self.prepare_orders(&snapshot, started_at).await,
+                cash_changed,
+            )?;
+
+            let missing: Vec<_> = {
+                let state = self
+                    .state
+                    .lock()
+                    .expect("private state lock is not poisoned");
+                state
+                    .orders
+                    .values()
+                    .map(|context| &context.order)
+                    .filter(|order| !order.is_closed())
+                    .filter(|order| {
+                        !snapshot.orders.iter().any(|source| {
+                            source.client_order_id == order.client_order_id().as_str()
+                                || order
+                                    .venue_order_id()
+                                    .is_some_and(|id| id.as_str() == source.order_id)
+                        })
                     })
-                })
-                .cloned()
-                .collect()
-        };
+                    .cloned()
+                    .collect()
+            };
 
-        for order in &missing {
-            holds.insert(
-                ReservationId::Client(order.client_order_id()),
-                self.hold(
-                    order.instrument_id(),
-                    order.order_side(),
-                    order.leaves_qty().as_decimal(),
-                    order
-                        .price()
-                        .context("pending order lacks price")?
-                        .as_decimal(),
-                )
-                .await?,
-            );
+            for order in &missing {
+                holds.insert(
+                    ReservationId::Client(order.client_order_id()),
+                    self.hold(
+                        order.instrument_id(),
+                        order.order_side(),
+                        order.leaves_qty().as_decimal(),
+                        order
+                            .price()
+                            .context("pending order lacks price")?
+                            .as_decimal(),
+                    )
+                    .await?,
+                );
+            }
+
+            self.check_preparation(receiver, &mut notices)?;
+            Ok::<_, anyhow::Error>((settlements, plans, holds))
         }
+        .await
+        .inspect_err(|_| {
+            self.confirm_orders_after_failed_preparation(
+                &snapshot,
+                epoch,
+                refresh_ticket,
+                receiver,
+                &mut notices,
+            );
+        })?;
 
-        self.check_preparation(receiver)?;
+        notices.check_cash_initialized(cash_initialized)?;
 
         let mut external_leaves = HashMap::new();
 
@@ -259,8 +297,11 @@ impl PrivateStream {
             state.source_order(source)?;
         }
 
-        state.check_notices(&snapshot, &plans)?;
-        let openings = state.openings(&plans, &snapshot.positions, &settlements)?;
+        state.check_notices(&snapshot, &plans, &notices)?;
+        let openings = retry_if_cash_changed(
+            state.openings(&plans, &snapshot.positions, &settlements),
+            cash_changed,
+        )?;
         let amendments = state.check_amendments(&plans);
         let mapped = plans.iter().all(|plan| plan.mapped);
         state.check_settlements(&plans, &settlements)?;
@@ -269,6 +310,7 @@ impl PrivateStream {
             &openings,
             &settlements,
             balance.balance_dollars.0,
+            cash_changed,
             &mut holds,
         )?;
         let mut positions = Vec::new();
@@ -276,12 +318,11 @@ impl PrivateStream {
         for position in &snapshot.positions {
             let id = crate::common::parse::parse_instrument_id(&position.ticker)?;
             let definition = self
-                .definitions
-                .get(&id)
+                .instrument_definition(&id)
                 .context("private position definition missing")?;
             let report = reports::position(
                 position,
-                definition,
+                &definition,
                 self.emitter.account_id(),
                 snapshot.ts_init,
             )?;
@@ -319,11 +360,10 @@ impl PrivateStream {
         } in settlements
         {
             let definition = self
-                .definitions
-                .get(&id)
+                .instrument_definition(&id)
                 .context("settlement instrument definition missing")?;
             state.settle(
-                definition,
+                &definition,
                 value,
                 ts_settled,
                 snapshot.ts_init,
@@ -345,7 +385,7 @@ impl PrivateStream {
         state.epoch = Some(epoch);
         if mapped {
             state.clear_notices();
-            state.advance_recovery(snapshot.ts_init);
+            state.advance_recovery(started_at);
         }
 
         if let Err(e) = &amendments {
@@ -354,6 +394,51 @@ impl PrivateStream {
 
         self.ready.store(amendments.is_ok(), Ordering::Release);
         Ok(())
+    }
+
+    fn confirm_orders_after_failed_preparation(
+        &self,
+        snapshot: &KalshiExecutionSnapshot,
+        epoch: (u64, u64),
+        ticket: RefreshTicket,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+        notices: &mut RecoveryNotices,
+    ) {
+        let _ = self.check_preparation(receiver, notices);
+
+        if self.ws_client.connection_epoch() != Some(epoch) {
+            return;
+        }
+
+        let mut state = self
+            .state
+            .lock()
+            .expect("private state lock is not poisoned");
+
+        if state.ledger.check_refresh(ticket).is_err() {
+            return;
+        }
+
+        let orders: Vec<_> = snapshot
+            .orders
+            .iter()
+            .filter_map(|source| {
+                let id = crate::common::parse::parse_instrument_id(&source.ticker).ok()?;
+                let definition = self.instrument_definition(&id)?;
+                let cached = state.source_order(source).ok()?;
+                reports::order(
+                    source,
+                    &definition,
+                    self.emitter.account_id(),
+                    cached.as_ref(),
+                    snapshot.ts_init,
+                )
+                .ok()
+                .map(|_| source)
+            })
+            .collect();
+
+        let _ = state.check_order_notices(orders);
     }
 
     async fn scope_position_notices(&self) -> anyhow::Result<()> {
@@ -367,7 +452,12 @@ impl PrivateStream {
             .collect();
 
         for id in pending {
-            if !self.definitions.contains_key(&id) {
+            if !self
+                .definitions
+                .read()
+                .expect("instrument definitions lock is not poisoned")
+                .contains_key(&id)
+            {
                 let market = crate::providers::KalshiInstrumentProvider::load_market(
                     &self.http,
                     id.symbol.as_str(),
@@ -414,9 +504,13 @@ impl PrivateStream {
         Ok(())
     }
 
-    fn notice(&self, message: &KalshiWsMessage) -> bool {
-        if !relevant(message, self.config.exchange_index) {
-            return false;
+    fn notice(
+        &self,
+        message: &KalshiWsMessage,
+        recovery: Option<&mut RecoveryNotices>,
+    ) -> anyhow::Result<bool> {
+        if !relevant(message, &self.config.account_query()) {
+            return Ok(false);
         }
 
         self.ready.store(false, Ordering::Release);
@@ -425,17 +519,21 @@ impl PrivateStream {
             .lock()
             .expect("private state lock is not poisoned");
 
-        if let Err(e) = state.notice(message) {
-            log::warn!("Kalshi private notification requires authoritative recovery: {e}");
+        state.notice(message, recovery.is_some())?;
+        if let Some(notices) = recovery {
+            notices.record(message)?;
         }
 
-        true
+        Ok(true)
     }
 
     fn check_preparation(
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+        notices: &mut RecoveryNotices,
     ) -> anyhow::Result<()> {
+        let mut coverage = Ok(());
+
         while let Ok(event) = receiver.try_recv() {
             match event {
                 KalshiWsEvent::Ready { .. } | KalshiWsEvent::Error { .. } => {
@@ -446,36 +544,37 @@ impl PrivateStream {
                         .invalidate();
                     anyhow::bail!("private connection changed during preparation")
                 }
-                KalshiWsEvent::Message { message, .. }
-                    if relevant(&message, self.config.exchange_index) =>
-                {
-                    self.notice(&message);
-                    anyhow::bail!("private evidence changed during preparation")
+                KalshiWsEvent::Message { message, .. } => {
+                    let result = self.notice(&message, Some(notices)).map(|_| ());
+                    coverage = coverage.and(result);
                 }
                 _ => {}
             }
         }
 
-        Ok(())
+        coverage
     }
 
     async fn collect(
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
         query: &AccountQuery,
-        start: UnixNanos,
-    ) -> anyhow::Result<(Balance, KalshiExecutionSnapshot)> {
+        cash_initialized: bool,
+        notices: &mut RecoveryNotices,
+    ) -> anyhow::Result<CollectedRecovery> {
         let http = self.http.clone();
         let collection = async {
             let before = http.get_account_balance(query).await?;
+            let started_at = get_atomic_clock_realtime().get_time_ns();
 
-            let (tracked, owned, external): (Vec<_>, Vec<_>, Vec<_>) = {
+            let (start, tracked, owned, external): (_, Vec<_>, Vec<_>, Vec<_>) = {
                 let state = self
                     .state
                     .lock()
                     .expect("private state lock is not poisoned");
 
                 (
+                    state.start,
                     state.recovery_targets(),
                     state
                         .orders
@@ -488,8 +587,7 @@ impl PrivateStream {
             };
 
             let mut snapshot =
-                collect_recovery_snapshot(&http, query.exchange_index, start, &tracked, &owned)
-                    .await?;
+                collect_recovery_snapshot(&http, query, start, &tracked, &owned).await?;
 
             for id in external {
                 if snapshot
@@ -501,7 +599,7 @@ impl PrivateStream {
                 }
 
                 let order = http.get_order(id.as_str()).await?.order;
-                super::validate_order_scope(&order, query.exchange_index, false)?;
+                super::validate_order_scope(&order, query, false)?;
                 anyhow::ensure!(
                     order.order_id == id.as_str(),
                     "external order lookup identity mismatch"
@@ -510,41 +608,57 @@ impl PrivateStream {
             }
 
             let after = http.get_account_balance(query).await?;
+
+            // The breakdown spans all subaccounts; these balances follow the selected scope
+            let cash_changed = before.balance_dollars != after.balance_dollars;
             anyhow::ensure!(
-                before.balance == after.balance
-                    && before.balance_dollars == after.balance_dollars
-                    && before.balance_breakdown == after.balance_breakdown,
-                "Kalshi account changed during recovery"
+                cash_changed || before.balance == after.balance,
+                "Kalshi account changed during recovery without matching dollar evidence"
             );
-            Ok::<_, anyhow::Error>((after, snapshot))
+            anyhow::ensure!(
+                !cash_changed || cash_initialized,
+                "Kalshi account changed during recovery before cash was initialized"
+            );
+
+            if !cash_initialized {
+                for fill in &snapshot.fills {
+                    anyhow::ensure!(
+                        timestamp(&fill.created_time)? <= started_at,
+                        "private fill arrived during recovery before cash was initialized"
+                    );
+                }
+            }
+
+            Ok(CollectedRecovery {
+                balance: after,
+                cash_changed,
+                snapshot,
+                started_at,
+            })
         };
 
         tokio::pin!(collection);
-        let mut changed = false;
 
-        let collected = loop {
+        loop {
             tokio::select! {
                 biased;
                 event = receiver.recv() => match event {
-                    Some(KalshiWsEvent::Error { .. }) | None => anyhow::bail!("private transport changed during recovery"),
-                    Some(KalshiWsEvent::Ready { .. }) => { changed = true; self.state.lock().expect("private state lock is not poisoned").invalidate(); },
+                    Some(KalshiWsEvent::Error { .. } | KalshiWsEvent::Ready { .. }) | None => {
+                        anyhow::bail!("private transport changed during recovery");
+                    }
                     Some(KalshiWsEvent::Message { message, .. }) => {
-                        if relevant(&message, query.exchange_index) {
-                            changed = true;
-                            self.notice(&message);
-                        }
-                    },
+                        self.notice(&message, Some(notices))?;
+                    }
                     Some(_) => {},
                 },
-                result = &mut collection => break result?,
-            }
-        };
+                result = &mut collection => {
+                    let result = result?;
+                    notices.check_cash_initialized(cash_initialized)?;
+                    return Ok(result);
+                }
 
-        anyhow::ensure!(
-            !changed && self.ws_client.is_active(),
-            "private evidence changed during recovery"
-        );
-        Ok(collected)
+            }
+        }
     }
 
     async fn prepare_settlements(
@@ -620,7 +734,7 @@ impl PrivateStream {
                     .get_all_settlements(
                         SettlementsQuery {
                             ticker: Some(position.ticker.clone()),
-                            subaccount: 0,
+                            subaccount: self.config.subaccount,
                             ..Default::default()
                         },
                         100,
@@ -716,7 +830,7 @@ impl PrivateStream {
     }
 
     async fn load_definitions(
-        &mut self,
+        &self,
         snapshot: &KalshiExecutionSnapshot,
         settlements: &[Settlement],
     ) -> anyhow::Result<()> {
@@ -751,9 +865,33 @@ impl PrivateStream {
 
         for ticker in needed {
             let id = crate::common::parse::parse_instrument_id(&ticker)?;
-            if !self.definitions.contains_key(&id) {
-                let definition = load_definition(&self.http, &ticker, snapshot.ts_init).await?;
-                super::validate_definition(&definition, self.config.exchange_index)?;
+            if !self
+                .definitions
+                .read()
+                .expect("instrument definitions lock is not poisoned")
+                .contains_key(&id)
+            {
+                let definition = load_definition(&self.http, &ticker, snapshot.ts_init)
+                    .await
+                    .and_then(|definition| {
+                        super::validate_definition(&definition, self.config.exchange_index)?;
+                        Ok(definition)
+                    });
+
+                let mut definitions = self
+                    .definitions
+                    .write()
+                    .expect("instrument definitions lock is not poisoned");
+
+                if definitions.get(&id).is_some_and(|current| {
+                    definition
+                        .as_ref()
+                        .map_or(true, |loaded| current.ts_init >= loaded.ts_init)
+                }) {
+                    continue;
+                }
+
+                let definition = definition?;
                 if let Some(sender) = &self.data_sender {
                     let data = InstrumentAny::BinaryOption(definition.clone()).into();
                     sender
@@ -761,11 +899,16 @@ impl PrivateStream {
                         .map_err(|_| anyhow::anyhow!("private instrument receiver closed"))?;
                 }
 
-                self.definitions.insert(id, definition);
+                definitions.insert(id, definition);
             }
         }
 
-        for definition in self.definitions.values() {
+        for definition in self
+            .definitions
+            .read()
+            .expect("instrument definitions lock is not poisoned")
+            .values()
+        {
             super::validate_definition(definition, self.config.exchange_index)?;
         }
 
@@ -775,6 +918,7 @@ impl PrivateStream {
     async fn prepare_orders(
         &self,
         snapshot: &KalshiExecutionSnapshot,
+        started_at: UnixNanos,
     ) -> anyhow::Result<(Vec<OrderPlan>, HashMap<ReservationId, Decimal>)> {
         let mut holds = HashMap::new();
         let mut plans = Vec::new();
@@ -782,8 +926,7 @@ impl PrivateStream {
         for source in &snapshot.orders {
             let id = crate::common::parse::parse_instrument_id(&source.ticker)?;
             let definition = self
-                .definitions
-                .get(&id)
+                .instrument_definition(&id)
                 .context("private definition missing")?;
 
             let context = {
@@ -798,13 +941,13 @@ impl PrivateStream {
                         || self.instruments.contains(&id),
                     "external fill instrument must be loaded before execution connects"
                 );
-                state.recovery_order(source, definition, &self.emitter, snapshot.ts_init)?
+                state.recovery_order(source, &definition, &self.emitter, started_at)?
             };
 
             let Some(context) = context else {
                 reports::order(
                     source,
-                    definition,
+                    &definition,
                     self.emitter.account_id(),
                     None,
                     snapshot.ts_init,
@@ -848,7 +991,7 @@ impl PrivateStream {
             {
                 let mut report = reports::fill(
                     fill,
-                    definition,
+                    &definition,
                     self.emitter.account_id(),
                     source,
                     snapshot.ts_init,
@@ -861,7 +1004,14 @@ impl PrivateStream {
                 .state
                 .lock()
                 .expect("private state lock is not poisoned")
-                .plan_order(source, &fills, definition, &self.emitter, snapshot.ts_init)?;
+                .plan_recovered_order(
+                    source,
+                    &fills,
+                    &definition,
+                    &self.emitter,
+                    snapshot.ts_init,
+                    context.clone(),
+                )?;
 
             if plan
                 .as_ref()
@@ -901,14 +1051,37 @@ impl PrivateStream {
         price: Decimal,
     ) -> anyhow::Result<Decimal> {
         let definition = self
-            .definitions
-            .get(&instrument_id)
+            .instrument_definition(&instrument_id)
             .context("pending order instrument metadata is missing")?;
-        super::account::hold(&self.http, definition, side, qty, price).await
+        super::account::hold(&self.http, &definition, side, qty, price).await
+    }
+
+    fn instrument_definition(&self, id: &InstrumentId) -> Option<BinaryOption> {
+        self.definitions
+            .read()
+            .expect("instrument definitions lock is not poisoned")
+            .get(id)
+            .cloned()
     }
 }
 
-fn relevant(message: &KalshiWsMessage, shard: u32) -> bool {
+struct CollectedRecovery {
+    balance: Balance,
+    cash_changed: bool,
+    snapshot: KalshiExecutionSnapshot,
+    started_at: UnixNanos,
+}
+
+fn retry_if_cash_changed<T>(result: anyhow::Result<T>, cash_changed: bool) -> anyhow::Result<T> {
+    match result {
+        Err(e) if cash_changed && e.is::<RecoveryContextError>() => {
+            anyhow::bail!("Kalshi cash changed during recovery: {e}")
+        }
+        result => result,
+    }
+}
+
+fn relevant(message: &KalshiWsMessage, scope: &AccountQuery) -> bool {
     let data = match message {
         KalshiWsMessage::UserOrder(data)
         | KalshiWsMessage::Fill(data)
@@ -921,17 +1094,23 @@ fn relevant(message: &KalshiWsMessage, shard: u32) -> bool {
         .get("subaccount")
         .or_else(|| data.msg.get("subaccount_number"));
 
-    if account
-        .and_then(serde_json::Value::as_u64)
-        .is_some_and(|value| value != 0)
-    {
+    let account = match account {
+        Some(value) => match value.as_u64() {
+            Some(value) => value,
+            None => return false,
+        },
+        None if scope.subaccount == 0 => 0,
+        None => return false,
+    };
+
+    if account != u64::from(scope.subaccount) {
         return false;
     }
 
     data.msg
         .get("exchange_index")
         .and_then(serde_json::Value::as_u64)
-        .is_none_or(|actual| actual == u64::from(shard))
+        .is_none_or(|actual| actual == u64::from(scope.exchange_index))
 }
 
 #[cfg(test)]
@@ -944,6 +1123,60 @@ mod tests {
 
     use super::*;
     use crate::config::KalshiDataClientConfig;
+
+    #[rstest]
+    #[case(Some(serde_json::json!(7)), false, true)]
+    #[case(Some(serde_json::json!(0)), true, false)]
+    #[case(Some(serde_json::json!(-1)), false, false)]
+    #[case(Some(serde_json::Value::Null), false, false)]
+    #[case(Some(serde_json::json!("7")), false, false)]
+    #[case(None, true, false)]
+    fn account_notices_require_matching_identity(
+        #[case] identity: Option<serde_json::Value>,
+        #[case] expected_primary: bool,
+        #[case] expected_numbered: bool,
+        #[values(0, 7)] subaccount: u32,
+    ) {
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/websocket_messages.json")).unwrap();
+
+        for key in ["fill", "position_notice", "order_native"] {
+            for field in ["subaccount", "subaccount_number"] {
+                let mut raw = fixtures[key].clone();
+                let payload = raw["msg"].as_object_mut().unwrap();
+                payload.remove("subaccount");
+                payload.remove("subaccount_number");
+                payload.insert("exchange_index".into(), 3.into());
+                if let Some(value) = &identity {
+                    payload.insert(field.into(), value.clone());
+                }
+
+                let message: KalshiWsMessage = serde_json::from_value(raw).unwrap();
+                assert_eq!(
+                    relevant(
+                        &message,
+                        &AccountQuery {
+                            subaccount,
+                            exchange_index: 3
+                        }
+                    ),
+                    if subaccount == 0 {
+                        expected_primary
+                    } else {
+                        expected_numbered
+                    },
+                    "{key} {field}"
+                );
+                assert!(!relevant(
+                    &message,
+                    &AccountQuery {
+                        subaccount,
+                        exchange_index: 1
+                    }
+                ));
+            }
+        }
+    }
 
     #[rstest]
     #[case(KalshiWsEvent::Ready {generation: 2})]
@@ -959,7 +1192,7 @@ mod tests {
         sender.send(event).unwrap();
         assert_eq!(
             stream
-                .check_preparation(&mut receiver)
+                .check_preparation(&mut receiver, &mut RecoveryNotices::default())
                 .unwrap_err()
                 .to_string(),
             "private connection changed during preparation"
@@ -968,6 +1201,74 @@ mod tests {
         assert_ne!(state.lock().unwrap().session, session);
         assert!(state.lock().unwrap().ledger.check_refresh(ticket).is_err());
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn failed_preparation_drains_queued_order_notices() {
+        let mut private = stream(&KalshiDataClientConfig::default());
+        private.config.exchange_index = 3;
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let message = serde_json::from_value(serde_json::json!({
+            "type": "user_order",
+            "sid": 1,
+            "msg": fixtures["order"]["order"],
+        }))
+        .unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let partial = serde_json::from_value(serde_json::json!({
+            "type": "user_order",
+            "sid": 1,
+            "msg": {"order_id": "partial-order", "fill_count_fp": "0.00"},
+        }))
+        .unwrap();
+        sender
+            .send(KalshiWsEvent::Message {
+                generation: 0,
+                message: partial,
+            })
+            .unwrap();
+
+        sender
+            .send(KalshiWsEvent::Message {
+                generation: 0,
+                message,
+            })
+            .unwrap();
+
+        let snapshot = KalshiExecutionSnapshot {
+            orders: Vec::new(),
+            fills: Vec::new(),
+            positions: Vec::new(),
+            positions_settled: Vec::new(),
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+            lookback_start: None,
+            ts_init: UnixNanos::from(543),
+        };
+
+        let ticket = private.state.lock().unwrap().ledger.begin_refresh();
+        let mut notices = RecoveryNotices::default();
+
+        private.confirm_orders_after_failed_preparation(
+            &snapshot,
+            (0, 0),
+            ticket,
+            &mut receiver,
+            &mut notices,
+        );
+
+        assert!(receiver.is_empty());
+        assert!(!private.ready.load(Ordering::Acquire));
+        assert_eq!(
+            private
+                .state
+                .lock()
+                .unwrap()
+                .check_notices(&snapshot, &[], &notices)
+                .unwrap_err()
+                .to_string(),
+            "REST recovery lacks a notified order",
+        );
     }
 
     fn stream(transport: &KalshiDataClientConfig) -> PrivateStream {
@@ -991,7 +1292,7 @@ mod tests {
             emitter,
             data_sender: None,
             state: Arc::clone(&state),
-            definitions: HashMap::new(),
+            definitions: Arc::new(InstrumentDefinitions::default()),
             instruments: HashSet::new(),
             ready: Arc::clone(&ready),
             ws_client,
@@ -1053,7 +1354,11 @@ mod tests {
 
         let mut private = stream(&KalshiDataClientConfig::default());
         private.instruments.insert(instrument.id);
-        private.definitions.insert(instrument.id, instrument);
+        private
+            .definitions
+            .write()
+            .unwrap()
+            .insert(instrument.id, instrument);
 
         let snapshot = KalshiExecutionSnapshot {
             orders,
@@ -1067,7 +1372,7 @@ mod tests {
 
         let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
         private.emitter.set_sender(sender);
-        let result = private.prepare_orders(&snapshot).await;
+        let result = private.prepare_orders(&snapshot, snapshot.ts_init).await;
 
         if delayed {
             assert_eq!(
@@ -1088,7 +1393,7 @@ mod tests {
         private.instruments.clear();
         assert_eq!(
             private
-                .prepare_orders(&snapshot)
+                .prepare_orders(&snapshot, snapshot.ts_init)
                 .await
                 .err()
                 .unwrap()
@@ -1154,9 +1459,9 @@ mod tests {
         });
 
         let server = tokio::spawn(server); // tokio-import-ok
-        let mut private = stream(&transport);
+        let private = stream(&transport);
         let id = instrument.id;
-        private.definitions.insert(id, instrument);
+        private.definitions.write().unwrap().insert(id, instrument);
         let result = private
             .hold(id, OrderSide::Buy, Decimal::ONE, Decimal::new(6001, 4))
             .await;
@@ -1216,7 +1521,7 @@ mod tests {
 
         let server = tokio::spawn(server); // tokio-import-ok
         let mut private = stream(&transport);
-        private.definitions.insert(id, instrument);
+        private.definitions.write().unwrap().insert(id, instrument);
         let (sender, _output) = tokio::sync::mpsc::unbounded_channel();
         private.emitter.set_sender(sender);
         private
@@ -1290,7 +1595,10 @@ mod tests {
             ts_init: UnixNanos::from(3),
         };
 
-        let (plans, holds) = private.prepare_orders(&snapshot).await.unwrap();
+        let (plans, holds) = private
+            .prepare_orders(&snapshot, snapshot.ts_init)
+            .await
+            .unwrap();
 
         assert_eq!(plans.len(), 1);
         assert!(plans[0].mapped);
@@ -1319,7 +1627,10 @@ mod tests {
         next.created_time = Field::Value("2026-10-16T02:02:02.200000002Z".parse().unwrap());
         snapshot.fills.push(next);
 
-        let (plans, holds) = private.prepare_orders(&snapshot).await.unwrap();
+        let (plans, holds) = private
+            .prepare_orders(&snapshot, snapshot.ts_init)
+            .await
+            .unwrap();
         server.abort();
 
         assert_eq!(plans.len(), 1);
@@ -1548,9 +1859,20 @@ mod tests {
             let server = tokio::spawn(server); // tokio-import-ok
 
             let tracked = if canceled_empty { Vec::new() } else { vec![id] };
-            let snapshot = collect_recovery_snapshot(&http, 3, start, &tracked, &owned)
-                .await
-                .unwrap();
+
+            let snapshot = collect_recovery_snapshot(
+                &http,
+                &AccountQuery {
+                    subaccount: 0,
+                    exchange_index: 3,
+                },
+                start,
+                &tracked,
+                &owned,
+            )
+            .await
+            .unwrap();
+
             server.abort();
             assert_eq!(snapshot.orders, vec![expected_order]);
             assert_eq!(
@@ -1938,8 +2260,8 @@ mod tests {
             serde_json::from_value(definitions["definitions"]["live"]["event"].clone()).unwrap();
         let instrument = parse_instrument(&market, &event, UnixNanos::from(1)).unwrap();
         let id = instrument.id;
-        let mut private = stream(&KalshiDataClientConfig::default());
-        private.definitions.insert(id, instrument);
+        let private = stream(&KalshiDataClientConfig::default());
+        private.definitions.write().unwrap().insert(id, instrument);
         let order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(id)
             .quantity(Quantity::from("1.00"))
@@ -1957,7 +2279,7 @@ mod tests {
         fill_notice["msg"]["market_ticker"] = serde_json::json!(id.symbol.as_str());
         fill_notice["msg"]["ts"] = serde_json::json!(start.as_u64() / 1_000_000_000);
         let fill_notice = serde_json::from_value(fill_notice).unwrap();
-        assert!(private.notice(&fill_notice));
+        assert!(private.notice(&fill_notice, None).unwrap());
 
         let mut position_notice = serde_json::from_str::<serde_json::Value>(include_str!(
             "../../test_data/websocket_messages.json"
@@ -1966,7 +2288,7 @@ mod tests {
             .clone();
         position_notice["msg"]["market_ticker"] = serde_json::json!(id.symbol.as_str());
         let position_notice = serde_json::from_value(position_notice).unwrap();
-        assert!(private.notice(&position_notice));
+        assert!(private.notice(&position_notice, None).unwrap());
 
         private.scope_position_notices().await.unwrap();
 
@@ -2055,7 +2377,7 @@ mod tests {
         notice["msg"]["market_ticker"] = serde_json::json!(ticker);
         let notice = serde_json::from_value(notice).unwrap();
 
-        assert!(stream.notice(&notice));
+        assert!(stream.notice(&notice, None).unwrap());
         assert_eq!(
             stream.state.lock().unwrap().start,
             start,
@@ -2076,9 +2398,15 @@ mod tests {
 
             stream.http = KalshiHttpClient::new_authenticated(&private).unwrap();
             let recovery_start = stream.state.lock().unwrap().start;
-            let snapshot = collect_recovery_snapshot(&stream.http, 3, recovery_start, &[], &[])
-                .await
-                .unwrap();
+            let snapshot = collect_recovery_snapshot(
+                &stream.http,
+                &stream.config.account_query(),
+                recovery_start,
+                &[],
+                &[],
+            )
+            .await
+            .unwrap();
             assert_eq!(snapshot.lookback_start, Some(start));
             assert!(snapshot.orders.is_empty());
             assert!(snapshot.fills.is_empty());

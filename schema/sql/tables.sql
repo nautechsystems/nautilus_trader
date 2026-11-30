@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS "instrument" (
     asset_class ASSET_CLASS,
     underlying TEXT,
     base_currency TEXT REFERENCES currency(id),
+    strike_currency TEXT REFERENCES currency(id),
     quote_currency TEXT REFERENCES currency(id),
     settlement_currency TEXT REFERENCES currency(id),
     isin TEXT,
@@ -81,11 +82,62 @@ CREATE TABLE IF NOT EXISTS "instrument" (
 );
 
 ALTER TABLE "instrument" ADD COLUMN IF NOT EXISTS info JSON;
+ALTER TABLE "instrument" ADD COLUMN IF NOT EXISTS strike_currency TEXT REFERENCES currency(id);
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT FROM pg_constraint WHERE conrelid = 'instrument'::regclass
+        AND conname = 'instrument_option_currencies_check'
+    ) THEN
+        ALTER TABLE "instrument" ADD CONSTRAINT instrument_option_currencies_check
+            CHECK (kind NOT IN ('OPTION_CONTRACT', 'CRYPTO_OPTION') OR
+                (strike_currency IS NOT NULL AND quote_currency IS NOT NULL AND settlement_currency IS NOT NULL))
+            NOT VALID;
+    END IF;
+END $$;
+ALTER TABLE "instrument" ADD COLUMN IF NOT EXISTS tick_scheme TEXT;
+ALTER TABLE "instrument" ADD COLUMN IF NOT EXISTS underlying_instrument_id TEXT;
+ALTER TABLE "instrument" ADD COLUMN IF NOT EXISTS premium_style TEXT;
+ALTER TABLE "instrument" ADD COLUMN IF NOT EXISTS exercise_style TEXT;
+ALTER TABLE "instrument" ADD COLUMN IF NOT EXISTS settlement_type TEXT;
 ALTER TABLE "instrument" ADD COLUMN IF NOT EXISTS defi_currency_codes TEXT[];
 -- Maker/taker fee rates are account-owned; drop the retired instrument columns from
 -- databases created before that change. Dropping is metadata-only and idempotent.
 ALTER TABLE "instrument" DROP COLUMN IF EXISTS maker_fee;
 ALTER TABLE "instrument" DROP COLUMN IF EXISTS taker_fee;
+
+CREATE TABLE IF NOT EXISTS "betting_instrument" (
+    instrument_id TEXT PRIMARY KEY REFERENCES instrument(id) ON DELETE CASCADE,
+    event_type_id TEXT NOT NULL,
+    event_type_name TEXT NOT NULL,
+    competition_id TEXT NOT NULL,
+    competition_name TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    event_name TEXT NOT NULL,
+    event_country_code TEXT NOT NULL,
+    event_open_date TEXT NOT NULL,
+    betting_type TEXT NOT NULL,
+    market_id TEXT NOT NULL,
+    market_name TEXT NOT NULL,
+    market_type TEXT NOT NULL,
+    market_start_time TEXT NOT NULL,
+    selection_id TEXT NOT NULL,
+    selection_name TEXT NOT NULL,
+    selection_handicap DOUBLE PRECISION NOT NULL
+);
+
+-- An upsert can wait for a concurrent insert after taking its statement snapshot
+CREATE OR REPLACE FUNCTION instrument_delete_betting_metadata()
+RETURNS TRIGGER AS $$
+BEGIN
+    DELETE FROM betting_instrument WHERE instrument_id = OLD.id;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+CREATE OR REPLACE TRIGGER instrument_delete_betting_metadata
+    AFTER UPDATE OF kind ON "instrument"
+    FOR EACH ROW WHEN (OLD.kind = 'BETTING' AND NEW.kind IS DISTINCT FROM OLD.kind)
+    EXECUTE FUNCTION instrument_delete_betting_metadata();
 
 -- Instrument closes are stored independently of instrument metadata.
 CREATE TABLE IF NOT EXISTS "instrument_close" (
@@ -336,6 +388,7 @@ CREATE TABLE IF NOT EXISTS "account_event"(
     base_currency TEXT REFERENCES currency(id),
     balances JSONB,
     margins JSONB,
+    info JSON,
     is_reported BOOLEAN DEFAULT FALSE,
     ts_event TEXT NOT NULL,
     ts_init TEXT NOT NULL,
@@ -346,6 +399,8 @@ CREATE TABLE IF NOT EXISTS "account_event"(
 -- trader, so the cache stamps the writing node's trader on each event. Earlier events stay without
 -- a trader until assigned with `nautilus database assign-account`.
 ALTER TABLE "account_event" ADD COLUMN IF NOT EXISTS trader_id TEXT REFERENCES trader(id) ON DELETE CASCADE;
+-- Preserve venue-specific account metadata alongside the typed balances and margins.
+ALTER TABLE "account_event" ADD COLUMN IF NOT EXISTS info JSON;
 
 -- Qualify the order and position snapshot keys and the order position index key with the trader.
 -- Client order and position IDs are only unique per trader: NETTING position IDs are

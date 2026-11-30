@@ -1,13 +1,16 @@
 Feature: Startup reconciliation
-  When startup reconciliation is enabled, included venue position reports
-  must be reconciled before actors and strategies start.
-  An unresolved position report blocks startup.
+  When enabled, startup reconciliation recovers eligible venue orders and
+  reconciles included position reports before actors and strategies start.
+  An unresolved included position report blocks startup.
+
+  The ETH scenarios use an ETH/USDT perpetual instrument and a USDT margin account.
+  The ES scenarios use E-mini S&P 500 futures with a 0.25-point tick and a contract multiplier of 50 USD per index point.
 
   Background:
     Given startup reconciliation is enabled
     And position reports are included in reconciliation
     And missing-order generation is enabled
-    And the cache has an ETH/USDT perpetual instrument and margin account but no orders or positions
+    And the cache has a trading instrument and account but no orders or positions
 
   Rule: NETTING startup exposes reconciled state before strategies start
 
@@ -94,6 +97,24 @@ Feature: Startup reconciliation
         | short | start      | -5.000     |
         | short | run        | -5.000     |
 
+    @hedging @recovery
+    Scenario Outline: Recover both legs of a net-flat hedge using <entrypoint>
+      Given the cache has the ESZ21 futures contract and a USD margin account
+      And the scripted execution client uses HEDGING accounting
+      And the venue reports a long position of 5 ESZ21 contracts at 4500.25 USD with venue position ID HEDGE-LONG
+      And the venue reports a short position of 5 ESZ21 contracts at 4503.75 USD with venue position ID HEDGE-SHORT
+      When the live node starts using <entrypoint>
+      Then startup succeeds
+      And the strategy observes both reported hedge legs when it starts
+      And the portfolio exposes 0 ESZ21 contracts when the strategy starts
+      And the actor and strategy each start once
+      And the venue receives a startup mass-status request
+
+      Examples:
+        | entrypoint |
+        | start      |
+        | run        |
+
     @unrecoverable
     Scenario Outline: Block startup when the opening price is missing using <entrypoint>
       Given the venue reports a long position of 5.000 ETH
@@ -121,6 +142,27 @@ Feature: Startup reconciliation
       And no position is cached
       And the venue receives a startup mass-status request
       And the execution client is disconnected
+
+      Examples:
+        | entrypoint |
+        | start      |
+        | run        |
+
+    @instrument_scope
+    Scenario Outline: Recover an in-scope position alongside an excluded report using <entrypoint>
+      Given the cache has the ESZ21 futures contract and a USD margin account
+      And the execution client uses NETTING accounting
+      And startup reconciliation is limited to ESZ21.GLBX
+      And the venue reports a long position of 5 ESZ21 contracts
+      And the position report has no venue position ID
+      And its average opening price is 4500.25 USD
+      And the venue also reports a long position of 3 ESH22 contracts without an opening price
+      When the live node starts using <entrypoint>
+      Then startup succeeds
+      And the strategy observes a long position of 5 ESZ21 contracts at 4500.25 USD when it starts
+      And the portfolio exposes 5 ESZ21 contracts when the strategy starts
+      And the actor and strategy each start once
+      And the venue receives a startup mass-status request
 
       Examples:
         | entrypoint |
@@ -173,10 +215,10 @@ Feature: Startup reconciliation
         | start      |
         | run        |
 
-  Rule: Disabling startup reconciliation skips venue requests
+  Rule: Disabling startup reconciliation skips startup mass-status requests
 
     @disabled
-    Scenario Outline: Skip venue requests when startup reconciliation is disabled using <entrypoint>
+    Scenario Outline: Skip startup mass-status requests when reconciliation is disabled using <entrypoint>
       Given startup reconciliation is disabled
       And the venue returns an error for mass-status requests
       When the live node starts using <entrypoint>
@@ -233,6 +275,40 @@ Feature: Startup reconciliation
         | start      |
         | run        |
 
+  Rule: Startup recovers claimed venue orders when unclaimed external orders are filtered
+
+    Background:
+      Given the cache has AAPL equity on NASDAQ and a USD cash account
+      And the execution client uses NETTING accounting
+      And unclaimed external orders are filtered
+      And the venue reports an accepted buy limit order XNAS-42 for 25 AAPL shares at 182.35 USD
+
+    @external_orders
+    Scenario Outline: Recover a claimed open order using <entrypoint>
+      Given the strategy claims external orders for AAPL on NASDAQ
+      When the live node starts using <entrypoint>
+      Then startup succeeds
+      And the strategy owns one open AAPL buy limit order XNAS-42 for 25 shares at 182.35 USD when it starts
+      And the venue receives a startup mass-status request
+
+      Examples:
+        | entrypoint |
+        | start      |
+        | run        |
+
+    @external_orders
+    Scenario Outline: Filter an unclaimed open order using <entrypoint>
+      Given no strategy claims external orders for AAPL on NASDAQ
+      When the live node starts using <entrypoint>
+      Then startup succeeds
+      And the strategy observes an empty order cache when it starts
+      And the venue receives a startup mass-status request
+
+      Examples:
+        | entrypoint |
+        | start      |
+        | run        |
+
   Rule: Closing executions recover retained exposure when the venue cannot report positions
     A close executed while the node is offline must update the retained position,
     its realized profit, and its fees before the strategy starts.
@@ -264,6 +340,29 @@ Feature: Startup reconciliation
         | source  |
         | cached  |
         | claimed |
+
+    @retained_close @restart_replay
+    Scenario: Replay the same closing executions after restart
+      Given the cache has the ESZ21 futures contract and a USD margin account
+      And the execution client uses NETTING accounting
+      And a retained long position holds 3 ESZ21 contracts bought at 4500.00 USD with a 6.75 USD fee
+      And the client cannot provide complete position coverage
+      And the closing order is cached
+      And the bounded history starts after the opening trade
+      And the venue reports a closing order filled at an average of 4502.25 USD and no position
+      And the venue reports these closing executions
+        | quantity | price   | fee  |
+        | 1        | 4501.75 | 2.25 |
+        | 2        | 4502.50 | 4.50 |
+      When the live node starts and restarts using start, replaying the same reports against the recovered orders and position
+      Then startup succeeds
+      And the closing order is FILLED
+      And the closing executions are recorded once on the order and position when the strategy starts
+      And the retained position is flat with realized profit of 324.00 USD and total fees of 13.50 USD when the strategy starts
+      And exactly one position is cached
+      And the portfolio exposes 0 ESZ21 contracts when the strategy starts
+      And the actor and strategy each start once
+      And the venue receives a startup mass-status request
 
     @retained_close @incomplete
     Scenario: Incomplete history cannot establish a safe position reduction

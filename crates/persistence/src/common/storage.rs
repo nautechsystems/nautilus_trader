@@ -51,7 +51,7 @@ pub const RUN_MANIFEST_FILENAME: &str = "_nautilus_run_manifest.json";
 /// Storage-native run manifest shared by catalog and stream writer session discovery.
 ///
 /// The environment is stored as its run folder name, so manifests keep the `kind` field.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunManifest {
     pub schema_version: u32,
     #[serde(

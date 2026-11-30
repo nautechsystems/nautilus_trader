@@ -559,12 +559,12 @@ mod tests {
         custom::{ensure_custom_data_json_registered, register_custom_data_json},
     };
 
-    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     struct TestRegCustomData {
         ts_init: UnixNanos,
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     struct StrictRegCustomData {
         ts_init: UnixNanos,

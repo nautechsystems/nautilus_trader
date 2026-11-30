@@ -114,7 +114,7 @@ pub const MAX_PENDING_MODIFY_INTENTS: usize = 32;
 /// state. Each intent carries the venue leg it cancel-replaces
 /// (`old_venue_order_id`), the user-intended absolute total quantity, and the
 /// exact request sent (used to size a corrective reduce).
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct ModifyIntent {
     /// Monotonic per-order generation, used to clear a specific intent on failure.
     pub generation: u64,
@@ -130,7 +130,7 @@ pub struct ModifyIntent {
 ///
 /// The reduce registers its own modify intent, so a failed post clears only
 /// that intent and leaves other modifies of the order queued.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct CorrectiveReduce {
     /// Venue order id of the oversized replacement the reduce modifies.
     pub oid: u64,
@@ -667,8 +667,7 @@ impl WsDispatchState {
     pub fn drain_buffered_fills(&self, client_order_id: &ClientOrderId) -> Vec<FillReport> {
         self.buffered_fills
             .remove(client_order_id)
-            .map(|(_, v)| v)
-            .unwrap_or_default()
+            .map_or_default(|(_, v)| v)
     }
 
     /// Number of buffered fills for the cid.
@@ -725,7 +724,7 @@ impl WsDispatchState {
 }
 
 /// Outcome of a single dispatch call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DispatchOutcome {
     /// The report was for a tracked order. Typed events have been emitted
     /// (or intentionally skipped, e.g. dedup hit). The caller must not

@@ -143,7 +143,7 @@ impl From<BybitTickersParams> for crate::http::query::BybitTickersParams {
 /// Enum-typed fields are accepted as strings and parsed at the binding boundary.
 #[pyclass(from_py_object)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.bybit")]
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct BybitNativeTpSlParams {
     #[pyo3(get, set)]
     pub take_profit: Option<String>,

@@ -54,7 +54,7 @@ use super::{
 };
 
 /// Commands sent to the feed handler.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum HandlerCommand {
     /// Registers a subscription message for replay.
     RegisterSubscription {

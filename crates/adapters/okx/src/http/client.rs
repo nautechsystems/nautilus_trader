@@ -47,11 +47,12 @@ use std::{
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
+use indexmap::IndexMap;
 use jiff::Timestamp;
 use nautilus_common::{cache::InstrumentLookupError, live::dst::time};
 use nautilus_core::{
-    AtomicMap, AtomicTime, UnixNanos, datetime::NANOSECONDS_IN_MILLISECOND, env::get_or_env_var,
-    string::secret::REDACTED, time::get_atomic_clock_realtime,
+    AtomicMap, AtomicTime, Params, UnixNanos, datetime::NANOSECONDS_IN_MILLISECOND,
+    env::get_or_env_var, string::secret::REDACTED, time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
     data::{
@@ -63,12 +64,12 @@ use nautilus_model::{
         AccountType, AggregationSource, BarAggregation, BookAction, BookType, OrderSide,
         OrderStatus, OrderType, PositionSide, RecordFlag, TimeInForce, TriggerType,
     },
-    events::AccountState,
+    events::{AccountState, account::state::BALANCES_SNAPSHOT_COMPLETE_INFO_KEY},
     identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
-    types::{Price, Quantity},
+    types::{Currency, Price, Quantity},
 };
 use nautilus_network::{
     http::{
@@ -127,20 +128,22 @@ use crate::{
         },
         credential::Credential,
         enums::{
-            OKXAlgoOrderStatus, OKXAlgoOrderType, OKXEnvironment, OKXInstrumentStatus,
-            OKXInstrumentType, OKXMarginMode, OKXOrderStatus, OKXOrderType, OKXPositionMode,
-            OKXPositionSide, OKXSide, OKXTradeMode, OKXTriggerType, conditional_order_to_algo_type,
+            OKXAdvanceOrderType, OKXAlgoOrderStatus, OKXAlgoOrderType, OKXEnvironment,
+            OKXInstrumentStatus, OKXInstrumentType, OKXMarginMode, OKXOrderStatus, OKXOrderType,
+            OKXPositionMode, OKXPositionSide, OKXSide, OKXTradeMode, OKXTriggerType,
+            conditional_order_to_algo_type,
         },
         models::OKXInstrument,
         parse::{
-            extract_inst_family, is_okx_spread_symbol, is_order_status_report_more_advanced,
-            okx_instrument_type, okx_instrument_type_from_symbol, parse_account_state,
+            INST_ID_CODE_INFO_KEY, TRADE_QUOTE_CCY_LIST_INFO_KEY, extract_inst_family,
+            is_okx_spread_symbol, is_order_status_report_more_advanced, okx_instrument_type,
+            okx_instrument_type_from_symbol, parse_account_state_with_completeness,
             parse_base_quote_from_symbol, parse_candlestick, parse_fill_report, parse_funding_rate,
             parse_index_price_update, parse_instrument_any, parse_mark_price_update,
             parse_millisecond_timestamp, parse_order_status_report, parse_position_status_report,
-            parse_price, parse_quantity, parse_spot_margin_position_from_balance,
-            parse_spread_fill_report, parse_spread_instrument, parse_spread_order_status_report,
-            parse_trade_tick, prefer_rpi_response_fields,
+            parse_price, parse_quantity, parse_spot_position_quantity, parse_spread_fill_report,
+            parse_spread_instrument, parse_spread_order_status_report, parse_trade_tick,
+            prefer_rpi_response_fields,
         },
     },
     http::models::{OKXCandlestick, OKXTrade},
@@ -173,6 +176,10 @@ impl OKXInstrumentDefinitionError {
 pub(crate) struct OKXActiveOrderReportError(#[source] anyhow::Error);
 
 #[derive(Debug, Error)]
+#[error("Could not resolve OKX chase trigger status for {0:?}")]
+pub(crate) struct OKXUnresolvedChaseOrderError(Option<InstrumentId>);
+
+#[derive(Debug, Error)]
 #[error("Failed to fetch pending algo order reports: {source}")]
 pub(crate) struct OKXPendingAlgoOrderReportsError {
     #[source]
@@ -183,19 +190,6 @@ impl OKXPendingAlgoOrderReportsError {
     fn new(source: anyhow::Error) -> Self {
         Self { source }
     }
-}
-
-/// Ranks a spot instrument's quote currency for deterministic tie-breaking
-/// when multiple pairs share the same base. Matches OKX's dominant-quote
-/// ordering so spot-margin position reports stay on a stable instrument id
-/// across restarts.
-fn spot_quote_priority(symbol: &str) -> u8 {
-    symbol.rsplit_once('-').map_or(4, |(_, quote)| match quote {
-        "USDT" => 0,
-        "USDC" => 1,
-        "USD" => 2,
-        _ => 3,
-    })
 }
 
 // OKX omits `data` from gateway errors such as authentication failures
@@ -328,6 +322,32 @@ mod tests {
         resolve_okx_error_code, resolve_okx_error_message,
     };
     use crate::http::models::OKXFeeRate;
+
+    #[rstest]
+    fn test_public_quote_currencies_refresh_until_account_override() {
+        let client = OKXHttpClient::new(
+            Some("http://127.0.0.1:1".into()),
+            1,
+            0,
+            1,
+            1,
+            OKXEnvironment::Demo,
+            None,
+        )
+        .unwrap();
+        let symbol = Ustr::from("BTC-USD");
+        let usd = Ustr::from("USD");
+        let usdc = Ustr::from("USDC");
+        let usdt = Ustr::from("USDT");
+
+        client.apply_trade_quote_ccy_lists([(symbol, vec![usd])], false);
+        client.apply_trade_quote_ccy_lists([(symbol, vec![usdc])], false);
+        assert_eq!(client.trade_quote_ccy_list(&symbol), Some(vec![usdc]));
+
+        client.cache_trade_quote_ccy_lists([(symbol, vec![usdt])]);
+        client.apply_trade_quote_ccy_lists([(symbol, vec![usd])], false);
+        assert_eq!(client.trade_quote_ccy_list(&symbol), Some(vec![usdt]));
+    }
 
     #[rstest]
     #[case::empty("")]
@@ -696,7 +716,7 @@ mod tests {
     async fn test_request_bars_paged_is_truncated_at_the_page_cap() {
         // A day of minute candles, a window ten days long: two history pages of 100 cannot reach the start
         let first: Timestamp = "2026-09-01T00:00:00Z".parse().unwrap();
-        let candles: Vec<serde_json::Value> = (0..1_440i64)
+        let candles: Vec<serde_json::Value> = (0..1_440_i64)
             .rev()
             .map(|index| {
                 let ts = first.as_millisecond() + index * 60_000;
@@ -790,6 +810,7 @@ const OKX_PAGE_SIZE: usize = 100;
 
 // Safety cap on paginated reconciliation fetches to avoid unbounded loops
 const MAX_RECONCILIATION_PAGES: usize = 50;
+const MAX_CHASE_DETAIL_LOOKUPS: usize = 100;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ReportInstrumentScope<'a> {
@@ -829,6 +850,17 @@ pub(crate) struct ReportSweep<T> {
     pub complete: bool,
 }
 
+pub(crate) struct RegularOrderReportSweep {
+    pub reports: Vec<OrderStatusReport>,
+    pub complete: bool,
+    regular_by_algo_id: AHashMap<VenueOrderId, RegularAlgoOrderLink>,
+}
+
+struct RegularAlgoOrderLink {
+    venue_order_id: Option<VenueOrderId>,
+    has_open_order: bool,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum FillHistory {
     Recent,
@@ -840,6 +872,15 @@ pub(crate) struct AlgoOrderReportSweep {
     pub reports: Vec<OrderStatusReport>,
     pub complete: bool,
     pub ambiguous_triggered_child_ids: AHashSet<VenueOrderId>,
+    pub chase_orders: AHashMap<ClientOrderId, ChaseOrderLink>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChaseOrderLink {
+    pub instrument_id: InstrumentId,
+    pub parent: VenueOrderId,
+    pub chase: Option<VenueOrderId>,
+    pub regular: Option<VenueOrderId>,
 }
 
 struct PageSweep<T> {
@@ -1383,6 +1424,7 @@ impl OKXRawHttpClient {
                     let status = StatusCode::from_u16(resp.status.as_u16())
                         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
                     let error_body = String::from_utf8_lossy(&resp.body);
+
                     if status == StatusCode::NOT_FOUND {
                         log::debug!("HTTP 404 with body: {error_body}");
                     } else {
@@ -2475,6 +2517,12 @@ pub enum OKXHistoryCoverage {
     Unverified,
 }
 
+#[derive(Clone, Debug)]
+struct TradeQuoteCurrencyList {
+    currencies: Vec<Ustr>,
+    account_specific: bool,
+}
+
 /// Provides a higher-level HTTP client for the [OKX](https://okx.com) REST API.
 ///
 /// This client wraps the underlying `OKXHttpInnerClient` to handle conversions
@@ -2492,7 +2540,7 @@ pub struct OKXHttpClient {
     pub(crate) inner: Arc<OKXRawHttpClient>,
     pub(crate) instruments_cache: Arc<AtomicMap<Ustr, InstrumentAny>>,
     inst_id_codes: Arc<AtomicMap<Ustr, u64>>,
-    trade_quote_ccy_lists: Arc<AtomicMap<Ustr, Vec<Ustr>>>,
+    trade_quote_ccy_lists: Arc<AtomicMap<Ustr, TradeQuoteCurrencyList>>,
     spot_trade_quote_ccy: Arc<Mutex<Option<Ustr>>>,
     cache_initialized: AtomicBool,
 }
@@ -2782,7 +2830,35 @@ impl OKXHttpClient {
     }
 
     pub(crate) fn inst_id_code(&self, symbol: &Ustr) -> Option<u64> {
-        self.inst_id_codes.get_cloned(symbol)
+        self.instruments_cache
+            .load()
+            .get(symbol)
+            .and_then(Instrument::info)
+            .and_then(|info| info.get_u64(INST_ID_CODE_INFO_KEY))
+            .or_else(|| self.inst_id_codes.get_cloned(symbol))
+    }
+
+    pub(crate) fn trade_quote_ccy_list(&self, symbol: &Ustr) -> Option<Vec<Ustr>> {
+        Self::quote_currencies(
+            self.instruments_cache.load().get(symbol),
+            self.trade_quote_ccy_lists.load().get(symbol),
+        )
+    }
+
+    fn quote_currencies(
+        instrument: Option<&InstrumentAny>,
+        fallback: Option<&TradeQuoteCurrencyList>,
+    ) -> Option<Vec<Ustr>> {
+        if let Some(list) = fallback.filter(|list| list.account_specific) {
+            return Some(list.currencies.clone());
+        }
+
+        instrument
+            .and_then(Instrument::info)
+            .and_then(|info| info.get(TRADE_QUOTE_CCY_LIST_INFO_KEY))
+            .and_then(|value| Vec::<Ustr>::deserialize(value).ok())
+            .filter(|currencies| !currencies.is_empty())
+            .or_else(|| fallback.map(|list| list.currencies.clone()))
     }
 
     pub(crate) fn is_spread(&self, instrument_id: InstrumentId) -> bool {
@@ -2809,10 +2885,26 @@ impl OKXHttpClient {
         &self,
         mappings: impl IntoIterator<Item = (Ustr, Vec<Ustr>)>,
     ) {
+        self.apply_trade_quote_ccy_lists(mappings, true);
+    }
+
+    fn apply_trade_quote_ccy_lists(
+        &self,
+        mappings: impl IntoIterator<Item = (Ustr, Vec<Ustr>)>,
+        account_specific: bool,
+    ) {
         let entries: Vec<_> = mappings.into_iter().collect();
         self.trade_quote_ccy_lists.rcu(|m| {
-            for (inst_id, list) in &entries {
-                m.insert(*inst_id, list.clone());
+            for (inst_id, currencies) in &entries {
+                if account_specific || m.get(inst_id).is_none_or(|list| !list.account_specific) {
+                    m.insert(
+                        *inst_id,
+                        TradeQuoteCurrencyList {
+                            currencies: currencies.clone(),
+                            account_specific,
+                        },
+                    );
+                }
             }
         });
     }
@@ -2820,17 +2912,24 @@ impl OKXHttpClient {
     /// Returns a snapshot of cached `tradeQuoteCcyList` values.
     #[must_use]
     pub fn trade_quote_ccy_lists_snapshot(&self) -> Vec<(Ustr, Vec<Ustr>)> {
-        self.trade_quote_ccy_lists
-            .load()
-            .iter()
-            .map(|(inst_id, list)| (*inst_id, list.clone()))
+        let instruments = self.instruments_cache.load();
+        let fallback = self.trade_quote_ccy_lists.load();
+        let symbols: AHashSet<_> = instruments.keys().chain(fallback.keys()).copied().collect();
+        symbols
+            .into_iter()
+            .filter_map(|symbol| {
+                Self::quote_currencies(instruments.get(&symbol), fallback.get(&symbol))
+                    .map(|currencies| (symbol, currencies))
+            })
             .collect()
     }
 
     fn cache_trade_quote_ccy_list_from_instrument(&self, instrument: &OKXInstrument) {
         if !instrument.trade_quote_ccy_list.is_empty() {
-            self.trade_quote_ccy_lists
-                .insert(instrument.inst_id, instrument.trade_quote_ccy_list.clone());
+            self.apply_trade_quote_ccy_lists(
+                [(instrument.inst_id, instrument.trade_quote_ccy_list.clone())],
+                false,
+            );
         }
     }
 
@@ -2843,12 +2942,7 @@ impl OKXHttpClient {
             .spot_trade_quote_ccy
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let available = self
-            .trade_quote_ccy_lists
-            .load()
-            .get(&inst_id)
-            .cloned()
-            .unwrap_or_default();
+        let available = self.trade_quote_ccy_list(&inst_id).unwrap_or_default();
         spot_trade_quote_ccy_wire_value(
             instrument_type,
             configured.as_ref().map(Ustr::as_str),
@@ -2880,7 +2974,18 @@ impl OKXHttpClient {
         let raw = resp
             .first()
             .ok_or_else(|| anyhow::anyhow!("No account state returned from OKX"))?;
-        let account_state = parse_account_state(raw, account_id, account_type, ts_init)?;
+        let (account_state, balances_complete) =
+            parse_account_state_with_completeness(raw, account_id, account_type, ts_init);
+
+        // Only a fully parsed, unfiltered REST response authoritatively zeros omitted currencies
+        let info = balances_complete.then(|| {
+            Params::new(IndexMap::from([(
+                BALANCES_SNAPSHOT_COMPLETE_INFO_KEY.to_string(),
+                serde_json::Value::Bool(true),
+            )]))
+        });
+
+        let account_state = account_state.with_info(info);
 
         Ok(account_state)
     }
@@ -3024,6 +3129,8 @@ impl OKXHttpClient {
             );
         }
 
+        let ts_init = self.generate_ts_init();
+
         let resp = if instrument_type == OKXInstrumentType::Events {
             let series_ids = if let Some(series_id) = instrument_family.clone() {
                 vec![series_id]
@@ -3068,8 +3175,6 @@ impl OKXHttpClient {
                 .map_err(|e| anyhow::anyhow!(e))?
         };
 
-        let ts_init = self.generate_ts_init();
-
         let mut instruments: Vec<InstrumentAny> = Vec::new();
         let mut inst_id_codes: Vec<(Ustr, u64)> = Vec::new();
         let mut trade_quote_ccy_lists: Vec<(Ustr, Vec<Ustr>)> = Vec::new();
@@ -3105,7 +3210,7 @@ impl OKXHttpClient {
             }
         }
 
-        self.cache_trade_quote_ccy_lists(trade_quote_ccy_lists);
+        self.apply_trade_quote_ccy_lists(trade_quote_ccy_lists, false);
         self.inst_id_codes
             .rcu(|codes| codes.extend(inst_id_codes.iter().copied()));
 
@@ -3138,13 +3243,13 @@ impl OKXHttpClient {
         &self,
         params: GetSpreadsParams,
     ) -> anyhow::Result<(Vec<InstrumentAny>, Vec<String>)> {
+        let ts_init = self.generate_ts_init();
         let resp = self
             .inner
             .get_spreads(params)
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
 
-        let ts_init = self.generate_ts_init();
         let mut instruments = Vec::new();
         let mut parse_failures = Vec::new();
 
@@ -3174,14 +3279,37 @@ impl OKXHttpClient {
         &self,
         instrument_id: InstrumentId,
     ) -> anyhow::Result<InstrumentAny> {
+        let instrument = self.fetch_instrument(instrument_id).await?;
+        Ok(self.cache_latest_instrument(&instrument))
+    }
+
+    pub(crate) fn cache_latest_instrument(&self, instrument: &InstrumentAny) -> InstrumentAny {
+        let symbol = instrument.raw_symbol().inner();
+        let mut current = instrument.clone();
+        self.instruments_cache.rcu(|cache| {
+            let cached = cache.entry(symbol).or_insert_with(|| instrument.clone());
+            if cached.ts_init() <= instrument.ts_init() {
+                *cached = instrument.clone();
+            }
+
+            current = cached.clone();
+        });
+
+        self.cache_initialized.store(true, Ordering::Release);
+        current
+    }
+
+    pub(crate) async fn fetch_instrument(
+        &self,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<InstrumentAny> {
         let symbol = instrument_id.symbol.as_str();
         if self.is_spread(instrument_id) {
-            let instrument = self.request_spread_instrument(symbol).await?;
-            self.cache_instrument(instrument.clone());
-            return Ok(instrument);
+            return self.request_spread_instrument(symbol).await;
         }
 
         let instrument_type = okx_instrument_type_from_symbol(symbol);
+        let ts_init = self.generate_ts_init();
 
         let resp = if instrument_type == OKXInstrumentType::Events {
             let series = self
@@ -3243,7 +3371,6 @@ impl OKXHttpClient {
             .into());
         }
 
-        let ts_init = self.generate_ts_init();
         let Some(instrument) = parse_instrument_any(raw_inst, None, None, ts_init)
             .map_err(|e| OKXInstrumentDefinitionError::new(symbol, e))?
         else {
@@ -3254,12 +3381,12 @@ impl OKXHttpClient {
             .into());
         };
 
-        self.cache_instrument(instrument.clone());
-
         Ok(instrument)
     }
 
     async fn request_spread_instrument(&self, symbol: &str) -> anyhow::Result<InstrumentAny> {
+        let ts_init = self.generate_ts_init();
+
         let resp = self
             .inner
             .get_spreads(GetSpreadsParams {
@@ -3272,7 +3399,6 @@ impl OKXHttpClient {
         let raw_spread = resp
             .first()
             .ok_or_else(|| anyhow::anyhow!("Spread instrument {symbol} not found"))?;
-        let ts_init = self.generate_ts_init();
 
         parse_spread_instrument(raw_spread, None, None, ts_init)
             .map_err(|e| OKXInstrumentDefinitionError::new(symbol, e).into())
@@ -3874,13 +4000,13 @@ impl OKXHttpClient {
         // standalone `before` requests (type=2)
         if matches!(mode, Mode::Backward | Mode::Range) {
             let mut before_trade_id: Option<String> = None;
-            let mut pages = 0usize;
+            let mut pages = 0_usize;
             let mut page_results: Vec<Vec<TradeTick>> = Vec::new();
             let mut seen_trades: AHashSet<(String, i64)> = AHashSet::new();
-            let mut unique_count = 0usize;
-            let mut consecutive_empty_pages = 0usize;
+            let mut unique_count = 0_usize;
+            let mut consecutive_empty_pages = 0_usize;
             let mut coverage = OKXHistoryCoverage::Unverified;
-            let mut parse_failures = 0usize;
+            let mut parse_failures = 0_usize;
 
             // Only apply default limit when there's no start boundary
             // (start provides a natural stopping point, end alone allows infinite backward pagination)
@@ -3955,8 +4081,8 @@ impl OKXHttpClient {
 
                 let mut page_trades: Vec<TradeTick> = Vec::with_capacity(raw.len());
                 let mut hit_start_boundary = false;
-                let mut filtered_out = 0usize;
-                let mut duplicates = 0usize;
+                let mut filtered_out = 0_usize;
+                let mut duplicates = 0_usize;
 
                 for r in &raw {
                     // Historical trades use their own time as ts_init: the data engine trims
@@ -4344,7 +4470,7 @@ impl OKXHttpClient {
         let inst = self.instrument_from_cache_by_id(instrument_id)?;
 
         let mut out: Vec<Bar> = Vec::new();
-        let mut pages = 0usize;
+        let mut pages = 0_usize;
 
         // IMPORTANT: OKX API has COUNTER-INTUITIVE semantics (same for bars and trades):
         // - after=X returns records with timestamp < X (upper bound, despite the name!)
@@ -4380,7 +4506,7 @@ impl OKXHttpClient {
         }
 
         let mut have_latest_first_page = false;
-        let mut progressless_loops = 0u8;
+        let mut progressless_loops = 0_u8;
         let mut truncated = false;
         // Open times of candles OKX has not confirmed yet; they rule out a covered window
         let mut unconfirmed: Vec<UnixNanos> = Vec::new();
@@ -4827,11 +4953,11 @@ impl OKXHttpClient {
         allow_history_failure: bool,
         scope: Option<ReportInstrumentScope<'_>>,
         max_history_pages: Option<u32>,
-    ) -> anyhow::Result<ReportSweep<OrderStatusReport>> {
+    ) -> anyhow::Result<RegularOrderReportSweep> {
         if instrument_id.as_ref().is_some_and(|id| self.is_spread(*id))
             || (instrument_id.is_none() && instrument_type.is_none())
         {
-            return self
+            let sweep = self
                 .request_spread_order_status_reports_scoped(
                     account_id,
                     instrument_id,
@@ -4843,7 +4969,12 @@ impl OKXHttpClient {
                     scope,
                     max_history_pages,
                 )
-                .await;
+                .await?;
+            return Ok(RegularOrderReportSweep {
+                reports: sweep.reports,
+                complete: sweep.complete,
+                regular_by_algo_id: AHashMap::new(),
+            });
         }
 
         let instrument_type = if let Some(instrument_type) = instrument_type {
@@ -4923,12 +5054,19 @@ impl OKXHttpClient {
 
         let ts_init = self.generate_ts_init();
         let mut reports = Vec::with_capacity(capacity);
+        let mut regular_by_algo_id = AHashMap::new();
 
         // Use a seen filter in case pending orders are within the histories "2hr reserve window"
         let mut seen: AHashSet<String> = AHashSet::new();
 
         for (order, from_pending_source) in orders {
             let active = is_open_okx_order(order.state, from_pending_source);
+            // Open orders are authoritative regardless of age; only closed history respects the window.
+            if report_ts_outside_window(order.u_time, start_ns, end_ns) && !active {
+                continue;
+            }
+
+            record_regular_algo_order(&mut regular_by_algo_id, &order, active);
             let seen_key = [
                 Some(order.cl_ord_id.as_str()),
                 order.algo_cl_ord_id.as_ref().map(Ustr::as_str),
@@ -4945,12 +5083,6 @@ impl OKXHttpClient {
                 continue; // Reserved pending already reported
             }
 
-            // Open orders are authoritative regardless of age; only closed
-            // history respects the report window.
-            if report_ts_outside_window(order.u_time, start_ns, end_ns) && !active {
-                continue;
-            }
-
             let inst = match self
                 .resolve_report_instrument(order.inst_id, order.inst_type, false, active, scope)
                 .await?
@@ -4963,7 +5095,7 @@ impl OKXHttpClient {
                 }
             };
 
-            let report = match parse_order_status_report(
+            let mut report = match parse_order_status_report(
                 &order,
                 account_id,
                 inst.id(),
@@ -4980,10 +5112,15 @@ impl OKXHttpClient {
                 }
             };
 
+            apply_post_only_rejection(&order, &mut report);
             reports.push(report);
         }
 
-        Ok(ReportSweep { reports, complete })
+        Ok(RegularOrderReportSweep {
+            reports,
+            complete,
+            regular_by_algo_id,
+        })
     }
 
     /// Requests a regular order status report by client order identifier.
@@ -5095,20 +5232,7 @@ impl OKXHttpClient {
             }
         })?;
 
-        let post_only_rejected = order.state == OKXOrderStatus::Canceled
-            && report.filled_qty.is_zero()
-            && (order.cancel_source == OKX_POST_ONLY_CANCEL_SOURCE
-                || order.cancel_source_reason.contains("POST_ONLY"));
-        if post_only_rejected {
-            report.order_status = OrderStatus::Rejected;
-            report.post_only = true;
-            let reason = if order.cancel_source_reason.is_empty() {
-                OKX_POST_ONLY_CANCEL_REASON.to_string()
-            } else {
-                order.cancel_source_reason.clone()
-            };
-            report.cancel_reason = Some(reason);
-        }
+        apply_post_only_rejection(order, &mut report);
 
         Ok(Some(report))
     }
@@ -6183,97 +6307,87 @@ impl OKXHttpClient {
         })
     }
 
-    /// Requests spot margin position status reports from account balance.
+    /// Requests spot position status reports derived from net wallet balances.
     ///
-    /// Spot margin positions appear in `/api/v5/account/balance` as balance sheet items
-    /// with non-zero `liab` (liability) or `spotInUseAmt` fields, rather than in the
-    /// positions endpoint. This method fetches the balance and converts any margin
-    /// positions into position status reports.
+    /// Reports the signed base currency `cashBal` of each cached spot pair quoted in
+    /// `quote_currency`, as `LONG` or `SHORT` according to its sign. A balance that rounds to
+    /// zero is omitted from bulk requests and reported `FLAT` for a targeted request. A pair
+    /// quoted in another currency gets no report.
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails or parsing fails.
+    /// Returns an error if the request fails, the response contains no account, `cashBal` or `liab`
+    /// cannot be parsed exactly, the balance sum overflows or loses precision, or the quantity
+    /// cannot be represented.
     ///
     /// # References
     ///
     /// <https://www.okx.com/docs-v5/en/#trading-account-rest-api-get-balance>
-    pub async fn request_spot_margin_position_reports(
+    pub async fn request_spot_position_reports(
         &self,
         account_id: AccountId,
+        instrument_id: Option<InstrumentId>,
+        quote_currency: Ustr,
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
+        let covered: Vec<(InstrumentId, Ustr, u8)> = {
+            let cache = self.instruments_cache.load();
+            let instruments: Vec<&InstrumentAny> = match instrument_id {
+                Some(instrument_id) => cache
+                    .get(&instrument_id.symbol.inner())
+                    .into_iter()
+                    .collect(),
+                None => cache.values().collect(),
+            };
+
+            instruments
+                .into_iter()
+                .filter_map(|instrument| {
+                    let base_currency = spot_position_base_currency(instrument, quote_currency)?;
+                    Some((
+                        instrument.id(),
+                        base_currency.code,
+                        instrument.size_precision(),
+                    ))
+                })
+                .collect()
+        };
+
+        if covered.is_empty() {
+            return Ok(Vec::new());
+        }
+
         let accounts = self
             .inner
             .get_balance()
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
+        anyhow::ensure!(
+            !accounts.is_empty(),
+            "OKX balance response contained no account"
+        );
 
         let ts_init = self.generate_ts_init();
         let mut reports = Vec::new();
 
-        // Build a base-currency lookup over the cached spot pairs once per
-        // call. Restricting to `CurrencyPair` (spot) ensures a derivative
-        // sharing the same base (e.g. `BTC-USDT-SWAP`) is never reported as
-        // a spot margin position with the wrong instrument id or size
-        // precision.
-        //
-        // When multiple spot pairs share the same base currency, prefer the
-        // dominant OKX quote (USDT, then USDC, then USD) so a live
-        // `BTC-USDT` margin position stays reported under `BTC-USDT.OKX`
-        // rather than being redirected to `BTC-USD.OKX` or any other
-        // lexically-earlier pair. Unknown quotes fall back to a stable
-        // lexical order by symbol, matching OKX's own listing precedence
-        // and keeping the selection deterministic across runs.
-        let cache_snapshot = self.instruments_cache.load();
-        let mut candidates: Vec<&InstrumentAny> = cache_snapshot
-            .values()
-            .filter(|inst| matches!(inst, InstrumentAny::CurrencyPair(_)))
-            .collect();
-        candidates.sort_by(|a, b| {
-            let a_sym = a.id().symbol.as_str().to_string();
-            let b_sym = b.id().symbol.as_str().to_string();
-            spot_quote_priority(&a_sym)
-                .cmp(&spot_quote_priority(&b_sym))
-                .then_with(|| a_sym.cmp(&b_sym))
-        });
+        for (covered_id, base_code, size_precision) in covered {
+            let (position_side, quantity) =
+                parse_spot_position_quantity(&accounts, base_code, size_precision)?;
 
-        let mut by_base: AHashMap<Ustr, (InstrumentId, u8)> = AHashMap::new();
-
-        for inst in candidates {
-            if let Some(base) = inst.base_currency() {
-                let base_code = base.code;
-                by_base
-                    .entry(base_code)
-                    .or_insert_with(|| (inst.id(), inst.size_precision()));
+            if quantity.is_zero() && instrument_id.is_none() {
+                continue;
             }
-        }
 
-        for account in accounts {
-            for balance in account.details {
-                let ccy_str = balance.ccy.as_str();
-
-                let Some((instrument_id, size_precision)) =
-                    by_base.get(&Ustr::from(ccy_str)).copied()
-                else {
-                    log::debug!("Skipping balance for {ccy_str} - no matching instrument in cache");
-                    continue;
-                };
-
-                match parse_spot_margin_position_from_balance(
-                    &balance,
-                    account_id,
-                    instrument_id,
-                    size_precision,
-                    ts_init,
-                ) {
-                    Ok(Some(report)) => reports.push(report),
-                    Ok(None) => {} // No margin position for this currency
-                    Err(e) => {
-                        log::error!(
-                            "Failed to parse spot margin position from balance for {ccy_str}: {e}"
-                        );
-                    }
-                }
-            }
+            reports.push(PositionStatusReport::new(
+                account_id,
+                covered_id,
+                position_side,
+                quantity,
+                ts_init,
+                ts_init,
+                None,
+                None,
+                None,
+            ));
         }
 
         Ok(reports)
@@ -6849,6 +6963,7 @@ impl OKXHttpClient {
             new_callback_ratio,
             new_callback_spread,
             new_active_px: new_activation_price.map(|p| p.to_string()),
+            adv_chase_params: Vec::new(),
         };
 
         self.amend_algo_order(request).await
@@ -7164,6 +7279,46 @@ impl OKXHttpClient {
         callback_spread: Option<String>,
         activation_price: Option<Price>,
     ) -> Result<OKXPlaceAlgoOrderResponse, OKXHttpError> {
+        let request = Self::algo_order_request(
+            instrument_id,
+            td_mode,
+            client_order_id,
+            order_side,
+            order_type,
+            quantity,
+            quote_quantity,
+            trigger_price,
+            trigger_type,
+            limit_price,
+            reduce_only,
+            position_side,
+            close_fraction,
+            callback_ratio,
+            callback_spread,
+            activation_price,
+        )?;
+        self.place_algo_order(request).await
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn algo_order_request(
+        instrument_id: InstrumentId,
+        td_mode: OKXTradeMode,
+        client_order_id: ClientOrderId,
+        order_side: OrderSide,
+        order_type: OrderType,
+        quantity: Quantity,
+        quote_quantity: bool,
+        trigger_price: Option<Price>,
+        trigger_type: Option<TriggerType>,
+        limit_price: Option<Price>,
+        reduce_only: Option<bool>,
+        position_side: Option<PositionSide>,
+        close_fraction: Option<String>,
+        callback_ratio: Option<String>,
+        callback_spread: Option<String>,
+        activation_price: Option<Price>,
+    ) -> Result<OKXPlaceAlgoOrderRequest, OKXHttpError> {
         if !matches!(order_side, OrderSide::Buy | OrderSide::Sell) {
             return Err(OKXHttpError::ValidationError(
                 "Invalid order side".to_string(),
@@ -7194,164 +7349,39 @@ impl OKXHttpClient {
             None
         };
 
-        let trigger_px_type_enum = trigger_type.map_or(OKXTriggerType::Last, Into::into);
-
-        let uses_close_fraction = close_fraction.is_some();
-
-        let (
-            algo_type,
-            sz,
-            trigger_px,
-            order_px,
-            trigger_px_type,
-            sl_trigger_px,
-            sl_ord_px,
-            sl_trigger_px_type,
-            tp_trigger_px,
-            tp_ord_px,
-            tp_trigger_px_type,
-            pos_side,
-            reduce_only,
-        ) = if uses_close_fraction || tgt_ccy.is_some() {
-            if order_type == OrderType::TrailingStopMarket {
-                return Err(OKXHttpError::ValidationError(
-                    "OKX close_fraction does not support TrailingStopMarket".to_string(),
-                ));
-            }
-
-            let trigger_px = trigger_price.map(|p| p.to_string()).ok_or_else(|| {
-                OKXHttpError::ValidationError(
-                    "OKX conditional orders require trigger_price".to_string(),
-                )
-            })?;
-
-            let close_order_px =
-                if matches!(order_type, OrderType::StopLimit | OrderType::LimitIfTouched) {
-                    limit_price.map(|p| p.to_string()).ok_or_else(|| {
-                        OKXHttpError::ValidationError(format!(
-                            "OKX {order_type:?} close_fraction orders require limit_price"
-                        ))
-                    })?
-                } else {
-                    "-1".to_string()
-                };
-
-            let (
-                sl_trigger_px,
-                sl_ord_px,
-                sl_trigger_px_type,
-                tp_trigger_px,
-                tp_ord_px,
-                tp_trigger_px_type,
-            ) = match order_type {
-                OrderType::StopMarket | OrderType::StopLimit => (
-                    Some(trigger_px),
-                    Some(close_order_px),
-                    Some(trigger_px_type_enum),
-                    None,
-                    None,
-                    None,
-                ),
-                OrderType::MarketIfTouched | OrderType::LimitIfTouched => (
-                    None,
-                    None,
-                    None,
-                    Some(trigger_px),
-                    Some(close_order_px),
-                    Some(trigger_px_type_enum),
-                ),
-                _ => {
-                    return Err(OKXHttpError::ValidationError(format!(
-                        "OKX close_fraction is only supported for stop/touched conditional orders, received {order_type:?}"
-                    )));
-                }
-            };
-
-            (
-                OKXAlgoOrderType::Conditional,
-                (!uses_close_fraction).then(|| quantity.to_string()),
-                None,
-                None,
-                None,
-                sl_trigger_px,
-                sl_ord_px,
-                sl_trigger_px_type,
-                tp_trigger_px,
-                tp_ord_px,
-                tp_trigger_px_type,
-                if uses_close_fraction {
-                    Some(position_side.map_or(OKXPositionSide::Net, Into::into))
-                } else {
-                    position_side.map(Into::into)
-                },
-                if uses_close_fraction {
-                    Some(true)
-                } else {
-                    reduce_only
-                },
-            )
+        let uses_conditional_leg = close_fraction.is_some() || tgt_ccy.is_some();
+        let ord_type = if uses_conditional_leg {
+            OKXAlgoOrderType::Conditional
         } else {
-            let algo_type = conditional_order_to_algo_type(order_type)
-                .map_err(|e| OKXHttpError::ValidationError(e.to_string()))?;
-
-            let order_px = if matches!(order_type, OrderType::StopLimit | OrderType::LimitIfTouched)
-            {
-                limit_price.map(|p| p.to_string())
-            } else if order_type == OrderType::TrailingStopMarket {
-                None
-            } else {
-                Some("-1".to_string())
-            };
-
-            (
-                algo_type,
-                Some(quantity.to_string()),
-                trigger_price.map(|p| p.to_string()),
-                order_px,
-                Some(trigger_px_type_enum),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                position_side.map(Into::into),
-                reduce_only,
-            )
+            conditional_order_to_algo_type(order_type)
+                .map_err(|e| OKXHttpError::ValidationError(e.to_string()))?
         };
 
-        let reduce_only = if position_side.is_some() {
-            okx_reduce_only_wire_value(
-                instrument_type,
-                td_mode,
-                order_side,
-                position_side,
-                reduce_only,
-            )
-            .map_err(OKXHttpError::ValidationError)?
-        } else {
-            reduce_only
+        let order_px = match order_type {
+            OrderType::StopLimit | OrderType::LimitIfTouched => limit_price.map(|p| p.to_string()),
+            OrderType::TrailingStopMarket => None,
+            _ => Some("-1".to_string()),
         };
 
-        let request = OKXPlaceAlgoOrderRequest {
+        let mut request = OKXPlaceAlgoOrderRequest {
             inst_id: instrument_id.symbol.as_str().to_string(),
             inst_id_code: None,
             td_mode,
             side: okx_side,
-            ord_type: algo_type,
-            sz,
+            ord_type,
+            sz: Some(quantity.to_string()),
             algo_cl_ord_id: Some(client_order_id.as_str().to_string()),
-            trigger_px,
+            trigger_px: trigger_price.map(|p| p.to_string()),
             order_px,
-            trigger_px_type,
-            sl_trigger_px,
-            sl_ord_px,
-            sl_trigger_px_type,
-            tp_trigger_px,
-            tp_ord_px,
-            tp_trigger_px_type,
+            trigger_px_type: Some(trigger_type.map_or(OKXTriggerType::Last, Into::into)),
+            sl_trigger_px: None,
+            sl_ord_px: None,
+            sl_trigger_px_type: None,
+            tp_trigger_px: None,
+            tp_ord_px: None,
+            tp_trigger_px_type: None,
             tgt_ccy,
-            pos_side,
+            pos_side: position_side.map(Into::into),
             close_position: None,
             tag: Some(OKX_NAUTILUS_BROKER_ID.to_string()),
             reduce_only,
@@ -7360,9 +7390,77 @@ impl OKXHttpClient {
             callback_spread,
             active_px: activation_price.map(|p| p.to_string()),
             ccy,
+            advance_ord_type: None,
+            adv_chase_params: Vec::new(),
         };
 
-        self.place_algo_order(request).await
+        if uses_conditional_leg {
+            Self::apply_conditional_algo_leg(&mut request, order_type)?;
+        }
+
+        if position_side.is_some() {
+            request.reduce_only = okx_reduce_only_wire_value(
+                instrument_type,
+                td_mode,
+                order_side,
+                position_side,
+                request.reduce_only,
+            )
+            .map_err(OKXHttpError::ValidationError)?;
+        }
+
+        Ok(request)
+    }
+
+    fn apply_conditional_algo_leg(
+        request: &mut OKXPlaceAlgoOrderRequest,
+        order_type: OrderType,
+    ) -> Result<(), OKXHttpError> {
+        if order_type == OrderType::TrailingStopMarket {
+            return Err(OKXHttpError::ValidationError(
+                "OKX close_fraction does not support TrailingStopMarket".to_string(),
+            ));
+        }
+
+        let trigger_px = request.trigger_px.take().ok_or_else(|| {
+            OKXHttpError::ValidationError(
+                "OKX conditional orders require trigger_price".to_string(),
+            )
+        })?;
+
+        let order_px = request.order_px.take().ok_or_else(|| {
+            OKXHttpError::ValidationError(format!(
+                "OKX {order_type:?} close_fraction orders require limit_price"
+            ))
+        })?;
+
+        let trigger_px_type = request.trigger_px_type.take();
+
+        match order_type {
+            OrderType::StopMarket | OrderType::StopLimit => {
+                request.sl_trigger_px = Some(trigger_px);
+                request.sl_ord_px = Some(order_px);
+                request.sl_trigger_px_type = trigger_px_type;
+            }
+            OrderType::MarketIfTouched | OrderType::LimitIfTouched => {
+                request.tp_trigger_px = Some(trigger_px);
+                request.tp_ord_px = Some(order_px);
+                request.tp_trigger_px_type = trigger_px_type;
+            }
+            _ => {
+                return Err(OKXHttpError::ValidationError(format!(
+                    "OKX close_fraction is only supported for stop/touched conditional orders, received {order_type:?}"
+                )));
+            }
+        }
+
+        if request.close_fraction.is_some() {
+            request.sz = None;
+            request.pos_side = request.pos_side.or(Some(OKXPositionSide::Net));
+            request.reduce_only = Some(true);
+        }
+
+        Ok(())
     }
 
     /// Cancels an algo order using domain types.
@@ -7417,9 +7515,34 @@ impl OKXHttpClient {
                 None,
                 false,
                 None,
+                None,
             )
             .await?
             .reports)
+    }
+
+    pub(crate) async fn request_targeted_algo_order_status_reports(
+        &self,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        algo_id: Option<VenueOrderId>,
+        client_order_id: Option<ClientOrderId>,
+    ) -> anyhow::Result<AlgoOrderReportSweep> {
+        self.request_algo_order_status_reports_sweep(
+            account_id,
+            None,
+            Some(instrument_id),
+            algo_id.map(|id| id.to_string()),
+            client_order_id,
+            None,
+            Some(1),
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -7436,9 +7559,12 @@ impl OKXHttpClient {
         end: Option<Timestamp>,
         require_complete_active_coverage: bool,
         max_history_pages: Option<u32>,
+        regular_orders: Option<&RegularOrderReportSweep>,
     ) -> anyhow::Result<AlgoOrderReportSweep> {
         let mut instruments_cache: AHashMap<Ustr, InstrumentAny> = AHashMap::new();
         let mut ambiguous_triggered_child_ids = AHashSet::new();
+        let mut chase_orders = AHashMap::new();
+        let mut remaining_chase_recoveries = MAX_CHASE_DETAIL_LOOKUPS;
         let has_specific_lookup = algo_id.is_some() || algo_client_order_id.is_some();
         let start_ns = start.map(UnixNanos::from);
         let end_ns = end.map(UnixNanos::from);
@@ -7481,6 +7607,7 @@ impl OKXHttpClient {
                         reports,
                         complete,
                         ambiguous_triggered_child_ids,
+                        chase_orders,
                     });
                 }
                 Err(e) => return Err(e.into()),
@@ -7504,8 +7631,19 @@ impl OKXHttpClient {
                     &mut seen,
                     &mut reports,
                     &mut ambiguous_triggered_child_ids,
+                    &mut chase_orders,
+                    &mut remaining_chase_recoveries,
+                    regular_orders,
                 )
                 .await?;
+
+            if !complete
+                && orders
+                    .iter()
+                    .any(|order| order.advance_ord_type == Some(OKXAdvanceOrderType::Chase))
+            {
+                return Err(OKXUnresolvedChaseOrderError(instrument_id).into());
+            }
 
             if let Some(limit) = limit {
                 reports.truncate(limit as usize);
@@ -7515,6 +7653,7 @@ impl OKXHttpClient {
                 reports,
                 complete,
                 ambiguous_triggered_child_ids,
+                chase_orders,
             });
         }
 
@@ -7604,6 +7743,9 @@ impl OKXHttpClient {
                         &mut seen,
                         &mut reports,
                         &mut ambiguous_triggered_child_ids,
+                        &mut chase_orders,
+                        &mut remaining_chase_recoveries,
+                        regular_orders,
                     )
                     .await
                 {
@@ -7630,6 +7772,7 @@ impl OKXHttpClient {
                         reports,
                         complete,
                         ambiguous_triggered_child_ids,
+                        chase_orders,
                     });
                 }
             }
@@ -7676,6 +7819,9 @@ impl OKXHttpClient {
                         &mut seen,
                         &mut reports,
                         &mut ambiguous_triggered_child_ids,
+                        &mut chase_orders,
+                        &mut remaining_chase_recoveries,
+                        regular_orders,
                     )
                     .await?;
 
@@ -7687,6 +7833,7 @@ impl OKXHttpClient {
                         reports,
                         complete,
                         ambiguous_triggered_child_ids,
+                        chase_orders,
                     });
                 }
             }
@@ -7696,6 +7843,7 @@ impl OKXHttpClient {
             reports,
             complete,
             ambiguous_triggered_child_ids,
+            chase_orders,
         })
     }
 
@@ -7792,25 +7940,26 @@ impl OKXHttpClient {
         seen: &mut AHashMap<(String, String), usize>,
         reports: &mut Vec<OrderStatusReport>,
         ambiguous_triggered_child_ids: &mut AHashSet<VenueOrderId>,
+        chase_orders: &mut AHashMap<ClientOrderId, ChaseOrderLink>,
+        remaining_chase_recoveries: &mut usize,
+        regular_orders: Option<&RegularOrderReportSweep>,
     ) -> anyhow::Result<bool> {
         let mut complete = true;
 
         for order in orders {
             let key = (order.algo_id.clone(), order.algo_cl_ord_id.clone());
 
-            let has_ambiguous_children = order.ord_id_list.len() > 1
-                || !order.sub_algo_id_list.is_empty()
-                || matches!(
-                    order.ord_id_list.as_slice(),
-                    [child_order_id]
-                        if !order.ord_id.is_empty() && child_order_id != &order.ord_id
-                );
+            let has_swept_open_child = order.advance_ord_type == Some(OKXAdvanceOrderType::Chase)
+                && matches!(order.sub_algo_id_list.as_slice(), [chase_id] if !chase_id.is_empty()
+                    && regular_orders.and_then(|sweep| sweep.regular_by_algo_id.get(&VenueOrderId::new(chase_id)))
+                        .is_some_and(|link| link.has_open_order));
+
+            let active = is_open_okx_algo(order.state) || has_swept_open_child;
 
             // An unknown pending state cannot establish that the order is terminal
-            if !(from_pending_source && order.state == OKXAlgoOrderStatus::Unknown)
-                && report_ts_outside_window(order.u_time, start_ns, end_ns)
-                && !is_open_okx_algo(order.state)
-            {
+            let may_be_open =
+                active || (from_pending_source && order.state == OKXAlgoOrderStatus::Unknown);
+            if !may_be_open && report_ts_outside_window(order.u_time, start_ns, end_ns) {
                 continue;
             }
 
@@ -7818,19 +7967,17 @@ impl OKXHttpClient {
                 instrument.clone()
             } else {
                 match self
-                    .resolve_report_instrument(
-                        order.inst_id,
-                        order.inst_type,
-                        false,
-                        is_open_okx_algo(order.state),
-                        None,
-                    )
+                    .resolve_report_instrument(order.inst_id, order.inst_type, false, active, None)
                     .await?
                 {
                     InstrumentResolution::Found(instrument) => {
                         instruments_cache.insert(order.inst_id, (*instrument).clone());
                         *instrument
                     }
+                    _ if has_swept_open_child => anyhow::bail!(
+                        "Could not resolve instrument for active OKX chase order {}",
+                        order.algo_id,
+                    ),
                     InstrumentResolution::Skip => continue,
                     InstrumentResolution::Incomplete => {
                         complete = false;
@@ -7839,9 +7986,11 @@ impl OKXHttpClient {
                 }
             };
 
-            let report = match parse_http_algo_order(order, account_id, &instrument, ts_init) {
+            let mut report = match parse_http_algo_order(order, account_id, &instrument, ts_init) {
                 Ok(report) => report,
-                Err(e) if !from_pending_source && is_open_okx_algo(order.state) => return Err(e),
+                Err(e) if has_swept_open_child || (!from_pending_source && active) => {
+                    return Err(e);
+                }
                 Err(e) => {
                     log::warn!("Failed to parse algo order report: {e}");
                     complete = false;
@@ -7849,13 +7998,22 @@ impl OKXHttpClient {
                 }
             };
 
-            if has_ambiguous_children && report.order_status == OrderStatus::Triggered {
-                log::warn!(
-                    "Algo order {} has ambiguous child order identifiers",
-                    order.algo_id,
-                );
-                ambiguous_triggered_child_ids.insert(report.venue_order_id);
-            }
+            let resolved = self
+                .apply_algo_report_links(
+                    order,
+                    &mut report,
+                    ambiguous_triggered_child_ids,
+                    chase_orders,
+                    remaining_chase_recoveries,
+                    regular_orders,
+                )
+                .await;
+            anyhow::ensure!(
+                resolved || !has_swept_open_child,
+                "Could not resolve OKX chase ownership for algo order {}",
+                order.algo_id,
+            );
+            complete &= resolved;
 
             match seen.get(&key).copied() {
                 Some(index) if is_order_status_report_more_advanced(&report, &reports[index]) => {
@@ -7870,6 +8028,245 @@ impl OKXHttpClient {
         }
 
         Ok(complete)
+    }
+
+    async fn apply_algo_report_links(
+        &self,
+        order: &OKXOrderAlgo,
+        report: &mut OrderStatusReport,
+        ambiguous_triggered_child_ids: &mut AHashSet<VenueOrderId>,
+        chase_orders: &mut AHashMap<ClientOrderId, ChaseOrderLink>,
+        remaining_chase_recoveries: &mut usize,
+        regular_orders: Option<&RegularOrderReportSweep>,
+    ) -> bool {
+        if order.advance_ord_type == Some(OKXAdvanceOrderType::Chase)
+            && let Some(client_order_id) = report.client_order_id
+        {
+            match Box::pin(self.recover_chase_report(
+                order,
+                report,
+                remaining_chase_recoveries,
+                regular_orders,
+            ))
+            .await
+            {
+                Ok(link) => {
+                    chase_orders.insert(client_order_id, link);
+                    return true;
+                }
+                Err(e) => {
+                    log::warn!("Failed to recover OKX chase trigger {}: {e}", order.algo_id);
+
+                    if report.order_status == OrderStatus::Triggered {
+                        ambiguous_triggered_child_ids.insert(report.venue_order_id);
+                    }
+
+                    return false;
+                }
+            }
+        }
+
+        let ambiguous = order.ord_id_list.len() > 1
+            || !order.sub_algo_id_list.is_empty()
+            || matches!(order.ord_id_list.as_slice(), [id] if !order.ord_id.is_empty() && id != &order.ord_id);
+
+        if ambiguous && report.order_status == OrderStatus::Triggered {
+            log::warn!(
+                "Algo order {} has ambiguous child order identifiers",
+                order.algo_id
+            );
+            ambiguous_triggered_child_ids.insert(report.venue_order_id);
+        }
+
+        true
+    }
+
+    async fn recover_chase_report(
+        &self,
+        parent: &OKXOrderAlgo,
+        report: &mut OrderStatusReport,
+        remaining: &mut usize,
+        regular_orders: Option<&RegularOrderReportSweep>,
+    ) -> anyhow::Result<ChaseOrderLink> {
+        let mut link = ChaseOrderLink {
+            instrument_id: report.instrument_id,
+            parent: VenueOrderId::new(&parent.algo_id),
+            chase: None,
+            regular: None,
+        };
+
+        if parent.sub_algo_id_list.is_empty() && report.order_status != OrderStatus::Triggered {
+            return Ok(link);
+        }
+
+        let [chase_id] = parent.sub_algo_id_list.as_slice() else {
+            anyhow::bail!("Expected a single spawned OKX chase algo ID");
+        };
+
+        anyhow::ensure!(!chase_id.is_empty(), "OKX returned an empty chase algo ID");
+        anyhow::ensure!(*remaining > 0, "OKX chase lookup limit reached");
+        *remaining -= 1;
+
+        let chase_orders = self
+            .inner
+            .get_algo_order(GetAlgoOrderParams {
+                algo_id: Some(chase_id.clone()),
+                algo_cl_ord_id: None,
+            })
+            .await?;
+
+        let [chase] = chase_orders.as_slice() else {
+            anyhow::bail!("Expected one OKX chase order for {chase_id}");
+        };
+
+        anyhow::ensure!(
+            chase.algo_id == *chase_id
+                && chase.inst_id == parent.inst_id
+                && chase.ord_type == OKXAlgoOrderType::Chase
+                && chase.side == parent.side,
+            "OKX chase order does not match trigger {}",
+            parent.algo_id,
+        );
+
+        let chase_id = VenueOrderId::new(chase_id);
+        link.chase = Some(chase_id);
+        let mut regular_ids = chase
+            .ord_id_list
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(chase.ord_id.as_str()))
+            .filter(|id| !id.is_empty());
+        let regular_id = regular_ids.next();
+        anyhow::ensure!(
+            regular_ids.all(|id| Some(id) == regular_id),
+            "OKX chase order has multiple regular order IDs"
+        );
+
+        let regular_id = if let Some(regular_id) = regular_id {
+            Some(VenueOrderId::new(regular_id))
+        } else if let Some(regular_orders) = regular_orders {
+            // OKX may only surface the link on the regular order's algoId.
+            linked_regular_order_id(&regular_orders.regular_by_algo_id, chase_id)?
+        } else {
+            self.lookup_chase_regular_order(chase, chase_id).await?
+        };
+
+        let chase_ts = parse_millisecond_timestamp(chase.u_time);
+
+        if let Some(venue_order_id) = regular_id {
+            let chase_closed = matches!(
+                chase.state,
+                OKXAlgoOrderStatus::Canceled
+                    | OKXAlgoOrderStatus::OrderFailed
+                    | OKXAlgoOrderStatus::Filled
+            );
+
+            let swept_report = regular_orders.and_then(|sweep| {
+                sweep.reports.iter().find(|regular| {
+                    regular.venue_order_id == venue_order_id
+                        && regular.instrument_id == report.instrument_id
+                        && regular.order_side == report.order_side
+                })
+            });
+
+            let conflicting_snapshot = swept_report.is_some_and(|regular| {
+                chase_closed && regular.order_status.is_open() && chase_ts > regular.ts_last
+            });
+
+            let regular_report =
+                if let Some(regular_report) = swept_report.filter(|_| !conflicting_snapshot) {
+                    regular_report.clone()
+                } else {
+                    self.request_order_status_report_by_venue_order_id(
+                        report.account_id,
+                        report.instrument_id,
+                        venue_order_id,
+                    )
+                    .await?
+                    .context("OKX chase regular order details are missing")?
+                };
+
+            anyhow::ensure!(
+                !chase_closed || regular_report.order_status.is_closed(),
+                "OKX chase {chase_id} is terminal but its regular order still reports as open",
+            );
+
+            link.regular = Some(venue_order_id);
+            report.venue_order_id = venue_order_id;
+
+            report.order_status = if regular_report.order_status == OrderStatus::Rejected {
+                OrderStatus::Canceled
+            } else {
+                regular_report.order_status
+            };
+
+            report.quantity = regular_report.quantity;
+            report.filled_qty = regular_report.filled_qty;
+            report.avg_px = regular_report.avg_px;
+            report.cancel_reason = regular_report.cancel_reason;
+            report.ts_last = report.ts_last.max(regular_report.ts_last);
+        } else {
+            report.order_status = match chase.state {
+                OKXAlgoOrderStatus::Live
+                | OKXAlgoOrderStatus::Pause
+                | OKXAlgoOrderStatus::OrderPlaced => OrderStatus::Accepted,
+                OKXAlgoOrderStatus::Canceled | OKXAlgoOrderStatus::OrderFailed => {
+                    OrderStatus::Canceled
+                }
+                status => {
+                    anyhow::bail!("OKX chase order has state {status:?} without a regular order ID")
+                }
+            };
+
+            report.venue_order_id = chase_id;
+        }
+
+        report.ts_last = report.ts_last.max(chase_ts);
+        Ok(link)
+    }
+
+    async fn lookup_chase_regular_order(
+        &self,
+        order: &OKXOrderAlgo,
+        chase_id: VenueOrderId,
+    ) -> anyhow::Result<Option<VenueOrderId>> {
+        let inst_id = order.inst_id.to_string();
+
+        let pending_params = GetOrderListParams {
+            inst_type: Some(order.inst_type),
+            inst_id: Some(inst_id.clone()),
+            ..Default::default()
+        };
+
+        let history_params = GetOrderHistoryParams {
+            inst_type: order.inst_type,
+            inst_id: Some(inst_id),
+            ord_type: Some(OKXOrderType::PostOnly),
+            ..Default::default()
+        };
+
+        let (pending, history) = Box::pin(async {
+            tokio::try_join!(
+                self.paginate_orders_pending(&pending_params, None),
+                self.paginate_orders_history(&history_params, None, MAX_RECONCILIATION_PAGES),
+            )
+        })
+        .await?;
+
+        let mut regular_by_algo_id = AHashMap::new();
+
+        for (orders, from_pending) in [(&pending.items, true), (&history.items, false)] {
+            for regular in orders {
+                let active = is_open_okx_order(regular.state, from_pending);
+                record_regular_algo_order(&mut regular_by_algo_id, regular, active);
+            }
+        }
+
+        anyhow::ensure!(
+            pending.complete && history.complete,
+            "OKX order pages did not establish a unique regular order for chase algo {chase_id}",
+        );
+        linked_regular_order_id(&regular_by_algo_id, chase_id)
     }
 
     pub(crate) async fn resolve_instrument(
@@ -7920,9 +8317,7 @@ impl OKXHttpClient {
         let result = if is_spread {
             self.request_spread_instrument(symbol.as_str())
                 .await
-                .inspect(|instrument| {
-                    self.cache_instrument(instrument.clone());
-                })
+                .map(|instrument| self.cache_latest_instrument(&instrument))
         } else {
             self.request_instrument(instrument_id).await
         };
@@ -8008,6 +8403,28 @@ fn parse_historical_candlestick(
     };
 
     Ok(bar)
+}
+
+fn apply_post_only_rejection(order: &OKXOrderHistory, report: &mut OrderStatusReport) {
+    let post_only_rejected = order.state == OKXOrderStatus::Canceled
+        && report.filled_qty.is_zero()
+        && (order.cancel_source == OKX_POST_ONLY_CANCEL_SOURCE
+            || order.cancel_source_reason.contains("POST_ONLY"));
+
+    if !post_only_rejected {
+        return;
+    }
+
+    report.order_status = OrderStatus::Rejected;
+    report.post_only = true;
+
+    let reason = if order.cancel_source_reason.is_empty() {
+        OKX_POST_ONLY_CANCEL_REASON.to_string()
+    } else {
+        order.cancel_source_reason.clone()
+    };
+
+    report.cancel_reason = Some(reason);
 }
 
 fn is_open_okx_order(state: OKXOrderStatus, from_pending_source: bool) -> bool {
@@ -8115,14 +8532,65 @@ fn parse_http_algo_order(
         tgt_ccy: None,
         fee: None,
         fee_ccy: None,
-        advance_ord_type: None,
+        advance_ord_type: order.advance_ord_type.clone(),
+        adv_chase_params: order.adv_chase_params.clone(),
+        sub_algo_id_list: order.sub_algo_id_list.clone(),
     };
 
     parse_algo_order_status_report(&msg, instrument, account_id, ts_init)
+}
+
+fn record_regular_algo_order(
+    by_algo_id: &mut AHashMap<VenueOrderId, RegularAlgoOrderLink>,
+    order: &OKXOrderHistory,
+    active: bool,
+) {
+    if let Some(algo_id) = order.algo_id.filter(|id| !id.is_empty()) {
+        let ord_id = VenueOrderId::new(order.ord_id);
+        by_algo_id
+            .entry(VenueOrderId::new(algo_id))
+            .and_modify(|link| {
+                if link.venue_order_id != Some(ord_id) {
+                    link.venue_order_id = None;
+                }
+
+                link.has_open_order |= active;
+            })
+            .or_insert(RegularAlgoOrderLink {
+                venue_order_id: Some(ord_id),
+                has_open_order: active,
+            });
+    }
+}
+
+fn linked_regular_order_id(
+    by_algo_id: &AHashMap<VenueOrderId, RegularAlgoOrderLink>,
+    chase_id: VenueOrderId,
+) -> anyhow::Result<Option<VenueOrderId>> {
+    match by_algo_id.get(&chase_id).map(|link| link.venue_order_id) {
+        Some(Some(id)) => Ok(Some(id)),
+        None => Ok(None),
+        Some(None) => anyhow::bail!("Multiple regular orders link to OKX chase algo {chase_id}"),
+    }
 }
 
 fn reconciliation_history_page_limit(max_pages: Option<u32>) -> usize {
     max_pages.map_or(MAX_RECONCILIATION_PAGES, |pages| {
         (pages as usize).min(MAX_RECONCILIATION_PAGES)
     })
+}
+
+/// Returns the base currency whose cash balance a wallet-derived position report covers for
+/// `instrument`, or `None` when the instrument is not a spot pair quoted in `quote_currency`.
+fn spot_position_base_currency(
+    instrument: &InstrumentAny,
+    quote_currency: Ustr,
+) -> Option<Currency> {
+    if !matches!(instrument, InstrumentAny::CurrencyPair(_))
+        || instrument.quote_currency().code != quote_currency
+    {
+        return None;
+    }
+
+    instrument.base_currency()
 }

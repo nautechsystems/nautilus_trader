@@ -22,7 +22,7 @@ use std::{hash::Hash, time::Duration};
 use indexmap::IndexMap;
 use nautilus_common::live::dst;
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct RecencyMap<K> {
     inner: IndexMap<K, dst::time::Instant>,
 }
@@ -59,7 +59,7 @@ where
 
     #[must_use]
     pub(crate) fn within(&self, key: &K, window: Duration) -> bool {
-        self.elapsed(key).is_some_and(|elapsed| elapsed < window)
+        self.within_at(key, dst::time::Instant::now(), window)
     }
 
     #[must_use]

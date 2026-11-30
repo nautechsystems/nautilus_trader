@@ -105,7 +105,7 @@ pub struct HyperliquidPublicTrade {
 }
 
 /// Impact prices reported by Hyperliquid for venue-side execution estimates.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HyperliquidImpactPrices {
     /// Impact bid price.
     pub bid: Price,
@@ -114,7 +114,7 @@ pub struct HyperliquidImpactPrices {
 }
 
 /// Normalized per-instrument entry within `allDexsAssetCtxs`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HyperliquidDexAssetCtx {
     /// Hyperliquid dex identifier. The default perp dex uses the empty string.
     pub dex: String,

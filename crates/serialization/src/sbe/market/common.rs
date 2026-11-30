@@ -48,7 +48,7 @@ pub(super) const GROUP_HEADER_16_LENGTH: usize = 4;
 
 const VAR_STRING16_MAX_LEN: usize = (u16::MAX - 1) as usize;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(in crate::sbe) struct MessageHeader {
     pub block_length: u16,
     pub template_id: u16,
@@ -311,7 +311,7 @@ pub(super) fn validate_precision(field: &'static str, precision: u8) -> Result<(
 }
 
 // Sentinel byte that marks an optional bool as absent (None)
-const OPTIONAL_BOOL_NULL: u8 = 0xFF;
+const OPTIONAL_BOOL_NULL: u8 = 0xff;
 
 #[must_use]
 pub(super) fn encode_optional_bool(value: Option<bool>) -> u8 {

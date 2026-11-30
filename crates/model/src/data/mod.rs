@@ -139,7 +139,7 @@ pub enum Data {
 ///
 /// This is a type-level descriptor, not a decoded data value. [`Data::BookDeltas`] maps to
 /// [`NautilusDataType::OrderBookDelta`] because both share the same storage and request family.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NautilusDataType {
     /// User-defined data type identified by `type_name`.
     Custom { type_name: String },
@@ -880,7 +880,7 @@ impl FromDataBatch for DefiData {
 
 /// Catalog record selector used to query Arrow-backed persisted records.
 #[derive(
-    Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize, strum::Display, strum::EnumIter,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, strum::Display, strum::EnumIter, Serialize, Deserialize,
 )]
 pub enum NautilusRecordType {
     AccountState,

@@ -55,7 +55,7 @@ impl ClientConfig for KalshiExecutionClientConfig {
 ///
 /// Streaming is limited to `instrument_ids` on the data config. Construction requires the
 /// calling thread's data-event sender because the client cannot install one later.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader._libnautilus.kalshi", from_py_object)
@@ -124,7 +124,7 @@ impl KalshiDataClientFactory {
 ///
 /// The node supplies `trader_id`. The client always uses a USD cash account and netting OMS.
 /// A bound execution sender is installed during construction; `start` installs the sender again.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader._libnautilus.kalshi", from_py_object)
@@ -274,6 +274,7 @@ mod tests {
             http_timeout_secs: 41,
             ws_timeout_secs: 43,
             exchange_index: 3,
+            subaccount: 7,
             transport_backend: TransportBackend::Sockudo,
         }
     }

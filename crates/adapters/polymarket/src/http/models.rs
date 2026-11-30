@@ -78,7 +78,7 @@ macro_rules! impl_gamma_response_serde {
 /// `expiration` is part of the wire body but NOT part of the EIP-712 signed
 /// struct in V2 (the protocol enforces it server-side). `"0"` means no
 /// expiration. All other fields appear inside the signed struct.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PolymarketOrder {
     pub salt: u64,
@@ -192,7 +192,7 @@ pub struct PolymarketTradeReport {
 /// A market response from the Gamma API `GET /markets`.
 ///
 /// References: <https://docs.polymarket.com/developers/gamma-markets-api/get-markets>
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(remote = "Self", rename_all = "camelCase")]
 pub struct GammaMarket {
     /// Original Gamma response as a JSON string, before normalization or enrichment.
@@ -406,7 +406,7 @@ pub struct GammaMarket {
 
 impl_gamma_response_serde!(GammaMarket);
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FeeSchedule {
     #[serde(
@@ -439,7 +439,7 @@ impl FeeSchedule {
 }
 
 /// Crypto market resolution configuration returned by Gamma.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CryptoMarketConfig {
     pub id: String,
@@ -466,7 +466,7 @@ where
 /// Events are parent containers grouping related markets (e.g., an election
 /// event contains multiple outcome markets). Each event's `markets` array
 /// contains full [`GammaMarket`] objects.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(remote = "Self", rename_all = "camelCase")]
 pub struct GammaEvent {
     /// Original Gamma response as a JSON string, before normalization or enrichment.
@@ -534,7 +534,7 @@ pub struct GammaEvent {
 impl_gamma_response_serde!(GammaEvent);
 
 /// A tag from the Gamma API `GET /tags`.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GammaTag {
     /// Tag identifier.
     pub id: String,
@@ -545,7 +545,7 @@ pub struct GammaTag {
 }
 
 /// Response from the Gamma API `GET /public-search`.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SearchResponse {
     /// Matching markets.
     #[serde(default)]
@@ -592,7 +592,7 @@ pub struct ClobBookResponse {
 }
 
 /// A single outcome token in a CLOB market response.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClobMarketToken {
     pub token_id: String,
     pub outcome: String,
@@ -606,7 +606,7 @@ pub struct ClobMarketToken {
 }
 
 /// A daily reward rate in a CLOB market response.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClobMarketRewardRate {
     pub asset_address: String,
     #[serde(
@@ -617,7 +617,7 @@ pub struct ClobMarketRewardRate {
 }
 
 /// Reward configuration in a CLOB market response.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClobMarketRewards {
     pub rates: Option<Vec<ClobMarketRewardRate>>,
     #[serde(
@@ -635,7 +635,7 @@ pub struct ClobMarketRewards {
 }
 
 /// Response from CLOB `GET /markets/{condition_id}`.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClobMarketResponse {
     pub enable_order_book: Option<bool>,
     pub active: Option<bool>,
@@ -855,7 +855,7 @@ mod tests {
         assert_eq!(order.original_size, dec!(100.0000));
         assert_eq!(order.price, dec!(0.5000));
         assert_eq!(order.size_matched, dec!(25.0000));
-        assert_eq!(order.created_at, 1703875200);
+        assert_eq!(order.created_at, 1_703_875_200);
         assert!(order.expiration.is_none());
         assert_eq!(order.associate_trades, Some(vec!["0xabc001".to_string()]));
     }
@@ -979,7 +979,7 @@ mod tests {
         let order: PolymarketOrder = load("http_signed_order.json");
         let debug = format!("{order:?}");
 
-        assert_eq!(order.salt, 123456789);
+        assert_eq!(order.salt, 123_456_789);
         assert_eq!(order.maker, "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266");
         assert_eq!(order.maker_amount, dec!(100000000));
         assert_eq!(order.taker_amount, dec!(50000000));
@@ -1258,7 +1258,7 @@ mod tests {
             "asset": "eth",
             "duration": "15m",
             "twapEnabled": true,
-            "twapLookbackSeconds": 9_223_372_036_854_775_808u64,
+            "twapLookbackSeconds": 9_223_372_036_854_775_808_u64,
         });
 
         let result = serde_json::from_value::<CryptoMarketConfig>(crypto_market_config);
@@ -1704,7 +1704,7 @@ mod tests {
         assert_eq!(trades[0].side, PolymarketOrderSide::Sell);
         assert_eq!(trades[0].price, dec!(0.7));
         assert_eq!(trades[0].size, dec!(92.59));
-        assert_eq!(trades[0].timestamp, 1786179735);
+        assert_eq!(trades[0].timestamp, 1_786_179_735);
         assert_eq!(
             trades[0].transaction_hash,
             "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -1715,7 +1715,7 @@ mod tests {
         assert_eq!(trades[1].side, PolymarketOrderSide::Buy);
         assert_eq!(trades[1].price, dec!(0.709999959));
         assert_eq!(trades[1].size, dec!(1.464786));
-        assert_eq!(trades[1].timestamp, 1786179730);
+        assert_eq!(trades[1].timestamp, 1_786_179_730);
         assert_eq!(
             trades[1].transaction_hash,
             "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -1728,7 +1728,7 @@ mod tests {
         assert_eq!(trades[2].side, PolymarketOrderSide::Buy);
         assert_eq!(trades[2].price, dec!(0.2972581967));
         assert_eq!(trades[2].size, dec!(244));
-        assert_eq!(trades[2].timestamp, 1786179726);
+        assert_eq!(trades[2].timestamp, 1_786_179_726);
         assert_eq!(
             trades[2].transaction_hash,
             "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"

@@ -40,6 +40,7 @@ use alloy::{
     transports::http::reqwest::{Client, redirect::Policy},
 };
 use alloy_primitives::Address;
+use nautilus_core::consts::NAUTILUS_USER_AGENT;
 use nautilus_polymarket::{
     common::credential::{EvmPrivateKey, RelayerApiKey},
     positions::{PolymarketPositionClient, PolymarketPositionOutcome, amounts::pusd_to_base_units},
@@ -128,7 +129,10 @@ async fn run(
     let private_key = EvmPrivateKey::new(private_key)?;
     let signer = PrivateKeySigner::from_str(private_key.as_hex())?;
     let wallet = EthereumWallet::from(signer);
-    let client = Client::builder().redirect(Policy::none()).build()?;
+    let client = Client::builder()
+        .user_agent(NAUTILUS_USER_AGENT)
+        .redirect(Policy::none())
+        .build()?;
     let provider = ProviderBuilder::new()
         .with_chain_id(POLYGON_CHAIN_ID)
         .wallet(wallet)
@@ -184,7 +188,10 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
-    use axum::{Router, http::StatusCode};
+    use axum::{
+        Router,
+        http::{HeaderMap, StatusCode},
+    };
 
     use super::*;
 
@@ -207,7 +214,10 @@ mod tests {
         let destination_task = tokio::spawn(async move {
             axum::serve(destination, destination_router).await.unwrap();
         });
-        let origin_router = Router::new().fallback(move || async move {
+
+        let origin_router = Router::new().fallback(move |headers: HeaderMap| async move {
+            assert_eq!(headers["user-agent"], NAUTILUS_USER_AGENT);
+
             (
                 StatusCode::TEMPORARY_REDIRECT,
                 [("location", format!("http://{target}/rpc"))],

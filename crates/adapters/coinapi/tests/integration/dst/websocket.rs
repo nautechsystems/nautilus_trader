@@ -33,7 +33,7 @@ use nautilus_coinapi::websocket::{
     error::Error,
     messages::{Channel, CoinApiWsMessage, DataType, Frame, ScopeChange, Subscription},
 };
-use nautilus_core::string::secret::SecretString;
+use nautilus_core::{consts::NAUTILUS_USER_AGENT, string::secret::SecretString};
 use nautilus_network::{
     dst::{
         net::{TcpListener, TcpStream},
@@ -130,17 +130,16 @@ async fn bounded<F: Future>(future: F) -> F::Output {
         .unwrap()
 }
 
-// Returns the socket and its upgrade-request API key and referrer headers
 #[allow(
     clippy::result_large_err,
     reason = "tungstenite fixes the handshake callback error type"
 )]
-async fn accept(listener: &TcpListener) -> (Socket, [String; 2]) {
+async fn accept(listener: &TcpListener) -> (Socket, [String; 3]) {
     let (stream, _) = listener.accept().await.unwrap();
-    let headers = Arc::new(Mutex::new([String::new(), String::new()]));
+    let headers = Arc::new(Mutex::new(Default::default()));
     let captured = Arc::clone(&headers);
     let socket = accept_hdr_async(stream, move |request: &Request, response: Response| {
-        *captured.lock().unwrap() = ["x-coinapi-key", "x-referrer"]
+        *captured.lock().unwrap() = ["x-coinapi-key", "x-referrer", "user-agent"]
             .map(|name| request.headers()[name].to_str().unwrap().to_owned());
         Ok(response)
     })
@@ -216,7 +215,7 @@ async fn subscribe_pins_upgrade_headers_and_union_scope() {
         let (headers, frames, extra_frame, extra_connection) = peer.await.unwrap();
         client.close().await;
 
-        assert_eq!(headers, ["test-api-key", "nautilus"]);
+        assert_eq!(headers, ["test-api-key", "nautilus", NAUTILUS_USER_AGENT]);
         assert_eq!(
             frames,
             [
@@ -811,7 +810,7 @@ async fn disconnect_reconnects_and_replays_scope() {
 
         let (initial, headers, replay, _second) = peer.await.unwrap();
         assert_eq!(initial, [HELLO_BTC, HELLO_BTC_ETH]);
-        assert_eq!(headers, ["test-api-key", "nautilus"]);
+        assert_eq!(headers, ["test-api-key", "nautilus", NAUTILUS_USER_AGENT]);
         assert_eq!(replay, HELLO_BTC_ETH);
         client.close().await;
     })
@@ -867,6 +866,8 @@ async fn reconnect_notice_keeps_streaming_until_server_close() {
 async fn error_frame_retires_channel_without_replay() {
     bounded(async {
         let (listener, address) = listener().await;
+        let (quiet, retired) = tokio::sync::oneshot::channel();
+
         let peer = task::spawn(async move {
             let (mut socket, _) = accept(&listener).await;
             next_text(&mut socket).await;
@@ -893,6 +894,7 @@ async fn error_frame_retires_channel_without_replay() {
                         .unwrap_or(true);
             }
 
+            quiet.send(()).unwrap();
             let (mut resubscribed, _) = accept(&listener).await;
             let hello = next_text(&mut resubscribed).await;
             let pause = initial_at.elapsed();
@@ -909,7 +911,7 @@ async fn error_frame_retires_channel_without_replay() {
         );
         assert!(!format!("{error:?}").contains("test-api-key"));
 
-        time::sleep(Duration::from_millis(700)).await;
+        retired.await.unwrap();
         client.subscribe(subscription(TRADES, BTC)).await.unwrap();
 
         let (replayed, hello, pause, _socket) = peer.await.unwrap();
@@ -1008,6 +1010,7 @@ async fn data_config_routes_websocket_through_explicit_proxy(#[case] backend: Tr
                 assert_eq!(request.uri().path(), "/v1/");
                 assert_eq!(request.headers()["x-coinapi-key"], "test-api-key");
                 assert_eq!(request.headers()["x-referrer"], "nautilus");
+                assert_eq!(request.headers()["user-agent"], NAUTILUS_USER_AGENT);
                 assert!(!request.headers().contains_key("proxy-authorization"));
                 Ok(response)
             })
@@ -1032,7 +1035,8 @@ async fn data_config_routes_websocket_through_explicit_proxy(#[case] backend: Tr
             vec![
                 "Host: coinapi.invalid:80",
                 "Proxy-Authorization: Basic dXNlcjpzZWNyZXQ=",
-                "Proxy-Connection: Keep-Alive"
+                "Proxy-Connection: Keep-Alive",
+                &format!("User-Agent: {NAUTILUS_USER_AGENT}"),
             ]
         );
         assert_eq!(hello, HELLO_BTC);

@@ -16,6 +16,9 @@
 Parquet catalog regression tests.
 """
 
+import os
+from pathlib import Path
+
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -32,6 +35,40 @@ from nautilus_trader.persistence.catalog_to_df import CatalogOutput
 from nautilus_trader.persistence.catalog_to_df import query_catalog
 
 
+@pytest.mark.parametrize(
+    "directory",
+    [
+        "C# work",
+        "a%20b",
+        pytest.param(
+            "a?b",
+            marks=pytest.mark.skipif(os.name == "nt", reason="Invalid Windows name"),
+        ),
+    ],
+)
+def test_parquet_bars_round_trip_with_url_syntax_in_root(tmp_path: Path, directory: str) -> None:
+    """
+    Preserve literal URL characters in local catalog roots.
+    """
+    root = tmp_path / directory / "catalog"
+    root.mkdir(parents=True)
+    catalog = ParquetDataCatalog(str(root))
+    bars = [TestDataProviderPyo3.bar_5decimal()]
+    catalog.write_bars(bars)
+    for identifiers in [None, [str(bars[0].bar_type)]]:
+        assert catalog.query_bars(identifiers=identifiers) == bars
+
+        for optimize in [True, False]:
+            assert (
+                catalog.query(
+                    NautilusDataType.Bar,
+                    identifiers=identifiers,
+                    optimize_file_loading=optimize,
+                )
+                == bars
+            )
+
+
 def test_parquet_roundtrip_and_dataframe_preserve_nanoseconds(tmp_path) -> None:
     """
     Verify parquet roundtrip and dataframe preserve nanoseconds.
@@ -39,9 +76,9 @@ def test_parquet_roundtrip_and_dataframe_preserve_nanoseconds(tmp_path) -> None:
     catalog = ParquetDataCatalog(str(tmp_path))
     timestamps = [1_700_000_000_000_000_001, 1_700_000_000_000_000_123]
     quotes = [TestDataProviderPyo3.quote_tick(ts_event=ts - 1, ts_init=ts) for ts in timestamps]
-    catalog.write_quote_ticks(quotes)
+    catalog.write_quotes(quotes)
 
-    actual = catalog.query_quote_ticks()
+    actual = catalog.query_quotes()
     table = query_catalog(catalog, NautilusDataType.QuoteTick, output=CatalogOutput.ARROW)
     physical = pq.read_table(next(tmp_path.rglob("*.parquet")))
 
@@ -76,7 +113,7 @@ def test_parquet_converts_current_feather_stream(tmp_path) -> None:
 
     catalog.convert_stream_to_data("run", NautilusDataType.QuoteTick)
 
-    assert catalog.query_quote_ticks() == [quote]
+    assert catalog.query_quotes() == [quote]
 
 
 def test_parquet_converts_feather_stream_for_environment(tmp_path) -> None:
@@ -92,11 +129,11 @@ def test_parquet_converts_feather_stream_for_environment(tmp_path) -> None:
     writer.close()
 
     catalog.convert_stream_to_data("run", NautilusDataType.QuoteTick)
-    backtest_quotes = catalog.query_quote_ticks()
+    backtest_quotes = catalog.query_quotes()
     catalog.convert_stream_to_data("run", NautilusDataType.QuoteTick, environment=Environment.LIVE)
 
     assert backtest_quotes == []
-    assert catalog.query_quote_ticks() == [quote]
+    assert catalog.query_quotes() == [quote]
 
 
 def test_parquet_backend_is_builtin() -> None:

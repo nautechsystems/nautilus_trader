@@ -153,7 +153,7 @@ fn bench_order_exists(c: &mut Criterion) {
     group.finish();
 }
 
-#[derive(Copy, Clone)]
+#[derive(Clone, Copy)]
 enum DeleteCase {
     /// First bid (oldest at its level): hash index lookup + bucket head shift.
     BidHead,

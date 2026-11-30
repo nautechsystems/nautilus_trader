@@ -36,11 +36,11 @@ use crate::{
     decode::{
         MboDeltaBuffer, decode_imbalance_msg, decode_instrument_def_msg, decode_mbo_msg,
         decode_mbp10_msg, decode_record, decode_statistics_msg, decode_status_msg,
-        is_supported_stat_type,
+        is_supported_stat_type, skip_glbx_outright_without_multiplier,
     },
     symbology::{
         MetadataCache, check_consistent_symbology, decode_nautilus_instrument_id,
-        infer_symbology_type, raw_symbol,
+        infer_symbology_type, nautilus_symbol, raw_symbol,
     },
     types::{DatabentoImbalance, DatabentoPublisher, DatabentoStatistics, PublisherId},
 };
@@ -52,6 +52,7 @@ use crate::{
 #[derive(Clone)]
 pub struct DatabentoHistoricalClient {
     futures_year_digits: FuturesYearDigits,
+    share_class_space: bool,
     credential: Credential,
     clock: &'static AtomicTime,
     inner: Arc<databento::HistoricalClient>,
@@ -74,7 +75,7 @@ pub struct RangeQueryParams {
 }
 
 /// Result containing dataset date range information.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct DatasetRange {
     pub start: String,
     pub end: String,
@@ -126,6 +127,13 @@ impl DatabentoHistoricalClient {
     #[must_use]
     pub fn with_futures_year_digits(mut self, futures_year_digits: FuturesYearDigits) -> Self {
         self.futures_year_digits = futures_year_digits;
+        self
+    }
+
+    /// Spells a share class with a space in instrument IDs (`BRK.B` -> `BRK B`).
+    #[must_use]
+    pub fn with_share_class_space(mut self, share_class_space: bool) -> Self {
+        self.share_class_space = share_class_space;
         self
     }
 
@@ -181,6 +189,7 @@ impl DatabentoHistoricalClient {
         Ok(Self {
             clock,
             futures_year_digits: FuturesYearDigits::default(),
+            share_class_space: true,
             inner: Arc::new(client),
             publisher_venue_map: Arc::new(publisher_venue_map),
             symbol_venue_map: Arc::new(AtomicMap::new()),
@@ -318,6 +327,10 @@ impl DatabentoHistoricalClient {
         let mut futures_symbols = Vec::new();
 
         while let Some(msg) = decoder.decode_record::<dbn::InstrumentDefMsg>().await? {
+            if skip_glbx_outright_without_multiplier(msg) {
+                continue;
+            }
+
             let record = dbn::RecordRef::from(msg);
             let sym_map = self.symbol_venue_map.load();
             let mut instrument_id = decode_nautilus_instrument_id(
@@ -326,6 +339,7 @@ impl DatabentoHistoricalClient {
                 &self.publisher_venue_map,
                 &sym_map,
                 self.futures_year_digits,
+                self.share_class_space,
                 &self.futures_symbols.load(),
                 Some(&requested_symbols),
             )?;
@@ -341,7 +355,9 @@ impl DatabentoHistoricalClient {
 
             match decode_instrument_def_msg(msg, instrument_id, None, None) {
                 Ok(Some(instrument)) => {
-                    if instrument.raw_symbol() != instrument.id().symbol {
+                    if nautilus_symbol(instrument.raw_symbol().as_str(), self.share_class_space)
+                        != instrument.id().symbol
+                    {
                         let date = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(
                             msg.ts_recv,
                         ))?
@@ -354,7 +370,7 @@ impl DatabentoHistoricalClient {
 
                     instruments.push(instrument);
                 }
-                Ok(None) => {} // Decoder logged a warning for the unsupported class
+                Ok(None) => {}
                 Err(e) => anyhow::bail!("Failed to decode instrument {instrument_id}: {e}"),
             }
         }
@@ -1052,6 +1068,7 @@ impl DatabentoHistoricalClient {
             &self.publisher_venue_map,
             &self.symbol_venue_map.load(),
             self.futures_year_digits,
+            self.share_class_space,
             &self.futures_symbols.load(),
             Some(requested_symbols),
         )
@@ -1064,7 +1081,13 @@ impl DatabentoHistoricalClient {
             .symbols
             .iter()
             .map(|symbol| {
-                let raw = raw_symbol(symbol, &params.dataset, self.futures_year_digits);
+                let raw = raw_symbol(
+                    symbol,
+                    &params.dataset,
+                    self.futures_year_digits,
+                    self.share_class_space,
+                );
+
                 if raw != *symbol {
                     requested_symbols.insert(Symbol::from(symbol.as_str()));
                 }
@@ -1395,6 +1418,10 @@ mod tests {
         let mut replacement = definitions[0].clone();
         replacement.maturity_year = 2036;
         definitions.push(replacement);
+        let mut missing_multiplier = definitions[0].clone();
+        missing_multiplier.unit_of_measure_qty = dbn::UNDEF_PRICE;
+        definitions.insert(1, missing_multiplier);
+
         let metadata = dbn::Metadata::builder()
             .dataset("GLBX.MDP3")
             .schema(Some(dbn::Schema::Definition))

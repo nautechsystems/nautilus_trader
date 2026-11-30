@@ -20,7 +20,7 @@ use nautilus_model::defi::{PoolIdentifier, SharedDex};
 ///
 /// This event typically occurs when a new pool is created and
 /// the initial price and tick are set.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct InitializeEvent {
     /// The decentralized exchange where the event happened.
     pub dex: SharedDex,

@@ -585,7 +585,7 @@ pub fn transform_row_to_dex_pool_data(
 }
 
 /// A data transfer object that maps database rows to persisted execution transaction records.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutionTransactionRow {
     pub wallet_address: Option<String>,
     pub nonce: u64,
@@ -596,7 +596,7 @@ pub struct ExecutionTransactionRow {
 }
 
 /// Values persisted when reserving durable ownership of an execution intent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutionIntentInsert {
     pub chain_id: u32,
     pub wallet_address: String,
@@ -615,7 +615,7 @@ pub struct ExecutionIntentInsert {
 }
 
 /// A durable execution intent which owns the active signer slot and optional client order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutionIntentRow {
     pub id: i64,
     pub schema_version: i16,

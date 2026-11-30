@@ -29,7 +29,7 @@ use crate::{
 };
 
 /// Error returned when [`OrderList::validate`] fails.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum OrderListValidationError {
     /// The order list contains no client order IDs.
     #[error("OrderList {order_list_id} has no orders")]
@@ -59,7 +59,7 @@ pub enum OrderListValidationError {
 /// from the first order; orders may target different instruments at that
 /// venue. Downstream consumers that need a per-order instrument should
 /// resolve each order from the cache.
-#[derive(Clone, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)

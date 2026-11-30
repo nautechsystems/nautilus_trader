@@ -59,7 +59,7 @@ const NODE_NAME: &str = "POLYMARKET-ELECTION-SUB-001";
 const EVENT_SLUG: &str = "presidential-election-winner-2028";
 
 /// Configuration for the election trade subscriber actor.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct ElectionSubscriberConfig {
     base: DataActorConfig,
     client_id: ClientId,

@@ -65,7 +65,8 @@ By default, HTTPS uses system trust without a client certificate. Set `certs_dir
   fails without a matching pair.
 - **Server trust**: All HTTPS requests from that client use bundled web PKI roots plus other certificates
   in the directory instead of system trust. Use a dedicated directory with restricted write access,
-  because those additional certificates become trust anchors.
+  because those additional certificates become trust anchors. On Unix, a world-writable directory
+  logs a warning.
 - **Simulation**: Setting `certs_dir` fails client creation; client certificates are unsupported.
 
 ### Proxy routing
@@ -113,6 +114,8 @@ from lower layers are unchanged; TLS certificate errors and dependency logs can 
 Buffered requests advertise gzip unless default or per-request headers set `Accept-Encoding`. The client
 decodes gzip and removes `Content-Encoding` and `Content-Length` from selected headers. Unsupported or corrupt
 encodings fail regardless of status; responses whose method or status forbids content are not decoded.
+With `Content-Encoding: gzip` and zero wire bytes, the client returns the response without decoding and
+preserves its status and selected headers.
 
 Received and decoded bodies have separate 100 MiB default limits. Oversized declared lengths fail before
 reading; chunked or unbounded bodies stop at the limit on received bytes. The request deadline includes
@@ -285,8 +288,9 @@ backends use `rustls` for `wss://` connections and set `TCP_NODELAY` on paths wh
 the TCP stream.
 
 :::warning
-A recognized SOCKS proxy URL logs a warning and **connects directly** because WebSocket SOCKS
-tunneling is not implemented. Malformed proxy URLs and other unsupported schemes return an error.
+Malformed proxy URLs and unsupported schemes return an error. This includes SOCKS, because
+WebSocket SOCKS tunneling is not implemented. The client **never connects directly** when
+`proxy_url` is set.
 :::
 
 ### Inbound size limits

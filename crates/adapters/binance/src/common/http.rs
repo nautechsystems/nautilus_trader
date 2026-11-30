@@ -46,7 +46,7 @@ type SharedBlock = Arc<Mutex<Option<HttpBlock>>>;
 static HTTP_BACKOFF: LazyLock<Mutex<AHashMap<HttpScope, SharedBlock>>> =
     LazyLock::new(|| Mutex::new(AHashMap::new()));
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct BinanceHttpBackoff {
     ip: SharedBlock,
     orders: Option<SharedBlock>,
@@ -236,7 +236,7 @@ impl BinanceHttpBackoff {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum BinanceHttpEndpointScope {
     Environment(BinanceEnvironment),
     Custom {
@@ -270,7 +270,7 @@ impl BinanceHttpEndpointScope {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct HttpScope {
     product: HttpScopeProduct,
     endpoint: BinanceHttpEndpointScope,
@@ -280,13 +280,13 @@ struct HttpScope {
 
 /// Distinguishes standard-product quota pools from the Portfolio Margin pool, whose IP weight
 /// budget is shared by every PAPI request and separate from each standard product host.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum HttpScopeProduct {
     Standard(BinanceProductType),
     Papi,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum HttpBlock {
     Until(Instant),
     Unknown,

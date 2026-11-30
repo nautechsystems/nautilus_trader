@@ -2,13 +2,11 @@
 
 ## 1. Install
 
-Set up a Python 3.13 or 3.14 environment and install the package:
+Set up a Python 3.13-3.15 environment and install the package:
 
 ```bash
 pip install -U --pre nautilus_trader
 ```
-
-Python 3.15 requires a [source build](installation.md#from-source) or a development wheel until the next PyPI release.
 
 PyPI publishes NautilusTrader 2.x as `2.0.0rcN` pre-releases. Include `--pre` until `2.0.0` is
 released. Confirm the install with:
@@ -56,9 +54,9 @@ in-memory data but has no live-trading path.
 :::warning[One node per process]
 Running multiple `BacktestNode` or `LiveNode` instances concurrently in the same
 process is not supported due to global singleton state. Sequential execution with
-proper disposal between runs is supported. A replacement `LiveNode` on the same
-thread also requires dropping the previous node, or releasing all references to
-it in Python, before construction.
+proper disposal between runs is supported. The `LiveNode` construction guard
+applies across all threads. Before building a replacement, drop the previous
+node or release all Python references to it on its owning thread.
 
 See [Processes and threads](../concepts/architecture.md#processes-and-threads) for
 details.

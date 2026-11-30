@@ -75,7 +75,7 @@ const ITERATION_COUNT: usize = 1_000;
 const BASE_TS_NS: u64 = 1_735_689_600_000_000_000;
 const ACCOUNT_ID: &str = "ACCOUNT-001";
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct EventCounts {
     accepted: usize,
     filled: usize,

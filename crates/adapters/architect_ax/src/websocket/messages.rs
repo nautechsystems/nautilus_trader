@@ -45,7 +45,7 @@ use crate::{
 ///
 /// Contains raw venue types for downstream consumers to parse
 /// into Nautilus domain objects.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum AxDataWsMessage {
     /// Parsed market data message from the venue.
     MdMessage(AxMdMessage),
@@ -862,7 +862,7 @@ pub struct AxWsCancelRejected {
 ///
 /// This enum uses serde's tagged deserialization to automatically
 /// discriminate between different event types based on the "t" field.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "t")]
 pub enum AxWsOrderEvent {
     /// Heartbeat message.
@@ -900,7 +900,7 @@ pub enum AxWsOrderEvent {
 /// Internal raw response from the Ax orders WebSocket.
 ///
 /// Response messages have "rid" and "res" fields.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) enum AxWsOrderResponse {
     /// Place order response (res has "oid").
     PlaceOrder(AxWsPlaceOrderResponse),
@@ -913,7 +913,7 @@ pub(crate) enum AxWsOrderResponse {
 }
 
 /// Internal raw message from the Ax orders WebSocket.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) enum AxOrdersWsFrame {
     /// Error response message (has "rid" and "err").
     Error(AxWsOrderErrorResponse),
@@ -927,7 +927,7 @@ pub(crate) enum AxOrdersWsFrame {
 ///
 /// Contains venue-level events and responses for downstream consumers
 /// to parse into Nautilus domain objects.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum AxOrdersWsMessage {
     /// Venue-level order event.
     Event(Box<AxWsOrderEvent>),
@@ -962,7 +962,7 @@ pub enum AxOrdersWsMessage {
 }
 
 /// Represents an error event surfaced by the WebSocket client.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct AxWsError {
     /// Error code from Ax.
     pub code: Option<String>,
@@ -1020,7 +1020,7 @@ impl From<AxWsErrorResponse> for AxWsError {
 /// Identity and event context for a tracked order.
 ///
 /// Retained through uncertain request outcomes until definitive terminal evidence.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct OrderMetadata {
     /// Trader ID for event generation.
     pub trader_id: TraderId,
@@ -1182,7 +1182,7 @@ mod tests {
             po: false,
             st: None,
             tag: Some("Nautilus".to_string()),
-            cid: Some(1234567890),
+            cid: Some(1_234_567_890),
         };
 
         let json = serde_json::to_string(&msg).unwrap();
@@ -1197,7 +1197,7 @@ mod tests {
         assert_eq!(parsed["tif"], "GTC");
         assert_eq!(parsed["po"], false);
         assert_eq!(parsed["tag"], "Nautilus");
-        assert_eq!(parsed["cid"], 1234567890);
+        assert_eq!(parsed["cid"], 1_234_567_890);
         assert!(parsed.get("order_type").is_none());
         assert!(parsed.get("trigger_price").is_none());
         assert!(parsed.get("st").is_none());
@@ -1398,7 +1398,7 @@ mod tests {
     fn test_load_order_heartbeat_from_file() {
         let json = include_str!("../../test_data/ws_order_heartbeat.json");
         let msg: AxWsHeartbeat = serde_json::from_str(json).unwrap();
-        assert_eq!(msg.ts, 1609459200);
+        assert_eq!(msg.ts, 1_609_459_200);
     }
 
     #[rstest]
@@ -1500,7 +1500,7 @@ mod tests {
         assert_eq!(orders[1].oid, "O-01KF4QM3K9FJZWYA02JF9Y1FJA");
     }
 
-    #[derive(Debug, Eq, PartialEq)]
+    #[derive(Debug, PartialEq, Eq)]
     enum FrameKind {
         Error,
         ListResponse,

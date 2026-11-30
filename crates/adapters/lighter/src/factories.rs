@@ -49,7 +49,7 @@ impl ClientConfig for LighterExecutionClientConfig {
 }
 
 /// Factory for creating Lighter data clients.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.lighter", from_py_object,)
@@ -101,7 +101,7 @@ impl DataClientFactory for LighterDataClientFactory {
 }
 
 /// Factory for creating Lighter execution clients.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.lighter", from_py_object,)
@@ -162,6 +162,10 @@ impl ExecutionClientFactory for LighterExecutionClientFactory {
 
     fn config_type(&self) -> &'static str {
         "LighterExecutionClientConfig"
+    }
+
+    fn requires_order_retention_on_command_timeout(&self) -> bool {
+        true
     }
 }
 

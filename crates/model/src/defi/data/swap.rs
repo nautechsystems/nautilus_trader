@@ -27,7 +27,7 @@ use crate::{
 };
 
 /// Raw swap data directly from the blockchain event log.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct RawSwapData {
     /// Amount of token0 involved in the swap (positive = in, negative = out).
     pub amount0: I256,
@@ -54,7 +54,7 @@ impl RawSwapData {
 /// This structure captures both the raw blockchain data from a swap event and
 /// optionally includes computed market-oriented trade information. It serves as
 /// the primary data structure for tracking and analyzing DEX swap activity.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)

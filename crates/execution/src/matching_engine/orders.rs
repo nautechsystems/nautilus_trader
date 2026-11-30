@@ -39,7 +39,7 @@ use nautilus_model::{
 ///    `parent_instrument_id`, using `parent_order_id` and `quantity`.
 ///
 /// Each engine keeps its own book, pending fills, and fee evaluation.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct MatchingOrders {
     pub(super) pending_updates: Rc<RefCell<IndexMap<ClientOrderId, Vec<OrderUpdated>>>>,
     pub(super) cached_filled_qty: Rc<RefCell<IndexMap<ClientOrderId, Quantity>>>,
@@ -51,7 +51,7 @@ pub struct MatchingOrders {
 }
 
 /// A contingent command delivered to the order's instrument engine.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum OtoCommand {
     /// Releases a child; a parent quantity requests a sibling sizing recount after delivery.
     Release {

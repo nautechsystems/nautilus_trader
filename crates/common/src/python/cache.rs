@@ -23,8 +23,8 @@ use nautilus_core::python::to_pyvalue_err;
 use nautilus_model::defi::{Pool, PoolProfiler};
 use nautilus_model::{
     data::{
-        Bar, BarType, FundingRateUpdate, InstrumentClose, InstrumentStatus, QuoteTick, TradeTick,
-        YieldCurve,
+        Bar, BarType, CustomData, DataType, FundingRateUpdate, InstrumentClose, InstrumentStatus,
+        QuoteTick, TradeTick, YieldCurve,
         prices::{IndexPriceUpdate, MarkPriceUpdate},
     },
     enums::{AggregationSource, OmsType, OrderSide, PositionSide, PriceType},
@@ -76,7 +76,7 @@ pub fn get_global_cache_database_factory_registry() -> &'static CacheDatabaseFac
     from_py_object
 )]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PyCache(Rc<RefCell<Cache>>);
 
 impl PyCache {
@@ -257,6 +257,15 @@ impl PyCache {
             .map_err(to_pyvalue_err)
     }
 
+    /// Adds custom data as the newest entry in its bounded history.
+    ///
+    /// Each data type topic has its own history, limited by `CacheConfig::data_capacity`.
+    /// This operation updates memory only.
+    #[pyo3(name = "add_custom_data")]
+    fn py_add_custom_data(&mut self, data: CustomData) {
+        self.0.borrow_mut().add_custom_data(data);
+    }
+
     #[pyo3(name = "add_yield_curve")]
     fn py_add_yield_curve(&mut self, yield_curve: YieldCurve) -> PyResult<()> {
         self.0
@@ -322,6 +331,32 @@ impl PyCache {
     #[pyo3(name = "bars")]
     fn py_bars(&self, bar_type: BarType) -> Option<Vec<Bar>> {
         self.0.borrow().bars(&bar_type)
+    }
+
+    /// Returns the most recently added custom data for the `data_type`, or `None` if absent.
+    #[pyo3(name = "custom_data")]
+    fn py_custom_data(&self, data_type: &DataType) -> Option<CustomData> {
+        self.0.borrow().custom_data(data_type).cloned()
+    }
+
+    /// Returns custom data at `index` for the `data_type`.
+    ///
+    /// Index 0 is the most recently added item. Entries are not sorted by timestamp.
+    /// Returns `None` when no item exists at the index.
+    #[pyo3(name = "custom_data_at_index")]
+    fn py_custom_data_at_index(&self, data_type: &DataType, index: usize) -> Option<CustomData> {
+        self.0
+            .borrow()
+            .custom_data_at_index(data_type, index)
+            .cloned()
+    }
+
+    /// Returns custom data for the `data_type` in reverse insertion order.
+    ///
+    /// Entries are not sorted by timestamp. The history is empty when no data is cached.
+    #[pyo3(name = "custom_data_history")]
+    fn py_custom_data_history(&self, data_type: &DataType) -> Vec<CustomData> {
+        self.0.borrow().custom_data_history(data_type)
     }
 
     #[pyo3(name = "bar_types", signature = (aggregation_source, instrument_id=None, price_type=None))]
@@ -486,14 +521,14 @@ impl PyCache {
         self.0.borrow().book_update_count(&instrument_id)
     }
 
-    #[pyo3(name = "has_quote_ticks")]
-    fn py_has_quote_ticks(&self, instrument_id: InstrumentId) -> bool {
-        self.0.borrow().has_quote_ticks(&instrument_id)
+    #[pyo3(name = "has_quotes")]
+    fn py_has_quotes(&self, instrument_id: InstrumentId) -> bool {
+        self.0.borrow().has_quotes(&instrument_id)
     }
 
-    #[pyo3(name = "has_trade_ticks")]
-    fn py_has_trade_ticks(&self, instrument_id: InstrumentId) -> bool {
-        self.0.borrow().has_trade_ticks(&instrument_id)
+    #[pyo3(name = "has_trades")]
+    fn py_has_trades(&self, instrument_id: InstrumentId) -> bool {
+        self.0.borrow().has_trades(&instrument_id)
     }
 
     #[pyo3(name = "has_mark_prices")]
@@ -1678,7 +1713,7 @@ mod tests {
     fn test_py_cache_constructor_returns_value_error_for_invalid_config() {
         Python::initialize();
         let config = CacheConfig {
-            tick_capacity: 0,
+            data_capacity: 0,
             ..Default::default()
         };
 
@@ -1737,7 +1772,7 @@ impl CacheConfig {
         use_instance_id=None,
         flush_on_start=None,
         drop_instruments_on_reset=None,
-        tick_capacity=None,
+        data_capacity=None,
         bar_capacity=None,
         save_market_data=None,
         persist_account_events=None,
@@ -1751,7 +1786,7 @@ impl CacheConfig {
         use_instance_id: Option<bool>,
         flush_on_start: Option<bool>,
         drop_instruments_on_reset: Option<bool>,
-        tick_capacity: Option<usize>,
+        data_capacity: Option<usize>,
         bar_capacity: Option<usize>,
         save_market_data: Option<bool>,
         persist_account_events: Option<bool>,
@@ -1765,7 +1800,7 @@ impl CacheConfig {
             use_instance_id: use_instance_id.unwrap_or(false),
             flush_on_start: flush_on_start.unwrap_or(false),
             drop_instruments_on_reset: drop_instruments_on_reset.unwrap_or(true),
-            tick_capacity: tick_capacity.unwrap_or(10_000),
+            data_capacity: data_capacity.unwrap_or(10_000),
             bar_capacity: bar_capacity.unwrap_or(10_000),
             persist_account_events: persist_account_events.unwrap_or(true),
             save_market_data: save_market_data.unwrap_or(false),
@@ -1823,8 +1858,8 @@ impl CacheConfig {
     }
 
     #[getter]
-    fn tick_capacity(&self) -> usize {
-        self.tick_capacity
+    fn data_capacity(&self) -> usize {
+        self.data_capacity
     }
 
     #[getter]
@@ -1860,8 +1895,8 @@ impl Cache {
     /// All stateful fields are reset to their initial value. Instruments,
     /// currencies, and synthetics are retained when `drop_instruments_on_reset`
     /// is `false` so that repeated backtest runs can reuse the same dataset. External order claims
-    /// and execution client account, route, and external client registrations are retained so
-    /// registered strategy and client routing remain configured across resets.
+    /// and execution client account, route, external client, and OMS registrations are retained
+    /// along with strategy OMS overrides.
     #[pyo3(name = "reset")]
     fn py_reset(&mut self) {
         self.reset();
@@ -1877,9 +1912,9 @@ impl Cache {
 
     /// Purges all closed orders from the cache that are older than `buffer_secs`.
     ///
-    ///
     /// Only orders that have been closed for at least this amount of time will be purged.
     /// A value of 0 means purge all closed orders regardless of when they were closed.
+    /// Applies the spawn order retention rule in `Self.purge_order`.
     ///
     /// When `purge_from_database` is true, also requests deletion from the backing database.
     ///
@@ -1989,7 +2024,10 @@ impl Cache {
 
     /// Purges the order with the `client_order_id` from the cache (if found).
     ///
-    /// For safety, an order is prevented from being purged if it's open.
+    /// Skips open orders with a warning. Purging an order retains its fills in cached positions.
+    ///
+    /// Retains a spawn order with fills while another order in the spawn has a nonterminal OTO
+    /// child that uses the spawn's filled quantity.
     ///
     /// When `purge_from_database` is true, also requests deletion from the backing database.
     ///
@@ -2010,7 +2048,8 @@ impl Cache {
 
     /// Purges the position with the `position_id` from the cache (if found).
     ///
-    /// For safety, a position is prevented from being purged if it's open.
+    /// Skips open positions with a warning. Clears `Self.position_id` lookups that point to the
+    /// purged position. Preserves pre-fill assignments when the position has yet to be created.
     ///
     /// When `purge_from_database` is true, also requests deletion from the backing database.
     ///
@@ -2044,7 +2083,8 @@ impl Cache {
     /// A value of 0 purges all but the latest account state event.
     ///
     /// When `purge_from_database` is true, also requests deletion from the backing database.
-    /// Redis and PostgreSQL log the request and retain the full account history for replay.
+    /// Redis purges expired events and stores a replay checkpoint when it removes distinct events.
+    /// PostgreSQL retains the full history.
     ///
     /// Persistence failures are logged without failing the operation.
     ///
@@ -2144,9 +2184,10 @@ impl Cache {
     ///
     /// # Errors
     ///
-    /// Returns an error if the client order ID exists and `replace_existing` is false, a
-    /// replacement claims another order's venue order ID, or the backing reports a DeFi currency
-    /// integrity error.
+    /// Returns an error if:
+    /// - The client order ID exists and `replace_existing` is false.
+    /// - The order claims a venue order ID that belongs to another order.
+    /// - The backing reports a DeFi currency integrity error.
     #[pyo3(name = "add_order")]
     fn py_add_order(
         &mut self,
@@ -2524,15 +2565,15 @@ impl Cache {
     }
 
     /// Returns whether the cache contains quotes for the `instrument_id`.
-    #[pyo3(name = "has_quote_ticks")]
-    fn py_has_quote_ticks(&self, instrument_id: InstrumentId) -> bool {
-        self.has_quote_ticks(&instrument_id)
+    #[pyo3(name = "has_quotes")]
+    fn py_has_quotes(&self, instrument_id: InstrumentId) -> bool {
+        self.has_quotes(&instrument_id)
     }
 
     /// Returns whether the cache contains trades for the `instrument_id`.
-    #[pyo3(name = "has_trade_ticks")]
-    fn py_has_trade_ticks(&self, instrument_id: InstrumentId) -> bool {
-        self.has_trade_ticks(&instrument_id)
+    #[pyo3(name = "has_trades")]
+    fn py_has_trades(&self, instrument_id: InstrumentId) -> bool {
+        self.has_trades(&instrument_id)
     }
 
     /// Returns whether the cache contains mark price updates for the `instrument_id`.

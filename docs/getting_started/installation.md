@@ -22,12 +22,12 @@ passes compatibility checks.
 Continuous CI coverage comes from the GitHub Actions runners we build on:
 
 - `Linux (Ubuntu)` builds currently pin to `ubuntu-22.04` to keep glibc 2.35 compatibility even as `ubuntu-latest` moves ahead.
-- `macOS (ARM64)` builds run on `macos-latest`, so support tracks that runner image as it moves ahead.
+- `macOS (ARM64)` nightly wheels build on `macos-latest`, and stable wheels build on `depot-macos-26`.
 - `Windows (x86_64)` builds currently pin to `windows-2022` to keep the toolchain stable.
 
 On Linux, confirm your glibc version with `ldd --version` and ensure it reports 2.35 or newer before proceeding.
 
-For PyPI binary wheels, use Python 3.14. Install [nautilus_trader](https://pypi.org/project/nautilus_trader/)
+For PyPI binary wheels, use Python 3.13-3.15. Install [nautilus_trader](https://pypi.org/project/nautilus_trader/)
 in a virtual environment to isolate dependencies.
 
 **There are two supported ways to install**:
@@ -70,10 +70,9 @@ controlling real capital.
 Run this command outside a NautilusTrader source checkout. The repository's
 `python/pyproject.toml` sets an `exclude-newer` uv policy for reproducible development, which can
 filter out newly published wheels. Inside a source checkout, use
-[Build Python from source](#8-build-python-from-source) instead.
+[Build Python from source](#7-build-python-from-source) instead.
 
-PyPI wheels target Python 3.13-3.14.
-Python 3.15 requires a [source build](#from-source) or a development wheel until the next PyPI release.
+PyPI wheels target Python 3.13-3.15.
 Build from source when you need local Rust changes, a debug build, or a platform wheel that is not available.
 
 ### Stable 1.x wheels
@@ -270,9 +269,8 @@ cd nautilus_trader
 make sync
 ```
 
-For Python 3.15, follow the
-[environment setup](../developer_guide/environment_setup.md#1-install-dependencies) to exclude
-documentation dependencies from sync, build, and test targets. Documentation builds use Python 3.14.
+To select Python 3.15 or install documentation dependencies, see
+[environment setup](../developer_guide/environment_setup.md#1-install-dependencies).
 
 For development hosts and CI runner images, see the
 [single source of truth for versions](../developer_guide/environment_setup.md#single-source-of-truth-for-versions)
@@ -282,24 +280,7 @@ before installing pinned tools.
 The `--depth 1` flag fetches just the latest commit for a faster, lightweight clone.
 :::
 
-### 6. Install Cap'n Proto for HyperSync
-
-The [Cap'n Proto](https://capnproto.org) compiler remains available for HyperSync schema development.
-The pinned HyperSync dependencies ship generated Rust bindings, so normal builds do not regenerate
-their schemas. Use the repository script on Linux or macOS to install the pinned compiler version
-from `.nautilus-engineering/tools.toml`:
-
-```bash
-./scripts/install-capnp.sh
-```
-
-Verify: `capnp --version`
-
-:::note
-Cap'n Proto is a development dependency. It is not required when installing pre-built wheels.
-:::
-
-### 7. Set environment variables
+### 6. Set environment variables
 
 The uv project environment lives at `python/.venv`, beside `python/pyproject.toml`. Run direct uv
 project commands from `python/` or pass `--project python` from the repository root.
@@ -329,7 +310,7 @@ The `PYTHONHOME` variable is required when running `make cargo-test` with a `uv`
 Without it, tests that depend on PyO3 may fail to locate the Python runtime.
 :::
 
-### 8. Build Python from source
+### 7. Build Python from source
 
 This path builds the PyO3 package from the `python/` directory and installs it into `python/.venv`.
 Use it from a NautilusTrader source checkout when a development wheel is not available for your
@@ -341,8 +322,8 @@ From the repository root:
 make build-debug
 ```
 
-This target syncs `python/.venv`, builds the Rust extension with maturin, and regenerates Python type
-stubs. It uses `target/` for Cargo artifacts.
+This target syncs the development dependencies in `python/.venv` and builds the Rust extension with
+maturin. It uses `target/` for Cargo artifacts. Use `make py-stubs` to regenerate the Python type stubs.
 
 Run a Python example with the project environment:
 
@@ -400,7 +381,7 @@ development, which hides recently published wheels. Run install commands from an
 
 ### Wheel not found for your platform
 
-Check your Python version is 3.13-3.14 for PyPI wheels or 3.13-3.15 for development wheels,
+Check your Python version is 3.13-3.15 for PyPI or development wheels,
 and your platform is listed at the top of this page. On Linux, `ldd --version` must report glibc 2.35 or newer. Otherwise
 [build from source](#from-source).
 

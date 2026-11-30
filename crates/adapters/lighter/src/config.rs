@@ -49,7 +49,7 @@ use crate::common::{
 const WS_READONLY_QUERY_PARAM: &str = "readonly";
 
 /// Configuration for the Lighter data client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -213,7 +213,7 @@ fn ensure_readonly_ws_url(url: String) -> String {
 }
 
 /// Configuration for the Lighter execution client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -770,8 +770,8 @@ mod tests {
         LighterDeployment::Lighter,
         LighterEnvironment::Testnet,
         ExpectedDeploymentSettings {
-            http_url: "https://testnet.zklighter.elliot.ai",
-            data_ws_url: "wss://testnet.zklighter.elliot.ai/stream?readonly=true",
+            http_url: "https://api.testnet.lighter.xyz",
+            data_ws_url: "wss://api.testnet.lighter.xyz/stream?readonly=true",
             chain_id: 300,
             venue: "LIGHTER",
             currency: "USDC",

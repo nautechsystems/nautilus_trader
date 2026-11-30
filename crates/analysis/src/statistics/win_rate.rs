@@ -35,7 +35,7 @@ use crate::{Returns, statistic::PortfolioStatistic};
 /// - Tharp, V. K. (1998). *Trade Your Way to Financial Freedom*. McGraw-Hill.
 /// - Kaufman, P. J. (2013). *Trading Systems and Methods* (5th ed.). Wiley.
 #[repr(C)]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.analysis", from_py_object)

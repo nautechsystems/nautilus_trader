@@ -39,7 +39,7 @@ use crate::{
 /// - Bacon, C. R. (2008). *Practical Portfolio Performance Measurement and Attribution*
 ///   (2nd ed.). Wiley.
 #[repr(C)]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.analysis", from_py_object)

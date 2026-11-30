@@ -46,7 +46,7 @@ use crate::{
     types::{Currency, Money, Price, Quantity},
 };
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[pyo3::pyclass(
     frozen,
     name = "NautilusInstrumentType",

@@ -58,7 +58,7 @@ use crate::{
 };
 
 /// Cache structure for persistent instrument caching.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct InstrumentCache {
     /// Timestamp when cache was created.
     cache_timestamp: Timestamp,
@@ -94,7 +94,7 @@ struct InstrumentCache {
         module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct InteractiveBrokersInstrumentProvider {
     /// Configuration for the provider.
     config: InteractiveBrokersInstrumentProviderConfig,
@@ -162,7 +162,8 @@ impl InteractiveBrokersInstrumentProvider {
         config.validate()?;
 
         let symbology = Symbology::new(config.symbology_method)
-            .with_futures_year_digits(config.futures_year_digits);
+            .with_futures_year_digits(config.futures_year_digits)
+            .with_share_class_space(config.share_class_space);
 
         Ok(Self {
             config,
@@ -174,38 +175,6 @@ impl InteractiveBrokersInstrumentProvider {
             price_magnifiers: Arc::new(DashMap::new()),
             startup_initialized: Arc::new(tokio::sync::Mutex::new(false)),
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn insert_test_instrument(
-        &self,
-        instrument: InstrumentAny,
-        contract_id: i32,
-        price_magnifier: i32,
-    ) {
-        let instrument_id = instrument.id();
-        self.instruments.insert(instrument_id, instrument);
-        self.contract_id_to_instrument_id
-            .insert(contract_id, instrument_id);
-        self.contracts.insert(
-            instrument_id,
-            Contract {
-                contract_id,
-                ..Default::default()
-            },
-        );
-
-        self.price_magnifiers.insert(instrument_id, price_magnifier);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn insert_test_contract_id_mapping(
-        &self,
-        contract_id: i32,
-        instrument_id: InstrumentId,
-    ) {
-        self.contract_id_to_instrument_id
-            .insert(contract_id, instrument_id);
     }
 
     /// Initialize the provider by loading cache if configured.
@@ -344,6 +313,23 @@ impl InteractiveBrokersInstrumentProvider {
     where
         I: IntoIterator<Item = InstrumentAny>,
     {
+        self.upsert_cached_instruments(instruments, false)
+    }
+
+    pub(crate) fn update_cached_instrument(&self, instrument: InstrumentAny) {
+        if self
+            .find(&instrument.id())
+            .is_none_or(|previous| previous.ts_init() <= instrument.ts_init())
+        {
+            self.upsert_cached_instruments([instrument], true);
+        }
+    }
+
+    fn upsert_cached_instruments(
+        &self,
+        instruments: impl IntoIterator<Item = InstrumentAny>,
+        force_instrument_update: bool,
+    ) -> usize {
         let mut added = 0;
 
         for instrument in instruments {
@@ -365,7 +351,7 @@ impl InteractiveBrokersInstrumentProvider {
                 None,
                 Some(contract),
                 Some(price_magnifier),
-                false,
+                force_instrument_update,
             ) {
                 added += 1;
             }
@@ -1680,7 +1666,7 @@ impl InteractiveBrokersInstrumentProvider {
             .instrument_id_from_contract(&details.contract, resolved_venue)
             .context("Failed to convert IB contract to instrument ID")?;
 
-        let instrument = match parse_ib_contract_to_instrument(details, instrument_id) {
+        let instrument = match self.parse_contract_detail(details, instrument_id) {
             Ok(instrument) => instrument,
             Err(e) => {
                 tracing::warn!(
@@ -2372,9 +2358,9 @@ impl InteractiveBrokersInstrumentProvider {
                         .context("Failed to convert leg contract to instrument ID")?;
 
                     // Parse and cache the leg instrument
-                    let leg_instrument =
-                        parse_ib_contract_to_instrument(leg_details, leg_instrument_id)
-                            .context("Failed to parse leg instrument")?;
+                    let leg_instrument = self
+                        .parse_contract_detail(leg_details, leg_instrument_id)
+                        .context("Failed to parse leg instrument")?;
 
                     self.instruments.insert(leg_instrument_id, leg_instrument);
                     self.contract_details
@@ -2679,6 +2665,22 @@ impl InteractiveBrokersInstrumentProvider {
         );
         Ok(true)
     }
+
+    fn parse_contract_detail(
+        &self,
+        details: &ibapi::contracts::ContractDetails,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<InstrumentAny> {
+        let mut instrument = parse_ib_contract_to_instrument(details, instrument_id)?;
+        if let InstrumentAny::OptionContract(option) = &mut instrument
+            && details.under_contract_id != 0
+        {
+            option.underlying_instrument_id =
+                self.get_instrument_id_by_contract_id(details.under_contract_id);
+        }
+
+        Ok(instrument)
+    }
 }
 
 #[cfg(test)]
@@ -2701,6 +2703,38 @@ mod tests {
 
     use super::*;
     use crate::common::contract_to_json_value;
+
+    impl InteractiveBrokersInstrumentProvider {
+        pub(crate) fn insert_test_instrument(
+            &self,
+            instrument: InstrumentAny,
+            contract_id: i32,
+            price_magnifier: i32,
+        ) {
+            let instrument_id = instrument.id();
+            self.instruments.insert(instrument_id, instrument);
+            self.contract_id_to_instrument_id
+                .insert(contract_id, instrument_id);
+            self.contracts.insert(
+                instrument_id,
+                Contract {
+                    contract_id,
+                    ..Default::default()
+                },
+            );
+
+            self.price_magnifiers.insert(instrument_id, price_magnifier);
+        }
+
+        pub(crate) fn insert_test_contract_id_mapping(
+            &self,
+            contract_id: i32,
+            instrument_id: InstrumentId,
+        ) {
+            self.contract_id_to_instrument_id
+                .insert(contract_id, instrument_id);
+        }
+    }
 
     struct TestStartupLoader {
         id_calls: AtomicUsize,
@@ -2777,7 +2811,7 @@ mod tests {
 
         let config = InteractiveBrokersInstrumentProviderConfig::builder()
             .cache_path(cache_path)
-            .cache_validity_days(7u32)
+            .cache_validity_days(7_u32)
             .build();
 
         let provider = InteractiveBrokersInstrumentProvider::new(config).unwrap();
@@ -2808,6 +2842,53 @@ mod tests {
 
     fn create_test_instrument(instrument_id: InstrumentId) -> InstrumentAny {
         create_test_instrument_with_info(instrument_id, None)
+    }
+
+    #[rstest]
+    #[case::known_underlying(265_598, true)]
+    #[case::unknown_underlying(265_598, false)]
+    #[case::unset_underlying(0, true)]
+    fn test_option_underlying_uses_contract_id_mapping(
+        #[case] contract_id: i32,
+        #[case] known: bool,
+        #[values(false, true)] cache: bool,
+    ) {
+        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let underlying_id = InstrumentId::from("AAPL.NASDAQ");
+
+        if known {
+            provider
+                .contract_id_to_instrument_id
+                .insert(contract_id, underlying_id);
+        }
+
+        let mut details = opra_option_contract_details(Contract::default());
+        details.under_contract_id = contract_id;
+        let option_id = provider
+            .instrument_id_from_contract(&details.contract, Venue::from("OPRA"))
+            .unwrap();
+
+        let instrument = if cache {
+            let cached_id = provider
+                .process_contract_detail(&details, Some(option_id.venue), false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(cached_id, option_id);
+            provider.find(&cached_id).unwrap()
+        } else {
+            provider.parse_contract_detail(&details, option_id).unwrap()
+        };
+
+        let InstrumentAny::OptionContract(option) = instrument else {
+            panic!("expected OptionContract, was {instrument:?}");
+        };
+
+        assert_eq!(
+            option.underlying_instrument_id,
+            (known && contract_id != 0).then_some(underlying_id)
+        );
+        assert_eq!(option.settlement_type, None);
+        assert_eq!(option.id, option_id);
     }
 
     #[rstest]
@@ -3099,7 +3180,7 @@ mod tests {
         // Create a new provider and load the cache
         let new_config = InteractiveBrokersInstrumentProviderConfig::builder()
             .cache_path(cache_path.clone())
-            .cache_validity_days(7u32)
+            .cache_validity_days(7_u32)
             .build();
 
         let new_provider = InteractiveBrokersInstrumentProvider::new(new_config).unwrap();
@@ -3123,7 +3204,7 @@ mod tests {
     async fn test_load_cache_reads_chrono_timestamp() {
         let provider = InteractiveBrokersInstrumentProvider::new(
             InteractiveBrokersInstrumentProviderConfig::builder()
-                .cache_validity_days(7u32)
+                .cache_validity_days(7_u32)
                 .build(),
         )
         .unwrap();
@@ -3146,7 +3227,7 @@ mod tests {
         let instrument = create_test_instrument(instrument_id);
 
         let contract = Contract {
-            contract_id: 265598,
+            contract_id: 265_598,
             symbol: ibapi::contracts::Symbol::from("AAPL"),
             security_type: SecurityType::Stock,
             exchange: Exchange::from("SMART"),
@@ -3180,7 +3261,7 @@ mod tests {
                 .resolve_contract_for_instrument(instrument_id)
                 .unwrap()
                 .contract_id,
-            265598
+            265_598
         );
         assert_eq!(
             new_provider
@@ -3188,7 +3269,7 @@ mod tests {
                 .unwrap()
                 .contract
                 .contract_id,
-            265598
+            265_598
         );
     }
 
@@ -3213,7 +3294,7 @@ mod tests {
             InstrumentId::new(Symbol::from("BTCUSDT"), Venue::from("BINANCE"));
 
         let contract = Contract {
-            contract_id: 265598,
+            contract_id: 265_598,
             symbol: ibapi::contracts::Symbol::from("AAPL"),
             security_type: SecurityType::Stock,
             exchange: Exchange::from("SMART"),
@@ -3239,14 +3320,14 @@ mod tests {
                 .resolve_contract_for_instrument(ib_instrument_id)
                 .unwrap()
                 .contract_id,
-            265598
+            265_598
         );
         assert_eq!(provider.get_price_magnifier(&ib_instrument_id), 100);
     }
 
     fn create_future_contract_with_expiry_time() -> Contract {
         Contract {
-            contract_id: 515416632,
+            contract_id: 515_416_632,
             symbol: ibapi::contracts::Symbol::from("ES"),
             security_type: SecurityType::Future,
             exchange: Exchange::from("CME"),
@@ -3390,7 +3471,7 @@ mod tests {
         let instrument_id = InstrumentId::from("AAPL.NASDAQ");
 
         let contract = Contract {
-            contract_id: 265598,
+            contract_id: 265_598,
             symbol: ibapi::contracts::Symbol::from("AAPL"),
             security_type: SecurityType::Stock,
             exchange: Exchange::from("SMART"),
@@ -3425,7 +3506,7 @@ mod tests {
         let instrument_id = InstrumentId::from("AAPL.NASDAQ");
 
         let contract = Contract {
-            contract_id: 265598,
+            contract_id: 265_598,
             ..Default::default()
         };
 
@@ -3470,7 +3551,7 @@ mod tests {
         );
 
         let contract = Contract {
-            contract_id: 815824252,
+            contract_id: 815_824_252,
             symbol: ibapi::contracts::Symbol::from("ZC"),
             security_type: SecurityType::Future,
             exchange: Exchange::from("CBOT"),
@@ -3583,7 +3664,7 @@ mod tests {
     #[rstest]
     fn test_provider_rejects_duplicate_contracts_before_loading() {
         let config = serde_json::from_value(serde_json::json!({
-            "load_contracts": [{"conId": 265598}, {"conId": 265598}]
+            "load_contracts": [{"conId": 265_598}, {"conId": 265_598}]
         }))
         .unwrap();
         let error = InteractiveBrokersInstrumentProvider::new(config).unwrap_err();

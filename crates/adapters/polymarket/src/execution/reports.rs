@@ -1007,7 +1007,7 @@ impl PolymarketExecutionClient {
         }
     }
 
-    fn resolved_balance_scope(&self) -> ResolvedBalanceScope {
+    pub(super) fn resolved_balance_scope(&self) -> ResolvedBalanceScope {
         ResolvedBalanceScope::from_cache(&self.core.cache(), self.core.venue, self.core.account_id)
     }
 }
@@ -1111,14 +1111,13 @@ impl PolymarketReportClient {
             .authority
             .cached_order
             .as_ref()
-            .map(|order| {
+            .map_or_default(|order| {
                 order
                     .venue_order_ids()
                     .into_iter()
                     .copied()
                     .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+            });
 
         venue_order_ids.push(request.venue_order_id);
         let trade_ids = trades
@@ -1903,7 +1902,7 @@ pub(super) async fn fetch_collateral_balance_pusd(
         .await
         .context("failed to fetch balance")?;
 
-    let usdc_scale = Decimal::from(1_000_000u32);
+    let usdc_scale = Decimal::from(1_000_000_u32);
     Ok(balance / usdc_scale)
 }
 

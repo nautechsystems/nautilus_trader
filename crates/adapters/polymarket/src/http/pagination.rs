@@ -21,13 +21,13 @@ pub(crate) struct FetchOutcome<T> {
     pub(crate) wire: Option<String>,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Completion<S> {
     WireExhausted,
     Stopped(S),
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Completed<O, S> {
     pub(crate) output: O,
     pub(crate) completion: Completion<S>,
@@ -42,7 +42,7 @@ pub(crate) trait PageReducer<T, E> {
     fn finish(self, completion: &Completion<Self::Stop>) -> Result<Self::Output, E>;
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Cursor(String);
 
 impl AsRef<str> for Cursor {

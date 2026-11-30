@@ -138,7 +138,7 @@ impl LogWriter for StderrWriter {
 }
 
 /// Configures size-based log file rotation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FileRotateConfig {
     /// Maximum file size in bytes before rotating.
@@ -206,7 +206,7 @@ impl From<(u64, u32)> for FileRotateConfig {
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")
 )]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FileWriterConfig {
     pub directory: Option<String>,

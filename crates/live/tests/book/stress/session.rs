@@ -136,7 +136,7 @@ pub(crate) trait StressVenue: Sized + Send + 'static {
 }
 
 /// How a harness oracle counts toward a run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Coverage {
     /// Each batch is verified through [`BookStreamChecker::verify`], and every snapshot episode
     /// must be verified by the time the session stops.
@@ -146,7 +146,7 @@ pub(crate) enum Coverage {
 }
 
 /// Emitted batches for one book.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct BookProgress {
     /// Snapshot batches.
     pub(crate) snapshots: usize,
@@ -323,7 +323,6 @@ impl<V: StressVenue> Session<V> {
     /// Requires every open book to emit a new snapshot.
     pub(crate) fn expect_all(&mut self) {
         let open = self.open_books().collect::<Vec<_>>();
-
         for instrument_id in open {
             self.expect_snapshot(instrument_id);
         }
@@ -582,7 +581,6 @@ impl<V: StressVenue> Session<V> {
         };
 
         let instrument_id = deltas.instrument_id;
-
         if !self.requested.contains(&instrument_id) {
             return;
         }
@@ -596,7 +594,6 @@ impl<V: StressVenue> Session<V> {
 
         let book = self.books.entry(instrument_id).or_default();
         book.batches += 1;
-
         if deltas
             .deltas
             .first()

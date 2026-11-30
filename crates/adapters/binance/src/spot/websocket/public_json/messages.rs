@@ -27,7 +27,7 @@ use crate::{
 };
 
 /// Output message from the Spot public JSON WebSocket handler.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum BinanceSpotPublicWsMessage {
     /// Trade stream event.
     Trade(BinanceSpotTradeMsg),
@@ -69,7 +69,7 @@ pub enum BinanceSpotPublicWsCommand {
 }
 
 /// Binance WebSocket subscription request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct BinanceWsSubscription {
     /// Request method.
     pub method: BinanceWsMethod,
@@ -102,7 +102,7 @@ impl BinanceWsSubscription {
 }
 
 /// Combined stream wrapper used by `/stream` endpoint.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceCombinedStreamEvent {
     /// Stream name (e.g., `btcusdt@depth20`).
     pub stream: String,
@@ -111,7 +111,7 @@ pub struct BinanceCombinedStreamEvent {
 }
 
 /// Trade stream message.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceSpotTradeMsg {
     /// Event type.
     #[serde(rename = "e")]
@@ -140,7 +140,7 @@ pub struct BinanceSpotTradeMsg {
 }
 
 /// Best bid/ask stream message.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceSpotBookTickerMsg {
     /// Event type.
     #[serde(rename = "e", default)]
@@ -172,7 +172,7 @@ pub struct BinanceSpotBookTickerMsg {
 }
 
 /// Partial depth stream message with symbol inferred from stream name.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct BinanceSpotPartialDepthMsg {
     /// Symbol.
     pub symbol: Ustr,
@@ -185,7 +185,7 @@ pub struct BinanceSpotPartialDepthMsg {
 }
 
 /// Raw partial depth payload from Spot JSON stream.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceSpotPartialDepthPayload {
     /// Last update ID.
     #[serde(rename = "lastUpdateId")]
@@ -197,7 +197,7 @@ pub struct BinanceSpotPartialDepthPayload {
 }
 
 /// Diff depth stream message.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceSpotDepthDiffMsg {
     /// Event type.
     #[serde(rename = "e")]
@@ -223,7 +223,7 @@ pub struct BinanceSpotDepthDiffMsg {
 }
 
 /// Kline stream message.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceSpotKlineMsg {
     /// Event type.
     #[serde(rename = "e")]
@@ -240,7 +240,7 @@ pub struct BinanceSpotKlineMsg {
 }
 
 /// Kline data within kline message.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceSpotKlineData {
     /// Kline start time.
     #[serde(rename = "t")]
@@ -293,7 +293,7 @@ pub struct BinanceSpotKlineData {
 }
 
 /// Rolling 24-hour ticker stream message.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceSpotTickerMsg {
     #[serde(rename = "E")]
     pub event_time: i64,
@@ -342,7 +342,7 @@ pub struct BinanceSpotTickerMsg {
 }
 
 /// Server shutdown event sent before Binance disconnects clients.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceSpotServerShutdownMsg {
     /// Event type (`"serverShutdown"`).
     #[serde(rename = "e")]

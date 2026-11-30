@@ -21,7 +21,7 @@ use ustr::Ustr;
 
 /// Provider market mechanisms, retaining unfamiliar labels.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, AsRefStr, Display, EnumString,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 pub enum MarketMechanism {
     /// Constant product market maker.
@@ -40,7 +40,7 @@ pub enum MarketMechanism {
 
 /// Provider OHLCV aggregation intervals, retaining newly added periods.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, AsRefStr, Display, EnumString,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 pub enum OhlcvInterval {
     /// 1 second.
@@ -223,7 +223,7 @@ pub enum OhlcvInterval {
 
 /// Provider OHLCV time units, retaining unfamiliar labels.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, AsRefStr, Display, EnumString,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 pub enum OhlcvUnit {
     /// Second.
@@ -256,7 +256,7 @@ pub enum OhlcvUnit {
     Other(Ustr),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumString)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, EnumString)]
 pub(crate) enum Exchange {
     #[strum(serialize = "KALSHI")]
     Kalshi,

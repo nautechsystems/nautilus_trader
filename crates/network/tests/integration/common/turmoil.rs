@@ -27,7 +27,7 @@ const SOAK_PROGRESS_INTERVAL_ENV: &str = "NAUTILUS_TURMOIL_SOAK_PROGRESS_INTERVA
 const DEFAULT_SOAK_PROGRESS_INTERVAL: u64 = 100;
 
 #[allow(dead_code)]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct SeedSweep {
     next_seed: u64,
     iteration: u64,

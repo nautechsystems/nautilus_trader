@@ -31,7 +31,7 @@ const EXTERNAL_STRATEGY_ID: &str = "EXTERNAL";
 
 /// Represents a valid strategy ID.
 #[repr(C)]
-#[derive(Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)

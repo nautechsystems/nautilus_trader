@@ -57,7 +57,7 @@ pub(crate) const DEFAULT_TICKER_INTERVAL: &str = "1000";
 /// The wallet/timestamp/signature triple comes from
 /// [`crate::signing::auth::build_ws_login`]; the signature recovers the owner
 /// or a registered, unexpired session key for `wallet` over the millisecond timestamp string.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
 pub struct WsLoginParams {
     /// Owner's EOA or multisig address (`0x`-prefixed hex).
     pub wallet: String,
@@ -68,21 +68,21 @@ pub struct WsLoginParams {
 }
 
 /// Params payload for `subscribe`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WsSubscribeParams {
     /// Channel topics to subscribe to (e.g. `ticker_slim.ETH-PERP.1000`).
     pub channels: Vec<DeriveWsChannel>,
 }
 
 /// Params payload for `unsubscribe`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WsUnsubscribeParams {
     /// Channel topics to drop.
     pub channels: Vec<DeriveWsChannel>,
 }
 
 /// Params for the persisted, wallet-wide `private/set_cancel_on_disconnect` setting.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WsSetCancelOnDisconnectParams {
     /// Owner EOA or multisig address of the authenticated session.
     pub wallet: String,
@@ -91,7 +91,7 @@ pub struct WsSetCancelOnDisconnectParams {
 }
 
 /// Derive WebSocket subscription channel topic.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DeriveWsChannel {
     /// Public compact ticker channel.
     TickerSlim {
@@ -319,7 +319,7 @@ impl From<&str> for DeriveWsChannel {
 }
 
 /// Method-specific params accepted by the WebSocket JSON-RPC request path.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum WsRequestParams {
     /// Params for `public/login`.
@@ -371,7 +371,7 @@ impl<'de> Deserialize<'de> for WsSetCancelOnDisconnectResult {
 }
 
 /// Result payload returned by `subscribe`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct WsSubscribeResult {
     /// Current subscriptions reported by the venue.
     #[serde(rename = "current_subscriptions")]
@@ -381,7 +381,7 @@ pub struct WsSubscribeResult {
 }
 
 /// Result payload returned by `unsubscribe`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct WsUnsubscribeResult {
     /// Channels that remain subscribed after the operation.
     pub remaining_subscriptions: Vec<DeriveWsChannel>,
@@ -393,7 +393,7 @@ pub struct WsUnsubscribeResult {
 ///
 /// The venue tags the frame with `method = "subscription"` and inlines the
 /// channel-specific payload under `params.data`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsSubscriptionFrame {
     /// Routing key (`method` on the wire). Always `"subscription"`.
     #[serde(default)]
@@ -408,7 +408,7 @@ pub struct WsSubscriptionFrame {
 /// than a decoded [`Value`]; each channel parser decodes those bytes straight
 /// into its typed struct, so the inbound path never materializes the payload
 /// into an intermediate `Value` tree.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsSubscriptionPayload {
     /// Channel that produced the update (e.g. `"ticker_slim.ETH-PERP.1000"`).
     pub channel: Ustr,
@@ -419,7 +419,7 @@ pub struct WsSubscriptionPayload {
 /// Price level in a Derive order book snapshot.
 ///
 /// The venue sends levels as `[price, amount]` tuples with decimal strings.
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub struct DeriveOrderbookLevel(
     /// Price level.
     #[serde(deserialize_with = "deserialize_decimal_token")]
@@ -444,7 +444,7 @@ impl DeriveOrderbookLevel {
 }
 
 /// Order book snapshot pushed on `orderbook.{instrument_name}.{group}.{depth}`.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct DeriveOrderbookData {
     /// Instrument name on the Derive venue.
     pub instrument_name: Ustr,
@@ -468,7 +468,7 @@ impl DeriveOrderbookData {
 }
 
 /// Channel-tagged order book update.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeriveOrderbookMsg {
     /// Channel that produced the update.
     pub channel: Ustr,
@@ -477,7 +477,7 @@ pub struct DeriveOrderbookMsg {
 }
 
 /// Channel-tagged public trades update.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct DeriveTradesMsg {
     /// Channel that produced the update.
     pub channel: Ustr,
@@ -486,7 +486,7 @@ pub struct DeriveTradesMsg {
 }
 
 /// Private `{subaccount_id}.orders` subscription payload.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct DeriveOrdersSubscriptionData {
     /// Orders carried by the update.
     pub orders: Vec<DeriveOrder>,
@@ -504,7 +504,7 @@ impl<'de> Deserialize<'de> for DeriveOrdersSubscriptionData {
 }
 
 /// Private `{subaccount_id}.trades` subscription payload.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct DeriveTradesSubscriptionData {
     /// Trades carried by the update.
     pub trades: Vec<DeriveTrade>,
@@ -540,7 +540,7 @@ where
 }
 
 /// Ticker payload shape pushed by the Derive ticker channels.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum DeriveTickerData {
     /// Full ticker shape with a feed timestamp and nested ticker snapshot.
     Envelope {
@@ -776,7 +776,7 @@ impl DeriveTickerData {
 }
 
 /// Channel-tagged ticker update.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct DeriveTickerMsg {
     /// Channel that produced the update.
     pub channel: Ustr,
@@ -785,7 +785,7 @@ pub struct DeriveTickerMsg {
 }
 
 /// Typed public market data update parsed from a Derive subscription frame.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum DerivePublicWsData {
     /// Order book snapshot update.
     Orderbook(DeriveOrderbookMsg),
@@ -797,7 +797,7 @@ pub enum DerivePublicWsData {
 
 /// Inbound frame discriminated by whether it carries an `id` (response to a
 /// client request) or a `method` (server-initiated notification).
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum DeriveWsFrame {
     /// JSON-RPC response correlated with an outbound request `id`.
     Response {
