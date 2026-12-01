@@ -71,7 +71,8 @@ use nautilus_execution::{
         incremental_inferred_fill_price_and_liquidity, inferred_fill_price_and_liquidity,
         initialize_external_order_price, inverse_reconciliation_price_ceiling,
         mark_lifecycle_replacement_fill, mass_status_replay_fills, position_prices_match,
-        preserve_order_amendment, process_mass_status_for_reconciliation_with_venue_order_ids,
+        preserve_order_amendment, process_mass_status_for_reconciliation,
+        process_mass_status_for_reconciliation_with_venue_order_ids,
         process_mass_status_for_reconciliation_without_synthetic_reports,
         reconcile_order_report_with_commission, should_reconciliation_update,
     },
@@ -5370,20 +5371,12 @@ impl ExecutionManager {
 
         for instrument in &instruments_to_adjust {
             let instrument_id = instrument.id();
-            let result = if self.config.generate_missing_orders {
-                process_mass_status_for_reconciliation_with_venue_order_ids(
-                    mass_status,
-                    instrument,
-                    None,
-                    order_venue_ids.unwrap_or(&IndexMap::new()),
-                )
-            } else {
-                process_mass_status_for_reconciliation_without_synthetic_reports(
-                    mass_status,
-                    instrument,
-                    None,
-                )
-            };
+            let result = self.adjust_instrument_fills(
+                mass_status,
+                instrument,
+                &adjusted.orders,
+                order_venue_ids,
+            );
 
             match result {
                 Ok(result) => {
@@ -5420,6 +5413,42 @@ impl ExecutionManager {
         );
 
         adjusted
+    }
+
+    fn adjust_instrument_fills(
+        &self,
+        mass_status: &ExecutionMassStatus,
+        instrument: &InstrumentAny,
+        order_reports: &IndexMap<VenueOrderId, OrderStatusReport>,
+        order_venue_ids: Option<&IndexMap<ClientOrderId, Vec<VenueOrderId>>>,
+    ) -> anyhow::Result<AdjustedReports> {
+        if !self.config.generate_missing_orders {
+            return process_mass_status_for_reconciliation_without_synthetic_reports(
+                mass_status,
+                instrument,
+                None,
+            );
+        }
+
+        let instrument_id = instrument.id();
+
+        // Filtered orders can change the replayed average even when their quantities cancel out
+        if !self.config.filtered_client_order_ids.is_empty()
+            && order_reports.values().any(|order| {
+                order.instrument_id == instrument_id
+                    && !order.filled_qty.is_zero()
+                    && self.should_skip_order_report(order)
+            })
+        {
+            return process_mass_status_for_reconciliation(mass_status, instrument, None);
+        }
+
+        process_mass_status_for_reconciliation_with_venue_order_ids(
+            mass_status,
+            instrument,
+            None,
+            order_venue_ids.unwrap_or(&IndexMap::new()),
+        )
     }
 
     fn applied_fill_key(&self, fill: &OrderFilled) -> Option<FillKey> {

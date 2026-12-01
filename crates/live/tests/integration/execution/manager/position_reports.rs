@@ -13,6 +13,8 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use nautilus_model::types::fixed::{FIXED_PRECISION, FIXED_PRECISION_STANDARD};
+
 use super::*;
 
 #[tokio::test]
@@ -1509,7 +1511,12 @@ fn mark_reduce_only(orders: &mut [OrderStatusReport], venue_order_id: &str) {
 fn create_expected_fills(fills: &[(OrderSide, &str, &str)]) -> Vec<(OrderSide, Quantity, Price)> {
     fills
         .iter()
-        .map(|(side, qty, px)| (*side, Quantity::from(*qty), Price::from(*px)))
+        .map(|(side, qty, px)| {
+            let px = parse_decimal(px);
+            let precision = px.scale().min(u32::from(FIXED_PRECISION)) as u8;
+            let price = Price::from_decimal_dp(px, precision).unwrap();
+            (*side, Quantity::from(*qty), price)
+        })
         .collect()
 }
 
@@ -1681,6 +1688,55 @@ async fn test_mass_status_recovers_average_with_partial_fill_history_and_reducti
 }
 
 #[tokio::test]
+async fn test_mass_status_keeps_opening_price_when_filled_orders_are_filtered() {
+    let instrument = test_instrument();
+    let instrument_id = instrument.id();
+    let filtered_buy = ClientOrderId::from("FILTER-BUY");
+    let filtered_sell = ClientOrderId::from("FILTER-SELL");
+
+    let mut ctx = TestContext::with_config(ExecutionManagerConfig {
+        filtered_client_order_ids: IndexSet::from([filtered_buy, filtered_sell]),
+        ..Default::default()
+    });
+
+    ctx.add_instrument(instrument.clone());
+    ctx.exec_engine
+        .borrow_mut()
+        .register_oms_type(StrategyId::external(), OmsType::Netting);
+    let (mut orders, fills) = create_startup_reports(
+        &instrument,
+        &[
+            ("1", OrderSide::Buy, "10.000", "100.00", 2),
+            ("2", OrderSide::Sell, "5.000", "120.00", 3),
+            ("3", OrderSide::Buy, "5.000", "90.00", 4),
+            ("4", OrderSide::Sell, "5.000", "130.00", 5),
+        ],
+        &["1", "2", "3", "4"],
+    );
+    orders[2].client_order_id = Some(filtered_buy);
+    orders[3].client_order_id = Some(filtered_sell);
+    mark_reduce_only(&mut orders, "2");
+    mark_reduce_only(&mut orders, "4");
+    let report =
+        create_startup_position_report(instrument_id, PositionSide::Long, "10.000", dec!(105), 6);
+
+    let outcome = reconcile_startup(&mut ctx, instrument_id, orders, fills, report);
+
+    assert!(outcome.unresolved.is_empty(), "{:?}", outcome.unresolved);
+    assert_eq!(
+        outcome.fills,
+        create_expected_fills(&[
+            (OrderSide::Buy, "5.000", "115.00"),
+            (OrderSide::Buy, "10.000", "100.00"),
+            (OrderSide::Sell, "5.000", "120.00"),
+        ])
+    );
+    assert_eq!(outcome.replayed, ["T0", "T1"]);
+    assert_eq!(outcome.open, vec![(dec!(10), dec!(105))]);
+    assert_eq!(outcome.realized_pnl, dec!(74.6));
+}
+
+#[tokio::test]
 async fn test_mass_status_reconciles_tied_increase_and_reduction_on_different_orders() {
     let instrument = test_instrument();
     let instrument_id = instrument.id();
@@ -1716,8 +1772,13 @@ async fn test_mass_status_reconciles_tied_increase_and_reduction_on_different_or
 }
 
 #[rstest]
-#[case::sell_1_005("1.005000", "0.005000", "0.100", dec!(0.010451598))]
-#[case::sell_1_0042("1.004200", "0.004200", "0.023809524", dec!(0.010443343))]
+#[case::sell_1_005("1.005000", "0.005000", "0.100", dec!(0.0104515984015984))]
+#[case::sell_1_0042(
+    "1.004200",
+    "0.004200",
+    "0.0238095238095238",
+    dec!(0.0104433428719875)
+)]
 #[tokio::test]
 async fn test_mass_status_reconciles_average_within_report_precision(
     #[case] sell_qty: &'static str,
@@ -1757,7 +1818,10 @@ async fn test_mass_status_reconciles_average_within_report_precision(
             (OrderSide::Sell, sell_qty, "0.510"),
         ])
     );
-    assert_eq!(outcome.realized_pnl, realized_pnl);
+    assert_eq!(
+        outcome.realized_pnl,
+        realized_pnl.round_dp(u32::from(FIXED_PRECISION))
+    );
     assert_eq!(outcome.replayed, ["T0", "T1"]);
     assert_eq!(outcome.open.len(), 1);
     assert_eq!(outcome.open[0].0, dec!(4));
@@ -1859,7 +1923,14 @@ async fn test_mass_status_recovers_average_when_exact_opening_exceeds_price_limi
         None,
         None
     ));
-    assert_eq!(outcome.realized_pnl, dec!(-37.900000037));
+
+    let realized_pnl = if FIXED_PRECISION == FIXED_PRECISION_STANDARD {
+        dec!(-37.900000037)
+    } else {
+        dec!(-37.9000000375)
+    };
+
+    assert_eq!(outcome.realized_pnl, realized_pnl);
 }
 
 #[tokio::test]
@@ -1992,7 +2063,10 @@ async fn test_mass_status_keeps_real_fills_when_ties_move_lifecycle_crossing() {
         None,
         None
     ));
-    assert_eq!(outcome.realized_pnl, dec!(8.181481481));
+    assert_eq!(
+        outcome.realized_pnl,
+        (dec!(220.9) / dec!(27)).round_dp(u32::from(FIXED_PRECISION))
+    );
 }
 
 #[tokio::test]
@@ -2029,13 +2103,16 @@ async fn test_mass_status_keeps_inverse_close_and_reopen_when_recovery_follows_r
             (OrderSide::Sell, "100", "11000.0"),
             (OrderSide::Sell, "1000", "10500.0"),
             (OrderSide::Buy, "200", "11000.0"),
-            (OrderSide::Buy, "100", "10543.568464730"),
+            (OrderSide::Buy, "100", "10543.5684647302904564"),
         ])
     );
     assert_eq!(outcome.replayed, ["T2", "T0", "T1", "T3"]);
     assert_eq!(outcome.open.len(), 1);
     assert_eq!(outcome.open[0].0, dec!(-800));
-    assert_eq!(outcome.realized_pnl, dec!(-0.000787092));
+    assert_eq!(
+        outcome.realized_pnl,
+        dec!(-0.0007870916961826).round_dp(u32::from(FIXED_PRECISION))
+    );
 }
 
 #[rstest]
