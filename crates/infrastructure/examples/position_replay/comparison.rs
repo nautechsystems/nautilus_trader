@@ -31,7 +31,7 @@ use nautilus_infrastructure::redis::cache::{
 };
 use nautilus_model::{
     accounts::AccountAny,
-    enums::{LiquiditySide, OmsType, OrderSide, OrderType, PositionSide},
+    enums::{LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, PositionSide},
     events::{OrderEventAny, OrderFilled, PositionEvent, order::spec::OrderFilledSpec},
     identifiers::{AccountId, ClientId, ClientOrderId, PositionId, TradeId, TraderId},
     instruments::{Instrument, InstrumentAny, stubs::audusd_sim},
@@ -500,6 +500,13 @@ pub(crate) fn run(
         let snapshots_before = cache.borrow().position_snapshot_count(&id);
         let events_before = position_events.get();
         engine.process(event);
+        let order = cache
+            .borrow()
+            .order_owned(&event.client_order_id())
+            .unwrap();
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert_eq!(order.filled_qty(), Quantity::from(3));
+        assert_eq!(order.last_trade_id(), Some(TradeId::from("T-OPEN-0")));
         assert_eq!(state(&cache.borrow(), id, true), before);
         assert_eq!(
             cache.borrow().position_snapshot_count(&id),
