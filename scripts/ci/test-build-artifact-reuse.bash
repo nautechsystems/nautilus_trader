@@ -203,7 +203,7 @@ docs_commands=$(make -C "$REPO_ROOT" -n --no-print-directory UV_SYNC_FLAGS= docs
 [[ "$docs_commands" == *"uv sync --locked --group docs --no-install-project --inexact"* ]] ||
   fail "The Python docs build did not preserve the existing installation"
 isolated_existing_commands=$(make -C "$REPO_ROOT" -n --no-print-directory -o sync pytest-isolated)
-expected_isolation_heading='printf "\033[0;34m> Checking %s ...\033[0m\n" "Python package isolation"'
+expected_isolation_heading='printf "\033[0;34m> Checking %s\033[0m\n" "Python package isolation"'
 expected_isolation_env='CHECKING_COLOR="\033[0;34m" CHECKING_RESET="\033[0m"'
 expected_isolation_command="bash \"$REPO_ROOT/scripts/strip-adapter-env.bash\" bash scripts/test-python-isolation.bash"
 [[ "$isolated_existing_commands" == "$expected_isolation_heading"$'\n'"$expected_isolation_env $expected_isolation_command" ]] ||
@@ -282,7 +282,9 @@ PATH="$MOCK_BIN:$PATH" \
   CARGO_CI_PROFILE=nextest \
   NEXTEST_PROFILE=ci \
   cargo-test-sim > "$CASE_ROOT/sim.log"
-[[ "$(grep -o 'Checking .* \.\.\.' "$CASE_ROOT/sim.log")" == $'Checking Rust DST tests ...\nChecking Rust adapter DST integration tests ...\nChecking Rust high-precision DST tests ...' ]] ||
+expected_sim_headings=$(printf '\033[0;34m> Checking %s\033[0m\n' \
+  'Rust DST tests' 'Rust adapter DST integration tests' 'Rust high-precision DST tests')
+[[ "$(grep -F '> Checking ' "$CASE_ROOT/sim.log")" == "$expected_sim_headings" ]] ||
   fail "DST tests did not report progress for each simulation leg"
 [[ "$(grep -Fc 'args=nextest run ' "$CARGO_LOG")" -eq 3 ]] ||
   fail "DST smoke tests did not use three feature-coherent nextest runs"
@@ -654,7 +656,7 @@ run_quiet_script_tests() (
     "$MAKE_BIN" -C "$REPO_ROOT" --no-print-directory test-scripts-quiet 2>&1
 )
 
-script_test_heading=$'\033[0;34m> Checking repository scripts ...\033[0m'
+script_test_heading=$'\033[0;34m> Checking repository scripts\033[0m'
 script_test_output=$(run_quiet_script_tests)
 expected_dots=$(sed 's/.*/./' "$script_test_log" | tr -d '\n')
 [[ "$expected_dots" == ...* && "$script_test_output" == *"$script_test_heading"$'\n'"$expected_dots" ]] ||

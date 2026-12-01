@@ -306,7 +306,7 @@ CYAN   := \033[0;36m
 GRAY   := \033[0;37m
 RESET  := \033[0m
 
-checking = @printf "$(BLUE)> Checking %s ...$(RESET)\n" "$(1)"
+checking = @printf "$(BLUE)> Checking %s$(RESET)\n" "$(1)"
 
 .DEFAULT_GOAL := help
 
@@ -484,13 +484,15 @@ pre-commit: check-cargo-cooldown  #-- Run all pre-commit hooks on all files
 	@$(timer_start) prek run --all-files \
 	$(call timer_end,Pre-commit)
 
+ruff_check = VIRTUAL_ENV= uv run --project python --no-sync ruff check . --config python/pyproject.toml --fix --force-exclude
+
 # The check-code target uses CARGO_FEATURES which is controlled by the HYPERSYNC flag.
 # By default, hypersync is excluded to speed up checks. Override with: make check-code HYPERSYNC=true
 .PHONY: check-code
 check-code: check-cargo-cooldown  #-- Run clippy on lib/test targets and ruff --fix (use HYPERSYNC=true to include hypersync feature)
 	$(info $(M) Running code quality checks...)
 	@cargo clippy --locked --workspace --lib --tests --features "$(CARGO_FEATURES)" --profile nextest -- -D warnings
-	@VIRTUAL_ENV= uv run --project python --no-sync ruff check . --config python/pyproject.toml --fix --force-exclude
+	@$(ruff_check)
 	@printf "$(GREEN)Checks passed$(RESET)\n"
 
 .PHONY: check-code-standard-precision
@@ -593,7 +595,7 @@ pre-flight-steps:
 .PHONY: ruff
 ruff:  #-- Run ruff linter with automatic fixes
 	$(call checking,Python lints)
-	VIRTUAL_ENV= uv run --project python --no-sync ruff check . --config python/pyproject.toml --fix --force-exclude
+	$(ruff_check)
 
 .PHONY: clippy
 clippy: check-cargo-cooldown  #-- Run clippy linter (check only, workspace lints)
@@ -653,7 +655,7 @@ loc: check-tokei-installed  #-- Count Rust and Python lines of code, excluding t
 .PHONY: outdated
 outdated: check-edit-installed  #-- Check for outdated dependencies
 	sh scripts/check-outdated.sh
-	@printf "\n$(CYAN)Checking tool versions...$(RESET)\n"
+	@printf "\n$(CYAN)Checking tool versions$(RESET)\n"
 	@outdated_count=0; \
 	for tool in cargo-audit:$(CARGO_AUDIT_VERSION) cargo-binstall:$(CARGO_BINSTALL_VERSION) cargo-codspeed:$(CARGO_CODSPEED_VERSION) cargo-deny:$(CARGO_DENY_VERSION) cargo-edit:$(CARGO_EDIT_VERSION) cargo-fuzz:$(CARGO_FUZZ_VERSION) cargo-hawk:$(CARGO_HAWK_VERSION) cargo-llvm-cov:$(CARGO_LLVM_COV_VERSION) cargo-machete:$(CARGO_MACHETE_VERSION) cargo-nextest:$(CARGO_NEXTEST_VERSION) cargo-vet:$(CARGO_VET_VERSION) cbindgen:$(CBINDGEN_VERSION) flamegraph:$(FLAMEGRAPH_VERSION) lychee:$(LYCHEE_VERSION) tokei:$(TOKEI_VERSION); do \
 		name=$${tool%%:*}; current=$${tool##*:}; \
@@ -772,7 +774,7 @@ MARKDOWNLINT_FILES = $(shell git ls-files '*.md' | \
 
 .PHONY: check-markdown
 check-markdown:  #-- Lint Markdown with markdownlint-cli2 and check table delimiter padding
-	$(info $(M) Checking Markdown...)
+	$(info $(M) Checking Markdown)
 	@$(MARKDOWNLINT) --config .markdownlint.jsonc $(MARKDOWNLINT_FILES)
 	@python3 -B scripts/check-markdown-tables.py $(MARKDOWN_FILES)
 	@printf "$(GREEN)Markdown check passed$(RESET)\n"
@@ -793,7 +795,7 @@ LYCHEE_FLAGS = \
 
 .PHONY: check-docs-links
 check-docs-links:  #-- Check for broken links in documentation (periodic audit)
-	$(info $(M) Checking documentation links...)
+	$(info $(M) Checking documentation links)
 	@git ls-files -- '*.rs' ':(exclude)patches/**' \
 		| python3 -B scripts/extract-doc-links.py $(DOC_LINKS)
 	@status=0; \
@@ -931,17 +933,17 @@ check-features-defi: check-cargo-cooldown  #-- Verify DeFi match arms compile wh
 
 .PHONY: check-cbindgen-abi
 check-cbindgen-abi:  #-- Verify generated C headers preserve the public ABI names
-	$(info $(M) Checking cbindgen C ABI...)
+	$(info $(M) Checking cbindgen C ABI)
 	$Q bash scripts/ci/check-cbindgen-abi.bash
 
 .PHONY: check-docker-toolchain-pins
 check-docker-toolchain-pins:  #-- Check Docker toolchain pins
-	$(info $(M) Checking Docker toolchain pins...)
+	$(info $(M) Checking Docker toolchain pins)
 	$Q bash scripts/ci/check-docker-toolchain-pins.bash
 
 .PHONY: check-github-action-pins
 check-github-action-pins:  #-- Check GitHub Action pins
-	$(info $(M) Checking GitHub Action pins...)
+	$(info $(M) Checking GitHub Action pins)
 	$Q bash scripts/ci/check-github-action-shas.sh \
 		$$(git ls-files \
 			'.github/actions/**/action.yml' \
@@ -956,7 +958,7 @@ check-jiff-features:  #-- Check jiff features
 
 .PHONY: check-dependency-features
 check-dependency-features:  #-- Check dependency feature policy
-	$(info $(M) Checking dependency features...)
+	$(info $(M) Checking dependency features)
 	$Q python3 -B .pre-commit-hooks/check_dependency_features.py
 
 # The quiet runner preserves stdout on descriptor 9 for progress dots
@@ -1101,11 +1103,10 @@ cargo-test-core-local: check-cargo-cooldown check-nextest-installed
 cargo-test-core-local:  #-- Run Rust tests for core crates only with direct package selection (fast local compile)
 ifeq ($(NEXTEST_VERBOSE),true)
 	$(info $(M) Running Rust tests for core crates with direct package selection...)
-	$(TEST_ENV) cargo nextest run --locked $(foreach crate,$(CORE_CRATES),-p $(crate)) --lib --tests --features "$(CORE_SELECTED_FEATURES)" $(FAIL_FAST_FLAG) --profile $(NEXTEST_PROFILE) --cargo-profile $(CARGO_CI_PROFILE) $(NEXTEST_OUTPUT_ARGS)
 else
 	$(info $(M) Running Rust tests for core crates with direct package selection (showing summary and failures only)...)
-	$(TEST_ENV) cargo nextest run --locked $(foreach crate,$(CORE_CRATES),-p $(crate)) --lib --tests --features "$(CORE_SELECTED_FEATURES)" $(FAIL_FAST_FLAG) --profile $(NEXTEST_PROFILE) --cargo-profile $(CARGO_CI_PROFILE) $(NEXTEST_OUTPUT_ARGS)
 endif
+	$(TEST_ENV) cargo nextest run --locked $(foreach crate,$(CORE_CRATES),-p $(crate)) --lib --tests --features "$(CORE_SELECTED_FEATURES)" $(FAIL_FAST_FLAG) --profile $(NEXTEST_PROFILE) --cargo-profile $(CARGO_CI_PROFILE) $(NEXTEST_OUTPUT_ARGS)
 
 .PHONY: cargo-test-core-selected
 # CI uses direct package selection so core jobs do not compile adapter test binaries.
@@ -1118,11 +1119,10 @@ cargo-test-core: check-cargo-cooldown check-nextest-installed
 cargo-test-core:  #-- Run Rust tests for core crates with workspace compilation
 ifeq ($(NEXTEST_VERBOSE),true)
 	$(info $(M) Running Rust tests for core crates...)
-	$(TEST_ENV) cargo nextest run --locked --workspace --lib --tests --features "$(CARGO_FEATURES)" -E '$(CORE_FILTERSET)' $(FAIL_FAST_FLAG) --profile $(NEXTEST_PROFILE) --cargo-profile $(CARGO_CI_PROFILE) $(NEXTEST_OUTPUT_ARGS)
 else
 	$(info $(M) Running Rust tests for core crates (showing summary and failures only)...)
-	$(TEST_ENV) cargo nextest run --locked --workspace --lib --tests --features "$(CARGO_FEATURES)" -E '$(CORE_FILTERSET)' $(FAIL_FAST_FLAG) --profile $(NEXTEST_PROFILE) --cargo-profile $(CARGO_CI_PROFILE) $(NEXTEST_OUTPUT_ARGS)
 endif
+	$(TEST_ENV) cargo nextest run --locked --workspace --lib --tests --features "$(CARGO_FEATURES)" -E '$(CORE_FILTERSET)' $(FAIL_FAST_FLAG) --profile $(NEXTEST_PROFILE) --cargo-profile $(CARGO_CI_PROFILE) $(NEXTEST_OUTPUT_ARGS)
 
 .PHONY: cargo-test-adapters
 cargo-test-adapters: export RUST_BACKTRACE=1
@@ -1130,11 +1130,10 @@ cargo-test-adapters: check-cargo-cooldown check-nextest-installed
 cargo-test-adapters:  #-- Run Rust tests for the workspace-compiled adapter lane
 ifeq ($(NEXTEST_VERBOSE),true)
 	$(info $(M) Running Rust tests for the workspace-compiled adapter lane...)
-	$(TEST_ENV) cargo nextest run --locked --workspace --lib --tests --features "$(CARGO_FEATURES)" -E '$(ADAPTER_FILTERSET)' $(FAIL_FAST_FLAG) --profile $(NEXTEST_PROFILE) --cargo-profile $(CARGO_CI_PROFILE) $(NEXTEST_OUTPUT_ARGS)
 else
 	$(info $(M) Running Rust tests for the workspace-compiled adapter lane (showing summary and failures only)...)
-	$(TEST_ENV) cargo nextest run --locked --workspace --lib --tests --features "$(CARGO_FEATURES)" -E '$(ADAPTER_FILTERSET)' $(FAIL_FAST_FLAG) --profile $(NEXTEST_PROFILE) --cargo-profile $(CARGO_CI_PROFILE) $(NEXTEST_OUTPUT_ARGS)
 endif
+	$(TEST_ENV) cargo nextest run --locked --workspace --lib --tests --features "$(CARGO_FEATURES)" -E '$(ADAPTER_FILTERSET)' $(FAIL_FAST_FLAG) --profile $(NEXTEST_PROFILE) --cargo-profile $(CARGO_CI_PROFILE) $(NEXTEST_OUTPUT_ARGS)
 
 # DST simulation smoke test. Nextest compiles every selected lib/test target
 # before applying its filter, so the standard-precision run is also the compile
