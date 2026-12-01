@@ -6626,13 +6626,13 @@ mod gamma {
         let (client, server) = retry_client(router).await;
         let count = if events {
             client
-                .request_events_by_params(Default::default())
+                .request_events_by_params(GetGammaEventsParams::default())
                 .await
                 .unwrap()
                 .len()
         } else {
             client
-                .request_markets_by_params(Default::default())
+                .request_markets_by_params(GetGammaMarketsParams::default())
                 .await
                 .unwrap()
                 .len()

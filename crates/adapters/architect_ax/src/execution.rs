@@ -104,7 +104,7 @@ use crate::{
         messages::{AxWsOrder, AxWsTradeExecution, OrderMetadata},
         orders::{
             AxOrdersWebSocketClient, AxOrdersWsClientError, OrdersCaches,
-            client::reserve_cid_mapping,
+            client::{CancelTracking, reserve_cid_mapping},
         },
     },
 };
@@ -1047,7 +1047,7 @@ impl ExecutionClient for AxExecutionClient {
         self.abort_pending_tasks();
         let caches = self.ws_orders.caches();
         cleanup_deferred_order_tracking(caches);
-        *caches.cancel_tracking.lock() = Default::default();
+        *caches.cancel_tracking.lock() = CancelTracking::default();
         self.core.set_disconnected();
         Ok(())
     }

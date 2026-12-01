@@ -121,7 +121,6 @@
 #![cfg_attr(
     test,
     allow(
-        clippy::default_trait_access,
         clippy::float_cmp,
         clippy::no_effect_underscore_binding,
         clippy::should_panic_without_expect,

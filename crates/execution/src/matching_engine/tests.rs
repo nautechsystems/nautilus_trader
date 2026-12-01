@@ -141,7 +141,7 @@ fn test_bar_high_first_preserves_stored_distances(
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         Rc::new(RefCell::new(Cache::default())),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     engine.config.bar_adaptive_high_low_ordering = true;
     let mut prices = [Price::from(open), Price::from(high), Price::from(low)];
@@ -223,7 +223,7 @@ fn test_pending_fills_exclude_instruments_without_positions(
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         cache.clone(),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let (order, fill) = pending_position_fill(
         &instrument,
@@ -263,7 +263,7 @@ fn test_pending_fills_wait_for_position_acknowledgement(
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         cache.clone(),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let position_id = PositionId::from("POSITION-001");
 
@@ -398,7 +398,7 @@ fn test_pending_spot_fills_include_base_currency_commission(
         AccountType::Cash,
         Rc::new(RefCell::new(VirtualClock::new())),
         cache.clone(),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let position_id = PositionId::from("POSITION-001");
     let (opening, opening_fill) = pending_position_fill(
@@ -467,7 +467,7 @@ fn test_pending_fills_survive_position_flip_and_archive_acknowledgement() {
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         cache.clone(),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let position_id = PositionId::from("POSITION-001");
     let (opening, opening_fill) =
@@ -918,7 +918,7 @@ fn test_position_sync_handles_unacknowledged_sibling_acceptance(
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         cache.clone(),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let (opening, opening_fill) = pending_position_fill(
         &instrument,
@@ -1128,7 +1128,7 @@ fn test_position_sync_mixed_ouo_does_not_match_recursively(#[values(0, 1, 2)] de
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         cache.clone(),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let (opening, opening_fill) = pending_position_fill(
         &instrument,
@@ -1414,7 +1414,7 @@ fn test_position_sync_includes_newly_activated_oto_child(#[values(false, true)] 
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         cache.clone(),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let (opening, opening_fill) = pending_position_fill(
         &instrument,
@@ -2062,7 +2062,7 @@ fn test_fill_order_calculates_commission_from_fill_liquidity_side() {
         AccountType::Margin,
         clock,
         cache,
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let events = Rc::new(RefCell::new(Vec::new()));
     let events_handler = Rc::clone(&events);
@@ -2124,7 +2124,7 @@ fn test_fill_order_does_not_cache_filled_qty_when_fee_model_fails() {
         AccountType::Margin,
         clock,
         cache,
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let events = Rc::new(RefCell::new(Vec::new()));
     let events_handler = Rc::clone(&events);
@@ -2186,7 +2186,7 @@ fn test_l1_depth_skips_padding_for_last_quote_tracking() {
         AccountType::Margin,
         clock,
         cache,
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let mut bids = [BookOrder::default(); DEPTH10_LEN];
     let mut asks = [BookOrder::default(); DEPTH10_LEN];
@@ -3010,7 +3010,7 @@ fn option_settlement_engine(
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         Rc::new(RefCell::new(cache)),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     )
 }
 
@@ -3093,7 +3093,7 @@ fn test_fee_underlying_price_uses_valid_cached_greeks_price() {
         AccountType::Margin,
         clock,
         cache,
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
 
     let price = engine
@@ -3132,7 +3132,7 @@ fn test_fee_underlying_price_rejects_invalid_cached_greeks_price() {
         AccountType::Margin,
         clock,
         cache,
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
 
     let error = engine.fee_underlying_price(&engine.instrument).unwrap_err();
@@ -9860,7 +9860,7 @@ mod spread_price_allocator {
             AccountType::Margin,
             Rc::new(RefCell::new(VirtualClock::new())),
             cache,
-            Default::default(),
+            OrderMatchingEngineConfig::default(),
         );
 
         let events = Rc::new(RefCell::new(Vec::new()));

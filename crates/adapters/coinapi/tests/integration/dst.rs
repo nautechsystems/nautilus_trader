@@ -1886,7 +1886,7 @@ async fn loader_reuses_metadata_for_multiple_requests() {
     let loader =
         CoinApiDataLoader::with_http_config(Some(SecretString::from("test-api-key")), http);
     let instruments = loader
-        .request_instruments(&selections, &Default::default())
+        .request_instruments(&selections, &HashMap::new())
         .await
         .unwrap();
     let start = UnixNanos::from("2026-09-23T09:09:00Z".parse::<Timestamp>().unwrap());
@@ -2027,7 +2027,7 @@ async fn loader_failed_batch_refresh_preserves_registry() {
         .add_instrument(old.instrument.clone(), Some(old.symbol_id), Some(27_576))
         .unwrap();
     let error = loader
-        .request_instruments(&selections, &Default::default())
+        .request_instruments(&selections, &HashMap::new())
         .await
         .unwrap_err();
     let requests = peer.await.unwrap();
@@ -2207,7 +2207,7 @@ async fn loader_maps_numeric_symbols_from_requested_metadata() {
         .collect();
 
     let instruments = loader
-        .request_instruments(&instrument_selections, &Default::default())
+        .request_instruments(&instrument_selections, &HashMap::new())
         .await
         .unwrap();
     let dir = TempDir::new().unwrap();

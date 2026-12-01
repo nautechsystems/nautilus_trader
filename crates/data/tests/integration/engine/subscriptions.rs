@@ -14,7 +14,9 @@
 // -------------------------------------------------------------------------------------------------
 
 use nautilus_common::{
-    actor::DataActorCore, messages::data::IntoInstrumentIds, msgbus::ShareableMessageHandler,
+    actor::{DataActorConfig, DataActorCore},
+    messages::data::IntoInstrumentIds,
+    msgbus::ShareableMessageHandler,
 };
 
 use super::*;
@@ -5221,7 +5223,7 @@ fn test_rejected_actor_list_release_preserves_peer(
 ) {
     let (family, expected_error) = rejection;
     let (partial, peer_first) = release_order;
-    let mut actor = DataActorCore::new(Default::default());
+    let mut actor = DataActorCore::new(DataActorConfig::default());
     let actor_clock = Rc::clone(&clock);
     actor
         .register(TraderId::test_default(), actor_clock, Rc::clone(&cache))
@@ -5655,7 +5657,7 @@ fn test_actor_mixed_venue_book_batch_releases_engine_ownership(
     client_id: ClientId,
     venue: Venue,
 ) {
-    let mut actor = DataActorCore::new(Default::default());
+    let mut actor = DataActorCore::new(DataActorConfig::default());
     let actor_clock = Rc::clone(&clock);
     actor
         .register(TraderId::test_default(), actor_clock, Rc::clone(&cache))

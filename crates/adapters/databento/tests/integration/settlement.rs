@@ -20,7 +20,7 @@ use nautilus_common::{cache::Cache, clock::VirtualClock};
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_databento::decode::decode_instrument_def_msg;
 use nautilus_execution::{
-    matching_engine::OrderMatchingEngine,
+    matching_engine::{OrderMatchingEngine, config::OrderMatchingEngineConfig},
     models::{
         fee::{FeeModelHandle, MakerTakerFeeModel},
         fill::FillModelHandle,
@@ -174,7 +174,7 @@ fn test_glbx_decoded_weekly_option_delivers_one_future_per_contract() {
         AccountType::Margin,
         clock,
         cache,
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
 
     let events = Rc::new(RefCell::new(Vec::new()));

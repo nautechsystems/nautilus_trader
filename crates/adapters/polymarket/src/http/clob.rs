@@ -17,7 +17,10 @@
 
 use std::{collections::HashMap, result::Result as StdResult, str::from_utf8, sync::Arc};
 
-use nautilus_core::time::{AtomicTime, get_atomic_clock_realtime};
+use nautilus_core::{
+    UnixNanos,
+    time::{AtomicTime, get_atomic_clock_realtime},
+};
 use nautilus_model::{
     data::BookOrder,
     enums::{BookType, OrderSide},
@@ -811,7 +814,7 @@ impl PolymarketClobPublicClient {
             let price = parse_price(&level.price, price_precision)?;
             let size = parse_quantity(&level.size, size_precision)?;
             let order = BookOrder::new(OrderSide::Buy, price, size, i as u64);
-            book.add(order, 0, i as u64, Default::default());
+            book.add(order, 0, i as u64, UnixNanos::default());
         }
 
         let bids_len = resp.bids.len();
@@ -819,7 +822,7 @@ impl PolymarketClobPublicClient {
             let price = parse_price(&level.price, price_precision)?;
             let size = parse_quantity(&level.size, size_precision)?;
             let order = BookOrder::new(OrderSide::Sell, price, size, (bids_len + i) as u64);
-            book.add(order, 0, (bids_len + i) as u64, Default::default());
+            book.add(order, 0, (bids_len + i) as u64, UnixNanos::default());
         }
 
         log::debug!(
@@ -856,6 +859,7 @@ fn canceled_count(response: &BatchCancelResponse) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use nautilus_core::UnixNanos;
     use nautilus_model::{
         enums::{BookType, OrderSide},
         identifiers::InstrumentId,
@@ -876,7 +880,7 @@ mod tests {
             let price = parse_price(&level.price, price_precision).unwrap();
             let size = parse_quantity(&level.size, size_precision).unwrap();
             let order = BookOrder::new(OrderSide::Buy, price, size, i as u64);
-            book.add(order, 0, i as u64, Default::default());
+            book.add(order, 0, i as u64, UnixNanos::default());
         }
 
         let bids_len = resp.bids.len();
@@ -884,7 +888,7 @@ mod tests {
             let price = parse_price(&level.price, price_precision).unwrap();
             let size = parse_quantity(&level.size, size_precision).unwrap();
             let order = BookOrder::new(OrderSide::Sell, price, size, (bids_len + i) as u64);
-            book.add(order, 0, (bids_len + i) as u64, Default::default());
+            book.add(order, 0, (bids_len + i) as u64, UnixNanos::default());
         }
 
         book

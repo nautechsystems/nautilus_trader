@@ -104,7 +104,10 @@ use nautilus_model::{
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
-use nautilus_network::ratelimiter::{RateLimiter, quota::Quota};
+use nautilus_network::{
+    ratelimiter::{RateLimiter, quota::Quota},
+    websocket::TransportBackend,
+};
 use rstest::rstest;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -1045,14 +1048,14 @@ fn build_config(addr: SocketAddr) -> LighterExecutionClientConfig {
         base_url_ws: Some(format!("ws://{addr}/stream")),
         proxy_url: None,
         environment: LighterEnvironment::Testnet,
-        deployment: Default::default(),
+        deployment: LighterDeployment::default(),
         venue: None,
         http_timeout_secs: 5,
         ws_timeout_secs: 5,
         market_order_slippage_bps: 50,
         rest_quota_per_min: None,
         sendtx_quota_per_min: None,
-        transport_backend: Default::default(),
+        transport_backend: TransportBackend::default(),
         use_gtd: true,
         scheduled_cancel_timeout_secs: None,
     }

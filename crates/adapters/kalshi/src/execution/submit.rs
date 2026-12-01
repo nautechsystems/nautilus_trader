@@ -566,6 +566,8 @@ pub(super) fn rejection_code(code: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use std::collections::HashMap;
+
     use nautilus_common::messages::ExecutionEvent;
     use nautilus_live::task::TaskGroup;
     use nautilus_model::{
@@ -692,7 +694,7 @@ pub(super) mod tests {
             let initial = state.ledger.begin_refresh();
             state
                 .ledger
-                .apply_refresh(initial, Decimal::ONE, Default::default())
+                .apply_refresh(initial, Decimal::ONE, HashMap::new())
                 .unwrap();
             state
                 .submit(

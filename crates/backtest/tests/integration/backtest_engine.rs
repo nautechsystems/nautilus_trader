@@ -676,6 +676,7 @@ mod defi {
         identifiers::{ActorId, ClientId, InstrumentId},
     };
     use rstest::rstest;
+    use ruint::aliases::U256;
     use ustr::Ustr;
 
     struct DefiBlockActor {
@@ -968,8 +969,8 @@ mod defi {
             None,
             validate_address("0x0000000000000000000000000000000000000004").unwrap(),
             liquidity,
-            Default::default(),
-            Default::default(),
+            U256::ZERO,
+            U256::ZERO,
             -10,
             10,
             UnixNanos::from(30),

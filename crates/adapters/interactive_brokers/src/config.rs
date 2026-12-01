@@ -747,8 +747,13 @@ mod tests {
                 "load_contracts": [{"conId": 265_598}, {"conId": 265_598}]
             }))
             .unwrap();
-        let provider =
-            Arc::new(InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap());
+
+        let provider = Arc::new(
+            InteractiveBrokersInstrumentProvider::new(
+                InteractiveBrokersInstrumentProviderConfig::default(),
+            )
+            .unwrap(),
+        );
 
         let error = if execution {
             let core = ExecutionClientCore::new(

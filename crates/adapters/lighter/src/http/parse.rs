@@ -697,7 +697,7 @@ fn margin_fraction(value: u16) -> Decimal {
 
 #[cfg(test)]
 mod tests {
-    use std::str::FromStr;
+    use std::{collections::BTreeMap, str::FromStr};
 
     use nautilus_model::{
         data::{BarSpecification, BarType},
@@ -826,7 +826,7 @@ mod tests {
             daily_price_high: Decimal::ZERO,
             daily_price_change: Decimal::ZERO,
             open_interest: Decimal::ZERO,
-            daily_chart: Default::default(),
+            daily_chart: BTreeMap::new(),
             market_config: LighterMarketConfig {
                 market_margin_mode: LighterPositionMarginMode::Cross,
                 insurance_fund_account_index: 281_474_976_710_655,
@@ -853,7 +853,7 @@ mod tests {
             daily_price_low: Decimal::ZERO,
             daily_price_high: Decimal::ZERO,
             daily_price_change: Decimal::ZERO,
-            daily_chart: Default::default(),
+            daily_chart: BTreeMap::new(),
         }
     }
 
@@ -1428,7 +1428,7 @@ mod tests {
             daily_price_high: Decimal::ZERO,
             daily_price_change: Decimal::ZERO,
             open_interest: Decimal::ZERO,
-            daily_chart: Default::default(),
+            daily_chart: BTreeMap::new(),
             market_config: LighterMarketConfig {
                 market_margin_mode: LighterPositionMarginMode::Cross,
                 insurance_fund_account_index: 281_474_976_710_655,
@@ -1472,7 +1472,7 @@ mod tests {
             daily_price_high: Decimal::ZERO,
             daily_price_change: Decimal::ZERO,
             open_interest: Decimal::ZERO,
-            daily_chart: Default::default(),
+            daily_chart: BTreeMap::new(),
             market_config: LighterMarketConfig {
                 market_margin_mode: LighterPositionMarginMode::Cross,
                 insurance_fund_account_index: 281_474_976_710_655,

@@ -877,11 +877,11 @@ impl PolymarketExecutionClient {
                 }
                 Err(e) => {
                     log::warn!("Failed to fetch confirmed fills for open-order check: {e}");
-                    Default::default()
+                    AHashMap::new()
                 }
             }
         } else {
-            Default::default()
+            AHashMap::new()
         };
 
         Ok(self.report_state().finish_order_status_reports(

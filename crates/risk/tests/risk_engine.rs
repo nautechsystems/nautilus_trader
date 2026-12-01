@@ -14950,7 +14950,7 @@ fn test_spot_notional_fields_ignore_metadata(
     pair.info = match metadata {
         "absent" => None,
         "null" => {
-            let info = Params::new([("notional_rules".to_owned(), Default::default())].into());
+            let info = Params::new([("notional_rules".to_owned(), ().into())].into());
             Some(info)
         }
         "conflicting" => {

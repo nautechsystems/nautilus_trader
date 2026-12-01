@@ -97,8 +97,8 @@ use crate::{
     },
     component::ComponentAccessError,
     logging::{
-        arm_shutdown_on_error, disarm_shutdown_on_error, init_logging,
-        take_shutdown_on_error_trigger,
+        arm_shutdown_on_error, disarm_shutdown_on_error, init_logging, logger::LoggerConfig,
+        take_shutdown_on_error_trigger, writer::FileWriterConfig,
     },
     signal::Signal,
 };
@@ -6737,8 +6737,8 @@ fn test_cache_persistence_error_obeys_shutdown_on_error(#[values(false, true)] s
     let _guard = init_logging(
         TraderId::from("TRADER-001"),
         UUID4::new(),
-        Default::default(),
-        Default::default(),
+        LoggerConfig::default(),
+        FileWriterConfig::default(),
     )
     .unwrap();
     arm_shutdown_on_error(shutdown);

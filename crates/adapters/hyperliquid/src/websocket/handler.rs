@@ -2231,6 +2231,7 @@ pub(super) mod tests {
             HYPERLIQUID_VENUE, HYPERLIQUID_WS_MESSAGES_PER_MINUTE, HYPERLIQUID_WS_SUBSCRIPTIONS_MAX,
         },
         data_types::{HyperliquidAllDexsAssetCtxs, HyperliquidOpenInterest},
+        websocket::book::BookStreamOptions,
     };
 
     const SECRET_MARKER: &str = "OUTBOUND_SECRET_MARKER";
@@ -2881,7 +2882,7 @@ pub(super) mod tests {
         let registration = crate::websocket::book::BookStreamRegistry::default().register(
             "BTC".into(),
             stream_use,
-            Default::default(),
+            BookStreamOptions::default(),
         );
         let (cancel, gate) = tracker
             .register_compact(

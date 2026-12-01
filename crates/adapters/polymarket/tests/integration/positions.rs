@@ -802,16 +802,16 @@ async fn test_relayer_rejects_cross_origin_redirect() {
 
     let call = nautilus_polymarket::signing::eip712::DepositWalletCall {
         target: CTF_COLLATERAL_ADAPTER,
-        value: Default::default(),
-        data: Default::default(),
+        value: alloy_primitives::U256::ZERO,
+        data: alloy_primitives::Bytes::new(),
     };
 
     let err = client
         .submit_wallet_batch(RelayerWalletSubmit {
             signer: TEST_SIGNER.parse().unwrap(),
             deposit_wallet: TEST_DEPOSIT_WALLET.parse().unwrap(),
-            nonce: Default::default(),
-            deadline: Default::default(),
+            nonce: alloy_primitives::U256::ZERO,
+            deadline: alloy_primitives::U256::ZERO,
             signature: "dummy-signature",
             metadata: "redirect test",
             calls: &[call],

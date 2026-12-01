@@ -321,7 +321,7 @@ mod tests {
 
     use super::{BookSyncSignalKind, BookSyncTracker};
     use crate::websocket::{
-        book::{BookStreamRegistry, BookStreamUse},
+        book::{BookStreamOptions, BookStreamRegistry, BookStreamUse},
         error::HyperliquidWsError,
     };
 
@@ -369,7 +369,7 @@ mod tests {
         let registration = BookStreamRegistry::default().register(
             "BTC".into(),
             BookStreamUse::Deltas,
-            Default::default(),
+            BookStreamOptions::default(),
         );
         let (_, gate) = tracker
             .register_compact(
@@ -402,7 +402,7 @@ mod tests {
         let id = instrument_id();
         let coin = "BTC".into();
         let now = Instant::now();
-        let depth = registry.register(coin, BookStreamUse::Depth, Default::default());
+        let depth = registry.register(coin, BookStreamUse::Depth, BookStreamOptions::default());
         let gate = tracker
             .register_compact(
                 id,
@@ -417,7 +417,8 @@ mod tests {
         gate.open();
         assert!(tracker.record_snapshot(id, now));
 
-        let deltas = registry.register(coin, BookStreamUse::Deltas, Default::default());
+        let deltas = registry.register(coin, BookStreamUse::Deltas, BookStreamOptions::default());
+
         let result = tracker.register_compact(
             id,
             BookStreamUse::Deltas,

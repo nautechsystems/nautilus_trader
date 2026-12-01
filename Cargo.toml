@@ -627,7 +627,7 @@ ref_as_ptr = "warn"
 
 # Style/idioms
 use_self = "warn"
-# default_trait_access = "warn" # TODO: Enable (~170 warnings)
+default_trait_access = "warn"
 redundant_field_names = "warn"
 match_like_matches_macro = "warn"
 manual_map = "warn"

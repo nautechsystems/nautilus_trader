@@ -25,9 +25,9 @@
 //!
 //! Read-only: no orders are placed.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
-use nautilus_common::logging::{init_logging, logger::LoggerConfig};
+use nautilus_common::logging::{init_logging, logger::LoggerConfig, writer::FileWriterConfig};
 use nautilus_core::{UUID4, string::secret::REDACTED};
 use nautilus_lighter::{
     common::{credential::Credential, enums::LighterEnvironment},
@@ -61,7 +61,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             stdout_level: log::LevelFilter::Info,
             ..Default::default()
         },
-        Default::default(),
+        FileWriterConfig::default(),
     )?;
 
     let environment = LighterEnvironment::Mainnet;
@@ -75,7 +75,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let raw = LighterRawHttpClient::new(environment, None, 30, None)?;
-    let client = LighterHttpClient::from_raw_with_registry(raw, Default::default());
+    let client = LighterHttpClient::from_raw_with_registry(raw, Arc::default());
 
     let auth = build_auth_token_for(&credential)?;
     println!("Auth token minted ({} chars)", auth.expose_secret().len());

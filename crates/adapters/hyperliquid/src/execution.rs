@@ -5848,8 +5848,8 @@ mod tests {
             None, // exec_algorithm_params
             None, // exec_spawn_id
             None, // tags
-            Default::default(),
-            Default::default(),
+            UUID4::new(),
+            UnixNanos::default(),
         ))
     }
 
@@ -5884,8 +5884,8 @@ mod tests {
             None, // exec_algorithm_params
             None, // exec_spawn_id
             None, // tags
-            Default::default(),
-            Default::default(),
+            UUID4::new(),
+            UnixNanos::default(),
         ))
     }
 
@@ -6184,8 +6184,8 @@ mod tests {
             None,
             None,
             None,
-            Default::default(),
-            Default::default(),
+            UUID4::new(),
+            UnixNanos::default(),
         ))
     }
 
@@ -8301,8 +8301,8 @@ mod tests {
             None,
             None,
             None,
-            Default::default(),
-            Default::default(),
+            UUID4::new(),
+            UnixNanos::default(),
         ))
     }
 
@@ -8331,8 +8331,8 @@ mod tests {
             None,
             None,
             None,
-            Default::default(),
-            Default::default(),
+            UUID4::new(),
+            UnixNanos::default(),
         ))
     }
 
@@ -8361,8 +8361,8 @@ mod tests {
             None,
             None,
             None,
-            Default::default(),
-            Default::default(),
+            UUID4::new(),
+            UnixNanos::default(),
         ))
     }
 

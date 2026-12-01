@@ -12606,6 +12606,7 @@ mod tests {
         position::Position,
         types::{Currency, Money, Price},
     };
+    use nautilus_network::websocket::TransportBackend;
     use rstest::rstest;
 
     use super::*;
@@ -12713,7 +12714,7 @@ mod tests {
             market_order_slippage_bps: 50,
             rest_quota_per_min: None,
             sendtx_quota_per_min: None,
-            transport_backend: Default::default(),
+            transport_backend: TransportBackend::default(),
             use_gtd,
             scheduled_cancel_timeout_secs: None,
         }

@@ -26,6 +26,7 @@ use std::{
     time::Duration,
 };
 
+use ahash::AHashSet;
 use axum::{
     Router,
     body::Body,
@@ -3399,7 +3400,7 @@ async fn test_refresh_retains_halted_symbol_after_explicit_instrument_request() 
     let mut timers = tokio::task::JoinSet::new();
     spawn_instrument_timer(
         &mut timers,
-        client.instrument_refresh(Some(Default::default())).unwrap(),
+        client.instrument_refresh(Some(AHashSet::new())).unwrap(),
     )
     .await;
     advance_instrument_clock(Duration::from_secs(59)).await;

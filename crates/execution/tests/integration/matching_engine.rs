@@ -22217,7 +22217,7 @@ fn test_deferred_stop_limit_modify_preserves_prices_when_triggered(
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         cache.clone(),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
 
     let mut engine = CachingEngine {
@@ -24279,7 +24279,7 @@ mod cash_sells {
             AccountType::Cash,
             Rc::new(RefCell::new(VirtualClock::new())),
             cache.clone(),
-            Default::default(),
+            OrderMatchingEngineConfig::default(),
         );
         let pending = Rc::new(RefCell::new(Vec::new()));
         let events = pending.clone();

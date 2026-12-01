@@ -697,7 +697,7 @@ fn test_position_sync_does_not_resize_order_being_filled(#[values(false, true)] 
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         cache.clone(),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let (opening, opening_fill) = pending_position_fill(
         &instrument,
@@ -851,7 +851,7 @@ fn test_position_sync_does_not_match_recursively(#[values(false, true)] deferred
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         cache.clone(),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let (opening, opening_fill) = pending_position_fill(
         &instrument,

@@ -16,6 +16,7 @@
 use std::{
     any::Any,
     cell::{RefCell, UnsafeCell},
+    collections::BTreeMap,
     num::NonZeroUsize,
     rc::Rc,
     str::FromStr,
@@ -5036,8 +5037,8 @@ fn test_subscribe_and_receive_option_chain(
     let slice = OptionChainSlice {
         series_id,
         atm_strike: Some(Price::from("200.00")),
-        calls: Default::default(),
-        puts: Default::default(),
+        calls: BTreeMap::new(),
+        puts: BTreeMap::new(),
         ts_event: UnixNanos::default(),
         ts_init: UnixNanos::default(),
     };
@@ -5381,8 +5382,8 @@ fn test_unsubscribe_option_chain(
     let slice = OptionChainSlice {
         series_id,
         atm_strike: None,
-        calls: Default::default(),
-        puts: Default::default(),
+        calls: BTreeMap::new(),
+        puts: BTreeMap::new(),
         ts_event: UnixNanos::default(),
         ts_init: UnixNanos::default(),
     };
@@ -8160,7 +8161,7 @@ fn test_actor_lists_validate_routes_before_retaining_members(
 
     cache.borrow_mut().add_external_exec_client(client_id);
     cache.borrow_mut().reset();
-    let mut actor = DataActorCore::new(Default::default());
+    let mut actor = DataActorCore::new(DataActorConfig::default());
     actor.register(trader_id, clock, cache).unwrap();
     let (handler, saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
     msgbus::register_data_command_endpoint(
@@ -8336,7 +8337,7 @@ fn test_actor_quote_lists_validate_cached_spread_routes(
         cache.borrow_mut().add_external_data_client(client_id);
     }
 
-    let mut actor = DataActorCore::new(Default::default());
+    let mut actor = DataActorCore::new(DataActorConfig::default());
     actor.register(trader_id, clock, cache).unwrap();
     let (handler, saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
     msgbus::register_data_command_endpoint(

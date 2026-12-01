@@ -38,7 +38,7 @@ mod stress;
 
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     net::SocketAddr,
     rc::Rc,
     str::FromStr,
@@ -1369,7 +1369,7 @@ fn check_oracle_samples() {
         timestamp,
         book: WireBook {
             bids: [(Decimal::new(172, 3), Decimal::from(size))].into(),
-            asks: Default::default(),
+            asks: BTreeMap::new(),
         },
     };
 
@@ -1444,7 +1444,7 @@ fn check_oracle_samples() {
                 timestamp: 1_000_000,
                 book: WireBook {
                     bids: [(Decimal::new(40, 2), Decimal::from(9))].into(),
-                    asks: Default::default(),
+                    asks: BTreeMap::new(),
                 },
             },
         })
@@ -1472,7 +1472,7 @@ fn check_oracle_samples() {
             timestamp: 1_000_000,
             book: WireBook {
                 bids: [(Decimal::new(40, 2), Decimal::from(7))].into(),
-                asks: Default::default(),
+                asks: BTreeMap::new(),
             },
         })
     );

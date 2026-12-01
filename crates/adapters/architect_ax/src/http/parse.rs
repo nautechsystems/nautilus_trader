@@ -897,6 +897,7 @@ pub fn parse_trade_tick(
 
 #[cfg(test)]
 mod tests {
+    use ahash::AHashMap;
     use jiff::Timestamp;
     use nautilus_core::nanos::UnixNanos;
     use nautilus_model::enums::OrderStatus;
@@ -916,7 +917,7 @@ mod tests {
     fn create_eurusd_instrument() -> AxInstrument {
         AxInstrument {
             price_scale: None,
-            additional_product_specs: Default::default(),
+            additional_product_specs: None,
             delisted_at: None,
             is_closing: false,
             estimated_funding_supported: false,
@@ -954,7 +955,7 @@ mod tests {
     fn create_nvda_instrument() -> AxInstrument {
         AxInstrument {
             price_scale: None,
-            additional_product_specs: Default::default(),
+            additional_product_specs: None,
             delisted_at: None,
             is_closing: false,
             estimated_funding_supported: false,
@@ -994,7 +995,7 @@ mod tests {
     fn create_xau_instrument() -> AxInstrument {
         AxInstrument {
             price_scale: None,
-            additional_product_specs: Default::default(),
+            additional_product_specs: None,
             delisted_at: None,
             is_closing: false,
             estimated_funding_supported: false,
@@ -1278,7 +1279,7 @@ mod tests {
             maintenance_margin_available: dec!(99000.75),
             maintenance_margin_required: dec!(3500.00),
             unrealized_pnl: dec!(2500.25),
-            per_symbol: Default::default(),
+            per_symbol: AHashMap::new(),
         }
     }
 

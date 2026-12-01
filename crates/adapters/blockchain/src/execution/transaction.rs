@@ -17,7 +17,10 @@
 
 use alloy::{
     consensus::{SignableTransaction, TxEip1559, TxEnvelope},
-    eips::eip2718::{Decodable2718, Encodable2718},
+    eips::{
+        eip2718::{Decodable2718, Encodable2718},
+        eip2930::AccessList,
+    },
     primitives::{Address, B256, Bytes, TxKind, U256},
     signers::{Signer, local::PrivateKeySigner},
 };
@@ -137,7 +140,7 @@ pub fn build_eip1559_transaction(
         max_priority_fee_per_gas,
         to: TxKind::Call(to),
         value,
-        access_list: Default::default(),
+        access_list: AccessList::default(),
         input,
     }
 }

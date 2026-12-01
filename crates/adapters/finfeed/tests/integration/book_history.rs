@@ -33,7 +33,7 @@ use nautilus_network::{
 };
 use rstest::rstest;
 use rust_decimal::Decimal;
-use serde_json::{Value, value::RawValue};
+use serde_json::{Map, Value, value::RawValue};
 
 use super::dst::{assert_request, new_client, start_peer};
 
@@ -173,7 +173,7 @@ async fn missing_fields_fail_without_retry(#[case] field: &str) {
 
 #[rstest]
 #[case(Value::Null)]
-#[case(Value::Object(Default::default()))]
+#[case(Value::Object(Map::new()))]
 #[case(Value::from("invalid"))]
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
 #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]

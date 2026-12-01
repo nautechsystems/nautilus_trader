@@ -127,7 +127,6 @@
 #![cfg_attr(
     test,
     allow(
-        clippy::default_trait_access,
         clippy::float_cmp,
         clippy::should_panic_without_expect,
         clippy::unreadable_literal,

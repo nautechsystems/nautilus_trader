@@ -409,6 +409,7 @@ mod tests {
     };
     use nautilus_network::dst::{net::TcpListener, task};
     use rstest::rstest;
+    use rust_decimal::Decimal;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
@@ -1017,7 +1018,7 @@ mod tests {
                 if failure == "period" {
                     row.time_period_end = end;
                     row.trades_count = 0;
-                    row.volume_traded = Default::default();
+                    row.volume_traded = Decimal::ZERO;
                     row.price_open = None;
                     row.price_high = None;
                     row.price_low = None;

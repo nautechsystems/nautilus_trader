@@ -40,7 +40,7 @@ fn test_custom_fill_model_handle_is_called_by_market_fill() {
         AccountType::Margin,
         clock,
         cache.clone(),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
 
     let quote = QuoteTick::new(
@@ -92,7 +92,7 @@ fn test_custom_fee_model_handle_is_called_by_fill_order() {
         AccountType::Margin,
         clock,
         cache.clone(),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let events = Rc::new(RefCell::new(Vec::new()));
     let events_handler = Rc::clone(&events);

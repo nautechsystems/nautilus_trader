@@ -2853,7 +2853,10 @@ mod tests {
         #[case] known: bool,
         #[values(false, true)] cache: bool,
     ) {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let underlying_id = InstrumentId::from("AAPL.NASDAQ");
 
         if known {
@@ -2893,7 +2896,10 @@ mod tests {
 
     #[rstest]
     fn test_qualified_opra_details_preserve_canonical_instrument_identity() {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let requested_id = InstrumentId::from("AAPL  270115P00155000.OPRA");
         let request = provider
             .resolve_contract_for_instrument(requested_id)
@@ -3288,7 +3294,10 @@ mod tests {
 
     #[rstest]
     fn test_add_cached_instruments_only_seeds_ib_contracts() {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let ib_instrument_id = InstrumentId::new(Symbol::from("AAPL"), Venue::from("XNAS"));
         let non_ib_instrument_id =
             InstrumentId::new(Symbol::from("BTCUSDT"), Venue::from("BINANCE"));
@@ -3340,7 +3349,10 @@ mod tests {
 
     #[rstest]
     fn test_add_cached_instruments_cuts_stored_expiry_to_date() {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let instrument_id = InstrumentId::new(Symbol::from("ESZ6"), Venue::from("CME"));
         let contract = create_future_contract_with_expiry_time();
         let instrument = create_test_instrument_with_info(
@@ -3465,7 +3477,10 @@ mod tests {
     }
     #[rstest]
     fn restored_cache_seeds_provider_with_price_magnifier() {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let mut cache = Cache::default();
         assert_eq!(provider.seed_from_cache(&cache), 0);
         let instrument_id = InstrumentId::from("AAPL.NASDAQ");
@@ -3502,7 +3517,10 @@ mod tests {
     fn cached_instrument_without_valid_magnifier_requires_qualification(
         #[case] magnifier: Option<i32>,
     ) {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let instrument_id = InstrumentId::from("AAPL.NASDAQ");
 
         let contract = Contract {
@@ -3520,7 +3538,10 @@ mod tests {
 
     #[rstest]
     fn price_magnifier_is_none_until_contract_metadata_is_loaded() {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let instrument_id = InstrumentId::from("ZCZ6.CBOT");
         provider
             .instruments
@@ -3541,7 +3562,10 @@ mod tests {
 
     #[rstest]
     fn instrument_cached_after_seeding_supplies_its_price_magnifier() {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let mut cache = Cache::default();
         let instrument_id = InstrumentId::from("ZCZ6.CBOT");
         assert_eq!(provider.seed_from_cache(&cache), 0);
@@ -3578,7 +3602,10 @@ mod tests {
 
     #[tokio::test]
     async fn ensure_price_magnifier_skips_the_request_when_the_magnifier_is_known() {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let instrument_id = InstrumentId::from("ZCZ6.CBOT");
         provider.price_magnifiers.insert(instrument_id, 100);
         let requests = AtomicUsize::new(0);
@@ -3597,7 +3624,10 @@ mod tests {
 
     #[tokio::test]
     async fn ensure_price_magnifier_takes_it_from_requested_contract_details() {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let instrument_id = InstrumentId::from("ZCZ6.CBOT");
 
         let magnifier = provider
@@ -3623,7 +3653,10 @@ mod tests {
         #[case] request_fails: bool,
         #[case] expected: &str,
     ) {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let instrument_id = InstrumentId::from("ZCZ6.CBOT");
 
         let error = provider
@@ -3643,7 +3676,10 @@ mod tests {
     #[rstest]
     #[tokio::test(start_paused = true)]
     async fn ensure_price_magnifier_times_out_when_the_request_never_completes() {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let instrument_id = InstrumentId::from("ZCZ6.CBOT");
         let timeout = Duration::from_secs(5);
         let start = tokio::time::Instant::now();

@@ -452,12 +452,15 @@ mod tests {
     use serde::Deserialize;
 
     use super::*;
-    use crate::signing::{
-        curve::{ORDER, SCALAR_BYTES, Scalar},
-        field::Fp,
-        fixtures::{arb_scalar_nonzero, bytes_to_hex, decode_scalar_bytes, hex_to_bytes},
-        schnorr::InvalidSigningNonce,
-        tx::types::{NB_ATTRIBUTES_PER_TX, OrderInfo, TxContext},
+    use crate::{
+        common::enums::{LighterSelfTradeBehaviorMode, LighterSelfTradeEqualityMode},
+        signing::{
+            curve::{ORDER, SCALAR_BYTES, Scalar},
+            field::Fp,
+            fixtures::{arb_scalar_nonzero, bytes_to_hex, decode_scalar_bytes, hex_to_bytes},
+            schnorr::InvalidSigningNonce,
+            tx::types::{NB_ATTRIBUTES_PER_TX, OrderInfo, TxContext},
+        },
     };
 
     const ORACLE_JSON: &str = include_str!(concat!(
@@ -580,8 +583,8 @@ mod tests {
             .unwrap();
 
         let mut tx = expect_create_order(vector);
-        tx.attributes.self_trade_behavior_mode = Some(Default::default());
-        tx.attributes.self_trade_equality_mode = Some(Default::default());
+        tx.attributes.self_trade_behavior_mode = Some(LighterSelfTradeBehaviorMode::default());
+        tx.attributes.self_trade_equality_mode = Some(LighterSelfTradeEqualityMode::default());
         let sk = PrivateKey::from_le_bytes_reduce(decode_scalar_bytes(&vector.sk));
         let signed = signed_with_fixture_k(vector, &sk, |k| {
             sign_tx(&tx, vector.chain_id, &sk, k).unwrap()

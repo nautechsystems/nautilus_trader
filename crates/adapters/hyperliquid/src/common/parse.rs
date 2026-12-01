@@ -1236,6 +1236,7 @@ pub(crate) fn is_false_or_none(value: &Option<bool>) -> bool {
 mod tests {
     use std::str::FromStr;
 
+    use nautilus_core::UUID4;
     use nautilus_model::{
         enums::{OrderSide, TimeInForce, TriggerType},
         identifiers::{ClientOrderId, InstrumentId, StrategyId, TraderId},
@@ -1786,8 +1787,8 @@ mod tests {
             None,
             None,
             None,
-            Default::default(),
-            Default::default(),
+            UUID4::new(),
+            UnixNanos::default(),
         ))
     }
 
@@ -2095,8 +2096,8 @@ mod tests {
             Price::from(ask),
             Quantity::from("1"),
             Quantity::from("1"),
-            Default::default(),
-            Default::default(),
+            UnixNanos::default(),
+            UnixNanos::default(),
         )
     }
 
@@ -2736,8 +2737,8 @@ mod tests {
             None,
             None,
             None,
-            Default::default(),
-            Default::default(),
+            UUID4::new(),
+            UnixNanos::default(),
         ))
     }
 

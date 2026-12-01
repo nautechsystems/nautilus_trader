@@ -34,7 +34,7 @@ use axum::{
     routing::post,
 };
 use nautilus_common::{cache::InstrumentLookupError, testing::wait_until_async};
-use nautilus_core::hex;
+use nautilus_core::{UUID4, UnixNanos, hex};
 use nautilus_hyperliquid::{
     HyperliquidHttpClient,
     common::{
@@ -1578,8 +1578,8 @@ async fn test_submit_orders_resolves_outcome_response_instrument() {
         None,
         None,
         None,
-        Default::default(),
-        Default::default(),
+        UUID4::new(),
+        UnixNanos::default(),
     ));
 
     let reports = client

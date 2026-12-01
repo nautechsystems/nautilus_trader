@@ -3555,7 +3555,13 @@ pub fn extract_bar_types(value: &Bound<'_, PyAny>) -> PyResult<Vec<BarType>> {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, collections::HashMap, rc::Rc, str::FromStr, sync::Arc};
+    use std::{
+        cell::RefCell,
+        collections::{BTreeMap, HashMap},
+        rc::Rc,
+        str::FromStr,
+        sync::Arc,
+    };
 
     #[cfg(feature = "defi")]
     use alloy_primitives::{I256, U160, U256};
@@ -5421,8 +5427,8 @@ class CapturingActor:
                 UnixNanos::from(1_711_036_800_000_000_000),
             ),
             atm_strike: None,
-            calls: Default::default(),
-            puts: Default::default(),
+            calls: BTreeMap::new(),
+            puts: BTreeMap::new(),
             ts_event: UnixNanos::default(),
             ts_init: UnixNanos::default(),
         }

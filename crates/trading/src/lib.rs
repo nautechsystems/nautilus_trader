@@ -94,7 +94,6 @@
 #![cfg_attr(
     test,
     allow(
-        clippy::default_trait_access,
         clippy::float_cmp,
         reason = "trading tests assert exact float state transitions and build typed fixtures"
     )

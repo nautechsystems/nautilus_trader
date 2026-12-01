@@ -16,7 +16,7 @@
 #![warn(clippy::clone_on_ref_ptr)]
 
 // Links the workspace core from one shared library to collapse the binary's link time.
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use arrow::{
     array::{Array, DictionaryArray, ListArray, StringArray, StructArray, UInt64Array},
@@ -588,7 +588,7 @@ fn arrow_custom_data_round_trips_identifier_runs(#[case] keys: Vec<Option<usize>
         .enumerate()
         .map(|(i, key)| identifier_data(i, key))
         .collect();
-    let batch = IdentifierData::encode_batch(&Default::default(), &original).unwrap();
+    let batch = IdentifierData::encode_batch(&HashMap::new(), &original).unwrap();
     let decoded =
         IdentifierData::decode_data_batch(&batch.schema().metadata().into(), batch.clone())
             .unwrap();
@@ -634,7 +634,7 @@ fn arrow_custom_data_rejects_invalid_identifier_after_run(
         .enumerate()
         .map(|(i, key)| identifier_data(i, key))
         .collect();
-    let batch = IdentifierData::encode_batch(&Default::default(), &original).unwrap();
+    let batch = IdentifierData::encode_batch(&HashMap::new(), &original).unwrap();
     let values = batch
         .column(column)
         .as_any()

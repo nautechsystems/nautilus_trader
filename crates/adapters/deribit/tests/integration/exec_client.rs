@@ -94,7 +94,7 @@ use nautilus_model::{
     reports::{FillReport, OrderStatusReport},
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
-use nautilus_network::http::HttpClient;
+use nautilus_network::{http::HttpClient, websocket::TransportBackend};
 use rstest::rstest;
 use rust_decimal_macros::dec;
 use serde::Deserialize;
@@ -748,7 +748,7 @@ fn create_test_exec_config(addr: SocketAddr) -> DeribitExecutionClientConfig {
         retry_delay_initial_ms: 100,
         retry_delay_max_ms: 1000,
         proxy_url: None,
-        transport_backend: Default::default(),
+        transport_backend: TransportBackend::default(),
         ..Default::default()
     }
 }

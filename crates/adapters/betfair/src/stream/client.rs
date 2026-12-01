@@ -2228,7 +2228,12 @@ mod tests {
 
         if subscribe_then_close {
             client
-                .subscribe_markets(Default::default(), Default::default(), None, None)
+                .subscribe_markets(
+                    StreamMarketFilter::default(),
+                    MarketDataFilter::default(),
+                    None,
+                    None,
+                )
                 .await
                 .unwrap();
             client.close().await.expect("close stream");

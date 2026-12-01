@@ -65,7 +65,7 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny},
     types::Price,
 };
-use nautilus_network::http::HttpClient;
+use nautilus_network::{http::HttpClient, websocket::TransportBackend};
 use parking_lot::Mutex;
 use rstest::rstest;
 use rust_decimal_macros::dec;
@@ -813,7 +813,7 @@ fn create_test_config(addr: SocketAddr) -> DeribitDataClientConfig {
         update_instruments_interval_mins: 60,
         auto_load_missing_instruments: false,
         proxy_url: None,
-        transport_backend: Default::default(),
+        transport_backend: TransportBackend::default(),
         ..Default::default()
     }
 }
