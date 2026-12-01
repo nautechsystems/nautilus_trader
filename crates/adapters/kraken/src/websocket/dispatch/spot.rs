@@ -33,14 +33,14 @@ use nautilus_model::{
     identifiers::{AccountId, ClientOrderId, InstrumentId},
     instruments::{Instrument, InstrumentAny},
     reports::{FillReport, OrderStatusReport},
-    types::Quantity,
+    types::{Price, Quantity},
 };
 use rust_decimal::Decimal;
 use ustr::Ustr;
 
 use super::{
-    OrderIdentity, WsDispatchState, ensure_accepted_emitted, fill_report_to_order_filled,
-    resolve_client_order_id,
+    OrderIdentity, StartupReadFill, WsDispatchState, ensure_accepted_emitted,
+    fill_report_to_order_filled, resolve_client_order_id,
 };
 use crate::{
     common::lookup_instrument_in_snapshot,
@@ -91,6 +91,24 @@ pub fn execution(
         state.forget_order_client_id(&exec.order_id);
         state.forget_spot_order_shape(&exec.order_id);
     }
+}
+
+/// Returns whether a frame resolves to an order dispatch tracks, as `execution` resolves it, without
+/// caching anything.
+pub(crate) fn resolves_to_tracked_order(
+    exec: &KrakenWsExecutionData,
+    state: &WsDispatchState,
+    truncated_id_map: &Arc<AtomicMap<String, ClientOrderId>>,
+) -> bool {
+    state
+        .lookup_order_client_id(&exec.order_id)
+        .or_else(|| {
+            exec.cl_ord_id
+                .as_deref()
+                .map(|id| resolve_client_order_id(id, truncated_id_map))
+                .filter(|cid| !state.is_restored_at_other_venue_order(cid, &exec.order_id))
+        })
+        .is_some_and(|cid| state.order_identities.contains_key(&cid))
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -264,29 +282,17 @@ fn execution_inner(
                 }
 
                 if let (Some(client_order_id), Some(identity)) = (resolved_id, identity.as_ref()) {
-                    if state.in_startup_read() {
-                        fill_tracked_as_report(
-                            report,
-                            client_order_id,
-                            identity,
-                            instrument,
-                            state,
-                            emitter,
-                            account_id,
-                            ts_init,
-                        );
-                    } else {
-                        fill_tracked(
-                            &report,
-                            client_order_id,
-                            identity,
-                            instrument,
-                            state,
-                            emitter,
-                            account_id,
-                            ts_init,
-                        );
-                    }
+                    route_tracked_fill(
+                        report,
+                        exec.cum_qty,
+                        client_order_id,
+                        identity,
+                        instrument,
+                        state,
+                        emitter,
+                        account_id,
+                        ts_init,
+                    );
                 } else {
                     if state.check_and_insert_trade(report.trade_id) {
                         log::debug!(
@@ -497,24 +503,44 @@ fn status_tracked(
     let ts_event = report.ts_last;
     let trader_id = emitter.trader_id();
 
-    // A reconnect's open-orders snapshot states an order whole as `new`, with any terms that
-    // changed while the stream was down
-    if exec_type == KrakenExecType::New
-        && states_order_qty
-        && state.emitted_accepted.contains(&client_order_id)
-    {
-        restate_tracked(report, client_order_id, identity, state, emitter);
+    // An open-orders snapshot states an order whole as `new`, with any terms that changed while
+    // the stream was down
+    if exec_type == KrakenExecType::New && states_order_qty {
+        if state.emitted_accepted.contains(&client_order_id) {
+            restate_tracked(
+                report,
+                client_order_id,
+                identity,
+                state,
+                emitter,
+                account_id,
+                ts_init,
+            );
+        } else if state.in_startup_read()
+            && matches!(
+                report.order_status,
+                OrderStatus::Accepted | OrderStatus::PartiallyFilled
+            )
+        {
+            // The acceptance of an order in flight at the restart goes with the order's fill
+            // reports, which the node applies ahead of the order events it holds back while
+            // connecting
+            restate_tracked_as_report(report, client_order_id, identity, state, emitter);
+        }
     }
 
     // Amended (user modify) and Restated (engine adjustment) both surface
-    // post-modify state. Refresh tracked quantity (size may have changed) and
-    // emit OrderUpdated so the engine clears PendingUpdate.
+    // post-modify state. Refresh the tracked terms the frame states and emit
+    // OrderUpdated so the engine clears PendingUpdate.
     if matches!(
         exec_type,
         KrakenExecType::Amended | KrakenExecType::Restated
     ) && state.emitted_accepted.contains(&client_order_id)
     {
-        state.update_identity_quantity(&client_order_id, report.quantity);
+        if states_order_qty {
+            state.update_identity_quantity(&client_order_id, report.quantity);
+        }
+        state.record_sent_prices(client_order_id, report.price, report.trigger_price);
         let updated = OrderUpdated::new(
             trader_id,
             identity.strategy_id,
@@ -657,12 +683,41 @@ fn status_tracked(
     }
 }
 
-/// Sends a tracked order's restated terms as a report, so the engine applies a change made while
-/// the stream was down before the order's next fill, then takes the stated quantity.
+/// Applies a tracked order's restated terms, so the engine takes a change made while the stream was
+/// down before the order's next fill.
 ///
-/// The report states the fills this stream has counted, so the engine infers none from it. A
-/// trailing stop's report states no price or trigger, since its frames can state them as offsets.
+/// While the startup read is open the restatement goes as a report: the node applies the reports
+/// it holds back while connecting ahead of its order events, and the order's fills go as reports
+/// too. After the read it goes as an `OrderUpdated` without a cause, which keeps a pending cancel,
+/// and only when a term it states differs from what dispatch last sent the engine.
 fn restate_tracked(
+    report: &OrderStatusReport,
+    client_order_id: ClientOrderId,
+    identity: &OrderIdentity,
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    account_id: AccountId,
+    ts_init: UnixNanos,
+) {
+    if state.in_startup_read() {
+        restate_tracked_as_report(report, client_order_id, identity, state, emitter);
+    } else {
+        restate_tracked_as_update(
+            report,
+            client_order_id,
+            identity,
+            state,
+            emitter,
+            account_id,
+            ts_init,
+        );
+    }
+}
+
+/// Sends a tracked order's restated terms as a report, then takes the stated quantity.
+///
+/// The report states the fills this stream has counted, so the engine infers none from it.
+fn restate_tracked_as_report(
     report: &OrderStatusReport,
     client_order_id: ClientOrderId,
     identity: &OrderIdentity,
@@ -686,26 +741,94 @@ fn restate_tracked(
     {
         restated.order_status = OrderStatus::Triggered;
     }
-
-    if matches!(
-        identity.order_type,
-        OrderType::TrailingStopMarket | OrderType::TrailingStopLimit
-    ) {
-        restated.price = None;
-        restated.trigger_price = None;
-    }
+    let (price, trigger_price) =
+        restatable_prices(identity.order_type, report.price, report.trigger_price);
+    restated.price = price;
+    restated.trigger_price = trigger_price;
 
     let restatement = ExecutionReport::OrderWithFills(Box::new(restated), Vec::new());
     match emitter.try_send_execution_report(restatement) {
         Ok(()) => {
             state.update_identity_quantity(&client_order_id, report.quantity);
+            state.record_sent_prices(client_order_id, price, trigger_price);
 
-            // The engine triggers the order from the report
+            // The engine accepts, and triggers, the order from the report
+            state.insert_accepted(client_order_id);
+
             if report.order_status == OrderStatus::Triggered {
                 state.insert_triggered(client_order_id);
             }
         }
         Err(e) => log::warn!("Failed to restate Kraken Spot order {client_order_id}: {e}"),
+    }
+}
+
+/// Sends a tracked order's restated terms as an `OrderUpdated` when a term the restatement states
+/// differs from what dispatch last sent the engine, then takes them. A term the restatement leaves
+/// unstated is no change, and an order without recorded prices counts as changed.
+fn restate_tracked_as_update(
+    report: &OrderStatusReport,
+    client_order_id: ClientOrderId,
+    identity: &OrderIdentity,
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    account_id: AccountId,
+    ts_init: UnixNanos,
+) {
+    let (price, trigger_price) =
+        restatable_prices(identity.order_type, report.price, report.trigger_price);
+    let changed = report.quantity != identity.quantity
+        || state.sent_prices(&client_order_id).is_none_or(|sent| {
+            price.is_some_and(|price| sent.price != Some(price))
+                || trigger_price.is_some_and(|trigger| sent.trigger_price != Some(trigger))
+        });
+
+    if !changed {
+        return;
+    }
+
+    let updated = OrderUpdated::new(
+        emitter.trader_id(),
+        identity.strategy_id,
+        identity.instrument_id,
+        client_order_id,
+        report.quantity,
+        UUID4::new(),
+        report.ts_last,
+        ts_init,
+        false,
+        Some(report.venue_order_id),
+        Some(account_id),
+        price,
+        trigger_price,
+        None,
+        false,
+    );
+
+    match emitter.try_send_order_event(OrderEventAny::Updated(updated)) {
+        Ok(()) => {
+            state.update_identity_quantity(&client_order_id, report.quantity);
+            state.record_sent_prices(client_order_id, price, trigger_price);
+        }
+        Err(e) => log::warn!("Failed to restate Kraken Spot order {client_order_id}: {e}"),
+    }
+}
+
+/// Returns the price and trigger price of a restatement that an order of `order_type` can carry,
+/// as the engine validates an update. A trailing stop restates neither, since its frames can state
+/// them as offsets.
+fn restatable_prices(
+    order_type: OrderType,
+    price: Option<Price>,
+    trigger_price: Option<Price>,
+) -> (Option<Price>, Option<Price>) {
+    match order_type {
+        OrderType::Limit | OrderType::MarketToLimit => (price, None),
+        OrderType::StopMarket | OrderType::MarketIfTouched => (None, trigger_price),
+        OrderType::StopLimit | OrderType::LimitIfTouched => (price, trigger_price),
+        OrderType::Market | OrderType::TrailingStopMarket | OrderType::TrailingStopLimit => {
+            (None, None)
+        }
     }
 }
 
@@ -736,7 +859,77 @@ fn report_fill_gap(
     }
 }
 
-/// Sends a tracked fill as a fill report during the startup read, counting it only once sent.
+/// Sends a tracked fill to the engine: as a fill report while the startup read is open, or for an
+/// order restored at connect whose instrument's startup wallet read returned at or after the trade,
+/// so a position correction from that balance covers the trade, and as an `OrderFilled` otherwise.
+///
+/// During the read, a restored order's fill whose frame states its cumulative filled quantity is
+/// recorded once sent, so the startup mass status can count it toward the order's row.
+#[expect(clippy::too_many_arguments)]
+fn route_tracked_fill(
+    report: FillReport,
+    cum_qty: Option<Decimal>,
+    client_order_id: ClientOrderId,
+    identity: &OrderIdentity,
+    instrument: &InstrumentAny,
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    account_id: AccountId,
+    ts_init: UnixNanos,
+) {
+    let restored = state.is_restored(&client_order_id);
+
+    state.with_startup_read(|startup| {
+        if let Some(read) = startup.open_read() {
+            let recorded = cum_qty
+                .filter(|_| restored)
+                .and_then(|qty| Quantity::from_decimal_dp(qty, instrument.size_precision()).ok())
+                .map(|cum_qty| StartupReadFill {
+                    report: report.clone(),
+                    cum_qty,
+                });
+            let sent = fill_tracked_as_report(
+                report,
+                client_order_id,
+                identity,
+                instrument,
+                state,
+                emitter,
+                account_id,
+                ts_init,
+            );
+
+            if sent && let Some(fill) = recorded {
+                read.record(fill);
+            }
+        } else if restored && startup.wallet_read_covers(&report.instrument_id, report.ts_event) {
+            fill_tracked_as_report(
+                report,
+                client_order_id,
+                identity,
+                instrument,
+                state,
+                emitter,
+                account_id,
+                ts_init,
+            );
+        } else {
+            fill_tracked(
+                &report,
+                client_order_id,
+                identity,
+                instrument,
+                state,
+                emitter,
+                account_id,
+                ts_init,
+            );
+        }
+    });
+}
+
+/// Sends a tracked fill as a fill report, counting it only once sent. Returns whether it sent the
+/// report.
 #[expect(clippy::too_many_arguments)]
 fn fill_tracked_as_report(
     report: FillReport,
@@ -747,7 +940,7 @@ fn fill_tracked_as_report(
     emitter: &ExecutionEventEmitter,
     account_id: AccountId,
     ts_init: UnixNanos,
-) {
+) -> bool {
     let trade_id = report.trade_id;
     let last_qty = report.last_qty;
 
@@ -764,11 +957,18 @@ fn fill_tracked_as_report(
 
     let route = || emitter.try_send_execution_report(ExecutionReport::Fill(Box::new(report)));
     match state.route_trade(trade_id, route) {
-        Ok(true) => count_tracked_fill(last_qty, client_order_id, identity, instrument, state),
+        Ok(true) => {
+            count_tracked_fill(last_qty, client_order_id, identity, instrument, state);
+            true
+        }
         Ok(false) => {
             log::debug!("Skipping duplicate spot fill for {client_order_id}: trade_id={trade_id}");
+            false
         }
-        Err(e) => log::warn!("Failed to report a fill of Kraken Spot order {client_order_id}: {e}"),
+        Err(e) => {
+            log::warn!("Failed to report a fill of Kraken Spot order {client_order_id}: {e}");
+            false
+        }
     }
 }
 
@@ -852,18 +1052,22 @@ pub fn is_terminal_exec_type(exec_type: KrakenExecType) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use ahash::AHashMap;
     use nautilus_common::messages::ExecutionEvent;
     use nautilus_core::time::get_atomic_clock_realtime;
     use nautilus_model::{
         enums::{AccountType, TriggerType},
         identifiers::{InstrumentId, StrategyId, Symbol, TradeId, TraderId, VenueOrderId},
         instruments::CurrencyPair,
+        orders::{Order, OrderTestBuilder, stubs::TestOrderEventStubs},
         types::{Currency, Price},
     };
     use rstest::rstest;
+    use rust_decimal_macros::dec;
     use serde_json::json;
 
     use super::*;
+    use crate::websocket::dispatch::SentPrices;
 
     /// A buy of 1 in `order_type`, GTC and accepted, with the given limit and `LastPrice` trigger.
     fn report(
@@ -973,13 +1177,9 @@ mod tests {
         assert_eq!(can_create_order(&report), expected);
     }
 
-    /// A tracked fill the stream reports during the startup read is remembered and counted only
-    /// once the engine's channel takes its fill report, so a lost report leaves the trade to a
-    /// later frame or reconciliation.
-    #[rstest]
-    #[case::sent(true)]
-    #[case::channel_closed(false)]
-    fn test_startup_read_fill_counts_only_once_reported(#[case] channel_open: bool) {
+    const VENUE_ORDER_ID: &str = "ORESTO-AAAAA-AAAAAA";
+
+    fn instruments() -> Arc<AtomicMap<InstrumentId, InstrumentAny>> {
         let instrument = InstrumentAny::CurrencyPair(
             CurrencyPair::builder()
                 .instrument_id(InstrumentId::from("BTC/USDT.KRAKEN"))
@@ -996,38 +1196,86 @@ mod tests {
                 .unwrap(),
         );
         let instruments = Arc::new(AtomicMap::new());
-        instruments.insert(instrument.id(), instrument.clone());
-        let account_id = AccountId::from("KRAKEN-001");
-        let state = WsDispatchState::new();
-        let cid = ClientOrderId::new("O-RESTORED");
-        state.register_identity(
-            cid,
-            OrderIdentity {
-                strategy_id: StrategyId::new("S-001"),
-                instrument_id: instrument.id(),
-                order_side: OrderSide::Sell,
-                order_type: OrderType::Limit,
-                quantity: Quantity::from("1.0"),
-            },
-        );
-        state.insert_accepted(cid);
-        state.cache_order_client_id("ORESTO-AAAAA-AAAAAA", cid);
-        state.begin_startup_read();
+        instruments.insert(instrument.id(), instrument);
+        instruments
+    }
+
+    /// An emitter whose channel is open when `open`, and the channel's receiver.
+    fn emitter(
+        open: bool,
+    ) -> (
+        ExecutionEventEmitter,
+        tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    ) {
         let mut emitter = ExecutionEventEmitter::new(
             get_atomic_clock_realtime(),
             TraderId::from("TESTER-001"),
-            account_id,
+            AccountId::from("KRAKEN-001"),
             AccountType::Cash,
             None,
         );
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         emitter.set_sender(tx);
 
-        if !channel_open {
+        if !open {
             rx.close();
         }
-        let exec: KrakenWsExecutionData = serde_json::from_value(json!({
-            "order_id": "ORESTO-AAAAA-AAAAAA",
+        (emitter, rx)
+    }
+
+    /// Dispatch state tracking `O-RESTORED`, a SELL of 1.0 in `order_type` that the engine holds
+    /// accepted as `VENUE_ORDER_ID`, with the price and trigger price dispatch sent the engine when
+    /// `sent` holds them.
+    fn tracked_state(
+        order_type: OrderType,
+        sent: Option<(Option<&str>, Option<&str>)>,
+    ) -> (WsDispatchState, ClientOrderId) {
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-RESTORED");
+        state.register_identity(
+            cid,
+            OrderIdentity {
+                strategy_id: StrategyId::new("S-001"),
+                instrument_id: InstrumentId::from("BTC/USDT.KRAKEN"),
+                order_side: OrderSide::Sell,
+                order_type,
+                quantity: Quantity::from("1.0"),
+            },
+        );
+        state.insert_accepted(cid);
+        state.cache_order_client_id(VENUE_ORDER_ID, cid);
+
+        if let Some((price, trigger_price)) = sent {
+            state.record_sent_prices(cid, price.map(Price::from), trigger_price.map(Price::from));
+        }
+        (state, cid)
+    }
+
+    fn dispatch(
+        exec: &KrakenWsExecutionData,
+        state: &WsDispatchState,
+        emitter: &ExecutionEventEmitter,
+    ) {
+        execution(
+            exec,
+            state,
+            emitter,
+            &instruments(),
+            &Arc::new(AtomicMap::new()),
+            &Arc::new(AtomicMap::new()),
+            AccountId::from("KRAKEN-001"),
+            UnixNanos::default(),
+        );
+    }
+
+    fn drain(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>) -> Vec<ExecutionEvent> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    /// Kraken's documented `trade` frame, as a fill of 0.4 of `VENUE_ORDER_ID`.
+    fn trade_execution() -> KrakenWsExecutionData {
+        serde_json::from_value(json!({
+            "order_id": VENUE_ORDER_ID,
             "exec_id": "TGBB7L-HT5LX-J3BZ4A",
             "exec_type": "trade",
             "trade_id": 62_887_576,
@@ -1045,19 +1293,60 @@ mod tests {
             "avg_price": 26599.9,
             "fees": [{ "asset": "USDT", "qty": 0.3458 }],
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    /// The open-orders snapshot entry of `VENUE_ORDER_ID`, shaped as Kraken's captured entry: a
+    /// SELL of `order_qty` in `order_type`, in `order_status`, stating `limit_price` and a trigger of
+    /// `trigger` with its `price_type` when given them.
+    fn snapshot_entry(
+        order_type: &str,
+        order_status: &str,
+        order_qty: f64,
+        limit_price: Option<f64>,
+        trigger: Option<(f64, &str)>,
+    ) -> KrakenWsExecutionData {
+        let mut entry = json!({
+            "order_id": VENUE_ORDER_ID,
+            "symbol": "BTC/USDT",
+            "order_qty": order_qty,
+            "cum_cost": 0.0,
+            "time_in_force": "GTC",
+            "exec_type": "new",
+            "side": "sell",
+            "order_type": order_type,
+            "order_status": order_status,
+            "timestamp": "2026-01-01T00:00:02.000000Z",
+        });
+
+        if let Some(limit_price) = limit_price {
+            entry["limit_price_type"] = json!("static");
+            entry["limit_price"] = json!(limit_price);
+        }
+
+        if let Some((price, price_type)) = trigger {
+            entry["triggers"] = json!({
+                "reference": "last",
+                "price": price,
+                "price_type": price_type,
+            });
+        }
+        serde_json::from_value(entry).unwrap()
+    }
+
+    /// A tracked fill the stream reports during the startup read is remembered and counted only
+    /// once the engine's channel takes its fill report, so a lost report leaves the trade to a
+    /// later frame or reconciliation.
+    #[rstest]
+    #[case::sent(true)]
+    #[case::channel_closed(false)]
+    fn test_startup_read_fill_counts_only_once_reported(#[case] channel_open: bool) {
+        let (state, cid) = tracked_state(OrderType::Limit, None);
+        state.begin_startup_read();
+        let (emitter, mut rx) = emitter(channel_open);
         let trade_id = TradeId::new("TGBB7L-HT5LX-J3BZ4A");
 
-        execution(
-            &exec,
-            &state,
-            &emitter,
-            &instruments,
-            &Arc::new(AtomicMap::new()),
-            &Arc::new(AtomicMap::new()),
-            account_id,
-            UnixNanos::default(),
-        );
+        dispatch(&trade_execution(), &state, &emitter);
 
         if channel_open {
             let event = rx.try_recv().unwrap();
@@ -1076,6 +1365,564 @@ mod tests {
             channel_open.then(|| Quantity::from("0.4")),
         );
         assert_eq!(state.check_and_insert_trade(trade_id), channel_open);
+    }
+
+    /// Dispatch state that restored `O-RESTORED` at connect from the cache, which holds it as a
+    /// SELL limit of 1.0 at 26599.9 accepted as `VENUE_ORDER_ID`.
+    fn restored_state() -> (WsDispatchState, ClientOrderId) {
+        restored_state_from_cache(true)
+    }
+
+    /// Dispatch state that restored `O-RESTORED` at connect from the cache, which holds it as a
+    /// SELL limit of 1.0 at 26599.9, accepted as `VENUE_ORDER_ID` or still in flight.
+    fn restored_state_from_cache(accepted: bool) -> (WsDispatchState, ClientOrderId) {
+        let account_id = AccountId::from("KRAKEN-001");
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(InstrumentId::from("BTC/USDT.KRAKEN"))
+            .client_order_id(ClientOrderId::new("O-RESTORED"))
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("1.0"))
+            .price(Price::from("26599.9"))
+            .build();
+        order
+            .apply(TestOrderEventStubs::submitted(&order, account_id))
+            .unwrap();
+
+        if accepted {
+            order
+                .apply(TestOrderEventStubs::accepted(
+                    &order,
+                    account_id,
+                    VenueOrderId::from(VENUE_ORDER_ID),
+                ))
+                .unwrap();
+        }
+        let state = WsDispatchState::new();
+        state.restore_order(&order);
+        (state, order.client_order_id())
+    }
+
+    /// The `trade` frame of a second fill of `VENUE_ORDER_ID`, 0.3 for a cumulative 0.7.
+    fn second_trade_execution() -> KrakenWsExecutionData {
+        KrakenWsExecutionData {
+            exec_id: Some("TSECND-AAAAA-000002".to_string()),
+            last_qty: Some(dec!(0.3)),
+            cost: Some(dec!(7979.97)),
+            cum_qty: Some(dec!(0.7)),
+            cum_cost: Some(dec!(18619.93)),
+            ..trade_execution()
+        }
+    }
+
+    fn traded_at(exec: &KrakenWsExecutionData) -> UnixNanos {
+        UnixNanos::from(u64::try_from(exec.timestamp.as_nanosecond()).unwrap())
+    }
+
+    /// How a fill dispatch sent the engine.
+    #[derive(Debug, PartialEq)]
+    enum SentFill {
+        Report(TradeId),
+        Event(TradeId),
+    }
+
+    fn sent_fills(events: &[ExecutionEvent]) -> Vec<SentFill> {
+        events
+            .iter()
+            .map(|event| match event {
+                ExecutionEvent::Report(ExecutionReport::Fill(fill)) => {
+                    SentFill::Report(fill.trade_id)
+                }
+                ExecutionEvent::Order(OrderEventAny::Filled(filled)) => {
+                    SentFill::Event(filled.trade_id)
+                }
+                event => panic!("unexpected event {event:?}"),
+            })
+            .collect()
+    }
+
+    fn recorded(fills: &[StartupReadFill]) -> Vec<(TradeId, Quantity)> {
+        fills
+            .iter()
+            .map(|fill| (fill.report.trade_id, fill.cum_qty))
+            .collect()
+    }
+
+    /// During the startup read a restored order's fill whose frame states its cumulative filled
+    /// quantity is recorded with it once the engine's channel takes its fill report, for the
+    /// startup mass status to take. The fill of an order registered in the session, or of a frame
+    /// without a cumulative, reaches the engine as a fill report alike and is not recorded.
+    #[rstest]
+    #[case::restored(true, true, true)]
+    #[case::channel_closed(true, false, true)]
+    #[case::registered_in_session(false, true, true)]
+    #[case::without_cumulative(true, true, false)]
+    fn test_startup_read_records_a_sent_restored_fill_with_its_cumulative(
+        #[case] restored: bool,
+        #[case] channel_open: bool,
+        #[case] states_cum_qty: bool,
+    ) {
+        let (state, _) = if restored {
+            restored_state()
+        } else {
+            tracked_state(OrderType::Limit, None)
+        };
+        state.begin_startup_read();
+        let (emitter, mut rx) = emitter(channel_open);
+        let trade = KrakenWsExecutionData {
+            cum_qty: states_cum_qty.then_some(dec!(0.4)),
+            ..trade_execution()
+        };
+        let trade_id = TradeId::new("TGBB7L-HT5LX-J3BZ4A");
+
+        dispatch(&trade, &state, &emitter);
+
+        assert_eq!(
+            sent_fills(&drain(&mut rx)),
+            if channel_open {
+                vec![SentFill::Report(trade_id)]
+            } else {
+                vec![]
+            },
+        );
+        let expected = if restored && channel_open && states_cum_qty {
+            vec![(trade_id, Quantity::from("0.4"))]
+        } else {
+            vec![]
+        };
+        assert_eq!(
+            recorded(&state.take_startup_read(AHashMap::new())),
+            expected
+        );
+    }
+
+    /// A restored order's fill whose report the engine's channel does not take during the startup
+    /// read is recorded once a replay of the trade is sent, and a further replay records nothing.
+    #[rstest]
+    fn test_startup_read_records_a_replayed_fill_once() {
+        let (state, _) = restored_state();
+        state.begin_startup_read();
+        let (closed, _) = emitter(false);
+        let (open, mut rx) = emitter(true);
+        let trade_id = TradeId::new("TGBB7L-HT5LX-J3BZ4A");
+
+        dispatch(&trade_execution(), &state, &closed);
+        dispatch(&trade_execution(), &state, &open);
+        dispatch(&trade_execution(), &state, &open);
+
+        assert_eq!(sent_fills(&drain(&mut rx)), [SentFill::Report(trade_id)]);
+        assert_eq!(
+            recorded(&state.take_startup_read(AHashMap::new())),
+            [(trade_id, Quantity::from("0.4"))],
+        );
+    }
+
+    /// The startup read ends when the startup mass status takes the fills it recorded, or discards
+    /// them when a trading command or a failed mass status ends it first. A restored order's later
+    /// fill then reaches the engine as an `OrderFilled`, and no later take holds it.
+    #[rstest]
+    #[case::taken(true)]
+    #[case::ended(false)]
+    fn test_startup_read_records_no_fill_after_it_ends(#[case] taken: bool) {
+        let (state, _) = restored_state();
+        state.begin_startup_read();
+        let (emitter, mut rx) = emitter(true);
+        let first = TradeId::new("TGBB7L-HT5LX-J3BZ4A");
+        let second = TradeId::new("TSECND-AAAAA-000002");
+
+        dispatch(&trade_execution(), &state, &emitter);
+        let fills = if taken {
+            state.take_startup_read(AHashMap::new())
+        } else {
+            state.end_startup_read();
+            Vec::new()
+        };
+        dispatch(&second_trade_execution(), &state, &emitter);
+
+        assert_eq!(
+            recorded(&fills),
+            if taken {
+                vec![(first, Quantity::from("0.4"))]
+            } else {
+                vec![]
+            },
+        );
+        assert!(!state.in_startup_read());
+        assert!(state.take_startup_read(AHashMap::new()).is_empty());
+        assert_eq!(
+            sent_fills(&drain(&mut rx)),
+            [SentFill::Report(first), SentFill::Event(second)],
+        );
+    }
+
+    /// How the startup read ends before a restored order's fill reaches dispatch.
+    #[derive(Clone, Copy, Debug)]
+    enum ReadEnd {
+        /// The startup mass status takes it, publishing the wallet cutoffs.
+        Taken,
+        /// A trading command or a failed mass status ends it first, so the mass status publishes
+        /// no cutoff.
+        EndedFirst,
+        /// The mass status takes it, and a trading command ends the next connect's read.
+        TakenThenReconnected,
+    }
+
+    /// After the startup read a restored order's fill reaches the engine as a fill report when the
+    /// startup wallet read of its instrument returned at or after the trade, so a position
+    /// correction from that balance covers it, and as an `OrderFilled` for a later trade, a wallet
+    /// read of another instrument or none, an order registered in the session, or a read the mass
+    /// status did not take.
+    #[rstest]
+    #[case::at_the_wallet_read(true, Some(("BTC/USDT.KRAKEN", 0)), ReadEnd::Taken, true)]
+    #[case::before_the_wallet_read(true, Some(("BTC/USDT.KRAKEN", 1)), ReadEnd::Taken, true)]
+    #[case::after_the_wallet_read(true, Some(("BTC/USDT.KRAKEN", -1)), ReadEnd::Taken, false)]
+    #[case::another_instrument(true, Some(("ETH/USDT.KRAKEN", 1)), ReadEnd::Taken, false)]
+    #[case::without_a_wallet_read(true, None, ReadEnd::Taken, false)]
+    #[case::registered_in_session(false, Some(("BTC/USDT.KRAKEN", 1)), ReadEnd::Taken, false)]
+    #[case::read_ended_first(true, Some(("BTC/USDT.KRAKEN", 1)), ReadEnd::EndedFirst, false)]
+    #[case::next_connect(
+        true,
+        Some(("BTC/USDT.KRAKEN", 1)),
+        ReadEnd::TakenThenReconnected,
+        false
+    )]
+    fn test_restored_fill_after_the_startup_read_reports_when_the_wallet_read_covers_it(
+        #[case] restored: bool,
+        #[case] wallet_read: Option<(&str, i64)>,
+        #[case] read_end: ReadEnd,
+        #[case] reported: bool,
+    ) {
+        let (state, _) = if restored {
+            restored_state()
+        } else {
+            tracked_state(OrderType::Limit, None)
+        };
+        let trade = trade_execution();
+        let cutoffs: AHashMap<InstrumentId, UnixNanos> = wallet_read
+            .map(|(instrument_id, offset)| {
+                let cutoff = traded_at(&trade)
+                    .as_u64()
+                    .checked_add_signed(offset)
+                    .unwrap();
+                (InstrumentId::from(instrument_id), UnixNanos::from(cutoff))
+            })
+            .into_iter()
+            .collect();
+        state.begin_startup_read();
+
+        match read_end {
+            ReadEnd::Taken => {
+                state.take_startup_read(cutoffs);
+            }
+            ReadEnd::EndedFirst => {
+                state.end_startup_read();
+                state.take_startup_read(cutoffs);
+            }
+            ReadEnd::TakenThenReconnected => {
+                state.take_startup_read(cutoffs);
+                state.begin_startup_read();
+                state.end_startup_read();
+            }
+        }
+        let (emitter, mut rx) = emitter(true);
+        let trade_id = TradeId::new("TGBB7L-HT5LX-J3BZ4A");
+
+        dispatch(&trade, &state, &emitter);
+
+        assert_eq!(
+            sent_fills(&drain(&mut rx)),
+            [if reported {
+                SentFill::Report(trade_id)
+            } else {
+                SentFill::Event(trade_id)
+            }],
+        );
+    }
+
+    /// During the startup read a tracked order's open-orders snapshot entry restates the order as
+    /// a report stating the fills the stream counted, ahead of the fill report of a later trade, so
+    /// the node, which applies the reports it holds back while connecting before its order events,
+    /// applies the restated terms before the fill.
+    #[rstest]
+    fn test_restatement_during_the_startup_read_reports_ahead_of_a_later_fill() {
+        let (state, cid) = tracked_state(OrderType::Limit, Some((Some("26599.9"), None)));
+        state.begin_startup_read();
+        let (emitter, mut rx) = emitter(true);
+
+        dispatch(
+            &snapshot_entry("limit", "new", 2.0, Some(26599.9), None),
+            &state,
+            &emitter,
+        );
+        dispatch(&trade_execution(), &state, &emitter);
+
+        let events = drain(&mut rx);
+        let [
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(restated, restated_fills)),
+            ExecutionEvent::Report(ExecutionReport::Fill(fill)),
+        ] = events.as_slice()
+        else {
+            panic!("expected the restatement, then the fill report, received {events:?}");
+        };
+        assert_eq!(
+            (
+                restated.client_order_id,
+                restated.order_status,
+                restated.quantity,
+                restated.filled_qty,
+                restated_fills.len(),
+            ),
+            (
+                Some(cid),
+                OrderStatus::Accepted,
+                Quantity::from("2.0"),
+                Quantity::from("0.0"),
+                0,
+            ),
+        );
+        assert_eq!(fill.trade_id, TradeId::new("TGBB7L-HT5LX-J3BZ4A"));
+        assert_eq!(
+            state.lookup_identity(&cid).unwrap().quantity,
+            Quantity::from("2.0")
+        );
+    }
+
+    /// The open-orders snapshot entry of an order the cache holds in flight accepts the order
+    /// ahead of its later fill: as a report during the startup read, since the node applies the
+    /// reports it holds back while connecting before its order events, and as an `OrderAccepted`
+    /// after the read.
+    #[rstest]
+    #[case::during_the_startup_read(true)]
+    #[case::after_the_startup_read(false)]
+    fn test_in_flight_order_snapshot_entry_accepts_it_ahead_of_its_fill(
+        #[case] startup_read: bool,
+    ) {
+        let (state, cid) = restored_state_from_cache(false);
+
+        if startup_read {
+            state.begin_startup_read();
+        }
+        let (emitter, mut rx) = emitter(true);
+        let entry = KrakenWsExecutionData {
+            cl_ord_id: Some(cid.to_string()),
+            ..snapshot_entry("limit", "new", 1.0, Some(26599.9), None)
+        };
+
+        dispatch(&entry, &state, &emitter);
+        dispatch(&trade_execution(), &state, &emitter);
+
+        let events = drain(&mut rx);
+        let trade_id = TradeId::new("TGBB7L-HT5LX-J3BZ4A");
+        let venue_order_id = VenueOrderId::from(VENUE_ORDER_ID);
+
+        if startup_read {
+            let [
+                ExecutionEvent::Report(ExecutionReport::OrderWithFills(accepted, fills)),
+                ExecutionEvent::Report(ExecutionReport::Fill(fill)),
+            ] = events.as_slice()
+            else {
+                panic!("expected the acceptance report, then the fill report, received {events:?}");
+            };
+            assert_eq!(
+                (
+                    accepted.client_order_id,
+                    accepted.venue_order_id,
+                    accepted.order_status,
+                    accepted.filled_qty,
+                    fills.len(),
+                ),
+                (
+                    Some(cid),
+                    venue_order_id,
+                    OrderStatus::Accepted,
+                    Quantity::from("0.0"),
+                    0,
+                ),
+            );
+            assert_eq!(fill.trade_id, trade_id);
+        } else {
+            let [
+                ExecutionEvent::Order(OrderEventAny::Accepted(accepted)),
+                ExecutionEvent::Order(OrderEventAny::Filled(filled)),
+            ] = events.as_slice()
+            else {
+                panic!("expected OrderAccepted, then OrderFilled, received {events:?}");
+            };
+            assert_eq!(
+                (accepted.client_order_id, accepted.venue_order_id),
+                (cid, venue_order_id),
+            );
+            assert_eq!(filled.trade_id, trade_id);
+        }
+        assert!(state.emitted_accepted.contains(&cid));
+    }
+
+    /// What dispatch sent the engine for a tracked order's restatement after the startup read.
+    #[derive(Debug, PartialEq)]
+    enum Sent {
+        /// An `OrderUpdated` without a cause, with its quantity, price and trigger price.
+        Updated(Quantity, Option<Price>, Option<Price>),
+        Triggered,
+    }
+
+    fn sent(event: &ExecutionEvent) -> Sent {
+        match event {
+            ExecutionEvent::Order(OrderEventAny::Updated(updated)) if !updated.reconciliation => {
+                Sent::Updated(updated.quantity, updated.price, updated.trigger_price)
+            }
+            ExecutionEvent::Order(OrderEventAny::Triggered(_)) => Sent::Triggered,
+            event => panic!("unexpected event {event:?}"),
+        }
+    }
+
+    fn updated(quantity: &str, price: Option<&str>, trigger_price: Option<&str>) -> Sent {
+        Sent::Updated(
+            Quantity::from(quantity),
+            price.map(Price::from),
+            trigger_price.map(Price::from),
+        )
+    }
+
+    /// After the startup read a tracked order's open-orders snapshot entry restates the order as an
+    /// `OrderUpdated` without a cause only when a term the entry states differs from what dispatch
+    /// last sent the engine, an order without recorded prices counting as changed. A term the entry
+    /// leaves unstated, or one the order's type cannot carry, is no change and is left out of the
+    /// update, and a trailing stop restates its quantity alone. A stop the entry states triggered
+    /// is triggered once, after the update. Dispatch then holds the terms it sent.
+    #[rstest]
+    #[case::resized(
+        OrderType::Limit,
+        Some((Some("26599.9"), None)),
+        snapshot_entry("limit", "new", 2.0, Some(26599.9), None),
+        vec![updated("2.0", Some("26599.9"), None)],
+    )]
+    #[case::repriced(
+        OrderType::Limit,
+        Some((Some("26599.9"), None)),
+        snapshot_entry("limit", "new", 1.0, Some(26700.0), None),
+        vec![updated("1.0", Some("26700.0"), None)],
+    )]
+    #[case::unchanged(
+        OrderType::Limit,
+        Some((Some("26599.9"), None)),
+        snapshot_entry("limit", "new", 1.0, Some(26599.9), None),
+        vec![],
+    )]
+    #[case::without_recorded_prices(
+        OrderType::Limit,
+        None,
+        snapshot_entry("limit", "new", 1.0, Some(26599.9), None),
+        vec![updated("1.0", Some("26599.9"), None)],
+    )]
+    #[case::trigger_unstated(
+        OrderType::StopLimit,
+        Some((Some("26500.0"), Some("26550.0"))),
+        snapshot_entry("stop-loss-limit", "new", 1.0, Some(26500.0), None),
+        vec![],
+    )]
+    #[case::trigger_offset(
+        OrderType::StopLimit,
+        Some((Some("26500.0"), Some("26550.0"))),
+        snapshot_entry("stop-loss-limit", "new", 1.0, Some(26500.0), Some((2.0, "pct"))),
+        vec![],
+    )]
+    #[case::trigger_moved(
+        OrderType::StopLimit,
+        Some((Some("26500.0"), Some("26550.0"))),
+        snapshot_entry("stop-loss-limit", "new", 1.0, Some(26500.0), Some((26560.0, "static"))),
+        vec![updated("1.0", Some("26500.0"), Some("26560.0"))],
+    )]
+    #[case::triggered(
+        OrderType::StopLimit,
+        Some((Some("26500.0"), Some("26550.0"))),
+        snapshot_entry("stop-loss-limit", "triggered", 2.0, Some(26500.0), Some((26550.0, "static"))),
+        vec![updated("2.0", Some("26500.0"), Some("26550.0")), Sent::Triggered],
+    )]
+    #[case::stop_market_price_left_out(
+        OrderType::StopMarket,
+        Some((None, Some("26550.0"))),
+        snapshot_entry("stop-loss", "new", 2.0, Some(26500.0), Some((26550.0, "static"))),
+        vec![updated("2.0", None, Some("26550.0"))],
+    )]
+    #[case::stop_market_price_is_no_change(
+        OrderType::StopMarket,
+        Some((None, Some("26550.0"))),
+        snapshot_entry("stop-loss", "new", 1.0, Some(26500.0), Some((26550.0, "static"))),
+        vec![],
+    )]
+    #[case::trailing_resized(
+        OrderType::TrailingStopLimit,
+        Some((Some("26500.0"), Some("26550.0"))),
+        snapshot_entry("trailing-stop-limit", "new", 2.0, Some(50.0), Some((50.0, "quote"))),
+        vec![updated("2.0", None, None)],
+    )]
+    #[case::trailing_offsets_are_no_change(
+        OrderType::TrailingStopLimit,
+        Some((Some("26500.0"), Some("26550.0"))),
+        snapshot_entry("trailing-stop-limit", "new", 1.0, Some(50.0), Some((50.0, "quote"))),
+        vec![],
+    )]
+    fn test_restatement_after_the_startup_read_updates_only_a_changed_term(
+        #[case] order_type: OrderType,
+        #[case] sent_prices: Option<(Option<&str>, Option<&str>)>,
+        #[case] entry: KrakenWsExecutionData,
+        #[case] expected: Vec<Sent>,
+    ) {
+        let (state, cid) = tracked_state(order_type, sent_prices);
+        let (emitter, mut rx) = emitter(true);
+        let recorded = state.sent_prices(&cid);
+
+        dispatch(&entry, &state, &emitter);
+
+        let events = drain(&mut rx);
+        assert_eq!(events.iter().map(sent).collect::<Vec<_>>(), expected);
+        let (quantity, sent_prices) = match expected.first() {
+            Some(Sent::Updated(quantity, price, trigger_price)) => (
+                *quantity,
+                Some(SentPrices {
+                    price: price.or(recorded.and_then(|sent| sent.price)),
+                    trigger_price: trigger_price.or(recorded.and_then(|sent| sent.trigger_price)),
+                }),
+            ),
+            _ => (Quantity::from("1.0"), recorded),
+        };
+        assert_eq!(state.lookup_identity(&cid).unwrap().quantity, quantity);
+        assert_eq!(state.sent_prices(&cid), sent_prices);
+    }
+
+    /// A restatement after the startup read that the engine's channel does not take leaves the
+    /// order's quantity and prices as dispatch last sent them, so a later restatement of the same
+    /// terms still updates the engine.
+    #[rstest]
+    fn test_restatement_after_the_startup_read_commits_only_a_sent_update() {
+        let (state, cid) = tracked_state(OrderType::Limit, Some((Some("26599.9"), None)));
+        let entry = snapshot_entry("limit", "new", 2.0, Some(26700.0), None);
+        let (closed, _) = emitter(false);
+
+        dispatch(&entry, &state, &closed);
+
+        assert_eq!(
+            state.lookup_identity(&cid).unwrap().quantity,
+            Quantity::from("1.0")
+        );
+        assert_eq!(
+            state.sent_prices(&cid),
+            Some(SentPrices {
+                price: Some(Price::from("26599.9")),
+                trigger_price: None,
+            }),
+        );
+
+        let (open, mut rx) = emitter(true);
+        dispatch(&entry, &state, &open);
+
+        assert_eq!(
+            drain(&mut rx).iter().map(sent).collect::<Vec<_>>(),
+            [updated("2.0", Some("26700.0"), None)],
+        );
+        assert_eq!(
+            state.lookup_identity(&cid).unwrap().quantity,
+            Quantity::from("2.0")
+        );
     }
 
     #[rstest]

@@ -422,7 +422,8 @@ fn test_spot_execution_triggered_emits_order_triggered() {
 
 /// A tracked order already reported triggered emits no second `OrderTriggered` when a later frame,
 /// such as its entry in a reconnect's open-orders snapshot, restates it triggered: the entry
-/// reaches the engine only as a report stating the order triggered.
+/// reaches the engine only as an update of the order's terms, since dispatch holds no record of the
+/// prices it sent for an order registered without them.
 #[rstest]
 fn test_spot_execution_triggered_again_emits_no_second_trigger() {
     let state = WsDispatchState::new();
@@ -448,14 +449,12 @@ fn test_spot_execution_triggered_again_emits_no_second_trigger() {
             ExecutionEvent::Order(OrderEventAny::Triggered(_)),
         ]
     ));
-    let [ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills))] =
-        events[1].as_slice()
-    else {
+    let [ExecutionEvent::Order(OrderEventAny::Updated(updated))] = events[1].as_slice() else {
         panic!("expected the restatement alone, received {:?}", events[1]);
     };
     assert_eq!(
-        (report.order_status, fills.len()),
-        (OrderStatus::Triggered, 0)
+        (updated.client_order_id, updated.quantity, updated.price),
+        (cid, Quantity::from("0.0001"), Some(Price::from("70000.0"))),
     );
 }
 

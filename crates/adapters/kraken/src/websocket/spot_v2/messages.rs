@@ -46,7 +46,10 @@ pub enum KrakenSpotWsMessage {
         is_snapshot: bool,
     },
     Ohlc(Vec<KrakenWsOhlcData>),
-    Execution(Vec<KrakenWsExecutionData>),
+    Execution {
+        data: Vec<KrakenWsExecutionData>,
+        is_snapshot: bool,
+    },
     OrderResponse(KrakenWsOrderResponse),
     L3Snapshot(KrakenL3Snapshot),
     L3Update(KrakenL3UpdateData),

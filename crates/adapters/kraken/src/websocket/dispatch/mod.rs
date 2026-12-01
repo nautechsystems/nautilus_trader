@@ -37,11 +37,15 @@ pub mod futures;
 pub mod spot;
 pub mod spot_orders;
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
+use ahash::AHashMap;
 use dashmap::{DashMap, DashSet, mapref::entry::Entry};
 use indexmap::IndexSet;
 use nautilus_common::cache::fifo::FifoCacheMap;
@@ -55,7 +59,7 @@ use nautilus_model::{
     },
     orders::{Order, OrderAny},
     reports::{FillReport, OrderStatusReport},
-    types::{Currency, Quantity},
+    types::{Currency, Price, Quantity},
 };
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
@@ -134,6 +138,66 @@ pub struct OrderIdentity {
     pub quantity: Quantity,
 }
 
+/// The price and trigger price dispatch last sent the engine for a tracked order, each `None` while
+/// unknown.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct SentPrices {
+    pub(crate) price: Option<Price>,
+    pub(crate) trigger_price: Option<Price>,
+}
+
+/// A fill of an order restored at connect that dispatch sent the engine as a fill report during the
+/// startup read, with the cumulative filled quantity its frame stated.
+#[derive(Clone, Debug)]
+pub(crate) struct StartupReadFill {
+    pub(crate) report: FillReport,
+    pub(crate) cum_qty: Quantity,
+}
+
+/// The client's startup read of the venue while it is open, with the latest `DEDUP_CAPACITY` fills
+/// it recorded.
+#[derive(Debug, Default)]
+pub(crate) struct StartupRead {
+    fills: VecDeque<StartupReadFill>,
+}
+
+impl StartupRead {
+    /// Records a fill, evicting the oldest one at capacity.
+    pub(crate) fn record(&mut self, fill: StartupReadFill) {
+        if self.fills.len() >= DEDUP_CAPACITY {
+            self.fills.pop_front();
+        }
+        self.fills.push_back(fill);
+    }
+}
+
+/// What dispatch holds of the client's startup read: the read while it is open, and, per
+/// instrument, the time the wallet read of the startup mass status returned, which a balance can
+/// hold a trade up to.
+#[derive(Debug, Default)]
+pub(crate) struct StartupReadState {
+    read: Option<StartupRead>,
+    wallet_cutoffs: AHashMap<InstrumentId, UnixNanos>,
+}
+
+impl StartupReadState {
+    /// Returns the startup read while it is open.
+    pub(crate) fn open_read(&mut self) -> Option<&mut StartupRead> {
+        self.read.as_mut()
+    }
+
+    /// Returns whether the startup wallet read of `instrument_id` returned at or after `ts_event`.
+    pub(crate) fn wallet_read_covers(
+        &self,
+        instrument_id: &InstrumentId,
+        ts_event: UnixNanos,
+    ) -> bool {
+        self.wallet_cutoffs
+            .get(instrument_id)
+            .is_some_and(|cutoff| ts_event <= *cutoff)
+    }
+}
+
 /// Per-client dispatch state shared between order submission and the
 /// WebSocket consumer task.
 ///
@@ -164,17 +228,17 @@ pub struct WsDispatchState {
     /// any frame that carries it (first writer wins). Keyed by venue
     /// `order_id` because delta frames often lack `cl_ord_id` as well.
     ///
-    /// Known limitation: the live spot execution client subscribes with
-    /// `snap_orders=false` when it connects (see `execution/spot.rs`); only a
-    /// subscription replayed after a reconnect asks for the open-orders
-    /// snapshot. Orders that were already open at the venue before this
-    /// process connected therefore do not receive an in-session
-    /// `pending_new`. An active order the Spot client restores with a venue
-    /// order id the cache holds is seeded with its symbol (`restore_order`);
-    /// for any other, until a
-    /// reconnect restates it, a delta frame that omits `symbol` is dropped at
-    /// symbol resolution and its state is recovered via REST reconciliation
-    /// (`request_order_status_reports`).
+    /// Known limitation: orders that were already open at the venue before
+    /// this process connected do not receive an in-session `pending_new`.
+    /// The live spot execution client asks for the open-orders snapshot when
+    /// it connects only while it tracks an order, and dispatches only the
+    /// entries of tracked orders from that snapshot (see `execution/spot.rs`);
+    /// a subscription replayed after a reconnect always asks for it. An
+    /// active order the Spot client restores with a venue order id the cache
+    /// holds is seeded with its symbol (`restore_order`). For any other open
+    /// order, until a reconnect restates it, a delta frame that omits
+    /// `symbol` is dropped at symbol resolution and its state is recovered
+    /// via REST reconciliation (`request_order_status_reports`).
     ///
     /// Steady-state eviction happens on terminal exec types
     /// (`Canceled`/`Filled`/`Expired`). Bounded by `DEDUP_CAPACITY` as a
@@ -203,10 +267,13 @@ pub struct WsDispatchState {
     /// order ID, so a frame of another venue order that echoes the order's `cl_ord_id` is told
     /// apart from the order's own. Bounded by `DEDUP_CAPACITY` as a safety net.
     restored_venue_order_ids: DashMap<ClientOrderId, VenueOrderId>,
-    /// Quantity each order restored at connect was seeded with, until the client's startup read
-    /// of the open orders aligns the order with the venue. Bounded by `DEDUP_CAPACITY` as a safety
-    /// net.
-    restored_quantities: DashMap<ClientOrderId, Quantity>,
+    /// Client order IDs of the orders restored at the latest connect, until they leave dispatch.
+    /// Bounded by `DEDUP_CAPACITY` as a safety net.
+    restored_orders: DashSet<ClientOrderId>,
+    /// Price and trigger price dispatch last sent the engine for each tracked Spot order, so an
+    /// open-orders snapshot updates the engine only when it states a change. Bounded by
+    /// `DEDUP_CAPACITY` as a safety net.
+    sent_prices: DashMap<ClientOrderId, SentPrices>,
     /// Last snapshot of qty / filled / price / `trigger_price` seen on a
     /// tracked `OpenOrdersDelta`.
     ///
@@ -241,12 +308,22 @@ pub struct WsDispatchState {
     /// its `filled`, `canceled` or `expired` frame. Beyond `DEDUP_CAPACITY` the oldest entry is evicted, and that order's later
     /// frames are reported from what they state.
     spot_order_shapes: Mutex<FifoCacheMap<String, SpotOrderShape, DEDUP_CAPACITY>>,
-    /// Set from connect until the client's startup mass status returns or the client handles a
-    /// trading command, which the trader sends only after startup reconciliation. The node holds
-    /// the stream's events back while it reconciles, so a tracked fill reported meanwhile reaches
-    /// the engine as a fill report, and a position correction from a balance that already holds
-    /// the trade leaves the position alone.
-    startup_read: AtomicBool,
+    /// The client's startup read, open from connect until the client's startup mass status takes
+    /// it, or a failed mass status or a trading command, which the trader sends only after startup
+    /// reconciliation, ends it. The node holds the stream's events back while it reconciles, so a
+    /// tracked fill reported while the read is open reaches the engine as a fill report, and a
+    /// position correction from a balance that already holds the trade leaves the position alone.
+    /// A restored order's fill whose trade the startup wallet read can hold does too after the read.
+    ///
+    /// Dispatch holds this lock from a fill's route decision through its send and record, so the
+    /// mass status takes every fill sent during the read. It takes the lock before
+    /// `emitted_trades`, never after.
+    startup_read: Mutex<StartupReadState>,
+    /// Set from connect when the Spot client asks for the open-orders snapshot on its first
+    /// executions subscription, until the stream reconnects. That snapshot dispatches only the
+    /// entries of tracked orders, so any other open order stays with startup reconciliation as on a
+    /// subscription without a snapshot, while a reconnect's snapshot dispatches every entry.
+    connect_snapshot: AtomicBool,
     clearing: AtomicBool,
 }
 
@@ -271,13 +348,15 @@ impl Default for WsDispatchState {
             order_symbol_cache: DashMap::new(),
             order_client_id_cache: DashMap::new(),
             restored_venue_order_ids: DashMap::new(),
-            restored_quantities: DashMap::new(),
+            restored_orders: DashSet::default(),
+            sent_prices: DashMap::new(),
             delta_snapshots: DashMap::new(),
             order_filled_qty: DashMap::new(),
             pending_removals: DashMap::new(),
             emitted_trades: Mutex::new(IndexSet::with_capacity(DEDUP_CAPACITY)),
             spot_order_shapes: Mutex::new(FifoCacheMap::new()),
-            startup_read: AtomicBool::new(false),
+            startup_read: Mutex::new(StartupReadState::default()),
+            connect_snapshot: AtomicBool::new(false),
             clearing: AtomicBool::new(false),
         }
     }
@@ -298,9 +377,9 @@ impl WsDispatchState {
 
     /// Restores the dispatch context of an active cached order, so its stream
     /// updates dispatch as a tracked order: its identity, accepted and triggered
-    /// state and filled quantity, and the client order ID and symbol of its
-    /// venue order ID, which a sparse frame omits. The startup read aligns the
-    /// restored order with the venue (`align_restored_orders`).
+    /// state, filled quantity and prices, and the client order ID and symbol of
+    /// its venue order ID, which a sparse frame omits. The startup read forgets
+    /// a restored order the venue reports closed (`align_restored_orders`).
     ///
     /// Leaves an identity already registered in this session in place, and
     /// skips an order this dispatch has already filled.
@@ -324,6 +403,7 @@ impl WsDispatchState {
             self.insert_triggered(client_order_id);
         }
         self.record_filled_qty(client_order_id, order.filled_qty());
+        self.record_sent_prices(client_order_id, order.price(), order.trigger_price());
 
         if let Some(venue_order_id) = order.venue_order_id() {
             self.cache_order_client_id(venue_order_id.as_str(), client_order_id);
@@ -340,50 +420,33 @@ impl WsDispatchState {
             order_type: order.order_type(),
             quantity: order.quantity(),
         });
-        self.evict_map_if_full(&self.restored_quantities);
-        self.restored_quantities
-            .insert(client_order_id, order.quantity());
+        self.evict_if_full(&self.restored_orders);
+        self.restored_orders.insert(client_order_id);
     }
 
-    /// Aligns the orders restored at connect with the client's startup read of the venue, once.
-    ///
-    /// Startup reconciliation applies the venue's quantity to a cached order after the restore
-    /// seeded its identity, and nothing reports it back to dispatch, so an open order takes the
-    /// quantity its report states unless a venue notice has changed it since the restore. An order
+    /// Forgets which orders an earlier connect restored.
+    pub(crate) fn forget_restored_orders(&self) {
+        self.restored_orders.clear();
+    }
+
+    /// Aligns the orders restored at connect with the client's startup read of the venue: an order
     /// the read reports closed leaves dispatch, since one that closed while the node was down gets
     /// no terminal frame.
+    ///
+    /// An open order keeps the terms the stream states: the open-orders snapshot asked for at
+    /// connect restates them in stream order, which a read racing the stream cannot.
     pub(crate) fn align_restored_orders(&self, reports: &[OrderStatusReport]) {
-        let restored = |report: &OrderStatusReport| {
-            self.lookup_order_client_id(report.venue_order_id.as_str())
-                .filter(|cid| self.restored_quantities.contains_key(cid))
-        };
-
-        // The closed rows are read after the open rows, so a closed row wins for an order that
-        // closed between the reads
         for report in reports.iter().filter(|r| r.order_status.is_closed()) {
-            if let Some(cid) = restored(report) {
-                self.restored_quantities.remove(&cid);
-                self.cleanup_terminal(&cid);
-                self.forget_order_symbol(report.venue_order_id.as_str());
-                self.forget_order_client_id(report.venue_order_id.as_str());
-            }
-        }
-
-        for report in reports.iter().filter(|r| !r.order_status.is_closed()) {
-            let Some(cid) = restored(report) else {
+            let Some(cid) = self
+                .lookup_order_client_id(report.venue_order_id.as_str())
+                .filter(|cid| self.restored_orders.contains(cid))
+            else {
                 continue;
             };
-            let Some((_, seeded)) = self.restored_quantities.remove(&cid) else {
-                continue;
-            };
-
-            if let Some(mut identity) = self.order_identities.get_mut(&cid)
-                && identity.quantity == seeded
-            {
-                identity.quantity = report.quantity;
-            }
+            self.cleanup_terminal(&cid);
+            self.forget_order_symbol(report.venue_order_id.as_str());
+            self.forget_order_client_id(report.venue_order_id.as_str());
         }
-        self.restored_quantities.clear();
     }
 
     /// Returns a clone of the identity for the given client order id, if any.
@@ -554,6 +617,8 @@ impl WsDispatchState {
         self.order_filled_qty.remove(client_order_id);
         self.delta_snapshots.remove(client_order_id);
         self.pending_removals.remove(client_order_id);
+        self.restored_orders.remove(client_order_id);
+        self.sent_prices.remove(client_order_id);
     }
 
     /// Records cumulative filled quantity for a tracked order. Used by the
@@ -627,14 +692,17 @@ impl WsDispatchState {
         self.spot_order_shapes.lock().clear();
     }
 
-    /// Starts the startup read, during which tracked fills reach the engine as fill reports.
+    /// Starts the startup read, during which tracked fills reach the engine as fill reports, and
+    /// forgets the wallet cutoffs of an earlier one.
     pub(crate) fn begin_startup_read(&self) {
-        self.startup_read.store(true, Ordering::Release);
+        let mut startup = self.startup_read.lock();
+        startup.read = Some(StartupRead::default());
+        startup.wallet_cutoffs.clear();
     }
 
-    /// Ends the startup read.
+    /// Ends the startup read, discarding the fills it recorded.
     pub(crate) fn end_startup_read(&self) {
-        self.startup_read.store(false, Ordering::Release);
+        self.startup_read.lock().read = None;
     }
 
     /// Returns a guard that ends the startup read when dropped.
@@ -644,7 +712,61 @@ impl WsDispatchState {
 
     /// Returns whether the startup read is in progress.
     pub(crate) fn in_startup_read(&self) -> bool {
-        self.startup_read.load(Ordering::Acquire)
+        self.startup_read.lock().read.is_some()
+    }
+
+    /// Ends the startup read and returns the fills it recorded, publishing in the same step the
+    /// time the startup wallet read of each instrument returned. A read already ended returns no
+    /// fills and publishes nothing.
+    pub(crate) fn take_startup_read(
+        &self,
+        wallet_cutoffs: AHashMap<InstrumentId, UnixNanos>,
+    ) -> Vec<StartupReadFill> {
+        let mut startup = self.startup_read.lock();
+        let Some(read) = startup.read.take() else {
+            return Vec::new();
+        };
+        startup.wallet_cutoffs = wallet_cutoffs;
+        read.fills.into()
+    }
+
+    /// Runs `f` with the startup read locked.
+    pub(crate) fn with_startup_read<R>(&self, f: impl FnOnce(&mut StartupReadState) -> R) -> R {
+        f(&mut self.startup_read.lock())
+    }
+
+    /// Returns whether the latest connect restored the order and dispatch still tracks it.
+    pub(crate) fn is_restored(&self, client_order_id: &ClientOrderId) -> bool {
+        self.restored_orders.contains(client_order_id)
+    }
+
+    /// Sets whether a snapshot on the executions stream is the one asked for at connect.
+    pub(crate) fn set_connect_snapshot(&self, requested: bool) {
+        self.connect_snapshot.store(requested, Ordering::Release);
+    }
+
+    /// Returns whether a snapshot on the executions stream is the one asked for at connect.
+    pub(crate) fn is_connect_snapshot(&self) -> bool {
+        self.connect_snapshot.load(Ordering::Acquire)
+    }
+
+    /// Records the price and trigger price dispatch sent the engine for an order, keeping a term the
+    /// call leaves `None`.
+    pub(crate) fn record_sent_prices(
+        &self,
+        client_order_id: ClientOrderId,
+        price: Option<Price>,
+        trigger_price: Option<Price>,
+    ) {
+        self.evict_map_if_full(&self.sent_prices);
+        let mut sent = self.sent_prices.entry(client_order_id).or_default();
+        sent.price = price.or(sent.price);
+        sent.trigger_price = trigger_price.or(sent.trigger_price);
+    }
+
+    /// Returns the price and trigger price dispatch last sent the engine for an order, if recorded.
+    pub(crate) fn sent_prices(&self, client_order_id: &ClientOrderId) -> Option<SentPrices> {
+        self.sent_prices.get(client_order_id).map(|r| *r)
     }
 
     /// Updates the tracked `quantity` for an order following a successful
@@ -773,14 +895,14 @@ pub(crate) fn fill_report_to_order_filled(
 #[cfg(test)]
 mod tests {
     use nautilus_model::{
-        enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
+        enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
         identifiers::{ClientOrderId, InstrumentId, StrategyId, Symbol, TradeId},
         instruments::{CurrencyPair, Instrument, InstrumentAny},
         orders::{
             OrderTestBuilder,
             stubs::{OrderFilledTestBuilder, TestOrderEventStubs},
         },
-        types::Price,
+        types::{Money, Price},
     };
     use rstest::rstest;
 
@@ -948,6 +1070,56 @@ mod tests {
         );
     }
 
+    /// The startup read keeps the latest `DEDUP_CAPACITY` fills it records, evicting the oldest, as
+    /// nothing takes them while startup reconciliation is off.
+    #[rstest]
+    fn test_startup_read_keeps_the_latest_fills_within_capacity() {
+        let state = WsDispatchState::new();
+        let fill = FillReport::new(
+            AccountId::from("KRAKEN-001"),
+            InstrumentId::from("BTC/USDT.KRAKEN"),
+            VenueOrderId::from(RESTORED_VENUE_ORDER_ID),
+            TradeId::new("T-0"),
+            OrderSide::Sell,
+            Quantity::from("0.1"),
+            Price::from("26599.9"),
+            Money::from("0.01 USDT"),
+            LiquiditySide::Taker,
+            None,
+            None,
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        );
+        state.begin_startup_read();
+
+        state.with_startup_read(|startup| {
+            let read = startup.open_read().unwrap();
+
+            for i in 0..=DEDUP_CAPACITY {
+                read.record(StartupReadFill {
+                    report: FillReport {
+                        trade_id: TradeId::new(format!("T-{i}").as_str()),
+                        ..fill.clone()
+                    },
+                    cum_qty: Quantity::from("0.1"),
+                });
+            }
+        });
+
+        let trade_ids: Vec<TradeId> = state
+            .take_startup_read(AHashMap::new())
+            .iter()
+            .map(|fill| fill.report.trade_id)
+            .collect();
+        assert_eq!(trade_ids.len(), DEDUP_CAPACITY);
+        assert_eq!(trade_ids.first(), Some(&TradeId::new("T-1")));
+        assert_eq!(
+            trade_ids.last(),
+            Some(&TradeId::new(format!("T-{DEDUP_CAPACITY}").as_str())),
+        );
+    }
+
     #[rstest]
     fn test_cleanup_terminal_removes_state() {
         let state = WsDispatchState::new();
@@ -1064,6 +1236,13 @@ mod tests {
             state.lookup_order_symbol(RESTORED_VENUE_ORDER_ID),
             accepted.then(|| order.instrument_id().symbol.to_string()),
         );
+        assert_eq!(
+            state.sent_prices(&cid),
+            Some(SentPrices {
+                price: Some(Price::from("26599.9")),
+                trigger_price: None,
+            }),
+        );
         assert!(
             state.insert_triggered(cid),
             "an untriggered order is not seeded as triggered",
@@ -1160,20 +1339,18 @@ mod tests {
         )
     }
 
-    /// The startup read gives a restored order the quantity its open row states, once, unless a
-    /// venue notice stated the order's quantity since the restore, also when the notice states the
-    /// quantity the order was restored with, and leaves an order registered in the session alone.
+    /// The startup read leaves the quantity of an order it reports open to the stream, which states
+    /// it in stream order: a restored order keeps the quantity it was restored with or the latest a
+    /// venue notice stated, also when the notice states the quantity the order was restored with,
+    /// and stays in dispatch, as does an order registered in the session.
     #[rstest]
-    #[case::restored(true, None, Some("2.0"), Some("3.0"), "2.0")]
-    #[case::changed_by_a_venue_notice(true, Some("1.5"), Some("2.0"), None, "1.5")]
-    #[case::venue_notice_of_the_restored_quantity(true, Some("1.0"), Some("1.5"), None, "1.0")]
-    #[case::absent_from_the_first_read(true, None, None, Some("2.0"), "1.0")]
-    #[case::registered_in_session(false, None, Some("2.0"), None, "1.0")]
-    fn test_align_restored_orders_takes_the_startup_read_quantity_once(
+    #[case::restored(true, None, "1.0")]
+    #[case::changed_by_a_venue_notice(true, Some("1.5"), "1.5")]
+    #[case::venue_notice_of_the_restored_quantity(true, Some("1.0"), "1.0")]
+    #[case::registered_in_session(false, None, "1.0")]
+    fn test_align_restored_orders_leaves_an_open_order_quantity_to_the_stream(
         #[case] restored: bool,
         #[case] notice: Option<&str>,
-        #[case] first_read: Option<&str>,
-        #[case] second_read: Option<&str>,
         #[case] expected: &str,
     ) {
         let state = WsDispatchState::new();
@@ -1200,39 +1377,57 @@ mod tests {
             state.update_identity_quantity(&cid, Quantity::from(quantity));
         }
 
-        for read in [first_read, second_read] {
-            let reports: Vec<OrderStatusReport> = read
-                .map(|quantity| venue_report(OrderStatus::Accepted, quantity))
-                .into_iter()
-                .collect();
-            state.align_restored_orders(&reports);
+        for read in ["2.0", "1.5"] {
+            state.align_restored_orders(&[venue_report(OrderStatus::Accepted, read)]);
         }
 
         assert_eq!(
-            state.lookup_identity(&cid).unwrap().quantity,
-            Quantity::from(expected),
+            state
+                .lookup_identity(&cid)
+                .map(|identity| identity.quantity),
+            Some(Quantity::from(expected)),
+        );
+        assert_eq!(
+            state.lookup_order_client_id(RESTORED_VENUE_ORDER_ID),
+            Some(cid)
         );
     }
 
-    /// A restored order the startup read reports closed leaves dispatch, also when the read holds
-    /// its open row from before it closed. An order registered in the session stays.
+    /// How dispatch came to track an order.
+    #[derive(Clone, Copy, Debug)]
+    enum Tracking {
+        /// Restored at the latest connect.
+        Restored,
+        /// Restored at an earlier connect and still tracked at the latest, which restores nothing
+        /// for it.
+        RestoredAtAnEarlierConnect,
+        /// Registered in the session.
+        InSession,
+    }
+
+    /// An order restored at the latest connect that the startup read reports closed leaves
+    /// dispatch, also when the read holds its open row from before it closed. An order registered
+    /// in the session or restored at an earlier connect stays.
     #[rstest]
-    #[case::canceled(OrderStatus::Canceled, false, true)]
-    #[case::filled(OrderStatus::Filled, false, true)]
-    #[case::open_row_then_canceled(OrderStatus::Canceled, true, true)]
-    #[case::registered_in_session(OrderStatus::Canceled, false, false)]
+    #[case::canceled(OrderStatus::Canceled, false, Tracking::Restored)]
+    #[case::filled(OrderStatus::Filled, false, Tracking::Restored)]
+    #[case::open_row_then_canceled(OrderStatus::Canceled, true, Tracking::Restored)]
+    #[case::restored_at_an_earlier_connect(
+        OrderStatus::Canceled,
+        false,
+        Tracking::RestoredAtAnEarlierConnect
+    )]
+    #[case::registered_in_session(OrderStatus::Canceled, false, Tracking::InSession)]
     fn test_align_restored_orders_forgets_an_order_the_startup_read_reports_closed(
         #[case] status: OrderStatus,
         #[case] open_row_first: bool,
-        #[case] restored: bool,
+        #[case] tracking: Tracking,
     ) {
         let state = WsDispatchState::new();
         let order = cached_order(true, Some("0.4"));
         let cid = order.client_order_id();
 
-        if restored {
-            state.restore_order(&order);
-        } else {
+        if matches!(tracking, Tracking::InSession) {
             state.register_identity(
                 cid,
                 OrderIdentity {
@@ -1250,6 +1445,13 @@ mod tests {
                 RESTORED_VENUE_ORDER_ID,
                 order.instrument_id().symbol.as_str(),
             );
+        } else {
+            state.restore_order(&order);
+        }
+
+        if matches!(tracking, Tracking::RestoredAtAnEarlierConnect) {
+            state.forget_restored_orders();
+            state.restore_order(&order);
         }
         let mut reports = Vec::new();
 
@@ -1260,10 +1462,14 @@ mod tests {
 
         state.align_restored_orders(&reports);
 
-        let kept = !restored;
+        let kept = !matches!(tracking, Tracking::Restored);
         assert_eq!(state.lookup_identity(&cid).is_some(), kept);
         assert_eq!(state.emitted_accepted.contains(&cid), kept);
         assert_eq!(state.previous_filled_qty(&cid).is_some(), kept);
+        assert_eq!(
+            state.sent_prices(&cid).is_some(),
+            !matches!(tracking, Tracking::Restored | Tracking::InSession),
+        );
         assert_eq!(
             state.lookup_order_client_id(RESTORED_VENUE_ORDER_ID),
             kept.then_some(cid),

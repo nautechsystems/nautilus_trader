@@ -22,6 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -53,7 +54,7 @@ use nautilus_model::{
     },
     events::{OrderDeniedReason, OrderEventAny},
     identifiers::{
-        AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Venue, VenueOrderId,
+        AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TradeId, Venue, VenueOrderId,
     },
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
@@ -87,7 +88,7 @@ use crate::{
     },
     websocket::{
         dispatch::{
-            self, OrderIdentity, WsDispatchState,
+            self, OrderIdentity, StartupReadFill, WsDispatchState,
             spot_orders::{OrderRequestState, PendingOperation, PendingRequest},
         },
         spot_v2::{
@@ -259,6 +260,11 @@ impl KrakenSpotExecutionClient {
                 quantity: order.quantity(),
             },
         );
+        self.ws_dispatch_state.record_sent_prices(
+            order.client_order_id(),
+            order.price(),
+            order.trigger_price(),
+        );
     }
 
     /// Restores dispatch context for the active orders this client submitted, so their stream
@@ -266,6 +272,8 @@ impl KrakenSpotExecutionClient {
     /// order gets back only its shortened client order ID and venue order ID and still reports, as
     /// at submission.
     fn restore_active_orders(&self) {
+        self.ws_dispatch_state.forget_restored_orders();
+
         for order in active_orders(&self.core) {
             let client_order_id = order.client_order_id();
             let kraken_cl_ord_id = truncate_cl_ord_id(&client_order_id);
@@ -872,10 +880,28 @@ impl KrakenSpotExecutionClient {
         clock: &'static AtomicTime,
     ) {
         match msg {
-            KrakenSpotWsMessage::Execution(executions) => {
+            KrakenSpotWsMessage::Execution { data, is_snapshot } => {
                 let ts_init = clock.get_time_ns();
+                let connect_snapshot = is_snapshot && dispatch_state.is_connect_snapshot();
 
-                for exec in &executions {
+                for exec in &data {
+                    // The snapshot asked for at connect restates the orders the client tracks, and
+                    // any other open order stays with startup reconciliation
+                    if connect_snapshot
+                        && !dispatch::spot::resolves_to_tracked_order(
+                            exec,
+                            dispatch_state,
+                            truncated_id_map,
+                        )
+                    {
+                        log::debug!(
+                            "Skipping untracked Kraken Spot order {} in the open-orders snapshot \
+                             asked for at connect",
+                            exec.order_id,
+                        );
+                        continue;
+                    }
+
                     dispatch::spot::execution(
                         exec,
                         dispatch_state,
@@ -893,6 +919,7 @@ impl KrakenSpotExecutionClient {
                 order_request_state.handle_response(&response, ts_event);
             }
             KrakenSpotWsMessage::Reconnected => {
+                dispatch_state.set_connect_snapshot(false);
                 log::info!("Spot execution WebSocket reconnected");
             }
             KrakenSpotWsMessage::Ticker(_)
@@ -1317,6 +1344,11 @@ impl ExecutionClient for KrakenSpotExecutionClient {
             self.await_account_registered(30.0).await?;
 
             self.restore_active_orders();
+
+            // Kraken's open-orders snapshot restates the terms of each order the client tracks,
+            // such as a resize made while the stream was down, ahead of the order's later frames
+            let snap_orders = !self.ws_dispatch_state.order_identities.is_empty();
+            self.ws_dispatch_state.set_connect_snapshot(snap_orders);
             self.ws_dispatch_state.begin_startup_read();
             self.spawn_message_handler()?;
 
@@ -1326,11 +1358,11 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                 }
             });
 
-            // This subscription restates no open order, so a shape kept from an earlier session
-            // misses what changed since
+            // This subscription restates no order the client does not track, so a shape kept from
+            // an earlier session misses what changed since
             self.ws_dispatch_state.forget_spot_order_shapes();
             self.ws
-                .subscribe_executions_for_reconciliation()
+                .subscribe_executions_for_reconciliation(snap_orders)
                 .await
                 .context("Failed to subscribe to executions")?;
 
@@ -1496,19 +1528,27 @@ impl ExecutionClient for KrakenSpotExecutionClient {
             .request_fill_reports_checked(account_id, None, start, None)
             .await?;
         let quote_currency = Ustr::from(self.config.spot_positions_quote_currency.as_str());
-        let position_reports = if self.config.spot_account_type != AccountType::Margin
+        let (position_reports, wallet_cutoffs) = if self.config.spot_account_type
+            != AccountType::Margin
             && self.config.use_spot_position_reports
         {
             let flat_candidates = self.wallet_flat_candidates(&order_reports);
-            self.http
+            let reports = self
+                .http
                 .request_wallet_position_reports_with_flats(
                     account_id,
                     quote_currency,
                     &flat_candidates,
                 )
-                .await?
+                .await?;
+            let cutoffs = reports
+                .iter()
+                .map(|report| (report.instrument_id, report.ts_last))
+                .collect();
+            (reports, cutoffs)
         } else {
-            self.http
+            let reports = self
+                .http
                 .request_position_status_reports(
                     account_id,
                     None,
@@ -1516,8 +1556,14 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                     self.config.use_spot_position_reports,
                     quote_currency,
                 )
-                .await?
+                .await?;
+            (reports, AHashMap::new())
         };
+
+        // Ends the read once its last read returns, so a restored order's later fill whose trade
+        // the wallet read can hold still reaches the engine as a fill report
+        let read_fills = self.ws_dispatch_state.take_startup_read(wallet_cutoffs);
+        let fill_reports = with_startup_read_fills(&order_reports, fill_reports, read_fills);
 
         let mut mass_status = ExecutionMassStatus::new(
             self.core.client_id,
@@ -2100,6 +2146,34 @@ fn with_startup_fill_status(mut report: OrderStatusReport) -> OrderStatusReport 
     report
 }
 
+/// Adds to the read's `fill_reports` each fill dispatch sent as a fill report during the startup
+/// read whose order's row counts it and whose trade no trade read holds, so startup reconciliation
+/// applies the venue trade rather than inferring the fill from the row. The fill report dispatch
+/// sent then applies as a duplicate.
+fn with_startup_read_fills(
+    order_reports: &[OrderStatusReport],
+    mut fill_reports: Vec<FillReport>,
+    read_fills: Vec<StartupReadFill>,
+) -> Vec<FillReport> {
+    // The mass status keeps the last report of a venue order, a closed row after its open row
+    let filled: AHashMap<VenueOrderId, Quantity> = order_reports
+        .iter()
+        .map(|report| (report.venue_order_id, report.filled_qty))
+        .collect();
+    let read_trades: AHashSet<TradeId> = fill_reports.iter().map(|fill| fill.trade_id).collect();
+
+    for fill in read_fills {
+        if filled
+            .get(&fill.report.venue_order_id)
+            .is_some_and(|filled| *filled >= fill.cum_qty)
+            && !read_trades.contains(&fill.report.trade_id)
+        {
+            fill_reports.push(fill.report);
+        }
+    }
+    fill_reports
+}
+
 /// Returns the open or in-flight cached orders that this client submitted on its account.
 ///
 /// An order the engine rebuilt from reports has no submission and only a reconciliation
@@ -2180,19 +2254,22 @@ mod tests {
     use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
     use nautilus_live::ExecutionEventEmitter;
     use nautilus_model::{
+        enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
         identifiers::{
-            AccountId, ClientOrderId, InstrumentId, StrategyId, Symbol, TraderId, VenueOrderId,
+            AccountId, ClientOrderId, InstrumentId, StrategyId, Symbol, TradeId, TraderId,
+            VenueOrderId,
         },
         instruments::{CurrencyPair, InstrumentAny},
-        types::{Currency, Price, Quantity},
+        reports::{FillReport, OrderStatusReport},
+        types::{Currency, Money, Price, Quantity},
     };
     use rstest::rstest;
     use serde_json::json;
 
     use super::{
         AccountType, ClientId, CommandFailure, ExecutionClientCore, KrakenSpotExecutionClient,
-        OmsType, batch_cancel_item_for_spot, cancel_order_for_spot, handle_cancel_failure,
-        resolve_leverage, resolve_use_ws_trade,
+        OmsType, StartupReadFill, batch_cancel_item_for_spot, cancel_order_for_spot,
+        handle_cancel_failure, resolve_leverage, resolve_use_ws_trade, with_startup_read_fills,
     };
     use crate::{
         common::{consts::KRAKEN_VENUE, enums::KrakenProductType},
@@ -2531,5 +2608,94 @@ mod tests {
             clock,
         );
         assert!(result.is_ok(), "construction failed: {:?}", result.err());
+    }
+
+    const STARTUP_VENUE_ORDER_ID: &str = "ORESTO-AAAAA-AAAAAA";
+
+    /// The startup read's row of `STARTUP_VENUE_ORDER_ID`, a SELL limit of 1.0 with `filled`
+    /// filled, open or, when `closed`, canceled.
+    fn startup_order_row(filled: &str, closed: bool) -> OrderStatusReport {
+        OrderStatusReport::new(
+            AccountId::from("KRAKEN-001"),
+            InstrumentId::from(TEST_INSTRUMENT_ID),
+            None,
+            VenueOrderId::from(STARTUP_VENUE_ORDER_ID),
+            Some(OrderSide::Sell),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            if closed {
+                OrderStatus::Canceled
+            } else {
+                OrderStatus::Accepted
+            },
+            Quantity::from("1.0"),
+            Quantity::from(filled),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        )
+    }
+
+    /// A fill of `STARTUP_VENUE_ORDER_ID` for `last_qty` under `trade_id`.
+    fn startup_fill(trade_id: &str, last_qty: &str) -> FillReport {
+        FillReport::new(
+            AccountId::from("KRAKEN-001"),
+            InstrumentId::from(TEST_INSTRUMENT_ID),
+            VenueOrderId::from(STARTUP_VENUE_ORDER_ID),
+            TradeId::new(trade_id),
+            OrderSide::Sell,
+            Quantity::from(last_qty),
+            Price::from("26599.9"),
+            Money::from("0.01 USDT"),
+            LiquiditySide::Taker,
+            None,
+            None,
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        )
+    }
+
+    /// The startup mass status adds a fill dispatch sent during the startup read, `T1` for a
+    /// cumulative 0.4 or `T2` for 0.7, when the read's last row of its order counts that cumulative
+    /// and no trade read holds the trade, so startup reconciliation applies the venue trade instead
+    /// of inferring the fill from the row.
+    #[rstest]
+    #[case::row_counts_both(&[("0.7", false)], &[], &["T1", "T2"])]
+    #[case::row_between_the_trades(&[("0.4", false)], &[], &["T1"])]
+    #[case::row_before_the_trades(&[("0.0", false)], &[], &[])]
+    #[case::trade_read(&[("0.7", false)], &["T1"], &["T2"])]
+    #[case::no_row(&[], &[], &[])]
+    #[case::closed_row_after_the_open_row(&[("0.0", false), ("0.7", true)], &[], &["T1", "T2"])]
+    fn test_startup_read_fills_join_the_mass_status_when_the_row_counts_them(
+        #[case] rows: &[(&str, bool)],
+        #[case] read_trades: &[&str],
+        #[case] added: &[&str],
+    ) {
+        let order_reports: Vec<OrderStatusReport> = rows
+            .iter()
+            .map(|(filled, closed)| startup_order_row(filled, *closed))
+            .collect();
+        let fill_reports: Vec<FillReport> = read_trades
+            .iter()
+            .map(|trade_id| startup_fill(trade_id, "0.4"))
+            .collect();
+        let read_fills = vec![
+            StartupReadFill {
+                report: startup_fill("T1", "0.4"),
+                cum_qty: Quantity::from("0.4"),
+            },
+            StartupReadFill {
+                report: startup_fill("T2", "0.3"),
+                cum_qty: Quantity::from("0.7"),
+            },
+        ];
+
+        let fills = with_startup_read_fills(&order_reports, fill_reports, read_fills);
+
+        let trade_ids: Vec<TradeId> = fills.iter().map(|fill| fill.trade_id).collect();
+        let expected: Vec<TradeId> = read_trades.iter().chain(added).map(TradeId::new).collect();
+        assert_eq!(trade_ids, expected);
     }
 }

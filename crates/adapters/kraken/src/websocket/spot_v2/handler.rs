@@ -558,6 +558,7 @@ impl SpotFeedHandler {
     }
 
     fn handle_executions_message(&self, msg: KrakenWsRawMessage) -> Option<KrakenSpotWsMessage> {
+        let is_snapshot = msg.event_type == KrakenWsMessageType::Snapshot;
         let mut executions = Vec::new();
 
         for data in msg.data {
@@ -570,7 +571,10 @@ impl SpotFeedHandler {
         if executions.is_empty() {
             None
         } else {
-            Some(KrakenSpotWsMessage::Execution(executions))
+            Some(KrakenSpotWsMessage::Execution {
+                data: executions,
+                is_snapshot,
+            })
         }
     }
 }

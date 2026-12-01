@@ -1757,10 +1757,13 @@ impl KrakenSpotWebSocketClient {
             .await
     }
 
+    /// Subscribes to execution updates, asking for the open-orders snapshot when `snap_orders` is
+    /// set. The subscription replayed after a reconnect always asks for it.
     pub(crate) async fn subscribe_executions_for_reconciliation(
         &self,
+        snap_orders: bool,
     ) -> Result<(), KrakenWsError> {
-        self.subscribe_executions_with_replay(false, false, true)
+        self.subscribe_executions_with_replay(snap_orders, false, true)
             .await
     }
 
