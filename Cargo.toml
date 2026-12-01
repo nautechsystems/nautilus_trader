@@ -53,7 +53,7 @@ members = [
 [workspace.package]
 version = "0.70.0"
 edition = "2024"
-rust-version = "1.100.0"
+rust-version = "1.100.1"
 authors = ["Nautech Systems <info@nautechsystems.io>"]
 license = "LGPL-3.0-only"
 categories = ["finance", "simulation", "asynchronous"]
