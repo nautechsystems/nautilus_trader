@@ -32,7 +32,7 @@ jobs:
             cache-scope: nautilus_trader-linux-amd64
           - platform: linux/arm64
             runner: ${{ github.ref_name == 'nightly' && 'ubuntu-22.04-arm' || 'depot-ubuntu-22.04-arm-8' }}
-            build-args: ${{ github.ref_name == 'nightly' && 'CARGO_PROFILE_RELEASE_LTO=thin' || '' }}
+            build-args: CARGO_PROFILE_RELEASE_LTO=thin
     steps:
       # https://github.com/step-security/harden-runner
       - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
@@ -69,8 +69,6 @@ jobs:
           bash scripts/ci/free-disk-space.sh
           --large-packages --docker-images --tool-cache
 
-      # Fat LTO runs the final cdylib link in one rustc process, beyond Cargo's job cap,
-      # so ARM builds need explicit swap headroom.
       - name: Add swap space (Linux ARM)
         if: matrix.platform == 'linux/arm64'
         run: bash scripts/ci/configure-linux-swap.bash
