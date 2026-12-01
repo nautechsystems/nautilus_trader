@@ -4585,6 +4585,7 @@ async fn test_rejections_echoing_request_ids_reject_each_pending_order() {
 
     let first_reason = format!("{RATE_LIMITED} (first request)");
     let second_reason = format!("{RATE_LIMITED} (second request)");
+
     for (i, code, message) in [
         (2, 21104, "invalid nonce"),
         (1, 23000, second_reason.as_str()),

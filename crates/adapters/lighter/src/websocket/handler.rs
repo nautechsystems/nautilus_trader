@@ -1166,6 +1166,7 @@ impl FeedHandler {
                     .is_some_and(|code| code != 200))
             .then_some(value)
         });
+
         if let Some(error) = named_error
             && let Some(tx_hash) = request_tx_hash(value)
         {
