@@ -59,7 +59,7 @@ use nautilus_common::{
 };
 use nautilus_live::{SocketControlFactory, SocketReconnectRegistry, SocketReconnectRequestOutcome};
 use nautilus_network::{
-    RECONNECTED,
+    RECONNECTED, SocketState as TransportState, SocketStateSink,
     mode::{ConnectionMode, ReconnectRequestOutcome},
     ratelimiter::{RateLimiter, clock::MonotonicClock, quota::Quota},
     websocket::{
@@ -498,7 +498,7 @@ impl HandlerPeer {
         listener: &tokio::net::TcpListener,
         raw_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     ) -> (WebSocketReconnectHandle, Peer) {
-        let (client, peer) = self.connect(listener, raw_tx, |_| {}).await;
+        let (client, peer) = self.connect(listener, raw_tx, None, |_| {}).await;
         let reconnect = client.reconnect_handle();
         self.commands.send(Command::SetClient(client)).unwrap();
         (reconnect, peer)
@@ -508,6 +508,7 @@ impl HandlerPeer {
         &self,
         listener: &tokio::net::TcpListener,
         raw_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        state_sink: Option<SocketStateSink>,
         configure: impl FnOnce(&mut WebSocketConfig),
     ) -> (WebSocketClient, Peer) {
         let mut config = WebSocketConfig::builder()
@@ -517,6 +518,7 @@ impl HandlerPeer {
         configure(&mut config);
         let connect = WebSocketClient::builder()
             .config(config)
+            .maybe_state_sink(state_sink)
             .message_handler(Arc::new(move |msg| {
                 let _ = raw_tx.send(msg.as_bytes().to_vec());
             }))
@@ -775,9 +777,20 @@ async fn test_replacement_topics_after_marker_before_active() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut feed = HandlerPeer::new(Quota::with_period(Duration::from_millis(1)).unwrap());
     let (hold, mut held) = tokio::sync::mpsc::unbounded_channel();
-    let timeout_ms = 50;
+    let gate = Arc::new(parking_lot::Mutex::new(
+        None::<tokio::sync::oneshot::Receiver<()>>,
+    ));
+    let callback_gate = Arc::clone(&gate);
+    let sink = SocketStateSink::new(move |state| {
+        if state == TransportState::Disconnected
+            && let Some(release) = callback_gate.lock().take()
+        {
+            let _ = release.blocking_recv();
+        }
+    });
+    let timeout_ms = 10_000;
     let (client, mut first) = feed
-        .connect(&listener, hold, |config| {
+        .connect(&listener, hold, Some(sink), |config| {
             config.connect_timeout_ms = Some(timeout_ms);
         })
         .await;
@@ -801,10 +814,12 @@ async fn test_replacement_topics_after_marker_before_active() {
     let _second = accept_peer(&listener).await;
     let earlier = within("delayed marker", held.recv()).await.unwrap();
     let previous = epoch.load(Ordering::Acquire);
-    assert_eq!(
-        reconnect.request_reconnect(),
-        ReconnectRequestOutcome::Accepted
-    );
+    // Loss publication is synchronous. Hold it on another thread: the writer can
+    // still be installed, but this reconnect cannot become active until release.
+    let (release, wait) = tokio::sync::oneshot::channel();
+    *gate.lock() = Some(wait);
+
+    let request = tokio::task::spawn_blocking(move || reconnect.request_reconnect());
     let mut last = accept_peer(&listener).await;
     within("replacement writer installation", async {
         while epoch.load(Ordering::Acquire) == previous {
@@ -824,6 +839,8 @@ async fn test_replacement_topics_after_marker_before_active() {
     assert!(ConnectionMode::from_atomic(&mode).is_reconnect());
     tokio::time::resume();
 
+    release.send(()).unwrap();
+    assert_eq!(request.await.unwrap(), ReconnectRequestOutcome::Accepted);
     let genuine = within("replacement active marker", held.recv())
         .await
         .unwrap();
@@ -917,7 +934,7 @@ async fn test_replacement_topics_after_busy_control() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut feed = HandlerPeer::new(*BINANCE_WS_SUBSCRIPTION_QUOTA);
     let (client, mut peer) = feed
-        .connect(&listener, feed.raw.clone(), |config| {
+        .connect(&listener, feed.raw.clone(), None, |config| {
             config.writer_capacity = Some(1);
         })
         .await;
@@ -1115,6 +1132,12 @@ async fn test_replacement_topics_after_queued_unsubscribe() {
     }
 
     client.unsubscribe(vec![dropped.into()]).await.unwrap();
+    let survivor = "solusdt@trade";
+    client
+        .subscribe(vec![dropped.into(), survivor.into()])
+        .await
+        .unwrap();
+    client.unsubscribe(vec![dropped.into()]).await.unwrap();
     let mut replacement = accept_peer(&listener).await;
     let marker = tokio::time::timeout(limit, stream.next()).await.unwrap();
     assert!(matches!(
@@ -1134,6 +1157,7 @@ async fn test_replacement_topics_after_queued_unsubscribe() {
             keep.into(),
             queued[0].into(),
             queued[1].into(),
+            survivor.into(),
             barrier.into()
         ])
     );

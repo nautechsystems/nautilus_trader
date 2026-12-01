@@ -103,6 +103,8 @@ pub struct BinanceFuturesDataWsFeedHandler {
     connection_epoch: u64,
     sending: Option<SubscriptionSend>,
     assigned_streams: Option<Arc<Mutex<Vec<String>>>>,
+    // Commands already in the pool queue at handoff, and the slot's intent at that point
+    queued_at_handoff: Option<(usize, Vec<String>)>,
     subscriptions_state: SubscriptionState,
     request_id_counter: Arc<AtomicU64>,
     pending_requests: PendingSubscriptionRequests,
@@ -154,6 +156,7 @@ impl BinanceFuturesDataWsFeedHandler {
             connection_epoch: 0,
             sending: None,
             assigned_streams: None,
+            queued_at_handoff: None,
             subscriptions_state,
             request_id_counter,
             pending_requests: PendingSubscriptionRequests::default(),
@@ -211,8 +214,26 @@ impl BinanceFuturesDataWsFeedHandler {
 
     async fn handle_command(
         &mut self,
-        cmd: BinanceFuturesWsStreamsCommand,
+        mut cmd: BinanceFuturesWsStreamsCommand,
     ) -> Option<BinanceFuturesWsStreamsMessage> {
+        if let Some((remaining, assigned)) = &mut self.queued_at_handoff {
+            let superseded = if let BinanceFuturesWsStreamsCommand::Subscribe { streams } = &mut cmd
+            {
+                streams.retain(|s| assigned.contains(s));
+                streams.is_empty()
+            } else {
+                false
+            };
+            *remaining -= 1;
+            if *remaining == 0 {
+                self.queued_at_handoff = None;
+            }
+
+            if superseded {
+                return None;
+            }
+        }
+
         match cmd {
             BinanceFuturesWsStreamsCommand::SetClient(client) => {
                 return self.set_client(Arc::new(client));
@@ -403,6 +424,10 @@ impl BinanceFuturesDataWsFeedHandler {
         if let Some(assigned) = &self.assigned_streams {
             let assigned = assigned.lock();
             streams.retain(|s| assigned.contains(s));
+            // Pool sends and assignment changes share this lock. Later commands must
+            // not be filtered against the intent captured for this replacement.
+            let queued = self.cmd_rx.len();
+            self.queued_at_handoff = (queued != 0).then(|| (queued, assigned.clone()));
         }
 
         // Replay already processed intent before dequeuing newer subscription changes
