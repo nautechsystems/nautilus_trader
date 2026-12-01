@@ -78,7 +78,7 @@ const MAX_CONNECTIONS: usize = 20;
 // State for a single WebSocket connection within the pool
 struct ConnectionSlot {
     cmd_tx: tokio::sync::mpsc::UnboundedSender<BinanceFuturesWsStreamsCommand>,
-    streams: Vec<String>,
+    streams: Arc<Mutex<Vec<String>>>,
     subscriptions_state: SubscriptionState,
     handler_task: TaskSlot<()>,
     cancellation_token: CancellationToken,
@@ -367,7 +367,7 @@ impl BinanceFuturesWebSocketClient {
             }
             streams
                 .into_iter()
-                .filter(|s| !slots.iter().any(|slot| slot.streams.contains(s)))
+                .filter(|s| !slots.iter().any(|slot| slot.streams.lock().contains(s)))
                 .collect()
         };
 
@@ -382,7 +382,7 @@ impl BinanceFuturesWebSocketClient {
                 let slots = self.slots.lock();
                 let cap: usize = slots
                     .iter()
-                    .map(|s| MAX_STREAMS_PER_CONNECTION - s.streams.len())
+                    .map(|s| MAX_STREAMS_PER_CONNECTION - s.streams.lock().len())
                     .sum();
                 (cap, slots.len())
             };
@@ -420,7 +420,7 @@ impl BinanceFuturesWebSocketClient {
 
         // Phase 3: assign streams to slots and send commands (brief lock).
         // Stage assignments first so a capacity error leaves slots unchanged.
-        let mut slots = self.slots.lock();
+        let slots = self.slots.lock();
 
         if self.signal.load(Ordering::Acquire) {
             return Err(BinanceWsError::ClientError(
@@ -428,7 +428,7 @@ impl BinanceFuturesWebSocketClient {
             ));
         }
         let mut slot_batches: Vec<(usize, Vec<String>)> = Vec::new();
-        let mut slot_counts: Vec<usize> = slots.iter().map(|s| s.streams.len()).collect();
+        let mut slot_counts: Vec<usize> = slots.iter().map(|s| s.streams.lock().len()).collect();
 
         for stream in &new_streams {
             let slot_idx = slot_counts
@@ -453,8 +453,9 @@ impl BinanceFuturesWebSocketClient {
 
         // Send commands first; only update slot state on success
         for (slot_idx, batch) in &slot_batches {
-            slots[*slot_idx]
-                .cmd_tx
+            let slot = &slots[*slot_idx];
+            let mut assigned = slot.streams.lock();
+            slot.cmd_tx
                 .send(BinanceFuturesWsStreamsCommand::Subscribe {
                     streams: batch.clone(),
                 })
@@ -463,7 +464,7 @@ impl BinanceFuturesWebSocketClient {
                         "Handler not available for pool slot {slot_idx}: {e}"
                     ))
                 })?;
-            slots[*slot_idx].streams.extend(batch.iter().cloned());
+            assigned.extend(batch.iter().cloned());
         }
 
         Ok(())
@@ -496,7 +497,7 @@ impl BinanceFuturesWebSocketClient {
         correlation: Option<u64>,
     ) -> BinanceWsResult<Vec<String>> {
         let _connect_guard = self.connect_lock.lock().await;
-        let mut slots = self.slots.lock();
+        let slots = self.slots.lock();
 
         if self.signal.load(Ordering::Acquire) {
             return Err(BinanceWsError::ClientError(
@@ -506,7 +507,7 @@ impl BinanceFuturesWebSocketClient {
         let mut slot_batches: Vec<(usize, Vec<String>)> = Vec::new();
 
         for stream in &streams {
-            if let Some(slot_idx) = slots.iter().position(|s| s.streams.contains(stream)) {
+            if let Some(slot_idx) = slots.iter().position(|s| s.streams.lock().contains(stream)) {
                 if let Some(batch) = slot_batches.iter_mut().find(|(i, _)| *i == slot_idx) {
                     batch.1.push(stream.clone());
                 } else {
@@ -517,8 +518,9 @@ impl BinanceFuturesWebSocketClient {
 
         // Send commands first; only update slot state on success
         for (slot_idx, batch) in &slot_batches {
-            slots[*slot_idx]
-                .cmd_tx
+            let slot = &slots[*slot_idx];
+            let mut assigned = slot.streams.lock();
+            slot.cmd_tx
                 .send(BinanceFuturesWsStreamsCommand::Unsubscribe {
                     streams: batch.clone(),
                     correlation,
@@ -529,9 +531,7 @@ impl BinanceFuturesWebSocketClient {
                     ))
                 })?;
 
-            for stream in batch {
-                slots[*slot_idx].streams.retain(|s| s != stream);
-            }
+            assigned.retain(|s| !batch.contains(s));
         }
 
         Ok(slot_batches
@@ -697,6 +697,7 @@ impl BinanceFuturesWebSocketClient {
 
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
 
+        let streams = Arc::default();
         let mut handler = BinanceFuturesDataWsFeedHandler::from_frames(
             self.signal.clone(),
             cmd_rx,
@@ -704,7 +705,8 @@ impl BinanceFuturesWebSocketClient {
             out_tx.clone(),
             subscriptions_state.clone(),
             self.request_id_counter.clone(),
-        );
+        )
+        .with_assigned_streams(Arc::clone(&streams));
 
         handler.set_client(transport.clone());
 
@@ -743,7 +745,7 @@ impl BinanceFuturesWebSocketClient {
         Ok((
             ConnectionSlot {
                 cmd_tx,
-                streams: Vec::new(),
+                streams,
                 subscriptions_state,
                 handler_task: TaskSlot::new(),
                 cancellation_token,
@@ -840,7 +842,7 @@ mod tests {
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         client.slots.lock().push(ConnectionSlot {
             cmd_tx,
-            streams: Vec::new(),
+            streams: Arc::default(),
             subscriptions_state: SubscriptionState::new('@'),
             handler_task: TaskSlot::from_handle(tokio::spawn(std::future::pending())),
             cancellation_token: CancellationToken::new(),

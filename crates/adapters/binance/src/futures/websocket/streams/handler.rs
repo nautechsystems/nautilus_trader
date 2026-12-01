@@ -35,6 +35,7 @@ use nautilus_network::{
     error::SendError,
     websocket::{SubscriptionState, WebSocketClient},
 };
+use parking_lot::Mutex;
 use serde::Deserialize;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -101,6 +102,7 @@ pub struct BinanceFuturesDataWsFeedHandler {
     inner: Option<Arc<WebSocketClient>>,
     connection_epoch: u64,
     sending: Option<SubscriptionSend>,
+    assigned_streams: Option<Arc<Mutex<Vec<String>>>>,
     subscriptions_state: SubscriptionState,
     request_id_counter: Arc<AtomicU64>,
     pending_requests: PendingSubscriptionRequests,
@@ -151,11 +153,17 @@ impl BinanceFuturesDataWsFeedHandler {
             inner: None,
             connection_epoch: 0,
             sending: None,
+            assigned_streams: None,
             subscriptions_state,
             request_id_counter,
             pending_requests: PendingSubscriptionRequests::default(),
             unsubscribe_correlations: AHashMap::new(),
         }
+    }
+
+    pub(super) fn with_assigned_streams(mut self, streams: Arc<Mutex<Vec<String>>>) -> Self {
+        self.assigned_streams = Some(streams);
+        self
     }
 
     /// Returns the next message from the handler.
@@ -335,10 +343,10 @@ impl BinanceFuturesDataWsFeedHandler {
             if let Some(epoch) = epoch {
                 self.connection_epoch = epoch;
             } else if let Some(client) = &self.inner {
-                // Byte-only notifications have no owner. Recover the installed transport
-                // once per observed epoch, even if several old notifications arrive late.
+                // Byte-only notifications have no owner. The writer advances its epoch
+                // before activation, so a late marker must not claim a still-inactive epoch.
                 let current = client.connection_epoch();
-                if self.connection_epoch == current {
+                if self.connection_epoch == current || !client.is_active() {
                     return Some(BinanceFuturesWsStreamsMessage::Reconnected(Vec::new()));
                 }
                 self.connection_epoch = current;
@@ -389,7 +397,13 @@ impl BinanceFuturesDataWsFeedHandler {
             .map(|(_, (id, _))| id)
             .collect();
         self.pending_requests.clear();
-        let streams = self.subscriptions_state.reset_after_reconnect();
+        let mut streams = self.subscriptions_state.reset_after_reconnect();
+
+        // A pool removal takes effect even if its unsubscribe is still queued
+        if let Some(assigned) = &self.assigned_streams {
+            let assigned = assigned.lock();
+            streams.retain(|s| assigned.contains(s));
+        }
 
         // Replay already processed intent before dequeuing newer subscription changes
         if !streams.is_empty() {

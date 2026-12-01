@@ -60,7 +60,7 @@ use nautilus_common::{
 use nautilus_live::{SocketControlFactory, SocketReconnectRegistry, SocketReconnectRequestOutcome};
 use nautilus_network::{
     RECONNECTED,
-    mode::ReconnectRequestOutcome,
+    mode::{ConnectionMode, ReconnectRequestOutcome},
     ratelimiter::{RateLimiter, clock::MonotonicClock, quota::Quota},
     websocket::{
         SubscriptionState, TransportBackend, WebSocketClient, WebSocketConfig,
@@ -498,7 +498,7 @@ impl HandlerPeer {
         listener: &tokio::net::TcpListener,
         raw_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     ) -> (WebSocketReconnectHandle, Peer) {
-        let (client, peer) = self.connect(listener, raw_tx, None).await;
+        let (client, peer) = self.connect(listener, raw_tx, |_| {}).await;
         let reconnect = client.reconnect_handle();
         self.commands.send(Command::SetClient(client)).unwrap();
         (reconnect, peer)
@@ -508,13 +508,13 @@ impl HandlerPeer {
         &self,
         listener: &tokio::net::TcpListener,
         raw_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
-        capacity: Option<usize>,
+        configure: impl FnOnce(&mut WebSocketConfig),
     ) -> (WebSocketClient, Peer) {
         let mut config = WebSocketConfig::builder()
             .url(format!("ws://{}", listener.local_addr().unwrap()))
             .build()
             .unwrap();
-        config.writer_capacity = capacity;
+        configure(&mut config);
         let connect = WebSocketClient::builder()
             .config(config)
             .message_handler(Arc::new(move |msg| {
@@ -673,7 +673,11 @@ async fn test_trade_delivery_during_subscription_changes(#[case] inject_after: O
     );
 }
 
-async fn topics_at_barrier(peer: &mut Peer, barrier: &str) -> BTreeSet<String> {
+async fn topics_at_barrier(
+    peer: &mut Peer,
+    barrier: &str,
+    never_subscribe: &[&str],
+) -> BTreeSet<String> {
     let mut topics = BTreeSet::new();
 
     loop {
@@ -684,6 +688,10 @@ async fn topics_at_barrier(peer: &mut Peer, barrier: &str) -> BTreeSet<String> {
 
             match cmd["method"].as_str().unwrap() {
                 "SUBSCRIBE" => {
+                    assert!(
+                        !never_subscribe.contains(&topic),
+                        "Replacement subscribed to removed topic {topic}: {cmd}"
+                    );
                     topics.insert(topic.to_owned());
                 }
                 "UNSUBSCRIBE" => {
@@ -757,9 +765,80 @@ async fn test_replacement_topics_after_delayed_markers() {
         .unwrap();
     let topics = tokio::select! {
         msg = feed.handler.next() => panic!("Unexpected handler message: {msg:?}"),
-        topics = within("BTC wire barrier", topics_at_barrier(&mut last, btc)) => topics,
+        topics = within("BTC wire barrier", topics_at_barrier(&mut last, btc, &[])) => topics,
     };
     assert_eq!(topics, BTreeSet::from([btc.into()]));
+}
+
+#[tokio::test]
+async fn test_replacement_topics_after_marker_before_active() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut feed = HandlerPeer::new(Quota::with_period(Duration::from_millis(1)).unwrap());
+    let (hold, mut held) = tokio::sync::mpsc::unbounded_channel();
+    let timeout_ms = 50;
+    let (client, mut first) = feed
+        .connect(&listener, hold, |config| {
+            config.connect_timeout_ms = Some(timeout_ms);
+        })
+        .await;
+    let reconnect = client.reconnect_handle();
+    let epoch = client.connection_epoch_atomic();
+    let mode = client.connection_mode_atomic();
+    feed.commands.send(Command::SetClient(client)).unwrap();
+    let keep = "ethusdt@trade";
+    feed.commands
+        .send(Command::Subscribe {
+            streams: vec![keep.into()],
+        })
+        .unwrap();
+    let initial = feed.command(&mut first, "initial subscription").await;
+    assert_eq!(initial["params"], json!([keep]));
+
+    assert_eq!(
+        reconnect.request_reconnect(),
+        ReconnectRequestOutcome::Accepted
+    );
+    let _second = accept_peer(&listener).await;
+    let earlier = within("delayed marker", held.recv()).await.unwrap();
+    let previous = epoch.load(Ordering::Acquire);
+    assert_eq!(
+        reconnect.request_reconnect(),
+        ReconnectRequestOutcome::Accepted
+    );
+    let mut last = accept_peer(&listener).await;
+    within("replacement writer installation", async {
+        while epoch.load(Ordering::Acquire) == previous {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+
+    // Deliver the old bytes after the writer swap but before activation. Drive any
+    // premature replay past its active-wait deadline while still in that window.
+    tokio::time::pause();
+    assert!(ConnectionMode::from_atomic(&mode).is_reconnect());
+    assert!(feed.deliver_marker(earlier).await.is_empty());
+    assert!(feed.handler.next().now_or_never().is_none());
+    tokio::time::advance(Duration::from_millis(timeout_ms + 1)).await;
+    assert!(feed.handler.next().now_or_never().is_none());
+    assert!(ConnectionMode::from_atomic(&mode).is_reconnect());
+    tokio::time::resume();
+
+    let genuine = within("replacement active marker", held.recv())
+        .await
+        .unwrap();
+    assert!(feed.deliver_marker(genuine).await.is_empty());
+    let barrier = "bnbusdt@trade";
+    feed.commands
+        .send(Command::Subscribe {
+            streams: vec![barrier.into()],
+        })
+        .unwrap();
+    let topics = tokio::select! {
+        msg = feed.handler.next() => panic!("Unexpected handler message: {msg:?}"),
+        topics = within("wire barrier after activation", topics_at_barrier(&mut last, barrier, &[])) => topics,
+    };
+    assert_eq!(topics, BTreeSet::from([keep.into(), barrier.into()]));
 }
 
 #[tokio::test]
@@ -837,7 +916,11 @@ async fn test_replacement_topics_after_set_client() {
 async fn test_replacement_topics_after_busy_control() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut feed = HandlerPeer::new(*BINANCE_WS_SUBSCRIPTION_QUOTA);
-    let (client, mut peer) = feed.connect(&listener, feed.raw.clone(), Some(1)).await;
+    let (client, mut peer) = feed
+        .connect(&listener, feed.raw.clone(), |config| {
+            config.writer_capacity = Some(1);
+        })
+        .await;
     tokio::time::pause();
     // No yield between filling the only control slot and polling the first subscription.
     client
@@ -913,7 +996,7 @@ async fn test_replacement_topics_after_disconnect_then_set_client() {
         .unwrap();
     let mut abandoned = Vec::new();
     let topics = within("ADA on the replacement socket", async {
-        let barrier = topics_at_barrier(&mut last, ada);
+        let barrier = topics_at_barrier(&mut last, ada, &[]);
         pin_mut!(barrier);
 
         loop {
@@ -984,7 +1067,7 @@ async fn test_replacement_topics_after_buffered_subscribe() {
     tokio::time::resume();
     let topics = tokio::select! {
         msg = feed.handler.next() => panic!("Unexpected handler message: {msg:?}"),
-        result = tokio::time::timeout(limit, topics_at_barrier(&mut replacement, barrier)) => result.unwrap(),
+        result = tokio::time::timeout(limit, topics_at_barrier(&mut replacement, barrier, &[])) => result.unwrap(),
     };
     assert_eq!(topics, BTreeSet::from([barrier.into()]));
 }
@@ -1039,9 +1122,12 @@ async fn test_replacement_topics_after_queued_unsubscribe() {
         Some(BinanceFuturesWsStreamsMessage::Reconnected(_))
     ));
     client.subscribe(vec![barrier.into()]).await.unwrap();
-    let topics = tokio::time::timeout(limit, topics_at_barrier(&mut replacement, barrier))
-        .await
-        .unwrap();
+    let topics = tokio::time::timeout(
+        limit,
+        topics_at_barrier(&mut replacement, barrier, &[dropped]),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         topics,
         BTreeSet::from([
