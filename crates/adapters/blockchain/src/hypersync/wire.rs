@@ -324,7 +324,7 @@ fn append_path(url: &Url, segment: &str) -> anyhow::Result<String> {
 
 #[cfg(test)]
 #[cfg(not(madsim))]
-mod tests {
+pub(super) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use alloy::primitives::{Address, Bytes, U256, address, b256};
@@ -340,7 +340,7 @@ mod tests {
     use super::*;
 
     const PAGE_JSON: &str = include_str!("../../test_data/hypersync/query_page.json");
-    const TOKEN: &str = "6dd97af2-297c-4e8b-8c63-dfffe93f8a62";
+    pub(in crate::hypersync) const TOKEN: &str = "00000000-0000-4000-8000-000000000001";
 
     #[rstest]
     fn test_decode_block_and_log_page() {
@@ -429,18 +429,7 @@ mod tests {
 
         let server = tokio::spawn(async move { axum::serve(listener, route).await.unwrap() });
 
-        let mut client = JsonClient::new(&url, TOKEN).unwrap();
-
-        client.retry = RetryManager::new(RetryConfig {
-            max_retries: 1,
-            initial_delay_ms: 1,
-            max_delay_ms: 1,
-            jitter_ms: 0,
-            operation_timeout_ms: None,
-            ..Default::default()
-        });
-
-        let client = Arc::new(client);
+        let client = Arc::new(json_client_with_retries(&url, 1));
 
         let query = Query {
             from_block: 40,
@@ -480,10 +469,10 @@ mod tests {
         );
 
         let server = tokio::spawn(async move { axum::serve(listener, route).await.unwrap() });
-        let client = JsonClient::new(&url, TOKEN).unwrap();
+        let client = json_client_with_retries(&url, 0);
 
         let error = client
-            .request_once(Method::POST, &client.query_url, None)
+            .request::<Page>(Method::POST, &client.query_url, None)
             .await
             .unwrap_err();
         server.abort();
@@ -512,10 +501,23 @@ mod tests {
         let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
 
         let server = tokio::spawn(async move { axum::serve(listener, route).await.unwrap() });
-        let mut client = JsonClient::new(&url, TOKEN).unwrap();
+        let client = json_client_with_retries(&url, 1);
+
+        let height = client.get_height().await.unwrap();
+        server.abort();
+
+        assert_eq!(height, 42);
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
+    }
+
+    pub(in crate::hypersync) fn json_client_with_retries(
+        url: &Url,
+        max_retries: u32,
+    ) -> JsonClient {
+        let mut client = JsonClient::new(url, TOKEN).unwrap();
 
         client.retry = RetryManager::new(RetryConfig {
-            max_retries: 1,
+            max_retries,
             initial_delay_ms: 1,
             max_delay_ms: 1,
             jitter_ms: 0,
@@ -523,11 +525,7 @@ mod tests {
             ..Default::default()
         });
 
-        let height = client.get_height().await.unwrap();
-        server.abort();
-
-        assert_eq!(height, 42);
-        assert_eq!(requests.load(Ordering::Relaxed), 2);
+        client
     }
 
     #[rstest]
