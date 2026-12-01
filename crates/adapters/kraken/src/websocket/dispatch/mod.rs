@@ -1161,11 +1161,12 @@ mod tests {
     }
 
     /// The startup read gives a restored order the quantity its open row states, once, unless a
-    /// venue notice changed the quantity since the restore, and leaves an order registered in the
-    /// session alone.
+    /// venue notice stated the order's quantity since the restore, also when the notice states the
+    /// quantity the order was restored with, and leaves an order registered in the session alone.
     #[rstest]
     #[case::restored(true, None, Some("2.0"), Some("3.0"), "2.0")]
     #[case::changed_by_a_venue_notice(true, Some("1.5"), Some("2.0"), None, "1.5")]
+    #[case::venue_notice_of_the_restored_quantity(true, Some("1.0"), Some("1.5"), None, "1.0")]
     #[case::absent_from_the_first_read(true, None, None, Some("2.0"), "1.0")]
     #[case::registered_in_session(false, None, Some("2.0"), None, "1.0")]
     fn test_align_restored_orders_takes_the_startup_read_quantity_once(
