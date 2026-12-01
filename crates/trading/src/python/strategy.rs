@@ -1170,6 +1170,7 @@ impl DataActor for PyStrategyInner {
     }
 
     fn on_reset(&mut self) -> anyhow::Result<()> {
+        self.core.reset_order_factory();
         self.dispatch_on_reset()
             .map_err(|e| anyhow::anyhow!("Python on_reset failed:\n{}", format_exception(&e)))
     }
@@ -5260,6 +5261,24 @@ class IndicatorEventStrategy:
             assert!(retained.bind(py).is(py_strategy.bind(py)));
             assert!(get_component(&Ustr::from("Retained-001")).is_some());
             assert!(actor_exists(&Ustr::from("Retained-001")));
+        });
+    }
+
+    #[rstest::rstest]
+    fn test_python_strategy_reset_restarts_order_factory_ids() {
+        pyo3::Python::initialize();
+
+        Python::attach(|py| {
+            let (_py_strategy, rust_strategy) = create_registered_tracking_strategy(py);
+            let order_factory = rust_strategy.inner().core.order_factory.clone().unwrap();
+            let client_order_id = order_factory.borrow_mut().generate_client_order_id();
+            let order_list_id = order_factory.borrow_mut().generate_order_list_id();
+
+            Component::reset(rust_strategy.inner_mut()).unwrap();
+
+            let mut order_factory = order_factory.borrow_mut();
+            assert_eq!(order_factory.generate_client_order_id(), client_order_id);
+            assert_eq!(order_factory.generate_order_list_id(), order_list_id);
         });
     }
 

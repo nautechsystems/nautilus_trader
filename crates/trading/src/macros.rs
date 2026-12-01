@@ -99,6 +99,11 @@ macro_rules! nautilus_strategy {
                 $crate::strategy::Strategy::on_start(self)?;
                 $crate::_macro_reexports::DataActor::on_start(self)
             }
+
+            fn dispatch_reset(&mut self) -> $crate::_macro_reexports::anyhow::Result<()> {
+                self.$field.reset_order_factory();
+                $crate::_macro_reexports::DataActor::on_reset(self)
+            }
         }
 
         impl $crate::strategy::StrategyNative for $ty {

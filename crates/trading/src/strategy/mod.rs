@@ -8764,6 +8764,28 @@ mod tests {
         }
     }
 
+    #[rstest]
+    fn test_component_reset_restarts_order_factory_ids() {
+        let mut strategy = create_test_strategy();
+        register_strategy(&mut strategy);
+
+        let client_order_id = strategy.order_factory().generate_client_order_id();
+        let order_list_id = strategy.order_factory().generate_order_list_id();
+
+        Component::reset(&mut strategy).unwrap();
+
+        assert_eq!(strategy.order_factory().client_order_id_count(), 0);
+        assert_eq!(strategy.order_factory().order_list_id_count(), 0);
+        assert_eq!(
+            strategy.order_factory().generate_client_order_id(),
+            client_order_id
+        );
+        assert_eq!(
+            strategy.order_factory().generate_order_list_id(),
+            order_list_id
+        );
+    }
+
     #[derive(Debug)]
     struct MacroTestCustomField {
         inner: StrategyCore,

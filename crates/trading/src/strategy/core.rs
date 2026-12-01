@@ -365,6 +365,13 @@ impl StrategyCore {
         DataActorNative::cache_rc(self)
     }
 
+    /// Resets the order factory ID generators so a reset rerun matches a fresh strategy.
+    pub fn reset_order_factory(&self) {
+        if let Some(order_factory) = &self.order_factory {
+            order_factory.borrow_mut().reset_factory();
+        }
+    }
+
     /// Resets the market exit state.
     pub fn reset_market_exit_state(&mut self) {
         self.is_exiting = false;

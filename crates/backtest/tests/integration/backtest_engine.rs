@@ -2516,6 +2516,17 @@ fn create_spot_engine(
     (engine, instrument_id)
 }
 
+fn client_order_ids(engine: &BacktestEngine) -> Vec<ClientOrderId> {
+    let cache = engine.kernel().cache.borrow();
+    let mut ids: Vec<_> = cache
+        .orders(None, None, None, None, None)
+        .iter()
+        .map(|order| order.client_order_id())
+        .collect();
+    ids.sort();
+    ids
+}
+
 fn order_fills(engine: &BacktestEngine) -> Vec<(Quantity, Price)> {
     let cache = engine.kernel().cache.borrow();
     let orders = cache.orders(None, None, None, None, None);
@@ -4721,6 +4732,35 @@ fn test_reset_run_produces_same_results(crypto_perpetual_ethusdt: CryptoPerpetua
     assert_eq!(result1_orders, result2_orders);
     assert_eq!(result1_iterations, 3);
     assert_ne!(engine.run_id().unwrap(), run_id);
+}
+
+#[rstest]
+fn test_reset_run_reuses_client_order_ids(crypto_perpetual_ethusdt: CryptoPerpetual) {
+    let mut engine = create_engine();
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    let instrument_id = instrument.id();
+    engine.add_instrument(&instrument).unwrap();
+    engine
+        .add_strategy(OpenOnEveryQuote::new(
+            instrument_id,
+            Quantity::from("0.100"),
+        ))
+        .unwrap();
+
+    let quotes = vec![
+        quote(instrument_id, "1000.00", "1000.10", 1_000_000_000),
+        quote(instrument_id, "1001.00", "1001.10", 2_000_000_000),
+    ];
+    engine.add_data(quotes, None, true, true).unwrap();
+
+    engine.run(None, None, None, false).unwrap();
+    let first_run_ids = client_order_ids(&engine);
+
+    engine.reset().unwrap();
+    engine.run(None, None, None, false).unwrap();
+
+    assert_eq!(first_run_ids.len(), 2);
+    assert_eq!(client_order_ids(&engine), first_run_ids);
 }
 
 #[rstest]

@@ -197,6 +197,21 @@ pub trait DataActorNative {
         DataActor::on_start(self)
     }
 
+    /// Dispatches framework reset and the user-facing reset callback.
+    ///
+    /// Overrides call [`DataActor::on_reset`] once after successful framework reset.
+    /// The default implementation only calls [`DataActor::on_reset`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if framework reset or the user callback fails.
+    fn dispatch_reset(&mut self) -> anyhow::Result<()>
+    where
+        Self: DataActor,
+    {
+        DataActor::on_reset(self)
+    }
+
     /// Returns the mutable clock borrow for the actor.
     ///
     /// # Panics
@@ -3388,7 +3403,7 @@ where
     }
 
     fn on_reset(&mut self) -> anyhow::Result<()> {
-        DataActor::on_reset(self)
+        DataActorNative::dispatch_reset(self)
     }
 
     fn on_dispose(&mut self) -> anyhow::Result<()> {
