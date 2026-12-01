@@ -13,8 +13,14 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use nautilus_core::{UUID4, python::IntoPyObjectNautilusExt};
-use pyo3::{basic::CompareOp, prelude::*};
+use nautilus_core::{
+    UUID4,
+    python::{
+        IntoPyObjectNautilusExt,
+        serialization::{from_dict_pyo3, to_dict_pyo3},
+    },
+};
+use pyo3::{basic::CompareOp, prelude::*, types::PyDict};
 
 use crate::{
     enums::AccountType,
@@ -177,5 +183,21 @@ impl PortfolioSnapshot {
 
     fn __str__(&self) -> String {
         self.to_string()
+    }
+
+    /// Restores a snapshot from a dictionary in the format returned by `to_dict`.
+    #[staticmethod]
+    #[pyo3(name = "from_dict")]
+    fn py_from_dict(py: Python<'_>, values: Py<PyDict>) -> PyResult<Self> {
+        from_dict_pyo3(py, values)
+    }
+
+    /// Returns the snapshot fields as a dictionary, with the class name under `type`.
+    #[pyo3(name = "to_dict")]
+    fn py_to_dict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let dict = to_dict_pyo3(py, self)?;
+        dict.bind(py)
+            .set_item("type", stringify!(PortfolioSnapshot))?;
+        Ok(dict)
     }
 }

@@ -13,6 +13,7 @@ Released on TBD (UTC).
 
 ### Fixes
 
+- Fixed missing `to_dict` and `from_dict` on Python `PositionOpened`, `PositionChanged`, and `PositionClosed`
 - Fixed `LiveNode` disposal hanging when Redis cache writes stall (#5737)
 - Fixed Derive fallback cancels affecting orders on other instruments that share the same label
 - Fixed Kalshi market data stalls during periodic metadata refresh (#5726), thanks for reporting @wangschien

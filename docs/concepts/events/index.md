@@ -239,6 +239,12 @@ class.
 | `ts_event`         | ✓      | ✓       | ✓      | Timestamp of the triggering event.           |
 | `ts_init`          | ✓      | ✓       | ✓      | Timestamp when event was created.            |
 
+`to_dict()` returns a dictionary with the event class name in `type`. To restore an event, call
+`from_dict()` on the matching class, for example `PositionClosed.from_dict(values)`.
+
+Currency and PnL fields include currency codes. Register custom currencies with
+`Currency.register(...)` before restoring events that use them. An unknown code raises `ValueError`.
+
 ### Tracing orders to positions
 
 The `Cache` provides methods to navigate between orders and positions:
