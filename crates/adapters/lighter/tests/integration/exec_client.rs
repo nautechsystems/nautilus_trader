@@ -885,6 +885,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
                         {
                             break;
                         }
+                        let _ = state.send_tx_completed.send(());
                     }
                     _ => {}
                 }
@@ -4459,8 +4460,10 @@ const RATE_LIMITED: &str = "Too Many Requests!: L1Address ratelimit reached \
     0x0000000000000000000000000000000000000000. 40 requests per 60 second is allowed";
 
 #[rstest]
+#[case::nested(false)]
+#[case::flat(true)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_rejection_echoing_request_id_rejects_its_order() {
+async fn test_rejection_echoing_request_id_rejects_its_order(#[case] flat: bool) {
     // The venue rejects a rate-limited sendTx with a frame that carries no
     // `tx_hash` and a code outside the transaction range, echoing only the
     // request ID. The ID names the signed transaction, so its order is
@@ -4470,6 +4473,7 @@ async fn test_rejection_echoing_request_id_rejects_its_order() {
     client.connect().await.expect("connect");
 
     let baseline = state.send_txs().await.len();
+    let mut completions = state.send_tx_completed.subscribe();
     *state.next_send_tx_ack.lock().await = Some(Value::Null);
     let order = make_limit_order(
         "O-RATE-LIMITED",
@@ -4482,17 +4486,19 @@ async fn test_rejection_echoing_request_id_rejects_its_order() {
     );
     cache_order(&cache, order.clone());
     client.submit_order(submit_command(&order)).expect("submit");
-    await_send_tx_count(&state, baseline + 1).await;
+    await_send_tx_completions(&mut completions, 1).await;
 
     let frame = state.send_txs().await[baseline].clone();
     let info = send_tx_info(&frame);
     let tx_hash = order_tx_hash(14, &info, state.chain_id.load(Ordering::Relaxed));
     assert_eq!(frame["data"]["id"], json!(format!("tx:{tx_hash}")));
 
-    state.push_frame(&json!({
-        "error": {"code": 23000, "message": RATE_LIMITED},
-        "id": frame["data"]["id"],
-    }));
+    let error = if flat {
+        json!({"type": "error", "code": 23000, "message": RATE_LIMITED, "id": frame["data"]["id"]})
+    } else {
+        json!({"error": {"code": 23000, "message": RATE_LIMITED}, "id": frame["data"]["id"]})
+    };
+    state.push_frame(&error);
 
     let submitted = next_order_event(&mut rx, Duration::from_secs(2))
         .await
@@ -4548,6 +4554,7 @@ async fn test_rejections_echoing_request_ids_reject_each_pending_order() {
 
     let baseline = state.send_txs().await.len();
     let mut orders = Vec::new();
+    let mut completions = state.send_tx_completed.subscribe();
 
     for i in 0..3 {
         *state.next_send_tx_ack.lock().await = Some(Value::Null);
@@ -4562,7 +4569,8 @@ async fn test_rejections_echoing_request_ids_reject_each_pending_order() {
         );
         cache_order(&cache, order.clone());
         client.submit_order(submit_command(&order)).expect("submit");
-        await_send_tx_count(&state, baseline + i + 1).await;
+        // The mock records the request before it consumes the one-shot override.
+        await_send_tx_completions(&mut completions, 1).await;
         orders.push(order);
     }
 
@@ -4575,10 +4583,12 @@ async fn test_rejections_echoing_request_ids_reject_each_pending_order() {
         );
     }
 
+    let first_reason = format!("{RATE_LIMITED} (first request)");
+    let second_reason = format!("{RATE_LIMITED} (second request)");
     for (i, code, message) in [
         (2, 21104, "invalid nonce"),
-        (0, 23000, RATE_LIMITED),
-        (1, 23000, RATE_LIMITED),
+        (1, 23000, second_reason.as_str()),
+        (0, 23000, first_reason.as_str()),
     ] {
         state.push_frame(&json!({
             "error": {"code": code, "message": message},
@@ -4599,9 +4609,14 @@ async fn test_rejections_echoing_request_ids_reject_each_pending_order() {
             other => panic!("expected OrderSubmitted or OrderRejected, was {other:?}"),
         }
     }
-    let rate_limited = format!("LIGHTER_23000: {RATE_LIMITED}");
-    assert_eq!(rejected[&orders[0].client_order_id()], rate_limited);
-    assert_eq!(rejected[&orders[1].client_order_id()], rate_limited);
+    assert_eq!(
+        rejected[&orders[0].client_order_id()],
+        format!("LIGHTER_23000: {first_reason}")
+    );
+    assert_eq!(
+        rejected[&orders[1].client_order_id()],
+        format!("LIGHTER_23000: {second_reason}")
+    );
     assert_eq!(
         rejected[&orders[2].client_order_id()],
         "LIGHTER_21104: invalid nonce"

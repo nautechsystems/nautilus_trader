@@ -1321,7 +1321,9 @@ for bursts and other clients sharing the L1 address.
 For bounded Standard testing, 15 transaction requests and 5 REST calls/minute leave room for
 independent account checks.
 
-A `23000` response that echoes a `sendTx` or `sendTxBatch` request ID rejects that request's orders.
+A `23000` response that echoes a `sendTx` or `sendTxBatch` request ID rejects the named request.
+A rejected submission rejects the new order. A rejected amendment or cancellation leaves the working
+order live and able to fill.
 Uncorrelated WebSocket `23000` responses log without rejecting an order or batch because they can concern
 non-transaction traffic. Reconcile pending outcomes; do not resend blindly.
 

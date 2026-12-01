@@ -1154,10 +1154,20 @@ impl FeedHandler {
             );
         }
 
-        // A rejection of our own sendTx echoes its request ID, which carries the signed
-        // transaction hash, so it names the rejected transaction whatever its code
-        if let Some(tx_hash) = request_tx_hash(value)
-            && let Some(error) = value.get("error")
+        let kind = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
+
+        // A rejection that echoes a sendTx request ID names the signed transaction.
+        // Resolve either error shape before applying the subscription and bare-error filters.
+        let named_error = value.get("error").or_else(|| {
+            (kind == CTRL_TYPE_ERROR
+                && value
+                    .get("code")
+                    .and_then(|v| v.as_i64())
+                    .is_some_and(|code| code != 200))
+            .then_some(value)
+        });
+        if let Some(error) = named_error
+            && let Some(tx_hash) = request_tx_hash(value)
         {
             if error.get("code").and_then(|v| v.as_u64())
                 == Some(LIGHTER_ERROR_CODE_INTEGRATOR_NOT_APPROVED)
@@ -1166,7 +1176,7 @@ impl FeedHandler {
             }
             return (
                 true,
-                Some(send_tx_rejected_from_nested_error(
+                Some(send_tx_rejected_from_error_body(
                     error,
                     SendTxRejectionSource::Ack,
                     Some(tx_hash),
@@ -1192,8 +1202,6 @@ impl FeedHandler {
             self.handle_subscribe_failure(value);
             return (true, None);
         }
-
-        let kind = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
 
         match kind {
             CTRL_TYPE_CONNECTED => {
@@ -1296,7 +1304,7 @@ impl FeedHandler {
                         log::warn!("Lighter WebSocket error frame: {value}");
                     }
                     let rejected = is_sendtx_error_code(nested_code).then(|| {
-                        send_tx_rejected_from_nested_error(
+                        send_tx_rejected_from_error_body(
                             error,
                             SendTxRejectionSource::BareError,
                             None,
@@ -2338,9 +2346,8 @@ fn send_tx_rejected_from_value(
     }
 }
 
-// SendTxRejected from a nested `{"error":{"code":N,"message":...}}` frame;
-// these frames carry no `tx_hash`, only the request ID when one was sent.
-fn send_tx_rejected_from_nested_error(
+// SendTxRejected from an error body, using the transaction hash from its request ID when known.
+fn send_tx_rejected_from_error_body(
     error: &serde_json::Value,
     source: SendTxRejectionSource,
     tx_hash: Option<String>,
