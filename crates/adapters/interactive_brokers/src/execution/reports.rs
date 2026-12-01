@@ -1053,6 +1053,7 @@ mod tests {
         }
 
         exchanges.push(IbExchange {
+            request_body: None,
             request: exchanges[1].request,
             responses: exchanges[1].responses.clone(),
         });

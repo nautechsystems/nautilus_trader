@@ -369,11 +369,13 @@ pub fn ib_bar_to_nautilus_bar(
     let close_price = prices.bar_price(price_type, close)?;
 
     // Volume: IB uses -1 for unavailable volume, convert to 0
-    let volume = if ib_bar.volume < 0.0 {
-        Quantity::zero(size_precision)
+    let volume = if ib_bar.volume == -1.0 {
+        0.0
     } else {
-        Quantity::new(ib_bar.volume, size_precision)
+        ib_bar.volume
     };
+    let volume = Quantity::new_checked(volume, size_precision)
+        .map_err(|e| anyhow::anyhow!("invalid bar volume={volume}: {e}"))?;
 
     Ok(Bar::new(
         bar_type,
@@ -428,6 +430,26 @@ pub fn ib_bar_timestamp_to_unix_nanos(dt: &BarTimestamp) -> UnixNanos {
 pub fn ib_timestamp_to_unix_nanos(dt: &OffsetDateTime) -> UnixNanos {
     let timestamp = dt.unix_timestamp_nanos();
     UnixNanos::from(timestamp as u64)
+}
+
+/// Converts a historical row timestamp before it can affect paging or range filtering.
+/// ibapi decodes missing or invalid timestamps as a datetime at the Unix epoch.
+pub(crate) fn historical_timestamp_to_unix_nanos(
+    timestamp: BarTimestamp,
+) -> anyhow::Result<UnixNanos> {
+    let dt = match timestamp {
+        BarTimestamp::Date(date) => date.midnight().assume_utc(),
+        BarTimestamp::DateTime(dt) => {
+            anyhow::ensure!(
+                dt != OffsetDateTime::UNIX_EPOCH,
+                "Missing or invalid IB historical timestamp"
+            );
+            dt
+        }
+    };
+    u64::try_from(dt.unix_timestamp_nanos())
+        .map(UnixNanos::from)
+        .map_err(|_| anyhow::anyhow!("IB historical timestamp {dt} is out of range"))
 }
 
 /// Convert `Timestamp` to OffsetDateTime.
@@ -678,15 +700,17 @@ impl BarRequest {
     }
 
     /// Returns whether this request keeps `bar`: a `between` request keeps the bars IB stamps in
-    /// `[from, to)`, and a duration request every bar.
-    pub(crate) fn keeps(self, bar: &ibapi::market_data::historical::Bar) -> bool {
-        match self {
+    /// `[from, to)`, and a duration request every bar. A missing or invalid timestamp fails the
+    /// row before either request filters it.
+    pub(crate) fn keeps(self, bar: &ibapi::market_data::historical::Bar) -> anyhow::Result<bool> {
+        let stamp = historical_timestamp_to_unix_nanos(bar.date)?;
+        Ok(match self {
             Self::Between(from, to) => {
-                bar.date >= BarTimestamp::from(jiff_to_ib_datetime(&from))
-                    && bar.date < BarTimestamp::from(jiff_to_ib_datetime(&to))
+                let stamp = Timestamp::from(stamp);
+                from <= stamp && stamp < to
             }
             Self::Ending(..) => true,
-        }
+        })
     }
 }
 
@@ -1058,8 +1082,12 @@ mod tests {
             count: 1,
         };
 
-        assert_eq!(request.keeps(&bar), expected);
-        assert!(BarRequest::Ending(None, IBDuration::days(1)).keeps(&bar));
+        assert_eq!(request.keeps(&bar).unwrap(), expected);
+        assert!(
+            BarRequest::Ending(None, IBDuration::days(1))
+                .keeps(&bar)
+                .unwrap()
+        );
     }
 
     #[rstest]

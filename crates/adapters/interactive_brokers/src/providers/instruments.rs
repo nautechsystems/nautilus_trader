@@ -24,7 +24,7 @@ use ibapi::{
     prelude::StreamExt,
     subscriptions::{Drained, SubscriptionItem},
 };
-use jiff::{Span, Timestamp, tz::Offset};
+use jiff::{Timestamp, tz::Offset};
 use nautilus_common::{cache::Cache, config::ConfigResult};
 use nautilus_model::{
     identifiers::{InstrumentId, Venue},
@@ -38,7 +38,7 @@ use crate::{
         contracts::{
             ConfiguredContract, KEY_BUILD_FUTURES_CHAIN, KEY_BUILD_OPTIONS_CHAIN,
             KEY_MAX_EXPIRY_DAYS, KEY_MIN_EXPIRY_DAYS, KEY_OPTIONS_CHAIN_EXCHANGE,
-            KEY_OPTIONS_CHAIN_EXCHANGE_ALT, parse_contract_from_json,
+            KEY_OPTIONS_CHAIN_EXCHANGE_ALT, contract_to_json_value, parse_contract_from_json,
         },
         enums::{IbAction, IbSecurityType},
         spreads::{
@@ -159,6 +159,12 @@ pub(crate) struct ContractSpecLoad {
     pub(crate) instrument_ids: Vec<InstrumentId>,
     /// What failed without failing the whole load.
     pub(crate) failures: Vec<String>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LoadOptions {
+    force_update: bool,
+    allow_partial: bool,
 }
 
 impl InteractiveBrokersInstrumentProvider {
@@ -758,87 +764,68 @@ impl InteractiveBrokersInstrumentProvider {
         client: &ibapi::Client,
         contract: &Contract,
     ) -> anyhow::Result<Option<InstrumentAny>> {
-        log::debug!(
-            "IB get_instrument request sec_type={:?} con_id={} symbol={} local_symbol={} exchange={} expiry={}",
-            contract.security_type,
-            contract.contract_id,
-            contract.symbol.as_str(),
-            contract.local_symbol.as_str(),
-            contract.exchange.as_str(),
-            contract.last_trade_date_or_contract_month.as_str()
-        );
-        // Check if security type is filtered
-        let sec_type_str = contract.security_type.to_string();
-        if self.is_filtered_sec_type(&sec_type_str) {
-            tracing::debug!(
-                "Skipping filtered security type {} for contract",
-                sec_type_str
-            );
-            return Ok(None);
+        let mut load = ContractSpecLoad::default();
+        self.load_contract_into(client, contract, None, LoadOptions::default(), &mut load)
+            .await?;
+        Ok(load.instrument_ids.first().and_then(|id| self.find(id)))
+    }
+
+    async fn load_contract_into(
+        &self,
+        client: &ibapi::Client,
+        contract: &Contract,
+        spec: Option<&serde_json::Value>,
+        options: LoadOptions,
+        load: &mut ContractSpecLoad,
+    ) -> anyhow::Result<()> {
+        if self.is_filtered_sec_type(&contract.security_type.to_string()) {
+            return Ok(());
         }
 
-        let contract_id = contract.contract_id;
-
-        // Check if we already have this instrument by contract ID
-        if let Some(cached_instrument_id) = self.contract_id_to_instrument_id.get(&contract_id) {
-            log::debug!(
-                "IB get_instrument cache hit for contract_id={} -> {}",
-                contract_id,
-                cached_instrument_id.value()
-            );
-
-            if let Some(instrument) = self.find(cached_instrument_id.value()) {
-                return Ok(Some(instrument));
-            }
-        }
-
-        // Special handling for BAG contracts
-        if contract.security_type == SecurityType::Spread && !contract.combo_legs.is_empty() {
-            // Load BAG contract (which auto-loads legs and creates spread instrument)
-            self.fetch_bag_contract(client, contract).await?;
-
-            // Get the spread instrument ID that was created
-            if let Some(spread_instrument_id) = self.contract_id_to_instrument_id.get(&contract_id)
-            {
-                return Ok(self.find(spread_instrument_id.value()));
-            }
-
-            if let Ok(spread_instrument_id) =
-                self.resolve_spread_instrument_id_for_contract(contract)
-            {
-                return Ok(self.find(&spread_instrument_id));
-            }
-        }
-
-        // For non-BAG contracts, fetch contract details and load
-        let details_vec = request_contract_details(client, contract)
-            .await
-            .context("Failed to fetch contract details from IB")?;
-
-        log::debug!(
-            "IB get_instrument received {} contract details for sec_type={:?} symbol={} local_symbol={}",
-            details_vec.len(),
-            contract.security_type,
-            contract.symbol.as_str(),
-            contract.local_symbol.as_str()
-        );
-
-        if details_vec.is_empty() {
-            tracing::warn!("No contract details returned for contract {}", contract_id);
-            return Ok(None);
-        }
-
-        let loaded_ids = self.process_contract_details(details_vec, None, false);
-
-        if contract_id != 0
-            && let Some(instrument) = self.find_by_contract_id(contract_id)
+        if !options.force_update
+            && let Some(instrument) = self.find_by_contract_id(contract.contract_id)
+            && self.cached_contract_matches(instrument.id(), contract, spec)
         {
-            return Ok(Some(instrument));
+            load.instrument_ids.push(instrument.id());
+            return Ok(());
         }
 
-        Ok(loaded_ids
-            .first()
-            .and_then(|instrument_id| self.find(instrument_id)))
+        if contract.security_type == SecurityType::Spread && !contract.combo_legs.is_empty() {
+            self.fetch_bag_contract_into(client, contract, options, load)
+                .await?;
+            return Ok(());
+        }
+
+        let mut rows =
+            contract_rows_for_load(client, contract, options, &mut load.failures).await?;
+        if contract.contract_id != 0 {
+            rows.retain(|row| row.contract.contract_id == contract.contract_id);
+        }
+        self.process_contract_details(rows, None, options.force_update, load);
+        Ok(())
+    }
+
+    fn cached_contract_matches(
+        &self,
+        id: InstrumentId,
+        request: &Contract,
+        spec: Option<&serde_json::Value>,
+    ) -> bool {
+        let Some(fields) = spec.and_then(serde_json::Value::as_object) else {
+            return true;
+        };
+        let request = contract_to_json_value(request);
+        let cached = self
+            .instrument_id_to_ib_contract(&id)
+            .map(|contract| contract_to_json_value(&contract));
+        fields.iter().all(|(key, value)| {
+            key == "conId"
+                || value.is_null()
+                || value.as_str() == Some("")
+                || request.get(key).is_none_or(|selector| {
+                    cached.as_ref().and_then(|contract| contract.get(key)) == Some(selector)
+                })
+        })
     }
 
     pub(crate) async fn load_contract_spec(
@@ -847,7 +834,7 @@ impl InteractiveBrokersInstrumentProvider {
         contract: &Contract,
         spec: Option<&serde_json::Value>,
     ) -> anyhow::Result<Vec<InstrumentId>> {
-        self.load_contract_spec_inner(client, contract, spec, false)
+        self.load_contract_spec_inner(client, contract, spec, LoadOptions::default())
             .await
             .map(|load| load.instrument_ids)
     }
@@ -860,9 +847,18 @@ impl InteractiveBrokersInstrumentProvider {
         client: &ibapi::Client,
         contract: &Contract,
         spec: Option<&serde_json::Value>,
+        force_update: bool,
     ) -> anyhow::Result<ContractSpecLoad> {
-        self.load_contract_spec_inner(client, contract, spec, true)
-            .await
+        self.load_contract_spec_inner(
+            client,
+            contract,
+            spec,
+            LoadOptions {
+                force_update,
+                allow_partial: true,
+            },
+        )
+        .await
     }
 
     async fn load_contract_spec_inner(
@@ -870,15 +866,15 @@ impl InteractiveBrokersInstrumentProvider {
         client: &ibapi::Client,
         contract: &Contract,
         spec: Option<&serde_json::Value>,
-        allow_partial: bool,
+        options: LoadOptions,
     ) -> anyhow::Result<ContractSpecLoad> {
         let mut load = ContractSpecLoad::default();
         let result = self
-            .load_contract_spec_into(client, contract, spec, &mut load, allow_partial)
+            .load_contract_spec_into(client, contract, spec, &mut load, options)
             .await;
 
         if let Err(e) = result {
-            if !allow_partial || load.instrument_ids.is_empty() {
+            if !options.allow_partial || load.instrument_ids.is_empty() {
                 return Err(e);
             }
             load.failures.push(format!("{e:#}"));
@@ -894,7 +890,7 @@ impl InteractiveBrokersInstrumentProvider {
         contract: &Contract,
         spec: Option<&serde_json::Value>,
         load: &mut ContractSpecLoad,
-        allow_partial: bool,
+        options: LoadOptions,
     ) -> anyhow::Result<()> {
         let build_futures_chain = json_opt_bool(spec, KEY_BUILD_FUTURES_CHAIN)
             .or(self.config.build_futures_chain)
@@ -913,19 +909,41 @@ impl InteractiveBrokersInstrumentProvider {
             qualify_continuous_future(
                 client,
                 contract,
-                allow_partial.then_some(&mut load.failures),
+                options.allow_partial.then_some(&mut load.failures),
             )
             .await?
+        } else if build_futures_chain && contract.contract_id > 0 {
+            let mut query = contract.clone();
+            // The input parser defaults an omitted security type to STK. A conId can name any
+            // security, so let TWS identify it before constructing the futures query.
+            if query.security_type == SecurityType::Stock
+                && spec.is_none_or(|value| value.get("secType").is_none())
+            {
+                query.security_type = SecurityType::Other(String::new());
+            }
+            contract_rows_for_load(client, &query, options, &mut load.failures)
+                .await?
+                .into_iter()
+                .find(|row| row.contract.contract_id == contract.contract_id)
+                .with_context(|| {
+                    format!(
+                        "No matching details for futures-chain conId {}",
+                        contract.contract_id
+                    )
+                })?
+                .contract
         } else {
             contract.clone()
         };
+        let continuous = contract.security_type == SecurityType::ContinuousFuture
+            || chain_contract.security_type == SecurityType::ContinuousFuture;
 
         let futures_contract = futures_chain_contract(
             chain_contract.symbol.as_str(),
             chain_contract.exchange.as_str(),
             chain_contract.currency.as_str(),
             chain_contract.trading_class.as_str(),
-            contract.security_type == SecurityType::ContinuousFuture,
+            continuous,
         );
 
         if build_futures_chain {
@@ -935,7 +953,7 @@ impl InteractiveBrokersInstrumentProvider {
                 min_expiry_days,
                 max_expiry_days,
                 load,
-                allow_partial,
+                options,
             )
             .await?;
         }
@@ -950,17 +968,17 @@ impl InteractiveBrokersInstrumentProvider {
                 .or_else(|| (!contract.exchange.is_empty()).then_some(contract.exchange.as_str()));
             let mut underlyings = Vec::new();
 
-            if contract.security_type == SecurityType::ContinuousFuture {
+            if continuous {
                 // The expiry window bounds the options, not their underlying futures: a weekly
                 // ES option expiring this week belongs to a future that expires months later
                 let mut futures = ContractSpecLoad::default();
                 self.fetch_futures_chain_into(
                     client,
                     &futures_contract,
-                    Some(0),
-                    Some(u32::MAX),
+                    None,
+                    None,
                     &mut futures,
-                    allow_partial,
+                    options,
                 )
                 .await?;
                 load.failures.append(&mut futures.failures);
@@ -972,12 +990,15 @@ impl InteractiveBrokersInstrumentProvider {
                         .iter()
                         .filter_map(|id| self.instrument_id_to_ib_contract(id)),
                 );
-            } else if let Some(instrument) = self.get_instrument(client, contract).await? {
-                let instrument_id = instrument.id();
-                load.instrument_ids.push(instrument_id);
-                if let Some(underlying) = self.instrument_id_to_ib_contract(&instrument_id) {
-                    underlyings.push(underlying);
-                }
+            } else {
+                let start = load.instrument_ids.len();
+                self.load_contract_into(client, &chain_contract, spec, options, load)
+                    .await?;
+                underlyings.extend(
+                    load.instrument_ids[start..]
+                        .iter()
+                        .filter_map(|id| self.instrument_id_to_ib_contract(id)),
+                );
             }
 
             if underlyings.is_empty() {
@@ -995,9 +1016,9 @@ impl InteractiveBrokersInstrumentProvider {
                     .fetch_option_chain_into(
                         client,
                         &underlying,
-                        expiry_min.as_deref(),
-                        expiry_max.as_deref(),
+                        (expiry_min.as_deref(), expiry_max.as_deref()),
                         Some(options_exchange),
+                        options.force_update,
                         load,
                     )
                     .await
@@ -1008,7 +1029,7 @@ impl InteractiveBrokersInstrumentProvider {
                         )
                     }) {
                     Ok(count) => count,
-                    Err(e) if allow_partial => {
+                    Err(e) if options.allow_partial => {
                         load.failures.push(format!("{e:#}"));
                         continue;
                     }
@@ -1023,11 +1044,9 @@ impl InteractiveBrokersInstrumentProvider {
             }
         }
 
-        if !build_futures_chain
-            && !build_options_chain
-            && let Some(instrument) = self.get_instrument(client, contract).await?
-        {
-            load.instrument_ids.push(instrument.id());
+        if !build_futures_chain && !build_options_chain {
+            self.load_contract_into(client, contract, spec, options, load)
+                .await?;
         }
 
         Ok(())
@@ -1246,35 +1265,32 @@ impl InteractiveBrokersInstrumentProvider {
         force_instrument_update: bool,
         filters: Option<HashMap<String, String>>,
     ) -> anyhow::Result<bool> {
-        self.fetch_spread_instrument_with_legs(
+        let mut load = ContractSpecLoad::default();
+        self.fetch_spread_into(
             client,
             spread_instrument_id,
-            force_instrument_update,
-            filters,
-            false,
+            LoadOptions {
+                force_update: force_instrument_update,
+                allow_partial: false,
+            },
+            filters.as_ref(),
+            &mut load,
         )
-        .await
+        .await?;
+        Ok(load.instrument_ids.contains(&spread_instrument_id))
     }
 
-    /// Fetches and caches a spread instrument as [`Self::fetch_spread_instrument`] does, and with
-    /// `require_fresh_legs` fails unless TWS supplies the definition of every leg, rather than
-    /// building the spread from a leg's cached definition.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if parsing or loading fails.
-    pub(crate) async fn fetch_spread_instrument_with_legs(
+    async fn fetch_spread_into(
         &self,
         client: &ibapi::Client,
         spread_instrument_id: InstrumentId,
-        force_instrument_update: bool,
-        filters: Option<HashMap<String, String>>,
-        require_fresh_legs: bool,
-    ) -> anyhow::Result<bool> {
-        // Check if already cached (unless forcing update)
-        if !force_instrument_update && self.instruments.contains_key(&spread_instrument_id) {
-            tracing::debug!("Spread instrument {} already cached", spread_instrument_id);
-            return Ok(true);
+        options: LoadOptions,
+        filters: Option<&HashMap<String, String>>,
+        load: &mut ContractSpecLoad,
+    ) -> anyhow::Result<()> {
+        if !options.force_update && self.instruments.contains_key(&spread_instrument_id) {
+            load.instrument_ids.push(spread_instrument_id);
+            return Ok(());
         }
 
         // Parse the spread ID to get individual legs
@@ -1283,7 +1299,7 @@ impl InteractiveBrokersInstrumentProvider {
 
         if leg_tuples.is_empty() {
             tracing::error!("Spread instrument {} has no legs", spread_instrument_id);
-            return Ok(false);
+            return Ok(());
         }
 
         tracing::debug!(
@@ -1303,17 +1319,23 @@ impl InteractiveBrokersInstrumentProvider {
             );
 
             // Load the individual leg instrument
-            let loaded = self
-                .fetch_contract_details_loaded(
-                    client,
-                    *leg_instrument_id,
-                    force_instrument_update,
-                    filters.clone(),
-                )
-                .await
-                .with_context(|| format!("Failed to load leg instrument: {leg_instrument_id}"))?;
+            let mut leg = ContractSpecLoad::default();
+            self.fetch_instrument_details_into(
+                client,
+                *leg_instrument_id,
+                options,
+                filters,
+                &mut leg,
+            )
+            .await
+            .with_context(|| format!("Failed to load leg instrument: {leg_instrument_id}"))?;
 
-            if require_fresh_legs && !loaded.contains(leg_instrument_id) {
+            load.failures.append(&mut leg.failures);
+
+            if options.allow_partial
+                && options.force_update
+                && !leg.instrument_ids.contains(leg_instrument_id)
+            {
                 anyhow::bail!("Forced refresh did not load leg {leg_instrument_id} from TWS");
             }
 
@@ -1363,7 +1385,8 @@ impl InteractiveBrokersInstrumentProvider {
             "Successfully loaded spread instrument {}",
             spread_instrument_id
         );
-        Ok(true)
+        load.instrument_ids.push(spread_instrument_id);
+        Ok(())
     }
 
     /// Load all instruments from provided IDs and contracts.
@@ -1514,7 +1537,7 @@ where
     (rows, completion)
 }
 
-async fn collect_chain_contract_details(
+async fn collect_contract_details(
     client: &ibapi::Client,
     contract: &Contract,
 ) -> (
@@ -1533,13 +1556,34 @@ async fn collect_chain_contract_details(
     (rows, completion)
 }
 
+async fn contract_rows_for_load(
+    client: &ibapi::Client,
+    contract: &Contract,
+    options: LoadOptions,
+    failures: &mut Vec<String>,
+) -> anyhow::Result<Vec<ibapi::contracts::ContractDetails>> {
+    let (rows, completion) = collect_contract_details(client, contract).await;
+    if let Err(e) = completion.with_context(|| {
+        format!(
+            "Failed to fetch IB contract details for conId={} symbol='{}'",
+            contract.contract_id, contract.symbol
+        )
+    }) {
+        if !options.allow_partial || rows.is_empty() {
+            return Err(e);
+        }
+        failures.push(format!("{e:#}"));
+    }
+    Ok(rows)
+}
+
 async fn qualify_continuous_future(
     client: &ibapi::Client,
     contract: &Contract,
     request_failures: Option<&mut Vec<String>>,
 ) -> anyhow::Result<Contract> {
     let details = if let Some(failures) = request_failures {
-        let (rows, completion) = collect_chain_contract_details(client, contract).await;
+        let (rows, completion) = collect_contract_details(client, contract).await;
         let qualification = || {
             format!(
                 "Failed to qualify continuous future conId={} symbol='{}' exchange='{}'",
@@ -1602,7 +1646,6 @@ fn futures_chain_contract(
         exchange: Exchange::from(exchange),
         currency: ibapi::contracts::Currency::from(currency),
         trading_class: trading_class.to_string(),
-        strike: f64::MAX,
         include_expired,
         ..Default::default()
     }
@@ -1681,8 +1724,7 @@ fn expiry_bound_from_days(days: Option<u32>) -> Option<String> {
         Offset::UTC
             .to_datetime(Timestamp::now())
             .date()
-            .checked_add(Span::new().days(i64::from(days)))
-            .expect("expiry bound date in range")
+            .saturating_add(Duration::from_secs(u64::from(days) * 86_400))
             .strftime("%Y%m%d")
             .to_string()
     })
@@ -1701,130 +1743,128 @@ impl InteractiveBrokersInstrumentProvider {
         force_instrument_update: bool,
         filters: Option<HashMap<String, String>>,
     ) -> anyhow::Result<()> {
-        self.fetch_contract_details_loaded(client, instrument_id, force_instrument_update, filters)
-            .await
-            .map(|_| ())
+        let mut load = ContractSpecLoad::default();
+        self.fetch_instrument_details_into(
+            client,
+            instrument_id,
+            LoadOptions {
+                force_update: force_instrument_update,
+                allow_partial: false,
+            },
+            filters.as_ref(),
+            &mut load,
+        )
+        .await
     }
 
-    /// Fetches and caches contract details for `instrument_id` as
-    /// [`Self::fetch_contract_details`] does, and returns the instruments TWS supplied a
-    /// definition for, or `instrument_id` alone when its cached definition is kept.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if fetching fails.
-    pub(crate) async fn fetch_contract_details_loaded(
+    /// Returns the requested definitions and any failures observed during the same lookup.
+    pub(crate) async fn load_instrument_with_failures(
         &self,
         client: &ibapi::Client,
         instrument_id: InstrumentId,
-        force_instrument_update: bool,
+        force_update: bool,
         filters: Option<HashMap<String, String>>,
-    ) -> anyhow::Result<Vec<InstrumentId>> {
-        if !force_instrument_update
+    ) -> anyhow::Result<ContractSpecLoad> {
+        let options = LoadOptions {
+            force_update,
+            allow_partial: true,
+        };
+        let mut load = ContractSpecLoad::default();
+        if is_spread_instrument_id(&instrument_id) {
+            self.fetch_spread_into(client, instrument_id, options, filters.as_ref(), &mut load)
+                .await?;
+        } else {
+            self.fetch_instrument_details_into(
+                client,
+                instrument_id,
+                options,
+                filters.as_ref(),
+                &mut load,
+            )
+            .await?;
+        }
+        Ok(load)
+    }
+
+    async fn fetch_instrument_details_into(
+        &self,
+        client: &ibapi::Client,
+        instrument_id: InstrumentId,
+        options: LoadOptions,
+        filters: Option<&HashMap<String, String>>,
+        load: &mut ContractSpecLoad,
+    ) -> anyhow::Result<()> {
+        if !options.force_update
             && self.instruments.contains_key(&instrument_id)
             && (self.contract_details.contains_key(&instrument_id)
                 || self.contracts.contains_key(&instrument_id))
         {
-            tracing::debug!(
-                "Instrument {} already cached, skipping fetch",
-                instrument_id
-            );
-            return Ok(vec![instrument_id]);
+            load.instrument_ids.push(instrument_id);
+            return Ok(());
         }
 
-        // Convert instrument ID to IB contract
-        let exchange = filters
-            .as_ref()
-            .and_then(|f| f.get("exchange"))
-            .map(|s| s.as_str());
-
-        let exchanges_to_try: Vec<String> = if let Some(exchange) = exchange {
-            vec![exchange.to_string()]
-        } else {
-            possible_exchanges_for_venue(instrument_id.venue.as_str())
-        };
-
-        let mut details_vec = Vec::new();
+        let exchanges = filters.and_then(|f| f.get("exchange")).map_or_else(
+            || possible_exchanges_for_venue(instrument_id.venue.as_str()),
+            |exchange| vec![exchange.clone()],
+        );
         let mut last_error = None;
 
-        for candidate_exchange in exchanges_to_try {
+        for exchange in exchanges {
             let contract = self
                 .symbology
-                .contract(instrument_id, Some(candidate_exchange.as_str()))
-                .with_context(|| format!("Failed to convert instrument_id {instrument_id} to IB contract. Check that the instrument ID format is correct and the venue/symbol are valid."))?;
-
-            match request_contract_details(client, &contract).await {
-                Ok(result) if !result.is_empty() => {
-                    details_vec = result;
-                    break;
+                .contract(instrument_id, Some(&exchange))
+                .with_context(|| {
+                    format!("Failed to convert instrument ID {instrument_id} to IB contract")
+                })?;
+            let (rows, completion) = collect_contract_details(client, &contract).await;
+            if let Err(e) = completion.with_context(|| {
+                format!("Failed to fetch contract details for {instrument_id} on {exchange}")
+            }) {
+                if rows.is_empty() || !options.allow_partial {
+                    last_error = Some(e);
+                    continue;
                 }
-                Ok(_) => {}
-                Err(e) => {
-                    last_error = Some((candidate_exchange.clone(), e));
-                }
+                load.failures.push(format!("{e:#}"));
             }
-        }
 
-        if details_vec.is_empty() {
-            if let Some((candidate_exchange, e)) = last_error {
-                return Err(e).with_context(|| {
-                    format!(
-                        "Failed to fetch contract details for {instrument_id} on {candidate_exchange}"
-                    )
-                });
-            } else {
-                tracing::warn!(
-                    "No contract details returned for {} - instrument may not exist in IB or contract specification is incomplete",
-                    instrument_id
+            if !rows.is_empty() {
+                self.process_contract_details(
+                    rows,
+                    Some(instrument_id.venue),
+                    options.force_update,
+                    load,
                 );
+                return Ok(());
             }
-
-            return Ok(Vec::new());
         }
 
-        let loaded_ids = self.process_contract_details(
-            details_vec,
-            Some(instrument_id.venue),
-            force_instrument_update,
-        );
-
-        if loaded_ids.is_empty() {
-            tracing::warn!("No contract details were processed for {}", instrument_id);
-        } else {
-            tracing::debug!(
-                "Successfully loaded {} instrument(s) for {}",
-                loaded_ids.len(),
-                instrument_id
-            );
+        if let Some(e) = last_error {
+            return Err(e);
         }
-
-        Ok(loaded_ids)
+        Ok(())
     }
 
     fn process_contract_details(
         &self,
-        details_vec: Vec<ibapi::contracts::ContractDetails>,
+        rows: Vec<ibapi::contracts::ContractDetails>,
         venue: Option<Venue>,
-        force_instrument_update: bool,
-    ) -> Vec<InstrumentId> {
-        let mut processed_ids = Vec::new();
-
-        for details in details_vec {
-            match self.process_contract_detail(&details, venue, force_instrument_update) {
-                Ok(Some(instrument_id)) => processed_ids.push(instrument_id),
+        force_update: bool,
+        load: &mut ContractSpecLoad,
+    ) {
+        for details in rows {
+            match self.process_contract_detail(&details, venue, force_update) {
+                Ok(Some(id)) => load.instrument_ids.push(id),
                 Ok(None) => {}
                 Err(e) => {
-                    tracing::warn!(
-                        "Failed to process IB contract details con_id={} sec_type={}: {}",
-                        details.contract.contract_id,
-                        details.contract.security_type,
-                        e
+                    let failure = format!(
+                        "Failed to process IB contract details con_id={} sec_type={}: {e:#}",
+                        details.contract.contract_id, details.contract.security_type,
                     );
+                    tracing::warn!("{failure}");
+                    load.failures.push(failure);
                 }
             }
         }
-
-        processed_ids
     }
 
     fn process_contract_detail(
@@ -1964,6 +2004,47 @@ impl InteractiveBrokersInstrumentProvider {
         }
     }
 
+    /// Refreshes the requested instruments and reports only definitions supplied by TWS.
+    pub(crate) async fn refresh_instruments(
+        &self,
+        client: &ibapi::Client,
+        mut instrument_ids: Vec<InstrumentId>,
+    ) -> ContractSpecLoad {
+        instrument_ids.sort_unstable();
+        instrument_ids.dedup();
+        let mut batch = ContractSpecLoad::default();
+
+        for id in instrument_ids {
+            match self
+                .load_instrument_with_failures(client, id, true, None)
+                .await
+            {
+                Ok(load) => {
+                    if load.instrument_ids.contains(&id) {
+                        batch.instrument_ids.push(id);
+                    } else if load.failures.is_empty() {
+                        batch
+                            .failures
+                            .push(format!("Forced refresh did not load {id} from TWS"));
+                    }
+                    batch.failures.extend(
+                        load.failures
+                            .into_iter()
+                            .map(|reason| format!("{id}: {reason}")),
+                    );
+                }
+                Err(e) => batch
+                    .failures
+                    .push(format!("Failed to refresh {id}: {e:#}")),
+            }
+        }
+
+        if !batch.instrument_ids.is_empty() {
+            self.save_configured_cache().await;
+        }
+        batch
+    }
+
     /// Batch load multiple instrument IDs.
     ///
     /// This method fetches and caches contract details for multiple instrument IDs in parallel.
@@ -2047,12 +2128,8 @@ impl InteractiveBrokersInstrumentProvider {
             filtered_count
         );
 
-        // Save cache if cache_path is configured
-        if !loaded_ids.is_empty()
-            && let Some(ref cache_path) = self.config.cache_path
-            && let Err(e) = self.save_cache(cache_path).await
-        {
-            tracing::warn!("Failed to save instrument cache to {}: {}", cache_path, e);
+        if !loaded_ids.is_empty() {
+            self.save_configured_cache().await;
         }
 
         Ok(loaded_ids)
@@ -2079,12 +2156,17 @@ impl InteractiveBrokersInstrumentProvider {
         expiry_max: Option<&str>,
         option_chain_exchange: Option<&str>,
     ) -> anyhow::Result<usize> {
+        let min_default = expiry_bound_from_days(self.config.min_expiry_days);
+        let max_default = expiry_bound_from_days(self.config.max_expiry_days);
         self.fetch_option_chain_into(
             client,
             underlying,
-            expiry_min,
-            expiry_max,
+            (
+                expiry_min.into_iter().chain(min_default.as_deref()).max(),
+                expiry_max.into_iter().chain(max_default.as_deref()).min(),
+            ),
             option_chain_exchange,
+            false,
             &mut ContractSpecLoad::default(),
         )
         .await
@@ -2094,11 +2176,12 @@ impl InteractiveBrokersInstrumentProvider {
         &self,
         client: &ibapi::Client,
         underlying: &Contract,
-        expiry_min: Option<&str>,
-        expiry_max: Option<&str>,
+        expiry: (Option<&str>, Option<&str>),
         option_chain_exchange: Option<&str>,
+        force_update: bool,
         load: &mut ContractSpecLoad,
     ) -> anyhow::Result<usize> {
+        let (expiry_min, expiry_max) = expiry;
         let exchange = option_chain_exchange.unwrap_or_else(|| underlying.exchange.as_str());
         tracing::debug!(
             "Building option chain for {}.{} (sec_type={:?}, contract_id={}, expiry_min={:?}, expiry_max={:?}, config_min_days={:?}, config_max_days={:?})",
@@ -2132,9 +2215,6 @@ impl InteractiveBrokersInstrumentProvider {
             .context("Failed to request option chain from IB")?;
 
         let mut total_loaded = 0;
-
-        // Get current time for expiry day calculation
-        let now = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
 
         // Collect all expirations from the metadata
         let mut all_expirations = Vec::new();
@@ -2175,26 +2255,7 @@ impl InteractiveBrokersInstrumentProvider {
                     (None, None) => true,
                 };
 
-                // Filter by expiry days from config if specified
-                let days_filter_pass = {
-                    let expiry_ns =
-                        expiry_timestring_to_unix_nanos(expiration.as_str(), None).unwrap_or(now);
-                    let days_until_expiry = (expiry_ns.as_u64().saturating_sub(now.as_u64()))
-                        / (24 * 60 * 60 * 1_000_000_000);
-
-                    let min_days_ok = self
-                        .config
-                        .min_expiry_days
-                        .is_none_or(|min| days_until_expiry >= min as u64);
-                    let max_days_ok = self
-                        .config
-                        .max_expiry_days
-                        .is_none_or(|max| days_until_expiry <= max as u64);
-
-                    min_days_ok && max_days_ok
-                };
-
-                if date_filter_pass && days_filter_pass && !all_expirations.contains(expiration) {
+                if date_filter_pass && !all_expirations.contains(expiration) {
                     all_expirations.push(expiration.clone());
                 }
             }
@@ -2227,7 +2288,7 @@ impl InteractiveBrokersInstrumentProvider {
                     SecurityType::Option
                 },
                 last_trade_date_or_contract_month: expiration.clone(),
-                strike: f64::MAX,
+                strike: 0.0,
                 right: None,
                 multiplier: String::new(),
                 exchange: Exchange::from(exchange),
@@ -2246,7 +2307,7 @@ impl InteractiveBrokersInstrumentProvider {
                 last_trade_date: None,
             };
 
-            let (rows, completion) = collect_chain_contract_details(client, &option_contract).await;
+            let (rows, completion) = collect_contract_details(client, &option_contract).await;
             let mut matched_underlying = false;
 
             for details in rows {
@@ -2256,14 +2317,16 @@ impl InteractiveBrokersInstrumentProvider {
 
                 matched_underlying = true;
                 let contract_id = details.contract.contract_id;
-                if let Some(id) = self.get_instrument_id_by_contract_id(contract_id)
+
+                if !force_update
+                    && let Some(id) = self.get_instrument_id_by_contract_id(contract_id)
                     && self.instruments.contains_key(&id)
                 {
                     load.instrument_ids.push(id);
                     continue;
                 }
 
-                match self.process_contract_detail(&details, None, false) {
+                match self.process_contract_detail(&details, None, force_update) {
                     Ok(Some(id)) => {
                         total_loaded += 1;
                         load.instrument_ids.push(id);
@@ -2303,12 +2366,8 @@ impl InteractiveBrokersInstrumentProvider {
             exchange,
         );
 
-        // Save cache if cache_path is configured
-        if total_loaded > 0
-            && let Some(ref cache_path) = self.config.cache_path
-            && let Err(e) = self.save_cache(cache_path).await
-        {
-            tracing::warn!("Failed to save instrument cache to {}: {}", cache_path, e);
+        if total_loaded > 0 {
+            self.save_configured_cache().await;
         }
 
         Ok(total_loaded)
@@ -2348,10 +2407,10 @@ impl InteractiveBrokersInstrumentProvider {
         self.fetch_futures_chain_into(
             client,
             &contract,
-            min_expiry_days,
-            max_expiry_days,
+            min_expiry_days.or(self.config.min_expiry_days),
+            max_expiry_days.or(self.config.max_expiry_days),
             &mut ContractSpecLoad::default(),
-            false,
+            LoadOptions::default(),
         )
         .await
     }
@@ -2363,21 +2422,26 @@ impl InteractiveBrokersInstrumentProvider {
         min_expiry_days: Option<u32>,
         max_expiry_days: Option<u32>,
         load: &mut ContractSpecLoad,
-        allow_partial: bool,
+        options: LoadOptions,
     ) -> anyhow::Result<usize> {
         let symbol = contract.symbol.as_str();
         let exchange = contract.exchange.as_str();
+        anyhow::ensure!(
+            !symbol.trim().is_empty()
+                || (!contract.trading_class.trim().is_empty() && !exchange.trim().is_empty()),
+            "Cannot request a futures chain without an underlying symbol or a trading class and exchange"
+        );
         tracing::debug!(
             "Building futures chain for {symbol}.{exchange} (currency={}, trading_class={}, include_expired={}, min_days={min_expiry_days:?}, max_days={max_expiry_days:?})",
             contract.currency.as_str(),
             contract.trading_class,
             contract.include_expired,
         );
-        let (details_vec, completion) = collect_chain_contract_details(client, contract).await;
+        let (details_vec, completion) = collect_contract_details(client, contract).await;
         if let Err(e) = completion
             .with_context(|| format!("Failed to fetch futures chain for {symbol}.{exchange}"))
         {
-            if !allow_partial {
+            if !options.allow_partial {
                 return Err(e);
             }
             tracing::warn!("{e:#}");
@@ -2385,7 +2449,7 @@ impl InteractiveBrokersInstrumentProvider {
         }
 
         let mut total_loaded = 0;
-        let now = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
+        let today = Offset::UTC.to_datetime(Timestamp::now()).date();
 
         for details in details_vec {
             let contract_id = details.contract.contract_id;
@@ -2406,29 +2470,27 @@ impl InteractiveBrokersInstrumentProvider {
                     Some(&details),
                 )
             {
-                let days_until_expiry = (expiry_ns.as_u64().saturating_sub(now.as_u64()))
-                    / (24 * 60 * 60 * 1_000_000_000);
-
-                let min_days_ok = min_expiry_days
-                    .or(self.config.min_expiry_days)
-                    .is_none_or(|min| days_until_expiry >= min as u64);
-                let max_days_ok = max_expiry_days
-                    .or(self.config.max_expiry_days)
-                    .is_none_or(|max| days_until_expiry <= max as u64);
+                let expiry = Offset::UTC.to_datetime(expiry_ns.to_datetime_utc()).date();
+                let days_until_expiry = today.duration_until(expiry).as_secs() / 86_400;
+                let min_days_ok =
+                    min_expiry_days.is_none_or(|min| days_until_expiry >= i64::from(min));
+                let max_days_ok =
+                    max_expiry_days.is_none_or(|max| days_until_expiry <= i64::from(max));
 
                 if !min_days_ok || !max_days_ok {
                     continue;
                 }
             }
 
-            if let Some(id) = self.get_instrument_id_by_contract_id(contract_id)
+            if !options.force_update
+                && let Some(id) = self.get_instrument_id_by_contract_id(contract_id)
                 && self.instruments.contains_key(&id)
             {
                 load.instrument_ids.push(id);
                 continue;
             }
 
-            match self.process_contract_detail(&details, None, false) {
+            match self.process_contract_detail(&details, None, options.force_update) {
                 Ok(Some(id)) => {
                     total_loaded += 1;
                     load.instrument_ids.push(id);
@@ -2449,12 +2511,8 @@ impl InteractiveBrokersInstrumentProvider {
             total_loaded
         );
 
-        // Save cache if cache_path is configured
-        if total_loaded > 0
-            && let Some(ref cache_path) = self.config.cache_path
-            && let Err(e) = self.save_cache(cache_path).await
-        {
-            tracing::warn!("Failed to save instrument cache to {}: {}", cache_path, e);
+        if total_loaded > 0 {
+            self.save_configured_cache().await;
         }
 
         Ok(total_loaded)
@@ -2482,6 +2540,18 @@ impl InteractiveBrokersInstrumentProvider {
         &self,
         client: &ibapi::Client,
         bag_contract: &Contract,
+    ) -> anyhow::Result<usize> {
+        let mut load = ContractSpecLoad::default();
+        self.fetch_bag_contract_into(client, bag_contract, LoadOptions::default(), &mut load)
+            .await
+    }
+
+    async fn fetch_bag_contract_into(
+        &self,
+        client: &ibapi::Client,
+        bag_contract: &Contract,
+        options: LoadOptions,
+        load: &mut ContractSpecLoad,
     ) -> anyhow::Result<usize> {
         // Validate BAG contract
         if bag_contract.security_type != SecurityType::Spread || bag_contract.combo_legs.is_empty()
@@ -2527,55 +2597,65 @@ impl InteractiveBrokersInstrumentProvider {
             };
 
             // Fetch contract details for this leg
-            let leg_details_vec = request_contract_details(client, &leg_contract)
-                .await
-                .with_context(|| {
-                    format!(
-                        "Failed to fetch contract details for leg conId {}",
-                        combo_leg.contract_id
-                    )
-                })?;
+            let leg_details_vec =
+                contract_rows_for_load(client, &leg_contract, options, &mut load.failures)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "Failed to fetch contract details for leg conId {}",
+                            combo_leg.contract_id
+                        )
+                    })?;
 
-            if leg_details_vec.is_empty() {
+            let Some(leg_details) = leg_details_vec
+                .iter()
+                .find(|row| row.contract.contract_id == combo_leg.contract_id)
+            else {
+                if options.allow_partial {
+                    anyhow::bail!(
+                        "No contract details returned for leg conId {}",
+                        combo_leg.contract_id
+                    );
+                }
                 tracing::warn!(
                     "No contract details returned for leg conId {}",
                     combo_leg.contract_id
                 );
                 continue;
-            }
+            };
 
-            let leg_details = &leg_details_vec[0];
             let leg_contract_id = leg_details.contract.contract_id;
 
             // Check if leg is already cached
-            let leg_instrument_id =
-                if let Some(cached_id) = self.contract_id_to_instrument_id.get(&leg_contract_id) {
-                    *cached_id.value()
-                } else {
-                    // Load the leg instrument
-                    let leg_venue = self.determine_venue(&leg_details.contract, Some(leg_details));
-                    let leg_instrument_id = self
-                        .symbology
-                        .instrument_id(&leg_details.contract, Some(leg_venue))
-                        .context("Failed to convert leg contract to instrument ID")?;
+            let leg_instrument_id = if !options.force_update
+                && let Some(cached_id) = self.contract_id_to_instrument_id.get(&leg_contract_id)
+            {
+                *cached_id.value()
+            } else {
+                // Load the leg instrument
+                let leg_venue = self.determine_venue(&leg_details.contract, Some(leg_details));
+                let leg_instrument_id = self
+                    .symbology
+                    .instrument_id(&leg_details.contract, Some(leg_venue))
+                    .context("Failed to convert leg contract to instrument ID")?;
 
-                    // Parse and cache the leg instrument
-                    let leg_instrument = self
-                        .parse_contract_detail(leg_details, leg_instrument_id)
-                        .context("Failed to parse leg instrument")?;
+                // Parse and cache the leg instrument
+                let leg_instrument = self
+                    .parse_contract_detail(leg_details, leg_instrument_id)
+                    .context("Failed to parse leg instrument")?;
 
-                    self.instruments.insert(leg_instrument_id, leg_instrument);
-                    self.contract_details
-                        .insert(leg_instrument_id, leg_details.clone());
-                    self.contracts
-                        .insert(leg_instrument_id, leg_details.contract.clone());
-                    self.contract_id_to_instrument_id
-                        .insert(leg_contract_id, leg_instrument_id);
-                    self.price_magnifiers
-                        .insert(leg_instrument_id, leg_details.price_magnifier);
+                self.instruments.insert(leg_instrument_id, leg_instrument);
+                self.contract_details
+                    .insert(leg_instrument_id, leg_details.clone());
+                self.contracts
+                    .insert(leg_instrument_id, leg_details.contract.clone());
+                self.contract_id_to_instrument_id
+                    .insert(leg_contract_id, leg_instrument_id);
+                self.price_magnifiers
+                    .insert(leg_instrument_id, leg_details.price_magnifier);
 
-                    leg_instrument_id
-                };
+                leg_instrument_id
+            };
 
             // Determine ratio (positive for BUY, negative for SELL)
             let ratio = IbAction::from_str(combo_leg.action.as_str())
@@ -2607,11 +2687,14 @@ impl InteractiveBrokersInstrumentProvider {
             .context("Failed to create spread instrument ID from leg tuples")?;
 
         // Fetch BAG contract details (for storing the mapping)
-        let bag_details_vec = request_contract_details(client, bag_contract)
-            .await
-            .context("Failed to fetch BAG contract details from IB")?;
+        let bag_details_vec =
+            contract_rows_for_load(client, bag_contract, options, &mut load.failures)
+                .await
+                .context("Failed to fetch BAG contract details from IB")?;
 
-        if bag_details_vec.is_empty() {
+        let Some(bag_details) = bag_details_vec.iter().find(|row| {
+            bag_contract.contract_id == 0 || row.contract.contract_id == bag_contract.contract_id
+        }) else {
             tracing::warn!("No contract details returned for BAG contract");
 
             if bag_contract.contract_id != 0 && self.instruments.contains_key(&spread_instrument_id)
@@ -2620,10 +2703,12 @@ impl InteractiveBrokersInstrumentProvider {
                     .insert(bag_contract.contract_id, spread_instrument_id);
             }
 
+            if !options.force_update && self.instruments.contains_key(&spread_instrument_id) {
+                load.instrument_ids.push(spread_instrument_id);
+            }
             return Ok(0);
-        }
+        };
 
-        let bag_details = &bag_details_vec[0];
         let bag_contract_id = bag_details.contract.contract_id;
 
         if bag_contract_id != 0 {
@@ -2632,7 +2717,7 @@ impl InteractiveBrokersInstrumentProvider {
         }
 
         // Check if spread is already cached after ensuring the BAG contract ID is mapped.
-        if self.instruments.contains_key(&spread_instrument_id) {
+        if !options.force_update && self.instruments.contains_key(&spread_instrument_id) {
             tracing::debug!("Spread instrument {} already cached", spread_instrument_id);
             self.contract_details
                 .insert(spread_instrument_id, bag_details.clone());
@@ -2640,6 +2725,7 @@ impl InteractiveBrokersInstrumentProvider {
                 .insert(spread_instrument_id, bag_details.contract.clone());
             self.price_magnifiers
                 .insert(spread_instrument_id, bag_details.price_magnifier);
+            load.instrument_ids.push(spread_instrument_id);
             return Ok(0);
         }
 
@@ -2674,14 +2760,18 @@ impl InteractiveBrokersInstrumentProvider {
             leg_tuples.len()
         );
 
-        // Save cache if cache_path is configured
+        self.save_configured_cache().await;
+
+        load.instrument_ids.push(spread_instrument_id);
+        Ok(1)
+    }
+
+    async fn save_configured_cache(&self) {
         if let Some(ref cache_path) = self.config.cache_path
             && let Err(e) = self.save_cache(cache_path).await
         {
-            tracing::warn!("Failed to save instrument cache to {}: {}", cache_path, e);
+            tracing::warn!("Failed to save instrument cache to {cache_path}: {e}");
         }
-
-        Ok(1)
     }
 
     /// Save the current instrument cache to disk.
@@ -3065,6 +3155,147 @@ mod tests {
         serde_json::from_str(include_str!("../../test_data/option_chain_responses.json")).unwrap()
     }
 
+    #[tokio::test]
+    async fn test_refresh_instruments_persists_fresh_definitions_and_reports_missing_ids() {
+        let (provider, _dir) = create_test_provider_with_cache();
+        let wanted = InstrumentId::from("AAPL  270115P00155000.OPRA");
+        let missing = InstrumentId::from("AAPL  270115P00156000.OPRA");
+        provider.insert_test_instrument(create_test_instrument(wanted), 12_345, 1);
+        provider.insert_test_instrument(create_test_instrument(missing), 12_346, 1);
+
+        let mut exchanges = option_chain_exchanges();
+        exchanges.remove(1);
+        let empty_end = exchanges[1].responses[1].clone();
+        for frame in &mut exchanges[1].responses {
+            frame[9] -= 1;
+        }
+        exchanges.push(crate::stubs::IbExchange {
+            request: 209,
+            request_body: None,
+            responses: vec![empty_end],
+        });
+
+        crate::stubs::with_ib_replay(exchanges, async |client| {
+            let load = provider
+                .refresh_instruments(&client, vec![wanted, missing])
+                .await;
+            assert_eq!(load.instrument_ids, [wanted]);
+            assert_eq!(load.failures.len(), 1);
+            assert!(
+                load.failures[0].contains(missing.to_string().as_str()),
+                "{load:?}"
+            );
+            let reloaded =
+                InteractiveBrokersInstrumentProvider::new(provider.config.clone()).unwrap();
+            assert!(
+                reloaded
+                    .load_cache(provider.config.cache_path.as_deref().unwrap())
+                    .await
+                    .unwrap()
+            );
+            assert!(matches!(
+                reloaded.find(&wanted),
+                Some(InstrumentAny::OptionContract(_))
+            ));
+        })
+        .await;
+    }
+
+    #[rstest]
+    #[case::spec(false)]
+    #[case::instrument_id(true)]
+    #[tokio::test]
+    async fn test_contract_request_keeps_definition_before_decode_error(#[case] by_id: bool) {
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
+        let mut exchanges = option_chain_exchanges();
+        exchanges.remove(1);
+
+        // The contract lookup is now the first request after the handshake
+        for frame in &mut exchanges[1].responses {
+            frame[9] -= 1;
+        }
+        exchanges[1].responses[1][4..8].copy_from_slice(&210_i32.to_be_bytes());
+
+        crate::stubs::with_ib_replay(exchanges, async |client| {
+            let contract =
+                parse_contract_from_json(&serde_json::json!({ "conId": 12345 })).unwrap();
+            let id = InstrumentId::from("AAPL  270115P00155000.CBOE");
+            provider.insert_test_instrument(create_test_instrument(id), 12_345, 1);
+            let load = if by_id {
+                let filters = HashMap::from([("exchange".into(), "SMART".into())]);
+                provider
+                    .load_instrument_with_failures(&client, id, true, Some(filters))
+                    .await
+            } else {
+                provider
+                    .load_contract_spec_with_failures(&client, &contract, None, true)
+                    .await
+            }
+            .expect("retain the decoded definition");
+            assert_eq!(load.instrument_ids, [id]);
+            assert!(!load.failures.is_empty());
+            assert!(matches!(
+                provider.find(&id),
+                Some(InstrumentAny::OptionContract(_))
+            ));
+        })
+        .await;
+    }
+
+    #[rstest]
+    #[case::minimum(Some(100), None)]
+    #[case::maximum(None, Some(0))]
+    #[tokio::test]
+    async fn test_contract_request_overrides_default_option_expiry_days(
+        #[case] min_expiry_days: Option<u32>,
+        #[case] max_expiry_days: Option<u32>,
+    ) {
+        let config = InteractiveBrokersInstrumentProviderConfig {
+            min_expiry_days,
+            max_expiry_days,
+            ..Default::default()
+        };
+        let provider = InteractiveBrokersInstrumentProvider::new(config).unwrap();
+        let underlying = cached_option_underlying(&provider);
+        let mut exchanges = option_chain_exchanges();
+        let expiry = expiry_bound_from_days(Some(7)).unwrap();
+
+        // Move both the advertised expiry and its contract row to next week
+        for exchange in &mut exchanges[1..] {
+            let frame = &mut exchange.responses[0];
+            let offset = frame
+                .windows(8)
+                .position(|bytes| bytes == b"20270115")
+                .unwrap();
+            frame[offset..offset + 8].copy_from_slice(expiry.as_bytes());
+        }
+        let row = &mut exchanges[2].responses[0];
+        let offset = row
+            .windows(7)
+            .position(|bytes| bytes == b"270115P")
+            .unwrap();
+        row[offset..offset + 6].copy_from_slice(&expiry.as_bytes()[2..]);
+
+        crate::stubs::with_ib_replay(exchanges, async |client| {
+            let spec = serde_json::json!({
+                "build_options_chain": true, "min_expiry_days": 0, "max_expiry_days": u32::MAX
+            });
+            let load = provider
+                .load_contract_spec_with_failures(&client, &underlying, Some(&spec), false)
+                .await
+                .unwrap();
+            let id = provider
+                .get_instrument_id_by_contract_id(12_345)
+                .expect("option expiring next week");
+            assert!(load.instrument_ids.contains(&id), "{load:?}");
+            assert!(load.failures.is_empty(), "{load:?}");
+        })
+        .await;
+    }
+
     #[rstest]
     #[case::clean_cached_expiry(true, false, true, true)]
     #[case::contract_id_only(false, true, true, true)]
@@ -3077,7 +3308,10 @@ mod tests {
         #[case] has_row: bool,
         #[case] clean_end: bool,
     ) {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let mut underlying = cached_option_underlying(&provider);
         let mut option = opra_option_contract_details(Contract::default());
 
@@ -3101,6 +3335,7 @@ mod tests {
         }
 
         let mut exchanges = option_chain_exchanges();
+        crate::stubs::check_ib_request_bodies(&mut exchanges, "aapl_options");
         let responses = &mut exchanges[2].responses;
 
         if !clean_end {
@@ -3115,7 +3350,7 @@ mod tests {
         let load = crate::stubs::with_ib_replay(exchanges, async |client| {
             let spec = serde_json::json!({ "build_options_chain": true });
             provider
-                .load_contract_spec_with_failures(&client, &underlying, Some(&spec))
+                .load_contract_spec_with_failures(&client, &underlying, Some(&spec), false)
                 .await
                 .unwrap()
         })
@@ -3166,12 +3401,138 @@ mod tests {
     }
 
     #[rstest]
+    #[case::typed(Some("FUT"), "dated_future_by_id")]
+    #[case::untyped(None, "future_by_id")]
+    #[tokio::test]
+    async fn test_futures_chain_qualifies_contract_id_before_expanding(
+        #[case] sec_type: Option<&str>,
+        #[case] scenario: &str,
+    ) {
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
+        let mut exchanges: Vec<crate::stubs::IbExchange> = serde_json::from_str(include_str!(
+            "../../test_data/futures_option_chain_responses.json"
+        ))
+        .unwrap();
+        exchanges.truncate(3);
+        exchanges[1].responses = exchanges[2].responses.clone();
+        for row in &mut exchanges[1].responses {
+            row[9] -= 1;
+        }
+        crate::stubs::check_ib_request_bodies(&mut exchanges, scenario);
+        let mut spec = serde_json::json!({"conId": 501, "build_futures_chain": true});
+        if let Some(value) = sec_type {
+            spec["secType"] = value.into();
+        }
+        crate::stubs::with_ib_replay(exchanges, async |client| {
+            let contract = crate::common::contracts::parse_requested_contract(&spec).unwrap();
+            let load = provider
+                .load_contract_spec_with_failures(&client, &contract, Some(&spec), false)
+                .await
+                .unwrap();
+            assert!(load.failures.is_empty(), "{load:?}");
+            assert_eq!(load.instrument_ids.len(), 1);
+            assert_eq!(
+                provider.get_instrument_id_by_contract_id(501),
+                Some(load.instrument_ids[0])
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_contract_request_checks_explicit_option_selectors_before_using_cached_stock() {
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
+        cached_option_underlying(&provider);
+        let mut exchanges = option_chain_exchanges();
+        exchanges.remove(1);
+        exchanges[1].responses.remove(0);
+        exchanges[1].responses[0][9] -= 1;
+        crate::stubs::check_ib_request_bodies(&mut exchanges, "cached_stock_requested_as_option");
+        crate::stubs::with_ib_replay(exchanges, async |client| {
+            let spec = serde_json::json!({"conId": 265_598, "secType": "OPT", "right": "P"});
+            let contract = crate::common::contracts::parse_requested_contract(&spec).unwrap();
+            let load = provider
+                .load_contract_spec_with_failures(&client, &contract, Some(&spec), false)
+                .await
+                .unwrap();
+            assert!(load.instrument_ids.is_empty(), "{load:?}");
+        })
+        .await;
+    }
+
+    #[rstest]
+    #[case::expired(-1, 0, 0, false)]
+    #[case::today(0, 0, 0, true)]
+    #[case::tomorrow(1, 1, 1, true)]
+    #[case::after_max(2, 0, 1, false)]
+    #[tokio::test]
+    async fn test_futures_chain_applies_calendar_expiry_dates(
+        #[case] days: i64,
+        #[case] min: u32,
+        #[case] max: u32,
+        #[case] expected: bool,
+    ) {
+        let mut exchanges: Vec<crate::stubs::IbExchange> = serde_json::from_str(include_str!(
+            "../../test_data/futures_option_chain_responses.json"
+        ))
+        .unwrap();
+        exchanges.truncate(3);
+        exchanges.remove(1);
+        let expiry = Offset::UTC
+            .to_datetime(Timestamp::now())
+            .date()
+            .checked_add(jiff::Span::new().days(days))
+            .unwrap()
+            .strftime("%Y%m%d")
+            .to_string();
+        let row = &mut exchanges[1].responses[0];
+        let index = row
+            .windows(8)
+            .position(|bytes| bytes == b"20270319")
+            .unwrap();
+        row[index..index + 8].copy_from_slice(expiry.as_bytes());
+        for row in &mut exchanges[1].responses {
+            row[9] -= 1;
+        }
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
+        crate::stubs::with_ib_replay(exchanges, async |client| {
+            let count = provider
+                .fetch_futures_chain(
+                    &client,
+                    "ES",
+                    "CME",
+                    "USD",
+                    Some("ES"),
+                    true,
+                    Some(min),
+                    Some(max),
+                )
+                .await
+                .unwrap();
+            assert_eq!(count, usize::from(expected));
+        })
+        .await;
+    }
+
+    #[rstest]
     #[case::complete(None)]
     #[case::partial_underlying_scan(Some(3))]
     #[case::partial_qualification(Some(1))]
     #[tokio::test]
     async fn test_option_chain_uses_only_observed_futures(#[case] partial_request: Option<usize>) {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let stale = ibapi::contracts::ContractDetails {
             contract: Contract {
                 contract_id: 503,
@@ -3195,6 +3556,8 @@ mod tests {
         ))
         .unwrap();
 
+        crate::stubs::check_ib_request_bodies(&mut exchanges, "es_futures_options");
+
         if let Some(index) = partial_request {
             // An undecodable ContractData follows the usable row on the selected request
             exchanges[index].responses[1][4..8].copy_from_slice(&210_i32.to_be_bytes());
@@ -3204,7 +3567,7 @@ mod tests {
                 "conId": 500, "secType": "CONTFUT", "build_futures_chain": true, "build_options_chain": true
             });
             let contract = parse_contract_from_json(&spec).unwrap();
-            let load = provider.load_contract_spec_with_failures(&client, &contract, Some(&spec)).await.unwrap();
+            let load = provider.load_contract_spec_with_failures(&client, &contract, Some(&spec), false).await.unwrap();
 
             let future = provider.get_instrument_id_by_contract_id(501).unwrap();
             assert!(load.instrument_ids.contains(&future), "{load:?}");
@@ -3222,7 +3585,10 @@ mod tests {
         #[case] requested_id: i32,
         #[case] has_qualification_row: bool,
     ) {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let mut exchanges: Vec<crate::stubs::IbExchange> = serde_json::from_str(include_str!(
             "../../test_data/futures_option_chain_responses.json"
         ))
@@ -3237,7 +3603,7 @@ mod tests {
                 "conId": requested_id, "secType": "CONTFUT", "symbol": "ES", "exchange": "CME", "build_options_chain": true
             });
             let contract = parse_contract_from_json(&spec).unwrap();
-            let result = provider.load_contract_spec_with_failures(&client, &contract, Some(&spec)).await;
+            let result = provider.load_contract_spec_with_failures(&client, &contract, Some(&spec), false).await;
             let error = result.unwrap_err();
             assert!(error.to_string().contains(&requested_id.to_string()), "{error:#}");
             assert_eq!(provider.count(), 0);
@@ -3264,7 +3630,7 @@ mod tests {
             assert!(!*provider.startup_initialized.lock().await);
 
             let load = provider
-                .load_contract_spec_with_failures(&client, &underlying, None)
+                .load_contract_spec_with_failures(&client, &underlying, None, false)
                 .await
                 .unwrap();
             assert_eq!(load.instrument_ids, [InstrumentId::from("AAPL.XNAS")]);
@@ -3275,7 +3641,10 @@ mod tests {
 
     #[rstest]
     fn test_process_contract_detail_fails_a_contract_that_does_not_parse() {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let mut details = opra_option_contract_details(Contract::default());
         details.contract.last_trade_date_or_contract_month = "not a date".to_string();
 

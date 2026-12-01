@@ -284,6 +284,15 @@ pub fn parse_contract_from_json(json: &Value) -> anyhow::Result<Contract> {
 /// Returns an error if a known field has the wrong JSON type, a numeric field is out of range, or
 /// an enum value is unknown.
 pub fn parse_configured_contract_from_json(json: &Value) -> anyhow::Result<ConfiguredContract> {
+    parse_contract_spec(json, true)
+}
+
+// Requests also support symbol-based stock lookups with an omitted security type.
+pub(crate) fn parse_requested_contract(json: &Value) -> anyhow::Result<Contract> {
+    Ok(parse_contract_spec(json, false)?.contract)
+}
+
+fn parse_contract_spec(json: &Value, configured: bool) -> anyhow::Result<ConfiguredContract> {
     let obj = json
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("Expected JSON object for configured contract"))?;
@@ -323,11 +332,16 @@ pub fn parse_configured_contract_from_json(json: &Value) -> anyhow::Result<Confi
 
     let contract = parse_contract_from_json(json)?;
 
-    match obj.get("secType").and_then(Value::as_str) {
+    match configured_string(obj, "secType")?.as_deref() {
         Some(security_type) => {
             IbSecurityType::from_str(security_type)?;
         }
         None if contract.contract_id > 0 => {} // IB resolves the contract by conId
+        None if !configured
+            && (!contract.symbol.as_str().trim().is_empty()
+                || !contract.local_symbol.trim().is_empty()
+                || !contract.security_id.trim().is_empty()
+                || !contract.issuer_id.trim().is_empty()) => {}
         None => anyhow::bail!(
             "Configured contract requires 'secType' as a known IB security type string, or a positive 'conId'"
         ),
@@ -339,7 +353,7 @@ pub fn parse_configured_contract_from_json(json: &Value) -> anyhow::Result<Confi
         let right = value
             .as_str()
             .context("Configured contract field 'right' must be a string")?;
-        IbOptionRight::from_str(right)?;
+        IbOptionRight::from_str(right).context("Invalid IB contract field 'right'")?;
     }
 
     if let Some(value) = obj.get("secIdType")

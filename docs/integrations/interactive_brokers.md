@@ -436,9 +436,9 @@ instrument's size precision cannot hold. If ibapi reports that its subscription 
 trade ticks it received before the notice.
 
 The data client expects `HistoricalDataEnd` on every bar page. For a bounded request, the reported start and end
-must cover the whole page. A missing marker, a short page or an IB error (including error 162 when IB has no
-data for the window) stops paging. `DataRequestFailed` carries the bars already received, including any from the
-incomplete page.
+must cover the whole page. If the marker is missing or its bounds fall short, paging stops and `DataRequestFailed`
+includes usable bars from the current and earlier pages. If a fetch fails, including with IB error 162 when the
+window has no data, ibapi discards the current page. Only bars from earlier pages are available.
 
 Only a complete window is written back to a catalog when the request sets `params={"update_catalog": True}`. The data
 engine rejects a request that sets both `update_catalog` and `limit`. See
@@ -446,16 +446,22 @@ engine rejects a request that sets both `update_catalog` and `limit`. See
 
 Use `params={"force_instrument_update": True}` to route an instrument refresh past the catalog and to IB.
 The adapter also accepts a string flag on requests it receives. A forced `request_instrument` completes only
-when TWS supplies the requested definition. The adapter rebuilds generic spreads from freshly loaded legs and
-returns them without catalog write-back. If the fetch fails or the definition is missing, the request fails without an instrument.
-A forced `request_instruments` response skips catalog write-back because it can include cached definitions.
+when TWS supplies the requested definition. If the lookup fails after receiving it, `DataRequestFailed`
+includes that definition. The adapter rebuilds generic spreads from freshly loaded legs and returns
+them without catalog write-back.
+
+A forced `request_instruments` refresh returns the definitions received for the requested contracts.
+Without an explicit contract list, it refreshes the instruments already known to the live provider for
+the requested venue. A forced batch skips catalog write-back. For a request with `start` or `end`,
+the adapter keeps current IB definitions available to the caller. It only permits catalog write-back
+if every returned definition's `ts_init` falls within the requested bounds, inclusive.
+A bounded lookup uses a temporary provider and leaves the live provider's disk cache untouched.
 
 An invalid `ib_contracts` value or a contract specification that fails to parse, fails to load, or produces no
 instruments fails the request. A `conId` must be a JSON integer in the range 0 to 2147483647. Zero means
 unspecified and requires another contract selector (for example, a symbol). If a spec fails, the response
 includes instruments loaded from the other specs and any rows already loaded from the failed spec.
 When the request specifies a venue, only instruments with that Nautilus venue appear in the response.
-The catalog only accepts completed responses.
 
 ## Execution capabilities
 

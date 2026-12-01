@@ -34,3 +34,16 @@ a duration across a gap. Each page ends with its own `HistoricalDataEnd`.
 expiring on January 15, 2027. `futures_option_chain_responses.json` qualifies a continuous ES future, returns the
 dated ESH27 contract for the two futures queries, and returns its January futures option. The regression tests
 vary the response sequence to cover missing contracts and interrupted downloads.
+
+`chain_and_bar_requests.json` contains the expected outbound protobuf bodies, excluding the message
+ID and length prefix. The replay server checks each body before returning the corresponding response.
+The two AAPL bar pages request 1,200 seconds of one-second trades ending at 12:40 and 12:20 UTC.
+The AAPL option lookup requests stock chain metadata without a futures exchange, then all strikes
+and both rights for the January 15, 2027 expiry on SMART. The ES lookup qualifies continuous conId
+500, scans for dated futures on CME twice, and requests option metadata on CME for dated conId 501.
+Its final lookup requests all strikes and both rights for the same expiry on CME. These expected
+request bodies were encoded from those selectors using the published protobuf field definitions.
+
+The dated ES cases qualify conId 501 with and without a security type before requesting the
+ES futures for CME, USD and trading class ES. The cached AAPL case requests conId 265598 as an
+option with put right, even when the provider already holds a stock with that ID.

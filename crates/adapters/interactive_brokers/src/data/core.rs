@@ -68,7 +68,8 @@ use super::{
     convert::{
         BarRequest, BarRequestRange, IbPriceConverter, TickPageOutcome, bar_request_range,
         bar_type_to_ib_bar_size, extend_historical_tick_batch, historical_tick_request_end,
-        ib_bar_to_nautilus_bar, ib_serves_historical_price_type, jiff_to_ib_datetime,
+        historical_timestamp_to_unix_nanos, ib_bar_to_nautilus_bar,
+        ib_serves_historical_price_type, jiff_to_ib_datetime,
         price_type_to_ib_realtime_what_to_show_for_security,
         price_type_to_ib_what_to_show_for_security, retain_historical_ticks_in_range,
         should_continue_historical_tick_pagination,
@@ -85,7 +86,7 @@ use super::{
 use crate::{
     common::{
         consts::IB_VENUE,
-        contracts::parse_contract_from_json,
+        contracts::parse_requested_contract,
         shared_client::SharedClientHandle,
         spreads::{is_spread_instrument_id, parse_spread_instrument_id_to_legs},
         symbology::is_crypto_contract,
@@ -1403,18 +1404,6 @@ impl DataClient for InteractiveBrokersDataClient {
 
         tracing::debug!("Requesting instrument: {instrument_id}");
 
-        if cmd.start.is_some() {
-            tracing::warn!(
-                "Requesting instrument {instrument_id} with specified `start` which has no effect"
-            );
-        }
-
-        if cmd.end.is_some() {
-            tracing::warn!(
-                "Requesting instrument {instrument_id} with specified `end` which has no effect"
-            );
-        }
-
         let force_update = force_instrument_update_param(cmd.params.as_ref());
 
         // Get instrument from provider (or load if not found or force_update)
@@ -1467,12 +1456,23 @@ impl DataClient for InteractiveBrokersDataClient {
                     }
                 };
 
-                let event = match (
-                    instrument_provider.find(&instrument_id),
-                    instrument_coverage(instrument_id, force_update, &loaded),
-                ) {
-                    (_, HistoryCoverage::Failed(reason)) => request_failure(request_id, reason),
+                let coverage = HistoryCoverage::unless_failed(
+                    &loaded.failures,
+                    instrument_coverage(instrument_id, force_update, &loaded.instrument_ids),
+                );
+                let event = match (instrument_provider.find(&instrument_id), coverage) {
+                    (_, HistoryCoverage::Failed(reason))
+                        if !loaded.instrument_ids.contains(&instrument_id) =>
+                    {
+                        request_failure(request_id, reason)
+                    }
                     (Some(instrument), coverage) => {
+                        let coverage = instrument_window_coverage(
+                            coverage,
+                            std::slice::from_ref(&instrument),
+                            cmd.start,
+                            cmd.end,
+                        );
                         let response = DataResponse::Instrument(Box::new(InstrumentResponse::new(
                             request_id,
                             client_id,
@@ -1508,6 +1508,12 @@ impl DataClient for InteractiveBrokersDataClient {
         let start_nanos = cmd.start.map(datetime_to_unix_nanos);
         let end_nanos = cmd.end.map(datetime_to_unix_nanos);
 
+        let coverage = instrument_window_coverage(
+            HistoryCoverage::Complete,
+            std::slice::from_ref(&instrument),
+            cmd.start,
+            cmd.end,
+        );
         let response = DataResponse::Instrument(Box::new(InstrumentResponse::new(
             cmd.request_id,
             cmd.client_id.unwrap_or(self.client_id),
@@ -1518,7 +1524,7 @@ impl DataClient for InteractiveBrokersDataClient {
             self.clock.get_time_ns(),
             cmd.params,
         )));
-        let event = history_event(cmd.request_id, response, HistoryCoverage::Complete);
+        let event = history_event(cmd.request_id, response, coverage);
 
         if let Err(e) = self.data_sender.send(event) {
             tracing::error!("Failed to send instrument response: {e}");
@@ -1541,9 +1547,12 @@ impl DataClient for InteractiveBrokersDataClient {
         let mut contract_specs_to_load: Vec<serde_json::Value> = Vec::new();
         let mut failures = Vec::new();
 
-        if let Some(params) = &cmd.params
-            && let Some(ib_contracts_value) = params.get("ib_contracts")
-        {
+        let ib_contracts = cmd
+            .params
+            .as_ref()
+            .and_then(|params| params.get("ib_contracts"));
+        let refresh_all = force_update && ib_contracts.is_none();
+        if let Some(ib_contracts_value) = ib_contracts {
             match ib_contracts_value {
                 serde_json::Value::Array(contract_specs) => {
                     tracing::debug!(
@@ -1605,96 +1614,80 @@ impl DataClient for InteractiveBrokersDataClient {
         let end_nanos = cmd.end.map(datetime_to_unix_nanos);
 
         // Handle batch loading if contracts are provided or force_update is requested
-        if !contract_specs_to_load.is_empty() || force_update {
+        if !contract_specs_to_load.is_empty() || refresh_all {
             let live_provider = instrument_provider;
             let instrument_provider =
                 self.instrument_request_provider(cmd.start.is_some() || cmd.end.is_some())?;
-            let contract_specs_to_load_clone = contract_specs_to_load;
-            let return_loaded_only = !contract_specs_to_load_clone.is_empty();
 
             self.spawn_command(async move {
                 let mut failures = failures;
                 let mut loaded_instrument_ids = Vec::new();
                 let matches_venue = |id: &InstrumentId| cmd.venue.is_none_or(|venue| id.venue == venue);
 
-                // Load instruments from contracts if provided
-                if !contract_specs_to_load_clone.is_empty() {
-                    for contract_spec in contract_specs_to_load_clone {
-                        let contract =
-                            match parse_contract_from_json(&contract_spec)
-                            {
-                                Ok(contract) => contract,
-                                Err(e) => {
-                                    tracing::warn!(
-                                        "Failed to parse IB contract spec {:?}: {}",
-                                        contract_spec,
-                                        e
-                                    );
-                                    failures.push(format!(
-                                        "Failed to parse IB contract spec {contract_spec}: {e}"
-                                    ));
-                                    continue;
-                                }
-                            };
+                for contract_spec in contract_specs_to_load {
+                    let contract =
+                        match parse_requested_contract(&contract_spec)
+                        {
+                            Ok(contract) => contract,
+                            Err(e) => {
+                                tracing::warn!(
+                                    "Failed to parse IB contract spec {:?}: {}",
+                                    contract_spec,
+                                    e
+                                );
+                                failures.push(format!(
+                                    "Failed to parse IB contract spec {contract_spec}: {e}"
+                                ));
+                                continue;
+                            }
+                        };
 
-                        log::debug!(
-                            "Loading instrument from IB contract spec (sec_type={:?}, symbol={}, local_symbol={}, exchange={}, expiry={})",
-                            contract.security_type,
-                            contract.symbol.as_str(),
-                            contract.local_symbol.as_str(),
-                            contract.exchange.as_str(),
-                            contract.last_trade_date_or_contract_month.as_str()
+                    log::debug!(
+                        "Loading instrument from IB contract spec (sec_type={:?}, symbol={}, local_symbol={}, exchange={}, expiry={})",
+                        contract.security_type,
+                        contract.symbol.as_str(),
+                        contract.local_symbol.as_str(),
+                        contract.exchange.as_str(),
+                        contract.last_trade_date_or_contract_month.as_str()
+                    );
+
+                    let result = instrument_provider
+                        .load_contract_spec_with_failures(
+                            &client_clone,
+                            &contract,
+                            Some(&contract_spec),
+                            force_update,
+                        )
+                        .await;
+
+                    if let Err(e) = &result {
+                        tracing::warn!(
+                            "Failed to load IB contract spec {:?}: {}",
+                            contract_spec,
+                            e
                         );
+                    }
+                    failures.extend(contract_spec_failures(&contract_spec, &result));
 
-                        let result = instrument_provider
-                            .load_contract_spec_with_failures(
-                                &client_clone,
-                                &contract,
-                                Some(&contract_spec),
-                            )
-                            .await;
-
-                        if let Err(e) = &result {
-                            tracing::warn!(
-                                "Failed to load IB contract spec {:?}: {}",
-                                contract_spec,
-                                e
-                            );
-                        }
-                        failures.extend(contract_spec_failures(&contract_spec, &result));
-
-                        if let Ok(load) = result {
-                            loaded_instrument_ids.extend(load.instrument_ids);
-                        }
+                    if let Ok(load) = result {
+                        loaded_instrument_ids.extend(load.instrument_ids);
                     }
                 }
 
-                // If force_update, also reload all existing instruments
-                if force_update && !return_loaded_only {
-                    let all_instrument_ids: Vec<InstrumentId> = live_provider
-                        .get_all()
-                        .into_iter()
-                        .map(|inst| inst.id())
-                        .filter(matches_venue)
-                        .collect();
-
-                    if !all_instrument_ids.is_empty()
-                        && let Ok(mut reloaded_ids) = instrument_provider
-                            .batch_load(&client_clone, all_instrument_ids, None)
-                            .await
-                    {
-                        loaded_instrument_ids.append(&mut reloaded_ids);
-                    }
+                if refresh_all {
+                    let ids = live_provider.get_all().iter().map(Instrument::id)
+                        .filter(matches_venue).collect();
+                    let mut refreshed = instrument_provider.refresh_instruments(&client_clone, ids).await;
+                    loaded_instrument_ids.append(&mut refreshed.instrument_ids);
+                    failures.append(&mut refreshed.failures);
                 }
 
-                let instruments = if return_loaded_only {
-                    loaded_instrument_ids.retain(matches_venue);
-                    instrument_provider.find_all(&loaded_instrument_ids)
-                } else {
-                    Vec::new()
-                };
-
+                loaded_instrument_ids.retain(matches_venue);
+                let instruments = instrument_provider.find_all(&loaded_instrument_ids);
                 let instruments_count = instruments.len();
+                let coverage = instrument_window_coverage(
+                    instruments_coverage(force_update, &failures), &instruments, cmd.start, cmd.end,
+                );
 
                 let response = DataResponse::Instruments(InstrumentsResponse::new(
                     request_id,
@@ -1706,7 +1699,6 @@ impl DataClient for InteractiveBrokersDataClient {
                     clock.get_time_ns(),
                     params,
                 ));
-                let coverage = instruments_coverage(force_update, &failures);
 
                 if let Err(e) = data_sender.send(history_event(request_id, response, coverage)) {
                     tracing::error!("Failed to send instruments response: {e}");
@@ -1729,7 +1721,7 @@ impl DataClient for InteractiveBrokersDataClient {
                 self.clock.get_time_ns(),
                 cmd.params,
             ));
-            let coverage = HistoryCoverage::unless_failed(&failures, HistoryCoverage::Complete);
+            let coverage = instruments_coverage(force_update, &failures);
 
             if let Err(e) = self
                 .data_sender
@@ -1835,40 +1827,43 @@ impl DataClient for InteractiveBrokersDataClient {
                     Ok(subscription) => {
                         let mut batch_quotes = Vec::new();
 
-                        let completion = read_historical_tick_page(subscription, |tick_result| {
-                            let tick = match tick_result {
-                                Ok(tick) => tick,
-                                Err(e) => {
-                                    tracing::warn!("Historical quote ticks stream error: {e:?}");
-                                    failures.push(format!(
-                                        "Historical quote ticks stream error: {e:?}"
-                                    ));
-                                    return;
-                                }
-                            };
+                        let completion = read_historical_tick_page(
+                            subscription,
+                            |tick| tick.timestamp,
+                            |tick_result| {
+                                let (tick, ts_event) = match tick_result {
+                                    Ok(tick) => tick,
+                                    Err(e) => {
+                                        let reason = format!(
+                                            "Failed to read historical quote tick for {instrument_id}: {e}"
+                                        );
+                                        tracing::warn!("{reason}");
+                                        failures.push(reason);
+                                        return;
+                                    }
+                                };
 
-                            let ts_event =
-                                super::convert::ib_timestamp_to_unix_nanos(&tick.timestamp);
-                            let ts_init = ts_event;
+                                let ts_init = ts_event;
 
-                            match super::parse::parse_quote_tick(
-                                instrument_id,
-                                Some(tick.price_bid),
-                                Some(tick.price_ask),
-                                tick.size_bid,
-                                tick.size_ask,
-                                prices,
-                                size_precision,
-                                ts_event,
-                                ts_init,
-                            ) {
-                                Ok(quote_tick) => batch_quotes.push(quote_tick),
-                                Err(e) => {
-                                    tracing::warn!("Failed to parse quote tick: {:?}", e);
-                                    failures.extend(tick_parse_failure("quote", instrument_id, &e));
+                                match super::parse::parse_quote_tick(
+                                    instrument_id,
+                                    Some(tick.price_bid),
+                                    Some(tick.price_ask),
+                                    tick.size_bid,
+                                    tick.size_ask,
+                                    prices,
+                                    size_precision,
+                                    ts_event,
+                                    ts_init,
+                                ) {
+                                    Ok(quote_tick) => batch_quotes.push(quote_tick),
+                                    Err(e) => {
+                                        tracing::warn!("Failed to parse quote tick: {:?}", e);
+                                        failures.extend(tick_parse_failure("quote", instrument_id, &e));
+                                    }
                                 }
-                            }
-                        })
+                            },
+                        )
                         .await;
 
                         let page = extend_historical_tick_batch(
@@ -2054,59 +2049,62 @@ impl DataClient for InteractiveBrokersDataClient {
                     Ok(subscription) => {
                         let mut batch_trades = Vec::new();
 
-                        let completion = read_historical_tick_page(subscription, |tick_result| {
-                            let tick = match tick_result {
-                                Ok(tick) => tick,
-                                Err(e) => {
-                                    tracing::warn!("Historical trade ticks stream error: {e:?}");
-                                    failures.push(format!(
-                                        "Historical trade ticks stream error: {e:?}"
-                                    ));
+                        let completion = read_historical_tick_page(
+                            subscription,
+                            |tick| tick.timestamp,
+                            |tick_result| {
+                                let (tick, ts_event) = match tick_result {
+                                    Ok(tick) => tick,
+                                    Err(e) => {
+                                        let reason = format!(
+                                            "Failed to read historical trade tick for {instrument_id}: {e}"
+                                        );
+                                        tracing::warn!("{reason}");
+                                        failures.push(reason);
+                                        return;
+                                    }
+                                };
+
+                                let ts_init = ts_event;
+
+                                // Generate trade ID from exchange and special conditions if available
+                                let trade_id = None;
+
+                                let Some(size) = tick.size else {
+                                    tracing::warn!(
+                                        "Skipping historical trade tick with no size for {}",
+                                        instrument_id
+                                    );
+                                    return;
+                                };
+
+                                // IB reports some trades with a zero size, which a Nautilus trade
+                                // cannot hold; they are not part of the window
+                                if size == 0.0 {
+                                    tracing::debug!(
+                                        "Skipping historical trade tick with zero size for {instrument_id}"
+                                    );
                                     return;
                                 }
-                            };
 
-                            let ts_event =
-                                super::convert::ib_timestamp_to_unix_nanos(&tick.timestamp);
-                            let ts_init = ts_event;
-
-                            // Generate trade ID from exchange and special conditions if available
-                            let trade_id = None;
-
-                            let Some(size) = tick.size else {
-                                tracing::warn!(
-                                    "Skipping historical trade tick with no size for {}",
-                                    instrument_id
-                                );
-                                return;
-                            };
-
-                            // IB reports some trades with a zero size, which a Nautilus trade
-                            // cannot hold; they are not part of the window
-                            if size == 0.0 {
-                                tracing::debug!(
-                                    "Skipping historical trade tick with zero size for {instrument_id}"
-                                );
-                                return;
-                            }
-
-                            match super::parse::parse_trade_tick(
-                                instrument_id,
-                                tick.price,
-                                size,
-                                prices,
-                                size_precision,
-                                ts_event,
-                                ts_init,
-                                trade_id,
-                            ) {
-                                Ok(trade_tick) => batch_trades.push(trade_tick),
-                                Err(e) => {
-                                    log_tick_parse_error("trade", instrument_id, &e);
-                                    failures.extend(tick_parse_failure("trade", instrument_id, &e));
+                                match super::parse::parse_trade_tick(
+                                    instrument_id,
+                                    tick.price,
+                                    size,
+                                    prices,
+                                    size_precision,
+                                    ts_event,
+                                    ts_init,
+                                    trade_id,
+                                ) {
+                                    Ok(trade_tick) => batch_trades.push(trade_tick),
+                                    Err(e) => {
+                                        log_tick_parse_error("trade", instrument_id, &e);
+                                        failures.extend(tick_parse_failure("trade", instrument_id, &e));
+                                    }
                                 }
-                            }
-                        })
+                            },
+                        )
                         .await;
 
                         let page = extend_historical_tick_batch(
@@ -2339,9 +2337,9 @@ impl InteractiveBrokersDataClient {
         bounded: bool,
     ) -> anyhow::Result<Arc<InteractiveBrokersInstrumentProvider>> {
         if bounded {
-            Ok(Arc::new(InteractiveBrokersInstrumentProvider::new(
-                self.config.instrument_provider.clone(),
-            )?))
+            let mut config = self.config.instrument_provider.clone();
+            config.cache_path = None;
+            Ok(Arc::new(InteractiveBrokersInstrumentProvider::new(config)?))
         } else {
             Ok(Arc::clone(&self.instrument_provider))
         }
@@ -2579,24 +2577,15 @@ async fn load_requested_instrument(
     force_update: bool,
     filters: Option<HashMap<String, String>>,
     data_sender: Option<&EventSender<DataEvent>>,
-) -> anyhow::Result<Vec<InstrumentId>> {
-    if !is_spread_instrument_id(&instrument_id) {
-        return instrument_provider
-            .fetch_contract_details_loaded(client, instrument_id, force_update, filters)
-            .await;
-    }
-
+) -> anyhow::Result<ContractSpecLoad> {
     let loaded = instrument_provider
-        .fetch_spread_instrument_with_legs(
-            client,
-            instrument_id,
-            force_update,
-            filters,
-            force_update,
-        )
+        .load_instrument_with_failures(client, instrument_id, force_update, filters)
         .await?;
 
-    if let Some(data_sender) = data_sender {
+    if is_spread_instrument_id(&instrument_id)
+        && loaded.instrument_ids.contains(&instrument_id)
+        && let Some(data_sender) = data_sender
+    {
         let leg_ids = parse_spread_instrument_id_to_legs(&instrument_id)?
             .into_iter()
             .map(|(leg_id, _)| leg_id)
@@ -2609,11 +2598,7 @@ async fn load_requested_instrument(
         }
     }
 
-    Ok(if loaded {
-        vec![instrument_id]
-    } else {
-        Vec::new()
-    })
+    Ok(loaded)
 }
 
 /// Whether an IB historical or instrument request returned everything it asked for.
@@ -2642,22 +2627,26 @@ impl HistoryCoverage {
     }
 }
 
-/// Delivers ticks and stream errors to the page reader. A lag notice marks a gap in this
-/// page, so the caller can return the ticks already received with the failure.
+/// Checks tick timestamps before they can move the page cursor. The reader receives usable ticks
+/// and row or stream errors. A lag notice stops the page so earlier ticks can still be returned.
 async fn read_historical_tick_page<T>(
     mut subscription: impl Stream<Item = Result<SubscriptionItem<T>, ibapi::Error>> + Unpin,
-    mut receive: impl FnMut(Result<T, ibapi::Error>),
+    timestamp: impl Fn(&T) -> time::OffsetDateTime,
+    mut receive: impl FnMut(anyhow::Result<(T, UnixNanos)>),
 ) -> Result<(), ibapi::Notice> {
     while let Some(item) = subscription.next().await {
         match item {
-            Ok(SubscriptionItem::Data(tick)) => receive(Ok(tick)),
+            Ok(SubscriptionItem::Data(tick)) => {
+                let ts_event = historical_timestamp_to_unix_nanos(timestamp(&tick).into());
+                receive(ts_event.map(|ts_event| (tick, ts_event)));
+            }
             Ok(SubscriptionItem::Notice(notice)) if notice.code == ibapi::SUBSCRIPTION_LAG_CODE => {
                 return Err(notice);
             }
             Ok(SubscriptionItem::Notice(notice)) => {
                 tracing::warn!("IB historical tick notice: {notice}");
             }
-            Err(e) => receive(Err(e)),
+            Err(e) => receive(Err(e.into())),
         }
     }
     Ok(())
@@ -2721,7 +2710,7 @@ fn bar_coverage(
 /// `fetch` runs one request; each request keeps the bars IB stamps within its own bounds (see
 /// [`BarRequest::keeps`]), and `convert` turns an IB bar into a Nautilus bar, or `None` when the
 /// bar falls outside the window. A failed fetch or an incomplete page stops pagination. Bars
-/// already received, including those on the incomplete page, stay in the response.
+/// from earlier fetches stay in the response, along with usable rows on any returned page.
 async fn fetch_bar_window<F, Fut>(
     bar_type: BarType,
     requests: Vec<BarRequest>,
@@ -2751,12 +2740,14 @@ where
             }
         };
 
-        for ib_bar in historical_data
-            .bars
-            .iter()
-            .filter(|ib_bar| bar_request.keeps(ib_bar))
-        {
-            match convert(ib_bar) {
+        for ib_bar in &historical_data.bars {
+            let result = match bar_request.keeps(ib_bar) {
+                Ok(true) => convert(ib_bar),
+                Ok(false) => continue,
+                Err(e) => Err(e),
+            };
+
+            match result {
                 Ok(Some(bar)) => bars.push(bar),
                 Ok(None) => {}
                 Err(e) => {
@@ -2894,10 +2885,30 @@ fn contract_spec_failures(
     }
 }
 
+// TWS returns current definitions even for a historical request. Keep them available to
+// the caller, but only allow write-back when every returned definition is in its window.
+fn instrument_window_coverage(
+    coverage: HistoryCoverage,
+    instruments: &[InstrumentAny],
+    start: Option<jiff::Timestamp>,
+    end: Option<jiff::Timestamp>,
+) -> HistoryCoverage {
+    if coverage == HistoryCoverage::Complete
+        && instruments.iter().any(|instrument| {
+            let ts = i128::from(instrument.ts_init().as_u64());
+            start.is_some_and(|start| ts < start.as_nanosecond())
+                || end.is_some_and(|end| ts > end.as_nanosecond())
+        })
+    {
+        return HistoryCoverage::Unverified;
+    }
+    coverage
+}
+
 /// Returns the coverage of an instruments request that failed with `failures`, if any.
 ///
-/// A forced refresh stays unverified: the instruments it returns can be cached definitions TWS
-/// did not supply again.
+/// A forced refresh follows the caller's selectors or the known IDs in the live provider;
+/// refreshing these definitions does not establish coverage of the whole venue.
 fn instruments_coverage(force_update: bool, failures: &[String]) -> HistoryCoverage {
     let coverage = if force_update {
         HistoryCoverage::Unverified
@@ -2930,7 +2941,10 @@ fn instrument_coverage(
 mod tests {
     use ibapi::market_data::historical::Duration as IBDuration;
     use nautilus_common::live::get_runtime;
-    use nautilus_model::types::{Price, Quantity};
+    use nautilus_model::{
+        enums::OptionKind,
+        types::{Price, Quantity},
+    };
     use rstest::rstest;
 
     use super::*;
@@ -3279,12 +3293,56 @@ mod tests {
     }
 
     #[rstest]
+    #[tokio::test]
+    async fn test_historical_tick_page_rejects_invalid_timestamps_before_paging() {
+        let times = [90, 0, -1, 18_446_744_074, 120];
+        let stream = futures_util::stream::iter(times.map(|second| {
+            let time = time::OffsetDateTime::from_unix_timestamp(second).unwrap();
+            Ok(SubscriptionItem::Data(time))
+        }));
+        let mut ticks = Vec::new();
+        let mut failures = Vec::new();
+        read_historical_tick_page(
+            stream,
+            |time| *time,
+            |item| match item {
+                Ok((_, ts_event)) => ticks.push(ts_event),
+                Err(e) => failures.push(e.to_string()),
+            },
+        )
+        .await
+        .unwrap();
+
+        let start = jiff::Timestamp::from_second(60).unwrap();
+        let mut end = Some(jiff::Timestamp::from_second(180).unwrap());
+        let mut all_ticks = Vec::new();
+        let page = extend_historical_tick_batch(
+            &mut all_ticks,
+            ticks,
+            Some(start),
+            &mut end,
+            None,
+            None,
+            None,
+            |tick| *tick,
+        );
+
+        assert_eq!(page, TickPageOutcome::Continue);
+        assert_eq!(end.unwrap().as_second(), 90);
+        assert_eq!(
+            all_ticks,
+            [90_000_000_000, 120_000_000_000].map(UnixNanos::from)
+        );
+        assert_eq!(failures.len(), 3);
+    }
+
+    #[rstest]
     #[case::lag_after_tick(ibapi::SUBSCRIPTION_LAG_CODE, &[1], true)]
     #[case::farm_notice(2108, &[1, 2], false)]
     #[tokio::test]
     async fn test_historical_tick_page_notice(
         #[case] code: i32,
-        #[case] expected_ticks: &[u64],
+        #[case] expected_ticks: &[i64],
         #[case] failed: bool,
     ) {
         let notice = ibapi::Notice {
@@ -3295,12 +3353,17 @@ mod tests {
             advanced_order_reject_json: String::new(),
         };
         let stream = futures_util::stream::iter([
-            Ok(SubscriptionItem::Data(1_u64)),
+            Ok(SubscriptionItem::Data(1_i64)),
             Ok(SubscriptionItem::Notice(notice)),
             Ok(SubscriptionItem::Data(2)),
         ]);
         let mut ticks = Vec::new();
-        let completion = read_historical_tick_page(stream, |item| ticks.push(item.unwrap())).await;
+        let completion = read_historical_tick_page(
+            stream,
+            |second| time::OffsetDateTime::from_unix_timestamp(*second).unwrap(),
+            |item| ticks.push(item.unwrap().0),
+        )
+        .await;
         assert_eq!(ticks, expected_ticks);
         assert_eq!(
             completion.err().map(|notice| notice.code),
@@ -3462,15 +3525,212 @@ mod tests {
         );
     }
 
+    async fn instrument_replay_connection(
+        exchanges: Vec<IbExchange>,
+    ) -> (
+        SharedClientHandle,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(crate::stubs::serve_ib_exchanges(
+            listener, exchanges, done_rx,
+        ));
+        let client = crate::common::shared_client::get_or_connect("127.0.0.1", port, 7, 5, None)
+            .await
+            .unwrap();
+        (client, done_tx, server)
+    }
+
     #[rstest]
-    #[case::all_venues(None, false, &["AAPL.XNAS", "USD/JPY.IDEALPRO"])]
-    #[case::only_requested_venue(Some("XNAS"), false, &["AAPL.XNAS"])]
-    #[case::no_matching_venue(Some("XNYS"), false, &[])]
-    #[case::malformed_spec_with_valid_rows(Some("XNAS"), true, &["AAPL.XNAS"])]
+    #[case::batch(true, false)]
+    #[case::partial_batch(true, true)]
+    #[case::partial_single(false, true)]
+    #[tokio::test]
+    async fn test_forced_instrument_lookup_returns_received_definition(
+        #[case] batch: bool,
+        #[case] stream_fails: bool,
+    ) {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        nautilus_common::live::runner::replace_data_event_sender(sender);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live-cache.json");
+        let mut config = InteractiveBrokersDataClientConfig::default();
+        config.instrument_provider.cache_path = Some(path.to_str().unwrap().to_string());
+        let provider = Arc::new(
+            InteractiveBrokersInstrumentProvider::new(config.instrument_provider.clone()).unwrap(),
+        );
+        let id = InstrumentId::from("AAPL  270115P00155000.CBOE");
+        let mut option = nautilus_model::instruments::stubs::option_contract_appl();
+        option.id = id;
+        provider.insert_test_instrument(option.into(), 12345, 1);
+        provider.insert_test_instrument(
+            nautilus_model::instruments::stubs::equity_aapl().into(),
+            265_598,
+            1,
+        );
+        provider.save_cache(path.to_str().unwrap()).await.unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let mut client =
+            InteractiveBrokersDataClient::new(*IB_CLIENT_ID, config, provider).unwrap();
+        let mut exchanges: Vec<IbExchange> =
+            serde_json::from_str(include_str!("../../test_data/option_chain_responses.json"))
+                .unwrap();
+        exchanges.remove(1); // The contract is requested directly, without an option-chain query.
+        for response in &mut exchanges[1].responses {
+            response[9] -= 1; // First request ID of this session
+        }
+
+        if stream_fails {
+            // A malformed ContractData row follows the valid option definition.
+            exchanges[1].responses[1][4..8].copy_from_slice(&210_i32.to_be_bytes());
+        }
+        let (ib, done, server) = instrument_replay_connection(exchanges).await;
+        client.ib_client = Some(ib);
+        let start = Some(jiff::Timestamp::UNIX_EPOCH);
+        let params = Some(Params::new(
+            [("force_instrument_update".into(), serde_json::json!(true))].into(),
+        ));
+        let request_id = UUID4::new();
+
+        if batch {
+            client
+                .request_instruments(RequestInstruments::new(
+                    start,
+                    None,
+                    Some(*IB_CLIENT_ID),
+                    Some(id.venue),
+                    request_id,
+                    UnixNanos::default(),
+                    params,
+                ))
+                .unwrap();
+        } else {
+            client
+                .request_instrument(RequestInstrument::new(
+                    id,
+                    start,
+                    None,
+                    Some(*IB_CLIENT_ID),
+                    request_id,
+                    UnixNanos::default(),
+                    params,
+                ))
+                .unwrap();
+        }
+        let event = tokio::time::timeout(Duration::from_secs(8), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        client.ib_client.as_ref().unwrap().disconnect().await;
+        done.send(()).unwrap();
+        server.await.unwrap();
+        let response = match event {
+            DataEvent::Response(response) if !stream_fails => response,
+            DataEvent::RequestFailed(failed) if stream_fails => {
+                assert_eq!(failed.request_id, request_id);
+                failed
+                    .response
+                    .expect("keep the valid definition before the bad row")
+            }
+            other => panic!("unexpected refresh event: {other:?}"),
+        };
+        let row = match response {
+            DataResponse::Instruments(rows) if batch => {
+                assert_eq!(rows.data.len(), 1);
+                rows.data.into_iter().next().unwrap()
+            }
+            DataResponse::Instrument(row) if !batch => row.data,
+            other => panic!("unexpected refresh response: {other:?}"),
+        };
+        assert_eq!(row.id(), id);
+        // The stale fixture is a call; IB returned a put.
+        let InstrumentAny::OptionContract(option) = row else {
+            panic!("expected an option");
+        };
+        assert_eq!(option.option_kind, OptionKind::Put);
+        assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+
+    #[rstest]
+    fn test_instrument_batch_write_back_checks_every_returned_definition() {
+        use nautilus_model::instruments::stubs::{equity_aapl, usdjpy_idealpro};
+
+        let mut equity = equity_aapl();
+        equity.ts_init = UnixNanos::new(100);
+        let mut fx = usdjpy_idealpro();
+        fx.ts_init = UnixNanos::new(101);
+        let rows = [equity.into(), fx.into()];
+        let end = Some(jiff::Timestamp::from_nanosecond(100).unwrap());
+
+        assert_eq!(
+            instrument_window_coverage(HistoryCoverage::Complete, &rows, None, end),
+            HistoryCoverage::Unverified,
+        );
+        let failure = HistoryCoverage::Failed("contract fetch failed".into());
+        assert_eq!(
+            instrument_window_coverage(failure.clone(), &rows, None, end),
+            failure
+        );
+    }
+
+    #[rstest]
+    #[case::before_start(Some(101), None, false)]
+    #[case::after_end(None, Some(99), false)]
+    #[case::inclusive_bounds(Some(100), Some(100), true)]
+    #[tokio::test]
+    async fn test_cached_instrument_write_back_respects_definition_timestamp(
+        #[case] start: Option<i128>,
+        #[case] end: Option<i128>,
+        #[case] complete: bool,
+    ) {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        nautilus_common::live::runner::replace_data_event_sender(sender);
+        let config = InteractiveBrokersDataClientConfig::default();
+        let provider = Arc::new(
+            InteractiveBrokersInstrumentProvider::new(config.instrument_provider.clone()).unwrap(),
+        );
+        let mut equity = nautilus_model::instruments::stubs::equity_aapl();
+        equity.ts_init = UnixNanos::new(100);
+        let id = equity.id;
+        provider.insert_test_instrument(equity.into(), 265_598, 1);
+        let client = InteractiveBrokersDataClient::new(*IB_CLIENT_ID, config, provider).unwrap();
+        let timestamp = |ns| jiff::Timestamp::from_nanosecond(ns).unwrap();
+        client
+            .request_instrument(RequestInstrument::new(
+                id,
+                start.map(timestamp),
+                end.map(timestamp),
+                Some(*IB_CLIENT_ID),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+            ))
+            .unwrap();
+        let event = receiver.try_recv().unwrap();
+        match event {
+            DataEvent::ResponseEnvelope(envelope) if complete => assert!(envelope.completed()),
+            DataEvent::Response(DataResponse::Instrument(response)) if !complete => {
+                assert_eq!(response.data.id(), id);
+            }
+            other => panic!("unexpected instrument event: {other:?}"),
+        }
+    }
+
+    #[rstest]
+    #[case::all_venues(None, None, &["AAPL.XNAS", "USD/JPY.IDEALPRO"])]
+    #[case::only_requested_venue(Some("XNAS"), None, &["AAPL.XNAS"])]
+    #[case::no_matching_venue(Some("XNYS"), None, &[])]
+    #[case::oversized_id(Some("XNAS"), Some(("conId", serde_json::json!(4_295_232_894_i64))), &["AAPL.XNAS"])]
+    #[case::invalid_right(Some("XNAS"), Some(("right", serde_json::json!("neither"))), &["AAPL.XNAS"])]
+    #[case::invalid_type(Some("XNAS"), Some(("secType", serde_json::json!(12))), &["AAPL.XNAS"])]
+    #[case::invalid_expiry_limit(Some("XNAS"), Some(("max_expiry_days", serde_json::json!(-1))), &["AAPL.XNAS"])]
     #[tokio::test]
     async fn test_request_instruments_applies_contract_id_and_venue(
         #[case] venue: Option<&str>,
-        #[case] malformed: bool,
+        #[case] malformed: Option<(&str, serde_json::Value)>,
         #[case] expected_ids: &[&str],
     ) {
         use nautilus_model::instruments::stubs::{equity_aapl, usdjpy_idealpro};
@@ -3491,26 +3751,16 @@ mod tests {
             serde_json::from_str(include_str!("../../test_data/option_chain_responses.json"))
                 .unwrap();
         exchanges.truncate(1);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(crate::stubs::serve_ib_exchanges(
-            listener, exchanges, done_rx,
-        ));
-        client.ib_client = Some(
-            crate::common::shared_client::get_or_connect("127.0.0.1", port, 7, 5, None)
-                .await
-                .unwrap(),
-        );
+        let (ib, done_tx, server) = instrument_replay_connection(exchanges).await;
+        client.ib_client = Some(ib);
 
         let mut specs = serde_json::json!([{"conId": 265_598}, {"conId": 1_234}]);
 
-        if malformed {
-            // Narrowing this ID to i32 would alias AAPL.
-            specs
-                .as_array_mut()
-                .unwrap()
-                .insert(0, serde_json::json!({"conId": 4_295_232_894_i64}));
+        let invalid_key = malformed.as_ref().map(|(key, _)| *key);
+        if let Some((key, value)) = malformed {
+            let mut invalid = serde_json::json!({"conId": 265_598});
+            invalid[key] = value;
+            specs.as_array_mut().unwrap().insert(0, invalid);
             specs = serde_json::Value::String(specs.to_string());
         }
         let params = Params::new([("ib_contracts".into(), specs)].into());
@@ -3536,11 +3786,17 @@ mod tests {
         server.await.unwrap();
 
         let response = match &event {
-            DataEvent::ResponseEnvelope(envelope) if !malformed && envelope.completed() => {
+            DataEvent::ResponseEnvelope(envelope)
+                if invalid_key.is_none() && envelope.completed() =>
+            {
                 envelope.response()
             }
-            DataEvent::RequestFailed(failure) if malformed => {
-                assert!(failure.reason.contains("conId"), "{}", failure.reason);
+            DataEvent::RequestFailed(failure) if invalid_key.is_some() => {
+                assert!(
+                    failure.reason.contains(invalid_key.unwrap()),
+                    "{}",
+                    failure.reason
+                );
                 failure.response.as_ref()
             }
             _ => panic!("unexpected instruments response: {event:?}"),
@@ -3645,7 +3901,7 @@ mod tests {
         ibapi::market_data::historical::HistoricalData {
             start: at(start),
             end: at(end),
-            bars: (0..bars)
+            bars: (1..=bars)
                 .map(|i| ibapi::market_data::historical::Bar {
                     date: ibapi::market_data::historical::BarTimestamp::DateTime(at(60 * i)),
                     open: 1.0,
@@ -3798,8 +4054,44 @@ mod tests {
     }
 
     #[rstest]
-    #[case::exact_bounds(60, 180)]
-    #[case::wider_bounds(0, 240)]
+    #[case::missing_timestamp(0, 1.0, "timestamp")]
+    #[case::pre_epoch_timestamp(-1, 1.0, "timestamp")]
+    #[case::timestamp_overflow(18_446_744_074, 1.0, "timestamp")]
+    #[case::volume_overflow(120, f64::MAX, "volume")]
+    #[case::invalid_negative_volume(120, -2.0, "volume")]
+    fn test_fetch_bar_window_retains_usable_bars_after_invalid_row(
+        #[case] seconds: i64,
+        #[case] volume: f64,
+        #[case] field: &str,
+    ) {
+        let at = |second: i64| jiff::Timestamp::from_second(second).unwrap();
+        let range = BarRequestRange::Between(at(120), Some(at(240)));
+        let bar_type = BarType::from(BAR_TYPE);
+        let mut download = ib_download(60, 240, 3);
+        download.bars[1].date = time::OffsetDateTime::from_unix_timestamp(seconds)
+            .unwrap()
+            .into();
+        download.bars[1].volume = volume;
+
+        let (bars, failures) = get_runtime().block_on(fetch_bar_window(
+            bar_type,
+            range.requests(&bar_type.spec()),
+            |_| std::future::ready(Ok(download.clone())),
+            |bar| ib_bar_to_nautilus_bar(bar, bar_type, IbPriceConverter::new(2), 0).map(Some),
+        ));
+
+        let closes: Vec<_> = bars.iter().map(|bar| bar.ts_event.as_u64()).collect();
+        assert_eq!(closes, [120_000_000_000, 240_000_000_000]);
+        assert_eq!(failures.len(), 1);
+        assert!(matches!(
+            bar_coverage(Some(range), None, true, true, &failures),
+            HistoryCoverage::Failed(reason) if reason.contains(field)
+        ));
+    }
+
+    #[rstest]
+    #[case::exact_bounds(120, 240)]
+    #[case::wider_bounds(60, 300)]
     fn test_fetch_bar_window_drops_bars_outside_a_between_request(
         #[case] start: i64,
         #[case] end: i64,
@@ -3810,7 +4102,7 @@ mod tests {
 
         let (bars, failures) = get_runtime().block_on(fetch_bar_window(
             bar_type,
-            vec![BarRequest::Between(at(60), at(180))],
+            vec![BarRequest::Between(at(120), at(240))],
             |_| async { Ok(ib_download(start, end, 4)) },
             |ib_bar| {
                 converted += 1;
@@ -3832,7 +4124,7 @@ mod tests {
             bars.iter()
                 .map(|bar| bar.ts_event.as_u64())
                 .collect::<Vec<_>>(),
-            vec![60_000_000_000, 120_000_000_000]
+            vec![120_000_000_000, 180_000_000_000]
         );
         assert!(failures.is_empty(), "{failures:?}");
     }

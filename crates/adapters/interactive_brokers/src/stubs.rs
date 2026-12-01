@@ -80,8 +80,24 @@ pub(crate) fn currency_pair(
 
 #[derive(Deserialize)]
 pub(crate) struct IbExchange {
+    #[serde(skip)]
+    pub(crate) request_body: Option<Vec<u8>>,
     pub(crate) request: i32,
     pub(crate) responses: Vec<Vec<u8>>,
+}
+
+pub(crate) fn check_ib_request_bodies(exchanges: &mut [IbExchange], scenario: &str) {
+    let mut expectations: std::collections::HashMap<String, Vec<Vec<u8>>> =
+        serde_json::from_str(include_str!("../test_data/chain_and_bar_requests.json")).unwrap();
+    let bodies = expectations.remove(scenario).unwrap();
+
+    // Start API is common to all replay scenarios
+    let (start, requests) = exchanges.split_first_mut().unwrap();
+    assert_eq!(start.request, 271);
+    assert_eq!(requests.len(), bodies.len());
+    for (exchange, body) in requests.iter_mut().zip(bodies) {
+        exchange.request_body = Some(body);
+    }
 }
 
 pub(crate) async fn with_ib_replay<R>(
@@ -129,6 +145,9 @@ pub(crate) async fn serve_ib_exchanges(
         let request = read_ib_frame(&mut socket).await;
         let message_id = i32::from_be_bytes(request[..4].try_into().unwrap());
         assert_eq!(message_id, exchange.request);
+        if let Some(expected) = exchange.request_body {
+            assert_eq!(request[4..], expected, "IB request {message_id}");
+        }
 
         for response in exchange.responses {
             socket.write_all(&response).await.unwrap();

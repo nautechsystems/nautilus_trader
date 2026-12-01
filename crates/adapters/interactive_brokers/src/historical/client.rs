@@ -44,8 +44,8 @@ use crate::{
     data::{
         convert::{
             IbPriceConverter, TickPageOutcome, bar_request_range, bar_type_to_ib_bar_size,
-            extend_historical_tick_batch, historical_tick_request_end, ib_bar_to_nautilus_bar,
-            ib_timestamp_to_unix_nanos, jiff_to_ib_datetime,
+            extend_historical_tick_batch, historical_tick_request_end,
+            historical_timestamp_to_unix_nanos, ib_bar_to_nautilus_bar, jiff_to_ib_datetime,
             price_type_to_ib_what_to_show_for_security, retain_historical_ticks_in_range,
         },
         parse::parse_trade_tick,
@@ -400,11 +400,11 @@ impl HistoricalInteractiveBrokersClient {
                             "Historical data request timed out after {timeout} seconds"
                         ))??;
 
-                        for ib_bar in historical_data
-                            .bars
-                            .iter()
-                            .filter(|bar| bar_request.keeps(bar))
-                        {
+                        for ib_bar in &historical_data.bars {
+                            if !bar_request.keeps(ib_bar)? {
+                                continue;
+                            }
+
                             let nautilus_bar = ib_bar_to_nautilus_bar(
                                 ib_bar,
                                 bar_type_with_id,
@@ -590,7 +590,8 @@ impl HistoricalInteractiveBrokersClient {
                                 }
                             };
 
-                            let ts_event = ib_timestamp_to_unix_nanos(&tick.timestamp);
+                            let ts_event =
+                                historical_timestamp_to_unix_nanos(tick.timestamp.into())?;
 
                             if ts_event < start_date_time_ns || ts_event > end_date_time_ns {
                                 continue;
@@ -673,7 +674,8 @@ impl HistoricalInteractiveBrokersClient {
                                 }
                             };
 
-                            let ts_event = ib_timestamp_to_unix_nanos(&tick.timestamp);
+                            let ts_event =
+                                historical_timestamp_to_unix_nanos(tick.timestamp.into())?;
 
                             if ts_event < start_date_time_ns || ts_event > end_date_time_ns {
                                 continue;
@@ -945,13 +947,18 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn test_request_bars_clips_overlapping_pages_before_merging() {
-        let exchanges = serde_json::from_str(include_str!(
+        let mut exchanges: Vec<_> = serde_json::from_str(include_str!(
             "../../test_data/historical_bar_responses.json"
         ))
         .unwrap();
+        crate::stubs::check_ib_request_bodies(&mut exchanges, "historical_bars");
         let bars = with_ib_replay(exchanges, async |ib| {
-            let provider =
-                Arc::new(InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap());
+            let provider = Arc::new(
+                InteractiveBrokersInstrumentProvider::new(
+                    InteractiveBrokersInstrumentProviderConfig::default(),
+                )
+                .unwrap(),
+            );
             provider.insert_test_instrument(equity_aapl().into(), 265_598, 1);
             let client = HistoricalInteractiveBrokersClient::new(ib, provider);
             let contract = Contract {
