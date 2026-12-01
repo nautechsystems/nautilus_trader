@@ -578,7 +578,7 @@ pub(crate) fn run(
             assert_eq!(actual, expected, "Redis lost complete replay state");
         }
 
-        if full && mode == "flip" && first == "duplicate" {
+        if duplicate_flip.is_some() {
             let positions = get_runtime().block_on(a.load_positions()).unwrap();
             let bulk = positions
                 .get(&id)

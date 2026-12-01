@@ -659,23 +659,6 @@ impl CacheReplayContext {
         })
     }
 
-    fn push_flip(
-        &mut self,
-        source_seq: u64,
-        source_position_id: PositionId,
-        oms_type: OmsType,
-        opening_fill: OrderFilled,
-        ignored_closing_fill: Option<OrderFilled>,
-    ) {
-        self.pending_flips.push(PendingFlip {
-            source_seq,
-            source_position_id,
-            oms_type,
-            opening_fill,
-            ignored_closing_fill,
-        });
-    }
-
     fn is_legacy_ignored_change(&self, position: &Position, changed: &PositionChanged) -> bool {
         self.pending_flips.iter().any(|pending| {
             pending.source_position_id == position.id
@@ -686,12 +669,12 @@ impl CacheReplayContext {
         })
     }
 
-    fn take_opening_fill(
+    fn take_flip_for_opening(
         &mut self,
         entry: &EventStoreEntry,
         opened: &PositionOpened,
     ) -> Result<Option<PendingFlip>, CacheReplayError> {
-        let matching: Vec<usize> = self
+        let mut matching = self
             .pending_flips
             .iter()
             .enumerate()
@@ -708,23 +691,22 @@ impl CacheReplayContext {
                     && fill.currency == opened.currency
                     && (pending.ignored_closing_fill.is_none() || fill.ts_event == opened.ts_event))
                     .then_some(index)
-            })
-            .collect();
+            });
 
-        if matching.len() > 1 {
+        let Some(index) = matching.next() else {
+            return Ok(None);
+        };
+
+        let count = 1 + matching.count();
+        if count > 1 {
             return Err(apply_error(
                 entry,
                 format!(
-                    "ambiguous position flip recovery for position {}: {} pending fills match",
+                    "ambiguous position flip recovery for position {}: {count} pending fills match",
                     opened.position_id,
-                    matching.len(),
                 ),
             ));
         }
-
-        let Some(index) = matching.first().copied() else {
-            return Ok(None);
-        };
 
         let mut pending = self.pending_flips.remove(index);
         if pending.source_position_id != opened.position_id {
@@ -1560,14 +1542,15 @@ fn apply_flip_fill(
             return Ok(false);
         };
 
-        if !position.is_closed() && position.trade_ids.contains(&fill.trade_id) {
+        if position.is_closed() {
+            return Ok(false);
+        }
+
+        if position.trade_ids.contains(&fill.trade_id) {
             return Ok(!position.accepts_price_restatement(fill));
         }
 
-        if position.is_closed()
-            || !position.is_opposite_side(fill.order_side)
-            || fill.last_qty <= position.quantity
-        {
+        if !position.is_opposite_side(fill.order_side) || fill.last_qty <= position.quantity {
             return Ok(false);
         }
 
@@ -1602,13 +1585,15 @@ fn apply_flip_fill(
         }
         PositionFillOutcome::Ignored => Some(closing_fill),
     };
-    context.push_flip(
-        entry.seq,
-        position_id,
+
+    context.pending_flips.push(PendingFlip {
+        source_seq: entry.seq,
+        source_position_id: position_id,
         oms_type,
         opening_fill,
         ignored_closing_fill,
-    );
+    });
+
     Ok(true)
 }
 
@@ -1623,7 +1608,7 @@ fn apply_pending_flip_opened(
         oms_type,
         ignored_closing_fill,
         ..
-    }) = context.take_opening_fill(entry, opened)?
+    }) = context.take_flip_for_opening(entry, opened)?
     else {
         return Ok(None);
     };
@@ -1694,20 +1679,11 @@ fn apply_fill_to_position(
         return Ok(true);
     }
 
-    let duplicate = cache.position(&position_id).map(|position| {
-        position.is_open()
-            && position.trade_ids.contains(&fill.trade_id)
-            && !position.accepts_price_restatement(fill)
-    });
-
-    if let Some(duplicate) = duplicate {
-        if !duplicate {
-            apply_result(
-                entry,
-                cache.update_position_from_fill_if_applied(position_id, fill),
-            )?;
-        }
-
+    if cache.position(&position_id).is_some() {
+        apply_result(
+            entry,
+            cache.update_position_from_fill_if_applied(position_id, fill),
+        )?;
         return Ok(true);
     }
 

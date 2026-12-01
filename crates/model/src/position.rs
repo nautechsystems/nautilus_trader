@@ -168,30 +168,6 @@ pub struct Position {
     pub fee_only_fill_id: Option<UUID4>,
 }
 
-#[expect(clippy::large_enum_variant)]
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum PositionReplayEvent {
-    Filled(OrderFilled),
-    Adjusted(PositionAdjusted),
-    InstrumentClosed(InstrumentClose),
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PositionFillVoid {
-    pub event: OrderFillVoided,
-    pub voided_qty: Quantity,
-    pub commission_voided: Option<Money>,
-}
-
-/// Whether the position applied a fill or ignored it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PositionFillOutcome {
-    /// The fill was applied; a live application also records it in replay history.
-    Applied,
-    /// The fill did not change the position or replay history.
-    Ignored,
-}
-
 impl Position {
     /// Creates a new [`Position`] instance.
     ///
@@ -2522,6 +2498,30 @@ impl Display for Position {
             self.side, quantity_str, self.instrument_id, self.id
         )
     }
+}
+
+#[expect(clippy::large_enum_variant)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum PositionReplayEvent {
+    Filled(OrderFilled),
+    Adjusted(PositionAdjusted),
+    InstrumentClosed(InstrumentClose),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PositionFillVoid {
+    pub event: OrderFillVoided,
+    pub voided_qty: Quantity,
+    pub commission_voided: Option<Money>,
+}
+
+/// Whether the position applied a fill or ignored it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PositionFillOutcome {
+    /// The fill was applied; a live application also records it in replay history.
+    Applied,
+    /// The fill did not change the position or replay history.
+    Ignored,
 }
 
 fn invalid(message: &str) -> CorrectnessError {
