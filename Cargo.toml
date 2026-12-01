@@ -123,7 +123,7 @@ nautilus-tardis = { path = "crates/adapters/tardis", version = "0.70.0", default
 # - arrow, parquet major versions must stay in line with datafusion
 # - object_store must stay in line with datafusion (pre-1.0: minor bumps can break)
 # -----------------------------------------------------------------------------
-ahash = { version = "0.8.14", features = ["serde"] }
+ahash = { version = "0.8.15", features = ["serde"] }
 alloy-primitives = { version = "1.7.3", default-features = false, features = [
   "std",
   "serde",

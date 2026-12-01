@@ -15,6 +15,13 @@ delta = "0.8.13 -> 0.8.14"
 importable = false
 notes = "Reviewed the published delta. Reverts reference specialization that broke borrowed string lookups. Reviewed the AES finalization, SIMD intrinsics, and build-time compiler and target-feature checks. The runtime dependency graph is unchanged."
 
+[[audits.ahash]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.8.14 -> 0.8.15"
+importable = false
+notes = "Reviewed the published fallback hashing changes, including slice-read bounds, wide multiplication, and target-feature guards for SIMD intrinsics. Dependency declarations and build script are unchanged. Fallback hash values change across versions."
+
 [[audits.aho-corasick]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"

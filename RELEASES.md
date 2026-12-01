@@ -8,6 +8,7 @@ Released on TBD (UTC).
 
 - Changed Lighter `DAY` orders to expire at UTC midnight. Submit at least five minutes and one second
   before midnight and use matching expiries across nonzero-expiry legs in native order groups
+- Changed price-derived and Kraken L3 order IDs in non-AES builds. Use Kraken L3 snapshots and deltas from one version
 
 ### Security
 
@@ -26,6 +27,7 @@ Released on TBD (UTC).
 - Upgraded `cargo-deny` tool to v0.22.2
 - Upgraded `prek` tool to v0.5.12
 - Upgraded `zizmor` pre-commit hook to v1.33.1
+- Upgraded `ahash` crate to v0.8.15
 - Upgraded `blake3` crate to v1.8.8
 - Upgraded `toml` crate to v1.2.3
 - Upgraded `ty` package (dev) to v0.0.108
