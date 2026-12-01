@@ -349,9 +349,13 @@ A nonempty starting `cursor` is rejected.
 
 ### Metadata refreshes
 
-The data client refreshes metadata after each configured interval elapses from the preceding
-refresh's completion. It also refreshes before processing events from a new WebSocket generation
-and after lifecycle subscription acknowledgment. A failed refresh stops the stream.
+The data client continues delivering WebSocket market data during periodic metadata scans. It starts
+the next scan one configured interval after the preceding full refresh completes.
+
+The client waits for REST at startup and after a new WebSocket generation, lifecycle subscription
+acknowledgment, lifecycle sequence gap, or selected lifecycle notification. The REST read finishes
+before the client processes subsequent books, quotes, or trades. A failed periodic scan or
+synchronous refresh stops the stream.
 
 ## Market data
 
@@ -469,11 +473,9 @@ Quiet markets do not trigger stale-feed recovery.
   definitions supersede them. Duplicate or older notifications are ignored.
 - **Stream failures**: Unknown states, contradictory metadata, and malformed selected-market
   notifications stop the stream. An unavailable definition never implies closure.
-- **Response guard**: A correlated instrument response which contradicts newer lifecycle metadata
-  fails before it can replace the data engine's instrument cache. A selected-market request which
-  overlaps recovery can fail without a correlated response. Retry it after recovery completes.
-- **Refresh triggers**: The client refreshes REST definitions after a selected notification and
-  after a lifecycle sequence gap.
+- **Instrument requests without `start` or `end`** keep the data engine's newer published definition
+  when REST contradicts it for a selected market. The client logs the conflict and discards the
+  entire response, including other markets in a bulk request. Retry once REST reflects the update.
 - **Missing timestamps**: A notification without `sending_ts_ms` triggers fresh REST verification
   without applying an unordered overlay.
 - **Unchanged data**: Unchanged definitions and statuses produce no additional events. Snapshot
@@ -505,11 +507,12 @@ Quiet markets do not trigger stale-feed recovery.
   and `settlement_ts`.
 - **Verification**: A `settled` notification triggers REST verification without replacing a prior
   `PostClose` status.
-- **Rechecks**: If final metadata is not ready, the client rechecks after 250 milliseconds, 500
-  milliseconds, 1 second, and 2 seconds. Scheduled metadata refreshes provide recovery if these
-  checks fail.
-- **Deduplication**: Repeated final evidence is deduplicated across explicit reconnects; conflicting evidence
-  fails explicitly.
+- **Rechecks** run after 250 milliseconds, 500 milliseconds, 1 second, and 2 seconds while final
+  metadata is pending. The client logs failed rechecks and continues periodic scans.
+- **Final evidence** applies the final status, result, and settlement fields even if the response
+  carries older metadata. The client retains the newer remaining fields.
+- **Repeated final evidence** is deduplicated across explicit reconnects. Conflicting settlement
+  values or timestamps fail explicitly.
 - **Execution barrier**: Execution-enabled runtimes add the reconciliation barrier described in
   [Settlement and restart](#settlement-and-restart).
 
@@ -1236,7 +1239,7 @@ cached orders. Keep clients active until their positions settle.
 | `http_timeout_secs`                | `60`         | REST attempt timeout in seconds.                                                 |
 | `ws_timeout_secs`                  | `30`         | WebSocket connection, subscription-restoration, and lifecycle-bootstrap timeout. |
 | `book_snapshot_timeout_secs`       | `10`         | Initial and recovery snapshot deadline; `0` disables deadlines.                  |
-| `update_instruments_interval_mins` | `60`         | Interval (minutes) after each instrument refresh completes.                      |
+| `update_instruments_interval_mins` | `60`         | Interval (minutes) after a full metadata refresh completes.                      |
 | `transport_backend`                | `Sockudo`    | Required WebSocket backend; `Tungstenite` is rejected.                           |
 
 ### Execution client configuration options

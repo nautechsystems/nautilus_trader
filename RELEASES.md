@@ -10,6 +10,7 @@ Released on TBD (UTC).
 
 ### Fixes
 
+- Fixed Kalshi market data stalls during periodic metadata refresh (#5726), thanks for reporting @wangschien
 - Fixed Polymarket stale tick sizes after Gamma refreshes, reconnects, and resets (#5776), thanks @SoYuCry
 
 ### Internal Improvements
