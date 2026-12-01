@@ -883,7 +883,9 @@ pub struct BybitWsAccountOrder {
     pub stop_loss: String,
     pub tp_trigger_by: BybitTriggerType,
     pub sl_trigger_by: BybitTriggerType,
+    #[serde(default)]
     pub tp_limit_price: String,
+    #[serde(default)]
     pub sl_limit_price: String,
     pub close_on_trigger: bool,
     pub place_type: Ustr,

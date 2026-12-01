@@ -1191,7 +1191,10 @@ mod tests {
 
     use super::*;
     use crate::common::{
-        consts::BYBIT_WS_TOPIC_DELIMITER, rate_limit::BybitRateLimiter, testing::load_test_json,
+        consts::BYBIT_WS_TOPIC_DELIMITER,
+        enums::{BybitCancelType, BybitOrderStatus},
+        rate_limit::BybitRateLimiter,
+        testing::load_test_json,
     };
 
     fn create_test_handler() -> BybitWsFeedHandler {
@@ -2105,6 +2108,28 @@ mod tests {
             matches!(frame, BybitWsFrame::AccountOrder(_)),
             "Expected AccountOrder, was {frame:?}"
         );
+    }
+
+    #[rstest]
+    fn test_parse_frame_account_order_option_without_tp_sl_limit_prices() {
+        let frame = parse_bybit_ws_frame(load_value("ws_account_order_option.json"));
+
+        let BybitWsFrame::AccountOrder(message) = frame else {
+            panic!("Expected AccountOrder, was {frame:?}");
+        };
+
+        let [order] = message.data.as_slice() else {
+            panic!("Expected one order, found {}", message.data.len());
+        };
+
+        assert_eq!(order.category, BybitProductType::Option);
+        assert_eq!(order.order_id, Ustr::from("option-order-1"));
+        assert_eq!(order.order_link_id, Ustr::from("client-1"));
+        assert_eq!(order.order_status, BybitOrderStatus::Canceled);
+        assert_eq!(order.cancel_type, BybitCancelType::CancelByUser);
+        assert_eq!(order.cum_exec_qty, "0");
+        assert_eq!(order.tp_limit_price, "");
+        assert_eq!(order.sl_limit_price, "");
     }
 
     #[rstest]

@@ -1145,6 +1145,10 @@ pub fn resolve_position_idx(
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub(crate) struct BybitFillCommissionError(anyhow::Error);
+
 /// Parses a Bybit execution into a Nautilus FillReport.
 ///
 /// # Errors
@@ -1159,8 +1163,10 @@ pub fn parse_fill_report(
     instrument: &InstrumentAny,
     ts_init: UnixNanos,
 ) -> anyhow::Result<FillReport> {
+    let commission = parse_fill_commission(execution).map_err(BybitFillCommissionError)?;
     let instrument_id = instrument.id();
-    let venue_order_id = VenueOrderId::new(execution.order_id);
+    let venue_order_id = VenueOrderId::new_checked(execution.order_id)
+        .context("invalid orderId in Bybit execution payload")?;
     let trade_id = TradeId::new_checked(execution.exec_id.as_str())
         .context("invalid execId in Bybit execution payload")?;
 
@@ -1178,18 +1184,6 @@ pub fn parse_fill_report(
         "execution.execQty",
     )?;
 
-    let fee_decimal: Decimal = execution
-        .exec_fee
-        .parse()
-        .with_context(|| format!("Failed to parse execFee='{}'", execution.exec_fee))?;
-    let currency = get_currency(&execution.fee_currency);
-    let commission = Money::from_decimal(fee_decimal, currency).with_context(|| {
-        format!(
-            "Failed to create commission from execFee='{}'",
-            execution.exec_fee
-        )
-    })?;
-
     // Determine liquidity side from is_maker flag
     let liquidity_side = if execution.is_maker {
         LiquiditySide::Maker
@@ -1203,7 +1197,10 @@ pub fn parse_fill_report(
     let client_order_id = if execution.order_link_id.is_empty() {
         None
     } else {
-        Some(ClientOrderId::new(execution.order_link_id))
+        Some(
+            ClientOrderId::new_checked(execution.order_link_id)
+                .context("invalid orderLinkId in Bybit execution payload")?,
+        )
     };
 
     Ok(FillReport::new(
@@ -1222,6 +1219,30 @@ pub fn parse_fill_report(
         ts_init,
         None, // Will generate a new UUID4
     ))
+}
+
+pub(crate) fn parse_fill_commission(execution: &BybitExecution) -> anyhow::Result<Money> {
+    parse_execution_commission(&execution.exec_fee, execution.fee_currency.as_str())
+}
+
+pub(crate) fn parse_execution_commission(
+    exec_fee: &str,
+    fee_currency: &str,
+) -> anyhow::Result<Money> {
+    let fee_decimal: Decimal = exec_fee
+        .parse()
+        .with_context(|| format!("Failed to parse execFee='{exec_fee}'"))?;
+    anyhow::ensure!(
+        !fee_currency.is_empty()
+            && !fee_currency
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control()),
+        "Invalid execution.feeCurrency {fee_currency:?}"
+    );
+
+    let currency = get_currency(fee_currency);
+    Money::from_decimal(fee_decimal, currency)
+        .with_context(|| format!("Failed to create commission from execFee='{exec_fee}'"))
 }
 
 /// Parses a Bybit position into a Nautilus PositionStatusReport.

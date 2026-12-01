@@ -113,9 +113,9 @@ Bybit uses the execution client's `load_ids` for this scope.
   [24-hour retention](https://bybit-exchange.github.io/docs/v5/order/order-list).
   The default venue order-history query covers seven days. With a lookback longer than seven days,
   the fill query returns only the first seven days after the cutoff, so recent fills can be absent.
-- Bulk option fill queries use Bybit's
-  [BTC default](https://bybit-exchange.github.io/docs/v5/order/execution).
-  Bounded mass status marks history incomplete whenever `OPTION` is configured.
+- With a non-empty `load_ids`, bulk option fill queries request each base coin in the scope.
+  Unscoped queries use Bybit's [BTC default](https://bybit-exchange.github.io/docs/v5/order/execution),
+  so bounded mass status marks the entire report incomplete when `OPTION` is configured.
 - Order parse and commission construction errors fail the request.
 
 See [Reconciliation reports](#reconciliation-reports) for report collection and order status mapping.
