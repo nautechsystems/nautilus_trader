@@ -626,27 +626,34 @@ async fn test_send_private_attaches_all_derive_auth_headers(#[case] prefix: &str
 }
 
 #[rstest]
+#[case::unscoped(None, -1)]
+#[case::scoped(Some("ETH-PERP"), 2)]
 #[tokio::test]
-async fn test_cancel_order_by_label_http_preserves_count() {
+async fn test_cancel_order_by_label_http_preserves_scope_and_count(
+    #[case] instrument_name: Option<&str>,
+    #[case] count: i64,
+) {
     let state = TestServerState::with_success_response();
-    *state.response_body.lock().await = load_json("common/ws_cancel_by_label_nonzero.json");
+    *state.response_body.lock().await = json!({"result": {"cancelled_orders": count}});
     let addr = start_mock_server(state.clone()).await;
 
     let client =
         DeriveHttpClient::with_credentials(base_url(addr), test_credentials(), Some(5), None, None)
             .unwrap();
-    let result = client
-        .cancel_by_label(&DeriveCancelByLabelParams::new(42, "CLIENT-ORDER-42"))
-        .await
-        .unwrap();
+    let mut params = DeriveCancelByLabelParams::new(42, "CLIENT-ORDER-42");
+    let mut expected_body = json!({"subaccount_id": 42, "label": "CLIENT-ORDER-42"});
+
+    if let Some(name) = instrument_name {
+        params = params.with_instrument_name(name);
+        expected_body["instrument_name"] = json!(name);
+    }
+
+    let result = client.cancel_by_label(&params).await.unwrap();
 
     let captured = state.captured().await;
     assert_eq!(captured.path, "/private/cancel_by_label");
-    assert_eq!(
-        captured.body,
-        json!({"subaccount_id": 42, "label": "CLIENT-ORDER-42"})
-    );
-    assert_eq!(result.cancelled_orders, 2);
+    assert_eq!(captured.body, expected_body);
+    assert_eq!(result.cancelled_orders, count);
 }
 
 #[rstest]

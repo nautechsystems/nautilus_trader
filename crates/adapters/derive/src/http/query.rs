@@ -273,12 +273,18 @@ impl DeriveCancelAllParams {
 }
 
 /// Params for `private/cancel_by_label`.
+///
+/// For a subaccount-wide cancel, use [`Self::new`] or set `instrument_name` to `None`
+/// in a struct literal. Use `..` in patterns that read only the subaccount and label.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 pub struct DeriveCancelByLabelParams {
     /// Owning subaccount identifier.
     pub subaccount_id: u64,
     /// User label to cancel.
     pub label: String,
+    /// Instrument to cancel on. Omit for a subaccount-wide cancellation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instrument_name: Option<Ustr>,
 }
 
 impl DeriveCancelByLabelParams {
@@ -287,7 +293,15 @@ impl DeriveCancelByLabelParams {
         Self {
             subaccount_id,
             label: label.into(),
+            instrument_name: None,
         }
+    }
+
+    /// Limits the cancellation to the given instrument.
+    #[must_use]
+    pub fn with_instrument_name(mut self, instrument_name: impl Into<Ustr>) -> Self {
+        self.instrument_name = Some(instrument_name.into());
+        self
     }
 }
 

@@ -599,7 +599,7 @@ impl DeriveHttpClient {
         self.send_private_once("private/cancel_all", params).await
     }
 
-    /// Cancels every open order for the given user label on the subaccount.
+    /// Cancels open orders with the given label, optionally scoped to an instrument.
     ///
     /// # Errors
     ///
@@ -783,14 +783,14 @@ impl DeriveHttpClient {
         let mut body_value = serde_json::to_value(params).map_err(DeriveHttpError::from)?;
         let body = serde_json::to_string(&body_value).map_err(DeriveHttpError::from);
 
-        let rate_class = rate_limit::rate_class_for_method(method);
-
         let instrument_name = instrument_name.or_else(|| {
             body_value
                 .get("instrument_name")
                 .and_then(Value::as_str)
                 .map(Ustr::from)
         });
+
+        let rate_class = rate_limit::rate_class_for_method(method, instrument_name.is_some());
 
         zeroize_json_value(&mut body_value);
         let body = SecretString::from(body?);

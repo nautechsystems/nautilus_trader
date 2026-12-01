@@ -44,7 +44,7 @@ use nautilus_core::{
     string::secret::SecretString,
 };
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de};
 use serde_json::{Value, value::RawValue};
 use ustr::Ustr;
 
@@ -718,10 +718,43 @@ fn validate_replace_order_scope(
 }
 
 /// Result returned by `private/cancel_by_label`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DeriveCancelByLabelResult {
     /// Confirmed count, or -1 for an unscoped acknowledgement requiring state confirmation.
     pub cancelled_orders: i64,
+}
+
+impl<'de> Deserialize<'de> for DeriveCancelByLabelResult {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct CancelCountVisitor;
+
+        impl<'de> de::Visitor<'de> for CancelCountVisitor {
+            type Value = DeriveCancelByLabelResult;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an object with an integer cancelled_orders field")
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: de::MapAccess<'de>,
+            {
+                #[derive(Deserialize)]
+                struct Fields {
+                    cancelled_orders: i64,
+                }
+
+                let Fields { cancelled_orders } =
+                    Fields::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                Ok(DeriveCancelByLabelResult { cancelled_orders })
+            }
+        }
+
+        deserializer.deserialize_map(CancelCountVisitor)
+    }
 }
 
 /// Result returned by `private/cancel_by_instrument`.

@@ -1362,7 +1362,7 @@ impl DeriveWebSocketSubscriptionHandle {
 
         self.remember_subscription(&channel);
         self.rate_limiter
-            .await_class_ready(rate_class_for_method(method), None)
+            .await_class_ready(rate_class_for_method(method, false), None)
             .await;
 
         let write = self
@@ -1643,7 +1643,10 @@ impl DeriveWsExecutionHandle {
 
             self.require_authenticated(method).await?;
             self.rate_limiter
-                .await_class_ready(rate_class_for_method(method), instrument.as_ref())
+                .await_class_ready(
+                    rate_class_for_method(method, instrument.is_some()),
+                    instrument.as_ref(),
+                )
                 .await;
             let cmd_tx = self.cmd_tx.read().await.clone();
 
@@ -1895,8 +1898,7 @@ impl DeriveWsExecutionHandle {
         .map(Some)
     }
 
-    /// Cancels every open order with the given label via
-    /// `private/cancel_by_label`.
+    /// Cancels open orders with the given label, optionally scoped to an instrument.
     ///
     /// # Errors
     ///
@@ -1908,14 +1910,17 @@ impl DeriveWsExecutionHandle {
         self.require_authenticated(methods::PRIVATE_CANCEL_BY_LABEL)
             .await?;
         let cmd_tx = self.cmd_tx.read().await.clone();
-        send_request_typed(
+        let value = send_raw_with_rate_limit(
             &self.rate_limiter,
             &cmd_tx,
             methods::PRIVATE_CANCEL_BY_LABEL,
             params,
             self.request_timeout,
+            RequestRateLimit::Await(params.instrument_name),
+            None,
         )
-        .await
+        .await?;
+        Ok(serde_json::from_str(value.get())?)
     }
 
     /// Returns currently untriggered trigger orders via
@@ -1968,7 +1973,7 @@ impl DeriveWsExecutionHandle {
         instrument_name: &Ustr,
     ) -> Result<MatchingRateLimitReservation> {
         self.require_authenticated(operation).await?;
-        debug_assert_eq!(rate_class_for_method(operation), RateClass::Matching);
+        debug_assert_eq!(rate_class_for_method(operation, true), RateClass::Matching);
         let quota = self
             .rate_limiter
             .reserve_matching_ready(instrument_name)
@@ -2112,7 +2117,10 @@ where
 
     if let RequestRateLimit::Await(instrument_name) = rate_limit {
         rate_limiter
-            .await_class_ready(rate_class_for_method(method), instrument_name.as_ref())
+            .await_class_ready(
+                rate_class_for_method(method, instrument_name.is_some()),
+                instrument_name.as_ref(),
+            )
             .await;
     }
 
@@ -3233,6 +3241,96 @@ mod tests {
             cmd_rx.try_recv(),
             Err(tokio::sync::mpsc::error::TryRecvError::Empty)
         ));
+    }
+
+    #[rstest]
+    #[case::scoped(Some("ETH-PERP"), 0, 3, 50)]
+    #[case::unscoped(None, -1, 5, 48)]
+    #[tokio::test]
+    async fn test_http_and_websocket_charge_label_cancel_budget_by_scope(
+        #[case] instrument: Option<&str>,
+        #[case] count: i64,
+        #[case] matching_remaining: u32,
+        #[case] endpoint_remaining: u32,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let result = serde_json::json!({"cancelled_orders": count});
+        let response = serde_json::json!({"result": result});
+
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().route(
+                    "/private/cancel_by_label",
+                    post(move || async { Json(response) }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+
+        let wallet = "0x000000000000000000000000000000000000ab03";
+        let http = DeriveHttpClient::with_credentials(
+            format!("http://{address}"),
+            DeriveCredentials::new(wallet, SESSION_KEY_HEX).unwrap(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let ws = DeriveWebSocketClient::with_credentials(
+            Some(format!("ws://{address}/ws")),
+            DeriveEnvironment::Testnet,
+            TransportBackend::default(),
+            None,
+            DeriveWsCredentials::new(wallet, SESSION_KEY_HEX).unwrap(),
+            None,
+            None,
+        );
+        let handle = ws.execution_handle();
+        handle.auth_tracker.succeed();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        *handle.cmd_tx.write().await = cmd_tx;
+        let mut params = DeriveCancelByLabelParams::new(42, "same-label");
+        if let Some(name) = instrument {
+            params = params.with_instrument_name(name);
+        }
+
+        let http_result = http.cancel_by_label(&params).await.unwrap();
+        let cancel = handle.cancel_by_label(&params);
+        tokio::pin!(cancel);
+        assert!(futures_util::poll!(cancel.as_mut()).is_pending());
+
+        let HandlerCommand::Request {
+            method,
+            response_tx,
+            ..
+        } = cmd_rx.try_recv().unwrap()
+        else {
+            panic!("expected a label cancel request");
+        };
+
+        assert_eq!(method, methods::PRIVATE_CANCEL_BY_LABEL);
+        response_tx
+            .send(Ok(serde_json::value::to_raw_value(&result).unwrap()))
+            .unwrap();
+        let ws_result = cancel.await.unwrap();
+        server.abort();
+
+        assert_eq!(http_result.cancelled_orders, count);
+        assert_eq!(ws_result.cancelled_orders, count);
+
+        for (class, remaining) in [
+            (RateClass::Matching, matching_remaining),
+            (RateClass::CancelByLabel, endpoint_remaining),
+        ] {
+            for _ in 0..remaining {
+                assert_eq!(handle.rate_limiter.try_class_ready(class, None), Ok(0));
+            }
+
+            assert!(handle.rate_limiter.try_class_ready(class, None).is_err());
+        }
     }
 
     #[tokio::test]

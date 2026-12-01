@@ -625,7 +625,7 @@ impl DeriveExecutionClient {
         let http_client = self.http_client.clone();
         let ws_exec = self.ws_exec.clone();
         let subaccount_id = self.credential.subaccount_id();
-        let venue_symbol = format_venue_symbol(&cmd.instrument_id)?.to_string();
+        let venue_symbol = format_venue_symbol(&cmd.instrument_id)?;
         let emitter = self.emitter.clone();
         let clock = self.clock;
         let account_id = self.core.account_id;
@@ -686,10 +686,10 @@ impl DeriveExecutionClient {
                     .await
                     .map(|()| None),
                 None => ws_exec
-                    .cancel_by_label(&DeriveCancelByLabelParams::new(
-                        subaccount_id,
-                        client_order_id.as_str(),
-                    ))
+                    .cancel_by_label(
+                        &DeriveCancelByLabelParams::new(subaccount_id, client_order_id.as_str())
+                            .with_instrument_name(venue_symbol),
+                    )
                     .await
                     .map(|result| {
                         if result.cancelled_orders == 0 {

@@ -872,6 +872,9 @@ binding is proved, normal rate limits and the full venue response timeout apply.
   individual or batch cancel for the same nonterminal order with `OrderCancelDenied`. Batch cancels
   must first pass the [bulk cancellation checks](#bulk-cancellation).
 
+When a regular order has no venue order ID and can use the fallback, the adapter cancels by label
+on the instrument in the command. The same label on another instrument is outside that request.
+
 See [Order rejection semantics](#order-rejection-semantics) for responses after enqueue.
 
 ### Bulk cancellation
@@ -1013,12 +1016,13 @@ failures. Only `OrderRejected` terminates the order; modify and cancel rejection
   as `OrderRejected` with `due_post_only=true`.
 - Rate-limit responses (`-32000 Rate limit exceeded`), where the gateway rejects the request
   before the matching engine sees it.
-- A successful `private/cancel_by_label` response with `cancelled_orders == 0`, which means
-  no open order matched the client order ID label.
+- A scoped `private/cancel_by_label` response with `cancelled_orders == 0`, which means
+  no open order matched the client order ID label on the requested instrument.
 
 An unscoped `private/cancel_by_label` response with `cancelled_orders == -1` acknowledges the request.
-Positive counts also wait for private order updates. Neither response produces an `OrderCanceled` event
-without confirmed order state. `query_order` uses the shared order-status lookup for reconciliation.
+A positive count confirms how many orders the venue canceled. The adapter waits for a private order update
+or reconciliation to confirm the state of each order. An unexpected `-1` on a scoped request also leaves
+the outcome unresolved. `query_order` uses the shared order-status lookup for reconciliation.
 
 #### Post-only classification
 
@@ -1108,17 +1112,14 @@ The adapter charges the following local budgets.
 | Operation                                                         | Budgets charged         |
 | ----------------------------------------------------------------- | ----------------------- |
 | Order, replace, cancel, cancel-by-nonce, and cancel-by-instrument | Matching and instrument |
-| Unscoped `cancel_by_label`                                        | Matching and endpoint   |
+| Scoped `cancel_by_label`                                          | Matching and instrument |
+| Unscoped `cancel_by_label`                                        | Endpoint only           |
 | `cancel_all`                                                      | Endpoint only           |
 | `cancel_trigger_order` and trigger-order reads                    | Non-matching            |
 
 Per-instrument configuration applies to perpetuals, spot, and options independently of the wallet matching
 allowance. Raw HTTP requests with `instrument_name` in the body also consume instrument credit. Trigger
 creation uses `private/order` and reserves matching quota before signing.
-
-The adapter's typed `cancel_by_label` request has no instrument scope. Derive charges its matching budget
-for label cancellations scoped to an instrument and its per-method budget for unscoped cancellations.
-[Derive rate limit classes](https://docs.derive.xyz/rate-limits)
 
 The first explicit wallet and instrument settings apply to the shared limiter. A later constructor
 with unset options preserves them. The limiter ignores conflicting explicit settings and logs a
