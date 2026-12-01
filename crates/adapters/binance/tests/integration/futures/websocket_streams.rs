@@ -774,6 +774,15 @@ async fn test_replacement_topics_after_delayed_markers() {
 
 #[tokio::test]
 async fn test_replacement_topics_after_marker_before_active() {
+    check_marker_before_active(false).await;
+}
+
+#[tokio::test]
+async fn test_set_client_before_active_restores_topics() {
+    check_marker_before_active(true).await;
+}
+
+async fn check_marker_before_active(install_during_handoff: bool) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut feed = HandlerPeer::new(Quota::with_period(Duration::from_millis(1)).unwrap());
     let (hold, mut held) = tokio::sync::mpsc::unbounded_channel();
@@ -789,7 +798,7 @@ async fn test_replacement_topics_after_marker_before_active() {
         }
     });
     let timeout_ms = 10_000;
-    let (client, mut first) = feed
+    let (client, first) = feed
         .connect(&listener, hold, Some(sink), |config| {
             config.connect_timeout_ms = Some(timeout_ms);
         })
@@ -797,15 +806,34 @@ async fn test_replacement_topics_after_marker_before_active() {
     let reconnect = client.reconnect_handle();
     let epoch = client.connection_epoch_atomic();
     let mode = client.connection_mode_atomic();
-    feed.commands.send(Command::SetClient(client)).unwrap();
+    let (replacement, mut original) = if install_during_handoff {
+        let (_, original) = feed.attach(&listener, feed.raw.clone()).await;
+        (Some(client), original)
+    } else {
+        feed.commands.send(Command::SetClient(client)).unwrap();
+        (None, first)
+    };
     let keep = "ethusdt@trade";
     feed.commands
         .send(Command::Subscribe {
             streams: vec![keep.into()],
         })
         .unwrap();
-    let initial = feed.command(&mut first, "initial subscription").await;
+    let initial = feed.command(&mut original, "initial subscription").await;
     assert_eq!(initial["params"], json!([keep]));
+
+    if install_during_handoff {
+        feed.commands
+            .send(Command::Unsubscribe {
+                streams: vec!["solusdt@trade".into()],
+                correlation: Some(41),
+            })
+            .unwrap();
+        let removal = feed
+            .command(&mut original, "unacknowledged unsubscribe")
+            .await;
+        assert_eq!(removal["method"], "UNSUBSCRIBE");
+    }
 
     assert_eq!(
         reconnect.request_reconnect(),
@@ -832,6 +860,15 @@ async fn test_replacement_topics_after_marker_before_active() {
     // premature replay past its active-wait deadline while still in that window.
     tokio::time::pause();
     assert!(ConnectionMode::from_atomic(&mode).is_reconnect());
+
+    if let Some(client) = replacement {
+        feed.commands.send(Command::SetClient(client)).unwrap();
+        assert!(
+            matches!(within("old client's abandoned unsubscribe", feed.handler.next()).await,
+            Some(BinanceFuturesWsStreamsMessage::Reconnected(ids)) if ids == [41])
+        );
+    }
+
     assert!(feed.deliver_marker(earlier).await.is_empty());
     assert!(feed.handler.next().now_or_never().is_none());
     tokio::time::advance(Duration::from_millis(timeout_ms + 1)).await;

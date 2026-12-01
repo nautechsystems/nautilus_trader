@@ -60,6 +60,12 @@ use crate::common::{
 
 type SubscriptionSend = Pin<Box<dyn Future<Output = (u64, Result<(), SendError>)> + Send + Sync>>;
 
+fn active_epoch(client: &WebSocketClient) -> Option<u64> {
+    // Sample the writer first: its epoch advances before the transport becomes active
+    let epoch = client.connection_epoch();
+    client.is_active().then_some(epoch)
+}
+
 fn subscription_send(
     client: Arc<WebSocketClient>,
     epoch: u64,
@@ -100,7 +106,8 @@ pub struct BinanceFuturesDataWsFeedHandler {
     #[allow(dead_code)]
     out_tx: tokio::sync::mpsc::UnboundedSender<BinanceFuturesWsStreamsMessage>,
     inner: Option<Arc<WebSocketClient>>,
-    connection_epoch: u64,
+    // None while a newly installed byte-only client is waiting for its active marker
+    connection_epoch: Option<u64>,
     sending: Option<SubscriptionSend>,
     assigned_streams: Option<Arc<Mutex<Vec<String>>>>,
     // Commands already in the pool queue at handoff, and the slot's intent at that point
@@ -153,7 +160,7 @@ impl BinanceFuturesDataWsFeedHandler {
             raw_rx,
             out_tx,
             inner: None,
-            connection_epoch: 0,
+            connection_epoch: Some(0),
             sending: None,
             assigned_streams: None,
             queued_at_handoff: None,
@@ -262,7 +269,7 @@ impl BinanceFuturesDataWsFeedHandler {
         client: Arc<WebSocketClient>,
     ) -> Option<BinanceFuturesWsStreamsMessage> {
         if matches!(self.raw_rx, RawFrames::Payloads(_)) {
-            self.connection_epoch = client.connection_epoch();
+            self.connection_epoch = active_epoch(&client);
         }
 
         self.inner = Some(client);
@@ -281,6 +288,9 @@ impl BinanceFuturesDataWsFeedHandler {
 
         let Some(client) = &self.inner else {
             log::warn!("Cannot subscribe: no client connected");
+            return;
+        };
+        let Some(epoch) = self.connection_epoch else {
             return;
         };
 
@@ -305,7 +315,7 @@ impl BinanceFuturesDataWsFeedHandler {
 
         self.sending = Some(subscription_send(
             Arc::clone(client),
-            self.connection_epoch,
+            epoch,
             request_id,
             json,
         ));
@@ -329,6 +339,9 @@ impl BinanceFuturesDataWsFeedHandler {
             log::warn!("Cannot unsubscribe: no client connected");
             return;
         };
+        let Some(epoch) = self.connection_epoch else {
+            return;
+        };
 
         let request = BinanceFuturesWsSubscribeRequest {
             method: BinanceWsMethod::Unsubscribe,
@@ -349,7 +362,7 @@ impl BinanceFuturesDataWsFeedHandler {
 
         self.sending = Some(subscription_send(
             Arc::clone(client),
-            self.connection_epoch,
+            epoch,
             request_id,
             json,
         ));
@@ -362,12 +375,12 @@ impl BinanceFuturesDataWsFeedHandler {
     ) -> Option<BinanceFuturesWsStreamsMessage> {
         if raw == RECONNECTED.as_bytes() {
             if let Some(epoch) = epoch {
-                self.connection_epoch = epoch;
+                self.connection_epoch = Some(epoch);
             } else if let Some(client) = &self.inner {
                 // Byte-only notifications have no owner. The writer advances its epoch
                 // before activation, so a late marker must not claim a still-inactive epoch.
-                let current = client.connection_epoch();
-                if self.connection_epoch == current || !client.is_active() {
+                let current = active_epoch(client);
+                if current.is_none() || self.connection_epoch == current {
                     return Some(BinanceFuturesWsStreamsMessage::Reconnected(Vec::new()));
                 }
                 self.connection_epoch = current;
@@ -431,7 +444,7 @@ impl BinanceFuturesDataWsFeedHandler {
         }
 
         // Replay already processed intent before dequeuing newer subscription changes
-        if !streams.is_empty() {
+        if self.connection_epoch.is_some() && !streams.is_empty() {
             self.send_subscribe(streams);
         }
 
