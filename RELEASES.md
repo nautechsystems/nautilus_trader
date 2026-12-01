@@ -6,6 +6,9 @@ Released on TBD (UTC).
 
 ### Breaking Changes
 
+- Changed Lighter `DAY` orders to expire at UTC midnight. Submit at least five minutes and one second
+  before midnight and use matching expiries across nonzero-expiry legs in native order groups
+
 ### Security
 
 ### Fixes

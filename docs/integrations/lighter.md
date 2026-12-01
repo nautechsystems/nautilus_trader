@@ -516,14 +516,17 @@ and Nautilus numeric codes differ.
 - OCO siblings use `reduce_only` and share the same side and quantity. The pair contains one stop-loss
   (`STOP_MARKET` or `STOP_LIMIT`) and one take-profit (`MARKET_IF_TOUCHED` or `LIMIT_IF_TOUCHED`).
 
-Venue expiries depend on the leg:
+| Group leg                             | Venue expiry                                       |
+| ------------------------------------- | -------------------------------------------------- |
+| `MARKET` parent or `IOC` limit parent | `0`                                                |
+| Other `LIMIT` parent                  | Same expiry as the children                        |
+| Conditional child or OCO sibling      | Shared nonzero expiry for all children or siblings |
 
-- Children share a nonzero expiry.
-- Market and IOC limit parents use zero expiry.
-- Other limit parents share the child expiry.
+Default 28-day expiries share one timestamp. `DAY` and native `GTD` legs keep their own deadlines.
+The adapter denies groups with different nonzero expiries, such as a `DAY` limit entry with
+`GTC` bracket exits.
 
-Default expiries use one timestamp. Explicit GTD expiries must match all other nonzero group expiries
-before dispatch.
+A `DAY` bracket's untriggered exits expire at UTC midnight, even if its position remains open.
 
 The wire shapes follow the [Go SDK validation](https://github.com/elliottech/lighter-go/blob/9d38261d1a4cc5c7211b383ba07a4d6e41604708/types/txtypes/create_grouped_orders.go).
 The adapter also requires reduce-only OTO children and matching requested quantities to preserve Nautilus exit semantics.
@@ -632,7 +635,7 @@ a resting order from the same account, price-only and combined price/quantity ch
 | Time in force  | Perpetuals | Spot | Notes                                                                         |
 | -------------- | ---------- | ---- | ----------------------------------------------------------------------------- |
 | `GTC`          | ✓          | ✓    | Limit-style uses `GoodTillTime`; market-style uses `IOC`.                     |
-| `DAY`          | ✓          | ✓    | Limit and conditional orders only; uses the 28-day fallback expiry.           |
+| `DAY`          | ✓          | ✓    | Limit and conditional orders only. Expiry is the next UTC midnight.           |
 | `GTD`          | ✓          | ✓    | Limit and conditional orders only; see [GTD policy](#gtd-policy).             |
 | `IOC`          | ✓          | ✓    | Plain `MARKET`/`LIMIT` use expiry `0`; conditional limit uses trigger expiry. |
 | `FOK`          | -          | -    | *Not supported by Lighter*.                                                   |
@@ -648,8 +651,14 @@ market-style `GoodTillTime`. Nautilus time-in-force support and expiry depend on
 - Conditional limit orders accept Nautilus `IOC`: the trigger rests with positive expiry, then
   the child executes as `ImmediateOrCancel`.
 
-Without explicit GTD expiry, limit-style `GTC`, `DAY`, and `GTD`, and conditional `GTC`, `DAY`, and
+Without an explicit GTD expiry, limit-style `GTC` and `GTD`, conditional `GTC`, and conditional
 limit-style `IOC` use now plus 28 days. Lighter rejected `-1` in these paths with `21711 invalid expiry`.
+
+The adapter sets the native `DAY` expiry even when `use_gtd = false`. It denies an order when less
+than five minutes and one second remain to its deadline at preparation or signing.
+Reports map `DAY` orders with venue `GoodTillTime` or `PostOnly` to `GTD` with `expire_time`.
+Reports with venue `ImmediateOrCancel` show `IOC` and omit `expire_time`, including for
+conditional market orders with a trigger expiry.
 
 #### GTD policy
 
