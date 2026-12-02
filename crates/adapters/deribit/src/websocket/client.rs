@@ -235,8 +235,9 @@ impl DeribitWebSocketClient {
     }
 
     pub(crate) fn begin_shutdown(&self) {
-        self.handler_tasks.begin_shutdown();
         self.signal.store(true, Ordering::Relaxed);
+        self.handler_tasks.begin_shutdown();
+        self.cancellation_token.cancel();
     }
 
     /// Configures socket state reporting and reconnect control.
@@ -546,8 +547,8 @@ impl DeribitWebSocketClient {
         );
 
         if !self.handler_tasks.is_open() || !self.handler_tasks.is_empty() {
-            self.handler_tasks.begin_shutdown();
             self.signal.store(true, Ordering::Relaxed);
+            self.handler_tasks.begin_shutdown();
             self.finish_handler()
                 .await
                 .map_err(|e| anyhow::anyhow!("failed to stop prior WebSocket handler: {e}"))?;
@@ -562,6 +563,11 @@ impl DeribitWebSocketClient {
         // Reset stop signal and subscription state so callers can
         // resubscribe cleanly after a manual disconnect/connect cycle.
         self.signal.store(false, Ordering::Relaxed);
+
+        if self.cancellation_token.is_cancelled() {
+            self.cancellation_token = CancellationToken::new();
+        }
+
         self.subscriptions_state.clear();
         self.book_depth_subs.lock().await.clear();
 
@@ -643,6 +649,7 @@ impl DeribitWebSocketClient {
             self.bars_timestamp_on_close,
             self.subscribe_errors.clone(),
         )
+        .with_cancellation_token(self.handler_tasks.cancellation_token())
         .with_instruments_cache(Arc::clone(&self.instruments_cache));
 
         handler.set_book_depth_subs(self.book_depth_subs.clone());
@@ -1914,6 +1921,17 @@ mod tests {
         },
         http::models::DeribitInstrument,
     };
+
+    #[rstest]
+    fn shutdown_from_a_clone_cancels_the_active_retry_token() {
+        let client = DeribitWebSocketClient::new_public(DeribitEnvironment::Testnet, None).unwrap();
+        let stale = client.clone();
+        let active = client.handler_tasks.cancellation_token();
+
+        stale.begin_shutdown();
+
+        assert!(active.is_cancelled());
+    }
 
     #[tokio::test]
     async fn routed_spot_rejects_trades_and_charts_but_subscribes_books() {

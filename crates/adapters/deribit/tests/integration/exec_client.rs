@@ -3401,6 +3401,30 @@ async fn test_explicit_scope_omits_cached_out_of_scope_orders() {
 
 #[rstest]
 #[tokio::test]
+async fn test_unreadable_position_fails_the_report_request() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut position = reconciliation_position("BTC-PERPETUAL", 1);
+    position["direction"] = json!("zero");
+    *state.positions_result.lock().await = Some(json!([position]));
+    let mut client = connect_scoped_client(addr, None).await;
+
+    let error = client
+        .generate_position_status_reports(&position_reports_command(None))
+        .await
+        .expect_err("zero direction with a non-zero size fails the request");
+    client.disconnect().await.unwrap();
+
+    let source = error.source().map_or_default(ToString::to_string);
+
+    assert_eq!(
+        error.to_string(),
+        "failed to parse position BTC-PERPETUAL.DERIBIT"
+    );
+    assert!(source.contains("has non-zero size"), "source was {source}");
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_flat_uncached_position_does_not_fail_reconciliation() {
     let (addr, state) = start_test_server().await.unwrap();
     *state.positions_result.lock().await =

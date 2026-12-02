@@ -71,7 +71,7 @@ use ustr::Ustr;
 
 use super::{
     enums::{DeribitBookMsgType, DeribitHeartbeatType, DeribitWsChannel, DeribitWsMethod},
-    error::DeribitWsError,
+    error::{DeribitWsError, map_ws_retry_error, should_retry_deribit_ws_error},
     failure::{
         REASON_CANCELED, classify_deribit_command_failure, classify_deribit_venue_error,
         sanitize_strategy_reason, terminal_reason,
@@ -280,6 +280,7 @@ pub type OrderSignature = (Decimal, Option<Decimal>, Option<Decimal>);
 pub struct DeribitWsFeedHandler {
     clock: &'static AtomicTime,
     signal: Arc<AtomicBool>,
+    cancellation_token: CancellationToken,
     inner: Option<Arc<WebSocketClient>>,
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
     pending_command: Option<HandlerCommand>,
@@ -341,6 +342,7 @@ impl DeribitWsFeedHandler {
         Self {
             clock: get_atomic_clock_realtime(),
             signal,
+            cancellation_token: CancellationToken::new(),
             inner: None,
             cmd_rx,
             pending_command: None,
@@ -375,6 +377,11 @@ impl DeribitWsFeedHandler {
             pending_outgoing: VecDeque::new(),
             subscribe_errors,
         }
+    }
+
+    pub(super) fn with_cancellation_token(mut self, cancellation_token: CancellationToken) -> Self {
+        self.cancellation_token = cancellation_token;
+        self
     }
 
     pub(super) fn with_instruments_cache(
@@ -478,6 +485,7 @@ impl DeribitWsFeedHandler {
     ) -> BoxFuture<'static, Result<(), DeribitWsError>> {
         let client = self.inner.clone();
         let retry_manager = self.retry_manager.clone();
+        let cancellation_token = self.cancellation_token.clone();
         let keys_owned: Option<Vec<Ustr>> = rate_limit_keys.map(<[Ustr]>::to_vec);
         Box::pin(async move {
             let Some(client) = client else {
@@ -498,9 +506,10 @@ impl DeribitWsFeedHandler {
                                 .map_err(|e| DeribitWsError::Send(e.to_string()))
                         }
                     },
-                    |e| matches!(e, DeribitWsError::Send(_)),
-                    |e| DeribitWsError::Timeout(e.to_string()),
+                    should_retry_deribit_ws_error,
+                    map_ws_retry_error,
                 )
+                .cancellation_token(&cancellation_token)
                 .execute()
                 .await
         })
