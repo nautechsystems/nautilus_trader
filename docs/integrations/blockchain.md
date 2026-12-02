@@ -1066,7 +1066,7 @@ At most one transaction can be in flight across wraps, approvals, and swaps:
 - After signing, the slot stays claimed through persistence, broadcast, finality, and required
   order-event persistence.
 - A persistence error keeps the slot claimed because Postgres may have committed before the client
-  lost the acknowledgement.
+  lost the acknowledgement. A reconnect releases the slot if the durable intent is still `prepared`.
 - Cancelling an operation during persistence or broadcast does not release the slot and admit a new
   transaction.
 
@@ -1211,14 +1211,17 @@ durable.
 
 On connect, the client reloads the active signer intent before enabling new signing:
 
-- An unsigned `prepared` intent becomes `recoverable` and inactive.
+- A legacy `recoverable` intent that still has signed bytes fails connect first, rather than releasing
+  its nonce.
+- With no active intent, the client releases any local in-flight slot left by an earlier failure,
+  such as a terminal marker whose commit acknowledgement was lost.
+- An unsigned `prepared` intent becomes `recoverable` and inactive. After that transition commits,
+  the client releases its local in-flight slot.
 - A `signed` intent remains active and keeps its nonce reserved. Connect fails until an explicit
   recovery decision is available.
 - A durable `broadcast` intent may resend only the exact authenticated stored bytes, and only after
   the three-source rebroadcast checks pass. Later states restore the local in-flight slot and
   observe the current hash without another send.
-- A legacy `recoverable` intent that still has signed bytes also fails connect rather than releasing
-  its nonce.
 - A restored wrap or approve revalidates destination, calldata, and value, including a same-nonce
   replacement, then reruns its live postcondition before reporting success.
 - A swap also requires its order, instrument, and pool to be restored in the engine cache. Missing

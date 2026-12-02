@@ -1210,6 +1210,7 @@ impl BlockchainExecutionClient {
             .get_active_execution_intent(self.chain.chain_id, &wallet_address)
             .await?
         else {
+            *self.in_flight.lock() = None;
             return Ok(());
         };
         anyhow::ensure!(
@@ -1223,7 +1224,7 @@ impl BlockchainExecutionClient {
             database
                 .mark_execution_intent_recoverable(intent.id)
                 .await?;
-            release_preparing_slot(&self.in_flight);
+            *self.in_flight.lock() = None;
             return Ok(());
         }
 
@@ -1862,9 +1863,10 @@ struct RecoveryTransaction {
 ///
 /// The slot is claimed before any preparation RPC call so the `pending` nonce read stays
 /// authoritative: a second transaction is rejected before it can sign. A claim is released
-/// only when preparation fails before signing; from persistence onward the slot is never
-/// released on failure, because the database may have committed before its acknowledgement
-/// was lost.
+/// when preparation fails before signing. From persistence onward a failure keeps the slot,
+/// because the database may have committed before its acknowledgement was lost; connect-time
+/// recovery releases it once the database shows that no active intent owns the signer and no
+/// released intent retains signed bytes.
 #[derive(Clone, Copy, Debug)]
 enum InFlightSlot {
     /// Claimed before preparation; no signed transaction exists yet.
@@ -16338,6 +16340,148 @@ mod tests {
         drop_execution_schema(&admin_pool, &schema).await;
     }
 
+    #[allow(unsafe_code)] // env-var mutation uses the test client's dedicated signer variable
+    #[tokio::test]
+    async fn reconnect_releases_stale_slot_after_payload_rollback() {
+        let state = ready_rpc_state()
+            .with_response("eth_getTransactionReceipt", RECEIPT_NULL)
+            .with_send_raw_transaction_echo();
+
+        let Some((admin_pool, schema, mut client, _)) =
+            execution_client_with_database("execution_payload_rollback_restart_test", state).await
+        else {
+            return;
+        };
+
+        // SAFETY: this test binary owns the dedicated test signer variable
+        unsafe { std::env::set_var("BLOCKCHAIN_TEST_PRIVATE_KEY", TEST_PRIVATE_KEY) };
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {schema}.execution_transaction_hash \
+             ADD CONSTRAINT execution_hash_reject CHECK (FALSE)"
+        )))
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+        client
+            .wrap(U256::from(1_000_000_000_000_000_u64))
+            .await
+            .unwrap_err();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {schema}.execution_transaction_hash DROP CONSTRAINT execution_hash_reject"
+        )))
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+        client.disconnect().await.unwrap();
+        let _events = start_with_events(&mut client);
+
+        client.connect().await.unwrap();
+        let released = *client.in_flight.lock();
+        // The fixture chain stays behind the finalized tip that connect records, so the admitted
+        // wrap reserves its intent and then stops before signing
+        client
+            .wrap(U256::from(2_000_000_000_000_000_u64))
+            .await
+            .unwrap_err();
+
+        assert!(released.is_none(), "was: {released:?}");
+        assert_eq!(
+            execution_intent_markers(&admin_pool, &schema).await,
+            vec![
+                ("wrap".into(), "recoverable".into(), false, false),
+                ("wrap".into(), "recoverable".into(), false, false),
+            ]
+        );
+
+        drop_execution_schema(&admin_pool, &schema).await;
+    }
+
+    #[tokio::test]
+    async fn restart_keeps_stale_slot_when_recoverable_commit_fails() {
+        let Some((admin_pool, schema, client, _)) = execution_client_with_database(
+            "execution_recoverable_commit_restart_test",
+            ready_rpc_state(),
+        )
+        .await
+        else {
+            return;
+        };
+
+        let database = client.cache.database.as_ref().unwrap();
+        let intent = reserve_test_wrap_intent(database).await;
+        let tx_hash = B256::from([0x55; 32]);
+        *client.in_flight.lock() = Some(InFlightSlot::AwaitingFinality(InFlightTransaction {
+            intent_id: intent.id,
+            nonce: 7,
+            tx_hash,
+            purpose: TransactionPurpose::Wrap,
+        }));
+
+        install_recoverable_commit_rejection(&admin_pool, &schema).await;
+
+        let error = client.reconcile_unresolved_execution().await.unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to commit recoverable transition"),
+            "was: {error}"
+        );
+        assert_eq!(awaiting_in_flight(&client).tx_hash, tx_hash);
+
+        drop_execution_schema(&admin_pool, &schema).await;
+    }
+
+    #[allow(unsafe_code)] // env-var mutation uses the test client's dedicated signer variable
+    #[tokio::test]
+    async fn reconnect_releases_stale_slot_after_terminal_marker() {
+        let state = ready_rpc_state()
+            .with_response("eth_getTransactionReceipt", RECEIPT_NULL)
+            .with_send_raw_transaction_echo();
+
+        let Some((admin_pool, schema, mut client, _)) =
+            execution_client_with_database("execution_terminal_marker_restart_test", state).await
+        else {
+            return;
+        };
+
+        // SAFETY: this test binary owns the dedicated test signer variable
+        unsafe { std::env::set_var("BLOCKCHAIN_TEST_PRIVATE_KEY", TEST_PRIVATE_KEY) };
+        client
+            .wrap(U256::from(1_000_000_000_000_000_u64))
+            .await
+            .unwrap_err();
+        let in_flight = awaiting_in_flight(&client);
+        // A terminal marker committed without releasing the slot stands in for one whose
+        // commit acknowledgement was lost
+        let database = client.cache.database.as_ref().unwrap();
+        database
+            .record_execution_status(
+                in_flight.intent_id,
+                &in_flight.tx_hash.to_string(),
+                TransactionStatus::Reverted,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        database
+            .mark_execution_event_emitted(in_flight.intent_id, "terminal")
+            .await
+            .unwrap();
+        client.disconnect().await.unwrap();
+        let _events = start_with_events(&mut client);
+
+        client.connect().await.unwrap();
+
+        assert!(client.in_flight.lock().is_none());
+
+        drop_execution_schema(&admin_pool, &schema).await;
+    }
+
     #[tokio::test]
     async fn protected_restart_authenticates_envelope_before_recovery() {
         let initial_state = broadcast_rpc_state()
@@ -16582,6 +16726,12 @@ mod tests {
         .execute(&admin_pool)
         .await
         .unwrap();
+        *client.in_flight.lock() = Some(InFlightSlot::AwaitingFinality(InFlightTransaction {
+            intent_id: intent.id,
+            nonce: 7,
+            tx_hash,
+            purpose: TransactionPurpose::Wrap,
+        }));
 
         let error = client.reconcile_unresolved_execution().await.unwrap_err();
 
@@ -16591,7 +16741,7 @@ mod tests {
                 .contains("retains signed transaction bytes"),
             "was: {error}"
         );
-        assert!(client.in_flight.lock().is_none());
+        assert_eq!(awaiting_in_flight(&client).tx_hash, tx_hash);
         assert!(
             state
                 .recorded_requests()
@@ -16718,7 +16868,7 @@ mod tests {
             return;
         };
         let database = first_client.cache.database.as_ref().unwrap().clone();
-        let (_, _, raw_tx) =
+        let (_, tx_hash, raw_tx) =
             persist_test_wrap_broadcast(&database, first_client.payload_keys.as_deref()).await;
         let payload_keys = first_client.payload_keys.clone();
         drop(first_client);
@@ -16743,6 +16893,7 @@ mod tests {
             .into_iter()
             .filter(|request| request["method"] == "eth_sendRawTransaction")
             .collect::<Vec<_>>();
+        assert_eq!(awaiting_in_flight(&restarted).tx_hash, tx_hash);
         assert_eq!(broadcasts.len(), 1);
         assert_eq!(broadcasts[0]["params"][0], hex::encode_prefixed(&raw_tx));
         assert_eq!(
