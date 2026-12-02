@@ -20,6 +20,7 @@ Released on TBD (UTC).
 
 - Fixed missing `to_dict` and `from_dict` on Python `PositionOpened`, `PositionChanged`, and `PositionClosed`
 - Fixed `LiveNode` disposal hanging when Redis cache writes stall (#5737)
+- Fixed Redis message-bus workers staying active after asynchronous close
 - Fixed Deribit data and execution repeated connect reporting ready while the WebSocket is reconnecting
 - Fixed Deribit execution client skipping instrument reload after reset
 - Fixed Deribit execution client dispose leaving the WebSocket open
