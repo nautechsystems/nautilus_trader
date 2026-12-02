@@ -7,6 +7,7 @@ Released on TBD (UTC).
 - Added `Cache` accessors to discover market data IDs, custom data types, currencies, yield curves, and client routes
 - Added indexed `Cache` reads for instrument statuses and position snapshots
 - Added `events_ref` to `OrderAny` and `AccountAny` to read event histories without cloning
+- Added `OrderBook::update_trade` to update an L1 book from a price, size, and timestamp
 - Added Architect AX index price subscriptions
 
 ### Breaking Changes
@@ -44,6 +45,7 @@ Released on TBD (UTC).
 ### Internal Improvements
 
 - Reduced allocations in trading command dispatch, backtest queue draining, and initial order event lookup
+- Optimized backtest `LAST` and `MID` bar execution by skipping unused trade ID generation
 - Optimized Architect AX funding rate polling with one poller for all subscribed instruments
 - Improved Derive market orders to price from the cached quote without a REST request
 - Improved Derive single-instrument ticker requests to use `public/get_ticker`
