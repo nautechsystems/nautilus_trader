@@ -341,7 +341,7 @@ and prioritize ongoing maintenance.
 | Order book snapshot (REST)     | -         | *Not supported.* The venue has no book snapshot endpoint.               |
 | Historical book deltas (REST)  | -         | *Not supported.* The venue has no historical book endpoint.             |
 | Quotes (`ticker_slim`)         | ✓         | Channel: `ticker_slim.{instrument}.{interval}`.                         |
-| Quote snapshot (REST)          | ✓         | `public/get_tickers`, up to one `QuoteTick` per instrument request.     |
+| Quote snapshot (REST)          | ✓         | `public/get_ticker`, up to one `QuoteTick` per instrument request.      |
 | Historical quotes (REST)       | -         | *Not supported.* The venue exposes ticker snapshots only.               |
 | Trades                         | ✓         | Channel: `trades.{instrument_type}.{currency}`.                         |
 | Historical trades (REST)       | ✓         | Chronological and deduplicated; `limit` retains the newest trades.      |
@@ -354,7 +354,7 @@ and prioritize ongoing maintenance.
 | Instrument status              | -         | *Not supported.* The instrument definition carries `is_active`.         |
 | Instrument close               | -         | *Not supported.* The venue publishes option settlement over REST only.  |
 | Option greeks                  | ✓         | Derived from `option_pricing` on option tickers.                        |
-| Option chain                   | ✓         | Aggregated from quotes and greeks; `public/get_tickers` bootstraps ATM. |
+| Option chain                   | ✓         | Aggregated from quotes and greeks; `public/get_ticker` locates the ATM. |
 
 ### Quotes
 
@@ -527,9 +527,15 @@ types are denied locally with `OrderDenied` before submission, so they cannot fi
 `OrderDenied` and never signs.
 :::
 
-Before signing a market order, the adapter refreshes the ticker snapshot. It applies
-`market_order_slippage_bps` above the ask for a buy or below the bid for a sell, then rounds
-the limit price up for a buy or down for a sell to the instrument's price increment.
+The adapter prices a market order from the cached quote at submission; pricing makes no venue
+request. It applies `market_order_slippage_bps` above the ask for a buy or below the bid for a
+sell, then rounds the limit price up for a buy or down for a sell to the instrument's price
+increment. An order that waits for matching quota signs this bound from submission. If the bound
+is not positive, the adapter emits `OrderRejected` and sends nothing.
+
+A ticker with an empty side does not remove the last published quote from the cache (see
+[Quotes](#quotes)). A market order on that side still signs its bound from that quote. While the
+side stays empty at the venue, the order does not fill.
 
 ### Replacing regular orders
 
@@ -1329,10 +1335,10 @@ shape. Derive rejects subscriptions to the legacy `ticker` channel.
 
 Null or empty required mark/index prices reject the whole WebSocket ticker frame, including its
 quote, funding rate, and greeks. Missing required fields also reject the frame. The adapter logs a
-warning. On REST, one malformed ticker causes the adapter to discard the entire `public/get_tickers`
-response. Quote requests emit no response, option-chain reference prices are unavailable, and market-order
-quote refreshes fail. Subsequent valid updates and requests continue normally. Zero (`0` or `"0"`) remains
-valid, and null optional fields produce no corresponding event.
+warning. On REST, a malformed `public/get_ticker` response fails the request. Quote requests emit no
+response, and option-chain reference prices are unavailable. Subsequent valid updates and requests
+continue normally. Zero (`0` or `"0"`) remains valid, and null optional fields produce no
+corresponding event.
 
 #### Instrument class restrictions
 

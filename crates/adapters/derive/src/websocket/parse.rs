@@ -373,7 +373,7 @@ pub fn parse_ticker_quote(
     )
 }
 
-/// Parses a REST `public/get_tickers` snapshot into a Nautilus top-of-book quote.
+/// Parses a REST `public/get_ticker` snapshot into a Nautilus top-of-book quote.
 ///
 /// # Errors
 ///

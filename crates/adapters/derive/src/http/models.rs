@@ -318,10 +318,11 @@ pub struct DeriveOptionPricing {
     pub vega: Decimal,
 }
 
-/// Current ticker snapshot returned by `public/get_tickers` and `ticker_slim`.
+/// Current ticker snapshot from `public/get_ticker`, `public/get_tickers`, and `ticker_slim`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeriveTickerSnapshot {
-    /// Instrument identifier, injected from the `tickers` map key.
+    /// Instrument identifier, which the venue omits. `get_ticker` sets it from the request and
+    /// `ticker_slim` decoding fills an empty name from the channel. `get_tickers` uses map keys.
     #[serde(default)]
     pub instrument_name: Ustr,
     /// Best ask amount.

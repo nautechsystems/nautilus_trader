@@ -149,7 +149,6 @@ struct RestState {
     trade_history_response: Arc<tokio::sync::Mutex<Value>>,
     trade_history_pages: Arc<tokio::sync::Mutex<Vec<Value>>>,
     positions_response: Arc<tokio::sync::Mutex<Value>>,
-    ticker_response: Arc<tokio::sync::Mutex<Value>>,
     get_order_response: Arc<tokio::sync::Mutex<Value>>,
     get_order_responses: Arc<tokio::sync::Mutex<HashMap<String, Value>>>,
     get_instrument_response: Arc<tokio::sync::Mutex<Value>>,
@@ -446,31 +445,12 @@ async fn handle_get_positions(State(state): State<RestState>, body: axum::body::
     (StatusCode::OK, Json(body)).into_response()
 }
 
-async fn handle_get_tickers(State(state): State<RestState>, body: axum::body::Bytes) -> Response {
+async fn handle_get_ticker(State(state): State<RestState>, body: axum::body::Bytes) -> Response {
     let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     state.ticker_calls.lock().await.push(parsed);
 
-    let response = state.ticker_response.lock().await.clone();
-
-    let response = if response.is_null() {
-        sample_ticker_json("ETH-PERP", 1_700_000_000_013_i64)
-    } else {
-        response
-    };
-
-    let body = if response.get("error").is_some() {
-        response
-    } else if response.get("tickers").is_some() {
-        json!({"id": 1, "result": response})
-    } else {
-        let instrument_name = response
-            .get("instrument_name")
-            .and_then(Value::as_str)
-            .unwrap_or("ETH-PERP");
-        json!({"id": 1, "result": {"tickers": {instrument_name: response}}})
-    };
-
-    (StatusCode::OK, Json(body)).into_response()
+    let ticker = sample_ticker_json("ETH-PERP", 1_700_000_000_013_i64);
+    (StatusCode::OK, Json(json!({"id": 1, "result": ticker}))).into_response()
 }
 
 async fn handle_get_instrument(
@@ -545,7 +525,7 @@ async fn start_rest_server(state: RestState) -> SocketAddr {
         .route("/private/get_order_history", post(handle_get_order_history))
         .route("/private/get_trade_history", post(handle_get_trade_history))
         .route("/private/get_positions", post(handle_get_positions))
-        .route("/public/get_tickers", post(handle_get_tickers))
+        .route("/public/get_ticker", post(handle_get_ticker))
         .route("/public/get_instrument", post(handle_get_instrument))
         .with_state(state);
 
@@ -2034,8 +2014,12 @@ async fn test_cancel_on_disconnect_setup_cannot_authorize_pending_order() {
         })
         .await;
 
-    let instrument: DeriveInstrument = serde_json::from_value(sample_instrument_json()).unwrap();
-    tc.client.cache_instrument(instrument).unwrap();
+    // Leave the client cache empty so the pending order waits on the instrument lookup
+    let definition: DeriveInstrument = serde_json::from_value(sample_instrument_json()).unwrap();
+    let instrument = parse_derive_instrument_any(&definition, UnixNanos::default())
+        .unwrap()
+        .unwrap();
+    tc.cache.borrow_mut().add_instrument(instrument).unwrap();
     let instrument_id = InstrumentId::from("ETH-PERP.DERIVE");
     let client_order_id = ClientOrderId::from("COD-PENDING-1");
 
@@ -2059,12 +2043,12 @@ async fn test_cancel_on_disconnect_setup_cannot_authorize_pending_order() {
         .borrow_mut()
         .add_order(order.clone(), None, None, false)
         .unwrap();
-    let ticker_reply = rest_state.ticker_response.lock().await;
+    let instrument_reply = rest_state.get_instrument_response.lock().await;
     let account_reply = rest_state.get_account_reply.lock().await;
     tc.client.submit_order(submit_cmd(&order)).unwrap();
     wait_until(
-        || async { !rest_state.ticker_calls.lock().await.is_empty() },
-        "pending order waits for ticker",
+        || async { !rest_state.get_instrument_calls.lock().await.is_empty() },
+        "pending order waits for instrument",
     )
     .await;
     let (connected, outcome) = tokio::join!(tc.client.connect(), async {
@@ -2073,7 +2057,7 @@ async fn test_cancel_on_disconnect_setup_cannot_authorize_pending_order() {
             "COD setup waits for account confirmation",
         )
         .await;
-        drop(ticker_reply);
+        drop(instrument_reply);
         let outcome = tokio::select! {
             event = drain_until(
                 &mut tc.rx,
@@ -4813,9 +4797,6 @@ async fn test_submit_order_market_with_quote_uses_rounded_slippage_bound(
 ) {
     let rest_state = RestState::default();
     let ws_state = WsState::default();
-    let mut refreshed_ticker = sample_ticker_json("ETH-PERP", 1_700_000_000_013_i64);
-    refreshed_ticker["best_ask_price"] = json!("3501.00");
-    *rest_state.ticker_response.lock().await = refreshed_ticker;
 
     let mut tc =
         build_client_with_config(rest_state.clone(), ws_state.clone(), None, |mut config| {
@@ -4868,9 +4849,9 @@ async fn test_submit_order_market_with_quote_uses_rounded_slippage_bound(
     let posts = ws_state.submitted_orders.lock().await;
     let body = &posts[0];
     assert_eq!(body["order_type"].as_str(), Some("market"));
-    // Refreshed REST ask, not stale cache: 3501 * 1.005 -> 3518.51
-    assert_eq!(body["limit_price"].as_str(), Some("3518.51"));
-    assert_eq!(rest_state.ticker_calls.lock().await.len(), 1);
+    // Cached ask 3101 * 1.005 = 3116.505, rounded up to 3116.51
+    assert_eq!(body["limit_price"].as_str(), Some("3116.51"));
+    assert!(rest_state.ticker_calls.lock().await.is_empty());
 
     assert_eq!(body.get("mmp"), None);
 
@@ -4920,81 +4901,6 @@ async fn test_submit_order_market_without_quote_is_denied() {
 
     assert!(ws_state.submitted_orders.lock().await.is_empty());
     assert!(rest_state.ticker_calls.lock().await.is_empty());
-
-    tc.client.disconnect().await.expect("disconnect");
-}
-
-#[rstest]
-#[tokio::test]
-async fn test_submit_order_market_rejects_when_quote_refresh_fails_without_posting() {
-    let rest_state = RestState::default();
-    let ws_state = WsState::default();
-    *rest_state.ticker_response.lock().await = json!({
-        "id": 1,
-        "error": {"code": -32000, "message": "ticker unavailable"},
-    });
-    let mut tc = build_client(rest_state.clone(), ws_state.clone()).await;
-    tc.client.connect().await.expect("connect succeeds");
-
-    let instrument_id = InstrumentId::from("ETH-PERP.DERIVE");
-    let client_order_id = ClientOrderId::from("STRAT-MARKET-REFRESH-FAIL");
-
-    let quote = QuoteTick::new(
-        instrument_id,
-        Price::from("3500.00"),
-        Price::from("3501.00"),
-        Quantity::from("1.000"),
-        Quantity::from("1.000"),
-        UnixNanos::default(),
-        UnixNanos::default(),
-    );
-    tc.cache
-        .borrow_mut()
-        .add_quote(quote)
-        .expect("quote insert");
-    let order = build_market_order(
-        instrument_id,
-        client_order_id,
-        OrderSide::Buy,
-        Quantity::from("0.500"),
-    );
-    tc.cache
-        .borrow_mut()
-        .add_order(order.clone(), None, None, false)
-        .expect("cache insert");
-
-    tc.client
-        .submit_order(submit_cmd(&order))
-        .expect("submit Ok");
-
-    let _ = drain_until(
-        &mut tc.rx,
-        |event| matches!(event, ExecutionEvent::Order(OrderEventAny::Submitted(_))),
-        "OrderSubmitted event",
-    )
-    .await;
-    let event = drain_until(
-        &mut tc.rx,
-        |event| matches!(event, ExecutionEvent::Order(OrderEventAny::Rejected(_))),
-        "OrderRejected event",
-    )
-    .await;
-
-    if let ExecutionEvent::Order(OrderEventAny::Rejected(rejected)) = event {
-        assert_eq!(rejected.client_order_id, order.client_order_id());
-        assert!(
-            rejected
-                .reason
-                .contains("market-order quote refresh failed"),
-            "unexpected reject reason: {}",
-            rejected.reason,
-        );
-    } else {
-        unreachable!();
-    }
-
-    assert!(!rest_state.ticker_calls.lock().await.is_empty());
-    assert!(ws_state.submitted_orders.lock().await.is_empty());
 
     tc.client.disconnect().await.expect("disconnect");
 }

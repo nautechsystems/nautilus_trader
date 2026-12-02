@@ -33,6 +33,8 @@ Released on TBD (UTC).
 ### Internal Improvements
 
 - Reduced allocations in trading command dispatch, backtest queue draining, and initial order event lookup
+- Improved Derive market orders to price from the cached quote without a REST request
+- Improved Derive single-instrument ticker requests to use `public/get_ticker`
 - Upgraded Rust (MSRV) to 1.100.1
 - Upgraded `cargo-deny` tool to v0.22.2
 - Upgraded `prek` tool to v0.5.12

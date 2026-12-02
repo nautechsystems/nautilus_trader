@@ -48,6 +48,7 @@ use nautilus_derive::{
     },
     http::{
         DeriveCredentials, DeriveHttpClient, DeriveHttpError,
+        models::DeriveTickerSnapshot,
         query::{
             DeriveCancelByLabelParams, DeriveGetOpenOrdersParams, DeriveGetOrderHistoryParams,
             DeriveGetOrderParams, DeriveGetPositionsParams, DeriveGetSubaccountParams,
@@ -202,6 +203,14 @@ async fn handle_tradingview_chart_data(
     handle("/public/get_tradingview_chart_data", state, headers, body).await
 }
 
+async fn handle_ticker(
+    State(state): State<TestServerState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    handle("/public/get_ticker", state, headers, body).await
+}
+
 async fn handle_tickers(
     State(state): State<TestServerState>,
     headers: HeaderMap,
@@ -231,6 +240,7 @@ async fn start_mock_server(state: TestServerState) -> SocketAddr {
             "/public/get_tradingview_chart_data",
             post(handle_tradingview_chart_data),
         )
+        .route("/public/get_ticker", post(handle_ticker))
         .route("/public/get_tickers", post(handle_tickers))
         .route("/private/get_order", post(handle_order))
         .route("/private/get_open_orders", post(handle_order))
@@ -883,72 +893,61 @@ async fn test_get_candles_posts_instrument_and_window() {
 }
 
 #[rstest]
-#[case::option(
-    "ETH-20260627-3500-C",
-    "options/http_ticker_eth_snapshot.json",
-    "option",
-    "ETH",
-    Some("20260627"),
-    true
-)]
-#[case::perp(
-    "ETH-PERP",
-    "perps/http_ticker_eth_snapshot.json",
-    "perp",
-    "ETH",
-    None,
-    false
-)]
-#[case::spot(
-    "ETH-USDC",
-    "perps/http_ticker_eth_snapshot.json",
-    "erc20",
-    "ETH",
-    None,
-    false
-)]
+#[case::option("ETH-20260627-3500-C", "options/ws_ticker_slim_eth_call.json")]
+#[case::perp("ETH-PERP", "perps/ws_ticker_slim_eth.json")]
+#[case::spot("ETH-USDC", "spot/ws_ticker_slim_eth.json")]
 #[tokio::test]
-async fn test_get_ticker_uses_get_tickers_and_selects_instrument(
+async fn test_get_ticker_requests_exact_instrument(
     #[case] instrument_name: &str,
     #[case] fixture_path: &str,
-    #[case] instrument_type: &str,
-    #[case] currency: &str,
-    #[case] expiry_date: Option<&str>,
-    #[case] expect_option_pricing: bool,
 ) {
     let state = TestServerState::with_success_response();
-    *state.response_body.lock().await = json!({
-        "id": 1,
-        "result": {
-            "tickers": {
-                instrument_name: load_json(fixture_path),
-            },
-        },
-    });
+    let snapshot = load_json(fixture_path)["instrument_ticker"].clone();
+    *state.response_body.lock().await = json!({"id": 1, "result": snapshot.clone()});
     let addr = start_mock_server(state.clone()).await;
 
     let client = DeriveHttpClient::new(base_url(addr), Some(5), None, None).unwrap();
     let ticker = client.get_ticker(instrument_name).await.unwrap();
 
+    let mut expected: DeriveTickerSnapshot = serde_json::from_value(snapshot).unwrap();
+    expected.instrument_name = instrument_name.into();
     let captured = state.captured().await;
-    let mut expected_body = serde_json::Map::new();
-    expected_body.insert("currency".to_string(), currency.into());
-    if let Some(expiry_date) = expiry_date {
-        expected_body.insert("expiry_date".to_string(), expiry_date.into());
-    }
+    assert_eq!(captured.path, "/public/get_ticker");
+    assert_eq!(captured.body, json!({"instrument_name": instrument_name}));
+    assert_eq!(
+        serde_json::to_value(ticker).unwrap(),
+        serde_json::to_value(expected).unwrap()
+    );
+}
 
-    expected_body.insert("instrument_type".to_string(), instrument_type.into());
+#[rstest]
+#[tokio::test]
+async fn test_get_tickers_requests_option_series() {
+    let state = TestServerState::with_success_response();
+    let snapshot = load_json("options/ws_ticker_slim_eth_call.json")["instrument_ticker"].clone();
+    *state.response_body.lock().await = json!({
+        "id": 1,
+        "result": {"tickers": {"ETH-20260627-3500-C": snapshot.clone()}},
+    });
+    let addr = start_mock_server(state.clone()).await;
 
+    let client = DeriveHttpClient::new(base_url(addr), Some(5), None, None).unwrap();
+    let result = client
+        .get_tickers(DeriveInstrumentType::Option, Some("ETH"), Some("20260627"))
+        .await
+        .unwrap();
+
+    let expected: DeriveTickerSnapshot = serde_json::from_value(snapshot).unwrap();
+    let captured = state.captured().await;
     assert_eq!(captured.path, "/public/get_tickers");
-    assert_eq!(captured.body, Value::Object(expected_body));
-    assert_eq!(ticker.instrument_name, instrument_name);
-
-    if expect_option_pricing {
-        let pricing = ticker.option_pricing.expect("option ticker has pricing");
-        assert_eq!(pricing.forward_price.to_string(), "3505");
-    } else {
-        assert!(ticker.option_pricing.is_none());
-    }
+    assert_eq!(
+        captured.body,
+        json!({"instrument_type": "option", "currency": "ETH", "expiry_date": "20260627"})
+    );
+    assert_eq!(
+        serde_json::to_value(result).unwrap(),
+        json!({"tickers": {"ETH-20260627-3500-C": expected}})
+    );
 }
 
 #[rstest]
