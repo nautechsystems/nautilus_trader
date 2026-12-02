@@ -107,6 +107,19 @@ impl OrderAny {
     /// Panics if the first event is not `OrderInitialized` (violates invariant).
     #[must_use]
     pub fn init_event(&self) -> &crate::events::OrderInitialized {
+        match self
+            .events_ref()
+            .first()
+            .expect("Order invariant violated: no events")
+        {
+            OrderEventAny::Initialized(init) => init,
+            _ => panic!("Order invariant violated: first event must be OrderInitialized"),
+        }
+    }
+
+    /// Borrows the order events in application order.
+    #[must_use]
+    pub fn events_ref(&self) -> &[OrderEventAny] {
         let order: &OrderCore = match self {
             Self::Limit(order) => order,
             Self::LimitIfTouched(order) => order,
@@ -119,14 +132,7 @@ impl OrderAny {
             Self::TrailingStopMarket(order) => order,
         };
 
-        match order
-            .events()
-            .first()
-            .expect("Order invariant violated: no events")
-        {
-            OrderEventAny::Initialized(init) => init,
-            _ => panic!("Order invariant violated: first event must be OrderInitialized"),
-        }
+        order.events()
     }
 
     /// Returns whether standalone venue fills determine this synthetic order's quantity.
@@ -413,8 +419,8 @@ mod tests {
         events::{
             OrderEventAny, OrderInitialized, OrderUpdated, order::spec::OrderInitializedSpec,
         },
-        identifiers::{ClientOrderId, InstrumentId, StrategyId},
-        orders::{OrderError, builder::OrderTestBuilder},
+        identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId},
+        orders::{OrderError, builder::OrderTestBuilder, stubs::TestOrderEventStubs},
         types::{Price, Quantity},
     };
 
@@ -468,15 +474,18 @@ mod tests {
             .build();
 
         // Create a vector of events
-        let events = vec![OrderEventAny::Initialized(init_event.clone())];
+        let initialized = OrderEventAny::Initialized(init_event.clone());
 
         // Create OrderAny from events
-        let order = OrderAny::from_events(events).unwrap();
+        let mut order = OrderAny::from_events(vec![initialized.clone()]).unwrap();
+        let submitted = TestOrderEventStubs::submitted(&order, AccountId::from("BINANCE-007"));
+        order.apply(submitted.clone()).unwrap();
 
         // Verify the order was created properly
         assert_eq!(order.order_type(), OrderType::Market);
         assert_eq!(order.instrument_id(), init_event.instrument_id);
         assert_eq!(order.quantity(), init_event.quantity);
+        assert_eq!(order.events_ref(), &[initialized, submitted]);
     }
 
     #[rstest]
@@ -508,6 +517,7 @@ mod tests {
             persisted_events,
             vec![OrderEventAny::Initialized(expected_init.clone())]
         );
+        assert_eq!(order.events_ref(), persisted_events.as_slice());
 
         let replayed = OrderAny::from_events(persisted_events).unwrap();
         assert_eq!(replayed.order_list_id(), Some(order_list_id));

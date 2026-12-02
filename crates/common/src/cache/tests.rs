@@ -3591,6 +3591,10 @@ fn test_reset_clears_option_greeks_even_when_instruments_retained(audusd_sim: Cu
     };
     cache.add_option_greeks(option_greeks);
     assert_eq!(cache.option_greeks(&audusd_sim.id), Some(&option_greeks));
+    assert_eq!(
+        cache.market_data_instrument_ids(),
+        AHashSet::from([audusd_sim.id])
+    );
 
     cache.reset();
 
@@ -3896,7 +3900,12 @@ fn test_greeks_and_yield_curves_remain_memory_only(#[case] with_database: bool) 
     cache.add_yield_curve(curve.clone()).unwrap();
 
     assert_eq!(cache.greeks(&greeks.instrument_id), Some(greeks));
-    assert_eq!(cache.yield_curves.get("GBP"), Some(&curve));
+    assert_eq!(cache.yield_curve_ref("GBP"), Some(&curve));
+    assert_eq!(cache.yield_curves().collect::<Vec<_>>(), vec![&curve]);
+    assert_eq!(
+        cache.market_data_instrument_ids(),
+        AHashSet::from([InstrumentId::from("SPY240315C00500000.OPRA")])
+    );
 }
 
 #[rstest]
@@ -6221,6 +6230,7 @@ fn test_add_and_get_general_when_key_is_non_ascii(mut cache: Cache) {
     cache.add(key, value.clone()).unwrap();
     let result = cache.get(key).unwrap();
     assert_eq!(result, Some(&value));
+    assert_eq!(cache.general_keys().collect::<Vec<_>>(), vec![key]);
 }
 
 #[rstest]
@@ -7740,6 +7750,7 @@ fn test_currency_when_some(mut cache: Cache) {
 
     let result = cache.currency(&currency.code);
     assert_eq!(result, Some(&currency));
+    assert_eq!(cache.currencies().collect::<Vec<_>>(), vec![&currency]);
 }
 
 #[rstest]
@@ -9267,23 +9278,111 @@ fn test_price_updates_at_index_most_recent_first(mut cache: Cache) {
 fn test_add_instrument_statuses_enforces_data_capacity() {
     let mut cache = cache_with_data_capacity(3, 10);
     let instrument_id = InstrumentId::from("AUDUSD.SIM");
-
-    for ts_event in 0..5 {
-        cache
-            .add_instrument_status(instrument_status_with_ts(instrument_id, ts_event))
-            .unwrap();
+    let statuses = [20, 5, 12, 30, 7].map(|ts| instrument_status_with_ts(instrument_id, ts));
+    for status in statuses {
+        cache.add_instrument_status(status).unwrap();
     }
 
-    let cached = cache.instrument_statuses(&instrument_id).unwrap();
-    let ts_events = cached
-        .iter()
-        .map(|status| status.ts_event.as_u64())
-        .collect::<Vec<_>>();
-
-    assert_eq!(cached.len(), 3);
+    let expected = [statuses[4], statuses[3], statuses[2]];
+    assert_eq!(cache.config().data_capacity, 3);
+    assert_eq!(cache.config().bar_capacity, 10);
+    assert_eq!(
+        cache.instrument_statuses(&instrument_id),
+        Some(expected.to_vec())
+    );
     assert_eq!(cache.instrument_status_count(&instrument_id), 3);
     assert!(cache.has_instrument_statuses(&instrument_id));
-    assert_eq!(ts_events, vec![4, 3, 2]);
+    assert_eq!(cache.instrument_status(&instrument_id), Some(&expected[0]));
+
+    for (index, status) in expected.iter().enumerate() {
+        assert_eq!(
+            cache.instrument_status_at_index(&instrument_id, index),
+            Some(status)
+        );
+    }
+
+    assert_eq!(cache.instrument_status_at_index(&instrument_id, 3), None);
+    assert_eq!(
+        cache.instrument_status_at_index(&InstrumentId::from("MISSING.SIM"), 0),
+        None
+    );
+}
+
+#[rstest]
+fn test_market_data_instrument_ids_include_undefined_instruments(
+    mut cache: Cache,
+    audusd_sim: CurrencyPair,
+) {
+    let status_id = InstrumentId::from("STATUS.SIM");
+    let book_id = InstrumentId::from("BOOK.SIM");
+    let own_book_id = InstrumentId::from("OWN-BOOK.SIM");
+    let quote_id = InstrumentId::from("QUOTE.SIM");
+    let trade_id = InstrumentId::from("TRADE.SIM");
+    let mark_id = InstrumentId::from("MARK.SIM");
+    let index_id = InstrumentId::from("INDEX.SIM");
+    let funding_id = InstrumentId::from("FUNDING.SIM");
+    let close_id = InstrumentId::from("CLOSE.SIM");
+    let status = instrument_status_with_ts(status_id, 10);
+    let book = OrderBook::new(book_id, BookType::L2_MBP);
+    let own_book = OwnOrderBook::new(own_book_id);
+    let close = instrument_close_with_ts(close_id, 11);
+
+    let quote = QuoteTick {
+        instrument_id: quote_id,
+        ..quote_tick_with_ts(13)
+    };
+
+    let trade = TradeTick {
+        instrument_id: trade_id,
+        ..trade_tick_with_ts(14)
+    };
+
+    let mark = mark_price_with_ts(mark_id, 15);
+    let index = index_price_with_ts(index_id, 16);
+    let funding = funding_rate_with_ts(funding_id, 17);
+
+    let bar = Bar {
+        bar_type: BarType::from("BAR.SIM-1-MINUTE-LAST-EXTERNAL"),
+        ..bar_with_ts(12)
+    };
+
+    let bar_id = bar.bar_type.instrument_id();
+
+    cache
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+    cache.add_instrument_status(status).unwrap();
+    cache.add_order_book(book).unwrap();
+    cache.add_own_order_book(own_book).unwrap();
+    cache.add_instrument_close(close).unwrap();
+    cache.add_bar(bar).unwrap();
+    cache.add_quote(quote).unwrap();
+    cache.add_trade(trade).unwrap();
+    cache.add_mark_price(mark).unwrap();
+    cache.add_index_price(index).unwrap();
+    cache.add_funding_rate(funding).unwrap();
+
+    let populated = cache.market_data_instrument_ids();
+    cache.clear_own_order_books();
+    let without_own_books = cache.market_data_instrument_ids();
+    cache.reset();
+
+    let mut expected = AHashSet::from([
+        status_id,
+        book_id,
+        own_book_id,
+        bar_id,
+        quote_id,
+        trade_id,
+        mark_id,
+        index_id,
+        funding_id,
+        close_id,
+    ]);
+    assert_eq!(populated, expected);
+    expected.remove(&own_book_id);
+    assert_eq!(without_own_books, expected);
+    assert!(cache.market_data_instrument_ids().is_empty());
 }
 
 #[rstest]
@@ -9968,6 +10067,52 @@ fn test_cache_external_clients_are_independent_and_survive_reset(mut cache: Cach
     ];
 
     assert_eq!([registered, rebuilt, reset], [expected; 3]);
+    assert_eq!(
+        cache
+            .external_data_client_ids()
+            .copied()
+            .collect::<AHashSet<_>>(),
+        AHashSet::from(data_ids)
+    );
+    assert_eq!(
+        cache
+            .external_exec_client_ids()
+            .copied()
+            .collect::<AHashSet<_>>(),
+        AHashSet::from(exec_ids)
+    );
+}
+
+#[rstest]
+fn test_cache_execution_registrations_are_discoverable(mut cache: Cache) {
+    let route = ClientId::from("ROUTE");
+    let fallback = ClientId::from("FALLBACK");
+    let account = AccountId::from("SIM-007");
+    let venue = Venue::from("SIM");
+    let strategy = StrategyId::from("STRATEGY-003");
+    cache.add_client_account(route, account);
+    cache.add_client_execution_settings(route, venue, OmsType::Hedging);
+    cache.add_client_route(route, venue);
+    cache.set_default_client(fallback);
+    cache.set_strategy_oms_type(strategy, OmsType::Netting);
+
+    assert_eq!(
+        cache.client_accounts().collect::<Vec<_>>(),
+        vec![(&route, &account)]
+    );
+    assert_eq!(
+        cache.client_execution_settings().collect::<Vec<_>>(),
+        vec![(route, venue, OmsType::Hedging)]
+    );
+    assert_eq!(
+        cache.client_routes().collect::<Vec<_>>(),
+        vec![(&venue, &route)]
+    );
+    assert_eq!(cache.default_client_id(), Some(fallback));
+    assert_eq!(
+        cache.strategy_oms_types().collect::<Vec<_>>(),
+        vec![(&strategy, &OmsType::Netting)]
+    );
 }
 
 #[rstest]
@@ -10233,6 +10378,10 @@ fn test_clear_mark_xrate(mut cache: Cache) {
             .is_some()
     );
     cache.clear_mark_xrate(Currency::USD(), Currency::EUR());
+    assert_eq!(
+        cache.mark_xrates().collect::<Vec<_>>(),
+        vec![(Currency::EUR(), Currency::USD(), 0.8)]
+    );
     assert!(
         cache
             .get_mark_xrate(Currency::USD(), Currency::EUR())
@@ -16529,6 +16678,15 @@ fn test_restore_position_snapshot_blob(mut cache: Cache) {
         restored.position_snapshots(Some(&position.id), None),
         cache.position_snapshots(Some(&position.id), None),
     );
+    assert!(restored.position(&position.id).is_none());
+    assert_eq!(
+        restored.position_snapshot_parent_ids().collect::<Vec<_>>(),
+        vec![&position.id]
+    );
+    assert_eq!(
+        restored.position_snapshot_at_index(&position.id, 0),
+        cache.position_snapshot_at_index(&position.id, 0),
+    );
 }
 
 #[rstest]
@@ -16674,6 +16832,7 @@ fn test_restore_position_snapshot_blob_rejects_skipped_frame() {
         err.to_string().contains("skips missing frame 0"),
         "err was: {err}",
     );
+    assert_eq!(cache.position_snapshot_parent_ids().next(), None);
 }
 
 #[rstest]
@@ -16806,6 +16965,18 @@ fn test_position_snapshots_from_preserves_order_and_skip(mut cache: Cache) {
     let all_from_zero = cache.position_snapshots_from(&position_id, 0);
     assert_eq!(all_from_zero.len(), 3);
     let all_ids: Vec<_> = all_from_zero.iter().map(|p| p.id).collect();
+
+    let indexed_ids = (0..3)
+        .map(|index| {
+            cache
+                .position_snapshot_at_index(&position_id, index)
+                .unwrap()
+                .id
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(indexed_ids, all_ids);
+    assert!(cache.position_snapshot_at_index(&position_id, 3).is_none());
 
     // skip=1 returns the last two, matching the tail of the full list
     let from_one = cache.position_snapshots_from(&position_id, 1);
@@ -19179,6 +19350,8 @@ fn test_custom_data_history_is_bounded_in_reverse_insertion_order(#[case] capaci
     let data_type = &data[0].data_type;
     assert_eq!(cache.custom_data(data_type), None);
     assert_eq!(cache.custom_data_at_index(data_type, 0), None);
+    assert_eq!(cache.custom_data_count(data_type), 0);
+    assert_eq!(cache.custom_data_types().len(), 0);
     assert_eq!(
         cache.custom_data_history(data_type),
         Vec::<CustomData>::new()
@@ -19191,6 +19364,11 @@ fn test_custom_data_history_is_bounded_in_reverse_insertion_order(#[case] capaci
     let expected: Vec<_> = data.iter().rev().take(capacity).cloned().collect();
     assert_eq!(cache.custom_data_history(data_type), expected);
     assert_eq!(cache.custom_data(data_type), Some(&data[3]));
+    assert_eq!(cache.custom_data_count(data_type), capacity);
+    assert_eq!(
+        cache.custom_data_types().collect::<Vec<_>>(),
+        vec![data_type]
+    );
 
     for (index, item) in expected.iter().enumerate() {
         assert_eq!(cache.custom_data_at_index(data_type, index), Some(item));

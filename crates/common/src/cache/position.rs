@@ -461,6 +461,21 @@ impl Cache {
             .unwrap_or(0)
     }
 
+    /// Returns the position snapshot at `index` for the original `position_id`.
+    ///
+    /// Index 0 is the first stored frame. Returns `None` when no frame exists at the index.
+    #[must_use]
+    pub fn position_snapshot_at_index(
+        &self,
+        position_id: &PositionId,
+        index: usize,
+    ) -> Option<&Position> {
+        self.position_snapshots
+            .get(position_id)?
+            .get(index)
+            .map(|frame| &frame.position)
+    }
+
     /// Returns all position snapshots with the given optional filters.
     ///
     /// When `position_id` is `Some`, only snapshots for that position are returned.
@@ -537,6 +552,16 @@ impl Cache {
             })
             .copied()
             .collect()
+    }
+
+    /// Iterates over original position IDs with retained snapshots in arbitrary order.
+    ///
+    /// Includes IDs whose snapshots were restored without a corresponding current position.
+    pub fn position_snapshot_parent_ids(&self) -> impl Iterator<Item = &PositionId> {
+        self.position_snapshots
+            .iter()
+            .filter(|(_, frames)| !frames.is_empty())
+            .map(|(position_id, _)| position_id)
     }
 }
 

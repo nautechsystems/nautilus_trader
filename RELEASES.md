@@ -4,6 +4,10 @@ Released on TBD (UTC).
 
 ### Enhancements
 
+- Added `Cache` accessors to discover market data IDs, custom data types, currencies, yield curves, and client routes
+- Added indexed `Cache` reads for instrument statuses and position snapshots
+- Added `events_ref` to `OrderAny` and `AccountAny` to read event histories without cloning
+
 ### Breaking Changes
 
 - Changed Lighter `DAY` orders to expire at UTC midnight. Submit at least five minutes and one second

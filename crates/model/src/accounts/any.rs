@@ -73,7 +73,20 @@ impl AccountAny {
 
     #[must_use]
     pub fn events(&self) -> Vec<AccountState> {
-        Account::events(self)
+        self.events_ref().to_vec()
+    }
+
+    /// Borrows the retained account state events in application order.
+    #[must_use]
+    pub fn events_ref(&self) -> &[AccountState] {
+        let base = match self {
+            Self::Margin(account) => &account.base,
+            Self::Cash(account) => &account.base,
+            Self::Betting(account) => &account.base,
+            Self::Wallet(account) => &account.base,
+        };
+
+        base.events.as_slice()
     }
 
     /// Applies an account state event to update the account.
@@ -215,6 +228,7 @@ impl PartialEq for AccountAny {
 mod tests {
     use std::sync::Arc;
 
+    use nautilus_core::{UUID4, UnixNanos};
     use rstest::rstest;
     use rust_decimal::Decimal;
 
@@ -281,13 +295,23 @@ mod tests {
     }
 
     #[rstest]
-    fn test_delegated_state_accessors(cash_account_state: AccountState) {
-        let balance = cash_account_state.balances[0];
-        let account = AccountAny::try_from_state(cash_account_state.clone()).unwrap();
+    #[case::cash(cash_account_state())]
+    #[case::margin(margin_account_state())]
+    #[case::betting(betting_account_state())]
+    #[case::wallet(wallet_account_state())]
+    fn test_delegated_state_accessors(#[case] first: AccountState) {
+        let mut account = AccountAny::try_from_state(first.clone()).unwrap();
+        let mut last = first.clone();
+        last.event_id = UUID4::new();
+        last.ts_event = UnixNanos::from(42);
+        account.apply(last.clone()).unwrap();
+        let balance = last.balances[0];
 
-        assert_eq!(account.last_event(), Some(cash_account_state.clone()));
-        assert_eq!(account.events(), vec![cash_account_state.clone()]);
-        assert_eq!(account.base_currency(), cash_account_state.base_currency);
+        assert_eq!(account.last_event(), Some(last.clone()));
+        assert_eq!(account.events_ref(), &[first.clone(), last.clone()]);
+        assert_eq!(account.events_ref()[1].ts_event, last.ts_event);
+        assert_eq!(account.events(), vec![first, last.clone()]);
+        assert_eq!(account.base_currency(), last.base_currency);
         assert_eq!(
             account.balances_locked().get(&balance.currency),
             Some(&balance.locked)
