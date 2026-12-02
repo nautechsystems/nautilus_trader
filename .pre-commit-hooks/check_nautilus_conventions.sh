@@ -363,6 +363,7 @@ echo "Checking Python submodule registrations..."
 # plumbing) must not appear here: register a single class into an existing submodule instead, as
 # nautilus-system does for `Controller` in the trading module.
 EXPECTED_PYO3_MODULES="analysis nautilus_analysis::python::analysis
+aperiodic nautilus_aperiodic::python::aperiodic
 architect_ax nautilus_architect_ax::python::architect_ax
 backtest nautilus_backtest::python::backtest
 betfair nautilus_betfair::python::betfair

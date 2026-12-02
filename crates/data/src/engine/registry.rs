@@ -41,7 +41,10 @@ impl DataEngine {
             log::debug!("Set client {client_id} routing for {routing}");
         }
 
-        if client.venue.is_none() && self.default_client_id.is_none() {
+        if client.venue.is_none()
+            && self.default_client_id.is_none()
+            && client.get_client().allows_implicit_default_routing()
+        {
             self.default_client_id = Some(client_id);
             log::debug!("Registered client {client_id} for default routing");
         }

@@ -7,6 +7,7 @@ The following integrations are available or planned:
 
 | Name                                                       | ID                    | Type                    | Status                                               | Docs                            |
 | :--------------------------------------------------------- | :-------------------- | :---------------------- | :--------------------------------------------------- | :------------------------------ |
+| [Aperiodic](https://aperiodic.io/?ref=nautilus)            | `APERIODIC`           | Data Provider           | ![status](https://img.shields.io/badge/beta-yellow)  | [Guide](aperiodic.md)           |
 | [AX Exchange](https://architect.exchange)                  | `AX`                  | Derivatives Exchange    | ![status](https://img.shields.io/badge/stable-green) | [Guide](architect_ax.md)        |
 | [Betfair](https://betfair.com)                             | `BETFAIR`             | Sports Betting Exchange | ![status](https://img.shields.io/badge/stable-green) | [Guide](betfair.md)             |
 | [Binance](https://binance.com)                             | `BINANCE`             | Crypto Exchange (CEX)   | ![status](https://img.shields.io/badge/stable-green) | [Guide](binance.md)             |

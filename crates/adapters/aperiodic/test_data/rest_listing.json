@@ -1,0 +1,16 @@
+{
+  "files": [
+    {
+      "year": 2026,
+      "month": 7,
+      "url": "https://example.invalid/2026-07.parquet"
+    },
+    {
+      "year": 2026,
+      "month": 8,
+      "day": 1,
+      "url": "https://example.invalid/2026-08-01.parquet"
+    }
+  ],
+  "expires_at": "2026-08-02T10:00:00.000Z"
+}

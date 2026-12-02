@@ -1,0 +1,53 @@
+[
+  {
+    "channel": "slippage.binance-futures.1m",
+    "replay": true,
+    "time": 1578000060000,
+    "data": [
+      {
+        "exchange": 11,
+        "symbol": "perpetual-CL-USDT:USDT",
+        "interval": "1m",
+        "timestamp_type": "true",
+        "day": "2020-01-02",
+        "time": 1578000060000000,
+        "slippage_mean": 0.0123456789012345678901234567,
+        "slippage_bps_mean": 1.25
+      }
+    ]
+  },
+  {
+    "channel": "slippage.binance-futures.1m",
+    "replay": true,
+    "time": 1578000120000,
+    "data": [
+      {
+        "exchange": 11,
+        "symbol": "perpetual-CL-USDT:USDT",
+        "interval": "1m",
+        "timestamp_type": "true",
+        "day": "2020-01-02",
+        "time": 1578000120000000,
+        "slippage_mean": 1.23456789e-25,
+        "slippage_bps_mean": 2.5
+      }
+    ]
+  },
+  {
+    "channel": "slippage.binance-futures.1m",
+    "replay": true,
+    "time": 1578000180000,
+    "data": [
+      {
+        "exchange": 11,
+        "symbol": "perpetual-CL-USDT:USDT",
+        "interval": "1m",
+        "timestamp_type": "true",
+        "day": "2020-01-02",
+        "time": 1578000180000000,
+        "slippage_mean": -2.5e-27,
+        "slippage_bps_mean": -0.75
+      }
+    ]
+  }
+]

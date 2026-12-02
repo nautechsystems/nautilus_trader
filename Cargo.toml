@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "crates",
+  "crates/adapters/aperiodic",
   "crates/adapters/architect_ax",
   "crates/adapters/betfair",
   "crates/adapters/binance",
@@ -95,6 +96,7 @@ nautilus-trading = { path = "crates/trading", version = "0.70.0" }
 #
 # Note: default-features = false keeps high-precision selection explicit
 # -----------------------------------------------------------------------------
+nautilus-aperiodic = { path = "crates/adapters/aperiodic", version = "0.70.0", default-features = false }
 nautilus-architect-ax = { path = "crates/adapters/architect_ax", version = "0.70.0" }
 nautilus-betfair = { path = "crates/adapters/betfair", version = "0.70.0", default-features = false }
 nautilus-binance = { path = "crates/adapters/binance", version = "0.70.0", default-features = false }
