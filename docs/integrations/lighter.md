@@ -17,7 +17,7 @@ Reusing or predicting that nonce can expose your API private key and put your fu
 :::
 
 For L2 signing benchmarks and the official Go SDK comparison, see
-[`crates/adapters/lighter/benches/BENCHMARKS.md`](../../crates/adapters/lighter/benches/BENCHMARKS.md).
+[`crates/adapters/lighter/benches/BENCHMARKS.md`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/lighter/benches/BENCHMARKS.md).
 Compare benchmark deltas only on the same machine; absolute timings vary.
 
 ## Overview

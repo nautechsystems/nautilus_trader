@@ -103,30 +103,30 @@ the same contract through its own implementation.
 The baseline does not apply to two execution clients that implement the same trait without trading
 through a venue API:
 
-- [Sandbox](../../crates/adapters/sandbox/src/execution.rs) simulates fills locally.
-- [Blockchain](../../crates/adapters/blockchain/src/execution/client.rs) executes on-chain behind
+- [Sandbox](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/sandbox/src/execution.rs) simulates fills locally.
+- [Blockchain](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/blockchain/src/execution/client.rs) executes on-chain behind
   the `defi` feature.
 
 Deterministic simulation is mandatory for maintained adapters. Each maintained adapter must satisfy the
 [adapter DST contract](../concepts/dst.md#adapter-dst-contract) or carry a venue-scoped migration record that tracks the gap. OKX is the reference implementation.
 [Deterministic simulation](#deterministic-simulation) defines the seams, gates, and the bar for new adapters.
 
-| Target                     | Shared piece                                                                                           | Contract                                                                      |
-| -------------------------- | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------- |
-| Command outcome evidence   | [`CommandFailure`](../../crates/live/src/execution/failure.rs)                                         | [Naming the evidence classes](#naming-the-evidence-classes)                   |
-| Order identity and context | [`OrderIdentity` and `OrderContext`](../../crates/live/src/execution/context.rs)                       | [Tracked and external updates](#tracked-and-external-execution-updates)       |
-| Replay deduplication       | [`FifoCache` and `FifoCacheMap`](../../crates/common/src/cache/fifo.rs)                                | [Event ordering and deduplication](#event-ordering-and-deduplication)         |
-| Order denial reasons       | [`OrderDeniedReason`](../../crates/model/src/events/order/denied_reason.rs)                            | [Diagnostics and reasons](#separate-diagnostics-from-strategy-facing-reasons) |
-| Task lifecycle             | [`TaskGroup`](../../crates/live/src/task.rs) and [`TaskHandles`](../../crates/common/src/live/task.rs) | [Task management](#task-management)                                           |
-| Ingestion precision        | [Domain numeric types](rust.md#domain-numeric-types)                                                   | [Venue payload modeling](#modeling-venue-payloads)                            |
-| HTTP transport             | [`HttpClient`](../../crates/network/src/http/client.rs)                                                | [Request flow](#request-flow)                                                 |
-| Authentication state       | [`AuthTracker`](../../crates/network/src/websocket/auth.rs)                                            | [Authentication](#authentication)                                             |
-| Subscription identity      | [`SubscriptionState`](../../crates/network/src/websocket/subscription.rs)                              | [Subscription management](#subscription-management)                           |
-| Reconnect requests         | [`request_reconnect`](../../crates/network/src/websocket/client.rs)                                    | [Reconnection and shutdown](#reconnection-and-shutdown)                       |
-| Retry machinery            | [`RetryManager`](../../crates/network/src/retry.rs)                                                    | [Error handling and retry logic](#error-handling-and-retry-logic)             |
-| Inferred fill commission   | [`ExecutionClient`](../../crates/common/src/clients/execution.rs)                                      | [Commission failure handling](#commission-failure-handling)                   |
-| Time, tasks, and runtime   | [`nautilus_common::live::dst`](../../crates/common/src/live/dst.rs)                                    | [Deterministic simulation](#deterministic-simulation)                         |
-| Wall-clock reads           | [`duration_since_unix_epoch`](../../crates/core/src/time.rs)                                           | [Deterministic simulation](#deterministic-simulation)                         |
+| Target                     | Shared piece                                                                                                                                                                                                             | Contract                                                                      |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------- |
+| Command outcome evidence   | [`CommandFailure`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/execution/failure.rs)                                                                                                  | [Naming the evidence classes](#naming-the-evidence-classes)                   |
+| Order identity and context | [`OrderIdentity` and `OrderContext`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/execution/context.rs)                                                                                | [Tracked and external updates](#tracked-and-external-execution-updates)       |
+| Replay deduplication       | [`FifoCache` and `FifoCacheMap`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/cache/fifo.rs)                                                                                         | [Event ordering and deduplication](#event-ordering-and-deduplication)         |
+| Order denial reasons       | [`OrderDeniedReason`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/model/src/events/order/denied_reason.rs)                                                                                     | [Diagnostics and reasons](#separate-diagnostics-from-strategy-facing-reasons) |
+| Task lifecycle             | [`TaskGroup`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/task.rs) and [`TaskHandles`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/live/task.rs) | [Task management](#task-management)                                           |
+| Ingestion precision        | [Domain numeric types](rust.md#domain-numeric-types)                                                                                                                                                                     | [Venue payload modeling](#modeling-venue-payloads)                            |
+| HTTP transport             | [`HttpClient`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/http/client.rs)                                                                                                         | [Request flow](#request-flow)                                                 |
+| Authentication state       | [`AuthTracker`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/websocket/auth.rs)                                                                                                     | [Authentication](#authentication)                                             |
+| Subscription identity      | [`SubscriptionState`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/websocket/subscription.rs)                                                                                       | [Subscription management](#subscription-management)                           |
+| Reconnect requests         | [`request_reconnect`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/websocket/client.rs)                                                                                             | [Reconnection and shutdown](#reconnection-and-shutdown)                       |
+| Retry machinery            | [`RetryManager`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/retry.rs)                                                                                                             | [Error handling and retry logic](#error-handling-and-retry-logic)             |
+| Inferred fill commission   | [`ExecutionClient`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/clients/execution.rs)                                                                                               | [Commission failure handling](#commission-failure-handling)                   |
+| Time, tasks, and runtime   | [`nautilus_common::live::dst`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/live/dst.rs)                                                                                             | [Deterministic simulation](#deterministic-simulation)                         |
+| Wall-clock reads           | [`duration_since_unix_epoch`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/core/src/time.rs)                                                                                                    | [Deterministic simulation](#deterministic-simulation)                         |
 
 A venue can transmit a discrete value as an IEEE-754 field, rather than a decimal string or JSON number. For
 this case, document the exception at the parsing boundary. Keep `f64` inside that boundary.
@@ -138,7 +138,7 @@ codes and rate-limit semantics differ. The shared machinery around it is not. Se
 ### Deterministic simulation
 
 Every maintained adapter, an Official-tier adapter per
-[ADAPTERS.md](../../ADAPTERS.md#adapter-tiers), must satisfy the
+[ADAPTERS.md](https://github.com/nautechsystems/nautilus_trader/blob/develop/ADAPTERS.md#adapter-tiers), must satisfy the
 [adapter DST contract](../concepts/dst.md#adapter-dst-contract). An adapter that does not yet
 conform carries a venue-scoped migration record tracking the gap. Unclaimed capabilities stay
 outside the contract until a slice proves them.
@@ -245,18 +245,18 @@ re-exports generated bindings. Change Rust binding metadata or other generator i
 
 A new adapter crate must be discoverable by each build surface that owns it:
 
-| Surface                       | Required change                                                                                                  | Enforcement or proof                                                                                           |
-| ----------------------------- | ---------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| Root Rust workspace           | Add the crate to the members and workspace dependencies in [`Cargo.toml`](../../Cargo.toml).                     | Workspace metadata and targeted Cargo checks discover the crate.                                               |
-| Workspace test inventory      | Add the crate to `ADAPTER_CRATES` in the [`Makefile`](../../Makefile).                                           | The [workspace coverage check](../../scripts/ci/check-workspace-test-coverage.sh) requires one test inventory. |
-| PyO3 crate                    | Add the optional dependency and feature propagation in [`crates/pyo3/Cargo.toml`](../../crates/pyo3/Cargo.toml). | Building the matching PyO3 feature compiles the adapter projection.                                            |
-| PyO3 root module              | Register the adapter module in [`crates/pyo3/src/lib.rs`](../../crates/pyo3/src/lib.rs).                         | The conventions hook treats this module list as the public API allowlist.                                      |
-| Adapter PyO3 registry         | Register each applicable factory and config extractor with `get_global_pyo3_registry()`.                         | Factory boundary tests prove Python config objects reach the Rust factories.                                   |
-| Python package and user guide | Add package projection, tests, examples, and an integration guide only for capabilities the adapter exposes.     | Import, generated drift, example build, and documentation checks cover these surfaces.                         |
+| Surface                       | Required change                                                                                                                                                           | Enforcement or proof                                                                                                                                                    |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Root Rust workspace           | Add the crate to the members and workspace dependencies in [`Cargo.toml`](https://github.com/nautechsystems/nautilus_trader/blob/develop/Cargo.toml).                     | Workspace metadata and targeted Cargo checks discover the crate.                                                                                                        |
+| Workspace test inventory      | Add the crate to `ADAPTER_CRATES` in the [`Makefile`](https://github.com/nautechsystems/nautilus_trader/blob/develop/Makefile).                                           | The [workspace coverage check](https://github.com/nautechsystems/nautilus_trader/blob/develop/scripts/ci/check-workspace-test-coverage.sh) requires one test inventory. |
+| PyO3 crate                    | Add the optional dependency and feature propagation in [`crates/pyo3/Cargo.toml`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/pyo3/Cargo.toml). | Building the matching PyO3 feature compiles the adapter projection.                                                                                                     |
+| PyO3 root module              | Register the adapter module in [`crates/pyo3/src/lib.rs`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/pyo3/src/lib.rs).                         | The conventions hook treats this module list as the public API allowlist.                                                                                               |
+| Adapter PyO3 registry         | Register each applicable factory and config extractor with `get_global_pyo3_registry()`.                                                                                  | Factory boundary tests prove Python config objects reach the Rust factories.                                                                                            |
+| Python package and user guide | Add package projection, tests, examples, and an integration guide only for capabilities the adapter exposes.                                                              | Import, generated drift, example build, and documentation checks cover these surfaces.                                                                                  |
 
-The [Nautilus conventions hook](../../.pre-commit-hooks/check_nautilus_conventions.sh) treats the
+The [Nautilus conventions hook](https://github.com/nautechsystems/nautilus_trader/blob/develop/.pre-commit-hooks/check_nautilus_conventions.sh) treats the
 PyO3 module list as a public API allowlist. The
-[PyO3 conventions hook](../../.pre-commit-hooks/check_pyo3_conventions.sh) also enforces:
+[PyO3 conventions hook](https://github.com/nautechsystems/nautilus_trader/blob/develop/.pre-commit-hooks/check_pyo3_conventions.sh) also enforces:
 
 - Stub metadata uses `nautilus_trader.adapters.<adapter>`.
 - Runtime extension imports use `nautilus_trader._libnautilus.<adapter>`.
@@ -413,7 +413,7 @@ invariants, and no mandatory categories that the adapter does not use.
 
 Repository-wide import policy applies to adapter code: import Nautilus types and use their short
 names instead of fully qualifying them at call sites. The
-[Nautilus conventions hook](../../.pre-commit-hooks/check_nautilus_conventions.sh) enforces this
+[Nautilus conventions hook](https://github.com/nautechsystems/nautilus_trader/blob/develop/.pre-commit-hooks/check_nautilus_conventions.sh) enforces this
 rule and documents its scoped exception marker.
 
 ### Configurations (`config.rs`)
@@ -628,8 +628,8 @@ Choose the mapping from the venue's identity scheme:
 | Nautilus and the venue use different contract marks | Implement both directions at one boundary.      | Binance USD-M `BTCUSDT` -> `BTCUSDT-PERP.BINANCE`.  |
 | Transport casing differs from canonical identity    | Convert only when building the transport value. | Binance stream `BTCUSDT-PERP.BINANCE` -> `btcusdt`. |
 
-The [`BybitSymbol`](../../crates/adapters/bybit/src/common/symbol.rs) wrapper and
-[Binance symbol conversions](../../crates/adapters/binance/src/common/symbol.rs) show the suffix
+The [`BybitSymbol`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/bybit/src/common/symbol.rs) wrapper and
+[Binance symbol conversions](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/binance/src/common/symbol.rs) show the suffix
 and bidirectional conversion patterns. Treat them as examples, not a shared suffix scheme.
 
 Do not normalize distinct venue instruments to the same `InstrumentId`. Give test fixtures distinct
@@ -724,9 +724,9 @@ authoritative model strict.
 
 ### Client traits and factories (`data.rs`, `execution.rs`, `factories.rs`)
 
-The shared [`DataClient`](../../crates/common/src/clients/data.rs),
-[`ExecutionClient`](../../crates/common/src/clients/execution.rs), and
-[client factory](../../crates/common/src/factories/client.rs) traits define the adapter boundary.
+The shared [`DataClient`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/clients/data.rs),
+[`ExecutionClient`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/clients/execution.rs), and
+[client factory](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/factories/client.rs) traits define the adapter boundary.
 Implement the supported methods and leave unsupported capabilities explicit in the integration
 guide.
 
@@ -764,7 +764,7 @@ APIs.
 #### Factory inputs and cache ownership
 
 Factories receive a downcast `ClientConfig` and a read-only
-[`CacheView`](../../crates/common/src/cache/mod.rs). Data factories also receive the shared clock.
+[`CacheView`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/cache/mod.rs). Data factories also receive the shared clock.
 Use the view to resolve instruments and existing state. Engine cache writes stay in the engines:
 emit domain events and reports instead of mutating the engine cache from an adapter. A private
 protocol cache is valid when parsing, subscription replay, or response correlation needs it.
@@ -819,7 +819,7 @@ or disposal.
 #### Execution event sender setup
 
 For an execution client that uses
-[`ExecutionEventEmitter`](../../crates/live/src/execution/emitter.rs), install the sender at both stages:
+[`ExecutionEventEmitter`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/execution/emitter.rs), install the sender at both stages:
 
 1. **Factory creation**: Resolve the sender with `try_get_exec_event_sender`. When it returns `Some`, install
    the sender in `create` before returning the client. `LiveNodeBuilder` binds the runner's senders to
@@ -880,7 +880,7 @@ Keep their freshness semantics distinct:
 - Emit a response only for data that satisfies the request identity and filters.
 - Preserve the request correlation ID and original parameters in response events.
 
-The shared [`DataEvent`](../../crates/common/src/messages/mod.rs) envelope determines how data
+The shared [`DataEvent`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/messages/mod.rs) envelope determines how data
 enters the engine:
 
 | Variant                                      | Use                                                            | Contract to preserve                                                                |
@@ -956,7 +956,7 @@ Cover these cases in regression tests.
 
 ### Order book recovery ownership
 
-[`nautilus_live::book`](../../crates/live/src/book/mod.rs) provides shared recovery machinery. Keep
+[`nautilus_live::book`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/book/mod.rs) provides shared recovery machinery. Keep
 venue-specific book synchronization and recovery in each adapter's `src/book/`, with stream handlers
 dispatching commands and frames.
 
@@ -1127,17 +1127,17 @@ semantics, then advertise the capability.
 ### Reconciliation reports
 
 Reconciliation reads venue state through five
-[`ExecutionClient`](../../crates/common/src/clients/execution.rs) report methods. They return
+[`ExecutionClient`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/clients/execution.rs) report methods. They return
 reports rather than emitting order events, leaving the execution engine to decide what a difference
 between cached state and venue state means.
 
-| Method                             | Produces                                                                             | Driven by                                                            |
-| ---------------------------------- | ------------------------------------------------------------------------------------ | -------------------------------------------------------------------- |
-| `generate_order_status_report`     | One optional [`OrderStatusReport`](../../crates/model/src/reports/order.rs).         | A targeted probe for one order the open-order check left unresolved. |
-| `generate_order_status_reports`    | [`OrderStatusReport`](../../crates/model/src/reports/order.rs) values.               | Mass status and the periodic open-order check.                       |
-| `generate_fill_reports`            | [`FillReport`](../../crates/model/src/reports/fill.rs) values.                       | Mass status.                                                         |
-| `generate_position_status_reports` | [`PositionStatusReport`](../../crates/model/src/reports/position.rs) values.         | Mass status and the periodic position check.                         |
-| `generate_mass_status`             | One optional [`ExecutionMassStatus`](../../crates/model/src/reports/mass_status.rs). | Startup reconciliation, once per execution client.                   |
+| Method                             | Produces                                                                                                                                      | Driven by                                                            |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| `generate_order_status_report`     | One optional [`OrderStatusReport`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/model/src/reports/order.rs).         | A targeted probe for one order the open-order check left unresolved. |
+| `generate_order_status_reports`    | [`OrderStatusReport`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/model/src/reports/order.rs) values.               | Mass status and the periodic open-order check.                       |
+| `generate_fill_reports`            | [`FillReport`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/model/src/reports/fill.rs) values.                       | Mass status.                                                         |
+| `generate_position_status_reports` | [`PositionStatusReport`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/model/src/reports/position.rs) values.         | Mass status and the periodic position check.                         |
+| `generate_mass_status`             | One optional [`ExecutionMassStatus`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/model/src/reports/mass_status.rs). | Startup reconciliation, once per execution client.                   |
 
 [Execution reconciliation](../concepts/execution/reconciliation.md) documents what the engine does with these
 reports, including the startup procedure, the runtime checks that drive the periodic and targeted
@@ -1296,7 +1296,7 @@ Include the result in the pull request description.
 ### Commission failure handling
 
 Commission is part of a fill's economic record. Calculate it with exact decimal arithmetic, then
-construct the venue currency's [`Money`](../../crates/model/src/types/money.rs) value. The shared
+construct the venue currency's [`Money`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/model/src/types/money.rs) value. The shared
 `ExecutionClient::calculate_commission` hook distinguishes these outcomes:
 
 | Result                 | Meaning                                                                                  |
@@ -1502,9 +1502,9 @@ the wait cannot succeed.
   generation still applies the scope rules above to the missing instrument.
 - **Timing**: The lookup sees only records that exist at connect. A later record whose instrument is not
   loaded is a miss like any other.
-- **Examples**: [Polymarket](../../crates/adapters/polymarket/src/execution/lifecycle.rs) loads wallet
+- **Examples**: [Polymarket](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/polymarket/src/execution/lifecycle.rs) loads wallet
   instruments from Gamma, and
-  [Interactive Brokers](../../crates/adapters/interactive_brokers/src/execution/order_state.rs) publishes
+  [Interactive Brokers](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/interactive_brokers/src/execution/order_state.rs) publishes
   position instruments.
 
 ### Tracked and external execution updates
@@ -1533,7 +1533,7 @@ Model tracked ownership with two conceptual layers:
 Keep venue order bindings, request correlation, cumulative fills, and replace state in adapter-owned
 context around that common surface.
 
-[`OrderIdentity` and `OrderContext`](../../crates/live/src/execution/context.rs) provide that
+[`OrderIdentity` and `OrderContext`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/execution/context.rs) provide that
 surface. Start from them, and keep an adapter-local structure only where it proves the same routing
 decision.
 
@@ -1598,7 +1598,7 @@ the update:
   reserves first, release the key after a failure so a replay can recover the event.
 - Bound long-lived deduplication state, but retain enough history across reconnects to cover venue
   replay. Reset it only when the protocol proves old identifiers cannot return.
-- Reuse the shared [`FifoCache` and `FifoCacheMap`](../../crates/common/src/cache/fifo.rs) when
+- Reuse the shared [`FifoCache` and `FifoCacheMap`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/cache/fifo.rs) when
   first-in, first-out eviction matches the replay contract. Keep adapter-specific locking where
   several state changes must remain atomic.
 - Make repeated acknowledgements and order snapshots idempotent. They must not regress state or
@@ -1701,7 +1701,7 @@ the order. See [Lighter outcome recovery](../integrations/lighter.md#outcome-rec
 
 Use consistent names so command failure classifications can be compared across adapters and the
 same wire condition is classified consistently. Classify every state-changing order command failure as one
-[`CommandFailure`](../../crates/live/src/execution/failure.rs) variant:
+[`CommandFailure`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/execution/failure.rs) variant:
 
 | Evidence class             | `CommandFailure` variant | Definitive event from this evidence |
 | -------------------------- | ------------------------ | ----------------------------------- |
@@ -1749,7 +1749,7 @@ parameter for caller compatibility and omit its text.
 | Strategy-facing reason | Rejection events consumed by strategies            | Bounded venue meaning without HTTP prefixes, response envelopes, markup, control characters, or secrets. |
 
 Format standardized local denial messages from
-[`OrderDeniedReason`](../../crates/model/src/events/order/denied_reason.rs) with the minimum suffix
+[`OrderDeniedReason`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/model/src/events/order/denied_reason.rs) with the minimum suffix
 needed to identify the diagnostic context:
 
 - Emit `CODE` when the denial needs no diagnostic suffix.
@@ -1935,9 +1935,9 @@ keep the outcome ambiguous and reconcile it against venue state.
 #### Handle backoff and termination
 
 Respect venue backoff and rate-limit signals, and stop retries on cancellation. Use the shared
-[`RetryManager`](../../crates/network/src/retry.rs) when its cancellation and backoff model fits.
+[`RetryManager`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/retry.rs) when its cancellation and backoff model fits.
 
-`RetryManager` passes a typed [`RetryError`](../../crates/network/src/retry.rs) to the caller's error
+`RetryManager` passes a typed [`RetryError`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/retry.rs) to the caller's error
 callback: `Canceled`, `OperationTimeout`, `ElapsedBudgetExceeded`, or `InvalidConfiguration`. Match a variant
 when the adapter must distinguish its control reason. Never branch on display text. The error returned for
 `OperationTimeout` is evaluated by `should_retry`, so map it to the adapter's transient timeout variant when
@@ -2002,7 +2002,7 @@ The status column uses these definitions:
 
 ### Rate limiting
 
-The shared [`HttpClient`](../../crates/network/src/http/client.rs) supports one or more rate
+The shared [`HttpClient`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/http/client.rs) supports one or more rate
 limiters. Scope limiter state to the venue quota, not to a convenient Rust object:
 
 - Share a bucket across clients and operations that consume the same allowance.
@@ -2104,7 +2104,7 @@ silently drop it. Also test that the client remains inactive while sender public
 
 ### Authentication
 
-Use [`AuthTracker`](../../crates/network/src/websocket/auth.rs) when authentication state must be
+Use [`AuthTracker`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/websocket/auth.rs) when authentication state must be
 shared across the client, handler, and reconnect path. The adapter still owns protocol details:
 
 - Begin one authentication attempt and correlate the response.
@@ -2119,7 +2119,7 @@ rotation or expiry with focused tests.
 
 ### Subscription management
 
-Use [`SubscriptionState`](../../crates/network/src/websocket/subscription.rs) when the venue has
+Use [`SubscriptionState`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/websocket/subscription.rs) when the venue has
 acknowledged subscriptions or reconnect replay. It separates intent from confirmation and includes
 reference counts for duplicate subscribers.
 
@@ -2259,10 +2259,10 @@ explicit ambiguous outcome. Do not let transport shutdown silently reclassify th
 
 ### Task storage and observation
 
-[`TaskHandles`](../../crates/common/src/live/task.rs) stores unit task handles without setting
+[`TaskHandles`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/live/task.rs) stores unit task handles without setting
 spawn, cancellation, generation, or join policy. Use it inside a component that defines those rules.
 
-[`TaskGroup`](../../crates/live/src/task.rs) supplies the shared live-client policy for unit-output
+[`TaskGroup`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/task.rs) supplies the shared live-client policy for unit-output
 session and command tasks. Use `TaskGroup::spawn_named` when client state must observe a grouped
 task's logical name, instance identity, or terminal state. Its `TaskRef` is read-only: the group
 remains the sole owner of cancellation and joining. Read-only observation does not make the task
@@ -2284,7 +2284,7 @@ the asynchronous operation, and return the local validation result. Register cli
 through its `TaskGroup`. The group stores the handle before opening the task's start gate, so a
 concurrent shutdown either owns the task or rejects its admission.
 
-The [Tokio usage hook](../../.pre-commit-hooks/check_tokio_usage.sh) rejects `tokio::spawn` in
+The [Tokio usage hook](https://github.com/nautechsystems/nautilus_trader/blob/develop/.pre-commit-hooks/check_tokio_usage.sh) rejects `tokio::spawn` in
 adapter production code and requires fully qualified Tokio spawn, time, and sync paths.
 
 Keep the synchronous boundary small:
@@ -2394,7 +2394,7 @@ mutated inputs stay useful for negative, property, and fuzz tests when the test 
 
 Shared repository test policy uses `#[rstest]` for Rust test functions, permits
 `#[tokio::test]` for async tests, and rejects arrange/act/assert comments. The
-[testing conventions hook](../../.pre-commit-hooks/check_testing_conventions.sh) enforces these
+[testing conventions hook](https://github.com/nautechsystems/nautilus_trader/blob/develop/.pre-commit-hooks/check_testing_conventions.sh) enforces these
 repository-wide rules.
 
 Exercise adapter behavior through the same entry points production uses. Keep fixtures and private
@@ -2435,7 +2435,7 @@ a later retry can become ready.
 Prefer a notification owned by the test or mock when the operation exposes one. Subscribe before
 reading authoritative state, then recheck it after every notification so a transition between the
 read and the await cannot be missed. When no suitable signal exists, use
-[`wait_until_async`](../../crates/common/src/testing.rs). A short sleep is valid when the time window
+[`wait_until_async`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/testing.rs). A short sleep is valid when the time window
 itself is under test, but it should not mask a missing synchronization point.
 
 ### Functional and integration testing
@@ -2532,7 +2532,7 @@ Use `instrument_any_to_pyobject` and `pyobject_to_instrument_any` at Python inst
 to preserve the concrete instrument variant in both directions.
 
 Regenerate stubs with `make py-stubs` after changing exported Rust types or signatures. The
-[generated drift check](../../scripts/ci/check-generated-drift.bash) verifies that generator
+[generated drift check](https://github.com/nautechsystems/nautilus_trader/blob/develop/scripts/ci/check-generated-drift.bash) verifies that generator
 inputs and committed `.pyi` output agree.
 
 ## Performance and robustness
@@ -2545,11 +2545,11 @@ deepen assurance for confirmed hot paths and untrusted venue input. They do not 
 Use Criterion for a deep performance pass on production boundaries that measurements identify as
 important. The Lighter and Derive suites provide the reference structure:
 
-| Suite               | Canonical boundary                                                                                                   | Reference                                                                                                                            |
-| ------------------- | -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `benches/data.rs`   | Raw venue frame or payload through decoding, parsing, cache lookup where required, and Nautilus domain construction. | [Lighter data](../../crates/adapters/lighter/benches/data.rs), [Derive data](../../crates/adapters/derive/benches/data.rs)           |
-| `benches/exec.rs`   | Order command through serialization and signing. Where applicable, inbound execution payload through event dispatch. | [Lighter execution](../../crates/adapters/lighter/benches/exec.rs), [Derive execution](../../crates/adapters/derive/benches/exec.rs) |
-| `benches/micros.rs` | Decode-only, parse-only, and focused component costs that localize a regression found at a pipeline boundary.        | [Lighter micros](../../crates/adapters/lighter/benches/micros.rs), [Derive micros](../../crates/adapters/derive/benches/micros.rs)   |
+| Suite               | Canonical boundary                                                                                                   | Reference                                                                                                                                                                                                                                              |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `benches/data.rs`   | Raw venue frame or payload through decoding, parsing, cache lookup where required, and Nautilus domain construction. | [Lighter data](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/lighter/benches/data.rs), [Derive data](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/derive/benches/data.rs)           |
+| `benches/exec.rs`   | Order command through serialization and signing. Where applicable, inbound execution payload through event dispatch. | [Lighter execution](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/lighter/benches/exec.rs), [Derive execution](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/derive/benches/exec.rs) |
+| `benches/micros.rs` | Decode-only, parse-only, and focused component costs that localize a regression found at a pipeline boundary.        | [Lighter micros](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/lighter/benches/micros.rs), [Derive micros](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/derive/benches/micros.rs)   |
 
 Put shared realistic instruments, payloads, signer state, and other fixtures in
 `benches/common/`. Construct stable setup, allocation, and state outside the timed region when
@@ -2564,9 +2564,9 @@ Add venue-specific suites for confirmed hot paths such as signing, hashing, bina
 authentication. Lighter has focused cryptographic suites, and Derive has a signing suite. Do not
 require a category that the adapter does not use. Recorded Lighter signing numbers and the official
 Go comparison live in the
-[Lighter adapter benchmarks](../../crates/adapters/lighter/benches/BENCHMARKS.md).
+[Lighter adapter benchmarks](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/lighter/benches/BENCHMARKS.md).
 
-Follow the repository [benchmarking guide](../../BENCHMARKING.md) for tool choice, baselines, noise
+Follow the repository [benchmarking guide](https://github.com/nautechsystems/nautilus_trader/blob/develop/BENCHMARKING.md) for tool choice, baselines, noise
 control, and result reporting. Use the
 [Criterion practitioner guide](benchmarking.md#writing-criterion-benchmarks) for benchmark
 structure and local commands.
@@ -2603,16 +2603,16 @@ network state in the harness.
 
 Canonical adapter wiring is:
 
-| Surface                                                    | Required wiring                                                                    | Enforcement or use                                                            |
-| ---------------------------------------------------------- | ---------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| Adapter `[features]`                                       | `fuzz = ["nautilus-live/fuzz"]`                                                    | Enables the shared fuzz support without changing normal builds.               |
-| Adapter `[package.metadata]`                               | `cargo-fuzz = true`                                                                | Lets `cargo fuzz` treat the adapter manifest as a fuzz package.               |
-| Adapter `[[bin]]`                                          | One entry per target with the `fuzz` feature and `test`, `doc`, and `bench` false. | Registers discoverable binaries without adding them to ordinary test runs.    |
-| `fuzz/fuzz_targets/`                                       | Focused targets below live network and runtime layers.                             | Keeps arbitrary input at the parser, codec, normalization, or model boundary. |
-| [`scripts/fuzz-adapter.sh`](../../scripts/fuzz-adapter.sh) | Adapter target discovery and repeated time-sliced runs.                            | Uses the registered binaries and preserves corpus and artifact locations.     |
+| Surface                                                                                                             | Required wiring                                                                    | Enforcement or use                                                            |
+| ------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| Adapter `[features]`                                                                                                | `fuzz = ["nautilus-live/fuzz"]`                                                    | Enables the shared fuzz support without changing normal builds.               |
+| Adapter `[package.metadata]`                                                                                        | `cargo-fuzz = true`                                                                | Lets `cargo fuzz` treat the adapter manifest as a fuzz package.               |
+| Adapter `[[bin]]`                                                                                                   | One entry per target with the `fuzz` feature and `test`, `doc`, and `bench` false. | Registers discoverable binaries without adding them to ordinary test runs.    |
+| `fuzz/fuzz_targets/`                                                                                                | Focused targets below live network and runtime layers.                             | Keeps arbitrary input at the parser, codec, normalization, or model boundary. |
+| [`scripts/fuzz-adapter.sh`](https://github.com/nautechsystems/nautilus_trader/blob/develop/scripts/fuzz-adapter.sh) | Adapter target discovery and repeated time-sliced runs.                            | Uses the registered binaries and preserves corpus and artifact locations.     |
 
 Adapter crates must not depend directly on `libfuzzer-sys`. The
-[Cargo conventions hook](../../.pre-commit-hooks/check_cargo_conventions.sh) enforces the shared
+[Cargo conventions hook](https://github.com/nautechsystems/nautilus_trader/blob/develop/.pre-commit-hooks/check_cargo_conventions.sh) enforces the shared
 feature path. Use the focused [Lighter fuzz README][lighter-fuzz] and
 [Derive fuzz README][derive-fuzz] for setup, corpus, artifact, and target commands instead of
 copying every invocation here.
@@ -2629,7 +2629,7 @@ Create or update `docs/integrations/<adapter>.md` with:
 - Links to venue protocol documentation used by the implementation.
 
 Keep capability claims testable and name legitimate exceptions. Link to shared
-[configuration](../concepts/configuration.md), [benchmarking](../../BENCHMARKING.md), and testing
+[configuration](../concepts/configuration.md), [benchmarking](https://github.com/nautechsystems/nautilus_trader/blob/develop/BENCHMARKING.md), and testing
 guides instead of copying their policy.
 
 Follow the repository [documentation guide](docs.md) and
@@ -2642,11 +2642,11 @@ Use these shared specifications to plan and report adapter conformance:
 - [Data client testing specification](spec_data_testing.md).
 - [Execution client testing specification](spec_exec_testing.md).
 
-[binance]: ../../crates/adapters/binance/src/lib.rs
-[bybit]: ../../crates/adapters/bybit/src/lib.rs
-[derive]: ../../crates/adapters/derive/src/lib.rs
-[derive-fuzz]: ../../crates/adapters/derive/fuzz/README.md
-[kraken]: ../../crates/adapters/kraken/src/lib.rs
-[lighter]: ../../crates/adapters/lighter/src/lib.rs
-[lighter-fuzz]: ../../crates/adapters/lighter/fuzz/README.md
-[okx]: ../../crates/adapters/okx/src/lib.rs
+[binance]: https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/binance/src/lib.rs
+[bybit]: https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/bybit/src/lib.rs
+[derive]: https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/derive/src/lib.rs
+[derive-fuzz]: https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/derive/fuzz/README.md
+[kraken]: https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/kraken/src/lib.rs
+[lighter]: https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/lighter/src/lib.rs
+[lighter-fuzz]: https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/lighter/fuzz/README.md
+[okx]: https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/okx/src/lib.rs

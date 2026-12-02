@@ -86,9 +86,9 @@ Commands:
 
 Runnable data-client examples are available for both public language surfaces:
 
-- [Rust LiveNode data tester](../../crates/adapters/blockchain/examples/node_data_tester.rs).
-- [Python data tester](../../examples/live/blockchain/data_tester.py).
-- [Python LiveNode example](../../examples/live/blockchain/node_test.py).
+- [Rust LiveNode data tester](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/blockchain/examples/node_data_tester.rs).
+- [Python data tester](https://github.com/nautechsystems/nautilus_trader/blob/develop/examples/live/blockchain/data_tester.py).
+- [Python LiveNode example](https://github.com/nautechsystems/nautilus_trader/blob/develop/examples/live/blockchain/node_test.py).
 
 The repository does not provide a maintained runnable execution setup example. Build execution
 integrations in Rust and apply the constraints in [Execution](#execution).

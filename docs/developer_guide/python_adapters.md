@@ -14,7 +14,7 @@ through PyO3. Subclass a client from `nautilus_trader.live.clients`:
 | `MarketDataClient` | Naming specialization of `DataClient`. Identical hooks and behavior. |
 | `ExecutionClient`  | Order commands, account updates, and reconciliation reports.         |
 
-Start with the [deterministic adapter template](../../examples/live/_template/README.md).
+Start with the [deterministic adapter template](https://github.com/nautechsystems/nautilus_trader/blob/develop/examples/live/_template/README.md).
 The [independent Rust/PyO3 package section](#independent-rustpyo3-packages) shows how an extension
 uses the same interface.
 
@@ -571,7 +571,7 @@ Place that hook on a `MarketDataClient` subclass:
   cache, and clock.
 - Retain a backend with persistent venue state in its client.
 
-The [Python template](../../examples/live/_template/README.md) demonstrates the hooks and factory registration.
+The [Python template](https://github.com/nautechsystems/nautilus_trader/blob/develop/examples/live/_template/README.md) demonstrates the hooks and factory registration.
 
 Execution adapters follow the same pattern with `ExecutionClient` and `ExecutionClientFactory`. Read
 `command.order` and emit submission, acceptance, rejection, and fill events through the client's `generate_*`
