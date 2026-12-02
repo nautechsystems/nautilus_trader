@@ -106,6 +106,13 @@ class _CaptureBuilder:
         self._captured["reconciliation"] = reconciliation
         return self
 
+    def with_reconciliation_lookback_mins(self, mins: int) -> "_CaptureBuilder":
+        """
+        With reconciliation lookback mins.
+        """
+        self._captured["reconciliation_lookback_mins"] = mins
+        return self
+
     def with_exec_engine_config(self, config: object) -> "_CaptureBuilder":
         """
         With exec engine config.

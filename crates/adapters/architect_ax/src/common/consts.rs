@@ -65,6 +65,9 @@ pub const AX_AUTH_TOKEN_REFRESH_RETRY_DELAY: std::time::Duration =
 /// Timeout for awaiting account registration during execution client connect.
 pub const AX_ACCOUNT_REGISTRATION_TIMEOUT_SECS: f64 = 30.0;
 
+/// Interval for polling index prices; AX publishes underlying prices at most once a minute.
+pub const AX_INDEX_PRICE_POLL_INTERVAL_SECS: u64 = 15;
+
 /// Default lookback for funding rate polling (days).
 pub const AX_FUNDING_RATE_LOOKBACK_DAYS: i64 = 7;
 

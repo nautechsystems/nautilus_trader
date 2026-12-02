@@ -7,9 +7,12 @@ Released on TBD (UTC).
 - Added `Cache` accessors to discover market data IDs, custom data types, currencies, yield curves, and client routes
 - Added indexed `Cache` reads for instrument statuses and position snapshots
 - Added `events_ref` to `OrderAny` and `AccountAny` to read event histories without cloning
+- Added Architect AX index price subscriptions
 
 ### Breaking Changes
 
+- Removed Architect AX `AxInstrument.state`; use `delisted_at` for delisting and `InstrumentStatus` for trading state
+- Changed Architect AX `AxPosition` and `AxPerSymbolRisk` to require `signed_cost_basis`; `signed_notional` is optional
 - Changed Lighter `DAY` orders to expire at UTC midnight. Submit at least five minutes and one second
   before midnight and use matching expiries across nonzero-expiry legs in native order groups
 - Changed price-derived and Kraken L3 order IDs in non-AES builds. Use Kraken L3 snapshots and deltas from one version
@@ -21,6 +24,7 @@ Released on TBD (UTC).
 - Fixed missing `to_dict` and `from_dict` on Python `PositionOpened`, `PositionChanged`, and `PositionClosed`
 - Fixed `LiveNode` disposal hanging when Redis cache writes stall (#5737)
 - Fixed Redis message-bus workers staying active after asynchronous close
+- Fixed Architect AX loading delisted instruments into the instrument catalog
 - Fixed blockchain restart recovery leaving partially filled BUY swap orders open
 - Fixed Deribit data and execution repeated connect reporting ready while the WebSocket is reconnecting
 - Fixed Deribit execution client skipping instrument reload after reset
@@ -33,6 +37,7 @@ Released on TBD (UTC).
 ### Internal Improvements
 
 - Reduced allocations in trading command dispatch, backtest queue draining, and initial order event lookup
+- Optimized Architect AX funding rate polling with one poller for all subscribed instruments
 - Improved Derive market orders to price from the cached quote without a REST request
 - Improved Derive single-instrument ticker requests to use `public/get_ticker`
 - Upgraded Rust (MSRV) to 1.100.1

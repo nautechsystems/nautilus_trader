@@ -14,6 +14,7 @@
     "per_symbol": {
       "EURUSD-PERP": {
         "signed_quantity": 1000,
+        "signed_cost_basis": "1084.50",
         "signed_notional": "1084.50",
         "average_price": "1.08300",
         "liquidation_price": "1.05000",
@@ -25,6 +26,7 @@
       },
       "GBPUSD-PERP": {
         "signed_quantity": -500,
+        "signed_cost_basis": "-635.75",
         "signed_notional": "-635.75",
         "average_price": null,
         "liquidation_price": null,

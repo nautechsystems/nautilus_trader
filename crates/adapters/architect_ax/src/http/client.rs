@@ -35,7 +35,7 @@ use nautilus_core::{
     time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
-    data::{Bar, BookOrder, FundingRateUpdate, TradeTick},
+    data::{Bar, BookOrder, FundingRateUpdate, IndexPriceUpdate, TradeTick},
     enums::{BookType, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::AccountState,
     fees::MakerTakerFeeRates,
@@ -68,18 +68,20 @@ use super::{
         AxOrderStatusQueryResponse, AxOrdersResponse, AxPlaceOrderResponse, AxPositionsResponse,
         AxPreviewAggressiveLimitOrderResponse, AxReplaceOrderResponse, AxRiskSnapshotResponse,
         AxTicker, AxTickerResponse, AxTickersResponse, AxTradesResponse, AxTransactionsResponse,
-        AxWhoAmI, CancelAllOrdersRequest, CancelOrderRequest, PlaceOrderRequest,
-        PreviewAggressiveLimitOrderRequest, ReplaceOrderRequest,
+        AxUnderlyingPricesResponse, AxWhoAmI, CancelAllOrdersRequest, CancelOrderRequest,
+        PlaceOrderRequest, PreviewAggressiveLimitOrderRequest, ReplaceOrderRequest,
     },
     parse::{
-        parse_account_state, parse_bar, parse_fill_report, parse_funding_rate, parse_instrument,
-        parse_order_detail_status_report, parse_order_status, parse_order_status_report,
-        parse_position_status_report, parse_trade_tick, update_order_report_timestamps,
+        parse_account_state, parse_bar, parse_fill_report, parse_funding_rate, parse_index_price,
+        parse_instrument, parse_order_detail_status_report, parse_order_status,
+        parse_order_status_report, parse_position_status_report, parse_trade_tick,
+        update_order_report_timestamps,
     },
     query::{
         GetBookParams, GetCandleParams, GetCandlesParams, GetFillsParams, GetFundingRatesParams,
         GetFundingSlotsParams, GetInstrumentParams, GetOpenOrdersParams, GetOrderStatusParams,
         GetOrdersParams, GetTickerParams, GetTickersParams, GetTradesParams, GetTransactionsParams,
+        GetUnderlyingPricesParams,
     },
 };
 use crate::common::{
@@ -88,7 +90,7 @@ use crate::common::{
         AX_ORDERS_URL,
     },
     credential::Credential,
-    enums::{AxCandleWidth, AxInstrumentState},
+    enums::AxCandleWidth,
     parse::{ax_timestamp_stn_to_unix_nanos, cid_to_client_order_id, client_order_id_to_cid},
 };
 
@@ -852,6 +854,28 @@ impl AxRawHttpClient {
         Ok(response.candle)
     }
 
+    /// Fetches underlying (index) prices for a symbol.
+    ///
+    /// # Endpoint
+    /// `GET /underlying-prices`
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request fails or the response cannot be parsed.
+    pub async fn get_underlying_prices(
+        &self,
+        params: &GetUnderlyingPricesParams,
+    ) -> Result<AxUnderlyingPricesResponse, AxHttpError> {
+        self.send_request::<AxUnderlyingPricesResponse, _>(
+            Method::GET,
+            "/underlying-prices",
+            Some(params),
+            None,
+            true,
+        )
+        .await
+    }
+
     /// Fetches the default page of funding rates for a symbol.
     ///
     /// # Endpoint
@@ -1498,8 +1522,9 @@ impl AxHttpClient {
         let ts_event = self.generate_ts_init();
 
         let mut instruments: Vec<InstrumentAny> = Vec::new();
+
         for inst in &resp.instruments {
-            if inst.state == AxInstrumentState::Delisted {
+            if inst.delisted_at.is_some() {
                 log::debug!("Skipping delisted instrument: {}", inst.symbol);
                 continue;
             }
@@ -1704,6 +1729,48 @@ impl AxHttpClient {
         }
 
         Ok(bars)
+    }
+
+    /// Requests the latest underlying price for an instrument as a Nautilus [`IndexPriceUpdate`].
+    ///
+    /// AX publishes underlying prices only while the underlying trades, so the latest price can
+    /// be hours old. Returns `None` when AX has no underlying price for the symbol.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the instrument is not cached, the HTTP request fails, AX returns a row
+    /// for another symbol, or the price cannot be parsed.
+    pub async fn request_index_price(
+        &self,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<Option<IndexPriceUpdate>> {
+        let symbol = instrument_id.symbol.inner();
+        let mut params = GetUnderlyingPricesParams::new(symbol);
+        params.limit = Some(1);
+        params.sort_ts = Some("desc".to_string());
+
+        let response = self
+            .inner
+            .get_underlying_prices(&params)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+
+        let Some(latest) = response.underlying_prices.first() else {
+            return Ok(None);
+        };
+
+        anyhow::ensure!(
+            latest.symbol == symbol,
+            "AX underlying price for {symbol} carried symbol {}",
+            latest.symbol
+        );
+
+        // Resolve after the response so a refresh during the request sets the precision
+        let instrument = self
+            .get_instrument(&symbol)
+            .ok_or_else(|| anyhow::anyhow!("Instrument {symbol} not found in cache"))?;
+        let ts_init = self.generate_ts_init();
+        parse_index_price(latest, &instrument, ts_init).map(Some)
     }
 
     /// Requests funding rates from Ax and parses them to Nautilus types.
