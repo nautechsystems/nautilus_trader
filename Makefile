@@ -1038,6 +1038,7 @@ test-scripts-quiet:
 
 .PHONY: cargo-test
 cargo-test: export RUST_BACKTRACE=1
+cargo-test: export NAUTILUS_WORKER_THREADS ?= 2
 cargo-test: check-cargo-cooldown check-nextest-installed
 cargo-test:  #-- Run all Rust tests (use EXTRA_FEATURES="feature1 feature2" or HYPERSYNC=true)
 	$(call checking,Rust workspace tests)

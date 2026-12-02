@@ -52,6 +52,9 @@ printf '%s\n' \
   'if [ -n "${CARGO_PLATFORM_LOG:-}" ]; then' \
   '  printf "%s\n" "${CARGO_BUILD_TARGET:-}" "${CARGO_TARGET_DIR:-}" "${SDKROOT:-}" "${PYO3_CROSS_PYTHON_VERSION:-}" > "$CARGO_PLATFORM_LOG"' \
   'fi' \
+  'if [ -n "${CARGO_WORKERS_LOG:-}" ]; then' \
+  '  printf "%s\n" "${NAUTILUS_WORKER_THREADS:-}" > "$CARGO_WORKERS_LOG"' \
+  'fi' \
   'exit "${CARGO_EXIT_STATUS:-0}"' > "$MOCK_BIN/cargo"
 
 chmod +x "$MOCK_BIN/uv" "$MOCK_BIN/cargo"
@@ -272,6 +275,22 @@ nightly_doctest_job=$(awk '
   fail "Nightly tests do not run Rust doctests"
 [[ "$nightly_doctest_job" == *'EXTRA_FEATURES="hypersync,nautilus-common/sbe,nautilus-infrastructure/postgres"'* ]] ||
   fail "Nightly Rust doctests do not preserve the CI feature set"
+
+run_workspace_tests() (
+  unset MAKEFLAGS MFLAGS
+  PATH="$MOCK_BIN:$PATH" CARGO_LOG="$CARGO_LOG" CARGO_WORKERS_LOG="$CASE_ROOT/workers.log" \
+    "$MAKE_BIN" -C "$REPO_ROOT" --no-print-directory -o check-cargo-cooldown -o check-nextest-installed \
+    "$@" cargo-test > /dev/null && cat "$CASE_ROOT/workers.log"
+)
+
+(
+  unset NAUTILUS_WORKER_THREADS
+  [[ "$(run_workspace_tests)" == 2 ]] || fail "Workspace tests did not cap the Nautilus runtime workers"
+  [[ "$(NAUTILUS_WORKER_THREADS=3 run_workspace_tests)" == 3 ]] ||
+    fail "Workspace tests ignored the environment's Nautilus worker count"
+  [[ "$(run_workspace_tests NAUTILUS_WORKER_THREADS=4)" == 4 ]] ||
+    fail "Workspace tests ignored the Make override for the Nautilus worker count"
+)
 
 : > "$CARGO_LOG"
 # Cargo ignores target rustflags when the caller exports RUSTFLAGS
