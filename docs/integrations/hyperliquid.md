@@ -129,9 +129,31 @@ then connect the extension to testnet.
 2. Connect your wallet (MetaMask, WalletConnect, or email).
 3. The testnet automatically creates an account for your wallet address.
 
-### Exporting your private key
+### Setting environment variables
 
-Export your testnet wallet's private key for NautilusTrader:
+Follow the [agent wallet setup](#agent-wallets) on testnet. Load the testnet API wallet's signing key
+into `HYPERLIQUID_TESTNET_PK` from your secret manager. For trading on the master account, clear the
+vault setting and export the key and master account address.
+
+```bash
+unset HYPERLIQUID_TESTNET_VAULT
+export HYPERLIQUID_TESTNET_PK
+export HYPERLIQUID_ACCOUNT_ADDRESS="<testnet_master_wallet_public_address>"
+```
+
+For [vault trading](#vault-trading) through environment variables, use the vault address.
+
+```bash
+unset HYPERLIQUID_ACCOUNT_ADDRESS
+export HYPERLIQUID_TESTNET_PK
+export HYPERLIQUID_TESTNET_VAULT="<testnet_vault_address>"
+```
+
+The adapter loads testnet credentials when `environment=HyperliquidEnvironment.TESTNET`.
+
+### Direct signing on testnet
+
+With a dedicated testnet wallet, you can export its private key and use it as the signer.
 
 **MetaMask**:
 
@@ -141,28 +163,13 @@ Export your testnet wallet's private key for NautilusTrader:
 4. Enter your password and copy the private key.
 
 :::warning
-**Never share your private keys.** Store private keys securely using environment variables. Never commit them
-to version control.
+An exported key also controls the wallet on mainnet if you use the same address there. Keep the key
+private and store it in your secret manager.
 :::
 
-### Setting environment variables
-
-Set your testnet credentials as environment variables:
-
-```bash
-export HYPERLIQUID_TESTNET_PK="your_private_key_here"
-# Optional: for vault trading
-export HYPERLIQUID_TESTNET_VAULT="vault_address_here"
-```
-
-The adapter loads these variables when `environment=HyperliquidEnvironment.TESTNET`.
-
-:::warning
-For an [agent (API) wallet](#agent-wallets), including API wallets created in the Hyperliquid UI,
-set `HYPERLIQUID_ACCOUNT_ADDRESS` to the master account address. Otherwise `OrderStatusReport`
-requests and WebSocket user feeds return empty results even when orders are live.
-See [GH-4010](https://github.com/nautechsystems/nautilus_trader/issues/4010).
-:::
+Load the key into `HYPERLIQUID_TESTNET_PK`, then run `export HYPERLIQUID_TESTNET_PK` before starting
+the trading process.
+Leave both account and vault address overrides unset to use the address derived from the key.
 
 ## Product support
 
@@ -1850,17 +1857,51 @@ Pass credentials in client configuration or use these environment variables:
 | Either, for agent (API) wallets | `HYPERLIQUID_ACCOUNT_ADDRESS` (master account address; shared by both)          |
 
 :::tip
-We recommend using environment variables to manage your credentials.
+Store signing keys in a secret manager and supply them when the client starts. Never share private
+keys or put them in logs or version control.
 :::
 
 ## Agent wallets
 
-A master account can approve an [agent wallet](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/nonces-and-api-wallets)
-(API wallet or sub-key) to sign its orders. These orders belong to the master account, not the agent's address.
+Use an [agent wallet](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/nonces-and-api-wallets)
+(also called an API wallet or API sub-key) to keep the master wallet's private key and seed phrase
+outside the trading process. The master account holds the funds and owns orders placed on it.
+The API wallet signs those orders on its behalf.
 
-If `HYPERLIQUID_PK` or `HYPERLIQUID_TESTNET_PK` is an agent key, set `account_address` or
-`HYPERLIQUID_ACCOUNT_ADDRESS` to the master account. Otherwise queries and WebSocket subscriptions target
-the empty agent account: submitted orders never reconcile, with no `OrderStatusReport` or surfaced fills.
+1. Fund the master account using [Hyperliquid's mainnet onboarding guide](https://hyperliquid.gitbook.io/hyperliquid-docs/onboarding/how-to-start-trading)
+   or the [testnet funding instructions](#getting-testnet-funds).
+1. Connect the master wallet to the [mainnet API page](https://app.hyperliquid.xyz/API) or the
+   [testnet API page](https://app.hyperliquid-testnet.xyz/API) and generate a named API wallet.
+   Save its private key in your secret manager before confirming the approval with the connected wallet.
+1. Supply the API wallet key as `private_key` in the execution client config or through
+   `HYPERLIQUID_PK` on mainnet or `HYPERLIQUID_TESTNET_PK` on testnet.
+1. To trade on the master account, set `account_address` or `HYPERLIQUID_ACCOUNT_ADDRESS` to the
+   master wallet's public address. Leave `vault_address` and the vault variable for your environment
+   (`HYPERLIQUID_VAULT` or `HYPERLIQUID_TESTNET_VAULT`) unset. For a vault, follow the
+   [vault address configuration](#vault-trading).
+
+On mainnet, orders with builder attribution require the master account to
+[approve the NautilusTrader builder code](#builder-fee-approval) once, even at a 0% fee.
+Supply the master key as `HYPERLIQUID_PK` only in the approval command's environment. Supply the
+API wallet key to the trading process. Set `include_builder_attribution=False` in Python or
+`include_builder_attribution: false` in serialized config to trade without that approval.
+Vault orders omit attribution automatically.
+
+For mainnet trading on the master account, load the API wallet key into `HYPERLIQUID_PK` from your
+secret manager, then export the key and master account address.
+
+```bash
+unset HYPERLIQUID_VAULT
+export HYPERLIQUID_PK
+export HYPERLIQUID_ACCOUNT_ADDRESS="<master_wallet_public_address>"
+```
+
+:::warning
+With an API wallet key alone, REST account queries and WebSocket user subscriptions target the API
+wallet's empty account. Balances and positions can appear empty even when the master account is
+funded. Live orders on the master account fail to reconcile, with no `OrderStatusReport` results or
+fill updates. See [#4010](https://github.com/nautechsystems/nautilus_trader/issues/4010).
+:::
 
 The execution factory uses one resolved address for REST account queries and WebSocket user subscriptions.
 Signing uses the configured private key; vault trading includes `vaultAddress` in the signed payload.
@@ -1890,6 +1931,16 @@ Email-login wallets generate different mainnet and testnet addresses. Set `accou
 per environment in `HyperliquidExecutionClientConfig` when the master accounts differ.
 :::
 
+Use a separate API wallet for each trading process because nonces are tracked per signing key.
+Generate a fresh API wallet before the existing approval expires. Hyperliquid can prune a
+deregistered wallet's nonce history, so previously signed actions can replay if you approve that
+address again.
+
+Approving a wallet under the same name deregisters the old wallet. The running client keeps its
+old key and loses the ability to cancel or modify orders. Keep an approved signer available to
+manage any orders that remain open during rotation, then recreate the execution client with the
+new key.
+
 ## Vault trading
 
 Hyperliquid supports
@@ -1901,11 +1952,11 @@ To trade via a vault, set the `vault_address` in your execution client config (o
 `HYPERLIQUID_VAULT` / `HYPERLIQUID_TESTNET_VAULT` environment variable).
 
 :::warning
-For normal vault trading, leave `account_address` unset so `vault_address`
-becomes the account address used for REST queries and WebSocket user
-subscriptions. If both `account_address` and `vault_address` are set,
-`account_address` wins for queries and subscriptions, while `vault_address`
-still goes into the signed exchange payload.
+For normal vault trading, leave `account_address` and `HYPERLIQUID_ACCOUNT_ADDRESS` unset so the
+vault address is used for REST queries and WebSocket user subscriptions. An explicit `account_address`
+overrides any vault address for queries and subscriptions. `HYPERLIQUID_ACCOUNT_ADDRESS` overrides
+a vault address set through an environment variable. Signed exchange payloads still use the
+configured vault address.
 :::
 
 ## Funding rates
