@@ -40,6 +40,7 @@ mod serial_tests {
         data::InstrumentClose,
         enums::{
             CurrencyType, InstrumentCloseType, LiquiditySide, OrderSide, OrderType, TimeInForce,
+            TrailingOffsetType,
         },
         events::{
             OrderEventAny,
@@ -63,6 +64,7 @@ mod serial_tests {
         position::Position,
         types::{Currency, Money, Price, Quantity},
     };
+    use rust_decimal::Decimal;
     use sqlx::PgPool;
     use ustr::Ustr;
 
@@ -761,7 +763,7 @@ mod serial_tests {
             .instrument_id(instrument_id)
             .client_order_id(unique("initialized"))
             .order_side(OrderSide::Buy)
-            .order_type(OrderType::Limit)
+            .order_type(OrderType::TrailingStopLimit)
             .quantity(Quantity::from("3.5"))
             .time_in_force(TimeInForce::Gtc)
             .post_only(true)
@@ -769,6 +771,8 @@ mod serial_tests {
             .quote_quantity(true)
             .reconciliation(true)
             .price(Price::from("1500.10"))
+            .trailing_offset(Decimal::new(155, 1))
+            .trailing_offset_type(TrailingOffsetType::Price)
             .exec_algorithm_id(ExecAlgorithmId::from("TWAP"))
             .exec_algorithm_params(exec_algorithm_params)
             .exec_spawn_id(ClientOrderId::from("O-SPAWN-1"))
