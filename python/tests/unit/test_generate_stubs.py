@@ -584,6 +584,84 @@ class StrategyConfig:
     assert "log_events: bool = False" in updated
 
 
+@pytest.mark.parametrize("default", ["", " = ...", " = None", " = {}"])
+@pytest.mark.parametrize("scope", ["method", "function"])
+def test_signature_defaults_preserve_multiline_annotations(default: str, scope: str) -> None:
+    """
+    Preserve wrapped generic annotations when adding or replacing defaults.
+    """
+    method_name = "__init__" if scope == "method" else "configure"
+    receiver = "    self,\n" if scope == "method" else ""
+    signature = (
+        f"def {method_name}(\n"
+        f"{receiver}"
+        "    policies: typing.Mapping[\n"
+        "        str, typing.Sequence[tuple[str, int]]\n"
+        "    ]\n"
+        f"    | None{default},\n"
+        "    enabled: bool = True,\n"
+        ") -> None: ...\n"
+    )
+
+    if scope == "method":
+        content = "class SampleConfig:\n" + "".join(
+            f"    {line}\n" for line in signature.splitlines()
+        )
+        owner = "SampleConfig"
+    else:
+        content = signature
+        owner = generate_stubs._FREE_FUNCTIONS_KEY
+
+    fixups = {
+        owner: generate_stubs.ClassMethodFixup(
+            signature_defaults={method_name: {"policies": "None", "enabled": "False"}},
+        ),
+    }
+
+    updated = generate_stubs.apply_signature_defaults(content, fixups)
+    before = next(
+        node for node in ast.walk(ast.parse(content)) if isinstance(node, ast.FunctionDef)
+    )
+    after = next(node for node in ast.walk(ast.parse(updated)) if isinstance(node, ast.FunctionDef))
+    parameter_index = 1 if scope == "method" else 0
+
+    assert ast.dump(after.args.args[parameter_index].annotation) == ast.dump(
+        before.args.args[parameter_index].annotation,
+    )
+    assert [ast.literal_eval(value) for value in after.args.defaults] == [None, False]
+    assert generate_stubs.apply_signature_defaults(updated, fixups) == updated
+
+
+@pytest.mark.parametrize("default", ["", " = ...", " = True", " = None"])
+def test_signature_defaults_preserve_closing_line_without_trailing_comma(default: str) -> None:
+    """
+    Preserve the closing line when replacing or adding the final parameter default.
+    """
+    content = (
+        "class SampleConfig:\n"
+        "    def __init__(\n"
+        f"        self, enabled: bool | None{default}\n"
+        "    ) -> None: ...\n"
+    )
+
+    fixups = {
+        "SampleConfig": generate_stubs.ClassMethodFixup(
+            signature_defaults={"__init__": {"enabled": "None"}},
+        ),
+    }
+
+    updated = generate_stubs.apply_signature_defaults(content, fixups)
+    ast.parse(updated)
+
+    assert updated == (
+        "class SampleConfig:\n"
+        "    def __init__(\n"
+        "        self, enabled: bool | None = None\n"
+        "    ) -> None: ...\n"
+    )
+    assert generate_stubs.apply_signature_defaults(updated, fixups) == updated
+
+
 def test_signature_defaults_translate_decimal_constants(tmp_path: Path) -> None:
     """
     Test signature defaults translate decimal constants.

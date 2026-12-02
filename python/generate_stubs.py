@@ -2610,24 +2610,20 @@ def apply_signature_defaults(
     lines = content.split("\n")
     result: list[str] = []
     current_class: str | None = None
-    current_defaults: dict[str, str] | None = None
-    in_signature = False
-
-    for line in lines:
+    i = 0
+    while i < len(lines):
+        line = lines[i]
         stripped = line.strip()
 
         class_match = STUB_CLASS_RE.match(stripped)
         if class_match:
             current_class = class_match.group(1)
-            current_defaults = None
-            in_signature = False
             result.append(line)
+            i += 1
             continue
 
         if stripped and not line.startswith((" ", "\t")):
             current_class = None
-            current_defaults = None
-            in_signature = False
 
         def_match = STUB_DEF_RE.match(line)
         if def_match:
@@ -2638,15 +2634,15 @@ def apply_signature_defaults(
                 else (_FREE_FUNCTIONS_KEY, method_name)
             )
             current_defaults = all_defaults.get(key)
-            in_signature = current_defaults is not None
 
-        if in_signature and current_defaults is not None:
-            result.append(_apply_defaults_to_line(line, current_defaults))
+            if current_defaults is not None:
+                signature_lines, i = consume_stub_signature(lines, i)
+                signature = "\n".join(signature_lines)
+                result.append(_apply_defaults_to_signature(signature, current_defaults))
+                continue
 
-            if stripped.endswith((":", "...")):
-                in_signature = False
-        else:
-            result.append(line)
+        result.append(line)
+        i += 1
 
     return "\n".join(result)
 
@@ -2671,9 +2667,9 @@ def _build_defaults_lookup(
     return all_defaults
 
 
-def _apply_defaults_to_line(line: str, defaults: dict[str, str]) -> str:
+def _apply_defaults_to_signature(signature: str, defaults: dict[str, str]) -> str:
     """
-    Apply known defaults to parameter declarations on a single line.
+    Apply known defaults to complete, possibly multi-line parameter declarations.
 
     Handles:
     - Replacing stale defaults with the actual default
@@ -2682,29 +2678,31 @@ def _apply_defaults_to_line(line: str, defaults: dict[str, str]) -> str:
     """
     for param_name, py_default in defaults.items():
         param_pattern = re.compile(rf"\b{re.escape(param_name)}\s*:")
-        param_match = param_pattern.search(line)
+        param_match = param_pattern.search(signature)
         if param_match is None:
             continue
 
         colon_pos = param_match.end() - 1
         type_start = colon_pos + 1
-        end_pos, eq_pos, has_ellipsis = _scan_param_type(line, type_start)
+        end_pos, eq_pos, has_ellipsis = _scan_param_type(signature, type_start)
 
-        type_text = line[type_start : eq_pos if eq_pos >= 0 else end_pos]
+        type_text = signature[type_start : eq_pos if eq_pos >= 0 else end_pos]
         qualified = _qualify_enum_default(py_default, type_text)
 
         if has_ellipsis:
-            before_eq = line[:eq_pos].rstrip()
-            after_dots = line[eq_pos:]
+            before_eq = signature[:eq_pos].rstrip()
+            after_dots = signature[eq_pos:]
             after_dots = re.sub(r"=\s*(?:\w+\.)?\.\.\.", f"= {qualified}", after_dots, count=1)
-            line = before_eq + " " + after_dots
+            signature = before_eq + " " + after_dots
         elif eq_pos >= 0:
-            before_eq = line[:eq_pos].rstrip()
-            line = before_eq + f" = {qualified}" + line[end_pos:]
+            before_eq = signature[:eq_pos].rstrip()
+            default_end = eq_pos + len(signature[eq_pos:end_pos].rstrip())
+            signature = before_eq + f" = {qualified}" + signature[default_end:]
         elif eq_pos < 0:
-            line = line[:end_pos] + f" = {qualified}" + line[end_pos:]
+            type_end = type_start + len(signature[type_start:end_pos].rstrip())
+            signature = signature[:type_end] + f" = {qualified}" + signature[type_end:]
 
-    return line
+    return signature
 
 
 def _scan_param_type(line: str, start: int) -> tuple[int, int, bool]:
