@@ -9433,7 +9433,7 @@ mod spread_price_allocator {
         identifiers::{InstrumentId, Symbol},
         instruments::{
             CryptoFuture, CryptoFuturesSpread, TickScheme, TieredTickScheme, register_tick_scheme,
-            stubs::futures_spread_es,
+            stubs::futures_spread_es, tick_scheme::SIGNIFICANT_FIGURES_TICK_SCHEME_NAME,
         },
     };
     use ustr::Ustr;
@@ -9625,6 +9625,85 @@ mod spread_price_allocator {
         let prices = execute(&legs, target).unwrap();
         assert_eq!(prices, expected.map(Price::from));
         assert_eq!([prices[0].precision, prices[1].precision], [2, 2]);
+    }
+
+    #[rstest]
+    #[case::fractional_target(1, -1, "0.05", "0.1", Some(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME))]
+    #[case::ratio(2, -2, "0.10", "0.1", Some(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME))]
+    #[case::mixed(1, -1, "0.05", "0.50", None)]
+    fn test_spread_price_allocator_rejects_target_outside_variable_grid(
+        #[case] left_ratio: i64,
+        #[case] right_ratio: i64,
+        #[case] target: &str,
+        #[case] right_tick: &str,
+        #[case] right_scheme: Option<&'static str>,
+    ) {
+        let mut legs = [
+            Leg::new(left_ratio, "3000.0", "3000.0", "0.1"),
+            Leg::new(right_ratio, "3000.0", "3000.0", right_tick),
+        ];
+
+        legs[0].scheme = Some(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME);
+        legs[1].scheme = right_scheme;
+
+        assert_eq!(
+            execute(&legs, target).unwrap_err().to_string(),
+            format!(
+                "Spread execution price {target} cannot be allocated exactly on leg price grids"
+            )
+        );
+    }
+
+    #[rstest]
+    #[case::integer_band("10000.10", "0.50", None)]
+    #[case::mixed_bands("9999.60", "0.25", None)]
+    #[case::nearby("10000.50", "0.30", Some(["11001.0", "1000.50"]))]
+    fn test_spread_price_allocator_with_significant_figures_and_fixed_tick(
+        #[case] target: &str,
+        #[case] fixed_tick: &str,
+        #[case] expected: Option<[&str; 2]>,
+    ) {
+        let mut legs = [
+            Leg::new(1, "11000.0", "11000.0", "0.1"),
+            Leg::new(-1, "1000.00", "1000.00", fixed_tick),
+        ];
+
+        legs[0].scheme = Some(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME);
+        legs[1].min = Some(Price::from(fixed_tick));
+
+        let result = execute(&legs, target);
+
+        if let Some(expected) = expected {
+            assert_eq!(result.unwrap(), expected.map(Price::from));
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                format!(
+                    "Spread execution price {target} cannot be allocated exactly on leg price grids"
+                )
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::impossible("20000.37")]
+    #[case::distant("-20.50")]
+    fn test_spread_price_allocator_limits_significant_figures_search(#[case] target: &str) {
+        let mut legs = [
+            Leg::new(1, "110000.00", "110000.00", "0.01"),
+            Leg::new(-1, "110000.0", "110000.0", "0.1"),
+        ];
+
+        for leg in &mut legs {
+            leg.scheme = Some(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME);
+        }
+
+        assert_eq!(
+            execute(&legs, target).unwrap_err().to_string(),
+            format!(
+                "Spread execution price {target} cannot be allocated exactly on leg price grids"
+            )
+        );
     }
 
     #[rstest]

@@ -31,6 +31,7 @@ Released on TBD (UTC).
 - Fixed Deribit data and execution repeated connect reporting ready while the WebSocket is reconnecting
 - Fixed Deribit execution client skipping instrument reload after reset
 - Fixed Deribit execution client dispose leaving the WebSocket open
+- Fixed ExecTester one-shot limit repricing to use the instrument tick scheme
 - Fixed Derive fallback cancels affecting orders on other instruments that share the same label
 - Fixed Kalshi market data stalls during periodic metadata refresh (#5726), thanks for reporting @wangschien
 - Fixed Polymarket stale tick sizes after Gamma refreshes, reconnects, and resets (#5776), thanks @SoYuCry
@@ -52,6 +53,8 @@ Released on TBD (UTC).
 - Upgraded `ty` package (dev) to v0.0.108
 
 ### Documentation Updates
+
+- Clarified pre-fill and activation checks for bracket orders in the execution test specification
 
 ### Deprecations
 

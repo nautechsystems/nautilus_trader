@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Python access to named fixed and tiered tick schemes.
+//! Python access to named tick schemes.
 
 use nautilus_core::{
     correctness::check_in_range_inclusive_u8,
@@ -163,6 +163,39 @@ impl PyTieredTickScheme {
     }
 }
 
+/// A price grid with up to five significant figures for fractions and no digit cap for integers.
+#[derive(Clone, Debug)]
+#[pyo3::pyclass(
+    frozen,
+    name = "SignificantFiguresTickScheme",
+    module = "nautilus_trader.model"
+)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")]
+pub struct PySignificantFiguresTickScheme {
+    name: String,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PySignificantFiguresTickScheme {
+    #[getter]
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[pyo3(signature = (value, n=0, *, price_precision))]
+    fn next_bid_price(&self, value: f64, n: i32, price_precision: u8) -> PyResult<Option<Price>> {
+        check_tick_offset(n)?;
+        Ok(TickScheme::SignificantFigures.next_bid_price(value, n, price_precision))
+    }
+
+    #[pyo3(signature = (value, n=0, *, price_precision))]
+    fn next_ask_price(&self, value: f64, n: i32, price_precision: u8) -> PyResult<Option<Price>> {
+        check_tick_offset(n)?;
+        Ok(TickScheme::SignificantFigures.next_ask_price(value, n, price_precision))
+    }
+}
+
 /// Registers a named tick scheme for the lifetime of the process.
 ///
 /// Names are trimmed and matched without regard to ASCII case. Registered names,
@@ -192,7 +225,9 @@ pub fn py_register_tick_scheme(
 /// Returns a copy of a registered scheme, matching trimmed names without regard to ASCII case.
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.model")]
 #[pyfunction(name = "get_tick_scheme")]
-#[gen_stub(override_return_type(type_repr = "FixedTickScheme | TieredTickScheme"))]
+#[gen_stub(override_return_type(
+    type_repr = "FixedTickScheme | TieredTickScheme | SignificantFiguresTickScheme"
+))]
 pub fn py_get_tick_scheme(py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
     let scheme = get_tick_scheme(name)
         .ok_or_else(|| to_pyvalue_err(format!("unknown tick scheme {name}")))?;
@@ -221,6 +256,9 @@ pub fn py_get_tick_scheme(py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
             },
         )?
         .into_any()),
+        TickScheme::SignificantFigures => {
+            Ok(Py::new(py, PySignificantFiguresTickScheme { name })?.into_any())
+        }
     }
 }
 

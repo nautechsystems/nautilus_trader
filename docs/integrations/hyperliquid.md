@@ -1147,8 +1147,8 @@ Set `market_order_slippage_bps` on `HyperliquidExecutionClientConfig` (default 5
 in `SubmitOrder.params`. Prices are rounded to venue constraints before submission.
 
 For `STOP_MARKET` and `MARKET_IF_TOUCHED`, which have no limit price, the adapter derives one from the trigger
-price with the same buffer. It rounds to 5 significant figures and clamps to the venue decimal limit,
-using ceiling for buys and floor for sells. This guarantees `limit_px >= trigger_px` for buys and
+price with the same buffer. It applies the [significant-figure rule](#price-normalization), then
+rounds up to the decimal limit for buys and down for sells. This guarantees `limit_px >= trigger_px` for buys and
 `limit_px <= trigger_px` for sells.
 
 :::info
@@ -1182,30 +1182,31 @@ any instrument you intend to trade with quote-denominated quantities.
 ### Price normalization
 
 :::warning
-**Price normalization is enabled by default.** Hyperliquid limits order prices to 5 significant
-figures and a per-asset decimal limit based on `szDecimals`
-(`6 - szDecimals` for perps, `8 - szDecimals` for spot). For example, if ETH is trading at
-$2,600 (4 integer digits), only 1 decimal place is allowed despite the instrument having
-`price_precision=2`.
+**Price normalization is enabled by default.** Hyperliquid limits fractional prices to five
+significant figures and a per-asset decimal cap (`6 - szDecimals` for perps and
+`8 - szDecimals` for spot). Integer prices are valid at any magnitude. For example, around
+$2,600 the tick is $0.10 even when the instrument has `price_precision=2`. At $123,456 the
+next higher tick is $123,457. Nautilus spot and perpetual instruments expose this grid through
+the `SIGNIFICANT_FIGURES_5` tick scheme. See Hyperliquid's
+[tick and lot size rules](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size).
 
-The adapter rounds all outgoing limit and trigger prices to 5 significant figures and clamps them
-to the instrument's price precision to prevent rejection. Submitted prices may shift slightly.
+The adapter rounds explicit limit and trigger prices to the significant-figure limit and then
+applies the instrument's decimal cap. It preserves integer prices such as $123,456. Submitted
+fractional prices may shift slightly.
 Set `normalize_prices=False` in `HyperliquidExecutionClientConfig` to control formatting yourself.
 
 If you disable normalization, you can apply the same rounding in your strategy:
 
 ```python
-from decimal import Decimal
+from decimal import ROUND_FLOOR, ROUND_HALF_EVEN, Decimal
 
 
-def round_to_sig_figs(price: Decimal, sig_figs: int = 5) -> Decimal:
-    if price == 0:
-        return Decimal(0)
-    shift = sig_figs - int(price.adjusted()) - 1
-    if shift <= 0:
-        factor = Decimal(10) ** (-shift)
-        return (price / factor).to_integral_value() * factor
-    return round(price, shift)
+def normalize_price(price: Decimal, price_precision: int) -> Decimal:
+    shift = max(0, 4 - price.adjusted())
+    significant_step = Decimal(1).scaleb(-shift)
+    decimal_step = Decimal(1).scaleb(-price_precision)
+    rounded = price.quantize(significant_step, rounding=ROUND_HALF_EVEN)
+    return rounded.quantize(decimal_step, rounding=ROUND_FLOOR)
 ```
 
 With normalization disabled, the adapter locally denies limit and trigger prices exceeding the instrument's
@@ -2144,7 +2145,7 @@ Partial metadata loads retain their existing best-effort behavior.
 | `retry_delay_max_ms`            | `5,000`           | Maximum `/info` backoff bound in milliseconds; valid `Retry-After` can exceed it.                                                          |
 | `http_timeout_secs`             | `60`              | REST timeout in seconds.                                                                                                                   |
 | `ws_post_timeout_secs`          | `10`              | WebSocket trading request timeout in seconds.                                                                                              |
-| `normalize_prices`              | `True`            | Normalize order prices to 5 significant figures before submission.                                                                         |
+| `normalize_prices`              | `True`            | Normalize prices to the venue's decimal and significant-figure limits before submission.                                                   |
 | `include_builder_attribution`   | `True`            | Zero-fee Nautilus builder attribution on eligible mainnet orders.                                                                          |
 | `market_order_slippage_bps`     | `50`              | MARKET and stop-trigger slippage in bps; overridable in `SubmitOrder.params`.                                                              |
 | `outcome_settlement_poll_secs`  | `0`               | Interval (seconds) between HIP-4 `outcomeMeta` polls (Rust only). Disabled because venue fills cover settlement.                           |
