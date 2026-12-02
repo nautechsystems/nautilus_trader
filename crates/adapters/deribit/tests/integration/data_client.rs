@@ -221,6 +221,10 @@ struct TestServerState {
     // When true, WebSocket upgrades are refused, holding the client in reconnect.
     reject_ws_upgrades: Arc<AtomicBool>,
     rejected_ws_upgrades: Arc<AtomicUsize>,
+    // When true, a started upgrade waits until the flag clears.
+    hold_ws_upgrades: Arc<AtomicBool>,
+    ws_upgrade_attempts: Arc<AtomicUsize>,
+    fail_auth: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -530,9 +534,20 @@ async fn handle_get_instruments(
 }
 
 async fn handle_ws_upgrade(ws: WebSocketUpgrade, State(state): State<TestServerState>) -> Response {
+    state.ws_upgrade_attempts.fetch_add(1, Ordering::SeqCst);
     if state.reject_ws_upgrades.load(Ordering::Relaxed) {
         state.rejected_ws_upgrades.fetch_add(1, Ordering::SeqCst);
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+
+    if state.hold_ws_upgrades.load(Ordering::SeqCst) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+
+        while state.hold_ws_upgrades.load(Ordering::SeqCst)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     ws.on_upgrade(move |socket| handle_socket(socket, state))
@@ -549,8 +564,17 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
     let quote_payload = load_json("ws_quote.json");
     let ticker_payload = load_json("ws_ticker.json");
 
-    while let Some(message) = socket.recv().await {
-        let Ok(message) = message else { break };
+    loop {
+        if state.disconnect_trigger.load(Ordering::Relaxed) {
+            let _ = socket.send(Message::Close(None)).await;
+            break;
+        }
+
+        let message = match tokio::time::timeout(Duration::from_millis(50), socket.recv()).await {
+            Ok(Some(Ok(message))) => message,
+            Ok(Some(Err(_)) | None) => break,
+            Err(_) => continue,
+        };
 
         if state.disconnect_trigger.load(Ordering::Relaxed) {
             let _ = socket.send(Message::Close(None)).await;
@@ -697,6 +721,27 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
                     }
                     Some("public/auth") => {
                         state.auth_request_count.fetch_add(1, Ordering::Relaxed);
+                        if state.fail_auth.load(Ordering::SeqCst) {
+                            let auth_error = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {"code": 13004, "message": "invalid_credentials"},
+                                "usIn": 1_699_999_999_000_000_u64,
+                                "usOut": 1_699_999_999_001_000_u64,
+                                "usDiff": 1000,
+                                "testnet": true
+                            });
+
+                            if socket
+                                .send(Message::Text(auth_error.to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+
+                            continue;
+                        }
 
                         let scope = payload
                             .get("params")
@@ -1033,6 +1078,139 @@ async fn test_data_client_connect_disconnect() {
     client.disconnect().await.unwrap();
     assert!(!client.is_connected());
     assert!(registry.handle(*DERIBIT_CLIENT_ID, endpoint).is_none());
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_connect_waits_for_replacement_socket() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    replace_data_event_sender(tx);
+    let mut config = create_test_config(addr);
+    config.update_instruments_interval_mins = 0;
+    let mut client = DeribitDataClient::new(*DERIBIT_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+    wait_until_async(
+        || async { *state.connection_count.lock().await == 1 },
+        TEST_TIMEOUT,
+    )
+    .await;
+    let attempts_after_connect = state.ws_upgrade_attempts.load(Ordering::SeqCst);
+
+    state.hold_ws_upgrades.store(true, Ordering::SeqCst);
+    state.disconnect_trigger.store(true, Ordering::SeqCst);
+    wait_until_async(
+        || async {
+            *state.connection_count.lock().await == 0
+                && state.ws_upgrade_attempts.load(Ordering::SeqCst) == attempts_after_connect + 1
+        },
+        TEST_TIMEOUT,
+    )
+    .await;
+
+    let attempts_while_down = state.ws_upgrade_attempts.load(Ordering::SeqCst);
+
+    {
+        let connect_again = client.connect();
+        let mut connect_again = std::pin::pin!(connect_again);
+        tokio::select! {
+            biased;
+            result = connect_again.as_mut() => {
+                panic!("connect returned while the socket was down: {result:?}");
+            }
+            () = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
+        assert_eq!(
+            state.ws_upgrade_attempts.load(Ordering::SeqCst),
+            attempts_while_down
+        );
+        assert_eq!(*state.connection_count.lock().await, 0);
+
+        state.disconnect_trigger.store(false, Ordering::SeqCst);
+        state.hold_ws_upgrades.store(false, Ordering::SeqCst);
+        let result = tokio::time::timeout(Duration::from_secs(12), connect_again).await;
+        assert!(
+            result.is_ok(),
+            "timed out waiting for the replacement socket, attempts={}, connections={}",
+            state.ws_upgrade_attempts.load(Ordering::SeqCst),
+            *state.connection_count.lock().await
+        );
+        let result = result.unwrap();
+        assert!(
+            result.is_ok(),
+            "replacement wait failed: {result:?}, attempts={}, connections={}",
+            state.ws_upgrade_attempts.load(Ordering::SeqCst),
+            *state.connection_count.lock().await
+        );
+    }
+
+    wait_until_async(
+        || async { *state.connection_count.lock().await == 1 },
+        TEST_TIMEOUT,
+    )
+    .await;
+    assert!(client.is_connected());
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_failed_auth_retry_reconnects() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    replace_data_event_sender(tx);
+    let mut config = create_test_config(addr);
+    config.api_key = Some("test_api_key".into());
+    config.api_secret = Some("test_api_secret".into());
+    config.auth_timeout_secs = Some(3);
+    config.update_instruments_interval_mins = 0;
+    state.fail_auth.store(true, Ordering::SeqCst);
+    let mut client = DeribitDataClient::new(*DERIBIT_CLIENT_ID, config).unwrap();
+
+    let failed = client.connect().await;
+    assert!(failed.is_err(), "expected auth failure, was {failed:?}");
+    assert!(!client.is_connected());
+    wait_until_async(
+        || async { *state.connection_count.lock().await == 0 },
+        TEST_TIMEOUT,
+    )
+    .await;
+
+    state.fail_auth.store(false, Ordering::SeqCst);
+    client
+        .connect()
+        .await
+        .expect("retry after auth failure should connect");
+    assert!(client.is_connected());
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_repeated_shutdown_is_safe() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    replace_data_event_sender(tx);
+    let mut config = create_test_config(addr);
+    config.update_instruments_interval_mins = 0;
+    let mut client = DeribitDataClient::new(*DERIBIT_CLIENT_ID, config).unwrap();
+
+    client.connect().await.unwrap();
+    client.disconnect().await.unwrap();
+    client.disconnect().await.unwrap();
+    client.stop().unwrap();
+    client.stop().unwrap();
+    client.reset().unwrap();
+    client.reset().unwrap();
+    client.dispose().unwrap();
+    client.dispose().unwrap();
+
+    assert!(!client.is_connected());
+    wait_until_async(
+        || async { *state.connection_count.lock().await == 0 },
+        TEST_TIMEOUT,
+    )
+    .await;
 }
 
 #[tokio::test]

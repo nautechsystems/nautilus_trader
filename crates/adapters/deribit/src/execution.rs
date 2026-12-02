@@ -15,7 +15,14 @@
 
 //! Live execution client implementation for the Deribit adapter.
 
-use std::{future::Future, io, num::NonZeroU64, rc::Rc, time::Duration};
+use std::{
+    future::Future,
+    io,
+    num::NonZeroU64,
+    rc::Rc,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use ahash::AHashMap;
 use anyhow::Context;
@@ -82,6 +89,9 @@ use crate::{
 };
 
 /// Deribit live execution client.
+///
+/// A reset keeps the instrument-update subscription and marks a reload, so a failed
+/// fetch does not stop later definition updates. The next connect loads instruments again.
 #[derive(Debug)]
 pub struct DeribitExecutionClient {
     core: ExecutionClientCore,
@@ -91,6 +101,7 @@ pub struct DeribitExecutionClient {
     http_client: DeribitHttpClient,
     ws_client: DeribitWebSocketClient,
     instrument_subscription: Option<InstrumentSubscription>,
+    instruments_reload_pending: AtomicBool,
     delivery_timer: Option<LiveTimer>,
     session_tasks: TaskGroup,
     pending_tasks: TaskGroup,
@@ -183,6 +194,7 @@ impl DeribitExecutionClient {
             http_client,
             ws_client,
             instrument_subscription: None,
+            instruments_reload_pending: AtomicBool::new(false),
             delivery_timer: None,
             session_tasks,
             pending_tasks,
@@ -258,6 +270,40 @@ impl DeribitExecutionClient {
         } else {
             anyhow::bail!(errors.join("; "))
         }
+    }
+
+    // An open session keeps its socket. A dropped subscription reloads on that
+    // socket instead of opening another.
+    async fn await_repeated_connect(&mut self) -> anyhow::Result<bool> {
+        if !(self.core.is_connected()
+            && self.pending_tasks.is_open()
+            && self.session_tasks.is_open())
+        {
+            return Ok(false);
+        }
+
+        if !self.ws_client.is_active() {
+            self.ws_client
+                .await_transport_active()
+                .await
+                .context("WebSocket failed to become active")?;
+        }
+
+        if self.instrument_subscription.is_none()
+            || self.instruments_reload_pending.load(Ordering::Acquire)
+        {
+            self.load_execution_instruments().await?;
+            self.subscribe_instruments();
+        }
+
+        if !self.ws_client.is_active() {
+            self.ws_client
+                .await_transport_active()
+                .await
+                .context("WebSocket failed to become active")?;
+        }
+
+        Ok(true)
     }
 
     // Rejects unsupported order types, time-in-force values, and params without exact JSON numbers
@@ -427,7 +473,11 @@ impl DeribitExecutionClient {
     async fn load_execution_instruments(&self) -> anyhow::Result<()> {
         self.seed_execution_instruments();
 
-        if self.core.instruments_initialized() {
+        // A dropped subscription or a pending reset must reload before the skip
+        if self.core.instruments_initialized()
+            && self.instrument_subscription.is_some()
+            && !self.instruments_reload_pending.load(Ordering::Acquire)
+        {
             return Ok(());
         }
 
@@ -466,6 +516,8 @@ impl DeribitExecutionClient {
             self.http_client.cache_instruments(&required);
         }
 
+        self.instruments_reload_pending
+            .store(false, Ordering::Release);
         self.core.set_instruments_initialized();
         Ok(())
     }
@@ -697,6 +749,8 @@ impl ExecutionClient for DeribitExecutionClient {
 
     fn stop(&mut self) -> anyhow::Result<()> {
         self.instrument_subscription.take();
+        self.instruments_reload_pending
+            .store(true, Ordering::Release);
         self.stop_delivery_timer();
 
         if self.core.is_stopped() {
@@ -711,9 +765,18 @@ impl ExecutionClient for DeribitExecutionClient {
         Ok(())
     }
 
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.instruments_reload_pending
+            .store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn dispose(&mut self) -> anyhow::Result<()> {
+        self.stop()
+    }
+
     async fn connect(&mut self) -> anyhow::Result<()> {
-        if self.core.is_connected() && self.pending_tasks.is_open() && self.session_tasks.is_open()
-        {
+        if self.await_repeated_connect().await? {
             return Ok(());
         }
 
@@ -2118,7 +2181,7 @@ fn check_params_serialize<T: Serialize>(params: &T) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, rc::Rc};
+    use std::{cell::RefCell, rc::Rc, sync::atomic::Ordering};
 
     use nautilus_common::{
         cache::Cache,
@@ -2295,6 +2358,42 @@ mod tests {
         assert_eq!(revised.ts_init(), UnixNanos::from(30));
         assert_eq!(revised.price_precision(), 4);
         assert_eq!(revised.price_increment(), Price::from("0.0001"));
+    }
+
+    #[rstest]
+    fn test_reset_keeps_instrument_subscription() {
+        let InstrumentAny::CurrencyPair(definition) = routed_spot_instrument() else {
+            panic!("expected a spot instrument");
+        };
+
+        let cache = Rc::new(RefCell::new(Cache::default()));
+
+        let core = ExecutionClientCore::new(
+            TraderId::from("TESTER-001"),
+            ClientId::from("DERIBIT"),
+            *DERIBIT_VENUE,
+            OmsType::Netting,
+            AccountId::from("DERIBIT-001"),
+            AccountType::Margin,
+            None,
+            Rc::clone(&cache),
+        );
+
+        let config = DeribitExecutionClientConfig {
+            api_key: Some("test_api_key".into()),
+            api_secret: Some("test_api_secret".into()),
+            product_types: Vec::new(),
+            load_ids: Some(vec![definition.id]),
+            ..Default::default()
+        };
+
+        let mut client = DeribitExecutionClient::new(core, config).unwrap();
+        client.subscribe_instruments();
+
+        client.reset().unwrap();
+
+        assert!(client.instrument_subscription.is_some());
+        assert!(client.instruments_reload_pending.load(Ordering::Acquire));
     }
 
     #[rstest]

@@ -80,6 +80,9 @@ use crate::common::{
 /// Authentication timeout in seconds.
 const AUTHENTICATION_TIMEOUT_SECS: u64 = 30;
 
+/// Timeout in seconds for an already-started transport to become active.
+pub(crate) const TRANSPORT_ACTIVE_TIMEOUT_SECS: f64 = 10.0;
+
 type CommandSender = tokio::sync::mpsc::UnboundedSender<HandlerCommand>;
 
 /// WebSocket client for connecting to Deribit.
@@ -384,6 +387,21 @@ impl DeribitWebSocketClient {
     #[must_use]
     pub fn cancellation_token(&self) -> &CancellationToken {
         &self.cancellation_token
+    }
+
+    /// Waits up to [`TRANSPORT_ACTIVE_TIMEOUT_SECS`] for the existing transport to become active.
+    ///
+    /// Does not open a socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the transport does not become active within that timeout.
+    pub(crate) async fn await_transport_active(&self) -> DeribitWsResult<()> {
+        if self.is_active() {
+            return Ok(());
+        }
+
+        self.wait_until_active(TRANSPORT_ACTIVE_TIMEOUT_SECS).await
     }
 
     /// Waits until the client is active or timeout expires.
