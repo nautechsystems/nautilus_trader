@@ -63,7 +63,7 @@ use nautilus_model::{
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Venue, VenueOrderId,
     },
-    instruments::InstrumentAny,
+    instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, MarginBalance, Money, Price, Quantity},
@@ -507,6 +507,13 @@ impl ExecutionClient for PolymarketExecutionClient {
     }
 
     fn on_instrument(&mut self, instrument: InstrumentAny) {
+        // Buffered updates are scoped when they flush, once cached history is available
+        if self.instruments_pending.borrow().is_none()
+            && !self.needs_execution_lookup(instrument.id())
+        {
+            return;
+        }
+
         Self::apply_instrument(
             &self.shared_token_instruments,
             &self.neg_risk_index,
@@ -582,6 +589,9 @@ impl ExecutionClient for PolymarketExecutionClient {
         &self,
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        if let Some(instrument_id) = cmd.instrument_id {
+            self.ensure_execution_lookup(instrument_id);
+        }
         gate_report(
             || {
                 self.settlement
@@ -596,6 +606,9 @@ impl ExecutionClient for PolymarketExecutionClient {
         &self,
         cmd: GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
+        if let Some(instrument_id) = cmd.instrument_id {
+            self.ensure_execution_lookup(instrument_id);
+        }
         let (instrument_id, venue_order_id) = (cmd.instrument_id, cmd.venue_order_id);
         gate_report(
             || match venue_order_id {
@@ -615,6 +628,9 @@ impl ExecutionClient for PolymarketExecutionClient {
         &self,
         cmd: &GeneratePositionStatusReports,
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
+        if let Some(instrument_id) = cmd.instrument_id {
+            self.ensure_execution_lookup(instrument_id);
+        }
         gate_report(
             || {
                 self.settlement

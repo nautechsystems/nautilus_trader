@@ -124,6 +124,10 @@ impl PolymarketExecutionClient {
         &self,
         cmd: &GenerateOrderStatusReports,
     ) -> Option<ExecutionReportTask<Vec<OrderStatusReport>>> {
+        if let Some(instrument_id) = cmd.instrument_id {
+            self.ensure_execution_lookup(instrument_id);
+        }
+
         // Pending replacements require the inline path's event-emitting promotion
         if !self
             .ws_dispatch_state
@@ -230,6 +234,10 @@ impl PolymarketExecutionClient {
         &self,
         cmd: &GenerateFillReports,
     ) -> ExecutionReportTask<Vec<FillReport>> {
+        if let Some(instrument_id) = cmd.instrument_id {
+            self.ensure_execution_lookup(instrument_id);
+        }
+
         let client = self.report_client();
         let settlement = self.settlement.clone();
         let command = cmd.clone();
@@ -253,6 +261,10 @@ impl PolymarketExecutionClient {
         &self,
         cmd: &GeneratePositionStatusReports,
     ) -> ExecutionReportTask<Vec<PositionStatusReport>> {
+        if let Some(instrument_id) = cmd.instrument_id {
+            self.ensure_execution_lookup(instrument_id);
+        }
+
         let client = self.report_client();
         let state = self.report_state();
         let command = cmd.clone();

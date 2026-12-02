@@ -53,8 +53,8 @@ use crate::{
         collateral::CollateralLocks,
         context::OrderContextRegistry,
         reconciliation::{
-            polymarket_instrument_ids_equivalent, venue_leg_filled_before_and_quantity,
-            wallet_instrument_ids,
+            instrument_in_load_ids_scope, polymarket_instrument_ids_equivalent,
+            venue_leg_filled_before_and_quantity, wallet_instrument_ids,
         },
         reports::{fetch_and_emit_account_state, get_pusd_currency},
         settlement::{SettlementRegistry, UncertainOrder, UncertainOrderKind},
@@ -766,14 +766,79 @@ impl PolymarketExecutionClient {
         neg_risk_index.get(instrument_id).copied().unwrap_or(false)
     }
 
+    /// Returns whether execution needs signing and report metadata for `instrument_id`.
+    ///
+    /// Non-empty `load_ids` bound the lookup to configured instruments. Instruments
+    /// already tracked, or with this account's cached orders or positions, stay in
+    /// scope so recovery can still resolve terminal orders and closed positions.
+    pub(super) fn needs_execution_lookup(&self, instrument_id: InstrumentId) -> bool {
+        let load_ids = self
+            .config
+            .instrument_config
+            .as_ref()
+            .and_then(|config| config.load_ids.as_deref());
+
+        if instrument_in_load_ids_scope(instrument_id, load_ids)
+            || self.neg_risk_index.contains_key(&instrument_id)
+        {
+            return true;
+        }
+
+        let cache = self.core.cache();
+        cache.has_orders(
+            Some(&self.core.venue),
+            Some(&instrument_id),
+            None,
+            Some(&self.core.account_id),
+            None,
+        ) || cache.has_positions(
+            Some(&self.core.venue),
+            Some(&instrument_id),
+            None,
+            Some(&self.core.account_id),
+            None,
+        ) || cache
+            .orders_active_local_refs(
+                Some(&self.core.venue),
+                Some(&instrument_id),
+                None,
+                None,
+                None,
+            )
+            .iter()
+            .any(|order| order.account_id().is_none())
+    }
+
+    /// Adds `instrument_id` to the execution lookup from the cache before an explicit report.
+    ///
+    /// Explicit report targets are independent of `load_ids`. Once added, the instrument is
+    /// tracked and receives later instrument updates.
+    pub(super) fn ensure_execution_lookup(&self, instrument_id: InstrumentId) {
+        if self.neg_risk_index.contains_key(&instrument_id) {
+            return;
+        }
+
+        let Some(instrument) = self.core.cache().instrument(&instrument_id).cloned() else {
+            return;
+        };
+
+        upsert_execution_lookups(
+            &self.shared_token_instruments,
+            &self.neg_risk_index,
+            std::slice::from_ref(&instrument),
+        );
+    }
+
     pub(super) fn load_instruments_from_cache(&self) {
         self.flush_pending_instruments();
         let cache = self.core.cache();
         let instruments: Vec<InstrumentAny> = cache
             .instruments(&self.core.venue, None)
             .into_iter()
+            .filter(|instrument| self.needs_execution_lookup(instrument.id()))
             .cloned()
             .collect();
+        drop(cache);
 
         upsert_execution_lookups(
             &self.shared_token_instruments,
@@ -785,7 +850,8 @@ impl PolymarketExecutionClient {
     }
 
     pub(super) fn flush_pending_instruments(&self) {
-        if let Some(instruments) = self.instruments_pending.take() {
+        if let Some(mut instruments) = self.instruments_pending.take() {
+            instruments.retain(|instrument| self.needs_execution_lookup(instrument.id()));
             upsert_execution_lookups(
                 &self.shared_token_instruments,
                 &self.neg_risk_index,
@@ -2958,6 +3024,162 @@ mod tests {
                 .contains_key(&Ustr::from(expired.raw_symbol().as_str()))
         );
         assert!(client.neg_risk_index.contains_key(&expired.id()));
+    }
+
+    fn scope_to(client: &mut PolymarketExecutionClient, load_ids: Vec<InstrumentId>) {
+        client.config.instrument_config = Some(crate::config::PolymarketInstrumentProviderConfig {
+            load_ids: Some(load_ids),
+            ..Default::default()
+        });
+    }
+
+    #[rstest]
+    fn scoped_execution_lookup_skips_unrelated_cache_and_updates() {
+        let (mut client, cache) = test_client();
+        // Being expired must not discard an explicitly configured instrument
+        let scoped = test_binary_option("SCOPED", true, true);
+        let unrelated = test_binary_option("UNRELATED", false, false);
+        scope_to(&mut client, vec![scoped.id()]);
+        {
+            let mut cache = cache.borrow_mut();
+            cache.add_instrument(scoped.clone()).unwrap();
+            cache.add_instrument(unrelated.clone()).unwrap();
+        }
+
+        client.load_instruments_from_cache();
+        client.on_instrument(unrelated.clone());
+
+        assert_eq!(client.shared_token_instruments.len(), 1);
+        assert!(client.neg_risk_index.contains_key(&scoped.id()));
+        assert!(!client.neg_risk_index.contains_key(&unrelated.id()));
+        assert!(cache.borrow().instrument(&unrelated.id()).is_some());
+    }
+
+    #[rstest]
+    fn scoped_execution_lookup_filters_buffered_updates() {
+        let (mut client, _cache) = test_client();
+        let scoped = test_binary_option("SCOPED_PENDING", false, false);
+        let unrelated = test_binary_option("UNRELATED_PENDING", false, false);
+        scope_to(&mut client, vec![scoped.id()]);
+
+        client.on_instrument(scoped.clone());
+        client.on_instrument(unrelated.clone());
+        client.flush_pending_instruments();
+
+        assert!(client.neg_risk_index.contains_key(&scoped.id()));
+        assert!(!client.neg_risk_index.contains_key(&unrelated.id()));
+    }
+
+    #[rstest]
+    #[case::open(false)]
+    #[case::terminal(true)]
+    fn scoped_execution_lookup_retains_account_order_history(#[case] terminal: bool) {
+        let (mut client, cache) = test_client();
+        let historical = test_binary_option("ORDER_HISTORY", true, true);
+        scope_to(&mut client, vec![InstrumentId::from("CURRENT.POLYMARKET")]);
+        {
+            let mut cache = cache.borrow_mut();
+            cache.add_instrument(historical.clone()).unwrap();
+            let order = cache_accepted_open_order(&mut cache, historical.id());
+
+            if terminal {
+                let canceled = TestOrderEventStubs::canceled(
+                    &order,
+                    AccountId::from("POLYMARKET-001"),
+                    order.venue_order_id(),
+                );
+                cache.update_order(&canceled).unwrap();
+            }
+        }
+
+        client.load_instruments_from_cache();
+
+        assert!(client.neg_risk_index.contains_key(&historical.id()));
+    }
+
+    #[rstest]
+    #[case::open(false)]
+    #[case::closed(true)]
+    fn scoped_execution_lookup_retains_account_position_history(#[case] closed: bool) {
+        let (mut client, cache) = test_client();
+        let historical = test_binary_option("POSITION_HISTORY", true, true);
+        scope_to(&mut client, vec![InstrumentId::from("CURRENT.POLYMARKET")]);
+        let position = open_position(&historical);
+        {
+            let mut cache = cache.borrow_mut();
+            cache.add_instrument(historical.clone()).unwrap();
+            cache.add_position(&position, OmsType::Netting).unwrap();
+            if closed {
+                cache.update_position(&closed_position(&position)).unwrap();
+            }
+        }
+
+        client.load_instruments_from_cache();
+
+        assert!(client.neg_risk_index.contains_key(&historical.id()));
+    }
+
+    #[rstest]
+    fn scoped_execution_lookup_admits_unassigned_local_order() {
+        let (mut client, cache) = test_client();
+        let instrument = test_binary_option("LOCAL_ORDER", false, false);
+        scope_to(&mut client, vec![InstrumentId::from("CURRENT.POLYMARKET")]);
+        client.flush_pending_instruments();
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+
+        client.on_instrument(instrument.clone());
+        assert!(client.shared_token_instruments.is_empty());
+
+        cache
+            .borrow_mut()
+            .add_order(open_limit_order(instrument.id()), None, None, false)
+            .unwrap();
+        client.on_instrument(instrument.clone());
+
+        assert!(client.neg_risk_index.contains_key(&instrument.id()));
+    }
+
+    #[rstest]
+    fn explicit_report_target_enters_scoped_execution_lookup() {
+        let (mut client, cache) = test_client();
+        let target = test_binary_option("EXPLICIT_TARGET", false, false);
+        scope_to(&mut client, vec![InstrumentId::from("CURRENT.POLYMARKET")]);
+        client.flush_pending_instruments();
+        cache.borrow_mut().add_instrument(target.clone()).unwrap();
+        client.on_instrument(target.clone());
+        assert!(!client.neg_risk_index.contains_key(&target.id()));
+
+        let cmd = GenerateFillReportsBuilder::default()
+            .ts_init(UnixNanos::default())
+            .instrument_id(Some(target.id()))
+            .build()
+            .unwrap();
+        drop(client.fill_reports_task(&cmd));
+
+        assert_eq!(client.neg_risk_index.get_cloned(&target.id()), Some(false));
+
+        let updated = test_binary_option("EXPLICIT_TARGET", false, true);
+        client.on_instrument(updated);
+
+        assert_eq!(client.neg_risk_index.get_cloned(&target.id()), Some(true));
+    }
+
+    #[rstest]
+    fn empty_load_ids_preserve_unscoped_execution_lookup() {
+        let (mut client, cache) = test_client();
+        scope_to(&mut client, vec![]);
+        let instrument = test_binary_option("UNSCOPED", true, false);
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+
+        client.load_instruments_from_cache();
+
+        assert!(client.neg_risk_index.contains_key(&instrument.id()));
     }
 
     #[rstest]

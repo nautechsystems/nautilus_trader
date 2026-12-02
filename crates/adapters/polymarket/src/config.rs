@@ -723,6 +723,10 @@ pub struct PolymarketExecutionClientConfig {
     /// config. When that set is non-empty, venue records for other instruments
     /// are out of scope. When this field is unset, or `load_ids` is unset or
     /// empty, every record is in scope.
+    /// Non-empty `load_ids` also bound the execution lookup preload and instrument
+    /// updates. Instruments already tracked, or with this account's cached order or
+    /// position history, or an unassigned locally active order, remain in scope.
+    /// An explicit report target is added to the lookup from the cache on demand.
     pub instrument_config: Option<PolymarketInstrumentProviderConfig>,
 }
 
