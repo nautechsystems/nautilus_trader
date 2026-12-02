@@ -26,6 +26,7 @@ Released on TBD (UTC).
 - Fixed Redis message-bus workers staying active after asynchronous close
 - Fixed Architect AX loading delisted instruments into the instrument catalog
 - Fixed blockchain restart recovery leaving partially filled BUY swap orders open
+- Fixed Bybit duplicate `OrderAccepted` for reconciled orders that are later canceled or filled
 - Fixed Deribit data and execution repeated connect reporting ready while the WebSocket is reconnecting
 - Fixed Deribit execution client skipping instrument reload after reset
 - Fixed Deribit execution client dispose leaving the WebSocket open
