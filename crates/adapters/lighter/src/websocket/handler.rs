@@ -1157,15 +1157,17 @@ impl FeedHandler {
         let kind = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
 
         // A rejection that echoes a sendTx request ID names the signed transaction.
+        // A nested error must carry a failure code: successful ACKs can include `error: null`.
         // Resolve either error shape before applying the subscription and bare-error filters.
-        let named_error = value.get("error").or_else(|| {
-            (kind == CTRL_TYPE_ERROR
-                && value
-                    .get("code")
-                    .and_then(|v| v.as_i64())
-                    .is_some_and(|code| code != 200))
-            .then_some(value)
-        });
+        let is_failure = |body: &serde_json::Value| {
+            body.get("code")
+                .and_then(serde_json::Value::as_i64)
+                .is_some_and(|code| code != 200)
+        };
+        let named_error = value
+            .get("error")
+            .filter(|body| is_failure(body))
+            .or_else(|| (kind == CTRL_TYPE_ERROR && is_failure(value)).then_some(value));
 
         if let Some(error) = named_error
             && let Some(tx_hash) = request_tx_hash(value)
@@ -4064,12 +4066,23 @@ mod tests {
     fn handle_control_text_error_echoing_send_tx_id_rejects_its_transaction(
         #[case] code: i64,
         #[case] message: &str,
+        #[values(false, true)] flat: bool,
     ) {
         let mut handler = make_handler_with_account();
-        let payload = serde_json::json!({
-            "error": {"code": code, "message": message},
-            "id": "tx:0000abcd",
-        })
+        let payload = if flat {
+            serde_json::json!({
+                "type": "error",
+                "code": code,
+                "message": message,
+                "id": "tx:0000abcd",
+                "error": null,
+            })
+        } else {
+            serde_json::json!({
+                "error": {"code": code, "message": message},
+                "id": "tx:0000abcd",
+            })
+        }
         .to_string();
 
         let (matched, msg) = handle_control_text(&mut handler, &payload);
@@ -4114,16 +4127,23 @@ mod tests {
     }
 
     #[rstest]
-    fn handle_control_text_sendtx_ack_without_hash_uses_request_id() {
+    #[case::without_error(serde_json::json!({
+        "type": "jsonapi/sendtx", "code": 200, "id": "tx:0000abcd",
+    }))]
+    #[case::null_error(serde_json::json!({
+        "type": "jsonapi/sendtx", "code": 200, "id": "tx:0000abcd", "error": null,
+    }))]
+    #[case::empty_error(serde_json::json!({
+        "type": "jsonapi/sendtx", "code": 200, "id": "tx:0000abcd", "error": {},
+    }))]
+    fn handle_control_text_sendtx_ack_without_hash_uses_request_id(
+        #[case] payload: serde_json::Value,
+    ) {
         let mut handler = make_handler_with_account();
-        let payload = serde_json::json!({
-            "type": "jsonapi/sendtx",
-            "code": 200,
-            "id": "tx:0000abcd",
-        })
-        .to_string();
 
-        let (_, msg) = handle_control_text(&mut handler, &payload);
+        let (matched, msg) = handle_control_text(&mut handler, &payload.to_string());
+
+        assert!(matched);
 
         match msg.expect("SendTxAck emitted") {
             NautilusWsMessage::SendTxAck { tx_hash, code, .. } => {
