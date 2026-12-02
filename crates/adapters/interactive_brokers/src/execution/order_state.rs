@@ -284,14 +284,14 @@ impl InteractiveBrokersExecutionClient {
         let timeout_dur = Duration::from_secs(self.config.request_timeout);
 
         let queries = tokio::time::timeout(timeout_dur, async {
-            let mut open = client.all_open_orders().await?;
+            let mut open = snapshots::open_orders(client).await?;
             while let Some(item) = open.next().await {
                 if let SubscriptionItem::Data(Orders::OrderData(data)) = item? {
                     contracts.push(data.contract);
                 }
             }
 
-            let mut completed = client.completed_orders(false).await?;
+            let mut completed = snapshots::completed_orders(client).await?;
             while let Some(item) = completed.next().await {
                 if let SubscriptionItem::Data(Orders::OrderData(data)) = item? {
                     contracts.push(data.contract);

@@ -657,9 +657,9 @@ impl InteractiveBrokersExecutionClient {
 
         for completed in [false, true] {
             let subscription = if completed {
-                client.completed_orders(false).await?
+                snapshots::completed_orders(client).await?
             } else {
-                client.all_open_orders().await?
+                snapshots::open_orders(client).await?
             };
 
             let mut subscription = subscription.filter_data();

@@ -1029,7 +1029,7 @@ impl InteractiveBrokersExecutionClient {
         timeout_dur: Duration,
     ) -> anyhow::Result<bool> {
         tokio::time::timeout(timeout_dur, async {
-            let mut subscription = client.all_open_orders().await?;
+            let mut subscription = snapshots::open_orders(client).await?;
             while let Some(item) = subscription.next().await {
                 match item? {
                     SubscriptionItem::Data(Orders::OrderData(data))
@@ -1055,7 +1055,7 @@ impl InteractiveBrokersExecutionClient {
         timeout_dur: Duration,
     ) -> anyhow::Result<Option<(OrderStatusKind, i64, f64)>> {
         tokio::time::timeout(timeout_dur, async {
-            let mut subscription = client.completed_orders(false).await?;
+            let mut subscription = snapshots::completed_orders(client).await?;
             while let Some(item) = subscription.next().await {
                 match item? {
                     SubscriptionItem::Data(Orders::OrderData(data))

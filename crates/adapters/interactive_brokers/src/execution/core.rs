@@ -107,6 +107,7 @@ pub(super) use super::{
         parse_order_status_to_report,
     },
     reports::{IbReportClient, IbReportContext, OrderEvidence},
+    snapshots,
     transform::nautilus_order_to_ib_order,
 };
 use super::{
@@ -530,9 +531,9 @@ impl InteractiveBrokersExecutionClient {
 
         for completed in [false, true] {
             let subscription = if completed {
-                client.completed_orders(false).await?
+                snapshots::completed_orders(client).await?
             } else {
-                client.all_open_orders().await?
+                snapshots::open_orders(client).await?
             };
 
             let mut subscription = subscription.filter_data();
@@ -807,7 +808,7 @@ impl InteractiveBrokersExecutionClient {
 
     async fn get_highest_open_order_id(&self, client: &Client) -> anyhow::Result<Option<i32>> {
         let timeout_dur = Duration::from_secs(self.config.request_timeout);
-        let subscription = tokio::time::timeout(timeout_dur, client.all_open_orders())
+        let subscription = tokio::time::timeout(timeout_dur, snapshots::open_orders(client))
             .await
             .context("Timeout requesting open orders for next order ID initialization")??;
         let mut subscription = subscription.filter_data();
@@ -906,7 +907,7 @@ impl InteractiveBrokersExecutionClient {
     async fn get_highest_completed_order_id(&self, client: &Client) -> anyhow::Result<Option<i32>> {
         let deadline =
             tokio::time::Instant::now() + Duration::from_secs(self.config.request_timeout);
-        let subscription = tokio::time::timeout_at(deadline, client.completed_orders(false))
+        let subscription = tokio::time::timeout_at(deadline, snapshots::completed_orders(client))
             .await
             .context("Timeout requesting completed orders for next order ID initialization")??;
 
@@ -1221,6 +1222,7 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
         .await
         .context("Failed to connect to IB Gateway/TWS")?;
         let client = Arc::clone(handle.as_arc());
+        snapshots::register_client(&client);
 
         tracing::info!(
             "Connected to IB Gateway/TWS at {}:{} (client_id: {})",
@@ -1624,18 +1626,22 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
         let future = async move {
             let timeout_dur = Duration::from_secs(request_timeout_secs);
 
-            let subscription =
-                match tokio::time::timeout(timeout_dur, client_clone.all_open_orders()).await {
-                    Ok(Ok(s)) => s,
-                    Ok(Err(e)) => {
-                        tracing::warn!("query_order: failed to request open orders: {e}");
-                        return;
-                    }
-                    Err(_) => {
-                        tracing::warn!("query_order: timeout requesting open orders");
-                        return;
-                    }
-                };
+            let subscription = match tokio::time::timeout(
+                timeout_dur,
+                snapshots::open_orders(&client_clone),
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    tracing::warn!("query_order: failed to request open orders: {e}");
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!("query_order: timeout requesting open orders");
+                    return;
+                }
+            };
 
             let mut subscription = subscription.filter_data();
 
@@ -2992,7 +2998,7 @@ impl InteractiveBrokersExecutionClient {
         let timeout_dur = Duration::from_secs(request_timeout_secs);
 
         let remains_open = tokio::time::timeout(timeout_dur, async {
-            let mut subscription = client.all_open_orders().await?.filter_data();
+            let mut subscription = snapshots::open_orders(client).await?.filter_data();
             while let Some(result) = subscription.next().await {
                 let Orders::OrderData(data) = result? else {
                     continue;
@@ -3021,7 +3027,7 @@ impl InteractiveBrokersExecutionClient {
         }
 
         let completed_status = tokio::time::timeout(timeout_dur, async {
-            let mut subscription = client.completed_orders(false).await?.filter_data();
+            let mut subscription = snapshots::completed_orders(client).await?.filter_data();
             while let Some(result) = subscription.next().await {
                 let Orders::OrderData(data) = result? else {
                     continue;
@@ -3103,7 +3109,7 @@ impl InteractiveBrokersExecutionClient {
 
         let timeout_dur = Duration::from_secs(request_timeout_secs);
         tokio::time::timeout(timeout_dur, async {
-            let mut subscription = client.all_open_orders().await?.filter_data();
+            let mut subscription = snapshots::open_orders(client).await?.filter_data();
             let mut routes = AHashMap::<(i32, i32), AHashSet<i64>>::new();
             let mut target_routes = AHashSet::new();
 

@@ -661,7 +661,7 @@ impl IbReportClient {
 
     async fn open_order_rows(&self) -> anyhow::Result<OrderRows> {
         let subscription =
-            tokio::time::timeout(self.request_timeout, self.client.as_ref().all_open_orders())
+            tokio::time::timeout(self.request_timeout, snapshots::open_orders(&self.client))
                 .await
                 .context("Timeout requesting open orders")??;
         Self::read_order_rows(subscription, self.ib_account).await
@@ -670,7 +670,7 @@ impl IbReportClient {
     async fn completed_order_rows(&self) -> anyhow::Result<OrderRows> {
         let subscription = tokio::time::timeout(
             self.request_timeout,
-            self.client.as_ref().completed_orders(false),
+            snapshots::completed_orders(&self.client),
         )
         .await
         .context("Timeout requesting completed orders")??;
@@ -936,7 +936,7 @@ impl IbReportClient {
         let timeout_dur = self.request_timeout;
         tokio::time::timeout(timeout_dur, async {
             let mut contracts = AHashMap::new();
-            let mut open = client.all_open_orders().await?;
+            let mut open = snapshots::open_orders(client).await?;
             while let Some(item) = open.next().await {
                 if let SubscriptionItem::Data(Orders::OrderData(data)) = item?
                     && perm_ids.contains(&data.order.perm_id)
@@ -945,7 +945,7 @@ impl IbReportClient {
                 }
             }
 
-            let mut completed = client.completed_orders(false).await?;
+            let mut completed = snapshots::completed_orders(client).await?;
             while let Some(item) = completed.next().await {
                 if let SubscriptionItem::Data(Orders::OrderData(data)) = item?
                     && perm_ids.contains(&data.order.perm_id)
@@ -1558,6 +1558,62 @@ mod tests {
                 assert_eq!(error.to_string(), "Failed to report IB order O-ENTRY");
             }
         }
+    }
+
+    // The other snapshot reads O-STOP and is dropped. IB sends its end either at once or only
+    // after the next open orders request, ahead of that request's own orders.
+    #[rstest]
+    #[case::other_snapshot_ends(false, Ok("PERM-12"))]
+    #[case::other_snapshot_ends_after_the_next_request(true, Err("Timeout requesting open orders"))]
+    #[tokio::test]
+    async fn test_order_status_report_waits_for_an_abandoned_open_orders_snapshot(
+        #[case] end_held: bool,
+        #[case] expected: Result<&str, &str>,
+    ) {
+        let exchanges = report_exchanges();
+        let open = exchanges[1].responses.clone();
+        let other = if end_held {
+            vec![open[0].clone()]
+        } else {
+            vec![open[0].clone(), open[2].clone()]
+        };
+        let mut replay = vec![
+            exchanges[0].clone(),
+            IbExchange {
+                request_body: None,
+                request: exchanges[1].request,
+                responses: other,
+            },
+        ];
+
+        // A lookup waiting on the held end never sends its own requests
+        if !end_held {
+            replay.extend([exchanges[1].clone(), exchanges[2].clone()]);
+        }
+        let command = GenerateOrderStatusReport::new(
+            UUID4::new(),
+            UnixNanos::new(1),
+            Some(InstrumentId::from("AAPL.XNAS")),
+            Some(ClientOrderId::from("O-TAKE")),
+            Some(VenueOrderId::from("PERM-12")),
+            None,
+            None,
+        );
+
+        let result = with_report_client(replay, async |report_client| {
+            let mut other = snapshots::open_orders(&report_client.client).await.unwrap();
+            other.next().await.unwrap().unwrap();
+            drop(other);
+            report_client.generate_order_status_report(&command).await
+        })
+        .await;
+
+        assert_eq!(
+            result
+                .map(|report| report.unwrap().venue_order_id)
+                .map_err(|e| e.to_string()),
+            expected.map(VenueOrderId::from).map_err(str::to_string)
+        );
     }
 
     #[rstest]

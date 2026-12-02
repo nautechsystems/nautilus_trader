@@ -78,7 +78,7 @@ pub(crate) fn currency_pair(
     InstrumentAny::from(pair)
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(crate) struct IbExchange {
     #[serde(skip)]
     pub(crate) request_body: Option<Vec<u8>>,
