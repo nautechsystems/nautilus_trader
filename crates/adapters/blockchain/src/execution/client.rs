@@ -4698,12 +4698,18 @@ async fn complete_finalized_swap(
     plan: &SwapPlan,
     intent_id: i64,
     tx_hash: B256,
-    fill: Option<FinalizedSwapFill>,
+    fill: FinalizedSwapFill,
     wallet: VerifiedWalletRefresh,
     executor: &TransactionExecutor,
     emitter: &ExecutionEventEmitter,
 ) -> anyhow::Result<()> {
-    if let Some(fill) = fill {
+    let fill_applied = plan
+        .order
+        .trade_ids()
+        .iter()
+        .any(|existing| **existing == fill.trade_id);
+
+    if !fill_applied {
         let filled = OrderFilled::new(
             emitter.trader_id(),
             plan.order.strategy_id(),
@@ -4727,23 +4733,25 @@ async fn complete_finalized_swap(
             None,
         );
         emitter.try_send_order_event(OrderEventAny::Filled(filled))?;
+    }
 
-        if fill.last_qty < plan.order.quantity() {
-            let canceled = OrderCanceled::new(
-                emitter.trader_id(),
-                plan.order.strategy_id(),
-                plan.order.instrument_id(),
-                plan.order.client_order_id(),
-                execution_event_id(tx_hash, b"partial_cancel"),
-                fill.ts_event,
-                fill.ts_event,
-                false,
-                Some(fill.venue_order_id),
-                Some(emitter.account_id()),
-                None,
-            );
-            emitter.try_send_order_event(OrderEventAny::Canceled(canceled))?;
-        }
+    let remainder_closed = fill_applied && plan.order.is_closed();
+    if fill.last_qty < plan.order.quantity() && !remainder_closed {
+        let canceled = OrderCanceled::new(
+            emitter.trader_id(),
+            plan.order.strategy_id(),
+            plan.order.instrument_id(),
+            plan.order.client_order_id(),
+            execution_event_id(tx_hash, b"partial_cancel"),
+            fill.ts_event,
+            fill.ts_event,
+            false,
+            Some(fill.venue_order_id),
+            Some(emitter.account_id()),
+            None,
+        );
+
+        emitter.try_send_order_event(OrderEventAny::Canceled(canceled))?;
     }
 
     *executor.wallet_balance.lock() = wallet.wallet_balance;
@@ -4824,7 +4832,7 @@ struct VerifiedWalletRefresh {
 fn validate_finalized_swap_fill(
     plan: &SwapPlan,
     included: &IncludedTransaction,
-) -> anyhow::Result<Option<FinalizedSwapFill>> {
+) -> anyhow::Result<FinalizedSwapFill> {
     let signature =
         keccak256("Swap(address,address,int256,int256,uint160,uint128,int24)").to_string();
     let swap_logs = included
@@ -4942,30 +4950,21 @@ fn validate_finalized_swap_fill(
     let trade_digest = keccak256(format!("{}:{}", included.tx_hash, swap.log_index));
     let trade_digest = trade_digest.to_string();
     let trade_id = TradeId::new_checked(&trade_digest[2..38])?;
-
-    if plan
-        .order
-        .trade_ids()
-        .iter()
-        .any(|existing| **existing == trade_id)
-    {
-        return Ok(None);
-    }
-
     let venue_order_id = VenueOrderId::new_checked(included.tx_hash.to_string())?;
     let ts_event = UnixNanos::from(timestamp_ns);
     let last_px = match plan.order.order_side() {
         OrderSide::Buy => fill_price_from_quote(last_qty, plan.amount_in, plan.quote_currency)?,
         _ => trade.execution_price,
     };
-    Ok(Some(FinalizedSwapFill {
+
+    Ok(FinalizedSwapFill {
         venue_order_id,
         trade_id,
         last_qty,
         last_px,
         commission,
         ts_event,
-    }))
+    })
 }
 
 async fn load_verified_wallet_after_fill(
@@ -10650,6 +10649,129 @@ mod tests {
         );
 
         drop_execution_schema(&admin_pool, &schema).await;
+    }
+
+    #[rstest]
+    #[case::remainder_open("execution_restart_buy_short_fill_test", false)]
+    #[case::remainder_canceled("execution_restart_buy_short_cancel_test", true)]
+    #[tokio::test]
+    async fn restart_cancels_restored_short_buy_remainder_once(
+        #[case] test_name: &str,
+        #[case] cancel_applied: bool,
+    ) {
+        let amount_in = expected_buy_amount_in();
+        let min_amount_out = expected_buy_min_amount_out(50);
+        let (expected_hash, _) = expected_buy_swap_tx(min_amount_out, amount_in).await;
+        let state = finalized_buy_swap_rpc_state(expected_hash, min_amount_out, amount_in)
+            .with_response(
+                "eth_getTransactionReceipt",
+                &finalized_buy_swap_receipt_with_base_out(expected_hash, amount_in, min_amount_out),
+            );
+
+        let Some((admin_pool, schema, mut client, _, cache)) =
+            swap_client_with_buy_database(test_name, state).await
+        else {
+            return;
+        };
+
+        let order = test_market_buy_order(test_pool().instrument_id);
+        let client_order_id = order.client_order_id();
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, true)
+            .unwrap();
+        let mut receiver = start_with_events(&mut client);
+        let plan = client
+            .prepare_swap(&submit_order_cmd(&order), &order)
+            .unwrap();
+        execute_swap(
+            plan,
+            client.transaction_executor().unwrap(),
+            client.emitter.clone(),
+            client.transaction_limits.max_quote_age_blocks,
+            client.transaction_limits.deadline_seconds,
+        )
+        .await
+        .unwrap();
+        let swap_events = collect_order_events(&mut receiver);
+        let restored_events = if cancel_applied {
+            &swap_events[..]
+        } else {
+            &swap_events[..2]
+        };
+
+        // The restored order holds these events, but the intent lost its fill marker
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {schema}.execution_intent SET fill_emitted = FALSE, active = TRUE"
+        )))
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+        let database = client.cache.database.as_ref().unwrap().clone();
+        let payload_keys = client.payload_keys.clone();
+        let restart_config = client.config.clone();
+        drop(client);
+        let (mut restarted, restarted_cache) = swap_client_with_cache(restart_config);
+        restarted_cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, true)
+            .unwrap();
+
+        for event in restored_events {
+            restarted_cache.borrow_mut().update_order(event).unwrap();
+        }
+
+        restarted.cache.database = Some(database);
+        restarted.payload_keys = payload_keys;
+        restarted.signer = Some(Arc::new(
+            PrivateKeySigner::from_str(TEST_PRIVATE_KEY).unwrap(),
+        ));
+
+        // A closed event channel fails publication before the intent can record its marker
+        let (closed_sender, _) = tokio::sync::mpsc::unbounded_channel();
+        restarted.emitter.set_sender(closed_sender);
+        restarted
+            .reconcile_unresolved_execution()
+            .await
+            .unwrap_err();
+        let marker_after_failure: (bool, bool) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT fill_emitted, active FROM {schema}.execution_intent"
+        )))
+        .fetch_one(&admin_pool)
+        .await
+        .unwrap();
+
+        let mut restart_receiver = start_with_events(&mut restarted);
+        restarted.reconcile_unresolved_execution().await.unwrap();
+        let restart_events = collect_order_events(&mut restart_receiver);
+        let marker: (bool, bool) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT fill_emitted, active FROM {schema}.execution_intent"
+        )))
+        .fetch_one(&admin_pool)
+        .await
+        .unwrap();
+        drop_execution_schema(&admin_pool, &schema).await;
+
+        let expected_events = if cancel_applied {
+            Vec::new()
+        } else {
+            vec![swap_events[2].clone()]
+        };
+
+        assert_eq!(restart_events, expected_events);
+
+        for event in &restart_events {
+            restarted_cache.borrow_mut().update_order(event).unwrap();
+        }
+
+        let restored_status = restarted_cache
+            .borrow()
+            .order(&client_order_id)
+            .unwrap()
+            .status();
+        assert_eq!(restored_status, OrderStatus::Canceled);
+        assert_eq!(marker_after_failure, (false, true));
+        assert_eq!(marker, (true, false));
     }
 
     #[tokio::test]
