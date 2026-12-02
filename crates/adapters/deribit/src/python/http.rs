@@ -478,8 +478,8 @@ impl DeribitHttpClient {
     /// Requests position status reports for reconciliation.
     ///
     /// Fetches positions from Deribit and converts them to Nautilus `PositionStatusReport`.
-    /// Every instrument is in scope. A non-flat position whose instrument is not cached fails the
-    /// request, and no reports are returned.
+    /// Every instrument is in scope. A non-flat position whose instrument is not cached, or whose
+    /// size or direction cannot be parsed, fails the request, and no reports are returned.
     ///
     /// # Strategy
     /// - Uses `currency=any` to fetch all positions in one call
@@ -487,7 +487,8 @@ impl DeribitHttpClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails or an in-scope non-flat position cannot be resolved.
+    /// Returns an error if the request fails, a non-flat position cannot be parsed, or an in-scope
+    /// non-flat position cannot be resolved.
     #[pyo3(name = "request_position_status_reports")]
     #[pyo3(signature = (account_id, instrument_id=None))]
     fn py_request_position_status_reports<'py>(
