@@ -4080,7 +4080,8 @@ const RESTORED_OFFLINE_TRADE_ID: &str = "TOFFLN-AAAAA-000002";
 enum OfflineFill {
     /// Open with 0.7 filled, and the offline fill among the trades read.
     Reported,
-    /// Open with 0.7 filled, and no trades read, as when the fills predate the lookback.
+    /// Open with 0.7 filled, and no trades read, as when the fills predate the lookback: the
+    /// engine infers the offline fill once the order's `filled` frame closes it.
     Inferred,
     /// Closed with 1.0 filled, and all three trades read: the final trade's frame was still in
     /// flight when the node read the venue.
@@ -4220,18 +4221,19 @@ fn restored_order_cached_fill(
     )
 }
 
-/// An order restored with 0.4 filled, which filled 0.3 more while the node was down, takes the
-/// venue's filled quantity from startup reconciliation, and its final trade then completes it with
-/// each fill applied once, whether reconciliation reads the offline fill, infers it, or also reads
-/// the final trade. Its `filled` frame reports the cumulative quantity the stream did not count,
-/// which the engine already holds. An order the startup read reports closed has left dispatch, so
-/// its final trade reaches the engine as reports.
+/// An order restored with 0.4 filled, which filled 0.3 more while the node was down, completes
+/// with each fill applied once: startup reconciliation applies the offline fill a trade read holds,
+/// and its final trade then completes it. Reconciliation infers no fill from the open row when no
+/// trade read holds the offline fill, and the order's `filled` frame reports the cumulative
+/// quantity the stream did not count, so the engine infers that fill as the order closes. An order
+/// the startup read reports closed has left dispatch, so its final trade reaches the engine as
+/// reports.
 #[rstest]
 #[case::offline_fill_reported(OfflineFill::Reported)]
 #[case::offline_fill_inferred(OfflineFill::Inferred)]
 #[case::final_trade_reported(OfflineFill::Completed)]
 #[tokio::test]
-async fn test_spot_restored_order_reconciles_offline_fill_before_final_trade(
+async fn test_spot_restored_order_completes_with_each_offline_fill_applied_once(
     #[case] offline: OfflineFill,
 ) {
     let (addr, state) = start_test_server().await.unwrap();
@@ -4269,7 +4271,7 @@ async fn test_spot_restored_order_reconciles_offline_fill_before_final_trade(
             restored_order_rows_json("1.00000000", "0.70000000", false, now),
             None,
             None,
-            dec!(0.7),
+            dec!(0.4),
         ),
         OfflineFill::Completed => (
             EMPTY_SPOT_OPEN_ORDERS.to_string(),
@@ -4611,8 +4613,8 @@ async fn test_spot_restored_order_resized_offline_keeps_its_reconciled_quantity(
         let dispatched = tap.once(|event| {
             matches!(
                 event,
-                ExecutionEvent::Order(OrderEventAny::Updated(updated))
-                    if updated.quantity.as_decimal() == dec!(1.0)
+                ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, _))
+                    if report.quantity.as_decimal() == dec!(1.0)
             )
         });
         hold_response_for_message(&state, SPOT_OPEN_ORDERS_PATH, amended_back, dispatched).await;
@@ -4975,8 +4977,8 @@ enum RowCountedTrade {
 
 /// A restored order's fill that no trade read holds applies once under its venue trade ID,
 /// whenever its frame reaches dispatch: startup reconciliation applies it when the frame arrives
-/// during the client's startup read and the read's row counts it, and the frame applies it
-/// otherwise, since startup reconciliation infers no fill from an open row.
+/// during the client's startup read, the read's row counts it and the order is not filtered out,
+/// and the frame applies it otherwise, since startup reconciliation infers no fill from an open row.
 #[rstest]
 #[case::during_read_after_trade(RowCountedTrade::DuringReadAfterTrade, false)]
 #[case::during_read_before_trade(RowCountedTrade::DuringReadBeforeTrade, false)]
@@ -5365,7 +5367,8 @@ async fn test_spot_unrestored_open_order_is_imported_only_from_a_reconnect_snaps
             ),
         );
     } else {
-        assert_eq!(reported, [VenueOrderId::from(RESTORED_VENUE_ORDER_ID)]);
+        // The restored order's snapshot entry and its reprice, both during the startup read
+        assert_eq!(reported, [VenueOrderId::from(RESTORED_VENUE_ORDER_ID); 2]);
         assert!(cache.client_order_id(&unrestored_venue_order_id).is_none());
         assert_eq!(cache.orders(None, None, None, None, None).len(), 1);
     }
@@ -7047,19 +7050,15 @@ enum OrderRowRead {
     SingleOrder,
 }
 
-/// An open row with a filled quantity reports partially filled only in the startup mass status,
-/// which reads the order's trades with it. Every other read reports the row accepted with its
-/// filled quantity, so an open-order check or lookup infers no fill the stream delivers.
+/// An open row with a filled quantity reports accepted with that filled quantity in every read,
+/// the startup mass status included, so reconciliation infers no fill from the row alone.
 #[rstest]
-#[case::mass_status(OrderRowRead::MassStatus, OrderStatus::PartiallyFilled)]
-#[case::open_orders(OrderRowRead::OpenOrders, OrderStatus::Accepted)]
-#[case::open_and_closed_orders(OrderRowRead::OpenAndClosedOrders, OrderStatus::Accepted)]
-#[case::single_order(OrderRowRead::SingleOrder, OrderStatus::Accepted)]
+#[case::mass_status(OrderRowRead::MassStatus)]
+#[case::open_orders(OrderRowRead::OpenOrders)]
+#[case::open_and_closed_orders(OrderRowRead::OpenAndClosedOrders)]
+#[case::single_order(OrderRowRead::SingleOrder)]
 #[tokio::test]
-async fn test_spot_open_row_with_a_fill_reports_partially_filled_only_at_startup(
-    #[case] read: OrderRowRead,
-    #[case] expected: OrderStatus,
-) {
+async fn test_spot_open_row_with_a_fill_reports_accepted_in_every_read(#[case] read: OrderRowRead) {
     let (addr, state) = start_test_server().await.unwrap();
     let (mut client, _rx, cache) = create_test_spot_execution_client_with(addr, |_| {});
     add_test_spot_account_to_cache(&cache);
@@ -7127,7 +7126,7 @@ async fn test_spot_open_row_with_a_fill_reports_partially_filled_only_at_startup
             .collect::<Vec<_>>(),
         [(
             VenueOrderId::from(RESTORED_VENUE_ORDER_ID),
-            expected,
+            OrderStatus::Accepted,
             dec!(0.4)
         )],
     );

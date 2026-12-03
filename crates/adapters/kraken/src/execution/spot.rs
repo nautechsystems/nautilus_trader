@@ -49,8 +49,8 @@ use nautilus_live::{
 use nautilus_model::{
     accounts::AccountAny,
     enums::{
-        AccountType, OmsType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce,
-        TrailingOffsetType, TriggerType,
+        AccountType, OmsType, OrderSide, OrderType, PositionSide, TimeInForce, TrailingOffsetType,
+        TriggerType,
     },
     events::{OrderDeniedReason, OrderEventAny},
     identifiers::{
@@ -1572,12 +1572,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
             ts_init,
             None,
         );
-        mass_status.add_order_reports(
-            order_reports
-                .into_iter()
-                .map(with_startup_fill_status)
-                .collect(),
-        );
+        mass_status.add_order_reports(order_reports);
         mass_status.add_fill_reports(fill_reports);
         mass_status.add_position_reports(position_reports);
         // One cutoff covers every historical query above, so record it with the completeness of
@@ -2134,22 +2129,10 @@ fn handle_cancel_failure(
     }
 }
 
-/// Returns an open order report with a fill as partially filled. A Spot order row states no
-/// partial fill. The mass status reads the order's trades with it, so reconciliation infers only
-/// what they leave unexplained, such as a fill older than the lookback. Periodic checks and lookups
-/// read no trades, and the stream delivers the trade they would infer, so they keep the row's
-/// status.
-fn with_startup_fill_status(mut report: OrderStatusReport) -> OrderStatusReport {
-    if report.order_status == OrderStatus::Accepted && report.filled_qty.is_positive() {
-        report.order_status = OrderStatus::PartiallyFilled;
-    }
-    report
-}
-
 /// Adds to the read's `fill_reports` each fill dispatch sent as a fill report during the startup
 /// read whose order's row counts it and whose trade no trade read holds, so startup reconciliation
-/// applies the venue trade rather than inferring the fill from the row. The fill report dispatch
-/// sent then applies as a duplicate.
+/// applies the venue trade with the row that counts it, rather than inferring the fill from a row
+/// that reports the order filled. The fill report dispatch sent then applies as a duplicate.
 fn with_startup_read_fills(
     order_reports: &[OrderStatusReport],
     mut fill_reports: Vec<FillReport>,
@@ -2659,8 +2642,8 @@ mod tests {
 
     /// The startup mass status adds a fill dispatch sent during the startup read, `T1` for a
     /// cumulative 0.4 or `T2` for 0.7, when the read's last row of its order counts that cumulative
-    /// and no trade read holds the trade, so startup reconciliation applies the venue trade instead
-    /// of inferring the fill from the row.
+    /// and no trade read holds the trade, so startup reconciliation applies the venue trade with the
+    /// row that counts it.
     #[rstest]
     #[case::row_counts_both(&[("0.7", false)], &[], &["T1", "T2"])]
     #[case::row_between_the_trades(&[("0.4", false)], &[], &["T1"])]

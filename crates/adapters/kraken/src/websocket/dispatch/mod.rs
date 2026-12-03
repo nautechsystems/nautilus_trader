@@ -692,8 +692,8 @@ impl WsDispatchState {
         self.spot_order_shapes.lock().clear();
     }
 
-    /// Starts the startup read, during which tracked fills reach the engine as fill reports, and
-    /// forgets the wallet cutoffs of an earlier one.
+    /// Starts the startup read, during which tracked fills, amendments and triggers reach the
+    /// engine as reports, and forgets the wallet cutoffs of an earlier one.
     pub(crate) fn begin_startup_read(&self) {
         let mut startup = self.startup_read.lock();
         startup.read = Some(StartupRead::default());

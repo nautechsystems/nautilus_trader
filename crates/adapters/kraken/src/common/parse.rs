@@ -2299,9 +2299,8 @@ mod tests {
     }
 
     /// A row reports the status Kraken states with its filled quantity, so an open row with a fill
-    /// reports accepted: only the startup mass status, which reads the order's trades with it,
-    /// reports such an order partially filled. The input is synthetic: a captured open limit row of
-    /// 5 with its status and filled quantity replaced.
+    /// reports accepted. The input is synthetic: a captured open limit row of 5 with its status and
+    /// filled quantity replaced.
     #[rstest]
     #[case::open_unfilled("open", "0.00000000", OrderStatus::Accepted)]
     #[case::open_partially_filled("open", "2.00000000", OrderStatus::Accepted)]

@@ -537,6 +537,13 @@ fn status_tracked(
         KrakenExecType::Amended | KrakenExecType::Restated
     ) && state.emitted_accepted.contains(&client_order_id)
     {
+        // During the startup read the new terms go as a report, which the node applies in stream
+        // order with the order's fill reports
+        if state.in_startup_read() {
+            restate_tracked_as_report(report, client_order_id, identity, state, emitter);
+            return;
+        }
+
         if states_order_qty {
             state.update_identity_quantity(&client_order_id, report.quantity);
         }
@@ -585,6 +592,16 @@ fn status_tracked(
         }
         OrderStatus::Triggered => {
             // A reconnect's open-orders snapshot restates a triggered order
+            if state.is_triggered(&client_order_id) {
+                return;
+            }
+
+            // As with an amendment, during the startup read the trigger goes as a report
+            if state.in_startup_read() && state.emitted_accepted.contains(&client_order_id) {
+                restate_tracked_as_report(report, client_order_id, identity, state, emitter);
+                return;
+            }
+
             if !state.insert_triggered(client_order_id) {
                 return;
             }
@@ -627,6 +644,10 @@ fn status_tracked(
             state.cleanup_terminal(&client_order_id);
         }
         OrderStatus::Canceled => {
+            if report_close_fill_gap(report, client_order_id, state, emitter) {
+                state.cleanup_terminal(&client_order_id);
+                return;
+            }
             ensure_accepted_emitted(
                 client_order_id,
                 venue_order_id,
@@ -654,6 +675,10 @@ fn status_tracked(
             state.cleanup_terminal(&client_order_id);
         }
         OrderStatus::Expired => {
+            if report_close_fill_gap(report, client_order_id, state, emitter) {
+                state.cleanup_terminal(&client_order_id);
+                return;
+            }
             ensure_accepted_emitted(
                 client_order_id,
                 venue_order_id,
@@ -686,10 +711,10 @@ fn status_tracked(
 /// Applies a tracked order's restated terms, so the engine takes a change made while the stream was
 /// down before the order's next fill.
 ///
-/// While the startup read is open the restatement goes as a report: the node applies the reports
-/// it holds back while connecting ahead of its order events, and the order's fills go as reports
-/// too. After the read it goes as an `OrderUpdated` without a cause, which keeps a pending cancel,
-/// and only when a term it states differs from what dispatch last sent the engine.
+/// While the startup read is open the restatement goes as a report, as the order's amendments,
+/// trigger and fills do: the node applies the reports it holds back while connecting ahead of its
+/// order events. After the read it goes as an `OrderUpdated` without a cause, which keeps a pending
+/// cancel, and only when a term it states differs from what dispatch last sent the engine.
 fn restate_tracked(
     report: &OrderStatusReport,
     client_order_id: ClientOrderId,
@@ -856,6 +881,32 @@ fn report_fill_gap(
 
     if let Err(e) = emitter.try_send_execution_report(ExecutionReport::Order(Box::new(closed))) {
         log::warn!("Failed to report the fill gap of Kraken Spot order {client_order_id}: {e}");
+    }
+}
+
+/// Reports a tracked order's cancel or expiry when its frame states a cumulative filled quantity
+/// beyond the fills this stream counted, so the engine infers the fills the stream did not deliver
+/// as it closes the order. Returns whether it sent the report.
+fn report_close_fill_gap(
+    report: &OrderStatusReport,
+    client_order_id: ClientOrderId,
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+) -> bool {
+    let counted = state
+        .previous_filled_qty(&client_order_id)
+        .unwrap_or_else(|| Quantity::zero(report.filled_qty.precision));
+
+    if report.filled_qty <= counted {
+        return false;
+    }
+
+    match emitter.try_send_execution_report(ExecutionReport::Order(Box::new(report.clone()))) {
+        Ok(()) => true,
+        Err(e) => {
+            log::warn!("Failed to report the fill gap of Kraken Spot order {client_order_id}: {e}");
+            false
+        }
     }
 }
 
