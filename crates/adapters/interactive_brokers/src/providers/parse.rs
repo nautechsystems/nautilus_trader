@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Instrument parsing utilities for converting IB ContractDetails to Nautilus instruments.
+//! Instrument parsing utilities for converting IB `ContractDetails` to Nautilus instruments.
 
 use std::str::FromStr;
 
@@ -104,7 +104,7 @@ pub(crate) fn trim_last_trade_date(contract: &mut ibapi::contracts::Contract) ->
     Some(time_and_zone)
 }
 
-/// Convert timestamp string to UnixNanos.
+/// Convert timestamp string to `UnixNanos`.
 ///
 /// Handles formats like "20230101" or "20230101 00:00:00 UTC". A date alone takes its time
 /// from the `last_trade_time` of `details` if it holds one, otherwise from its trading session.
@@ -224,7 +224,7 @@ fn localize_expiry(datetime: DateTime, timezone: &str, expiry: &str) -> anyhow::
     }
 }
 
-/// Parse an IB ContractDetails to a Nautilus instrument.
+/// Parse an IB `ContractDetails` to a Nautilus instrument.
 ///
 /// # Errors
 ///
@@ -1137,8 +1137,8 @@ mod tests {
 
 /// Parse index contract (IND).
 ///
-/// Note: Indices are typically not directly tradable. This creates a CurrencyPair
-/// representation as a placeholder until IndexInstrument type is available.
+/// Note: Indices are typically not directly tradable. This creates a `CurrencyPair`
+/// representation as a placeholder until `IndexInstrument` type is available.
 fn parse_index_contract(
     details: &ibapi::contracts::ContractDetails,
     instrument_id: InstrumentId,
@@ -1164,7 +1164,7 @@ fn parse_index_contract(
     InstrumentAny::from(instrument)
 }
 
-/// Parse a spread instrument ID into an OptionSpread instrument.
+/// Parse a spread instrument ID into an `OptionSpread` instrument.
 ///
 /// This implements the same logic as Python's `parse_spread_instrument_id`.
 /// Uses contract details from the first leg to determine spread properties.

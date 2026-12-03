@@ -104,7 +104,7 @@ pub struct HyperliquidOutcomeMetadata {
 /// Normalized instrument definition produced by this parser.
 ///
 /// This deliberately avoids any tight coupling to Nautilus domain types.
-/// The InstrumentProvider can later convert this into Nautilus `Instrument`s.
+/// The `InstrumentProvider` can later convert this into Nautilus `Instrument`s.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HyperliquidInstrumentDef {
     /// Human-readable symbol (e.g., "BTC-USD-PERP", "PURR-USDC-SPOT").
@@ -176,12 +176,12 @@ fn sanitize_symbol(value: &str) -> std::borrow::Cow<'_, str> {
 /// Hyperliquid perps follow specific rules:
 /// - Quote and settlement are the dex's collateral token, so notional, PnL and fees are in the
 ///   currency the account holds (USDC on the standard dex). The venue labels prices as USD.
-/// - Price decimals = max(0, 6 - sz_decimals) per venue docs
-/// - Active = !is_delisted
+/// - Price decimals = max(0, 6 - `sz_decimals`) per venue docs
+/// - Active = !`is_delisted`
 ///
 /// `asset_index_base` controls the starting offset for asset IDs:
 /// - Standard perps (dex 0): base = 0
-/// - HIP-3 dexes: base = 100_000 + dex_index * 10_000
+/// - HIP-3 dexes: base = `100_000` + `dex_index` * `10_000`
 ///
 /// Delisted instruments are included but marked as inactive to support
 /// parsing historical data for instruments that may still have trading history.
@@ -274,7 +274,7 @@ pub(crate) fn resolve_perp_collateral_currency(
 /// Parse spot instrument definitions from Hyperliquid `spotMeta` response.
 ///
 /// Hyperliquid spot follows these rules:
-/// - Price decimals = max(0, 8 - base_sz_decimals) per venue docs
+/// - Price decimals = max(0, 8 - `base_sz_decimals`) per venue docs
 /// - Size decimals from base token
 /// - All pairs in the universe are active, including non-canonical pairs
 pub fn parse_spot_instruments(meta: &SpotMeta) -> Result<Vec<HyperliquidInstrumentDef>, String> {
@@ -967,7 +967,7 @@ fn parse_fill_side(side: &HyperliquidSide) -> OrderSide {
     }
 }
 
-/// Parse WebSocket order data to OrderStatusReport.
+/// Parse WebSocket order data to `OrderStatusReport`.
 ///
 /// # Errors
 ///
@@ -987,7 +987,7 @@ pub fn parse_order_status_report_from_ws(
     )
 }
 
-/// Parse basic order data to OrderStatusReport.
+/// Parse basic order data to `OrderStatusReport`.
 ///
 /// # Errors
 ///
@@ -1231,7 +1231,7 @@ pub fn filter_recent_public_trades(
     filtered
 }
 
-/// Parse Hyperliquid fill to FillReport.
+/// Parse Hyperliquid fill to `FillReport`.
 ///
 /// Preserves the raw venue CLOID as the client order ID when present.
 ///
@@ -1326,7 +1326,7 @@ pub(crate) fn parse_fill_commission(
 #[error("Failed to create commission from fee: {0}")]
 pub(crate) struct FillCommissionError(#[source] CorrectnessError);
 
-/// Parse position data from clearinghouse state to PositionStatusReport.
+/// Parse position data from clearinghouse state to `PositionStatusReport`.
 ///
 /// # Errors
 ///

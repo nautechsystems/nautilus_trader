@@ -740,9 +740,9 @@ impl BinanceSpotWsTradingHandler {
         }
     }
 
-    /// Parses the WebSocketResponse SBE envelope.
+    /// Parses the `WebSocketResponse` SBE envelope.
     ///
-    /// Returns (request_id, status, result_payload).
+    /// Returns (`request_id`, status, `result_payload`).
     fn parse_envelope(&self, data: &[u8]) -> Result<(String, u16, Vec<u8>), BinanceWsApiError> {
         if data.len() < message_header_codec::ENCODED_LENGTH {
             return Err(BinanceWsApiError::DecodeError(
@@ -955,7 +955,7 @@ pub(crate) fn classify_user_data_event(
 /// Parses the `event_time` from an SBE `ServerShutdownEvent` (template 610) frame.
 ///
 /// The SBE field is microseconds; the trading message variant documents
-/// milliseconds (matching the JSON dispatch), so this divides by 1_000.
+/// milliseconds (matching the JSON dispatch), so this divides by `1_000`.
 /// Returns `0` when the buffer is too short to contain the field.
 pub(crate) fn parse_server_shutdown_event_time_ms(data: &[u8]) -> i64 {
     if data.len() < message_header_codec::ENCODED_LENGTH + 8 {

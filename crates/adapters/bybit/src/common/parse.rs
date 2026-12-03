@@ -1149,7 +1149,7 @@ pub fn resolve_position_idx(
 #[error(transparent)]
 pub(crate) struct BybitFillCommissionError(anyhow::Error);
 
-/// Parses a Bybit execution into a Nautilus FillReport.
+/// Parses a Bybit execution into a Nautilus `FillReport`.
 ///
 /// # Errors
 ///
@@ -1245,7 +1245,7 @@ pub(crate) fn parse_execution_commission(
         .with_context(|| format!("Failed to create commission from execFee='{exec_fee}'"))
 }
 
-/// Parses a Bybit position into a Nautilus PositionStatusReport.
+/// Parses a Bybit position into a Nautilus `PositionStatusReport`.
 ///
 /// # Errors
 ///
@@ -1494,7 +1494,7 @@ fn extract_strike_from_symbol(symbol: &str) -> anyhow::Result<Price> {
 /// Resolves a Nautilus [`OrderType`] from Bybit order classification fields.
 ///
 /// Bybit represents conditional orders using a combination of `orderType` (Market/Limit),
-/// `stopOrderType` (Stop, TakeProfit, StopLoss, etc.), `triggerDirection` (RisesTo/FallsTo),
+/// `stopOrderType` (Stop, `TakeProfit`, `StopLoss`, etc.), `triggerDirection` (RisesTo/FallsTo),
 /// and `side` (Buy/Sell). This function maps all combinations to the appropriate Nautilus
 /// conditional order types.
 ///
@@ -1560,7 +1560,7 @@ pub fn parse_bybit_order_type(
     }
 }
 
-/// Parses a Bybit order into a Nautilus OrderStatusReport.
+/// Parses a Bybit order into a Nautilus `OrderStatusReport`.
 ///
 /// Copies a venue `rejectReason` into `cancel_reason`, except `EC_NoError`. When the mapped
 /// status is `Rejected` and `rejectReason` is empty or `EC_NoError`, the reason is

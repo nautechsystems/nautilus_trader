@@ -774,7 +774,7 @@ impl BlockchainExecutionClient {
         Ok(included.tx_hash)
     }
 
-    /// Approves an allowlisted SwapRouter to spend `amount` of `token` via an ERC-20
+    /// Approves an allowlisted `SwapRouter` to spend `amount` of `token` via an ERC-20
     /// `approve` transaction. Zero always revokes the allowance. For nonzero requests,
     /// `unlimited_approval` changes the target to `U256::MAX`.
     ///

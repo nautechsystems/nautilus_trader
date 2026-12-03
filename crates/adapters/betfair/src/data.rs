@@ -129,7 +129,7 @@ pub struct BetfairDataClient {
     shutdown_errors: Vec<String>,
 }
 
-/// Wraps a custom data value with its instrument_id in both metadata (for
+/// Wraps a custom data value with its `instrument_id` in both metadata (for
 /// topic routing) and identifier (for catalog partitioning).
 pub(crate) fn custom_data_with_instrument(
     value: Arc<dyn CustomDataTrait>,

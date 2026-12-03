@@ -483,7 +483,7 @@ impl DeribitHttpClient {
     ///
     /// # Strategy
     /// - Uses `currency=any` to fetch all positions in one call
-    /// - Filters by instrument_id if provided
+    /// - Filters by `instrument_id` if provided
     ///
     /// # Errors
     ///

@@ -390,7 +390,7 @@ pub struct KrakenFuturesOpenOrder {
     pub qty: Decimal,
     #[serde(with = "decimal")]
     pub filled: Decimal,
-    /// Limit price. Optional for stop/trigger orders which only have stop_price.
+    /// Limit price. Optional for stop/trigger orders which only have `stop_price`.
     #[serde(
         default,
         serialize_with = "optional_decimal::serialize",
@@ -439,7 +439,7 @@ pub struct KrakenFuturesOpenOrdersDelta {
 impl KrakenFuturesOpenOrdersDelta {
     /// Returns whether this delta represents a fill-driven removal from the book.
     ///
-    /// Kraken Futures sends an open_orders delta with `is_cancel=true` and a
+    /// Kraken Futures sends an `open_orders` delta with `is_cancel=true` and a
     /// `full_fill`/`partial_fill` reason when an order leaves the book because
     /// it filled. The actual fill data arrives via the fills feed, so callers
     /// must skip these deltas to avoid emitting a spurious `OrderCanceled`

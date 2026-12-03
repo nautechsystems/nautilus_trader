@@ -58,7 +58,7 @@ pub fn py_to_json_value(obj: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
     Err(to_pytype_err("Expected object with .json() or dict"))
 }
 
-/// Convert a Python object (IBContract or dict) to a Rust Contract.
+/// Convert a Python object (`IBContract` or dict) to a Rust Contract.
 ///
 /// # Errors
 ///

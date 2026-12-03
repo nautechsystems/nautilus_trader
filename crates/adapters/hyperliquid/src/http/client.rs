@@ -848,7 +848,7 @@ impl HyperliquidRawHttpClient {
         }
     }
 
-    /// Build a signed exchange request using the typed HyperliquidExchangeAction enum.
+    /// Build a signed exchange request using the typed `HyperliquidExchangeAction` enum.
     ///
     /// # Errors
     ///
@@ -907,7 +907,7 @@ impl HyperliquidRawHttpClient {
         Ok(request)
     }
 
-    /// Send a signed action to the exchange using the typed HyperliquidExchangeAction enum.
+    /// Send a signed action to the exchange using the typed `HyperliquidExchangeAction` enum.
     ///
     /// This is the preferred method for placing orders as it uses properly typed
     /// structures that match Hyperliquid's API expectations exactly.
@@ -1384,12 +1384,12 @@ impl HyperliquidHttpClient {
         }
     }
 
-    /// Gets the account address for queries: account_address if configured
+    /// Gets the account address for queries: `account_address` if configured
     /// (agent wallet), then vault address, otherwise the user (EOA) address.
     ///
     /// # Errors
     ///
-    /// Returns an error if the client has no signer configured and no account_address override is
+    /// Returns an error if the client has no signer configured and no `account_address` override is
     /// set.
     pub fn get_account_address(&self) -> Result<String> {
         if let Some(addr) = &self.account_address {
@@ -1939,8 +1939,8 @@ impl HyperliquidHttpClient {
     /// Get asset index for a symbol from the cached map.
     ///
     /// For perps: index in meta.universe (0, 1, 2, ...).
-    /// For spot: 10_000 + index in spotMeta.universe.
-    /// For HIP-3: 100_000 + dex_index * 10_000 + index in dex meta.universe.
+    /// For spot: `10_000` + index in spotMeta.universe.
+    /// For HIP-3: `100_000` + `dex_index` * `10_000` + index in dex meta.universe.
     ///
     /// Returns `None` if the symbol is not found in the map.
     pub fn get_asset_index(&self, symbol: &str) -> Option<u32> {
@@ -2643,7 +2643,7 @@ impl HyperliquidHttpClient {
     /// Request order status reports for a user.
     ///
     /// Fetches frontend open orders from the default and all cached builder dexes when unfiltered,
-    /// or from the dex selected by an instrument filter, then parses them into OrderStatusReports.
+    /// or from the dex selected by an instrument filter, then parses them into `OrderStatusReports`.
     /// This method requires instruments to be added to the client cache via `cache_instrument()`.
     ///
     /// For vault tokens (starting with "vntls:") that are not in the cache, synthetic instruments
@@ -2871,7 +2871,7 @@ impl HyperliquidHttpClient {
     /// Request a single order status report by venue order ID.
     ///
     /// Queries `info_frontend_open_orders` and filters for the given oid so the
-    /// result includes trigger metadata (trigger_px, tpsl, trailing_stop, etc.).
+    /// result includes trigger metadata (`trigger_px`, tpsl, `trailing_stop`, etc.).
     /// Falls back to `info_order_status` when the order is no longer open.
     ///
     /// # Errors
@@ -3132,7 +3132,7 @@ impl HyperliquidHttpClient {
 
     /// Request fill reports for a user.
     ///
-    /// Fetches user fills via `info_user_fills` and parses them into FillReports.
+    /// Fetches user fills via `info_user_fills` and parses them into `FillReports`.
     /// This method requires instruments to be added to the client cache via `cache_instrument()`.
     ///
     /// For vault tokens (starting with "vntls:") that are not in the cache, synthetic instruments
@@ -3563,7 +3563,7 @@ impl HyperliquidHttpClient {
     /// Request historical bars for an instrument.
     ///
     /// Fetches candle data from the Hyperliquid API and converts it to Nautilus bars.
-    /// Incomplete bars (where end_timestamp >= current time) are filtered out.
+    /// Incomplete bars (where `end_timestamp` >= current time) are filtered out.
     ///
     /// # Errors
     ///
@@ -4018,9 +4018,9 @@ impl HyperliquidHttpClient {
         })
     }
 
-    /// Submit an order using an OrderAny object.
+    /// Submit an order using an `OrderAny` object.
     ///
-    /// This is a convenience method that wraps submit_order.
+    /// This is a convenience method that wraps `submit_order`.
     ///
     /// # Errors
     ///
@@ -4575,7 +4575,7 @@ fn resolve_perp_dex_name(
 /// Returns the asset index base for a perp dex.
 ///
 /// Standard perps (dex 0) start at 0. HIP-3 dexes start at
-/// 100_000 + dex_index * 10_000.
+/// `100_000` + `dex_index` * `10_000`.
 fn perp_dex_asset_index_base(dex_index: usize) -> u32 {
     if dex_index == 0 {
         0

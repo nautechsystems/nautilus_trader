@@ -72,7 +72,7 @@ struct InstrumentCache {
     /// Instrument ID to IB contract details.
     #[serde(default)]
     contract_details: Vec<(String, ibapi::contracts::ContractDetails)>,
-    /// Instruments serialized as JSON strings (since InstrumentAny is serializable).
+    /// Instruments serialized as JSON strings (since `InstrumentAny` is serializable).
     instruments: Vec<(String, String)>, // (instrument_id, json)
 }
 
@@ -2262,7 +2262,7 @@ impl InteractiveBrokersInstrumentProvider {
     ///
     /// This method fetches contract details for a spread contract by requesting
     /// contract details with a BAG contract. The BAG contract should have its
-    /// combo_legs populated with the individual leg contract IDs.
+    /// `combo_legs` populated with the individual leg contract IDs.
     ///
     /// # Returns
     ///
@@ -2274,7 +2274,7 @@ impl InteractiveBrokersInstrumentProvider {
     ///
     /// # Notes
     ///
-    /// This method now auto-loads all leg instruments from combo_legs and creates
+    /// This method now auto-loads all leg instruments from `combo_legs` and creates
     /// a proper spread instrument, matching Python's `_load_bag_contract` behavior.
     pub async fn fetch_bag_contract(
         &self,

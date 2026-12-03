@@ -91,9 +91,9 @@ pub struct LighterAccountsResponse {
 
 /// Response payload of `GET /api/v1/getMakerOnlyApiKeys`.
 ///
-/// Lighter restricts maker-only keys to the 0ms speed-bump lane (PostOnly
+/// Lighter restricts maker-only keys to the 0ms speed-bump lane (`PostOnly`
 /// creates, modifies on ALO orders, cancel / cancel-all). Any tx kind outside
-/// that allowlist - for example `ApproveIntegrator` (tx_type 45) - is rejected
+/// that allowlist - for example `ApproveIntegrator` (`tx_type` 45) - is rejected
 /// with venue code `62007`. The adapter pre-flights this endpoint before
 /// submitting the integrator auto-approval so it can skip the doomed tx with
 /// a clear log line instead of swallowing the misleading 62007.
@@ -339,7 +339,7 @@ pub struct LighterOrderBookDepth {
 }
 
 /// A single book level returned by the order-book REST snapshot and the
-/// WebSocket ticker / order_book / order_book_depth frames.
+/// WebSocket ticker / `order_book` / `order_book_depth` frames.
 ///
 /// Lighter sends empty strings on the bid or ask side of a ticker frame when
 /// that side currently has no resting orders; [`deserialize_decimal_or_zero`]

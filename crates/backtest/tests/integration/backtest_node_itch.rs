@@ -13,9 +13,9 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! BacktestNode integration tests using AAPL ITCH L3 order book data.
+//! `BacktestNode` integration tests using AAPL ITCH L3 order book data.
 //!
-//! Requires both `streaming` (for BacktestNode) and `high-precision`
+//! Requires both `streaming` (for `BacktestNode`) and `high-precision`
 //! (for 128-bit ITCH parquet encoding) features.
 
 #![cfg(all(feature = "streaming", feature = "high-precision"))]

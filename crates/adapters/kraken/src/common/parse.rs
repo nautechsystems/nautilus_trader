@@ -161,7 +161,7 @@ pub fn parse_decimal_opt(value: Option<&str>) -> anyhow::Result<Option<Decimal>>
     }
 }
 
-/// Parse Kraken spot trigger to Nautilus TriggerType.
+/// Parse Kraken spot trigger to Nautilus `TriggerType`.
 pub(crate) fn parse_trigger_type(
     order_type: OrderType,
     trigger: Option<KrakenSpotTrigger>,
@@ -185,7 +185,7 @@ pub(crate) fn parse_trigger_type(
     }
 }
 
-/// Parse Kraken futures trigger signal to Nautilus TriggerType.
+/// Parse Kraken futures trigger signal to Nautilus `TriggerType`.
 fn parse_futures_trigger_type(
     order_type: OrderType,
     trigger_signal: Option<KrakenTriggerSignal>,
@@ -518,7 +518,7 @@ pub fn get_currency(code: &str) -> Currency {
 
 /// Parses a Kraken trade array into a Nautilus trade tick.
 ///
-/// The Kraken API returns trades as arrays: [price, volume, time, side, type, misc, trade_id]
+/// The Kraken API returns trades as arrays: [price, volume, time, side, type, misc, `trade_id`]
 ///
 /// # Errors
 ///
@@ -749,7 +749,7 @@ pub(crate) fn parse_venue_order_id(
         .with_context(|| format!("Invalid order_id '{order_id}' in Kraken {payload}"))
 }
 
-/// Parses a Kraken spot order into a Nautilus OrderStatusReport.
+/// Parses a Kraken spot order into a Nautilus `OrderStatusReport`.
 ///
 /// # Errors
 ///
@@ -916,7 +916,7 @@ pub fn parse_order_status_report(
 
 /// Parses a price field of a spot order row, an empty or zero value stating no price.
 ///
-/// AddOrder also takes a price relative to the market, as an expression with a `+`, `-` or `#`
+/// `AddOrder` also takes a price relative to the market, as an expression with a `+`, `-` or `#`
 /// prefix or a `%` suffix. Such a value is not a price, so it reads as none, with a warning,
 /// rather than failing the read.
 fn parse_spot_order_price(
@@ -964,7 +964,7 @@ fn compute_avg_px(order: &SpotOrder) -> Option<Decimal> {
     }
 }
 
-/// Parses a Kraken spot trade into a Nautilus FillReport.
+/// Parses a Kraken spot trade into a Nautilus `FillReport`.
 ///
 /// # Errors
 ///
@@ -1045,7 +1045,7 @@ pub(crate) fn parse_futures_order_type_time_in_force(
     }
 }
 
-/// Parses a Kraken futures open order into a Nautilus OrderStatusReport.
+/// Parses a Kraken futures open order into a Nautilus `OrderStatusReport`.
 ///
 /// # Errors
 ///
@@ -1131,7 +1131,7 @@ pub fn parse_futures_order_status_report(
     })
 }
 
-/// Parses a Kraken futures order event (historical order) into a Nautilus OrderStatusReport.
+/// Parses a Kraken futures order event (historical order) into a Nautilus `OrderStatusReport`.
 ///
 /// # Errors
 ///
@@ -1222,7 +1222,7 @@ fn echoed_client_order_id(echoed: Option<&str>) -> Option<ClientOrderId> {
 }
 
 /// Parses a Kraken futures `/orders/status` entry into a Nautilus
-/// OrderStatusReport.
+/// `OrderStatusReport`.
 ///
 /// The endpoint reports orders which are open or were filled/cancelled in the
 /// last 5 seconds, so the entry's cumulative `filled` is authoritative for
@@ -1365,7 +1365,7 @@ fn parse_futures_order_event_status(
     }
 }
 
-/// Parses a Kraken futures fill into a Nautilus FillReport.
+/// Parses a Kraken futures fill into a Nautilus `FillReport`.
 ///
 /// # Errors
 ///
@@ -1424,7 +1424,7 @@ pub fn parse_futures_fill_report(
     })
 }
 
-/// Parses a Kraken futures position into a Nautilus PositionStatusReport.
+/// Parses a Kraken futures position into a Nautilus `PositionStatusReport`.
 ///
 /// # Errors
 ///
@@ -1468,7 +1468,7 @@ pub fn parse_futures_position_status_report(
     })
 }
 
-/// Converts a Nautilus BarType to Kraken Spot API interval (in minutes).
+/// Converts a Nautilus `BarType` to Kraken Spot API interval (in minutes).
 ///
 /// # Errors
 ///
@@ -1488,7 +1488,7 @@ pub fn bar_type_to_spot_interval(bar_type: BarType) -> anyhow::Result<u32> {
     Ok(base_interval * step)
 }
 
-/// Converts a Nautilus BarType to Kraken Futures API resolution string.
+/// Converts a Nautilus `BarType` to Kraken Futures API resolution string.
 ///
 /// Supported resolutions: 1m, 5m, 15m, 1h, 4h, 12h, 1d, 1w
 ///
@@ -2322,7 +2322,7 @@ mod tests {
         assert_eq!(report.trigger_price, Some(Price::from("1.3402")));
     }
 
-    /// A buy take-profit-limit with its trigger above its limit cannot be a LimitIfTouched, so
+    /// A buy take-profit-limit with its trigger above its limit cannot be a `LimitIfTouched`, so
     /// the row fails naming both prices instead of reaching reconciliation, where the manager
     /// would drop it without naming the order. Both inputs are captured rows, one triggered and
     /// one canceled untriggered.
@@ -2356,7 +2356,7 @@ mod tests {
     }
 
     /// The sell mirror: a take-profit-limit with its trigger below its limit likewise violates
-    /// the LimitIfTouched relation. The input is synthetic: a captured triggered row with its
+    /// the `LimitIfTouched` relation. The input is synthetic: a captured triggered row with its
     /// side flipped and its trigger and limit exchanged.
     #[rstest]
     fn test_parse_order_status_report_rejects_a_take_profit_limit_sell_with_trigger_below_limit() {
@@ -2385,7 +2385,7 @@ mod tests {
         );
     }
 
-    /// A sell take-profit-limit with its trigger at its limit satisfies the LimitIfTouched
+    /// A sell take-profit-limit with its trigger at its limit satisfies the `LimitIfTouched`
     /// relation, so the row parses. The input is synthetic: a captured triggered row with its
     /// side flipped and both prices at the captured limit.
     #[rstest]
@@ -2414,7 +2414,7 @@ mod tests {
         assert_eq!(report.trigger_price, Some(Price::from("0.4464")));
     }
 
-    /// The rows of a spot OpenOrders, ClosedOrders or QueryOrders response in `test_data`.
+    /// The rows of a spot `OpenOrders`, `ClosedOrders` or `QueryOrders` response in `test_data`.
     fn spot_order_rows(filename: &str) -> IndexMap<String, SpotOrder> {
         let json = load_test_json(filename);
         if filename.starts_with("http_open_orders") {

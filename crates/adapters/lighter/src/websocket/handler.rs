@@ -2251,7 +2251,7 @@ impl FeedHandler {
 
     /// Asks the reconciler for a merged [`AccountState`] and wraps it as a
     /// `NautilusWsMessage`. Returns an empty vec when the second stream
-    /// hasn't arrived yet; the AccountStreamFirstFrame marker still gets
+    /// hasn't arrived yet; the `AccountStreamFirstFrame` marker still gets
     /// pushed by the caller so the startup gate progresses.
     fn emit_unified_account_state(
         &self,

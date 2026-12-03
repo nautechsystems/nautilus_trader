@@ -19,7 +19,7 @@
 //! [`LighterTradesQuery`] that `generate_fill_reports` builds during
 //! mass-status reconciliation, then prints the response or the full error
 //! chain. Used to diagnose the `failed to fetch Lighter fills` failure
-//! without spinning up the whole LiveNode.
+//! without spinning up the whole `LiveNode`.
 //!
 //! Run with `cargo run -p nautilus-lighter --bin lighter-trades-probe --features examples`.
 //!

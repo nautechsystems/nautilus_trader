@@ -45,7 +45,7 @@ use crate::{
 /// Provides Polymarket instruments via the Gamma API.
 ///
 /// Wraps [`PolymarketGammaHttpClient`] with an [`InstrumentStore`] and a
-/// token_id index for resolving WebSocket asset IDs to instruments.
+/// `token_id` index for resolving WebSocket asset IDs to instruments.
 ///
 /// Optional [`InstrumentFilter`]s control which instruments are loaded
 /// during `load_all()`. Without filters, all active markets are fetched.
@@ -640,8 +640,8 @@ fn series_events_params(series_ids: Vec<u64>) -> GetGammaEventsParams {
 /// Extracts the condition ID from an instrument symbol.
 ///
 /// Polymarket instrument symbols follow the pattern `{condition_id}-{token_id}`.
-/// The condition_id is a hex string (e.g. `0xabc123...`) and the token_id is a
-/// large decimal number. This extracts the condition_id by splitting at the last `-`.
+/// The `condition_id` is a hex string (e.g. `0xabc123...`) and the `token_id` is a
+/// large decimal number. This extracts the `condition_id` by splitting at the last `-`.
 pub fn extract_condition_id(instrument_id: &InstrumentId) -> anyhow::Result<String> {
     let symbol = instrument_id.symbol.as_str();
     symbol
@@ -671,7 +671,7 @@ pub(crate) fn validated_condition_id(instrument_id: &InstrumentId) -> anyhow::Re
 /// Extracts the token ID from an instrument symbol.
 ///
 /// Polymarket instrument symbols follow the pattern `{condition_id}-{token_id}`. This extracts the
-/// token_id by splitting at the last `-`.
+/// `token_id` by splitting at the last `-`.
 pub(crate) fn extract_token_id(instrument_id: &InstrumentId) -> anyhow::Result<String> {
     let symbol = instrument_id.symbol.as_str();
     symbol

@@ -227,7 +227,7 @@ pub struct WsMarketTradesEvent {
     pub trades: Vec<WsTrade>,
 }
 
-/// A single trade from the market_trades channel.
+/// A single trade from the `market_trades` channel.
 #[derive(Clone, Debug, Deserialize)]
 pub struct WsTrade {
     pub trade_id: String,

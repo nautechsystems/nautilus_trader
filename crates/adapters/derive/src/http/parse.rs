@@ -47,7 +47,7 @@ use crate::{
 /// Builds an [`OrderStatusReport`] from a Derive order record.
 ///
 /// `client_order_id` is sourced from the `label` field on the order when the
-/// label is a valid Nautilus identifier; callers that need a specific client_order_id should
+/// label is a valid Nautilus identifier; callers that need a specific `client_order_id` should
 /// override via `with_client_order_id` after this call.
 /// Trailing zero padding is removed without changing the value.
 ///

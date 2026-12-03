@@ -174,7 +174,7 @@ impl WsDispatchState {
     }
 
     /// Registers an order identity captured at submission so subsequent WS
-    /// frames for the same client_order_id resolve to the tracked path.
+    /// frames for the same `client_order_id` resolve to the tracked path.
     pub fn register_identity(&self, client_order_id: ClientOrderId, identity: OrderIdentity) {
         self.terminal_orders.lock().remove(&client_order_id);
         self.order_identities

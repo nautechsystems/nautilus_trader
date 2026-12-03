@@ -131,7 +131,7 @@ pub(super) enum AssetContextDataType {
 /// Hyperliquid WebSocket client.
 ///
 /// Orchestrates WebSocket connection and subscriptions using a command-based architecture,
-/// where the inner FeedHandler owns the WebSocketClient and handles all I/O.
+/// where the inner `FeedHandler` owns the `WebSocketClient` and handles all I/O.
 #[derive(Debug)]
 pub struct HyperliquidWebSocketClient {
     url: ConnectionUrl,
@@ -1408,9 +1408,9 @@ impl HyperliquidWebSocketClient {
     /// Caches multiple instruments.
     ///
     /// Clears the existing cache first, then adds all provided instruments.
-    /// Instruments are keyed by their raw_symbol which is unique per instrument:
+    /// Instruments are keyed by their `raw_symbol` which is unique per instrument:
     /// - Perps use base currency (e.g., "BTC")
-    /// - Spot uses @{pair_index} format (e.g., "@107") or slash format for PURR
+    /// - Spot uses @{`pair_index`} format (e.g., "@107") or slash format for PURR
     pub fn cache_instruments(&mut self, instruments: Vec<InstrumentAny>) {
         let mut map = AHashMap::new();
 
@@ -1426,7 +1426,7 @@ impl HyperliquidWebSocketClient {
 
     /// Caches a single instrument.
     ///
-    /// Any existing instrument with the same raw_symbol will be replaced.
+    /// Any existing instrument with the same `raw_symbol` will be replaced.
     pub fn cache_instrument(&self, instrument: InstrumentAny) {
         self.merge_instruments(&[instrument]);
     }
@@ -1467,10 +1467,10 @@ impl HyperliquidWebSocketClient {
         }
     }
 
-    /// Caches a venue CLOID to client_order_id mapping for order/fill resolution.
+    /// Caches a venue CLOID to `client_order_id` mapping for order/fill resolution.
     ///
     /// This mapping allows WebSocket order status and fill reports to be resolved back to
-    /// the original client_order_id.
+    /// the original `client_order_id`.
     ///
     /// This writes directly to a shared cache that the handler reads from, avoiding any
     /// race conditions between caching and WebSocket message processing.
@@ -1508,7 +1508,7 @@ impl HyperliquidWebSocketClient {
         self.cloid_cache.lock().len()
     }
 
-    /// Looks up a client_order_id by its venue CLOID.
+    /// Looks up a `client_order_id` by its venue CLOID.
     ///
     /// Returns `Some(ClientOrderId)` if the mapping exists, `None` otherwise.
     #[must_use]
@@ -1527,7 +1527,7 @@ impl HyperliquidWebSocketClient {
             .cloned()
     }
 
-    /// Gets an instrument from the cache by raw_symbol (coin).
+    /// Gets an instrument from the cache by `raw_symbol` (coin).
     pub fn get_instrument_by_symbol(&self, symbol: &Ustr) -> Option<InstrumentAny> {
         self.instruments.get_cloned(symbol)
     }

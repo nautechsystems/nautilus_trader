@@ -1465,9 +1465,9 @@ impl DeribitWebSocketClient {
         self.send_unsubscribe(vec![channel]).await
     }
 
-    /// Subscribes to bar updates for an instrument using a BarType specification.
+    /// Subscribes to bar updates for an instrument using a `BarType` specification.
     ///
-    /// Converts the BarType to the nearest supported Deribit resolution and subscribes
+    /// Converts the `BarType` to the nearest supported Deribit resolution and subscribes
     /// to the chart channel.
     ///
     /// # Errors
@@ -1479,7 +1479,7 @@ impl DeribitWebSocketClient {
             .await
     }
 
-    /// Unsubscribes from bar updates for an instrument using a BarType specification.
+    /// Unsubscribes from bar updates for an instrument using a `BarType` specification.
     ///
     /// # Errors
     ///

@@ -26,10 +26,10 @@
 //! - **Limit**: Standard limit orders with GTC/IOC/ALO time-in-force.
 //!
 //! ### Conditional/Trigger Orders
-//! - **StopMarket**: Protective stop that triggers at specified price and executes at market.
-//! - **StopLimit**: Protective stop that triggers at specified price and executes at limit.
-//! - **MarketIfTouched**: Profit-taking/entry order that triggers and executes at market.
-//! - **LimitIfTouched**: Profit-taking/entry order that triggers and executes at limit.
+//! - **`StopMarket`**: Protective stop that triggers at specified price and executes at market.
+//! - **`StopLimit`**: Protective stop that triggers at specified price and executes at limit.
+//! - **`MarketIfTouched`**: Profit-taking/entry order that triggers and executes at market.
+//! - **`LimitIfTouched`**: Profit-taking/entry order that triggers and executes at limit.
 //!
 //! ## Order Semantics
 //!
@@ -937,7 +937,7 @@ pub fn parse_trigger_order_type_label(label: &str) -> Option<(HyperliquidTpSl, b
 ///
 /// # Returns
 ///
-/// A tuple of (OrderStatus, optional trigger status string).
+/// A tuple of (`OrderStatus`, optional trigger status string).
 pub fn parse_order_status_with_trigger(
     status: HyperliquidOrderStatus,
     trigger_activated: Option<bool>,

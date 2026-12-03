@@ -145,7 +145,7 @@ impl SignedTx {
     }
 }
 
-/// JSON renderer for the L2 tx_info wire payload.
+/// JSON renderer for the L2 `tx_info` wire payload.
 ///
 /// Field order and base64-encoded `Sig` match upstream Go marshaling for `sendTx`.
 /// Unlike the official signer, explicit nil-valued attributes remain in JSON.

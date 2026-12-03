@@ -112,9 +112,9 @@ fn py_builder_fee_revoke() -> PyResult<bool> {
     .map_err(|_| to_pyruntime_err("Thread panicked"))?
 }
 
-/// Compute the deterministic CLOID from a client_order_id.
+/// Compute the deterministic CLOID from a `client_order_id`.
 ///
-/// The CLOID is derived from a keccak256 hash of the client_order_id,
+/// The CLOID is derived from a keccak256 hash of the `client_order_id`,
 /// truncated to 16 bytes, represented as a hex string with `0x` prefix.
 #[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.hyperliquid")]

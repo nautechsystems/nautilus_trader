@@ -649,13 +649,13 @@ pub fn parse_perpetual_to_funding_rate(
     )
 }
 
-/// Converts a Deribit chart resolution and instrument to a Nautilus BarType.
+/// Converts a Deribit chart resolution and instrument to a Nautilus `BarType`.
 ///
 /// Deribit resolutions: "1", "3", "5", "10", "15", "30", "60", "120", "180", "360", "720", "1D"
 ///
 /// # Errors
 ///
-/// Returns an error if the resolution string is invalid or BarType construction fails.
+/// Returns an error if the resolution string is invalid or `BarType` construction fails.
 pub fn resolution_to_bar_type(
     instrument_id: InstrumentId,
     resolution: &str,
@@ -1349,13 +1349,13 @@ pub fn determine_order_event_type(
 /// Order event type to be emitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrderEventType {
-    /// Emit OrderAccepted event.
+    /// Emit `OrderAccepted` event.
     Accepted,
-    /// Emit OrderCanceled event.
+    /// Emit `OrderCanceled` event.
     Canceled,
-    /// Emit OrderExpired event.
+    /// Emit `OrderExpired` event.
     Expired,
-    /// Emit OrderUpdated event.
+    /// Emit `OrderUpdated` event.
     Updated,
     /// No event to emit.
     None,

@@ -104,7 +104,7 @@ pub struct BlockchainDataClientCore {
     pub cache: BlockchainCache,
     /// Interface for interacting with ERC20 token contracts.
     tokens: Erc20Contract,
-    /// Interface for interacting with UniswapV3 pool contracts.
+    /// Interface for interacting with `UniswapV3` pool contracts.
     univ3_pool: UniswapV3PoolContract,
     /// Client for the HyperSync data indexing service.
     pub hypersync_client: HyperSyncClient,
@@ -1944,7 +1944,7 @@ impl BlockchainDataClientCore {
     /// Validates a pool profiler's state against on-chain data for accuracy verification.
     ///
     /// This method performs integrity checking by comparing the profiler's internal state
-    /// (positions, ticks, liquidity) with the actual on-chain smart contract state. For UniswapV3
+    /// (positions, ticks, liquidity) with the actual on-chain smart contract state. For `UniswapV3`
     /// pools, it fetches current on-chain data and verifies that the profiler's tracked state matches.
     /// Returns [`SnapshotValidation::OnChain`] when the profiler matches on-chain state,
     /// [`SnapshotValidation::Invalid`] when it does not, and [`SnapshotValidation::Replay`] when the
@@ -1959,7 +1959,7 @@ impl BlockchainDataClientCore {
     ///
     /// # Panics
     ///
-    /// Panics if the profiler does not have a last_processed_event when already_validated is true.
+    /// Panics if the profiler does not have a `last_processed_event` when `already_validated` is true.
     pub async fn check_snapshot_validity(
         &self,
         profiler: &PoolProfiler,

@@ -72,7 +72,7 @@ pub fn time_in_force_to_proto(tif: TimeInForce) -> ProtoTimeInForce {
     }
 }
 
-/// Converts Nautilus `TimeInForce` to dYdX proto `TimeInForce` with post_only flag support.
+/// Converts Nautilus `TimeInForce` to dYdX proto `TimeInForce` with `post_only` flag support.
 ///
 /// When `post_only` is true, returns `ProtoTimeInForce::PostOnly` regardless of the input TIF.
 /// Otherwise, delegates to `time_in_force_to_proto()`.

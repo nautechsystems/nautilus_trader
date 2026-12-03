@@ -364,13 +364,13 @@ impl InteractiveBrokersDataClient {
 
     /// Batch load multiple instrument IDs using the internal IB client.
     ///
-    /// This method calls the provider's batch_load with the data client's IB client.
+    /// This method calls the provider's `batch_load` with the data client's IB client.
     ///
     /// # Errors
     ///
     /// Returns an error if:
     /// - The client is not connected.
-    /// - The provider batch_load fails.
+    /// - The provider `batch_load` fails.
     pub async fn batch_load_instruments(
         &self,
         instrument_ids: Vec<InstrumentId>,
@@ -394,7 +394,7 @@ impl InteractiveBrokersDataClient {
 
     /// Fetch option chain for an underlying contract with expiry filtering.
     ///
-    /// This method calls the provider's fetch_option_chain_by_range with the data client's IB client.
+    /// This method calls the provider's `fetch_option_chain_by_range` with the data client's IB client.
     ///
     /// # Errors
     ///
@@ -451,7 +451,7 @@ impl InteractiveBrokersDataClient {
 
     /// Fetch futures chain for a given underlying symbol.
     ///
-    /// This method calls the provider's fetch_futures_chain with the data client's IB client.
+    /// This method calls the provider's `fetch_futures_chain` with the data client's IB client.
     ///
     /// # Errors
     ///
@@ -493,7 +493,7 @@ impl InteractiveBrokersDataClient {
 
     /// Fetch BAG (spread) contract details.
     ///
-    /// This method calls the provider's fetch_bag_contract with the data client's IB client.
+    /// This method calls the provider's `fetch_bag_contract` with the data client's IB client.
     ///
     /// # Errors
     ///

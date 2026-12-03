@@ -1080,7 +1080,7 @@ pub enum BybitEndpointType {
     pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.bybit")
 )]
 pub enum BybitOpenOnly {
-    /// Query open status orders only (New, PartiallyFilled).
+    /// Query open status orders only (New, `PartiallyFilled`).
     #[default]
     OpenOnly = 0,
     /// Query up to 500 recent closed orders (cancelled, rejected, filled).

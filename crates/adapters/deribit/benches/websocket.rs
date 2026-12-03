@@ -69,7 +69,7 @@ fn bench_parse_raw_message(c: &mut Criterion) {
     group.finish();
 }
 
-/// Benchmarks raw serde_json::Value parsing for comparison with struct parsing.
+/// Benchmarks raw `serde_json::Value` parsing for comparison with struct parsing.
 fn bench_json_value_parsing(c: &mut Criterion) {
     let mut group = c.benchmark_group("Deribit JSON Value Parsing");
 
@@ -95,7 +95,7 @@ fn bench_json_value_parsing(c: &mut Criterion) {
     group.finish();
 }
 
-/// Benchmarks the JSON-RPC method field detection (key discriminator in parse_raw_message).
+/// Benchmarks the JSON-RPC method field detection (key discriminator in `parse_raw_message`).
 fn bench_jsonrpc_method_detection(c: &mut Criterion) {
     let mut group = c.benchmark_group("Deribit JSON-RPC Method Detection");
 
@@ -253,7 +253,7 @@ fn bench_tungstenite_message_access(c: &mut Criterion) {
     group.finish();
 }
 
-/// Direct comparison of parse_raw_message vs raw Value parsing.
+/// Direct comparison of `parse_raw_message` vs raw Value parsing.
 fn bench_parsing_comparison(c: &mut Criterion) {
     let mut group = c.benchmark_group("Deribit Parsing Comparison");
 

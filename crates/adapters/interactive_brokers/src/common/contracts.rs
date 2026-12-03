@@ -167,7 +167,7 @@ fn security_type_to_code(security_type: &SecurityType) -> String {
 
 /// Parse IB contract from JSON dictionary.
 ///
-/// This function parses a JSON object (dictionary) representing an IBContract
+/// This function parses a JSON object (dictionary) representing an `IBContract`
 /// and converts it to a rust-ibapi Contract struct.
 ///
 /// # Errors

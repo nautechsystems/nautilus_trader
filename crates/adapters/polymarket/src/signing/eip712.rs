@@ -143,7 +143,7 @@ pub fn approval_plan() -> impl Iterator<Item = PolymarketApproval> {
 /// Returns the V2 trading approvals for an explicit pUSD limit in six-decimal base units.
 ///
 /// The asset holder submits these calls. The collateral limit must cover BUY spend plus fees.
-/// This plan grants neither Router nor AutoRedeemer permission.
+/// This plan grants neither Router nor `AutoRedeemer` permission.
 #[must_use]
 pub fn approval_plan_v2(collateral_allowance: U256) -> [PolymarketApproval; 2] {
     [
@@ -579,7 +579,7 @@ fn typed_data_hash(domain_separator: B256, struct_hash: B256) -> B256 {
     keccak256(bytes)
 }
 
-/// Signs a ClobAuth EIP-712 message for L1 API authentication.
+/// Signs a `ClobAuth` EIP-712 message for L1 API authentication.
 ///
 /// Used to create or derive API credentials via the CLOB `/auth/api-key`
 /// and `/auth/derive-api-key` endpoints.

@@ -64,10 +64,10 @@ pub(crate) fn generate_ib_trade_id(ts_event: UnixNanos, price: f64, size: f64) -
     TradeId::new(format!("{ts_secs}-{price}-{size}"))
 }
 
-/// Parse IB tick price and size data into a QuoteTick.
+/// Parse IB tick price and size data into a `QuoteTick`.
 ///
 /// This builds a quote from individual tick updates. You typically need to accumulate
-/// bid/ask prices and sizes from multiple tick updates before creating a QuoteTick.
+/// bid/ask prices and sizes from multiple tick updates before creating a `QuoteTick`.
 ///
 /// # Errors
 ///
@@ -104,7 +104,7 @@ pub fn parse_quote_tick(
     ))
 }
 
-/// Parse IB trade tick data into a TradeTick.
+/// Parse IB trade tick data into a `TradeTick`.
 ///
 /// # Errors
 ///
@@ -246,7 +246,7 @@ pub fn parse_realtime_bar(
     ))
 }
 
-/// Parse IB market depth operation to BookAction.
+/// Parse IB market depth operation to `BookAction`.
 #[must_use]
 pub fn parse_market_depth_operation(operation: i32) -> Option<BookAction> {
     match operation {

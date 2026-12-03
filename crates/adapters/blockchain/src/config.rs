@@ -427,7 +427,7 @@ pub struct BlockchainExecutionClientConfig {
     /// Stable identifier bound to this execution database's sealed payloads.
     #[serde(default)]
     pub payload_deployment_id: Option<String>,
-    /// Allowed SwapRouter addresses for approval and swap transactions.
+    /// Allowed `SwapRouter` addresses for approval and swap transactions.
     pub router_addresses: Vec<String>,
     /// Wrapped native token address for wrap operations.
     pub weth_address: String,

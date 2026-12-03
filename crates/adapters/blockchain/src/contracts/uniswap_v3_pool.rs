@@ -95,7 +95,7 @@ pub enum FeeProtocolEncoding {
     PancakeSwapV3BasisPoints,
 }
 
-/// Represents errors that can occur when interacting with UniswapV3Pool contract.
+/// Represents errors that can occur when interacting with `UniswapV3Pool` contract.
 #[derive(Debug, Error)]
 pub enum UniswapV3PoolError {
     #[error("RPC error: {0}")]
@@ -117,7 +117,7 @@ pub enum UniswapV3PoolError {
     TickNotInitialized { tick: i32, pool: Address },
 }
 
-/// Interface for interacting with UniswapV3Pool contracts on a blockchain.
+/// Interface for interacting with `UniswapV3Pool` contracts on a blockchain.
 ///
 /// This struct provides methods to query pool state including slot0, liquidity,
 /// fee growth, tick data, and position data. Supports both single calls and
@@ -129,7 +129,7 @@ pub struct UniswapV3PoolContract {
 }
 
 impl UniswapV3PoolContract {
-    /// Creates a new UniswapV3Pool contract interface with the specified RPC client.
+    /// Creates a new `UniswapV3Pool` contract interface with the specified RPC client.
     #[must_use]
     pub fn new(client: Arc<BlockchainHttpRpcClient>, multicall_calls_per_rpc_request: u32) -> Self {
         Self {

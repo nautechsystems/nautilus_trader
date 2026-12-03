@@ -677,7 +677,7 @@ fn apply_execution_trigger(
 
 /// Parses a Kraken WebSocket trade execution into a [`FillReport`].
 ///
-/// This should only be called when exec_type is "trade".
+/// This should only be called when `exec_type` is "trade".
 ///
 /// # Errors
 ///

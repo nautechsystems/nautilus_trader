@@ -174,7 +174,7 @@ mod tests {
 
     /// Real HyperSync log from Arbitrum Burn event at block 0x175a6484 (391799940)
     /// Pool: 0xd13040d4fe917ee704158cfcb3338dcd2838b245
-    /// owner: 0xc36442b4a4522e871399cd717abdd847ab11fe88 (NonfungiblePositionManager)
+    /// owner: 0xc36442b4a4522e871399cd717abdd847ab11fe88 (`NonfungiblePositionManager`)
     /// tickLower: -139767 (0xfffdde09)
     /// tickUpper: -139764 (0xfffdde0c)
     #[fixture]

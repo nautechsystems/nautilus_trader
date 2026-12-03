@@ -287,10 +287,10 @@ pub(crate) fn should_warn_on_instrument_parse_error(
 /// # Errors
 ///
 /// Returns an error if:
-/// - Required filter values are missing (PRICE_FILTER, LOT_SIZE).
+/// - Required filter values are missing (`PRICE_FILTER`, `LOT_SIZE`).
 /// - Price or quantity values cannot be parsed.
 /// - The contract type is not a supported perpetual or delivery contract.
-/// - A TRADIFI_PERPETUAL underlying type is missing or unsupported.
+/// - A `TRADIFI_PERPETUAL` underlying type is missing or unsupported.
 pub fn parse_usdm_instrument(
     symbol: &BinanceFuturesUsdSymbol,
     ts_event: UnixNanos,
@@ -469,7 +469,7 @@ pub(crate) fn parse_usdm_instrument_with_fees(
 /// # Errors
 ///
 /// Returns an error if:
-/// - Required filter values are missing (PRICE_FILTER, LOT_SIZE).
+/// - Required filter values are missing (`PRICE_FILTER`, `LOT_SIZE`).
 /// - Price or quantity values cannot be parsed.
 /// - The contract type is not a supported perpetual or quarterly delivery contract.
 /// - The contract is not in TRADING status.
@@ -669,10 +669,10 @@ pub(crate) fn account_balance_from_free_locked(
 ///
 /// # Examples
 ///
-/// - ETHUSDC tick_size: mantissa=1_000_000, exp=-8 → 0.01 → precision=2
-/// - DOGEUSDT tick_size: mantissa=1_000, exp=-8 → 0.00001 → precision=5
-/// - SHIBUSDT tick_size: mantissa=1, exp=-8 → 0.00000001 → precision=8
-/// - BTCTRY tick_size: mantissa=100_000_000, exp=-8 → 1.0 → precision=0
+/// - ETHUSDC `tick_size`: `mantissa=1_000_000`, exp=-8 → 0.01 → precision=2
+/// - DOGEUSDT `tick_size`: `mantissa=1_000`, exp=-8 → 0.00001 → precision=5
+/// - SHIBUSDT `tick_size`: `mantissa=1`, exp=-8 → 0.00000001 → precision=8
+/// - BTCTRY `tick_size`: `mantissa=100_000_000`, exp=-8 → 1.0 → precision=0
 fn sbe_mantissa_precision(mantissa: i64, exponent: i8) -> u8 {
     if mantissa == 0 {
         return 0;
@@ -687,7 +687,7 @@ fn sbe_mantissa_precision(mantissa: i64, exponent: i8) -> u8 {
     (-exponent - trailing_zeros).max(0) as u8
 }
 
-/// Parses an SBE price filter into tick_size, max_price, min_price.
+/// Parses an SBE price filter into `tick_size`, `max_price`, `min_price`.
 fn parse_sbe_price_filter(
     filter: &BinancePriceFilterSbe,
 ) -> anyhow::Result<(Price, Option<Price>, Option<Price>)> {
@@ -719,7 +719,7 @@ fn parse_sbe_price_filter(
     Ok((tick_size, max_price, min_price))
 }
 
-/// Parses an SBE lot size filter into step_size, max_qty, min_qty.
+/// Parses an SBE lot size filter into `step_size`, `max_qty`, `min_qty`.
 fn parse_sbe_lot_size_filter(
     filter: &BinanceLotSizeFilterSbe,
 ) -> anyhow::Result<(Quantity, Option<Quantity>, Option<Quantity>)> {
@@ -754,12 +754,12 @@ fn parse_sbe_lot_size_filter(
     Ok((step_size, max_qty, min_qty))
 }
 
-/// Parses a Binance Spot SBE symbol into a Nautilus CurrencyPair instrument.
+/// Parses a Binance Spot SBE symbol into a Nautilus `CurrencyPair` instrument.
 ///
 /// # Errors
 ///
 /// Returns an error if:
-/// - Required filter values are missing (PRICE_FILTER, LOT_SIZE).
+/// - Required filter values are missing (`PRICE_FILTER`, `LOT_SIZE`).
 /// - Price or quantity values cannot be parsed.
 /// - The symbol is not actively trading.
 pub fn parse_spot_instrument_sbe(
@@ -1035,7 +1035,7 @@ fn optional_decimal_quantity(
     Ok(Some(Quantity::from_decimal_dp(decimal, precision)?))
 }
 
-/// Parses Binance SBE trades into Nautilus TradeTick objects.
+/// Parses Binance SBE trades into Nautilus `TradeTick` objects.
 ///
 /// Uses mantissa/exponent encoding from SBE to construct proper Price and Quantity.
 ///

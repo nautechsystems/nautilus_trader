@@ -1332,6 +1332,8 @@ mod tests {
 
     /// Reference computations for `adjust_market_buy_amount` follow the SDK
     /// formula:
+    ///
+    /// ```text
     ///   platform_fee_rate = fee_rate * (p * (1 - p))^exp
     ///   platform_fee     = (amount / p) * platform_fee_rate
     ///   total_cost       = amount + platform_fee + amount * builder_taker_fee_rate
@@ -1340,6 +1342,7 @@ mod tests {
     ///   else:
     ///     adjusted = amount
     ///   adjusted = trunc_with_scale(adjusted, USDC_DECIMALS)
+    /// ```
     #[rstest]
     fn test_adjust_market_buy_amount_balance_covers_returns_unchanged() {
         // amount=10, balance=20, price=0.5, fee_rate=0.04, exp=1, builder=0

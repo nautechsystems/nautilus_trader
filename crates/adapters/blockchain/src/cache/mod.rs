@@ -887,9 +887,9 @@ impl BlockchainCache {
     /// Adds a pool snapshot to the cache database.
     ///
     /// This method saves the complete snapshot including:
-    /// - Pool state and analytics (pool_snapshot table)
-    /// - All positions at this snapshot (pool_position table)
-    /// - All ticks at this snapshot (pool_tick table)
+    /// - Pool state and analytics (`pool_snapshot` table)
+    /// - All positions at this snapshot (`pool_position` table)
+    /// - All ticks at this snapshot (`pool_tick` table)
     ///
     /// # Errors
     ///

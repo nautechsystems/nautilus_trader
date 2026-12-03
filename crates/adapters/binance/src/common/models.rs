@@ -233,7 +233,7 @@ pub struct MaxNumAlgoOrdersFilter {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BinanceRateLimit {
-    /// Type of rate limit (REQUEST_WEIGHT, ORDERS, RAW_REQUESTS).
+    /// Type of rate limit (`REQUEST_WEIGHT`, ORDERS, `RAW_REQUESTS`).
     pub rate_limit_type: BinanceRateLimitType,
     /// Time interval (SECOND, MINUTE, DAY).
     pub interval: BinanceRateLimitInterval,

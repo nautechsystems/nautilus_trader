@@ -1176,7 +1176,7 @@ impl BetfairRaceStreamClient {
     /// Connects to the Betfair race stream and subscribes.
     ///
     /// The `race_fatal_tx` channel receives a signal when the server returns a
-    /// fatal status error (e.g. NOT_AUTHORIZED, no TPD entitlement). The caller
+    /// fatal status error (e.g. `NOT_AUTHORIZED`, no TPD entitlement). The caller
     /// should monitor this channel and close the client when it fires.
     ///
     /// # Errors

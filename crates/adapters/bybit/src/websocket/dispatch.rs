@@ -93,7 +93,7 @@ pub struct OrderIdentity {
     pub venue_position_id: Option<PositionId>,
 }
 
-/// Tracks which type of WS request is pending for a given req_id.
+/// Tracks which type of WS request is pending for a given `req_id`.
 #[derive(Clone, Copy, Debug)]
 pub enum PendingOperation {
     Place,
@@ -398,7 +398,7 @@ impl WsDispatchState {
 /// Dispatches a WebSocket message with cross-stream deduplication.
 ///
 /// For orders with a tracked identity (submitted through this client), produces
-/// proper order events (OrderAccepted, OrderCanceled, OrderFilled, etc.).
+/// proper order events (`OrderAccepted`, `OrderCanceled`, `OrderFilled`, etc.).
 /// For untracked orders (external or pre-existing), falls back to execution
 /// reports for downstream reconciliation.
 pub fn dispatch_ws_message(
@@ -579,8 +579,8 @@ fn parse_execution_fee_rate(fee_rate: &BybitFeeRate) -> anyhow::Result<MakerTake
 
 /// Dispatches a single order status update.
 ///
-/// Tracked orders produce lifecycle events (OrderAccepted, OrderTriggered,
-/// OrderCanceled, OrderRejected). Untracked orders fall back to
+/// Tracked orders produce lifecycle events (`OrderAccepted`, `OrderTriggered`,
+/// `OrderCanceled`, `OrderRejected`). Untracked orders fall back to
 /// `OrderStatusReport` for reconciliation.
 fn dispatch_order_update(
     order: &BybitWsAccountOrder,

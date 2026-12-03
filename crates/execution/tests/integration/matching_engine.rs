@@ -10294,7 +10294,7 @@ fn test_rejected_modify_does_not_change_book_priority(
 }
 
 /// Regression test for netting mode position ID.
-/// In netting mode, fills should not have a venue_position_id.
+/// In netting mode, fills should not have a `venue_position_id`.
 #[rstest]
 fn test_netting_mode_fills_have_no_position_id(
     instrument_eth_usdt: InstrumentAny,
@@ -10354,7 +10354,7 @@ fn test_netting_mode_fills_have_no_position_id(
 // implemented (marked TBD in engine.rs). The trade consumption tracking code in
 // determine_limit_price_and_volume is ready but can't be exercised until handlers are wired up.
 
-/// Tests MarketIfTouched orders fill at trigger price during simulated bar processing.
+/// Tests `MarketIfTouched` orders fill at trigger price during simulated bar processing.
 ///
 /// Manually triggers the stop order because the handler mechanism is TBD. Liquidity consumption
 /// must not discard fills at trigger prices where no book liquidity exists (gap scenario).

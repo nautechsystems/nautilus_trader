@@ -95,7 +95,7 @@ impl PyDydxGrpcClient {
         })
     }
 
-    /// Query account information (account_number, sequence).
+    /// Query account information (`account_number`, sequence).
     ///
     /// # Errors
     ///

@@ -79,7 +79,7 @@ pub struct PendingRemoval {
 /// Snapshot of the mutable fields seen on a tracked `OpenOrdersDelta`.
 ///
 /// Used by the futures delta path to discriminate partial fills (filled
-/// increased), modify acknowledgements (qty / price / trigger_price changed),
+/// increased), modify acknowledgements (qty / price / `trigger_price` changed),
 /// and no-op deltas (nothing changed) when a follow-up delta arrives.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeltaSnapshot {
@@ -190,7 +190,7 @@ pub struct WsDispatchState {
     /// Eviction policy matches `order_symbol_cache`: cleared on terminal
     /// exec types and bounded by `DEDUP_CAPACITY` as a safety net.
     pub order_client_id_cache: DashMap<String, ClientOrderId>,
-    /// Last snapshot of qty / filled / price / trigger_price seen on a
+    /// Last snapshot of qty / filled / price / `trigger_price` seen on a
     /// tracked `OpenOrdersDelta`.
     ///
     /// The futures delta path uses this map to discriminate partial-fill

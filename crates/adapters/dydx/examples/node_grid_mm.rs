@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Example demonstrating the GridMarketMaker strategy on dYdX v4.
+//! Example demonstrating the `GridMarketMaker` strategy on dYdX v4.
 //!
 //! Edit the constants below to change the network, target instrument, and grid
 //! market-making parameters.

@@ -130,7 +130,7 @@ impl BinanceFuturesWebSocketClient {
     /// # Errors
     ///
     /// Returns an error if:
-    /// - `product_type` is not a futures type (UsdM or CoinM).
+    /// - `product_type` is not a futures type (`UsdM` or `CoinM`).
     /// - Credential creation fails.
     pub fn new(
         product_type: BinanceProductType,
@@ -197,7 +197,7 @@ impl BinanceFuturesWebSocketClient {
         self
     }
 
-    /// Returns the product type (UsdM or CoinM).
+    /// Returns the product type (`UsdM` or `CoinM`).
     #[must_use]
     pub const fn product_type(&self) -> BinanceProductType {
         self.product_type

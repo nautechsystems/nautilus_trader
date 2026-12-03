@@ -677,7 +677,7 @@ impl DeribitRawHttpClient {
             .await
     }
 
-    /// Gets TradingView chart data (OHLCV) for an instrument.
+    /// Gets OHLCV chart data for an instrument.
     ///
     /// # Errors
     ///
@@ -2371,7 +2371,7 @@ impl DeribitHttpClient {
     ///
     /// # Strategy
     /// - Uses `currency=any` to fetch all positions in one call
-    /// - Filters by instrument_id if provided
+    /// - Filters by `instrument_id` if provided
     ///
     /// # Errors
     ///

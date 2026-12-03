@@ -125,7 +125,7 @@ pub struct DydxWsChannelBatchDataMsg {
 
 /// Two-level WebSocket message envelope matching dYdX protocol.
 ///
-/// First level: Routes by channel field (v4_subaccounts, v4_orderbook, etc.)
+/// First level: Routes by channel field (`v4_subaccounts`, `v4_orderbook`, etc.)
 /// Second level: Each channel variant contains type-tagged messages
 ///
 /// # References
@@ -366,7 +366,7 @@ pub struct DydxWsBlockHeightChannelData {
     pub contents: DydxBlockHeightChannelContents,
 }
 
-/// Oracle price data for a market (simple format from channel_data).
+/// Oracle price data for a market (simple format from `channel_data`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DydxOraclePriceMarket {
@@ -374,7 +374,7 @@ pub struct DydxOraclePriceMarket {
     pub oracle_price: String,
 }
 
-/// Trading data for a market from v4_markets channel.
+/// Trading data for a market from `v4_markets` channel.
 ///
 /// This matches the `TradingPerpetualMarket` type from dYdX WebSocket docs.
 /// All fields are optional since WebSocket may send partial updates.
@@ -443,17 +443,17 @@ pub struct DydxMarketTradingUpdate {
     pub oracle_price: Option<String>,
 }
 
-/// Contents of v4_markets messages (both subscription snapshots and channel_data updates).
+/// Contents of `v4_markets` messages (both subscription snapshots and `channel_data` updates).
 ///
 /// Initial subscription responses use `markets` with full market objects.
 /// Subsequent `channel_data` updates use `oraclePrices` and `trading` with partial deltas.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DydxMarketsContents {
-    /// Oracle prices by market symbol (channel_data updates).
+    /// Oracle prices by market symbol (`channel_data` updates).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oracle_prices: Option<HashMap<String, DydxOraclePriceMarket>>,
-    /// Trading data by market symbol (channel_data updates).
+    /// Trading data by market symbol (`channel_data` updates).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trading: Option<HashMap<String, DydxMarketTradingUpdate>>,
     /// Full market data by market symbol (initial subscription snapshot).
@@ -461,7 +461,7 @@ pub struct DydxMarketsContents {
     pub markets: Option<HashMap<String, DydxMarketTradingUpdate>>,
 }
 
-/// Trade message from v4_trades channel.
+/// Trade message from `v4_trades` channel.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DydxTrade {
@@ -483,14 +483,14 @@ pub struct DydxTrade {
     pub created_at_height: Option<String>,
 }
 
-/// Contents of v4_trades channel_data message.
+/// Contents of `v4_trades` `channel_data` message.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxTradeContents {
     /// Array of trades.
     pub trades: Vec<DydxTrade>,
 }
 
-/// Candle/bar data from v4_candles channel.
+/// Candle/bar data from `v4_candles` channel.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DydxCandle {
@@ -528,7 +528,7 @@ pub struct DydxCandle {
 /// Order book price level (price, size tuple).
 pub type PriceLevel = (String, String);
 
-/// Contents of v4_orderbook channel_data/channel_batch_data messages.
+/// Contents of `v4_orderbook` `channel_data/channel_batch_data` messages.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxOrderbookContents {
     /// Bid price levels.
@@ -548,7 +548,7 @@ pub struct DydxPriceLevel {
     pub size: String,
 }
 
-/// Contents of v4_orderbook subscribed (snapshot) message.
+/// Contents of `v4_orderbook` subscribed (snapshot) message.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxOrderbookSnapshotContents {
     /// Bid price levels.

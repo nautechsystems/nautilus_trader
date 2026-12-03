@@ -13,11 +13,11 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Shared IB API client connection per (host, port, client_id).
+//! Shared IB API client connection per (host, port, `client_id`).
 //!
 //! Data, execution, and historical clients use a single TCP connection per logical
 //! connection to avoid client ID conflicts and redundant connections (parity with
-//! Python's get_cached_ib_client).
+//! Python's `get_cached_ib_client`).
 
 use std::{
     collections::HashMap,
@@ -32,7 +32,7 @@ use anyhow::Context;
 use ibapi::{Error, client::Client};
 use parking_lot::Mutex;
 
-/// Key for the connection registry: (host, port, client_id).
+/// Key for the connection registry: (host, port, `client_id`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ConnectionKey(String, u16, i32);
 
@@ -257,7 +257,7 @@ impl<T> Drop for ConnectGuard<'_, T> {
     }
 }
 
-/// Global registry: one shared client per (host, port, client_id) with ref count.
+/// Global registry: one shared client per (host, port, `client_id`) with ref count.
 static REGISTRY: LazyLock<Arc<SharedRegistry<Client>>> =
     LazyLock::new(|| Arc::new(SharedRegistry::default()));
 
@@ -306,7 +306,7 @@ impl Drop for SharedClientHandle {
     }
 }
 
-/// Returns a handle to the shared IB client for the given (host, port, client_id).
+/// Returns a handle to the shared IB client for the given (host, port, `client_id`).
 /// If a connection already exists, its ref count is incremented and the same client
 /// is returned. Otherwise a new connection is established and registered.
 ///

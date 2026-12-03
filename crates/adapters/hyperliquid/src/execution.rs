@@ -7663,7 +7663,7 @@ mod tests {
 
     /// GH-4270: when a status-only `FILLED` marker arrives before the
     /// replacement fill and the `ACCEPTED(new_voi)` is dropped, the fill itself
-    /// promotes the binding (OrderUpdated then OrderFilled) and, being terminal
+    /// promotes the binding (`OrderUpdated` then `OrderFilled`) and, being terminal
     /// and no longer buffered, completes the deferred cloid eviction.
     #[rstest]
     fn test_handle_execution_report_fill_under_filled_marker_promotes_and_evicts_cloid() {

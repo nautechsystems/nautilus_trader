@@ -562,7 +562,7 @@ pub(crate) fn fills_for_order<'a>(
 
 /// In-flight sendTx awaiting a venue response.
 ///
-/// Every signed sendTx (create, cancel, modify, update_leverage) enqueues an
+/// Every signed sendTx (create, cancel, modify, `update_leverage`) enqueues an
 /// entry keyed by the signed `tx_hash`, which the venue echoes in its ACK.
 /// Responses that carry the hash remove their matching entry directly;
 /// responses without one fall back to FIFO-head attribution, so the queue
@@ -586,7 +586,7 @@ pub(crate) struct PendingSendTx {
 #[derive(Clone, Debug)]
 pub(crate) enum PendingSendTxKind {
     /// Create-order submit. On rejection: emit `OrderRejected`, evict the
-    /// cloid_map slot, and forget the order identity.
+    /// `cloid_map` slot, and forget the order identity.
     Create {
         order: Box<OrderAny>,
         client_order_index: i64,
@@ -2261,7 +2261,7 @@ impl WsDispatchState {
             .insert(trade_id, TradeDedupSource::Reconciliation)
     }
 
-    /// Record a market_index as having reported account activity.
+    /// Record a `market_index` as having reported account activity.
     pub(crate) fn note_active_market(&self, market_index: i64) {
         self.active_markets.insert(market_index);
     }
@@ -3502,7 +3502,7 @@ pub(crate) fn nautilus_to_lighter_order_type(
 ///   Lighter uses `TimeInForce` as the post-trigger execution instruction,
 ///   while `OrderExpiry` controls how long the trigger can rest.
 /// - `Day`: the next UTC midnight, subject to the native minimum lifetime.
-/// - `Gtd` with an explicit expire_time: the millisecond timestamp, provided
+/// - `Gtd` with an explicit `expire_time`: the millisecond timestamp, provided
 ///   it is within the venue's 5-minute to 30-day lifetime range. When
 ///   `use_gtd` is false, the strategy expiry must fit within the venue's
 ///   default 28-day fallback window; the strategy's local GTD manager

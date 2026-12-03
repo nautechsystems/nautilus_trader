@@ -17,7 +17,7 @@
 //!
 //! Focus areas:
 //! 1. Isolate bus overhead with noop handlers
-//! 2. Compare TopicRouter<T> vs Any-based routing
+//! 2. Compare `TopicRouter`<T> vs Any-based routing
 //! 3. Test with realistic topic patterns (exact + wildcards)
 //! 4. Large message counts for stable timings
 //! 5. External egress serialization and typed ingress processing

@@ -109,7 +109,7 @@ pub(super) const NEW_MARKET_EMPTY_RECHECK_DELAY: Duration = Duration::from_milli
 
 /// Polymarket data client for live market data streaming.
 ///
-/// Integrates with the Nautilus DataEngine to provide:
+/// Integrates with the Nautilus `DataEngine` to provide:
 /// - Real-time order book snapshots and deltas via WebSocket
 /// - Quote ticks synthesized from book data
 /// - Trade ticks from last trade price messages

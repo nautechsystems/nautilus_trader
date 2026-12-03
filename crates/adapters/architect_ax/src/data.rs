@@ -100,7 +100,7 @@ use crate::{
 
 /// AX Exchange data client for live market data streaming and historical data requests.
 ///
-/// This client integrates with the Nautilus DataEngine to provide:
+/// This client integrates with the Nautilus `DataEngine` to provide:
 /// - Real-time market data via WebSocket subscriptions
 /// - Historical data via REST API requests
 /// - Automatic instrument discovery and caching
@@ -210,7 +210,7 @@ impl AxDataClient {
         &self.instruments
     }
 
-    /// Spawns a message handler task to forward WebSocket data to the DataEngine.
+    /// Spawns a message handler task to forward WebSocket data to the `DataEngine`.
     fn spawn_message_handler(&mut self) -> anyhow::Result<()> {
         let stream = self.ws_client.stream();
         let data_sender = self.data_sender.clone();

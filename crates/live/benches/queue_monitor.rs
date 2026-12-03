@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! LiveNode queue monitor benchmarks.
+//! `LiveNode` queue monitor benchmarks.
 //!
 //! The steady cases measure one five-channel maintenance-tick evaluation without crossings. The
 //! trigger case measures the worst-case evaluation that emits both transitions for every channel.

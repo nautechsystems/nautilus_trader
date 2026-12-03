@@ -81,7 +81,7 @@ pub enum DydxHttpError {
     /// Request was canceled, typically due to shutdown or disconnect.
     #[error("Request canceled: {0}")]
     Canceled(String),
-    /// Wrapping the underlying HttpClientError from the network crate.
+    /// Wrapping the underlying `HttpClientError` from the network crate.
     #[error("Network error: {0}")]
     HttpClientError(String),
     /// Any unknown HTTP status or unexpected response from dYdX.

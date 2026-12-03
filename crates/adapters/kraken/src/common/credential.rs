@@ -193,10 +193,10 @@ impl KrakenCredential {
         Ok((STANDARD.encode(signature.as_ref()), post_data))
     }
 
-    /// Sign a JSON request for Kraken Spot API (used for CancelOrderBatch, AddOrderBatch).
+    /// Sign a JSON request for Kraken Spot API (used for `CancelOrderBatch`, `AddOrderBatch`).
     ///
     /// These endpoints use JSON body instead of form-encoded.
-    /// Signature: HMAC-SHA512(path + SHA256(nonce + json_body))
+    /// Signature: HMAC-SHA512(path + SHA256(nonce + `json_body`))
     pub fn sign_spot_json(
         &self,
         path: &str,

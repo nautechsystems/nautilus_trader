@@ -506,7 +506,7 @@ impl LighterTx for ApproveIntegratorTxInfo {
 /// Body fields mirror the `SignCancelAllOrders(int cTimeInForce, long long
 /// int cTime, ...)` FFI signature in the upstream cgo header. `time_in_force`
 /// is one of [`crate::common::enums::LighterCancelAllTimeInForce`] (Immediate,
-/// Scheduled, AbortScheduled); `scheduled_time_ms` is the wall-clock instant
+/// Scheduled, `AbortScheduled`); `scheduled_time_ms` is the wall-clock instant
 /// the sequencer should fire the cancel at, in milliseconds (ignored for
 /// `Immediate`).
 ///

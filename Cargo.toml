@@ -669,6 +669,7 @@ ignored_unit_patterns = "warn"
 if_not_else = "warn"
 unreadable_literal = "warn"
 large_digit_groups = "warn"
+doc_markdown = "warn"
 
 # Security and robustness
 disallowed_methods = "warn"

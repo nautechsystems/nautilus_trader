@@ -547,7 +547,7 @@ pub fn parse_ticker_linear_funding(
 ///
 /// # Errors
 ///
-/// Returns an error if the mark_price field is missing or cannot be parsed.
+/// Returns an error if the `mark_price` field is missing or cannot be parsed.
 pub fn parse_ticker_linear_mark_price(
     data: &BybitWsTickerLinear,
     instrument: &InstrumentAny,
@@ -574,7 +574,7 @@ pub fn parse_ticker_linear_mark_price(
 ///
 /// # Errors
 ///
-/// Returns an error if the index_price field is missing or cannot be parsed.
+/// Returns an error if the `index_price` field is missing or cannot be parsed.
 pub fn parse_ticker_linear_index_price(
     data: &BybitWsTickerLinear,
     instrument: &InstrumentAny,
@@ -601,7 +601,7 @@ pub fn parse_ticker_linear_index_price(
 ///
 /// # Errors
 ///
-/// Returns an error if the mark_price field cannot be parsed.
+/// Returns an error if the `mark_price` field cannot be parsed.
 pub fn parse_ticker_option_mark_price(
     msg: &BybitWsTickerOptionMsg,
     instrument: &InstrumentAny,
@@ -627,7 +627,7 @@ pub fn parse_ticker_option_mark_price(
 ///
 /// # Errors
 ///
-/// Returns an error if the index_price field cannot be parsed.
+/// Returns an error if the `index_price` field cannot be parsed.
 pub fn parse_ticker_option_index_price(
     msg: &BybitWsTickerOptionMsg,
     instrument: &InstrumentAny,

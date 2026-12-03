@@ -198,7 +198,7 @@ impl IbPriceConverter {
     }
 }
 
-/// Convert Nautilus BarType to IB HistoricalBarSize.
+/// Convert Nautilus `BarType` to IB `HistoricalBarSize`.
 ///
 /// # Errors
 ///
@@ -243,7 +243,7 @@ pub fn bar_type_to_ib_bar_size(bar_type: &BarType) -> anyhow::Result<HistoricalB
     Ok(bar_size)
 }
 
-/// Convert Nautilus PriceType to IB WhatToShow.
+/// Convert Nautilus `PriceType` to IB `WhatToShow`.
 #[must_use]
 pub fn price_type_to_ib_what_to_show(price_type: PriceType) -> HistoricalWhatToShow {
     match price_type {
@@ -266,7 +266,7 @@ fn uses_agg_trades(is_crypto: bool, price_type: PriceType) -> bool {
     is_crypto && price_type == PriceType::Last
 }
 
-/// Convert Nautilus PriceType to IB WhatToShow for historical bars, mapping crypto
+/// Convert Nautilus `PriceType` to IB `WhatToShow` for historical bars, mapping crypto
 /// trade-price (`PriceType::Last`) to `AGGTRADES` (see `uses_agg_trades`).
 #[must_use]
 pub fn price_type_to_ib_what_to_show_for_security(
@@ -280,7 +280,7 @@ pub fn price_type_to_ib_what_to_show_for_security(
     price_type_to_ib_what_to_show(price_type)
 }
 
-/// Convert Nautilus PriceType to IB WhatToShow for real-time (5-second) bars.
+/// Convert Nautilus `PriceType` to IB `WhatToShow` for real-time (5-second) bars.
 ///
 /// Unmapped price types default to [`RealtimeWhatToShow::Trades`].
 #[must_use]
@@ -294,7 +294,7 @@ pub fn price_type_to_ib_realtime_what_to_show(price_type: PriceType) -> Realtime
     }
 }
 
-/// Convert Nautilus PriceType to IB WhatToShow for real-time (5-second) bars, mapping
+/// Convert Nautilus `PriceType` to IB `WhatToShow` for real-time (5-second) bars, mapping
 /// crypto trade-price (`PriceType::Last`) to `AGGTRADES` (see `uses_agg_trades`).
 #[must_use]
 pub fn price_type_to_ib_realtime_what_to_show_for_security(
@@ -404,7 +404,7 @@ pub fn bar_close_from_open(open: UnixNanos, spec: &BarSpecification) -> UnixNano
     }
 }
 
-/// Convert IB historical bar timestamp to UnixNanos.
+/// Convert IB historical bar timestamp to `UnixNanos`.
 #[must_use]
 pub fn ib_bar_timestamp_to_unix_nanos(dt: &BarTimestamp) -> UnixNanos {
     match dt {
@@ -413,14 +413,14 @@ pub fn ib_bar_timestamp_to_unix_nanos(dt: &BarTimestamp) -> UnixNanos {
     }
 }
 
-/// Convert IB timestamp (OffsetDateTime) to UnixNanos.
+/// Convert IB timestamp (`OffsetDateTime`) to `UnixNanos`.
 #[must_use]
 pub fn ib_timestamp_to_unix_nanos(dt: &OffsetDateTime) -> UnixNanos {
     let timestamp = dt.unix_timestamp_nanos();
     UnixNanos::from(timestamp as u64)
 }
 
-/// Convert `Timestamp` to OffsetDateTime.
+/// Convert `Timestamp` to `OffsetDateTime`.
 pub fn jiff_to_ib_datetime(dt: &Timestamp) -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp_nanos(dt.as_nanosecond())
         .unwrap_or_else(|_| OffsetDateTime::now_utc())

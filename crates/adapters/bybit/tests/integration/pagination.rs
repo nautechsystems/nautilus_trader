@@ -317,7 +317,7 @@ async fn test_bars_limit_returns_most_recent() {
     );
 }
 
-/// Test that BybitOpenOrdersResponse properly deserializes with cursor
+/// Test that `BybitOpenOrdersResponse` properly deserializes with cursor
 #[rstest]
 fn test_open_orders_response_with_cursor() {
     let json = r#"{

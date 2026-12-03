@@ -60,7 +60,7 @@ sol! {
     }
 }
 
-/// Exact normalized result returned by one QuoterV2 single-pool call.
+/// Exact normalized result returned by one `QuoterV2` single-pool call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct UniswapV3Quote {
     pub amount: U256,

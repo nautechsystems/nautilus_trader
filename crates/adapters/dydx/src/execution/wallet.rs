@@ -37,8 +37,8 @@ const BECH32_PREFIX_DYDX: &str = "dydx";
 /// Wallet for dYdX v4 transaction signing.
 ///
 /// A wallet holds a secp256k1 private key used to sign Cosmos SDK transactions.
-/// The private key bytes are stored to allow recreating SigningKey (which doesn't
-/// implement Clone). Address and account_id are pre-computed during construction
+/// The private key bytes are stored to allow recreating `SigningKey` (which doesn't
+/// implement Clone). Address and `account_id` are pre-computed during construction
 /// to avoid repeated derivation.
 ///
 /// # Security
@@ -47,7 +47,7 @@ const BECH32_PREFIX_DYDX: &str = "dydx";
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct Wallet {
     /// Raw private key bytes (32 bytes for secp256k1).
-    /// Stored separately because SigningKey doesn't implement Clone or expose bytes.
+    /// Stored separately because `SigningKey` doesn't implement Clone or expose bytes.
     private_key_bytes: Box<[u8]>,
     /// Pre-computed dYdX address (bech32 encoded).
     #[zeroize(skip)]
@@ -109,8 +109,8 @@ impl Wallet {
 
     /// Get a dYdX account with zero account and sequence numbers.
     ///
-    /// Creates an account using the pre-computed address/account_id.
-    /// SigningKey is recreated from stored bytes (it doesn't implement Clone).
+    /// Creates an account using the pre-computed `address/account_id`.
+    /// `SigningKey` is recreated from stored bytes (it doesn't implement Clone).
     /// Account and sequence numbers must be set before signing.
     ///
     /// # Errors

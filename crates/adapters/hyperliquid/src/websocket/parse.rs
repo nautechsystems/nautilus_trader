@@ -472,7 +472,7 @@ pub fn parse_ws_fill_report(
     ))
 }
 
-/// Parses a WebSocket ActiveAssetCtx message into mark price, index price, and funding rate updates.
+/// Parses a WebSocket `ActiveAssetCtx` message into mark price, index price, and funding rate updates.
 ///
 /// This converts Hyperliquid asset context data into Nautilus price and funding rate updates.
 /// Returns a tuple of (`MarkPriceUpdate`, `Option<IndexPriceUpdate>`, `Option<FundingRateUpdate>`).

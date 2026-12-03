@@ -1155,7 +1155,7 @@ async fn test_data_client_handles_live_race_message_emits_deltas(
 
 /// A BSP-settled MCM (`marketDefinition.status = CLOSED`, `bspReconciled =
 /// true`) marks the market as finalized. Each runner must emit an
-/// InstrumentStatus with `Close` action so strategies can wind down promptly.
+/// `InstrumentStatus` with `Close` action so strategies can wind down promptly.
 #[rstest]
 #[tokio::test]
 async fn test_data_client_handles_bsp_settled_emits_close_status() {
@@ -1212,7 +1212,7 @@ async fn test_data_client_handles_bsp_settled_emits_close_status() {
     server.await.unwrap();
 }
 
-/// A BSP SUB_IMAGE frame carries both a market definition and runner-change
+/// A BSP `SUB_IMAGE` frame carries both a market definition and runner-change
 /// snapshots, so a single message must emit Instrument events ahead of the
 /// Deltas events derived from `rc`.
 #[rstest]

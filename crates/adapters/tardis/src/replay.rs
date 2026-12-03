@@ -620,7 +620,7 @@ fn batch_and_write_greeks(
 /// # Panics
 ///
 /// Panics if the date is before 1970-01-01, as pre-epoch dates cannot be
-/// reliably represented as UnixNanos without overflow issues.
+/// reliably represented as `UnixNanos` without overflow issues.
 fn assert_post_epoch(date: Date) {
     let epoch = Date::constant(1970, 1, 1);
     assert!(

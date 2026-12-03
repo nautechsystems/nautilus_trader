@@ -672,7 +672,7 @@ pub struct KrakenWsExecutionData {
         with = "optional_decimal"
     )]
     pub fee_usd_equiv: Option<Decimal>,
-    /// Cancel reason (when exec_type is Canceled/Expired).
+    /// Cancel reason (when `exec_type` is Canceled/Expired).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }

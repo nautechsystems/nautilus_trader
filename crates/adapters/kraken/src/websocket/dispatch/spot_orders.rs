@@ -57,13 +57,13 @@ use crate::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PendingOperation {
-    /// Pending add_order request.
+    /// Pending `add_order` request.
     Submit,
-    /// Pending amend_order request.
+    /// Pending `amend_order` request.
     Amend,
-    /// Pending cancel_order request.
+    /// Pending `cancel_order` request.
     Cancel,
-    /// Pending batch_add request.
+    /// Pending `batch_add` request.
     BatchAdd,
 }
 
@@ -97,7 +97,7 @@ pub struct OrderRequestState {
     req_id_counter: Arc<AtomicU64>,
     pending: DashMap<u64, PendingRequest>,
     timeout: Duration,
-    /// Shared handle to the WS handler cmd_tx. Read at send time, not at
+    /// Shared handle to the WS handler `cmd_tx`. Read at send time, not at
     /// construction: `connect()` swaps the inner sender, and the
     /// post-`new()` placeholder's receiver is already dropped.
     cmd_tx_handle: Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<SpotHandlerCommand>>>,
@@ -145,7 +145,7 @@ impl OrderRequestState {
         }
     }
 
-    /// Reads a clone of the current cmd_tx. Returns `None` only when the
+    /// Reads a clone of the current `cmd_tx`. Returns `None` only when the
     /// handle's `RwLock` is being written to (connect/disconnect window).
     fn cmd_tx(&self) -> Option<tokio::sync::mpsc::UnboundedSender<SpotHandlerCommand>> {
         self.cmd_tx_handle.try_read().ok().map(|g| g.clone())
@@ -156,7 +156,7 @@ impl OrderRequestState {
         self.req_id_counter.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// Sends an add_order request over the WebSocket transport.
+    /// Sends an `add_order` request over the WebSocket transport.
     ///
     /// # Errors
     ///
@@ -206,7 +206,7 @@ impl OrderRequestState {
         )
     }
 
-    /// Sends an amend_order request over the WebSocket transport.
+    /// Sends an `amend_order` request over the WebSocket transport.
     ///
     /// # Errors
     ///
@@ -228,7 +228,7 @@ impl OrderRequestState {
         )
     }
 
-    /// Sends a cancel_order request over the WebSocket transport.
+    /// Sends a `cancel_order` request over the WebSocket transport.
     ///
     /// # Errors
     ///
@@ -250,7 +250,7 @@ impl OrderRequestState {
         )
     }
 
-    /// Sends a batch_add request over the WebSocket transport.
+    /// Sends a `batch_add` request over the WebSocket transport.
     ///
     /// # Errors
     ///
@@ -439,7 +439,7 @@ impl OrderRequestState {
     }
 
     /// Sends a best-effort `cancel_order` over the WebSocket after a Submit or
-    /// BatchAdd request has timed out, defending against the case where the
+    /// `BatchAdd` request has timed out, defending against the case where the
     /// venue accepted the order but the response was delayed past the
     /// configured timeout window.
     ///
@@ -1111,7 +1111,7 @@ mod tests {
         }
     }
 
-    /// An add_order request cannot state a display quantity, so an iceberg order fails before it is
+    /// An `add_order` request cannot state a display quantity, so an iceberg order fails before it is
     /// sent or awaits a response.
     #[rstest]
     fn test_submit_rejects_an_iceberg_order() {
@@ -1347,7 +1347,7 @@ mod tests {
         }
     }
 
-    /// A batch_add request cannot state a display quantity, so a batch holding an iceberg order fails
+    /// A `batch_add` request cannot state a display quantity, so a batch holding an iceberg order fails
     /// whole before it is sent or awaits a response.
     #[rstest]
     fn test_batch_add_rejects_a_batch_holding_an_iceberg_order() {

@@ -16,11 +16,11 @@
 //! Benchmarks for [`OrderMatchingCore`].
 //!
 //! Workload sizes target four regimes (orders per side total, spread across
-//! distinct price levels so the BTreeMap exercises tree depth):
+//! distinct price levels so the `BTreeMap` exercises tree depth):
 //! - 4 orders: directional strategy
 //! - 32 orders: active market maker
 //! - 100 orders: depth across many price levels
-//! - 1_000 orders: deep grid / many-level book
+//! - `1_000` orders: deep grid / many-level book
 //!
 //! Each seeded core is split evenly between bid and ask sides. Lookups go
 //! through the `AHashMap` index so they are O(1) regardless of side balance.
@@ -55,8 +55,8 @@ fn make_limit(side: OrderSide, price: &str, seq: usize) -> RestingOrder {
 }
 
 /// Builds a core seeded with `n` limit orders split evenly between bid and ask
-/// sides. Returns the core, the ordered list of bid client_order_ids, and the
-/// ordered list of ask client_order_ids.
+/// sides. Returns the core, the ordered list of bid `client_order_ids`, and the
+/// ordered list of ask `client_order_ids`.
 fn seeded_core(n: usize) -> (OrderMatchingCore, Vec<ClientOrderId>, Vec<ClientOrderId>) {
     let instrument_id = InstrumentId::from("AAPL.XNAS");
     let mut core = OrderMatchingCore::new(instrument_id, Price::from("0.01"));

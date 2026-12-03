@@ -428,7 +428,7 @@ pub struct BybitWsBatchCancelOrderArgs {
     pub request: Vec<BybitWsBatchCancelItem>,
 }
 
-/// Item in a batch place request (same as BybitWsPlaceOrderParams but without category).
+/// Item in a batch place request (same as `BybitWsPlaceOrderParams` but without category).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitWsBatchPlaceItem {
@@ -561,7 +561,7 @@ pub struct BybitWsOrderResponse {
 impl BybitWsOrderResponse {
     /// Extracts individual order errors from retExtInfo for batch operations.
     ///
-    /// For batch operations, even when ret_code is 0, individual orders may fail.
+    /// For batch operations, even when `ret_code` is 0, individual orders may fail.
     /// These failures are reported in retExtInfo.list as an array of {code, msg} objects.
     #[must_use]
     pub fn extract_batch_errors(&self) -> Vec<BybitBatchOrderError> {

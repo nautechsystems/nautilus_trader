@@ -549,7 +549,7 @@ impl KrakenFuturesRawHttpClient {
         self.send_authenticated_post(endpoint, post_data).await
     }
 
-    /// Core authenticated POST request - takes raw post_data string.
+    /// Core authenticated POST request - takes raw `post_data` string.
     async fn send_authenticated_post<T: DeserializeOwned>(
         &self,
         endpoint: &str,
@@ -2821,7 +2821,7 @@ impl KrakenFuturesHttpClient {
     ///
     /// Returns an error if:
     /// - Credentials are missing.
-    /// - Neither client_order_id nor venue_order_id is provided.
+    /// - Neither `client_order_id` nor `venue_order_id` is provided.
     /// - The request fails.
     /// - The order cancellation is rejected.
     pub async fn cancel_order(

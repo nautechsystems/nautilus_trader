@@ -60,7 +60,7 @@ use crate::{
     },
 };
 
-/// Transaction hash type (internally uses tendermint::Hash).
+/// Transaction hash type (internally uses `tendermint::Hash`).
 pub type TxHash = String;
 
 /// Block height.

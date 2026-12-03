@@ -185,13 +185,13 @@ impl DydxCredential {
             .map_err(|e| anyhow::anyhow!("Failed to parse account ID: {e}"))
     }
 
-    /// Signs a transaction SignDoc.
+    /// Signs a transaction `SignDoc`.
     ///
     /// This produces the signature bytes that will be included in the transaction.
     ///
     /// # Errors
     ///
-    /// Returns an error if SignDoc serialization or signing fails.
+    /// Returns an error if `SignDoc` serialization or signing fails.
     pub fn sign(&self, sign_doc: &SignDoc) -> anyhow::Result<Vec<u8>> {
         let sign_bytes = sign_doc
             .clone()

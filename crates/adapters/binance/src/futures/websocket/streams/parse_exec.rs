@@ -15,7 +15,7 @@
 
 //! Parse functions for converting Binance Futures venue types to Nautilus reports.
 //!
-//! Pure functions that take venue message + precision + account_id + ts_init
+//! Pure functions that take venue message + precision + `account_id` + `ts_init`
 //! and return Nautilus report types.
 
 use nautilus_core::{UUID4, UnixNanos};

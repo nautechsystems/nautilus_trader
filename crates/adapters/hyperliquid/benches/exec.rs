@@ -15,10 +15,10 @@
 
 //! Canonical exec + dispatch benches.
 //!
-//! `exec_pipeline`: strategy command (OrderAny / cancel / modify) → signed
+//! `exec_pipeline`: strategy command (`OrderAny` / cancel / modify) → signed
 //! wire bytes ready to POST. Covers normalize + serialize + sign.
 //!
-//! `dispatch`: venue report (FillReport, OrderStatusReport) → events emitted
+//! `dispatch`: venue report (`FillReport`, `OrderStatusReport`) → events emitted
 //! via [`ExecutionEventEmitter`]. Covers dedup + context lookup + event
 //! construction.
 

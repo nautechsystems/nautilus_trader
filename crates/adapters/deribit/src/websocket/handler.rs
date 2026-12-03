@@ -1001,7 +1001,7 @@ impl DeribitWsFeedHandler {
         self.send_tracked_request(request_id, payload, None).await
     }
 
-    /// Responds to a heartbeat test_request.
+    /// Responds to a heartbeat `test_request`.
     async fn handle_heartbeat_test_request(&mut self) -> Result<(), DeribitWsError> {
         let request_id = self.next_request_id();
 

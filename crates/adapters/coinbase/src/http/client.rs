@@ -765,7 +765,7 @@ impl CoinbaseRawHttpClient {
 
     /// Edits an existing order via `POST /orders/edit`.
     ///
-    /// Coinbase restricts edits to GTC orders (LIMIT, STOP_LIMIT, Bracket);
+    /// Coinbase restricts edits to GTC orders (LIMIT, `STOP_LIMIT`, Bracket);
     /// other order types require cancel-and-replace.
     ///
     /// # References
@@ -1445,7 +1445,7 @@ impl CoinbaseHttpClient {
             .context("failed to submit order")
     }
 
-    /// Cancels one or more orders by venue order ID via batch_cancel.
+    /// Cancels one or more orders by venue order ID via `batch_cancel`.
     ///
     /// # Errors
     ///
@@ -1615,7 +1615,7 @@ pub fn map_order_side(side: OrderSide) -> CoinbaseOrderSide {
 ///
 /// # Errors
 ///
-/// Returns an error if the requested combination is not supported by Coinbase (e.g. STOP_MARKET,
+/// Returns an error if the requested combination is not supported by Coinbase (e.g. `STOP_MARKET`,
 /// IOC LIMIT, missing required field).
 #[allow(clippy::too_many_arguments)]
 pub fn build_order_configuration(
