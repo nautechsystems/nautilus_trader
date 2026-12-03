@@ -752,6 +752,7 @@ docs-rust: check-cargo-cooldown  #-- Build Rust documentation with cargo doc
 check-docsrs: export DOCS_RS=1
 check-docsrs: export RUSTDOCFLAGS=--cfg docsrs -D warnings
 check-docsrs: check-cargo-cooldown check-hack-installed #-- Check documentation builds for docs.rs compatibility
+	$(Q)bash scripts/ci/check-nightly-toolchain.bash docsrs "$(DOCSRS_TOOLCHAIN)"
 	cargo +$(DOCSRS_TOOLCHAIN) hack --workspace --ignore-private --ignore-unknown-features \
 		--features arrow,arrow-display,cloud,defi \
 		--features example-databento,examples,ffi,high-precision,host \
@@ -990,7 +991,7 @@ test-scripts:  #-- Run repository script tests
 	$(call run_script_test,bash scripts/ci/test-wheel-isolation.bash)
 	$(call run_script_test,bash scripts/ci/test-python-isolation-setup.bash)
 	$(call run_script_test,bash scripts/ci/test-check-docker-toolchain-pins.bash)
-	$(call run_script_test,bash scripts/ci/test-check-miri-toolchain.bash)
+	$(call run_script_test,bash scripts/ci/test-check-nightly-toolchain.bash)
 	$(call run_script_test,bash scripts/ci/test-check-nightly-merge-status.bash)
 	$(call run_script_test,bash scripts/ci/test-check-python-result.bash)
 	$(call run_script_test,bash scripts/ci/test-check-workspace-test-coverage.bash)
@@ -1297,7 +1298,7 @@ MIRI_PLUGIN_MANIFEST_FILTER ?= -E 'test(/^manifest::/)'
 
 .PHONY: check-miri-toolchain
 check-miri-toolchain:
-	$(Q)bash scripts/ci/check-miri-toolchain.bash
+	$(Q)bash scripts/ci/check-nightly-toolchain.bash miri
 
 .PHONY: check-miri-installed
 check-miri-installed: check-miri-toolchain

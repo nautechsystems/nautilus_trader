@@ -61,6 +61,7 @@ jobs:
       run-tests: ${{ steps.plan.outputs.run_tests }}
       run-rust-tests: ${{ steps.plan.outputs.run_rust_tests }}
       github-changed: ${{ steps.plan.outputs.github_changed }}
+      rust-nightly-changed: ${{ steps.plan.outputs.rust_nightly_changed }}
       untrusted_pr: ${{ steps.policy.outputs.untrusted_pr }}
       publish_r2: ${{ steps.wheel-publication.outputs.publish_r2 }}
       publish_environment: ${{ steps.wheel-publication.outputs.publish_environment }}
@@ -204,6 +205,13 @@ jobs:
           override: true
           rustflags: -D warnings
           build-warnings: ""
+
+      - name: Check docs.rs nightly compatibility
+        if: needs.plan.outputs.rust-nightly-changed == 'true'
+        run: |
+          toolchain="$(bash scripts/tool-version.sh nightly)"
+          rustup toolchain install "$toolchain" --profile minimal
+          bash scripts/ci/check-nightly-toolchain.bash docsrs "$toolchain"
 
       - name: Check jiff features
         run: make check-jiff-features
