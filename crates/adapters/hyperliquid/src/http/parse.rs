@@ -16,7 +16,9 @@
 use anyhow::Context;
 use indexmap::IndexMap;
 use jiff::Timestamp;
-use nautilus_core::{Params, UUID4, UnixNanos, datetime::unix_nanos_to_iso8601};
+use nautilus_core::{
+    Params, UUID4, UnixNanos, correctness::CorrectnessError, datetime::unix_nanos_to_iso8601,
+};
 use nautilus_model::{
     data::TradeTick,
     enums::{
@@ -1272,11 +1274,7 @@ pub fn parse_fill_report(
     let last_qty = Quantity::from_decimal_dp(fill.sz.abs(), size_precision)
         .map_err(|e| anyhow::anyhow!("Failed to create quantity from fill sz: {e}"))?;
 
-    let fee_amount = fill.fee;
-
-    let fee_currency = resolve_fee_currency(fill.fee_token.as_str(), fee_amount, instrument)?;
-    let commission = Money::from_decimal(fee_amount, fee_currency)
-        .map_err(|e| anyhow::anyhow!("Failed to create commission from fee: {e}"))?;
+    let commission = parse_fill_commission(fill.fee, fill.fee_token.as_str(), instrument)?;
 
     // Determine liquidity side based on 'crossed' flag
     let liquidity_side = if fill.crossed {
@@ -1313,6 +1311,20 @@ pub fn parse_fill_report(
 
     Ok(report)
 }
+
+pub(crate) fn parse_fill_commission(
+    fee: Decimal,
+    fee_token: &str,
+    instrument: &dyn Instrument,
+) -> anyhow::Result<Money> {
+    let fee_currency = resolve_fee_currency(fee_token, fee, instrument)?;
+    let commission = Money::from_decimal(fee, fee_currency).map_err(FillCommissionError)?;
+    Ok(commission)
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Failed to create commission from fee: {0}")]
+pub(crate) struct FillCommissionError(#[source] CorrectnessError);
 
 /// Parse position data from clearinghouse state to PositionStatusReport.
 ///

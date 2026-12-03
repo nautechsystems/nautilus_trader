@@ -93,7 +93,7 @@ use crate::{
             HyperliquidExchangePlaceOrderRequest, HyperliquidExchangeTpSl, HyperliquidFills,
             HyperliquidOrderStatusEntry, SpotClearinghouseState,
         },
-        parse::derive_outcome_settlements,
+        parse::{FillCommissionError, derive_outcome_settlements},
     },
     outcome_settlement::{OutcomeSettlementTracker, build_settlement_fills},
     websocket::{
@@ -2138,7 +2138,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                                 &dispatch_state,
                                 &emitter,
                             )
-                            .await;
+                            .await?;
                         }
 
                         attach_known_client_order_id(&mut report, client_order_id);
@@ -3726,7 +3726,7 @@ async fn recover_query_order_fills(
     venue_order_id: Option<VenueOrderId>,
     dispatch_state: &WsDispatchState,
     emitter: &ExecutionEventEmitter,
-) {
+) -> anyhow::Result<()> {
     let client_order_id = context.identity.client_order_id;
     let cloid = http_client
         .cached_client_order_id_cloid(&client_order_id)
@@ -3745,17 +3745,17 @@ async fn recover_query_order_fills(
             .is_some_and(|id| id != client_order_id && id.as_str() != cloid_hex)
         || is_binding_changed(dispatch_state, &client_order_id, venue_order_id, report)
     {
-        return;
+        return Ok(());
     }
 
     let fills =
         match collect_query_order_fills(http_client, account_address, report, context, cloid).await
         {
-            Ok(fills) => fills,
-            Err(e) => {
+            Err(e) if !e.is::<FillCommissionError>() => {
                 log::warn!("Failed to recover fills for {client_order_id}: {e:#}");
-                return;
+                return Ok(());
             }
+            result => result,
         };
 
     // Admission does not own a leg across HTTP awaits; only unchanged bindings may recover
@@ -3766,12 +3766,15 @@ async fn recover_query_order_fills(
         log::warn!(
             "Discarding query fill recovery for {client_order_id}: order binding or terms changed"
         );
-        return;
+        return Ok(());
     }
 
+    let fills = fills.with_context(|| format!("failed to recover fills for {client_order_id}"))?;
     for fill in fills {
         emitter.send_fill_report(fill);
     }
+
+    Ok(())
 }
 
 // Only a query that started without a venue order ID may still be unbound
@@ -3798,10 +3801,11 @@ async fn collect_query_order_fills(
         anyhow::bail!("fill history account does not match the execution account");
     }
 
-    let mut fills = http_client.info_user_fills(account_address).await?;
-    fills.retain(|fill| http_client.allows_venue_coin(&fill.coin));
     let oid = report.venue_order_id.as_str().parse::<u64>()?;
-
+    let mut fills = http_client
+        .info_query_order_fills(account_address, oid, report, cloid)
+        .await?;
+    fills.retain(|fill| http_client.allows_venue_coin(&fill.coin));
     if let Some(fill) = fills
         .iter()
         .find(|fill| fill.time.checked_mul(1_000_000).is_none())
@@ -3825,8 +3829,7 @@ async fn collect_query_order_fills(
         }
     }
 
-    let mut sweep = http_client.fill_reports_from_response(fills.clone(), None)?;
-
+    let mut sweep = http_client.fill_reports_from_response(&fills, None)?;
     if !sweep.complete {
         anyhow::bail!("fill history could not be fully resolved or parsed");
     }

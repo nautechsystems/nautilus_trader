@@ -1747,9 +1747,13 @@ if the order binds to a different venue order ID than the report's, its terms ch
 or a modify is pending afterward.
 Engine deduplication handles live fills arriving during the request.
 
-Unavailable history, incomplete coverage, or any row that cannot be decoded, resolved to an instrument, or
-converted into a report yields no recovery fills. This validation includes other orders' fills. Ordinary
-status reconciliation continues. Any inferred fill has no commission (see
+If the order passes these checks, an out-of-range commission on a matching fill causes the adapter
+to log the error and withhold the `Filled` report. A later query can recover the fills if the venue
+returns valid commissions.
+
+For other recovery failures, the adapter forwards the status without recovery fills. This includes
+unavailable history, incomplete coverage, and rows for any order that the adapter cannot decode,
+resolve to an instrument, or convert to a report. Any inferred fill has no commission (see
 [Inferred-fill commissions](#inferred-fill-commissions)).
 
 ### Fees

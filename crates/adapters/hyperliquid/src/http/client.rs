@@ -21,6 +21,7 @@
 //! data or an [`Error`].
 
 use std::{
+    borrow::Borrow,
     collections::HashMap,
     num::NonZeroU32,
     sync::{Arc, LazyLock},
@@ -33,6 +34,7 @@ use nautilus_common::cache::InstrumentLookupError;
 use nautilus_core::{
     AtomicMap, UUID4, UnixNanos,
     datetime::datetime_to_unix_nanos,
+    serialization::deserialize_decimal_from_str,
     string::secret::SecretString,
     time::{AtomicTime, get_atomic_clock_realtime},
 };
@@ -58,6 +60,7 @@ use nautilus_network::{
 };
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
+use serde::Deserialize;
 use serde_json::Value;
 use ustr::Ustr;
 
@@ -72,6 +75,7 @@ use crate::{
         enums::{
             HyperliquidAccountAbstraction, HyperliquidBarInterval, HyperliquidEnvironment,
             HyperliquidOrderStatus as HyperliquidOrderStatusEnum, HyperliquidProductType,
+            HyperliquidSide,
         },
         parse::{
             bar_type_to_interval, cache_alias_for_symbol, derive_trigger_limit_price,
@@ -98,15 +102,17 @@ use crate::{
             HyperliquidExchangeRequest, HyperliquidExchangeResponse,
             HyperliquidExchangeResponseData, HyperliquidExchangeSplitOutcomeParams,
             HyperliquidExchangeTif, HyperliquidExchangeTpSl, HyperliquidExchangeTriggerParams,
-            HyperliquidExchangeUserOutcomeOp, HyperliquidFills, HyperliquidFundingHistoryEntry,
-            HyperliquidL2Book, HyperliquidMeta, HyperliquidOrderStatus,
-            HyperliquidOrderStatusEntry, HyperliquidRecentTrade, OutcomeMeta, PerpDex, PerpMeta,
-            PerpMetaAndCtxs, RESPONSE_STATUS_OK, SpotClearinghouseState, SpotMeta, SpotMetaAndCtxs,
+            HyperliquidExchangeUserOutcomeOp, HyperliquidFill, HyperliquidFills,
+            HyperliquidFundingHistoryEntry, HyperliquidL2Book, HyperliquidMeta,
+            HyperliquidOrderStatus, HyperliquidOrderStatusEntry, HyperliquidRecentTrade,
+            OutcomeMeta, PerpDex, PerpMeta, PerpMetaAndCtxs, RESPONSE_STATUS_OK,
+            SpotClearinghouseState, SpotMeta, SpotMetaAndCtxs,
         },
         parse::{
-            DEFAULT_OUTCOME_QUOTE_CURRENCY, HyperliquidInstrumentDef, create_instrument_from_def,
-            filter_recent_public_trades, get_outcome_currency, instruments_from_defs_owned,
-            parse_fill_report, parse_order_status_report_from_basic, parse_outcome_instruments,
+            DEFAULT_OUTCOME_QUOTE_CURRENCY, FillCommissionError, HyperliquidInstrumentDef,
+            create_instrument_from_def, filter_recent_public_trades, get_outcome_currency,
+            instruments_from_defs_owned, parse_fill_commission, parse_fill_report,
+            parse_order_status_report_from_basic, parse_outcome_instruments,
             parse_perp_instruments_with_collateral, parse_position_status_report,
             parse_recent_public_trade, parse_spot_instruments, parse_spot_position_status_report,
             parse_unlisted_outcome_instrument, resolve_perp_collateral_currency,
@@ -542,9 +548,13 @@ impl HyperliquidRawHttpClient {
 
     /// Get user fills (trading history).
     pub async fn info_user_fills(&self, user: &str) -> Result<HyperliquidFills> {
-        let request = InfoRequest::user_fills(user);
-        let response = self.send_info_request(&request).await?;
+        let response = self.info_user_fills_response(user).await?;
         serde_json::from_value(response).map_err(Error::Serde)
+    }
+
+    async fn info_user_fills_response(&self, user: &str) -> Result<Value> {
+        let request = InfoRequest::user_fills(user);
+        self.send_info_request(&request).await
     }
 
     /// Get order status for a user.
@@ -2045,6 +2055,52 @@ impl HyperliquidHttpClient {
         self.inner.info_user_fills(user).await
     }
 
+    pub(crate) async fn info_query_order_fills(
+        &self,
+        user: &str,
+        oid: u64,
+        report: &OrderStatusReport,
+        cloid: Cloid,
+    ) -> anyhow::Result<HyperliquidFills> {
+        let response = self.inner.info_user_fills_response(user).await?;
+
+        // Identify an owned fee before fields needed only for a fill report can reject the row
+        for row in response.as_array().into_iter().flatten() {
+            if row["oid"].as_u64() != Some(oid) {
+                continue;
+            }
+
+            let Ok(fill) = QueryOrderFillFee::deserialize(row) else {
+                continue;
+            };
+
+            if Some(fill.side.into()) != report.order_side
+                || fill
+                    .cloid
+                    .is_some_and(|value| Cloid::from_hex(value).ok() != Some(cloid))
+            {
+                continue;
+            }
+
+            let product_type = self.product_type_for_venue_coin(&fill.coin);
+            if !self.allows_product(product_type) {
+                continue;
+            }
+
+            if let Some(instrument) = self.get_or_create_instrument(&fill.coin, Some(product_type))
+                && instrument.id() == report.instrument_id
+                && let Err(e) =
+                    parse_fill_commission(fill.fee, fill.fee_token.as_str(), &instrument)
+                && e.is::<FillCommissionError>()
+            {
+                return Err(e.context(format!("venue order {oid}")));
+            }
+        }
+
+        let fills = serde_json::from_value(response).map_err(Error::Serde)?;
+        Ok(fills)
+    }
+
     /// Get order status for a user.
     pub async fn info_order_status(&self, user: &str, oid: u64) -> Result<HyperliquidOrderStatus> {
         self.inner.info_order_status(user, oid).await
@@ -3108,7 +3164,7 @@ impl HyperliquidHttpClient {
 
     pub(crate) fn fill_reports_from_response(
         &self,
-        fills_response: HyperliquidFills,
+        fills: impl IntoIterator<Item = impl Borrow<HyperliquidFill>>,
         instrument_id: Option<InstrumentId>,
     ) -> Result<ReportSweep<FillReport>> {
         if instrument_id.is_some_and(|id| !self.allows_instrument(id)) {
@@ -3125,7 +3181,8 @@ impl HyperliquidHttpClient {
         let mut complete = true;
         let ts_init = self.clock.get_time_ns();
 
-        for fill in fills_response {
+        for fill in fills {
+            let fill = fill.borrow();
             let product_type = self.product_type_for_venue_coin(&fill.coin);
             if !self.allows_product(product_type) {
                 continue;
@@ -3149,7 +3206,7 @@ impl HyperliquidHttpClient {
             }
 
             // Parse to FillReport
-            match parse_fill_report(&fill, &instrument, account_id, ts_init) {
+            match parse_fill_report(fill, &instrument, account_id, ts_init) {
                 Ok(report) => reports.push(report),
                 Err(e) => {
                     log::error!("Failed to parse fill report: {e}");
@@ -4400,6 +4457,17 @@ impl HyperliquidHttpClient {
 
         Ok(reconciliation_dexes_from_builders(builder_dexes))
     }
+}
+
+#[derive(Deserialize)]
+struct QueryOrderFillFee {
+    coin: Ustr,
+    side: HyperliquidSide,
+    cloid: Option<String>,
+    #[serde(deserialize_with = "deserialize_decimal_from_str")]
+    fee: Decimal,
+    #[serde(rename = "feeToken")]
+    fee_token: Ustr,
 }
 
 // A reconciliation snapshot with its completeness flag: `complete` is false when
