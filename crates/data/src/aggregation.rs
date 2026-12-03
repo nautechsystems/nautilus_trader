@@ -68,6 +68,13 @@ type BarHandler = Box<dyn FnMut(Bar)>;
 pub trait BarAggregator: Any + Debug {
     /// The [`BarType`] to be aggregated.
     fn bar_type(&self) -> BarType;
+
+    /// Returns the bar formed from inputs received since the previous bar closed, if any.
+    /// The default implementation returns `None`.
+    fn bar_forming(&self) -> Option<Bar> {
+        None
+    }
+
     /// If the aggregator is running and will receive data from the message bus.
     fn is_running(&self) -> bool;
     /// Sets the running state of the aggregator (receiving updates when `true`).
@@ -416,33 +423,47 @@ impl BarBuilder {
             self.close = self.last_close;
         }
 
-        if let (Some(close), Some(low)) = (self.close, self.low)
-            && close < low
-        {
-            self.low = Some(close);
+        let prices = self
+            .bar_prices()
+            .expect("a bar requires OHLC prices or a previous close");
+        let bar = self.bar(prices, ts_event, ts_init);
+        self.last_close = Some(bar.close);
+        self.reset();
+        bar
+    }
+
+    fn bar_forming(&self, mut prices: [Price; 4], ts_event: UnixNanos, ts_init: UnixNanos) -> Bar {
+        let precision = prices
+            .iter()
+            .fold(0, |precision, price| precision.max(price.precision));
+
+        for price in &mut prices {
+            price.precision = precision;
         }
 
-        if let (Some(close), Some(high)) = (self.close, self.high)
-            && close > high
-        {
-            self.high = Some(close);
-        }
+        self.bar(prices, ts_event, ts_init)
+    }
 
-        // The open was checked, so we can assume all prices are Some
-        let bar = Bar::new(
+    fn bar_prices(&self) -> Option<[Price; 4]> {
+        Some([self.open?, self.high?, self.low?, self.close?])
+    }
+
+    fn bar(
+        &self,
+        [open, high, low, close]: [Price; 4],
+        ts_event: UnixNanos,
+        ts_init: UnixNanos,
+    ) -> Bar {
+        Bar::new(
             self.bar_type,
-            self.open.unwrap(),
-            self.high.unwrap(),
-            self.low.unwrap(),
-            self.close.unwrap(),
+            open,
+            if close > high { close } else { high },
+            if close < low { close } else { low },
+            close,
             self.volume,
             ts_event,
             ts_init,
-        );
-
-        self.last_close = self.close;
-        self.reset();
-        bar
+        )
     }
 }
 
@@ -517,9 +538,20 @@ impl BarAggregatorCore {
 
 macro_rules! impl_core_bar_aggregator {
     () => {
+        impl_core_bar_aggregator! {
+            fn bar_forming(&self) -> Option<Bar> {
+                let builder = &self.core.builder;
+                let prices = builder.bar_prices()?;
+                Some(builder.bar_forming(prices, builder.ts_last, builder.ts_last))
+            }
+        }
+    };
+    ($bar_forming:item) => {
         fn bar_type(&self) -> BarType {
             self.core.builder.bar_type
         }
+
+        $bar_forming
 
         fn is_running(&self) -> bool {
             self.core.is_running
@@ -1497,7 +1529,15 @@ impl RenkoBarAggregator {
 }
 
 impl BarAggregator for RenkoBarAggregator {
-    impl_core_bar_aggregator!();
+    impl_core_bar_aggregator! {
+        fn bar_forming(&self) -> Option<Bar> {
+            let builder = &self.core.builder;
+            let open = self.last_close?;
+            let close = builder.close?;
+            let prices = [open, open.max(close), open.min(close), close];
+            Some(builder.bar_forming(prices, builder.ts_last, builder.ts_last))
+        }
+    }
 
     /// Apply the given update to the aggregator.
     ///
@@ -1901,15 +1941,7 @@ impl TimeBarAggregator {
             && (self.build_with_no_updates || self.core.builder.count > 0)
         {
             let ts_init = event.ts_event;
-            let ts_event = if self.is_left_open {
-                if self.timestamp_on_close {
-                    event.ts_event
-                } else {
-                    self.stored_open_ns
-                }
-            } else {
-                self.stored_open_ns
-            };
+            let ts_event = self.bar_timestamp(ts_init);
 
             self.build_and_send(ts_event, ts_init);
         }
@@ -1941,6 +1973,34 @@ impl TimeBarAggregator {
         } else {
             self.next_close_ns = event.ts_event.saturating_add(self.interval_ns);
         }
+    }
+
+    fn bar_timestamp(&self, close: UnixNanos) -> UnixNanos {
+        if self.is_left_open && self.timestamp_on_close {
+            close
+        } else {
+            self.stored_open_ns
+        }
+    }
+
+    pub(crate) fn next_close(&self) -> Option<UnixNanos> {
+        self.timer_active.get().then(|| {
+            if self.uses_calendar_timer() {
+                return self
+                    .clock
+                    .try_borrow()
+                    .ok()
+                    .and_then(|clock| clock.next_time_ns(&self.timer_name))
+                    .unwrap_or(self.next_close_ns);
+            }
+
+            // At the epoch, the initial fixed timer event coincides with the open and is ignored
+            if self.next_close_ns == self.stored_open_ns {
+                self.next_close_ns.saturating_add(self.interval_ns)
+            } else {
+                self.next_close_ns
+            }
+        })
     }
 
     fn uses_calendar_timer(&self) -> bool {
@@ -2046,6 +2106,14 @@ impl TimeBarAggregator {
 impl BarAggregator for TimeBarAggregator {
     fn bar_type(&self) -> BarType {
         self.core.builder.bar_type
+    }
+
+    fn bar_forming(&self) -> Option<Bar> {
+        let builder = &self.core.builder;
+        let prices = builder.bar_prices()?;
+        let close = self.next_close()?;
+        let ts_event = self.bar_timestamp(close);
+        Some(builder.bar_forming(prices, ts_event, close))
     }
 
     fn is_running(&self) -> bool {
@@ -4370,6 +4438,56 @@ mod tests {
     }
 
     #[rstest]
+    fn test_forming_tick_bar_handles_mixed_price_precision(equity_aapl: Equity) {
+        let bar_spec = BarSpecification::new(3, BarAggregation::Tick, PriceType::Last);
+        let bar_type = BarType::new(equity_aapl.id(), bar_spec, AggregationSource::Internal);
+        let (handler, record) = recording_handler();
+
+        let mut aggregator = TickBarAggregator::new(
+            bar_type,
+            equity_aapl.price_precision(),
+            equity_aapl.size_precision(),
+            record,
+        );
+
+        let open = Price::from("100.00");
+        let close = Price::from("101.00");
+
+        aggregator.update(open, Quantity::from(2), 10.into());
+        aggregator.update(Price::from("100.0"), Quantity::from(3), 20.into());
+        let forming = aggregator.bar_forming().unwrap();
+        aggregator.update(close, Quantity::from(7), 30.into());
+
+        assert_eq!(
+            forming,
+            Bar::new(
+                bar_type,
+                open,
+                open,
+                open,
+                open,
+                Quantity::from(5),
+                20.into(),
+                20.into()
+            )
+        );
+        assert_eq!(forming.close.precision, open.precision);
+        assert_eq!(
+            handler.lock().as_slice(),
+            [Bar::new(
+                bar_type,
+                open,
+                close,
+                open,
+                close,
+                Quantity::from(12),
+                30.into(),
+                30.into()
+            )]
+        );
+    }
+
+    #[rstest]
     fn test_tick_bar_aggregator_handle_trade_when_step_count_below_threshold(equity_aapl: Equity) {
         let instrument = InstrumentAny::Equity(equity_aapl);
         let bar_spec = BarSpecification::new(3, BarAggregation::Tick, PriceType::Last);
@@ -5021,11 +5139,9 @@ mod tests {
             record,
         );
 
-        aggregator.update(
-            Price::from("1.00001"),
-            Quantity::from(25),
-            UnixNanos::default(),
-        );
+        let price = Price::from("1.00001");
+        let now = UnixNanos::from(1);
+        aggregator.update(price, Quantity::from(25), now);
 
         let handler_guard = handler.lock();
         assert_eq!(handler_guard.len(), 2);
@@ -5033,6 +5149,19 @@ mod tests {
         assert_eq!(bar1.volume, Quantity::from(10));
         let bar2 = &handler_guard[1];
         assert_eq!(bar2.volume, Quantity::from(10));
+        assert_eq!(
+            aggregator.bar_forming(),
+            Some(Bar::new(
+                bar_type,
+                price,
+                price,
+                price,
+                price,
+                Quantity::from(5),
+                now,
+                now,
+            )),
+        );
     }
 
     #[rstest]
@@ -6945,6 +7074,8 @@ mod tests {
             Quantity::from(1),
             UnixNanos::from(4000),
         ); // Partial third brick
+        let forming = aggregator.bar_forming();
+
         aggregator.update(
             Price::from("1.00030"),
             Quantity::from(1),
@@ -6953,6 +7084,19 @@ mod tests {
 
         let handler_guard = handler.lock();
         assert_eq!(handler_guard.len(), 3);
+        assert_eq!(
+            forming,
+            Some(Bar::new(
+                bar_type,
+                Price::from("1.00020"),
+                Price::from("1.00025"),
+                Price::from("1.00020"),
+                Price::from("1.00025"),
+                Quantity::from(1),
+                UnixNanos::from(4000),
+                UnixNanos::from(4000),
+            ))
+        );
 
         let bar1 = &handler_guard[0];
         assert_eq!(bar1.open, Price::from("1.00000"));
@@ -8918,6 +9062,7 @@ mod tests {
             Quantity::from(1),
             UnixNanos::from(1_500_000_000),
         );
+        let forming = rc.borrow().bar_forming();
         rc.borrow_mut().build_bar(&TimeEvent::new(
             event_name,
             UUID4::new(),
@@ -8937,6 +9082,20 @@ mod tests {
         ));
 
         let bars = handler.lock();
+        let price = Price::from("100.00");
+        assert_eq!(
+            forming,
+            Some(Bar::new(
+                bar_type,
+                price,
+                price,
+                price,
+                price,
+                Quantity::from(1),
+                1_000_000_000.into(),
+                2_000_000_000.into()
+            ))
+        );
         assert_eq!(bars.len(), 1);
         assert_eq!(bars[0].close, Price::from("101.00"));
     }

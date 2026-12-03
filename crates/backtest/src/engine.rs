@@ -109,6 +109,7 @@ pub struct BacktestEngine {
     has_book_data: AHashSet<InstrumentId>,
     has_book_processed: AHashSet<InstrumentId>,
     data_iterator: BacktestDataIterator,
+    replay_observer: Option<Box<dyn FnMut()>>,
     data_len: usize,
     data_stream_counter: usize,
     ts_first: Option<UnixNanos>,
@@ -185,6 +186,7 @@ impl BacktestEngine {
             has_book_data: AHashSet::new(),
             has_book_processed: AHashSet::new(),
             data_iterator: BacktestDataIterator::new(),
+            replay_observer: None,
             data_len: 0,
             data_stream_counter: 0,
             ts_first: None,
@@ -274,6 +276,15 @@ impl BacktestEngine {
     #[must_use]
     pub const fn backtest_end(&self) -> Option<UnixNanos> {
         self.backtest_end
+    }
+
+    /// Sets a callback to run after each processed replay row.
+    ///
+    /// The callback runs after the data engine and cache borrows are released.
+    /// [`Self::reset`] retains it for subsequent runs. [`Self::dispose`] drops it.
+    /// Pass `None` to remove it earlier.
+    pub fn set_replay_observer(&mut self, observer: Option<Box<dyn FnMut()>>) {
+        self.replay_observer = observer;
     }
 
     /// Returns the list of registered venue identifiers.
@@ -963,10 +974,11 @@ impl BacktestEngine {
         streaming: bool,
     ) -> anyhow::Result<()> {
         // Skip data before start_ns
-        while let Some(d) = self.data_iterator.peek() {
-            if d.ts_init() >= start_ns {
-                break;
-            }
+        while self
+            .data_iterator
+            .peek()
+            .is_some_and(|data| data.ts_init() < start_ns)
+        {
             self.data_iterator.advance();
         }
 
@@ -999,6 +1011,10 @@ impl BacktestEngine {
             }
 
             self.iteration += 1;
+
+            if let Some(observer) = &mut self.replay_observer {
+                observer();
+            }
         }
 
         Ok(())
@@ -1550,6 +1566,7 @@ impl BacktestEngine {
     ///
     /// Logs callback cleanup failures; externally retained callback work can prevent that cleanup.
     pub fn dispose(&mut self) {
+        self.replay_observer = None;
         self.clear_data();
         self.accumulator.clear();
         self.kernel.dispose();
@@ -3156,6 +3173,67 @@ mod tests {
         engine.kernel.shutdown_flag().set(shutdown);
 
         assert_eq!(engine.canonical_run_outcome(balance_error), expected);
+    }
+
+    #[rstest]
+    fn test_replay_observer_reads_processed_rows_across_reset(
+        crypto_perpetual_ethusdt: CryptoPerpetual,
+    ) {
+        let mut engine = create_immediate_engine(&crypto_perpetual_ethusdt);
+        let instrument_id = crypto_perpetual_ethusdt.id();
+        let data_engine = Rc::clone(&engine.kernel.data_engine);
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let quotes = Rc::clone(&observed);
+
+        engine.set_replay_observer(Some(Box::new(move || {
+            let engine = data_engine.borrow();
+            let quote = *engine.cache().borrow().quote(&instrument_id).unwrap();
+            quotes.borrow_mut().push(quote);
+        })));
+
+        let expected = [
+            (110_u64, "1000.00", "1001.00"),
+            (110, "1002.00", "1003.00"),
+            (120, "1004.00", "1005.00"),
+        ]
+        .map(|(time, bid, ask)| {
+            QuoteTick::new(
+                instrument_id,
+                Price::from(bid),
+                Price::from(ask),
+                Quantity::from("1.000"),
+                Quantity::from("2.000"),
+                time.into(),
+                time.into(),
+            )
+        });
+
+        let data = expected.map(Data::Quote).into();
+        engine.add_data(data, None, true, true).unwrap();
+
+        engine.run(None, None, None, false).unwrap();
+        assert_eq!(observed.borrow().as_slice(), expected);
+
+        engine.reset().unwrap();
+        engine.run(None, None, None, false).unwrap();
+        assert_eq!(observed.borrow().as_slice(), expected.repeat(2));
+
+        engine.set_replay_observer(None);
+        engine.reset().unwrap();
+        engine.run(None, None, None, false).unwrap();
+        assert_eq!(observed.borrow().as_slice(), expected.repeat(2));
+    }
+
+    #[rstest]
+    fn test_dispose_releases_replay_observer() {
+        let mut engine = create_engine();
+        let observations = Rc::new(Cell::new(0));
+        let captured = Rc::clone(&observations);
+        engine.set_replay_observer(Some(Box::new(move || captured.set(captured.get() + 1))));
+
+        engine.dispose();
+
+        assert_eq!(Rc::strong_count(&observations), 1);
     }
 
     #[rstest]
