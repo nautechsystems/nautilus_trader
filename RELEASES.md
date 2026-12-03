@@ -28,6 +28,8 @@ Released on TBD (UTC).
 - Fixed backtest reset carrying order ID counters and runtime state across runs (#5806), thanks @costajohnt and @sronix
 - Fixed `LiveNode` disposal hanging when Redis cache writes stall (#5737)
 - Fixed Redis message-bus workers staying active after asynchronous close
+- Fixed replay when the snapshot covers a legacy flip fill and Redis already holds the replacement
+- Fixed duplicate Redis position writes when replaying legacy flip openings and ignored fills
 - Fixed Architect AX loading delisted instruments into the instrument catalog
 - Fixed blockchain restart recovery leaving partially filled BUY swap orders open
 - Fixed blockchain reconnect keeping a stale in-flight slot that blocked new transactions

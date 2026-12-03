@@ -24,7 +24,7 @@ use std::{fmt::Display, path::PathBuf};
 
 use indexmap::IndexMap;
 use nautilus_common::{
-    cache::Cache,
+    cache::{Cache, CacheSnapshotRef},
     messages::{
         data::{
             BarsResponse, FundingRatesResponse, InstrumentResponse, InstrumentsResponse,
@@ -44,7 +44,8 @@ use nautilus_model::{
         AccountState, OrderEventAny, OrderFillVoided, OrderFilled, OrderInitialized,
         PositionAdjusted, PositionChanged, PositionClosed, PositionOpened,
     },
-    identifiers::{ClientId, InstrumentId, PositionId},
+    identifiers::{ClientId, ClientOrderId, InstrumentId, PositionId},
+    instruments::InstrumentAny,
     orders::{Order, OrderAny},
     position::{Position, PositionFillOutcome, PositionReplayEvent},
     types::{
@@ -107,7 +108,7 @@ pub use catalog::ParquetReplayCatalog;
 pub struct CacheReplayReport {
     /// Replay bounds derived from the latest snapshot anchor.
     pub plan: SnapshotReplayPlan,
-    /// Number of entries applied to cache state.
+    /// Number of entries applied or accepted as no-ops.
     pub applied_entries: usize,
     /// Number of event-store entries that do not have a cache replay rule yet.
     pub ignored_entries: usize,
@@ -628,9 +629,18 @@ impl CacheReplayError {
 }
 
 #[derive(Default)]
-struct CacheReplayContext {
+struct CacheReplayContext<'a> {
     allow_deferred_flips: bool,
+    anchor: Option<ReplayAnchor<'a>>,
     pending_flips: Vec<PendingFlip>,
+    ignored_fills: IndexMap<PositionId, OrderFilled>,
+}
+
+struct ReplayAnchor<'a> {
+    seq: u64,
+    position_id: PositionId,
+    snapshot_index: usize,
+    read_entry: &'a dyn Fn(u64) -> Result<Option<EventStoreEntry>, EventStoreError>,
 }
 
 struct PendingFlip {
@@ -641,14 +651,21 @@ struct PendingFlip {
     // An ignored closing fragment cannot require an opening. Older engines could
     // still publish lifecycle notifications for it.
     ignored_closing_fill: Option<OrderFilled>,
+    predecessor: FlipPredecessor,
 }
 
-impl CacheReplayContext {
-    fn for_snapshot_tail() -> Self {
-        Self {
-            allow_deferred_flips: true,
-            pending_flips: Vec::new(),
-        }
+#[derive(Clone, Copy)]
+enum FlipPredecessor {
+    Current,
+    Anchored,
+    Replaced { snapshot_index: usize },
+}
+
+impl CacheReplayContext<'_> {
+    fn anchor_matches(&self, position_id: PositionId) -> bool {
+        self.anchor
+            .as_ref()
+            .is_some_and(|anchor| anchor.position_id == position_id)
     }
 
     fn contains_flip_source(&self, fill: &OrderFilled) -> bool {
@@ -659,14 +676,56 @@ impl CacheReplayContext {
         })
     }
 
-    fn is_legacy_ignored_change(&self, position: &Position, changed: &PositionChanged) -> bool {
-        self.pending_flips.iter().any(|pending| {
-            pending.source_position_id == position.id
-                && pending.ignored_closing_fill.as_ref().is_some_and(|fill| {
-                    PositionChanged::create(position, fill, changed.event_id, changed.ts_init)
-                        == *changed
-                })
-        })
+    fn discard_ignored_fill(
+        &mut self,
+        position_id: Option<PositionId>,
+        client_order_id: ClientOrderId,
+    ) {
+        self.pending_flips.retain(|pending| {
+            pending.ignored_closing_fill.is_none()
+                || (Some(pending.source_position_id) != position_id
+                    && pending.opening_fill.client_order_id != client_order_id)
+        });
+
+        if let Some(position_id) = position_id {
+            self.ignored_fills.swap_remove(&position_id);
+        }
+    }
+
+    fn legacy_ignored_change_matches(
+        &self,
+        cache: &Cache,
+        position: &Position,
+        changed: &PositionChanged,
+    ) -> Option<bool> {
+        let matches_change = |prior: &Position, fill: &OrderFilled| {
+            let mut expected =
+                PositionChanged::create(prior, fill, changed.event_id, changed.ts_init);
+            expected.position_id = position.id;
+            expected == *changed
+        };
+
+        if let Some(fill) = self.ignored_fills.get(&position.id) {
+            return Some(matches_change(position, fill));
+        }
+
+        let (fill, predecessor) = self.pending_flips.iter().find_map(|pending| {
+            if pending.source_position_id != position.id {
+                return None;
+            }
+
+            let fill = pending.ignored_closing_fill.as_ref()?;
+            Some((fill, pending.predecessor))
+        })?;
+
+        let prior = match predecessor {
+            FlipPredecessor::Replaced { snapshot_index } => {
+                cache.position_snapshot_at_index(&position.id, snapshot_index)?
+            }
+            FlipPredecessor::Current | FlipPredecessor::Anchored => position,
+        };
+
+        Some(matches_change(prior, fill))
     }
 
     fn take_flip_for_opening(
@@ -679,6 +738,12 @@ impl CacheReplayContext {
             .iter()
             .enumerate()
             .filter_map(|(index, pending)| {
+                if matches!(pending.predecessor, FlipPredecessor::Replaced { .. })
+                    && pending.source_position_id == opened.position_id
+                {
+                    return Some(index);
+                }
+
                 let fill = &pending.opening_fill;
                 (fill.trader_id == opened.trader_id
                     && fill.strategy_id == opened.strategy_id
@@ -689,6 +754,8 @@ impl CacheReplayContext {
                     && fill.last_qty == opened.last_qty
                     && fill.last_px == opened.last_px
                     && fill.currency == opened.currency
+                    && (matches!(pending.predecessor, FlipPredecessor::Current)
+                        || pending.source_position_id == opened.position_id)
                     && (pending.ignored_closing_fill.is_none() || fill.ts_event == opened.ts_event))
                     .then_some(index)
             });
@@ -740,6 +807,137 @@ impl CacheReplayContext {
             ),
         })
     }
+
+    fn recover_anchor_flip(
+        &mut self,
+        cache: &Cache,
+        position_id: PositionId,
+    ) -> Result<(), CacheReplayError> {
+        if let Some(anchor) = self
+            .anchor
+            .take_if(|anchor| anchor.position_id == position_id)
+            && let Some(pending) = anchor.recover_flip(cache)?
+        {
+            self.pending_flips.push(pending);
+        }
+
+        Ok(())
+    }
+}
+
+impl<'a> ReplayAnchor<'a> {
+    fn for_position(
+        anchor: &SnapshotAnchor,
+        read_entry: &'a dyn Fn(u64) -> Result<Option<EventStoreEntry>, EventStoreError>,
+    ) -> Option<Self> {
+        let reference = anchor
+            .blob_ref
+            .strip_prefix(CacheSnapshotRef::POSITION_PREFIX)?;
+        let (position_id, index) = reference.rsplit_once('/')?;
+        Some(Self {
+            seq: anchor.high_watermark,
+            position_id: PositionId::new_checked(position_id).ok()?,
+            snapshot_index: index.parse().ok()?,
+            read_entry,
+        })
+    }
+
+    fn recover_flip(self, cache: &Cache) -> Result<Option<PendingFlip>, CacheReplayError> {
+        let position_id = self.position_id;
+
+        let Some(prior) = cache.position_snapshot_at_index(&position_id, self.snapshot_index)
+        else {
+            return Ok(None);
+        };
+
+        if !prior.is_open() || cache.oms_type(&position_id) != Some(OmsType::Netting) {
+            return Ok(None);
+        }
+
+        let Some(current) = cache.position(&position_id) else {
+            return Ok(None);
+        };
+
+        // Only the legacy producer anchored an open predecessor while reversing it
+        let Some(entry) = (self.read_entry)(self.seq)? else {
+            return Ok(None);
+        };
+
+        if entry.payload_type != PAYLOAD_TYPE_ORDER_FILLED {
+            return Ok(None);
+        }
+
+        let fill = decode_payload::<OrderFilled>(&entry)?;
+        if fill.position_id != Some(position_id)
+            || fill.instrument_id != prior.instrument_id
+            || !prior.is_opposite_side(fill.order_side)
+            || fill.last_qty <= prior.quantity
+        {
+            return Ok(None);
+        }
+
+        let (closing_fill, mut opening_fill) = fill
+            .split_for_position_flip(prior.quantity, Some(position_id), fill.event_id)
+            .map_err(|e| apply_error(&entry, e))?;
+
+        let predecessor = if matches_legacy_flip_predecessor(prior, &current) {
+            let mut current = current.clone();
+            let outcome = apply_result(&entry, current.try_apply_with_outcome(&closing_fill))?;
+            if outcome != PositionFillOutcome::Ignored {
+                return Ok(None);
+            }
+
+            FlipPredecessor::Anchored
+        } else {
+            let Some(opening) = current.events.first() else {
+                return Ok(None);
+            };
+
+            if !match_persisted_flip_opening(&entry, &mut opening_fill, &closing_fill, opening)? {
+                return Ok(None);
+            }
+
+            FlipPredecessor::Replaced {
+                snapshot_index: self.snapshot_index,
+            }
+        };
+
+        Ok(Some(PendingFlip {
+            source_seq: self.seq,
+            source_position_id: position_id,
+            oms_type: OmsType::Netting,
+            opening_fill,
+            ignored_closing_fill: Some(closing_fill),
+            predecessor,
+        }))
+    }
+}
+
+fn match_persisted_flip_opening(
+    entry: &EventStoreEntry,
+    reconstructed: &mut OrderFilled,
+    closing: &OrderFilled,
+    persisted: &OrderFilled,
+) -> Result<bool, CacheReplayError> {
+    reconstructed.event_id = persisted.event_id;
+    let mut persisted_identity = persisted.clone();
+    persisted_identity.commission = reconstructed.commission;
+    if *reconstructed != persisted_identity {
+        return Ok(false);
+    }
+
+    if persisted.commission != reconstructed.commission
+        && legacy_opening_commission(reconstructed, closing)
+            .is_none_or(|commission| persisted.commission != Some(commission))
+    {
+        return Err(apply_error(
+            entry,
+            "persisted flip opening commission differs from the covered fill",
+        ));
+    }
+
+    reconstructed.commission = persisted.commission;
+    Ok(true)
 }
 
 /// Replays the cache snapshot tail after the caller restores the cache-owned snapshot blob.
@@ -749,6 +947,9 @@ impl CacheReplayContext {
 /// [`SnapshotAnchor::blob_ref`] and validate it against
 /// [`SnapshotAnchor::content_hash`]. When `anchor` is `None`, restore starts from
 /// event-store seq `1` and the hook may be a no-op.
+///
+/// For a legacy NETTING flip, replay may read the entry at [`SnapshotAnchor::high_watermark`]
+/// solely to match the following position events.
 ///
 /// This is a bootstrap path: it mutates cache state directly and never publishes replay
 /// entries to the live message bus.
@@ -775,17 +976,15 @@ where
 
     let mut applied_entries = 0;
     let mut ignored_entries = 0;
-    let mut context = CacheReplayContext::for_snapshot_tail();
-
-    // The portfolio endpoint captures the fill before a legacy flip archives its predecessor
-    if !plan.is_empty()
-        && let Some(anchor) = &plan.anchor
-        && let Some(entry) = reader.scan_seq(anchor.high_watermark)?
-        && entry.payload_type == PAYLOAD_TYPE_ORDER_FILLED
-    {
-        let fill = decode_payload::<OrderFilled>(&entry)?;
-        apply_flip_fill(cache, &entry, &fill, &mut context, true)?;
-    }
+    let read_entry = |seq| reader.scan_seq(seq);
+    let mut context = CacheReplayContext {
+        allow_deferred_flips: true,
+        anchor: plan
+            .anchor
+            .as_ref()
+            .and_then(|anchor| ReplayAnchor::for_position(anchor, &read_entry)),
+        ..CacheReplayContext::default()
+    };
 
     for entry in scan {
         let entry = entry?;
@@ -1247,18 +1446,20 @@ pub fn restore_cache_snapshot_blob(
 
 /// Applies one event-store entry to cache state when a replay rule exists.
 ///
-/// Returns `Ok(true)` when the entry changed cache state and `Ok(false)` when the
-/// payload is outside the current cache bootstrap replay surface, or when the entry's
+/// Returns `Ok(true)` when replay applies the entry or accepts it as a no-op, and `Ok(false)`
+/// when the payload is outside the cache bootstrap replay surface or when the entry's
 /// position target cannot be established (a position event's target is absent, or a
 /// fill's instrument is missing so the position cannot open). The latter paths log a
 /// warning so the report's ignored count surfaces the divergence instead of claiming
 /// a full apply.
 ///
+/// Replay applies an ignored historical fill to its order.
+///
 /// # Errors
 ///
 /// Returns an error if a supported payload cannot be decoded or the decoded payload cannot be
-/// applied to the cache. Position reversals require [`replay_cache_snapshot_tail`] so the following
-/// [`PositionOpened`] event can complete the transition.
+/// applied to the cache. A reversal whose closing leg applies requires
+/// [`replay_cache_snapshot_tail`] to match the following [`PositionOpened`] event.
 pub fn apply_cache_replay_entry(
     cache: &mut Cache,
     entry: &EventStoreEntry,
@@ -1343,14 +1544,11 @@ fn apply_cache_replay_entry_with_context(
         PAYLOAD_TYPE_ORDER_FILLED => return apply_order_filled(cache, entry, context),
         PAYLOAD_TYPE_ORDER_FILL_VOIDED => {
             let fill_voided = decode_payload::<OrderFillVoided>(entry)?;
-            apply_fill_void_to_order_and_positions(cache, entry, &fill_voided)?;
+            apply_fill_void_to_order_and_positions(cache, entry, &fill_voided, context)?;
         }
         PAYLOAD_TYPE_POSITION_OPENED => {
             let opened = decode_payload::<PositionOpened>(entry)?;
-            if let Some(applied) = apply_pending_flip_opened(cache, entry, &opened, context)? {
-                return Ok(applied);
-            }
-            return apply_position_opened(cache, entry, &opened);
+            return apply_position_opened(cache, entry, &opened, context);
         }
         PAYLOAD_TYPE_POSITION_CHANGED => {
             let changed = decode_payload::<PositionChanged>(entry)?;
@@ -1491,6 +1689,13 @@ fn apply_order_filled(
         ));
     }
     let fill = decode_payload::<OrderFilled>(entry)?;
+    if fill
+        .position_id
+        .is_some_and(|position_id| context.anchor_matches(position_id))
+    {
+        context.anchor = None;
+    }
+
     let event = OrderEventAny::Filled(fill.clone());
     let orderless_leg_fill = is_orderless_leg_fill(cache, &fill);
     if !orderless_leg_fill {
@@ -1501,12 +1706,12 @@ fn apply_order_filled(
         return Ok(true);
     }
 
-    let flip_applied = apply_flip_fill(cache, entry, &fill, context, false)?;
+    let flip_applied = apply_flip_fill(cache, entry, &fill, context)?;
     if flip_applied {
         return Ok(true);
     }
 
-    apply_fill_to_position(cache, entry, &fill, orderless_leg_fill)
+    apply_fill_to_position(cache, entry, &fill, orderless_leg_fill, context)
 }
 
 #[derive(Deserialize)]
@@ -1520,18 +1725,12 @@ fn apply_flip_fill(
     entry: &EventStoreEntry,
     fill: &OrderFilled,
     context: &mut CacheReplayContext,
-    at_anchor: bool,
 ) -> Result<bool, CacheReplayError> {
     if context.contains_flip_source(fill) {
         return Ok(true);
     }
 
-    // A later fill on this position or order cannot complete an ignored flip's lifecycle
-    context.pending_flips.retain(|pending| {
-        pending.ignored_closing_fill.is_none()
-            || (Some(pending.source_position_id) != fill.position_id
-                && pending.opening_fill.client_order_id != fill.client_order_id)
-    });
+    context.discard_ignored_fill(fill.position_id, fill.client_order_id);
 
     let Some(position_id) = fill.position_id else {
         return Ok(false);
@@ -1554,35 +1753,28 @@ fn apply_flip_fill(
             return Ok(false);
         }
 
-        if !context.allow_deferred_flips {
-            return Err(apply_error(
-                entry,
-                "position flip requires snapshot-tail replay context to match the following PositionOpened event",
-            ));
-        }
-
         position.clone()
     };
 
     let oms_type = cache.oms_type(&position_id).unwrap_or(OmsType::Unspecified);
-
-    if at_anchor
-        && (oms_type != OmsType::Netting || !legacy_flip_predecessor_is_archived(cache, &position))
-    {
-        return Ok(false);
-    }
 
     let (closing_fill, opening_fill) = fill
         .split_for_position_flip(position.quantity, None, fill.event_id)
         .map_err(|e| apply_error(entry, e))?;
     let outcome = apply_result(entry, position.try_apply_with_outcome(&closing_fill))?;
     let ignored_closing_fill = match outcome {
-        // An anchored fill supplies legacy provenance without applying either leg again
-        PositionFillOutcome::Applied if at_anchor => return Ok(false),
         PositionFillOutcome::Applied => {
+            if !context.allow_deferred_flips {
+                return Err(apply_error(
+                    entry,
+                    "position flip requires snapshot-tail replay context to match the following PositionOpened event",
+                ));
+            }
+
             apply_result(entry, cache.update_position(&position))?;
             None
         }
+        PositionFillOutcome::Ignored if !context.allow_deferred_flips => return Ok(true),
         PositionFillOutcome::Ignored => Some(closing_fill),
     };
 
@@ -1592,6 +1784,7 @@ fn apply_flip_fill(
         oms_type,
         opening_fill,
         ignored_closing_fill,
+        predecessor: FlipPredecessor::Current,
     });
 
     Ok(true)
@@ -1607,6 +1800,7 @@ fn apply_pending_flip_opened(
         opening_fill,
         oms_type,
         ignored_closing_fill,
+        predecessor,
         ..
     }) = context.take_flip_for_opening(entry, opened)?
     else {
@@ -1626,9 +1820,35 @@ fn apply_pending_flip_opened(
         })?;
 
     let index_order = !is_orderless_leg_fill(cache, &opening_fill);
-    let position = apply_result(entry, Position::new_checked(&instrument, opening_fill))?;
-    validate_position_opened(entry, &position, opened)?;
+
+    if matches!(predecessor, FlipPredecessor::Replaced { .. }) {
+        let position = apply_result(
+            entry,
+            Position::new_checked(&instrument, opening_fill.clone()),
+        )?;
+        let expected =
+            PositionOpened::create(&position, &opening_fill, opened.event_id, opened.ts_init);
+        if expected != *opened {
+            return Err(apply_error(
+                entry,
+                "position opening differs from persisted flip",
+            ));
+        }
+
+        return Ok(Some(true));
+    }
+
+    let mut position = reconstruct_flip_opening(
+        entry,
+        &instrument,
+        opened,
+        opening_fill,
+        ignored_closing_fill.as_ref(),
+    )?;
+    set_position_opened(&mut position, opened);
+
     if oms_type == OmsType::Netting
+        && matches!(predecessor, FlipPredecessor::Current)
         && let Some(prior) = cache.position_owned(&opened.position_id)
         && (ignored_closing_fill.is_none() || !legacy_flip_predecessor_is_archived(cache, &prior))
     {
@@ -1640,7 +1860,49 @@ fn apply_pending_flip_opened(
         cache.replace_position(&position, oms_type, index_order, true),
     )?;
 
-    apply_position_opened(cache, entry, opened).map(Some)
+    Ok(Some(true))
+}
+
+fn reconstruct_flip_opening(
+    entry: &EventStoreEntry,
+    instrument: &InstrumentAny,
+    opened: &PositionOpened,
+    mut opening: OrderFilled,
+    ignored_closing: Option<&OrderFilled>,
+) -> Result<Position, CacheReplayError> {
+    let position = apply_result(entry, Position::new_checked(instrument, opening.clone()))
+        .and_then(|position| {
+            validate_position_opened(entry, &position, opened)?;
+            Ok(position)
+        });
+
+    if position.is_ok() {
+        return position;
+    }
+
+    let Some(commission) =
+        ignored_closing.and_then(|closing| legacy_opening_commission(&opening, closing))
+    else {
+        return position;
+    };
+
+    opening.commission = Some(commission);
+    let legacy_position = apply_result(entry, Position::new_checked(instrument, opening))?;
+    validate_position_opened(entry, &legacy_position, opened)?;
+    Ok(legacy_position)
+}
+
+fn legacy_opening_commission(opening: &OrderFilled, closing: &OrderFilled) -> Option<Money> {
+    let total = opening.commission?.checked_add(closing.commission?)?;
+    let closing_qty = closing.last_qty.as_decimal();
+    let total_qty = closing_qty.checked_add(opening.last_qty.as_decimal())?;
+    let closing_fraction = closing_qty.checked_div(total_qty)?;
+    let share = total.as_decimal().checked_mul(closing_fraction)?;
+
+    // Legacy producers rounded the closing share before subtracting it from the total
+    let rounded = share.round_dp(u32::from(total.currency.precision));
+    let closing = Money::from_decimal(rounded, total.currency).ok()?;
+    total.checked_sub(closing)
 }
 
 fn legacy_flip_predecessor_is_archived(cache: &Cache, prior: &Position) -> bool {
@@ -1649,17 +1911,18 @@ fn legacy_flip_predecessor_is_archived(cache: &Cache, prior: &Position) -> bool 
     };
 
     cache
-        .position_snapshots_from(&prior.id, index)
-        .first()
-        .is_some_and(|snapshot| {
-            snapshot.is_open()
-                && snapshot.ts_opened == prior.ts_opened
-                && snapshot.ts_last == prior.ts_last
-                && snapshot.events == prior.events
-                && snapshot.adjustments == prior.adjustments
-                && snapshot.avg_px_open == prior.avg_px_open
-                && snapshot.realized_pnl == prior.realized_pnl
-        })
+        .position_snapshot_at_index(&prior.id, index)
+        .is_some_and(|snapshot| matches_legacy_flip_predecessor(snapshot, prior))
+}
+
+fn matches_legacy_flip_predecessor(snapshot: &Position, prior: &Position) -> bool {
+    snapshot.is_open()
+        && snapshot.ts_opened == prior.ts_opened
+        && snapshot.ts_last == prior.ts_last
+        && snapshot.events == prior.events
+        && snapshot.adjustments == prior.adjustments
+        && snapshot.avg_px_open == prior.avg_px_open
+        && snapshot.realized_pnl == prior.realized_pnl
 }
 
 // Returns `Ok(true)` when the position side applied (no position association, or an
@@ -1670,6 +1933,7 @@ fn apply_fill_to_position(
     entry: &EventStoreEntry,
     fill: &OrderFilled,
     orderless_leg_fill: bool,
+    context: &mut CacheReplayContext,
 ) -> Result<bool, CacheReplayError> {
     let Some(position_id) = fill.position_id else {
         return Ok(true);
@@ -1680,10 +1944,15 @@ fn apply_fill_to_position(
     }
 
     if cache.position(&position_id).is_some() {
-        apply_result(
+        let position = apply_result(
             entry,
             cache.update_position_from_fill_if_applied(position_id, fill),
         )?;
+
+        if position.is_none() && context.allow_deferred_flips {
+            context.ignored_fills.insert(position_id, fill.clone());
+        }
+
         return Ok(true);
     }
 
@@ -1729,6 +1998,7 @@ fn apply_fill_void_to_order_and_positions(
     cache: &mut Cache,
     entry: &EventStoreEntry,
     fill_voided: &OrderFillVoided,
+    context: &mut CacheReplayContext,
 ) -> Result<(), CacheReplayError> {
     let event = OrderEventAny::FillVoided(fill_voided.clone());
     let order = cache
@@ -1756,7 +2026,7 @@ fn apply_fill_void_to_order_and_positions(
             if settlement_close(cache, &fill_voided.instrument_id).is_none()
                 && !option_is_settled(cache, fill_voided.account_id, fill_voided.instrument_id) =>
         {
-            prepare_fill_void_positions(cache, entry, fill_voided, original_fill.event_id)?
+            prepare_fill_void_positions(cache, entry, fill_voided, original_fill.event_id, context)?
         }
         _ => Vec::new(),
     };
@@ -1773,6 +2043,7 @@ fn prepare_fill_void_positions(
     entry: &EventStoreEntry,
     fill_voided: &OrderFillVoided,
     source_event_id: UUID4,
+    context: &mut CacheReplayContext,
 ) -> Result<Vec<Position>, CacheReplayError> {
     let fragments = collect_fill_void_fragments(cache, entry, fill_voided, source_event_id)?;
     let allocations = allocate_fill_void_fragments(entry, fill_voided, &fragments)?;
@@ -1800,6 +2071,12 @@ fn prepare_fill_void_positions(
                     && record.event.trade_id == fill_voided.trade_id
             })
             .map(|record| (record.voided_qty, record.commission_voided));
+
+        context.discard_ignored_fill(Some(position_id), fill_voided.client_order_id);
+        context
+            .anchor
+            .take_if(|anchor| anchor.position_id == position_id);
+
         if previous == Some((voided_qty, commission_voided)) {
             continue;
         }
@@ -1991,14 +2268,63 @@ fn apply_position_opened(
     cache: &mut Cache,
     entry: &EventStoreEntry,
     opened: &PositionOpened,
+    context: &mut CacheReplayContext,
 ) -> Result<bool, CacheReplayError> {
+    let cached_needs_anchor = context
+        .anchor
+        .as_ref()
+        .filter(|anchor| anchor.position_id == opened.position_id)
+        .and_then(|anchor| {
+            cached_position_opening_needs_anchor(cache, opened, anchor.snapshot_index)
+        });
+
+    if cached_needs_anchor != Some(false) {
+        context.recover_anchor_flip(cache, opened.position_id)?;
+    }
+
+    if let Some(applied) = apply_pending_flip_opened(cache, entry, opened, context)? {
+        return Ok(applied);
+    }
+
+    if cached_needs_anchor.is_some() {
+        return Ok(true);
+    }
+
     let Some(mut position) = cache.position_owned(&opened.position_id) else {
         warn_position_skip(entry, opened.position_id);
         return Ok(false);
     };
 
     validate_position_opened(entry, &position, opened)?;
+    set_position_opened(&mut position, opened);
 
+    apply_result(entry, cache.update_position(&position))?;
+    Ok(true)
+}
+
+fn cached_position_opening_needs_anchor(
+    cache: &Cache,
+    opened: &PositionOpened,
+    snapshot_index: usize,
+) -> Option<bool> {
+    let position = cache.position(&opened.position_id)?;
+    let fill = position.events.first()?;
+    if position.ts_opened != opened.ts_event
+        || position.ts_last != opened.ts_event
+        || PositionOpened::create(&position, fill, opened.event_id, opened.ts_init) != *opened
+    {
+        return None;
+    }
+
+    Some(
+        fill.causation_id.is_some()
+            && cache
+                .position_snapshot_at_index(&position.id, snapshot_index)
+                .is_some_and(|prior| prior.is_open() && prior.is_opposite_side(fill.order_side)),
+    )
+}
+
+fn set_position_opened(position: &mut Position, opened: &PositionOpened) {
     position.trader_id = opened.trader_id;
     position.strategy_id = opened.strategy_id;
     position.id = opened.position_id;
@@ -2009,9 +2335,6 @@ fn apply_position_opened(
     position.ts_last = opened.ts_event;
     position.ts_closed = None;
     position.duration_ns = DurationNanos::default();
-
-    apply_result(entry, cache.update_position(&position))?;
-    Ok(true)
 }
 
 fn validate_position_opened(
@@ -2057,12 +2380,33 @@ fn apply_position_changed(
     cache: &mut Cache,
     entry: &EventStoreEntry,
     changed: &PositionChanged,
-    context: &CacheReplayContext,
+    context: &mut CacheReplayContext,
 ) -> Result<bool, CacheReplayError> {
+    if context.anchor_matches(changed.position_id)
+        && cache
+            .position(&changed.position_id)
+            .is_some_and(|position| position_change_is_cached(&position, changed))
+    {
+        return Ok(true);
+    }
+
+    context.recover_anchor_flip(cache, changed.position_id)?;
+
     let Some(mut position) = cache.position_owned(&changed.position_id) else {
         warn_position_skip(entry, changed.position_id);
         return Ok(false);
     };
+
+    if let Some(matches) = context.legacy_ignored_change_matches(cache, &position, changed) {
+        if matches || position_change_is_cached(&position, changed) {
+            return Ok(true);
+        }
+
+        return Err(apply_error(
+            entry,
+            "position change differs from the ignored fill",
+        ));
+    }
 
     let journal = (
         position.instrument_id,
@@ -2101,12 +2445,6 @@ fn apply_position_changed(
         ));
     }
 
-    if context.is_legacy_ignored_change(&position, changed) {
-        // The old notification carries the fragment's timestamp even though the
-        // position kept its original timestamp and accounting.
-        return Ok(true);
-    }
-
     position.trader_id = changed.trader_id;
     position.strategy_id = changed.strategy_id;
     position.id = changed.position_id;
@@ -2118,6 +2456,21 @@ fn apply_position_changed(
 
     apply_result(entry, cache.update_position(&position))?;
     Ok(true)
+}
+
+fn position_change_is_cached(position: &Position, changed: &PositionChanged) -> bool {
+    let replayed_fill = match position.replay_events.last() {
+        Some(PositionReplayEvent::Filled(fill)) => Some(fill),
+        _ => None,
+    };
+
+    position.ts_last == changed.ts_event
+        && replayed_fill
+            .or_else(|| position.events.last())
+            .is_some_and(|fill| {
+                PositionChanged::create(position, fill, changed.event_id, changed.ts_init)
+                    == *changed
+            })
 }
 
 fn apply_position_closed(
@@ -2446,16 +2799,20 @@ mod tests {
         EventStoreReader::new(backend)
     }
 
-    fn reader_with_anchor(anchor_seq: u64) -> (EventStoreReader<MemoryBackend>, AccountState) {
-        let anchored = cash_account_state();
+    fn reader_with_anchor(
+        anchor_seq: u64,
+        corrupt_covered_row: bool,
+    ) -> (EventStoreReader<MemoryBackend>, AccountState) {
+        let mut anchored = append_account_state(1, &cash_account_state());
+        if corrupt_covered_row {
+            anchored.entry.payload = Bytes::new();
+        }
+
         let replayed = cash_account_state_million_usd("200 USD", "0 USD", "200 USD");
         let mut backend = MemoryBackend::new();
         backend.open_run(manifest("run-replay")).expect("open");
         backend
-            .append_batch(&[
-                append_account_state(1, &anchored),
-                append_account_state(2, &replayed),
-            ])
+            .append_batch(&[anchored, append_account_state(2, &replayed)])
             .expect("append");
         backend
             .record_snapshot_anchor(SnapshotAnchor::new(anchor_seq, "cache://account", "hash"))
@@ -3569,8 +3926,17 @@ mod tests {
     }
 
     #[rstest]
-    fn replay_restores_snapshot_before_applying_tail() {
-        let (reader, replayed) = reader_with_anchor(1);
+    #[case::readable_anchor(false)]
+    #[case::unreadable_covered_row(true)]
+    fn replay_restores_snapshot_before_applying_tail(#[case] corrupt_covered_row: bool) {
+        let (reader, replayed) = reader_with_anchor(1, corrupt_covered_row);
+        if corrupt_covered_row {
+            assert!(matches!(
+                reader.scan_seq(1),
+                Err(EventStoreError::HashMismatch { seq: 1 })
+            ));
+        }
+
         let mut cache = Cache::default();
         let restored = cash_account_state_million_usd("100 USD", "0 USD", "100 USD");
         let restored_id = restored.account_id;
@@ -3597,7 +3963,7 @@ mod tests {
 
     #[rstest]
     fn replay_does_not_apply_entries_at_or_below_anchor_watermark() {
-        let (reader, _) = reader_with_anchor(2);
+        let (reader, _) = reader_with_anchor(2, false);
         let mut cache = Cache::default();
         let restored = cash_account_state_million_usd("100 USD", "0 USD", "100 USD");
         let restored_id = restored.account_id;
@@ -3619,6 +3985,88 @@ mod tests {
         assert_eq!(report.applied_entries, 0);
         assert_eq!(report.ignored_entries, 0);
         assert_eq!(account.events(), vec![restored]);
+    }
+
+    #[rstest]
+    #[case::opened(None)]
+    #[case::changed(Some(false))]
+    #[case::restated(Some(true))]
+    fn replay_accepts_cached_position_event_with_unreadable_covered_row(
+        #[case] restatement: Option<bool>,
+    ) {
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+        let position_id = PositionId::from("P-ORDINARY-ANCHOR");
+        let opening = OrderFilledSpec::builder()
+            .instrument_id(instrument.id())
+            .position_id(position_id)
+            .ts_event(UnixNanos::from(4))
+            .build();
+        let mut position = Position::new(&instrument, opening.clone());
+
+        let (fill, event) = if let Some(restatement) = restatement {
+            let mut fill = OrderFilled {
+                event_id: UUID4::new(),
+                ts_event: UnixNanos::from(5),
+                ..opening
+            };
+
+            if restatement {
+                fill.last_px = Price::from("1.11000");
+            } else {
+                fill.trade_id = TradeId::from("T-ORDINARY-INCREASE");
+            }
+
+            position.try_apply(&fill).unwrap();
+            let event = PositionChanged::create(&position, &fill, UUID4::new(), UnixNanos::from(6));
+            (fill, PositionEvent::PositionChanged(event))
+        } else {
+            let event =
+                PositionOpened::create(&position, &opening, UUID4::new(), UnixNanos::from(6));
+            (opening, PositionEvent::PositionOpened(event))
+        };
+
+        let mut cache = Cache::default();
+        cache.add_instrument(instrument).unwrap();
+        cache
+            .add_position_without_order(&position, OmsType::Netting)
+            .unwrap();
+        let snapshot = cache.snapshot_position_encoded(&position).unwrap();
+        let mut covered = append_order_event(1, &OrderEventAny::Filled(fill));
+        covered.entry.payload = Bytes::new();
+        let mut backend = MemoryBackend::new();
+        backend
+            .open_run(manifest("run-ordinary-position-anchor"))
+            .unwrap();
+        backend.append_batch(&[covered]).unwrap();
+        backend
+            .record_snapshot_anchor(SnapshotAnchor::new(
+                1,
+                snapshot.blob_ref,
+                compute_snapshot_content_hash(&snapshot.blob),
+            ))
+            .unwrap();
+        backend
+            .append_batch(&[append_position_event(2, &event)])
+            .unwrap();
+        let reader = EventStoreReader::new(backend);
+
+        assert!(matches!(
+            reader.scan_seq(1),
+            Err(EventStoreError::HashMismatch { seq: 1 })
+        ));
+        let report = restore_cache_snapshot_and_replay_tail(
+            &mut cache,
+            &reader,
+            restore_cache_snapshot_blob,
+        )
+        .unwrap();
+
+        assert_eq!((report.applied_entries, report.ignored_entries), (1, 0));
+        let replayed = cache.position_owned(&position_id).unwrap();
+        assert_eq!(
+            rmp_serde::to_vec_named(&replayed).unwrap(),
+            rmp_serde::to_vec_named(&position).unwrap()
+        );
     }
 
     #[rstest]
@@ -5514,7 +5962,10 @@ mod tests {
     }
 
     #[rstest]
-    fn order_fill_void_replay_updates_order_and_position() {
+    #[case::ordinary(None)]
+    #[case::after_ignored_fill(Some(false))]
+    #[case::already_voided_after_ignored_fill(Some(true))]
+    fn order_fill_void_replay_updates_order_and_position(#[case] previously_voided: Option<bool>) {
         let instrument = InstrumentAny::CurrencyPair(audusd_sim());
         let position_id = PositionId::from("P-VOID-001");
         let initialized = OrderInitializedSpec::builder()
@@ -5537,6 +5988,7 @@ mod tests {
             .account_id(submitted.account_id)
             .position_id(position_id)
             .commission(Money::from("1 USD"))
+            .ts_event(UnixNanos::from(3))
             .build();
         let fill_voided = OrderFillVoidedSpec::builder()
             .trader_id(filled.trader_id)
@@ -5555,19 +6007,91 @@ mod tests {
             .liquidity_side(filled.liquidity_side)
             .position_id(position_id)
             .is_reopened(true)
+            .ts_event(UnixNanos::from(6))
             .build();
-        let reader = reader_with_entries(
-            "run-fill-void-replay",
-            &[
-                append_order_event(1, &OrderEventAny::Initialized(initialized)),
-                append_order_event(2, &OrderEventAny::Submitted(submitted)),
-                append_order_event(3, &OrderEventAny::Accepted(accepted)),
-                append_order_event(4, &OrderEventAny::Filled(filled)),
-                append_order_event(5, &OrderEventAny::FillVoided(fill_voided.clone())),
-            ],
-        );
+        let mut expected = Position::new(&instrument, filled.clone());
+        expected
+            .apply_fill_void(
+                fill_voided.clone(),
+                fill_voided.voided_qty,
+                fill_voided.commission_voided,
+            )
+            .unwrap();
+        let mut changed =
+            PositionChanged::create(&expected, &filled, UUID4::new(), fill_voided.ts_init);
+        changed.last_qty = fill_voided.voided_qty;
+        changed.ts_event = fill_voided.ts_event;
+
         let mut cache = Cache::default();
         cache.add_instrument(instrument).expect("add instrument");
+        let mut entries = vec![
+            append_order_event(1, &OrderEventAny::Initialized(initialized)),
+            append_order_event(2, &OrderEventAny::Submitted(submitted)),
+            append_order_event(3, &OrderEventAny::Accepted(accepted)),
+            append_order_event(4, &OrderEventAny::Filled(filled.clone())),
+        ];
+
+        if let Some(previously_voided) = previously_voided {
+            let historical_open = OrderFilled {
+                trade_id: TradeId::from("T-VOID-HISTORICAL-OPEN"),
+                event_id: UUID4::new(),
+                ts_event: UnixNanos::from(1),
+                ..filled.clone()
+            };
+
+            let historical_close = OrderFilled {
+                trade_id: TradeId::from("T-VOID-HISTORICAL-CLOSE"),
+                order_side: OrderSide::Sell,
+                event_id: UUID4::new(),
+                ts_event: UnixNanos::from(2),
+                ..historical_open.clone()
+            };
+
+            let instrument = cache.instrument(&filled.instrument_id).unwrap();
+            let mut prior = Position::new(instrument, historical_open);
+            prior.try_apply(&historical_close).unwrap();
+            if previously_voided {
+                prior.try_apply(&filled).unwrap();
+                prior
+                    .apply_fill_void(
+                        fill_voided.clone(),
+                        fill_voided.voided_qty,
+                        fill_voided.commission_voided,
+                    )
+                    .unwrap();
+            }
+
+            cache
+                .add_position_without_order(&prior, OmsType::Netting)
+                .unwrap();
+
+            let ignored = OrderFilled {
+                client_order_id: ClientOrderId::from("O-VOID-HISTORICAL-DUPLICATE"),
+                venue_order_id: VenueOrderId::from("V-VOID-HISTORICAL-DUPLICATE"),
+                trade_id: historical_close.trade_id,
+                event_id: UUID4::new(),
+                ts_event: UnixNanos::from(4),
+                ..filled
+            };
+
+            entries.extend(
+                filled_order_events(&ignored)
+                    .iter()
+                    .enumerate()
+                    .map(|(index, event)| append_order_event(index as u64 + 5, event)),
+            );
+        }
+
+        let seq = entries.len() as u64 + 1;
+        entries.push(append_order_event(
+            seq,
+            &OrderEventAny::FillVoided(fill_voided.clone()),
+        ));
+        entries.push(append_position_event(
+            seq + 1,
+            &PositionEvent::PositionChanged(changed),
+        ));
+        let reader = reader_with_entries("run-fill-void-replay", &entries);
 
         let report = replay_cache_snapshot_tail(&mut cache, &reader).expect("replay");
         let order = cache.order_owned(&client_order_id).expect("order replayed");
@@ -5575,12 +6099,13 @@ mod tests {
             .position_owned(&position_id)
             .expect("position replayed");
 
-        assert_eq!(report.applied_entries, 5);
+        assert_eq!(report.applied_entries, entries.len());
         assert_eq!(report.ignored_entries, 0);
         assert_eq!(order.status(), OrderStatus::PartiallyFilled);
         assert_eq!(order.filled_qty(), Quantity::from(50_000));
         assert_eq!(order.voided_qty(), Quantity::from(50_000));
         assert_eq!(position.quantity, Quantity::from(50_000));
+        assert_eq!(position.ts_last, fill_voided.ts_event);
         assert_eq!(position.commissions(), vec![Money::from("0.60 USD")]);
         assert_eq!(position.fill_voids.len(), 1);
         assert_eq!(position.fill_voids[0].event, fill_voided);
@@ -6042,7 +6567,16 @@ mod tests {
         assert_eq!(replayed.ts_last, opened.ts_event);
 
         let fill_entry = append_order_event(2, &OrderEventAny::Filled(changed_fill.clone())).entry;
-        assert!(apply_fill_to_position(&mut cache, &fill_entry, &changed_fill, false).unwrap());
+        assert!(
+            apply_fill_to_position(
+                &mut cache,
+                &fill_entry,
+                &changed_fill,
+                false,
+                &mut CacheReplayContext::default()
+            )
+            .unwrap()
+        );
         assert!(apply_cache_replay_entry(&mut cache, &changed_entry).expect("apply changed"));
         let replayed = cache
             .position_owned(&position_id)
@@ -6058,7 +6592,16 @@ mod tests {
             rmp_serde::to_vec_named(&changed_position).unwrap()
         );
         let fill_entry = append_order_event(3, &OrderEventAny::Filled(closed_fill.clone())).entry;
-        assert!(apply_fill_to_position(&mut cache, &fill_entry, &closed_fill, false).unwrap());
+        assert!(
+            apply_fill_to_position(
+                &mut cache,
+                &fill_entry,
+                &closed_fill,
+                false,
+                &mut CacheReplayContext::default()
+            )
+            .unwrap()
+        );
         assert!(apply_cache_replay_entry(&mut cache, &closed_entry).expect("apply closed"));
         let replayed = cache
             .position_owned(&position_id)
@@ -6266,7 +6809,14 @@ mod tests {
             .add_position(&position, OmsType::Unspecified)
             .expect("seed position");
 
-        let applied = apply_fill_to_position(&mut cache, &entry, &fill, false).expect("apply fill");
+        let applied = apply_fill_to_position(
+            &mut cache,
+            &entry,
+            &fill,
+            false,
+            &mut CacheReplayContext::default(),
+        )
+        .expect("apply fill");
         let position = cache
             .position_owned(&position_id)
             .expect("position updated");
@@ -6317,7 +6867,14 @@ mod tests {
             .add_position(&position, OmsType::Unspecified)
             .expect("seed position");
 
-        let applied = apply_fill_to_position(&mut cache, &entry, &dup_fill, false).expect("apply");
+        let applied = apply_fill_to_position(
+            &mut cache,
+            &entry,
+            &dup_fill,
+            false,
+            &mut CacheReplayContext::default(),
+        )
+        .expect("apply");
         let position = cache
             .position_owned(&position_id)
             .expect("position updated");
@@ -6343,7 +6900,14 @@ mod tests {
         let entry = append_order_event(1, &OrderEventAny::Filled(fill.clone())).entry;
         let mut cache = Cache::default();
 
-        let applied = apply_fill_to_position(&mut cache, &entry, &fill, false).expect("apply");
+        let applied = apply_fill_to_position(
+            &mut cache,
+            &entry,
+            &fill,
+            false,
+            &mut CacheReplayContext::default(),
+        )
+        .expect("apply");
 
         assert!(
             !applied,
