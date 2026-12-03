@@ -35,6 +35,8 @@ Released on TBD (UTC).
 - Fixed Binance WebSocket signatures for non-ASCII symbols (#5796), thanks for reporting @vhuichen
 - Fixed blockchain restart recovery leaving partially filled BUY swap orders open
 - Fixed blockchain reconnect keeping a stale in-flight slot that blocked new transactions
+- Fixed blockchain HyperSync block feed stopping after height, request, or malformed-block failures
+- Fixed blockchain HyperSync DEX event feed not starting after its initial height request fails
 - Fixed Bybit duplicate `OrderAccepted` for reconciled orders that are later canceled or filled
 - Fixed Deribit data and execution repeated connect reporting ready while the WebSocket is reconnecting
 - Fixed Deribit execution startup reporting ready before the engine has the account

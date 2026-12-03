@@ -71,6 +71,9 @@ const DISCONNECT_TIMEOUT_SECS: u64 = 5;
 // Delay after a DEX stream reaches the indexed tip or a request fails without a server reset
 const STREAM_RETRY_DELAY: Duration = Duration::from_secs(1);
 
+// DEX cursor until the stream resolves its start height; no block number reaches this value
+const DEX_CURSOR_UNRESOLVED: u64 = u64::MAX;
+
 /// A client for interacting with a HyperSync API to retrieve blockchain data.
 #[derive(Debug)]
 pub struct HyperSyncClient {
@@ -143,7 +146,10 @@ impl HyperSyncClient {
     /// Starts, refreshes, or stops the live DEX event stream for one DEX.
     ///
     /// The stream query is open-ended (`to_block = None`) and the background task resumes from the
-    /// last HyperSync `next_block` whenever the stream reaches the current indexed tip.
+    /// last HyperSync `next_block` whenever the stream reaches the current indexed tip. Without a
+    /// saved cursor, the stream starts at the current indexed height, and the task retries a failed
+    /// height request.
+    ///
     /// Each distinct signature in `event_filters` becomes one log selection over its
     /// subscribed addresses, so only subscribed pool-event pairs match. Entries with
     /// empty address lists are ignored; an empty filter stops the stream.
@@ -174,17 +180,6 @@ impl HyperSyncClient {
             return;
         }
 
-        let from_block = match next_from_block {
-            Some(block) => block,
-            None => match self.client.get_height().await {
-                Ok(block) => block,
-                Err(e) => {
-                    log::error!("Failed to get HyperSync height for DEX event stream: {e}");
-                    return;
-                }
-            },
-        };
-
         let tx = if let Some(tx) = &self.tx {
             tx.clone()
         } else {
@@ -200,7 +195,11 @@ impl HyperSyncClient {
         };
         let stream_token = self.cancellation_token.child_token();
         let task_token = stream_token.clone();
-        let next_from_block = Arc::new(AtomicU64::new(from_block));
+
+        let next_from_block = Arc::new(AtomicU64::new(
+            next_from_block.unwrap_or(DEX_CURSOR_UNRESOLVED),
+        ));
+
         let task_next_from_block = Arc::clone(&next_from_block);
         let task_filter = filter.clone();
 
@@ -331,9 +330,10 @@ impl HyperSyncClient {
 
     /// Starts a background task that continuously polls for new blockchain blocks.
     ///
-    /// # Panics
-    ///
-    /// Panics if client height requests or block transformations fail.
+    /// The task retries a failed height or block request and resumes at the same block. It skips a
+    /// block that lacks a required field or has an out-of-range timestamp. Failures do not stop the
+    /// task; unsubscribing, disconnecting, dropping the client, or cancelling the client's
+    /// cancellation token stops it.
     pub fn subscribe_blocks(&mut self) {
         if self.blocks_task.is_some() {
             return;
@@ -484,7 +484,12 @@ impl HyperSyncClient {
     ) {
         log::debug!("Starting task 'blocks_feed");
 
-        let current_block_height = client.get_height().await.unwrap();
+        let Some(current_block_height) =
+            Self::wait_for_height(&client, 0, &cancellation_token).await
+        else {
+            return;
+        };
+
         let mut query = Self::construct_block_query(current_block_height, None);
 
         loop {
@@ -497,41 +502,34 @@ impl HyperSyncClient {
                     let response = match result {
                         Ok(response) => response,
                         Err(e) => {
-                            if e.downcast_ref::<RequestError>().is_some_and(RequestError::is_retryable) {
-                                log::warn!("HyperSync block request failed at block {}, retrying: {e}", query.from_block);
-                                let delay = Self::stream_retry_delay(&e);
-                                if Self::sleep_or_cancel(delay, &cancellation_token).await {
-                                    continue;
-                                }
-                            } else {
-                                log::error!("HyperSync block request failed: {e}");
+                            log::warn!("HyperSync block request failed at block {}, retrying: {e}", query.from_block);
+                            let delay = Self::stream_retry_delay(&e);
+                            if Self::sleep_or_cancel(delay, &cancellation_token).await {
+                                continue;
                             }
                             break;
                         }
                     };
 
                     for received_block in response.data.into_iter().flat_map(|batch| batch.blocks) {
-                        let block = transform_hypersync_block(chain, received_block).unwrap();
-                        let msg = BlockchainMessage::Block(block);
-                        if let Err(e) = tx.send(msg) {
-                            log::error!("Error sending message: {e}");
+                        match transform_hypersync_block(chain, received_block) {
+                            Ok(block) => {
+                                if let Err(e) = tx.send(BlockchainMessage::Block(block)) {
+                                    log::error!("Error sending message: {e}");
+                                }
+                            }
+                            Err(e) => log::error!("Skipping HyperSync block in the page from block {}: {e}", query.from_block),
                         }
                     }
 
                     if let Some(archive_block_height) = response.archive_height
                         && archive_block_height < response.next_block
+                        && Self::wait_for_height(&client, response.next_block, &cancellation_token)
+                            .await
+                            .is_none()
                     {
-                        while client.get_height().await.unwrap() < response.next_block {
-                            tokio::select! {
-                                () = cancellation_token.cancelled() => {
-                                    log::debug!("Blocks subscription task received cancellation signal during polling");
-                                    return;
-                                }
-                                () = tokio::time::sleep(Duration::from_millis(
-                                    BLOCK_POLLING_INTERVAL_MS,
-                                )) => {}
-                            }
-                        }
+                        log::debug!("Blocks subscription task received cancellation signal during polling");
+                        return;
                     }
 
                     if response.next_block == query.from_block
@@ -560,11 +558,19 @@ impl HyperSyncClient {
         log::debug!("Starting task 'dex_event_stream' for {dex}");
 
         loop {
-            let from_block = next_from_block.load(Ordering::Relaxed);
-            Self::wait_for_stream_start_block(&client, from_block, &cancellation_token).await;
-            if cancellation_token.is_cancelled() {
+            let cursor = Some(next_from_block.load(Ordering::Relaxed))
+                .filter(|&block| block != DEX_CURSOR_UNRESOLVED);
+
+            let Some(height) =
+                Self::wait_for_height(&client, cursor.unwrap_or(0), &cancellation_token).await
+            else {
                 break;
-            }
+            };
+
+            let from_block = cursor.unwrap_or_else(|| {
+                next_from_block.store(height, Ordering::Relaxed);
+                height
+            });
 
             let query =
                 Self::construct_contract_events_query(from_block, None, &filter.event_filters);
@@ -617,23 +623,28 @@ impl HyperSyncClient {
         log::debug!("Stopped task 'dex_event_stream' for {dex}");
     }
 
-    async fn wait_for_stream_start_block(
+    async fn wait_for_height(
         client: &JsonClient,
-        from_block: u64,
+        min_height: u64,
         cancellation_token: &tokio_util::sync::CancellationToken,
-    ) {
+    ) -> Option<u64> {
         loop {
-            let delay = match client.get_height().await {
-                Ok(height) if height >= from_block => return,
+            let result = tokio::select! {
+                () = cancellation_token.cancelled() => return None,
+                result = client.get_height() => result,
+            };
+
+            let delay = match result {
+                Ok(height) if height >= min_height => return Some(height),
                 Ok(_) => Duration::from_millis(BLOCK_POLLING_INTERVAL_MS),
                 Err(e) => {
-                    log::warn!("Failed to get HyperSync height for DEX event stream: {e}");
+                    log::warn!("Failed to get HyperSync height, retrying: {e:#}");
                     Self::stream_retry_delay(&e)
                 }
             };
 
             if !Self::sleep_or_cancel(delay, cancellation_token).await {
-                return;
+                return None;
             }
         }
     }
@@ -1377,6 +1388,7 @@ mod tests {
         }
 
         enum CancelDuring {
+            Height,
             Request,
             Reset,
         }
@@ -1405,7 +1417,8 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn live_stream_retries_at_the_same_cursor_and_cancels(
             #[case] blocks: bool,
-            #[values(CancelDuring::Request, CancelDuring::Reset)] cancel_during: CancelDuring,
+            #[values(CancelDuring::Height, CancelDuring::Request, CancelDuring::Reset)]
+            cancel_during: CancelDuring,
         ) {
             static INSTALL_LOGGER: Once = Once::new();
             INSTALL_LOGGER.call_once(|| {
@@ -1413,40 +1426,13 @@ mod tests {
                 log::set_max_level(log::LevelFilter::Debug);
             });
 
-            // Short virtual ticks give loopback I/O time to run before the next deadline
-            let clock = tokio::spawn(async {
-                let mut ticks = tokio::time::interval(Duration::from_millis(1));
-                loop {
-                    ticks.tick().await;
-                }
-            });
-
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}", listener.local_addr().unwrap());
-            let (requests_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
-            let app = Router::new()
-                .fallback(record_request)
-                .with_state(requests_tx);
-
-            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let clock = spawn_virtual_clock();
+            let (url, mut requests, server) = start_loopback_server().await;
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
             let client = Arc::new(json_client_with_retries(&url.parse().unwrap(), 1));
             let cancel = tokio_util::sync::CancellationToken::new();
-
-            let mut log: Value = serde_json::from_str(include_str!(
-                "../../test_data/pancakeswap_v3_set_fee_protocol_hypersync.json"
-            ))
-            .unwrap();
-            let topics = log.as_object_mut().unwrap().remove("topics").unwrap();
-            let signature = topics[0].as_str().unwrap();
-            let pool = log["address"].as_str().unwrap().parse::<Address>().unwrap();
-            log["block_number"] = json!(40);
-            log["topic0"] = json!(signature);
-            let mut page: Value =
-                serde_json::from_str(include_str!("../../test_data/hypersync/query_page.json"))
-                    .unwrap();
-            page["data"][0]["logs"] = json!([log]);
+            let (page, signature, pool) = fee_protocol_page();
 
             let stream = if blocks {
                 tokio::spawn(HyperSyncClient::run_block_stream(
@@ -1460,7 +1446,7 @@ mod tests {
                     DEX,
                     client,
                     tx,
-                    DexEventStreamFilter::new(vec![(signature.to_owned(), vec![pool])]),
+                    DexEventStreamFilter::new(vec![(signature.clone(), vec![pool])]),
                     get_dex_extended(Blockchain::Arbitrum, &DEX).unwrap(),
                     Arc::new(AtomicU64::new(40)),
                     cancel.clone(),
@@ -1511,25 +1497,27 @@ mod tests {
                     "archive_height": 43, "next_block": 44, "data": [],
                 })));
 
-                request(&mut requests, "/height", None)
-                    .await
-                    .reply(Json(json!({"height": 43})));
+                let polled = request(&mut requests, "/height", None).await;
+                if matches!(cancel_during, CancelDuring::Height) {
+                    return Some(polled);
+                }
+
+                polled.reply(Json(json!({"height": 43})));
                 request(&mut requests, "/height", None)
                     .await
                     .reply(Json(json!({"height": 44})));
 
                 let pending = request(&mut requests, "/query", Some(44)).await;
-                match cancel_during {
-                    CancelDuring::Request => Some(pending),
-                    CancelDuring::Reset => {
-                        pending.reply(StatusCode::SERVICE_UNAVAILABLE);
-                        request(&mut requests, "/query", Some(44))
-                            .await
-                            .reply_rate_limit("7")
-                            .await;
-                        None
-                    }
+                if matches!(cancel_during, CancelDuring::Reset) {
+                    pending.reply(StatusCode::SERVICE_UNAVAILABLE);
+                    request(&mut requests, "/query", Some(44))
+                        .await
+                        .reply_rate_limit("7")
+                        .await;
+                    return None;
                 }
+
+                Some(pending)
             };
 
             let pending = tokio::time::timeout(Duration::from_secs(10), drive)
@@ -1566,6 +1554,230 @@ mod tests {
             drop(pending);
             server.abort();
             clock.abort();
+        }
+
+        #[rstest]
+        #[tokio::test(start_paused = true)]
+        async fn block_stream_recovers_from_height_request_and_block_failures() {
+            let clock = spawn_virtual_clock();
+            let (url, mut requests, server) = start_loopback_server().await;
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let client = Arc::new(json_client_with_retries(&url.parse().unwrap(), 1));
+            let cancel = tokio_util::sync::CancellationToken::new();
+
+            let stream = tokio::spawn(HyperSyncClient::run_block_stream(
+                Blockchain::Arbitrum,
+                client,
+                tx,
+                cancel.clone(),
+            ));
+
+            let (mut page, _, _) = fee_protocol_page();
+            let block = page["data"][0]["blocks"][0].take();
+            page["data"][0]["blocks"] = json!([{"number": 39}, block]);
+            page["archive_height"] = json!(40);
+
+            let drive = async {
+                reject_and_await_retry(&mut requests, "/height", None)
+                    .await
+                    .reply(Json(json!({"height": 40})));
+                reject_and_await_retry(&mut requests, "/query", Some(40))
+                    .await
+                    .reply(Json(page));
+                reject_and_await_retry(&mut requests, "/height", None)
+                    .await
+                    .reply(Json(json!({"height": 41})));
+                request(&mut requests, "/query", Some(41)).await
+            };
+
+            let pending = tokio::time::timeout(Duration::from_secs(10), drive)
+                .await
+                .unwrap();
+
+            match rx.try_recv().unwrap() {
+                BlockchainMessage::Block(block) => assert_eq!(block.number, 40),
+                event => panic!("unexpected blockchain message: {event:?}"),
+            }
+
+            assert!(matches!(
+                rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ));
+
+            cancel.cancel();
+            tokio::time::timeout(Duration::from_secs(2), stream)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(requests.try_recv().is_err());
+            drop(pending);
+            server.abort();
+            clock.abort();
+        }
+
+        #[rstest]
+        #[tokio::test(start_paused = true)]
+        async fn dex_event_stream_resolves_and_keeps_start_height_after_failures() {
+            let clock = spawn_virtual_clock();
+            let (url, mut requests, server) = start_loopback_server().await;
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let client = Arc::new(json_client_with_retries(&url.parse().unwrap(), 1));
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let (_, signature, pool) = fee_protocol_page();
+
+            let stream = tokio::spawn(HyperSyncClient::run_dex_event_stream(
+                DEX,
+                client,
+                tx,
+                DexEventStreamFilter::new(vec![(signature, vec![pool])]),
+                get_dex_extended(Blockchain::Arbitrum, &DEX).unwrap(),
+                Arc::new(AtomicU64::new(DEX_CURSOR_UNRESOLVED)),
+                cancel.clone(),
+            ));
+
+            let drive = async {
+                reject_and_await_retry(&mut requests, "/height", None)
+                    .await
+                    .reply(Json(json!({"height": 0})));
+                request(&mut requests, "/query", Some(0))
+                    .await
+                    .reply(StatusCode::BAD_REQUEST);
+                request(&mut requests, "/height", None)
+                    .await
+                    .reply(Json(json!({"height": 45})));
+                request(&mut requests, "/query", Some(0)).await
+            };
+
+            let pending = tokio::time::timeout(Duration::from_secs(10), drive)
+                .await
+                .unwrap();
+
+            cancel.cancel();
+            tokio::time::timeout(Duration::from_secs(2), stream)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(requests.try_recv().is_err());
+            drop(pending);
+            server.abort();
+            clock.abort();
+        }
+
+        // The client spawns stream tasks on the shared live runtime, so this test runs in real time
+        #[rstest]
+        #[tokio::test]
+        async fn update_dex_event_stream_starts_in_task_and_resumes_cursor_on_refresh() {
+            let (url, mut requests, server) = start_loopback_server().await;
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+            let mut client = HyperSyncClient {
+                chain: Arc::new(Chain::new(Blockchain::Arbitrum, 42161)),
+                client: Arc::new(json_client_with_retries(&url.parse().unwrap(), 1)),
+                blocks_task: TaskSlot::new(),
+                blocks_cancellation_token: None,
+                dex_event_tasks: AHashMap::new(),
+                tx: Some(tx),
+                pool_addresses: AHashMap::new(),
+                cancellation_token: tokio_util::sync::CancellationToken::new(),
+            };
+
+            let (page, signature, pool) = fee_protocol_page();
+
+            // The call must return before HyperSync answers, so a HyperSync outage cannot block
+            // the data client's command loop.
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                client.update_dex_event_stream(DEX, vec![(signature.clone(), vec![pool])]),
+            )
+            .await
+            .unwrap();
+
+            let drive = async {
+                request(&mut requests, "/height", None)
+                    .await
+                    .reply(Json(json!({"height": 40})));
+                request(&mut requests, "/query", Some(40))
+                    .await
+                    .reply(Json(page));
+                request(&mut requests, "/query", Some(41)).await
+            };
+
+            let replaced = tokio::time::timeout(Duration::from_secs(10), drive)
+                .await
+                .unwrap();
+
+            // A filter refresh resumes at the saved cursor even when the indexed height is newer
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                client.update_dex_event_stream(
+                    DEX,
+                    vec![(signature, vec![pool, Address::repeat_byte(0x22)])],
+                ),
+            )
+            .await
+            .unwrap();
+
+            let drive = async {
+                request(&mut requests, "/height", None)
+                    .await
+                    .reply(Json(json!({"height": 45})));
+                request(&mut requests, "/query", Some(41)).await
+            };
+
+            let pending = tokio::time::timeout(Duration::from_secs(10), drive)
+                .await
+                .unwrap();
+
+            client.disconnect().await;
+            assert!(client.dex_event_tasks.is_empty());
+            assert!(requests.try_recv().is_err());
+            drop((replaced, pending));
+            server.abort();
+        }
+
+        // Short virtual ticks give loopback I/O time to run before the next deadline
+        fn spawn_virtual_clock() -> tokio::task::JoinHandle<()> {
+            tokio::spawn(async {
+                let mut ticks = tokio::time::interval(Duration::from_millis(1));
+                loop {
+                    ticks.tick().await;
+                }
+            })
+        }
+
+        async fn start_loopback_server() -> (
+            String,
+            tokio::sync::mpsc::UnboundedReceiver<LoopbackRequest>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let (requests_tx, requests) = tokio::sync::mpsc::unbounded_channel();
+            let app = Router::new()
+                .fallback(record_request)
+                .with_state(requests_tx);
+
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            (url, requests, server)
+        }
+
+        // Returns a query page at block 40 with one PancakeSwap V3 fee-protocol log, its event
+        // signature, and its pool address.
+        fn fee_protocol_page() -> (Value, String, Address) {
+            let mut log: Value = serde_json::from_str(include_str!(
+                "../../test_data/pancakeswap_v3_set_fee_protocol_hypersync.json"
+            ))
+            .unwrap();
+            let topics = log.as_object_mut().unwrap().remove("topics").unwrap();
+            let signature = topics[0].as_str().unwrap().to_owned();
+            let pool = log["address"].as_str().unwrap().parse::<Address>().unwrap();
+            log["block_number"] = json!(40);
+            log["topic0"] = json!(signature);
+            let mut page: Value =
+                serde_json::from_str(include_str!("../../test_data/hypersync/query_page.json"))
+                    .unwrap();
+            page["data"][0]["logs"] = json!([log]);
+            (page, signature, pool)
         }
 
         struct LoopbackRequest {
@@ -1637,6 +1849,22 @@ mod tests {
             );
             assert!(request.body.get("to_block").is_none());
             request
+        }
+
+        // Rejects the next request with HTTP 400 and returns its retry, which must wait at least
+        // the stream retry delay.
+        async fn reject_and_await_retry(
+            requests: &mut tokio::sync::mpsc::UnboundedReceiver<LoopbackRequest>,
+            path: &str,
+            from_block: Option<u64>,
+        ) -> LoopbackRequest {
+            let rejected = request(requests, path, from_block).await;
+            let rejected_at = rejected.at;
+            rejected.reply(StatusCode::BAD_REQUEST);
+
+            let retried = request(requests, path, from_block).await;
+            assert!(retried.at.duration_since(rejected_at) >= STREAM_RETRY_DELAY);
+            retried
         }
     }
 }
