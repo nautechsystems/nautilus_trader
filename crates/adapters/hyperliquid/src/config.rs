@@ -259,8 +259,7 @@ pub struct HyperliquidExecutionClientConfig {
     /// Zero disables backoff. Does not cap a valid `Retry-After` header.
     #[builder(default = 5000)]
     pub retry_delay_max_ms: u64,
-    /// When true, normalize order prices to 5 significant figures
-    /// before submission (Hyperliquid requirement).
+    /// When true, normalize order prices to Hyperliquid's decimal and significant-figure limits.
     #[builder(default = true)]
     pub normalize_prices: bool,
     /// Slippage buffer in basis points applied to MARKET orders and

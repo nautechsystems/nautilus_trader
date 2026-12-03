@@ -69,9 +69,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for inst in instruments_response.instruments.iter().take(5) {
         log::info!(
-            "  {} ({:?}) tick={} min_size={}",
+            "  {} tick={} min_size={}",
             inst.symbol,
-            inst.state,
             inst.tick_size,
             inst.minimum_order_size
         );
@@ -99,7 +98,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         instrument.symbol,
         elapsed.as_secs_f64()
     );
-    log::info!("  State: {:?}", instrument.state);
     log::info!("  Tick size: {}", instrument.tick_size);
     log::info!("  Min order size: {}", instrument.minimum_order_size);
     log::info!("  Quote currency: {}", instrument.quote_currency);

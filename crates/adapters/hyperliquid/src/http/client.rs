@@ -74,12 +74,12 @@ use crate::{
             HyperliquidOrderStatus as HyperliquidOrderStatusEnum, HyperliquidProductType,
         },
         parse::{
-            bar_type_to_interval, cache_alias_for_symbol, clamp_price_to_precision,
-            derive_limit_from_trigger, determine_order_list_grouping, extract_inner_error,
-            normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
+            bar_type_to_interval, cache_alias_for_symbol, derive_trigger_limit_price,
+            determine_order_list_grouping, extract_inner_error, normalize_or_validate_wire_price,
+            order_to_hyperliquid_request_with_optional_decimals,
             parse_combined_account_balances_and_margins, parse_outcome_symbol,
             parse_spot_account_balances, parse_trigger_order_type, parse_trigger_order_type_label,
-            round_to_sig_figs, time_in_force_to_hyperliquid_tif,
+            time_in_force_to_hyperliquid_tif,
         },
     },
     data::{candle_to_bar, funding_entry_to_update},
@@ -1316,7 +1316,7 @@ impl HyperliquidHttpClient {
         self.normalize_prices
     }
 
-    /// Sets whether to normalize order prices to 5 significant figures.
+    /// Sets whether to normalize order prices to the venue price grid.
     pub fn set_normalize_prices(&mut self, value: bool) {
         self.normalize_prices = value;
     }
@@ -3831,16 +3831,12 @@ impl HyperliquidHttpClient {
             ) =>
             {
                 match trigger_price {
-                    Some(tp) => {
-                        let derived = derive_limit_from_trigger(
-                            tp.as_decimal().normalize(),
-                            is_buy,
-                            self.market_order_slippage_bps,
-                        );
-                        let sig_rounded = round_to_sig_figs(derived, 5);
-                        clamp_price_to_precision(sig_rounded, price_precision.unwrap_or(2), is_buy)
-                            .normalize()
-                    }
+                    Some(tp) => derive_trigger_limit_price(
+                        tp.as_decimal(),
+                        is_buy,
+                        price_precision.unwrap_or(2),
+                        self.market_order_slippage_bps,
+                    ),
                     None => Decimal::ZERO,
                 }
             }

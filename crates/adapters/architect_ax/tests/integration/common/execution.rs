@@ -16,17 +16,20 @@
 use std::{cell::RefCell, net::SocketAddr, rc::Rc, time::Duration};
 
 use nautilus_common::{
-    cache::Cache, clients::ExecutionClient, live::runner::set_exec_event_sender,
-    messages::ExecutionEvent,
+    cache::Cache,
+    clients::ExecutionClient,
+    live::runner::set_exec_event_sender,
+    messages::{ExecutionEvent, execution::SubmitOrder},
 };
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_live::ExecutionClientCore;
 use nautilus_model::{
     accounts::{AccountAny, MarginAccount},
-    enums::{AccountType, OmsType},
-    events::{AccountState, OrderEventAny},
+    enums::{AccountType, OmsType, OrderSide, TimeInForce},
+    events::{AccountState, OrderAccepted, OrderEventAny},
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, VenueOrderId},
-    types::{AccountBalance, Money},
+    orders::{LimitOrder, OrderAny},
+    types::{AccountBalance, Money, Price, Quantity},
 };
 
 use super::adapter::{
@@ -157,4 +160,80 @@ pub(crate) async fn collect_order_events(
     })
     .await
     .expect("order event marker should arrive")
+}
+
+pub(crate) fn add_open_order_to_cache(
+    cache: &Rc<RefCell<Cache>>,
+    client_order_id: &str,
+    venue_order_id: &str,
+    instrument_id: InstrumentId,
+    side: OrderSide,
+    strategy_id: &str,
+) {
+    let trader_id = TraderId::from("TESTER-001");
+    let strategy_id = StrategyId::from(strategy_id);
+    let coid = ClientOrderId::from(client_order_id);
+
+    let order = LimitOrder::new(
+        trader_id,
+        strategy_id,
+        instrument_id,
+        coid,
+        side,
+        Quantity::from("1"),
+        Price::from("50000.00"),
+        TimeInForce::Gtc,
+        None,  // expire_time
+        false, // post_only
+        false, // reduce_only
+        false, // quote_quantity
+        None,  // display_qty
+        None,  // emulation_trigger
+        None,  // trigger_instrument_id
+        None,  // contingency_type
+        None,  // order_list_id
+        None,  // linked_order_ids
+        None,  // parent_order_id
+        None,  // exec_algorithm_id
+        None,  // exec_algorithm_params
+        None,  // exec_spawn_id
+        None,  // tags
+        UUID4::new(),
+        UnixNanos::default(),
+    );
+
+    let order_any: OrderAny = order.into();
+
+    let accepted = OrderAccepted::new(
+        trader_id,
+        strategy_id,
+        instrument_id,
+        coid,
+        VenueOrderId::new(venue_order_id),
+        AccountId::from("AX-001"),
+        UUID4::new(),
+        UnixNanos::default(),
+        UnixNanos::default(),
+        false,
+    );
+
+    cache
+        .borrow_mut()
+        .add_order(order_any, None, None, false)
+        .unwrap();
+    cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::Accepted(accepted))
+        .unwrap();
+}
+
+pub(crate) fn make_submit_order_cmd(order: &OrderAny) -> SubmitOrder {
+    SubmitOrder::from_order(
+        order,
+        TraderId::from("TESTER-001"),
+        Some(*AX_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+    )
 }

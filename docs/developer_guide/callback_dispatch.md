@@ -349,10 +349,10 @@ delivery requires at each boundary. The last column states test requirements, no
 | Live fatal failure and disposal | Existing shutdown handles failure. Disposal clears without delivery                     | Kernel disposal precedes retained-runner release and guarded clearing                | Stop-generated work is discarded. External roots still reject clearing                                      |
 | Live hosted-run abandonment     | Dropping the run future can leave shutdown incomplete                                   | Report futures drop before the node returns. Later disposal attempts cleanup         | Distinguish awaited cancellation from abandonment. Verify capture release and guarded cleanup               |
 
-Live ownership is implemented by the [execution-client facade](../../crates/live/src/execution/client.rs),
-[report-task lifecycle](../../crates/live/src/node/reconciliation.rs),
-[node lifecycle](../../crates/live/src/node/mod.rs), and
-[Python hosted-run owner](../../crates/live/src/python/node.rs).
+Live ownership is implemented by the [execution-client facade](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/execution/client.rs),
+[report-task lifecycle](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/node/reconciliation.rs),
+[node lifecycle](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/node/mod.rs), and
+[Python hosted-run owner](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/python/node.rs).
 
 ### Backtest boundaries
 
@@ -491,8 +491,8 @@ Boundary changes require exact sequence assertions for:
 Exercise activated routes through real native and Python components. Private dispatcher tests alone
 do not establish that runtime borrows end at the selected boundary.
 
-The [native](../../crates/backtest/tests/integration/backtest_engine.rs) and
-[Python](../../python/tests/unit/backtest/test_backtest_engine_custom_data.py) backtests
+The [native](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/backtest/tests/integration/backtest_engine.rs) and
+[Python](https://github.com/nautechsystems/nautilus_trader/blob/develop/python/tests/unit/backtest/test_backtest_engine_custom_data.py) backtests
 check same-timestamp quotes followed by two timers. The first timer publishes enough signals to span
 two drain passes. The second sees the managed book that the last signal requested, before time advances.
 The live [pending-report test](#pending-report-tests) runs against a normal installed wheel.
@@ -531,10 +531,10 @@ conflicting borrows end. Preserve publication order and report-future progress i
 not turn a busy head at a declared safe drain boundary into an unbounded retry. The [fatal stalled-delivery
 rule](#draining-and-progress) still applies.
 
-Existing [live-node tests](../../crates/live/tests/integration/node.rs) cover report serialization,
+Existing [live-node tests](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/tests/integration/node.rs) cover report serialization,
 deferred instrument updates, and timeout and shutdown cleanup.
 
-The [hosted Python test](../../python/tests/integration/test_python_data_client.py) holds an order
+The [hosted Python test](https://github.com/nautechsystems/nautilus_trader/blob/develop/python/tests/integration/test_python_data_client.py) holds an order
 report pending while a queued strategy receives a quote and publishes a signal. The reporting
 execution client receives the signal hook's account query before report completion, timeout, or
 shutdown cancellation. On completion, the test waits for the strategy to receive the reconciled
@@ -547,10 +547,10 @@ report hook observes cancellation before disposal.
 
 A custom-data payload queued before the drop stays alive until disposal releases it without invoking
 the strategy's data hook. Disposal can report a disconnect error because the Python client runtimes
-have already closed. The [native disposal tests](../../crates/live/src/node/mod.rs) cover retained runner
+have already closed. The [native disposal tests](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/node/mod.rs) cover retained runner
 messages, fatal callback failures, and rejection of cleanup while an external root remains.
 
-The [native hosted-run test](../../crates/live/tests/integration/node.rs) holds an inline open-order report
+The [native hosted-run test](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/tests/integration/node.rs) holds an inline open-order report
 pending and checks that the same execution client rejects a second report. It requests stop and drops
 the run before shutdown advances. The pending collection ends without returning a response. Before node
 disposal, the same client returns the expected report on a new request and accepts the mutable borrow
@@ -558,10 +558,10 @@ needed to disconnect.
 
 ## Runtime integration
 
-The [root propagation tests](../../crates/common/src/actor/dispatch.rs) cover retained continuations
+The [root propagation tests](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/actor/dispatch.rs) cover retained continuations
 and data and trading commands in synchronous and live runtimes, including deferred trading children.
 Live data and execution event channels also preserve roots through mixed channel hops and
-[startup buffering](../../crates/live/src/node/mod.rs).
+[startup buffering](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/node/mod.rs).
 
 ### Backtests
 
@@ -978,7 +978,7 @@ Python hook runs after a step ends, so it can use the component.
     message `Component is releasing subscriptions`.
 - **Persistence**: `on_save` and `on_load` of a Python actor or strategy run with access released. The
   step that prepares `on_save` takes shared access, because a save only reads the component.
-  The [Redis-backed live node test](../../python/tests/integration/test_live_node_cache.py) exercises
+  The [Redis-backed live node test](https://github.com/nautechsystems/nautilus_trader/blob/develop/python/tests/integration/test_live_node_cache.py) exercises
   trader-driven save and load during a node run. Each component reads
   its trader ID during save. On a fresh node, each writes its restored token through its cache facade
   during load and reads it back at startup. The case that preselects queued delivery before the run uses
@@ -1106,7 +1106,7 @@ Destructors must not panic during an existing unwind.
 
 ### Component access conflicts
 
-[ComponentAccessError](../../crates/common/src/component.rs) describes the resource and attempted
+[ComponentAccessError](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/component.rs) describes the resource and attempted
 operation when checked component-state access fails. These diagnostics already apply to synchronous paths.
 They do not imply queued delivery is active. A conflict can result from callback reentry or from an ordinary
 borrow held too long. The message does not identify the holder or its call stack.
@@ -1126,11 +1126,11 @@ Native `try_cache_ref()` and `try_clock_mut()` return these errors. Their `cache
 
 The portable Rust facades also report access conflicts:
 
-- [CacheApi](../../crates/common/src/cache/api.rs) infallible read methods panic with `ReadConflict` and
+- [CacheApi](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/cache/api.rs) infallible read methods panic with `ReadConflict` and
   operation `cache read`. `get()` returns the conflict through `anyhow::Result` with operation `get`. Fallible
   `try_*` lookups return it through the lookup error's `Access` variant, with the method name as the
   operation, such as `try_position`.
-- [ClockApi](../../crates/common/src/clock/api.rs), with native backing, panics with `ReadConflict` on
+- [ClockApi](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/clock/api.rs), with native backing, panics with `ReadConflict` on
   conflicting reads. Timer and alert setters return `WriteConflict` through `anyhow::Result`. `cancel_timer()`
   and `cancel_timers()` panic on that conflict. Clock diagnostics name the attempted method. Handler-backed
   clocks delegate to their handlers instead of these native borrow checks.
@@ -1171,7 +1171,7 @@ facade raises the conflict as `RuntimeError`.
 
 ### Callback dispatcher failures
 
-[CallbackDispatchError](../../crates/common/src/actor/dispatch.rs) exposes the following diagnostics.
+[CallbackDispatchError](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/actor/dispatch.rs) exposes the following diagnostics.
 
 The dispatcher retains the first fatal failure. Later boundary drains report it without delivering more
 callbacks. Completed synchronous effects and callback effects are not rolled back.

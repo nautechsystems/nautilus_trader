@@ -1438,7 +1438,7 @@ impl DataClient for DeriveDataClient {
     fn request_quotes(&self, request: RequestQuotes) -> anyhow::Result<()> {
         let instrument_id = request.single_instrument_id()?;
 
-        // No historical quote endpoint; `public/get_tickers` is a current snapshot.
+        // No historical quote endpoint; `public/get_ticker` returns only the current snapshot
         let instrument = self
             .instruments
             .get_cloned(&instrument_id)

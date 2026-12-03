@@ -44,8 +44,8 @@ use crate::{
     http::{
         error::{Error, Result, decode_response},
         models::{
-            ClobBookResponse, ClobMarketResponse, FeeRateResponse, PolymarketOpenOrder,
-            PolymarketOrder, PolymarketTradeReport, TickSizeResponse,
+            ClobBookResponse, ClobMarketOrderBook, ClobMarketResponse, FeeRateResponse,
+            PolymarketOpenOrder, PolymarketOrder, PolymarketTradeReport, TickSizeResponse,
         },
         pagination::{CollectAll, Completion, CursorProtocol, FetchOutcome, Paginator},
         query::{
@@ -697,6 +697,17 @@ impl PolymarketClobHttpClient {
 
     /// Fetches the order book for a token from the CLOB API (public endpoint).
     pub async fn get_book(&self, token_id: &str) -> Result<ClobBookResponse> {
+        self.fetch_book(token_id).await
+    }
+
+    pub(crate) async fn get_market_order_book(
+        &self,
+        token_id: &str,
+    ) -> Result<ClobMarketOrderBook> {
+        self.fetch_book(token_id).await
+    }
+
+    async fn fetch_book<T: DeserializeOwned>(&self, token_id: &str) -> Result<T> {
         let params = [("token_id", token_id)];
         self.send_get("/book", Some(&params), false).await
     }

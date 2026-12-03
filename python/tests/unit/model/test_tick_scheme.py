@@ -207,6 +207,26 @@ def test_negative_offsets_return_value_error(name) -> None:
         scheme.next_ask_price(2.0, -1)
 
 
+@pytest.mark.parametrize(
+    ("method_name", "expected"),
+    [("next_bid_price", "2599.90"), ("next_ask_price", "2600.10")],
+)
+def test_significant_figures_scheme_requires_keyword_precision(
+    method_name: str,
+    expected: str,
+) -> None:
+    """
+    Require asset precision while keeping the tick count positional.
+    """
+    scheme = get_tick_scheme("SIGNIFICANT_FIGURES_5")
+    next_price = getattr(scheme, method_name)
+
+    with pytest.raises(TypeError, match="price_precision"):
+        next_price(2600.0, 1)
+
+    assert next_price(2600.0, 1, price_precision=2) == Price.from_str(expected)
+
+
 def test_fixed_precision_builtin_at_max_precision() -> None:
     """
     The finest built-in tick uses the full build precision.

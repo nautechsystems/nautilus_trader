@@ -15,9 +15,11 @@
 
 //! Deribit WebSocket client error types.
 
-use nautilus_network::error::SendError;
+use nautilus_network::{error::SendError, retry::RetryError};
 use thiserror::Error;
 use tokio_tungstenite::tungstenite;
+
+use crate::common::consts::should_retry_error_code;
 
 /// Error types for the Deribit WebSocket client.
 #[derive(Clone, Debug, Error)]
@@ -100,13 +102,7 @@ pub fn should_retry_deribit_ws_error(error: &DeribitWsError) -> bool {
         | DeribitWsError::Send(_)
         | DeribitWsError::NotConnected
         | DeribitWsError::Timeout(_) => true,
-        DeribitWsError::DeribitError { code, .. } => {
-            // Deribit retriable error codes
-            matches!(
-                code,
-                10028 | 10040 | 10041 | 10047 | 10066 | 11051 | 11094 | 13028 | 13888
-            )
-        }
+        DeribitWsError::DeribitError { code, .. } => should_retry_error_code(*code),
         DeribitWsError::Json(_)
         | DeribitWsError::Encode(_)
         | DeribitWsError::Authentication(_)
@@ -117,5 +113,16 @@ pub fn should_retry_deribit_ws_error(error: &DeribitWsError) -> bool {
         | DeribitWsError::ParsingError(_)
         | DeribitWsError::TungsteniteError(_)
         | DeribitWsError::Subscribe(_) => false,
+    }
+}
+
+pub(crate) fn map_ws_retry_error(error: RetryError) -> DeribitWsError {
+    match error {
+        RetryError::OperationTimeout { .. } => DeribitWsError::Timeout(error.to_string()),
+        RetryError::InvalidConfiguration { message } => DeribitWsError::ClientError(message),
+        RetryError::Canceled => DeribitWsError::ClientError("canceled".to_string()),
+        error @ RetryError::ElapsedBudgetExceeded { .. } => {
+            DeribitWsError::ClientError(error.to_string())
+        }
     }
 }

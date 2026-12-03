@@ -176,6 +176,7 @@ def test_architect_ax_exec_tester_runs_live_orders(
     assert "open_check_interval_secs: Some(10.0)" in exec_engine_repr
     assert "position_check_interval_secs: Some(30.0)" in exec_engine_repr
     assert captured["reconciliation"] is True
+    assert captured["reconciliation_lookback_mins"] == 4320
     assert captured["timeout_disconnection_secs"] == 10
     assert captured["delay_post_stop_secs"] == 5
     assert kwargs["strategy_id"] == StrategyId.from_str("EXEC_TESTER-001")

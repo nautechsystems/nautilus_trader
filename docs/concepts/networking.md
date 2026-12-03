@@ -16,7 +16,7 @@ Nautilus domain messages. This page covers the shared transport behavior beneath
 
 ## HTTP client
 
-[`HttpClient`](../../crates/network/src/http/client.rs) wraps one reusable Hyper client and one or more shared
+[`HttpClient`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/http/client.rs) wraps one reusable Hyper client and one or more shared
 rate limiters. A request waits for each applicable quota before the inner client builds and executes it.
 
 ```mermaid
@@ -89,7 +89,7 @@ retry rules. Transport retries cover:
 - Remote HTTP/2 `GOAWAY(NO_ERROR)` or `REFUSED_STREAM` errors, with two retries allowed.
 
 Other transport failures and HTTP status codes do not trigger retries. Adapters can wrap retryable operations
-with [`RetryManager`](../../crates/network/src/retry.rs), but the adapter must decide which venue errors and
+with [`RetryManager`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/retry.rs), but the adapter must decide which venue errors and
 operations are safe to retry.
 
 ### Connection reuse and response bounds
@@ -134,7 +134,7 @@ the configured timeout in total.
 
 ### HTTP transport benchmarks
 
-The [HTTP comparison](../../crates/network/benches/BENCHMARKS.md#http-transport-comparison), measured
+The [HTTP comparison](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/benches/BENCHMARKS.md#http-transport-comparison), measured
 2026-09-09 on an AMD Ryzen Threadripper 9980X, compares the previous Reqwest 0.13.4 client with the
 direct Hyper implementation. Both run in the same `bench-lto` binary with fat LTO and one codegen
 unit. The CPU governor is `performance`, ASLR is disabled per process, and client and server threads
@@ -212,12 +212,12 @@ connection. Adaptive windows allow at most 16 MiB for each.
 Loopback bandwidth is effectively unlimited, so the benchmark overstates large-body gains. On a real link, the
 window limits throughput only when it is smaller than bandwidth times RTT. At 100 ms RTT, 2 MiB allows about
 20 MiB/s and 16 MiB about 160 MiB/s. The
-[HTTP/2 flow-control benchmark](../../crates/network/benches/BENCHMARKS.md#http2-flow-control-windows) has the
+[HTTP/2 flow-control benchmark](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/benches/BENCHMARKS.md#http2-flow-control-windows) has the
 full tables, the method, and the Cloudflare runs.
 
 ## WebSocket client
 
-[`WebSocketClient`](../../crates/network/src/websocket/client.rs) separates connection lifecycle
+[`WebSocketClient`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/websocket/client.rs) separates connection lifecycle
 from frame transport. A controller owns reconnect and shutdown transitions, one writer serializes
 all sink access, and handler mode assigns each connection to one reader task. An optional heartbeat
 task sends liveness traffic through the same writer.
@@ -433,7 +433,7 @@ authentication can proceed when replay fills the ordinary allowance. A full allo
 
 ### Backend benchmarks
 
-The [WebSocket benchmark](../../crates/network/benches/BENCHMARKS.md) was measured on
+The [WebSocket benchmark](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/benches/BENCHMARKS.md) was measured on
 2026-07-29. The following 512 B results are the median of three back-to-back runs on the same AMD
 Ryzen Threadripper 9980X host:
 
@@ -457,7 +457,7 @@ compared on the same machine.
 
 ## Raw TCP socket client
 
-[`SocketClient`](../../crates/network/src/socket/client.rs) supports plain and TLS byte streams for
+[`SocketClient`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/socket/client.rs) supports plain and TLS byte streams for
 protocols that delimit messages with a fixed suffix. A controller coordinates the connection, one
 reader splits inbound frames, and one writer appends the suffix while serializing concurrent sends.
 

@@ -4,8 +4,18 @@ Released on TBD (UTC).
 
 ### Enhancements
 
+- Added `Cache` accessors to discover market data IDs, custom data types, currencies, yield curves, and client routes
+- Added indexed `Cache` reads for instrument statuses and position snapshots
+- Added `events_ref` to `OrderAny` and `AccountAny` to read event histories without cloning
+- Added `OrderBook::update_trade` to update an L1 book from a price, size, and timestamp
+- Added Architect AX index price subscriptions
+
 ### Breaking Changes
 
+- Removed Architect AX `AxInstrument.state`; use `delisted_at` for delisting and `InstrumentStatus` for trading state
+- Changed Architect AX `AxPosition` and `AxPerSymbolRisk` to require `signed_cost_basis`; `signed_notional` is optional
+- Changed Deribit `DeribitHttpError` to add `retry_after` and retry-control variants. Update exhaustive matches
+- Changed Deribit `parse_position_status_report` to return `Result` for an unknown direction or zero-rounded size
 - Changed Lighter `DAY` orders to expire at UTC midnight. Submit at least five minutes and one second
   before midnight and use matching expiries across nonzero-expiry legs in native order groups
 - Changed price-derived and Kraken L3 order IDs in non-AES builds. Use Kraken L3 snapshots and deltas from one version
@@ -16,13 +26,29 @@ Released on TBD (UTC).
 
 - Fixed missing `to_dict` and `from_dict` on Python `PositionOpened`, `PositionChanged`, and `PositionClosed`
 - Fixed `LiveNode` disposal hanging when Redis cache writes stall (#5737)
+- Fixed Redis message-bus workers staying active after asynchronous close
+- Fixed Architect AX loading delisted instruments into the instrument catalog
+- Fixed blockchain restart recovery leaving partially filled BUY swap orders open
+- Fixed blockchain reconnect keeping a stale in-flight slot that blocked new transactions
+- Fixed Bybit duplicate `OrderAccepted` for reconciled orders that are later canceled or filled
+- Fixed Deribit data and execution repeated connect reporting ready while the WebSocket is reconnecting
+- Fixed Deribit execution client skipping instrument reload after reset
+- Fixed Deribit execution client dispose leaving the WebSocket open
+- Fixed Deribit HTTP retries ignoring venue wait hints and reporting timeouts as network errors
+- Fixed Deribit position reports treating an unknown direction or a size that rounds to zero as flat
+- Fixed ExecTester one-shot limit repricing to use the instrument tick scheme
 - Fixed Derive fallback cancels affecting orders on other instruments that share the same label
 - Fixed Kalshi market data stalls during periodic metadata refresh (#5726), thanks for reporting @wangschien
 - Fixed Polymarket stale tick sizes after Gamma refreshes, reconnects, and resets (#5776), thanks @SoYuCry
+- Fixed Polymarket market orders using stale ticks and market BUY sizing that understated taker fees
 
 ### Internal Improvements
 
 - Reduced allocations in trading command dispatch, backtest queue draining, and initial order event lookup
+- Optimized backtest `LAST` and `MID` bar execution by skipping unused trade ID generation
+- Optimized Architect AX funding rate polling with one poller for all subscribed instruments
+- Improved Derive market orders to price from the cached quote without a REST request
+- Improved Derive single-instrument ticker requests to use `public/get_ticker`
 - Upgraded Rust (MSRV) to 1.100.1
 - Upgraded `cargo-deny` tool to v0.22.2
 - Upgraded `prek` tool to v0.5.12
@@ -33,6 +59,8 @@ Released on TBD (UTC).
 - Upgraded `ty` package (dev) to v0.0.108
 
 ### Documentation Updates
+
+- Clarified pre-fill and activation checks for bracket orders in the execution test specification
 
 ### Deprecations
 

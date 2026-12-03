@@ -50,6 +50,7 @@ use crate::{
     types::{
         Price, Quantity,
         fixed::FIXED_PRECISION,
+        price::ERROR_PRICE,
         quantity::{QUANTITY_RAW_MAX, QuantityRaw},
     },
 };
@@ -1713,6 +1714,38 @@ fn test_book_update_trade_tick_l1() {
 }
 
 #[rstest]
+#[case::zero_size(
+    Price::from("11.000"),
+    Quantity::zero(3),
+    "invalid `Quantity` for 'size' not positive, was 0.000"
+)]
+#[case::sentinel_price(ERROR_PRICE, Quantity::from("2.000"), "trade price must be valid")]
+fn test_book_update_trade_rejects_invalid_input(
+    #[case] price: Price,
+    #[case] size: Quantity,
+    #[case] expected_error: &str,
+) {
+    let instrument_id = InstrumentId::from("ETHUSDT-PERP.BINANCE");
+    let mut book = OrderBook::new(instrument_id, BookType::L1_MBP);
+    let initial_price = Price::from("10.000");
+    let initial_size = Quantity::from("1.000");
+    let initial_ts = UnixNanos::from(9);
+    book.update_trade(initial_price, initial_size, initial_ts)
+        .unwrap();
+
+    let result = book.update_trade(price, size, 10.into());
+
+    assert_eq!(result.unwrap_err().to_string(), expected_error);
+    assert_eq!(book.best_bid_price(), Some(initial_price));
+    assert_eq!(book.best_ask_price(), Some(initial_price));
+    assert_eq!(book.best_bid_size(), Some(initial_size));
+    assert_eq!(book.best_ask_size(), Some(initial_size));
+    assert_eq!(book.ts_last, initial_ts);
+    assert_eq!(book.sequence, 1);
+    assert_eq!(book.update_count, 1);
+}
+
+#[rstest]
 #[case::l2_mbp(BookType::L2_MBP)]
 #[case::l3_mbo(BookType::L3_MBO)]
 fn test_book_update_ticks_reject_non_l1_book(#[case] book_type: BookType) {
@@ -1744,6 +1777,14 @@ fn test_book_update_ticks_reject_non_l1_book(#[case] book_type: BookType) {
     assert_eq!(
         book.update_trade_tick(&trade),
         Err(InvalidBookOperation::Update(book_type))
+    );
+    assert_eq!(
+        book.update_trade(trade.price, trade.size, trade.ts_event),
+        Err(CorrectnessError::PredicateViolation {
+            message: format!(
+                "Invalid book operation: cannot update with tick for {book_type} book"
+            ),
+        })
     );
     assert_eq!(book.sequence, 0);
     assert_eq!(book.ts_last, 0);

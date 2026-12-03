@@ -5243,6 +5243,12 @@ criteria = "safe-to-deploy"
 delta = "0.2.17 -> 0.2.18"
 notes = "Includes unsized types in the generated Drop coherence check. Existing field projections stay the same."
 
+[[audits.pin-project-lite]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.2.18 -> 0.2.19"
+notes = "Reviewed the checksum-verified crates.io delta against the immutable upstream tag. Rejects replacement with PinnedDrop, mismatched destructor targets, handwritten Drop when PinnedDrop is disabled, and invalid !Unpin syntax. No build script or production dependency changes."
+
 [[audits.pin-utils]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"

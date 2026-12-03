@@ -20,9 +20,13 @@ use std::collections::HashMap;
 use anyhow::Context;
 use indexmap::IndexMap;
 use jiff::tz::Offset;
-use nautilus_core::{Params, UUID4, datetime::datetime_to_unix_nanos, nanos::UnixNanos};
+use nautilus_core::{
+    Params, UUID4,
+    datetime::{datetime_to_unix_nanos, try_datetime_to_unix_nanos},
+    nanos::UnixNanos,
+};
 use nautilus_model::{
-    data::{Bar, BarSpecification, BarType, FundingRateUpdate, TradeTick},
+    data::{Bar, BarSpecification, BarType, FundingRateUpdate, IndexPriceUpdate, TradeTick},
     enums::{
         AccountType, AggregationSource, AggressorSide, AssetClass, AvgPxReconciliation,
         BarAggregation, CurrencyType, LiquiditySide, OrderSide, OrderStatus, OrderType,
@@ -40,7 +44,7 @@ use ustr::Ustr;
 
 use super::models::{
     AxBalancesResponse, AxCandle, AxFill, AxFundingRate, AxInstrument, AxOpenOrder, AxOrderDetail,
-    AxOrderRejectReason, AxPosition, AxRestTrade, AxRiskSnapshot,
+    AxOrderRejectReason, AxPosition, AxRestTrade, AxRiskSnapshot, AxUnderlyingPrice,
 };
 use crate::common::{
     consts::{AX_FILL_ORDER_PREFIX, AX_VENUE},
@@ -130,6 +134,27 @@ pub fn parse_bar(
 
     Bar::new_checked(bar_type, open, high, low, close, volume, ts_event, ts_init)
         .context("Failed to construct Bar from Ax candle")
+}
+
+/// Parses an Ax underlying price into a Nautilus [`IndexPriceUpdate`].
+///
+/// # Errors
+///
+/// Returns an error if the timestamp is invalid or the price cannot be represented at the
+/// instrument's price precision.
+pub fn parse_index_price(
+    ax_price: &AxUnderlyingPrice,
+    instrument: &InstrumentAny,
+    ts_init: UnixNanos,
+) -> anyhow::Result<IndexPriceUpdate> {
+    let value = Price::from_decimal_dp(ax_price.price, instrument.price_precision())?;
+    let ts_event = try_datetime_to_unix_nanos(ax_price.timestamp)?;
+    Ok(IndexPriceUpdate::new(
+        instrument.id(),
+        value,
+        ts_event,
+        ts_init,
+    ))
 }
 
 /// Parses an Ax funding rate into a Nautilus [`FundingRateUpdate`].
@@ -830,12 +855,7 @@ pub fn parse_position_status_report(
 
     let avg_px_open = if position.signed_quantity != 0 {
         let qty_dec = Decimal::from(position.signed_quantity);
-        Some(
-            position
-                .signed_cost_basis
-                .unwrap_or(position.signed_notional)
-                / qty_dec,
-        )
+        Some(position.signed_cost_basis / qty_dec)
     } else {
         None
     };
@@ -907,7 +927,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        common::enums::{AxCategory, AxInstrumentState, AxOrderSide, AxOrderStatus, AxTimeInForce},
+        common::enums::{AxCategory, AxOrderSide, AxOrderStatus, AxTimeInForce},
         http::models::{
             AxBalance, AxBalancesResponse, AxFundingRatesResponse, AxInstrumentsResponse,
             AxOpenOrder, AxOrderDetail, AxOrderRejectReason,
@@ -927,7 +947,6 @@ mod tests {
             trading_schedule: None,
             symbol: Ustr::from("EURUSD-PERP"),
             product: Some(Ustr::from("EURUSD")),
-            state: AxInstrumentState::Open,
             multiplier: dec!(1),
             minimum_order_size: dec!(100),
             tick_size: dec!(0.0001),
@@ -965,7 +984,6 @@ mod tests {
             trading_schedule: None,
             symbol: Ustr::from("NVDA-PERP"),
             product: Some(Ustr::from("NVDA")),
-            state: AxInstrumentState::Open,
             multiplier: dec!(1),
             minimum_order_size: dec!(1),
             tick_size: dec!(0.01),
@@ -1005,7 +1023,6 @@ mod tests {
             trading_schedule: None,
             symbol: Ustr::from("XAU-PERP"),
             product: Some(Ustr::from("XAU")),
-            state: AxInstrumentState::Open,
             multiplier: dec!(1),
             minimum_order_size: dec!(1),
             tick_size: dec!(0.1),
@@ -1991,15 +2008,9 @@ mod tests {
 
         let ts_now = UnixNanos::default();
 
-        let open_instruments: Vec<_> = response
-            .instruments
-            .iter()
-            .filter(|i| i.state == AxInstrumentState::Open)
-            .collect();
+        assert_eq!(response.instruments.len(), 3);
 
-        assert_eq!(open_instruments.len(), 3);
-
-        for instrument in open_instruments {
+        for instrument in &response.instruments {
             let result = parse_instrument(instrument, ts_now, ts_now);
             assert!(
                 result.is_ok(),
@@ -2088,6 +2099,33 @@ mod tests {
             error.to_string(),
             "AX timestamp must be non-negative, was -1"
         );
+    }
+
+    #[rstest]
+    fn test_parse_index_price_uses_instrument_precision() {
+        let response: crate::http::models::AxUnderlyingPricesResponse = serde_json::from_str(
+            include_str!("../../test_data/http_get_underlying_prices.json"),
+        )
+        .unwrap();
+        let instrument = parse_instrument(
+            &create_eurusd_instrument(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+        )
+        .unwrap();
+        let ts_init = UnixNanos::from(7_u64);
+
+        let update =
+            parse_index_price(&response.underlying_prices[0], &instrument, ts_init).unwrap();
+
+        assert_eq!(update.instrument_id, instrument.id());
+        assert_eq!(update.value, Price::from("739.1600"));
+        assert_eq!(update.value.precision, 4);
+        assert_eq!(
+            update.ts_event,
+            UnixNanos::from(1_796_160_840_000_000_000_u64)
+        );
+        assert_eq!(update.ts_init, ts_init);
     }
 
     #[rstest]
@@ -2196,15 +2234,13 @@ mod tests {
         #[case] quantity: i64,
         #[case] basis: Decimal,
         #[case] expected: Decimal,
-        #[values(false, true)] legacy_alias: bool,
     ) {
         let mut response: crate::http::models::AxPositionsResponse =
             serde_json::from_str(include_str!("../../test_data/http_get_positions.json")).unwrap();
         let position = &mut response.positions[0];
         position.signed_quantity = quantity;
-
-        position.signed_notional = if legacy_alias { basis } else { dec!(999) };
-        position.signed_cost_basis = (!legacy_alias).then_some(basis);
+        position.signed_notional = Some(dec!(999));
+        position.signed_cost_basis = basis;
         let instrument = parse_instrument(
             &create_eurusd_instrument(),
             UnixNanos::default(),

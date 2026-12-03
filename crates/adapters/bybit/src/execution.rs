@@ -3804,7 +3804,7 @@ fn cache_reconciliation_order_identity(
     if !state.fast_execution {
         if report.order_status.is_closed() {
             cleanup_terminal_when_ready(client_order_id, report.filled_qty, state);
-        } else if let Some(identity) = cached_order_identity(core, client_order_id, report) {
+        } else if let Some(identity) = restore_cached_order(core, state, client_order_id, report) {
             state.order_identities.insert(client_order_id, identity);
         }
 
@@ -3833,11 +3833,13 @@ fn reconcile_fast_order_report(
 ) {
     let closed = report.order_status.is_closed();
     let has_pending = has_pending_fast_execution(report.venue_order_id, state);
-    if !state.order_identities.contains_key(&client_order_id)
-        && (!closed || has_pending)
-        && let Some(identity) = cached_order_identity(core, client_order_id, report)
+    if (!closed || has_pending)
+        && let Some(identity) = restore_cached_order(core, state, client_order_id, report)
     {
-        state.order_identities.insert(client_order_id, identity);
+        state
+            .order_identities
+            .entry(client_order_id)
+            .or_insert(identity);
     }
 
     let tracked = state.order_identities.contains_key(&client_order_id);
@@ -3866,21 +3868,27 @@ fn reconcile_fast_order_report(
     }
 }
 
-fn cached_order_identity(
+fn restore_cached_order(
     core: Option<&ExecutionClientCore>,
+    state: &WsDispatchState,
     client_order_id: ClientOrderId,
     report: &OrderStatusReport,
 ) -> Option<OrderIdentity> {
-    core.and_then(|core| {
-        core.cache()
-            .order(&client_order_id)
-            .map(|order| OrderIdentity {
-                instrument_id: report.instrument_id,
-                strategy_id: order.strategy_id(),
-                order_side: order.order_side(),
-                order_type: order.order_type(),
-                venue_position_id: report.venue_position_id,
-            })
+    let cache = core?.cache();
+    let order = cache.order(&client_order_id)?;
+
+    // Callers publish the returned identity afterwards, so dispatch never sees it unaccepted
+    if order.ts_accepted().is_some() {
+        state.insert_accepted(client_order_id);
+        state.seed_report_snapshot(client_order_id, report);
+    }
+
+    Some(OrderIdentity {
+        instrument_id: report.instrument_id,
+        strategy_id: order.strategy_id(),
+        order_side: order.order_side(),
+        order_type: order.order_type(),
+        venue_position_id: report.venue_position_id,
     })
 }
 
@@ -3948,7 +3956,7 @@ mod tests {
     use crate::{
         common::{
             consts::{BYBIT_CLIENT_ID, BYBIT_VENUE},
-            enums::{BybitMarketUnit, BybitTimeInForce},
+            enums::{BybitMarketUnit, BybitOrderStatus, BybitTimeInForce},
             parse::{parse_linear_instrument, parse_spot_instrument},
             testing::load_test_json,
         },
@@ -4985,11 +4993,6 @@ mod tests {
         }
 
         if !recover_open {
-            assert!(matches!(
-                rx.try_recv().unwrap(),
-                ExecutionEvent::Order(OrderEventAny::Accepted(_))
-            ));
-
             match rx.try_recv().unwrap() {
                 ExecutionEvent::Report(ExecutionReport::Fill(report)) => {
                     assert_eq!(report.client_order_id, Some(client_order_id));
@@ -5371,6 +5374,253 @@ mod tests {
             .unwrap();
         assert_eq!(identity.instrument_id, instrument_id);
         assert_eq!(identity.venue_position_id, None);
+    }
+
+    #[rstest]
+    fn test_reconciled_order_update_emits_accepted_only_when_cache_lacks_it(
+        #[values(false, true)] fast: bool,
+        #[values(false, true)] accepted: bool,
+        #[values("cancel", "amend", "fill")] update: &str,
+    ) {
+        let (mut client, cache, mut order, report) = restored_order_client(fast);
+        let event = if accepted {
+            TestOrderEventStubs::accepted(&order, client.core.account_id, report.venue_order_id)
+        } else {
+            TestOrderEventStubs::submitted(&order, client.core.account_id)
+        };
+
+        order.apply(event).unwrap();
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        reconcile_report(&client, &report);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(tx);
+
+        let message = match (update, fast) {
+            ("cancel", _) => {
+                restored_order_message(BybitOrderStatus::Canceled, "30000", "1700000005000")
+            }
+            ("amend", _) => restored_order_message(BybitOrderStatus::New, "31000", "1700000005000"),
+            (_, false) => {
+                let json = load_test_json("ws_account_execution.json");
+                let mut msg: BybitWsAccountExecutionMsg = serde_json::from_str(&json).unwrap();
+                msg.data[0].order_id = Ustr::from(report.venue_order_id.as_str());
+                msg.data[0].order_link_id = Ustr::from(order.client_order_id().as_str());
+                msg.data[0].side = BybitOrderSide::Buy;
+                msg.data[0].exec_qty = "0.010".to_string();
+                msg.data[0].exec_price = "30000.0".to_string();
+                BybitWsMessage::AccountExecution(msg)
+            }
+            (_, true) => {
+                let json = load_test_json("ws_account_execution_fast.json");
+                let mut msg: crate::websocket::messages::BybitWsAccountExecutionFastMsg =
+                    serde_json::from_str(&json).unwrap();
+                msg.data[0].symbol = Ustr::from("BTCUSDT");
+                msg.data[0].order_id = Ustr::from(report.venue_order_id.as_str());
+                msg.data[0].order_link_id = Ustr::from(order.client_order_id().as_str());
+                msg.data[0].side = BybitOrderSide::Buy;
+                msg.data[0].exec_qty = "0.010".to_string();
+                msg.data[0].exec_price = "30000.0".to_string();
+                BybitWsMessage::AccountExecutionFast(msg)
+            }
+        };
+
+        dispatch_restored(&client, &message);
+        let events = apply_dispatched_events(&mut rx, &mut order);
+
+        let expected = match (update, fast, accepted) {
+            ("cancel", _, true) => vec!["canceled"],
+            ("cancel", _, false) => vec!["accepted", "canceled"],
+            ("amend", _, true) => vec!["updated"],
+            ("amend", _, false) => vec!["accepted"],
+            (_, false, true) => vec!["filled"],
+            (_, false, false) => vec!["accepted", "filled"],
+            (_, true, true) => vec!["fill_report"],
+            (_, true, false) => vec!["accepted", "fill_report"],
+        };
+
+        let expected_price = if update == "amend" && accepted {
+            Price::from("31000.0")
+        } else {
+            Price::from("30000.0")
+        };
+
+        assert_eq!(events, expected);
+        assert_eq!(order.price(), Some(expected_price));
+    }
+
+    #[rstest]
+    fn test_restored_order_snapshot_follows_report_venue_state() {
+        let (mut client, cache, mut order, mut report) = restored_order_client(false);
+        let accepted =
+            TestOrderEventStubs::accepted(&order, client.core.account_id, report.venue_order_id);
+        order.apply(accepted).unwrap();
+        cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+        report.price = Some(Price::from("31000.0"));
+        report.ts_last = UnixNanos::from(1_700_000_004_000_000_000);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(tx);
+
+        reconcile_report(&client, &report);
+        let stale = restored_order_message(BybitOrderStatus::New, "29000", "1700000003000");
+        dispatch_restored(&client, &stale);
+        let amended = restored_order_message(BybitOrderStatus::New, "30000", "1700000005000");
+        dispatch_restored(&client, &amended);
+        reconcile_report(&client, &report);
+        let amended = restored_order_message(BybitOrderStatus::New, "31000", "1700000006000");
+        dispatch_restored(&client, &amended);
+
+        let mut prices = Vec::new();
+
+        while let Ok(event) = rx.try_recv() {
+            let ExecutionEvent::Order(OrderEventAny::Updated(updated)) = event else {
+                panic!("expected OrderUpdated, found {event:?}");
+            };
+
+            prices.push(updated.price);
+        }
+
+        assert_eq!(
+            prices,
+            vec![Some(Price::from("30000.0")), Some(Price::from("31000.0"))]
+        );
+    }
+
+    #[rstest]
+    fn test_reconciliation_restores_acceptance_after_cache_accepts_order(
+        #[values(false, true)] fast: bool,
+    ) {
+        let (mut client, cache, mut order, report) = restored_order_client(fast);
+        let submitted = TestOrderEventStubs::submitted(&order, client.core.account_id);
+        order.apply(submitted).unwrap();
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        reconcile_report(&client, &report);
+        let accepted =
+            TestOrderEventStubs::accepted(&order, client.core.account_id, report.venue_order_id);
+        order.apply(accepted.clone()).unwrap();
+        cache.borrow_mut().update_order(&accepted).unwrap();
+        reconcile_report(&client, &report);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(tx);
+
+        let canceled = restored_order_message(BybitOrderStatus::Canceled, "30000", "1700000005000");
+        dispatch_restored(&client, &canceled);
+
+        assert_eq!(
+            apply_dispatched_events(&mut rx, &mut order),
+            vec!["canceled"]
+        );
+    }
+
+    fn restored_order_client(
+        fast: bool,
+    ) -> (
+        BybitExecutionClient,
+        Rc<RefCell<Cache>>,
+        OrderAny,
+        OrderStatusReport,
+    ) {
+        let (mut client, cache) = test_execution_client();
+        Arc::get_mut(&mut client.dispatch_state)
+            .unwrap()
+            .fast_execution = fast;
+        let json = load_test_json("http_get_instruments_linear.json");
+        let response: BybitInstrumentLinearResponse = serde_json::from_str(&json).unwrap();
+        let instrument = parse_linear_instrument(
+            &response.result.list[0],
+            UnixNanos::default(),
+            UnixNanos::default(),
+        )
+        .unwrap();
+        let instrument_id = instrument.id();
+        client
+            .http_client
+            .instruments_cache
+            .store(AHashMap::from_iter([(
+                instrument_id.symbol.inner(),
+                instrument,
+            )]));
+        cache_fee_rates(&client, instrument_id);
+        let client_order_id = ClientOrderId::from("client-1");
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument_id)
+            .client_order_id(client_order_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("0.010"))
+            .price(Price::from("30000.0"))
+            .build();
+        let mut report =
+            sample_order_status_report(client_order_id, instrument_id, OrderStatus::Accepted, None);
+        report.venue_order_id = VenueOrderId::from("abcdef123456");
+        report.quantity = Quantity::from("0.010");
+        report.price = Some(Price::from("30000.0"));
+        (client, cache, order, report)
+    }
+
+    fn reconcile_report(client: &BybitExecutionClient, report: &OrderStatusReport) {
+        cache_reconciliation_order_identity(
+            client.core.account_id,
+            Some(&client.core),
+            &client.dispatch_state,
+            report,
+            &client.http_client.instruments_cache.load(),
+            &client.emitter,
+        );
+    }
+
+    fn restored_order_message(
+        status: BybitOrderStatus,
+        price: &str,
+        updated_time: &str,
+    ) -> BybitWsMessage {
+        let json = load_test_json("ws_account_order.json");
+        let mut msg: BybitWsAccountOrderMsg = serde_json::from_str(&json).unwrap();
+        msg.data[0].order_status = status;
+        msg.data[0].price = price.to_string();
+        msg.data[0].updated_time = updated_time.to_string();
+        BybitWsMessage::AccountOrder(msg)
+    }
+
+    fn dispatch_restored(client: &BybitExecutionClient, message: &BybitWsMessage) {
+        dispatch_ws_message(
+            message,
+            client.core.account_id,
+            &client.http_client.instruments_cache.load(),
+            client.clock,
+            &client.dispatch_state,
+            &client.emitter,
+        );
+    }
+
+    fn apply_dispatched_events(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+        order: &mut OrderAny,
+    ) -> Vec<&'static str> {
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(match &event {
+                ExecutionEvent::Order(OrderEventAny::Accepted(_)) => "accepted",
+                ExecutionEvent::Order(OrderEventAny::Canceled(_)) => "canceled",
+                ExecutionEvent::Order(OrderEventAny::Updated(_)) => "updated",
+                ExecutionEvent::Order(OrderEventAny::Filled(_)) => "filled",
+                ExecutionEvent::Report(ExecutionReport::Fill(_)) => "fill_report",
+                other => panic!("unexpected event {other:?}"),
+            });
+
+            if let ExecutionEvent::Order(event) = event {
+                order.apply(event).unwrap();
+            }
+        }
+
+        events
     }
 
     #[rstest]

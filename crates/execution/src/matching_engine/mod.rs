@@ -129,7 +129,7 @@ pub struct OrderMatchingEngine {
     last_bar_ask: Option<Bar>,
     fill_at_market: bool,
     collapse_bar_trades: bool,
-    last_bar_trade: Option<(Price, Quantity, AggressorSide)>,
+    last_bar_trade: Option<(Price, Quantity)>,
     execution_bar_types: IndexMap<InstrumentId, BarType>,
     execution_bar_deltas: IndexMap<BarType, SignedDuration>,
     account_ids: IndexMap<TraderId, AccountId>,
@@ -2210,23 +2210,11 @@ impl OrderMatchingEngine {
 
         let sizes = BarTickSizes::from_volume(bar.volume, self.instrument.size_increment());
 
-        let aggressor_side = if self.core.last.is_none_or(|last| bar.open > last) {
-            AggressorSide::Buy
-        } else {
-            AggressorSide::Sell
-        };
-
         // Open: fill at market price (gap from previous bar)
         if sizes.open.is_positive() || self.core.last.is_none_or(|last| bar.open != last) {
             self.fill_at_market = true;
 
-            if !self.process_bar_trade_tick(
-                bar,
-                bar.open,
-                sizes.open,
-                aggressor_side,
-                "bar open trade tick",
-            ) {
+            if !self.process_bar_trade_tick(bar, bar.open, sizes.open, "bar open trade tick") {
                 return;
             }
         }
@@ -2242,30 +2230,18 @@ impl OrderMatchingEngine {
             self.process_bar_high(bar, sizes.high);
         }
 
-        if sizes.close.is_positive() || self.core.last.is_some_and(|last| bar.close != last) {
-            let aggressor_side = if bar.close > self.core.last.unwrap() {
-                AggressorSide::Buy
-            } else {
-                AggressorSide::Sell
-            };
-
-            if !self.process_bar_trade_tick(
-                bar,
-                bar.close,
-                sizes.close,
-                aggressor_side,
-                "bar close trade tick",
-            ) {
-                return;
-            }
+        if (sizes.close.is_positive() || self.core.last.is_some_and(|last| bar.close != last))
+            && !self.process_bar_trade_tick(bar, bar.close, sizes.close, "bar close trade tick")
+        {
+            return;
         }
 
         self.collapse_bar_trades = false;
 
-        if let Some((price, size, aggressor_side)) = self.last_bar_trade.take() {
+        if let Some((price, size)) = self.last_bar_trade.take() {
             // A zero size close sets `core.last` without a trade tick, so keep it
             let last = self.core.last;
-            self.process_bar_trade_tick(bar, price, size, aggressor_side, "bar trade tick");
+            self.process_bar_trade_tick(bar, price, size, "bar trade tick");
             self.core.last = last;
         }
 
@@ -2274,25 +2250,13 @@ impl OrderMatchingEngine {
 
     fn process_bar_high(&mut self, bar: &Bar, size: Quantity) {
         if size.is_positive() || self.core.last.is_some_and(|last| bar.high > last) {
-            self.process_bar_trade_tick(
-                bar,
-                bar.high,
-                size,
-                AggressorSide::Buy,
-                "bar high trade tick",
-            );
+            self.process_bar_trade_tick(bar, bar.high, size, "bar high trade tick");
         }
     }
 
     fn process_bar_low(&mut self, bar: &Bar, size: Quantity) {
         if size.is_positive() || self.core.last.is_some_and(|last| bar.low < last) {
-            self.process_bar_trade_tick(
-                bar,
-                bar.low,
-                size,
-                AggressorSide::Sell,
-                "bar low trade tick",
-            );
+            self.process_bar_trade_tick(bar, bar.low, size, "bar low trade tick");
         }
     }
 
@@ -2301,7 +2265,6 @@ impl OrderMatchingEngine {
         bar: &Bar,
         price: Price,
         size: Quantity,
-        aggressor_side: AggressorSide,
         context: &str,
     ) -> bool {
         // Preserve gap pricing across repeated open prices, including zero-size open legs
@@ -2316,34 +2279,27 @@ impl OrderMatchingEngine {
         }
 
         if self.collapse_bar_trades {
-            // The replaced trade still consumes its trade ID
             if self.last_bar_trade.is_some() {
                 self.ids_generator.skip_trade_id();
             }
-            self.last_bar_trade = Some((price, size, aggressor_side));
+
+            self.last_bar_trade = Some((price, size));
             self.core.set_last_raw(price);
             self.trailing_reopen_prices.last_stale = false;
             return true;
         }
 
-        let trade_tick = TradeTick::new(
-            bar.instrument_id(),
-            price,
-            size,
-            aggressor_side,
-            self.ids_generator.generate_trade_id(bar.ts_init),
-            bar.ts_init,
-            bar.ts_init,
-        );
+        // Reserve the counter slot so later fills keep their deterministic IDs
+        self.ids_generator.skip_trade_id();
 
-        if !self.update_trade_tick_or_skip(&trade_tick, context) {
+        if !self.update_trade_or_skip(bar.instrument_id(), price, size, bar.ts_init, context) {
             return false;
         }
 
         // Set last before matching so last-price triggers see this leg, as for trade ticks
         self.core.set_last_raw(price);
         self.trailing_reopen_prices.last_stale = false;
-        self.iterate(trade_tick.ts_init, AggressorSide::NoAggressor);
+        self.iterate(bar.ts_init, AggressorSide::NoAggressor);
         true
     }
 
@@ -2643,7 +2599,13 @@ impl OrderMatchingEngine {
                 return false;
             }
 
-            if !self.update_trade_tick_or_skip(trade, "trade tick") {
+            if !self.update_trade_or_skip(
+                trade.instrument_id,
+                trade.price,
+                trade.size,
+                trade.ts_event,
+                "trade tick",
+            ) {
                 return false;
             }
         }
@@ -2820,19 +2782,23 @@ impl OrderMatchingEngine {
         true
     }
 
-    fn update_trade_tick_or_skip(&mut self, trade: &TradeTick, context: &str) -> bool {
+    fn update_trade_or_skip(
+        &mut self,
+        instrument_id: InstrumentId,
+        price: Price,
+        size: Quantity,
+        ts_event: UnixNanos,
+        context: &str,
+    ) -> bool {
         let update_count = self.book.update_count;
 
-        if let Err(e) = self.book.update_trade_tick(trade) {
-            log::warn!(
-                "Skipping {context} for {}: update_trade_tick failed: {e}",
-                trade.instrument_id,
-            );
+        if let Err(e) = self.book.update_trade(price, size, ts_event) {
+            log::warn!("Skipping {context} for {instrument_id}: update_trade_tick failed: {e}");
             return false;
         }
 
         self.confirm_trailing_book_prices(update_count);
-        self.reset_trade_liquidity(trade.ts_event);
+        self.reset_trade_liquidity(ts_event);
         true
     }
 

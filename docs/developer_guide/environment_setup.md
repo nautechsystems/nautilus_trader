@@ -578,6 +578,16 @@ To retain more local parallelism, set an explicit bounded worker count, for exam
 NEXTEST_TEST_THREADS=8 make cargo-test-extras
 ```
 
+The workspace Rust test target defaults to two Nautilus runtime workers per test process. Set
+`NAUTILUS_WORKER_THREADS` to override this limit.
+
+Local Make targets cap Cargo at 32 build jobs and Nextest at 64 test processes, subject to the
+host's logical CPU count. Lower the Cargo job limit when other builds need memory headroom.
+
+```bash
+CARGO_BUILD_JOBS=16 make pre-flight
+```
+
 ## Nautilus CLI developer guide
 
 The Nautilus CLI is a standalone Rust binary for PostgreSQL administration and other repository

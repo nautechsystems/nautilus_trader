@@ -15,7 +15,7 @@
 
 //! Integration tests for the Ax HTTP client using a mock Axum server.
 
-use std::{collections::HashMap, net::SocketAddr, path::PathBuf, time::Duration};
+use std::{collections::HashMap, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{Router, extract::Query, http::StatusCode, response::Json, routing::get};
 use jiff::civil::Date;
@@ -27,7 +27,10 @@ use nautilus_architect_ax::{
     http::{
         client::{AxHttpClient, AxRawHttpClient},
         error::AxHttpError,
-        query::{GetFillsParams, GetFundingRatesParams, GetFundingSlotsParams, GetOrdersParams},
+        query::{
+            GetFillsParams, GetFundingRatesParams, GetFundingSlotsParams, GetOrdersParams,
+            GetUnderlyingPricesParams,
+        },
     },
 };
 use nautilus_common::testing::wait_until_async;
@@ -151,13 +154,13 @@ async fn set_report_payload(
                 "account_id": "account-1",
                 "symbol": symbol,
                 "signed_quantity": 100,
-                "signed_notional": "108.40",
+                "signed_cost_basis": "108.40",
                 "timestamp": "2024-01-01T00:00:00Z",
                 "realized_pnl": "1.25"
             });
             let mut second = first.clone();
             second["signed_quantity"] = json!(-50);
-            second["signed_notional"] = json!("-54.20");
+            second["signed_cost_basis"] = json!("-54.20");
             *state.positions_payload.lock().await = Some(json!({
                 "positions": [first, second]
             }));
@@ -227,6 +230,28 @@ fn load_test_data(filename: &str) -> Value {
     let path = manifest_path().join("test_data").join(filename);
     let content = std::fs::read_to_string(path).unwrap();
     serde_json::from_str(&content).unwrap()
+}
+
+async fn handle_underlying_prices(
+    Query(params): Query<GetUnderlyingPricesParams>,
+) -> Result<Json<Value>, StatusCode> {
+    if params.limit != Some(1) || params.sort_ts.as_deref() != Some("desc") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let mut payload = load_test_data("http_get_underlying_prices.json");
+    match params.symbol.as_str() {
+        "XAU-PERP" => payload["underlying_prices"] = json!([]),
+        // Keeps the captured SPY-PERP rows to model a response for another symbol
+        "NVDA-PERP" => {}
+        symbol => {
+            for row in payload["underlying_prices"].as_array_mut().unwrap() {
+                row["symbol"] = json!(symbol);
+            }
+        }
+    }
+
+    Ok(Json(payload))
 }
 
 async fn handle_funding_rates(
@@ -377,6 +402,7 @@ fn create_base_router() -> Router {
                 }))
             }),
         )
+        .route("/underlying-prices", get(handle_underlying_prices))
         .route("/funding-rates", get(handle_funding_rates))
         .route("/funding-slots", get(handle_funding_slots))
 }
@@ -537,7 +563,7 @@ async fn test_raw_http_get_positions_returns_data() {
     assert_eq!(response.positions.len(), 2);
     assert_eq!(response.positions[0].symbol, "BTC-PERP");
     assert_eq!(response.positions[0].signed_quantity, 2);
-    assert_eq!(response.positions[0].signed_notional, dec!(90000.00));
+    assert_eq!(response.positions[0].signed_cost_basis, dec!(90000.00));
     assert_eq!(response.positions[1].symbol, "ETH-PERP");
     assert_eq!(response.positions[1].signed_quantity, -5);
 }
@@ -1030,6 +1056,28 @@ async fn test_domain_http_cache_instruments() {
 
 #[rstest]
 #[tokio::test]
+async fn test_domain_http_request_instruments_skips_delisted() {
+    let (addr, state) = start_common_test_server().await.unwrap();
+    let mut payload = load_test_data("http_get_instruments.json");
+    payload["instruments"][1]["delisted_at"] = json!("2026-11-30T21:00:00Z");
+    *state.instruments_payload.lock().await = Some(payload);
+    let base_url = format!("http://{addr}");
+    let client = AxHttpClient::new(Some(base_url), None, 60, 3, 1000, 10_000, None).unwrap();
+
+    let instruments = client.request_instruments().await.unwrap();
+
+    let instrument_ids: Vec<InstrumentId> = instruments.iter().map(|i| i.id()).collect();
+    assert_eq!(
+        instrument_ids,
+        vec![
+            InstrumentId::from("EURUSD-PERP.AX"),
+            InstrumentId::from("NVDA-PERP.AX")
+        ]
+    );
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_domain_http_get_cached_instrument() {
     let addr = start_test_server().await;
     let base_url = format!("http://{addr}");
@@ -1050,6 +1098,108 @@ async fn test_domain_http_get_cached_instrument() {
     let unknown_symbol = Ustr::from("UNKNOWN-PERP");
     let cached = client.get_instrument(&unknown_symbol);
     assert!(cached.is_none());
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_domain_http_request_index_price_returns_latest() {
+    let addr = start_test_server().await;
+    let base_url = format!("http://{addr}");
+    let client = AxHttpClient::new(Some(base_url), None, 60, 3, 1000, 10_000, None).unwrap();
+    client.set_session_token("test_session_token".into());
+    let instruments = client.request_instruments().await.unwrap();
+    client.cache_instruments(&instruments);
+    let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
+
+    let update = client
+        .request_index_price(instrument_id)
+        .await
+        .unwrap()
+        .expect("latest underlying price");
+    let missing = client
+        .request_index_price(InstrumentId::from("XAU-PERP.AX"))
+        .await
+        .unwrap();
+
+    assert_eq!(update.instrument_id, instrument_id);
+    assert_eq!(update.value, Price::from("739.1600"));
+    assert_eq!(update.ts_event.as_u64(), 1_796_160_840_000_000_000);
+    assert!(missing.is_none());
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_domain_http_request_index_price_uses_instrument_cached_at_response() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+
+    let router = Router::new()
+        .route(
+            "/instruments",
+            get(|| async { Json(load_test_data("http_get_instruments.json")) }),
+        )
+        .route(
+            "/underlying-prices",
+            get({
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                move |query: Query<GetUnderlyingPricesParams>| async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    handle_underlying_prices(query).await
+                }
+            }),
+        );
+
+    let addr = start_server(router).await;
+    let base_url = format!("http://{addr}");
+    let client = AxHttpClient::new(Some(base_url), None, 60, 3, 1000, 10_000, None).unwrap();
+    client.set_session_token("test_session_token".into());
+    let instruments = client.request_instruments().await.unwrap();
+    client.cache_instruments(&instruments);
+    let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
+
+    let request = tokio::spawn({
+        let client = client.clone();
+        async move { client.request_index_price(instrument_id).await }
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("Timeout waiting for the underlying price request");
+
+    // A refresh changes the price precision from 4 to 2 while the request is in flight
+    client.cache_instrument(create_test_instrument("EURUSD-PERP"));
+    release.notify_one();
+    let update = request
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("latest underlying price");
+
+    assert_eq!(update.value, Price::from("739.16"));
+    assert_eq!(update.value.precision, 2);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_domain_http_request_index_price_rejects_other_symbol() {
+    let addr = start_test_server().await;
+    let base_url = format!("http://{addr}");
+    let client = AxHttpClient::new(Some(base_url), None, 60, 3, 1000, 10_000, None).unwrap();
+    client.set_session_token("test_session_token".into());
+    let instruments = client.request_instruments().await.unwrap();
+    client.cache_instruments(&instruments);
+
+    let error = client
+        .request_index_price(InstrumentId::from("NVDA-PERP.AX"))
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "AX underlying price for NVDA-PERP carried symbol SPY-PERP"
+    );
 }
 
 #[rstest]

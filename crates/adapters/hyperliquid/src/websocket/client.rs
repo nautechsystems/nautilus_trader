@@ -70,10 +70,9 @@ use crate::{
         consts::{HEARTBEAT_INTERVAL, HTTP_TIMEOUT, ws_url},
         enums::{HyperliquidBarInterval, HyperliquidEnvironment},
         parse::{
-            bar_type_to_interval, clamp_price_to_precision, derive_limit_from_trigger,
-            determine_order_list_grouping, extract_error_message, extract_inner_error,
-            extract_inner_errors, normalize_or_validate_wire_price,
-            order_to_hyperliquid_request_with_optional_decimals, round_to_sig_figs,
+            bar_type_to_interval, derive_trigger_limit_price, determine_order_list_grouping,
+            extract_error_message, extract_inner_error, extract_inner_errors,
+            normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
             time_in_force_to_hyperliquid_tif,
         },
     },
@@ -813,16 +812,12 @@ impl HyperliquidWebSocketClient {
             ) =>
             {
                 match trigger_price {
-                    Some(tp) => {
-                        let derived = derive_limit_from_trigger(
-                            tp.as_decimal().normalize(),
-                            is_buy,
-                            signer.market_order_slippage_bps(),
-                        );
-                        let sig_rounded = round_to_sig_figs(derived, 5);
-                        clamp_price_to_precision(sig_rounded, price_precision.unwrap_or(2), is_buy)
-                            .normalize()
-                    }
+                    Some(tp) => derive_trigger_limit_price(
+                        tp.as_decimal(),
+                        is_buy,
+                        price_precision.unwrap_or(2),
+                        signer.market_order_slippage_bps(),
+                    ),
                     None => Decimal::ZERO,
                 }
             }

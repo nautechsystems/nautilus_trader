@@ -223,9 +223,10 @@ Callers can also use `PolymarketPositionClient::approve_v2_trading` in Rust or
 `PolymarketPositionClient.approve_v2_trading` in Python; both use the same blocked Deposit Wallet route.
 The explicit limit is in pUSD and includes fees. These approvals grant neither `Router` nor
 `AutoRedeemer` permission.
-BUY fills and fees consume this allowance. Calling approval again replaces the remaining limit;
-it does not add to it. The adapter sizes market BUYs against the pUSD balance, not the allowance.
-Refresh and check the remaining allowance before trading; an exhausted limit causes venue rejection.
+BUY fills and fees consume this allowance. Calling approval again replaces the remaining limit.
+The adapter uses available pUSD to size market BUYs and leaves room for taker fees. Refresh and
+check the remaining allowance before trading. The venue rejects orders that exceed the allowance.
+See [Balance calculation](#balance-calculation).
 [AutoRedeemer permission](https://docs.polymarket.com/migrate/polymarket-v2/contract-integrations#enable-v2-automatic-redemption)
 is optional, does not schedule redemption, and is not required to trade.
 
@@ -1296,8 +1297,9 @@ settlement report gate.
 
 Polymarket enforces different precision constraints based on tick size and `orderType`.
 Every Polymarket `BinaryOption` uses a canonical `price_precision` of 4, independent of its active
-tick size. The instrument's `price_increment` carries the active tick, and order signing derives
-the venue tick decimals from that increment.
+tick size. Limit order signing uses the instrument's `price_increment`. Market order signing uses
+the tick from the same book snapshot that sets the crossing price and derives amount precision
+from that tick. The adapter denies the order if the snapshot has no tick.
 
 Binary option instruments typically support up to six decimal places for amounts with a 0.0001 tick size.
 The signing rules also depend on the venue order type.
@@ -1324,7 +1326,7 @@ the shares up to 75.81582 would put the signed price below 0.999 and prevent mat
 
 For both these immediate BUYs and market BUYs, the signed amount ratio must remain strictly below
 the limit plus 0.0001, the finest supported tick. This prevents matching at a higher legal price even
-if the cached market tick becomes finer. The adapter blocks unsafe orders before signing. Immediate
+if the market tick becomes finer after signing. The adapter blocks unsafe orders before signing. Immediate
 limit BUYs emit `OrderSubmitted` followed by `OrderRejected`; market BUYs emit `OrderDenied`.
 
 A later fill can still raise the quantity to the actual matched size. A budget that truncates to

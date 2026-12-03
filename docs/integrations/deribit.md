@@ -895,6 +895,10 @@ Deribit returns error code `10028` (too_many_requests) when you exceed the allow
 Repeated violations may result in temporary throttling.
 :::
 
+When a retryable HTTP read carries `data.wait` or `Retry-After`, the next attempt waits at least
+the longer of those hints and the configured backoff. If that delay does not fit the remaining
+retry budget, the read returns the error without waiting.
+
 ## Connection management
 
 ### Platform limits

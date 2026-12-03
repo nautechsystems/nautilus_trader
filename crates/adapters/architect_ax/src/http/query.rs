@@ -146,6 +146,34 @@ impl GetCandleParams {
     }
 }
 
+/// Parameters for the GET /underlying-prices endpoint.
+///
+/// # References
+/// - <https://docs.architect.exchange/api-reference>
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GetUnderlyingPricesParams {
+    /// Instrument symbol.
+    pub symbol: Ustr,
+    /// Maximum number of records to return.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i32>,
+    /// Timestamp sort direction (`asc` or `desc`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort_ts: Option<String>,
+}
+
+impl GetUnderlyingPricesParams {
+    /// Creates a new [`GetUnderlyingPricesParams`] for the given symbol.
+    #[must_use]
+    pub fn new(symbol: Ustr) -> Self {
+        Self {
+            symbol,
+            limit: None,
+            sort_ts: None,
+        }
+    }
+}
+
 /// Parameters for the GET /funding-rates endpoint.
 ///
 /// # References

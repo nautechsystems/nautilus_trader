@@ -11,6 +11,10 @@ order IDs, account labels, email addresses, and deposit references are also repl
 quantities, timestamps, nulls, and protocol fields retain their captured values. Authentication tokens
 and request credentials are excluded.
 
+`http_get_underlying_prices.json` is an unmodified AX sandbox `GET /underlying-prices` response
+for `SPY-PERP` with `limit=3`, captured on 2026-12-02. The same request for `XAG-PERP` returned an
+empty `underlying_prices` array.
+
 `captured/whoami-without-status.json` contains a sanitized sandbox `GET /whoami` response captured
 on 2026-11-01. It omits `is_onboarded`, `is_frozen`, and `fiat_deposit_code`. Identity replacements
 use the `fixture-whoami-` prefix for this capture.
@@ -48,20 +52,20 @@ map to the model's `Unknown` variant.
 
 ## Specification sources
 
-The wire models and enum values use these official specifications, retrieved on 2026-09-24:
+The wire models and enum values use these official specifications, retrieved on 2026-12-02:
 
-- [HTTP API gateway, version 16.3.0](https://docs.architect.exchange/openapi/api-gateway.json).
-- [HTTP order gateway, version 16.3.0](https://docs.architect.exchange/openapi/order-gateway.json).
+- [HTTP API gateway, version 17.9.1](https://docs.architect.exchange/openapi/api-gateway.json).
+- [HTTP order gateway, version 17.9.1](https://docs.architect.exchange/openapi/order-gateway.json).
 - [Market data AsyncAPI, version 0.1.0](https://docs.architect.exchange/openapi/asyncapi-marketdata-publisher.bundled.json).
 - [Orders AsyncAPI, version 0.1.0](https://docs.architect.exchange/openapi/asyncapi-order-gateway.bundled.json).
 
 Their SHA-256 digests, in the same order, are:
 
 ```text
-71fbdbfa668e372d2186c6356d9e8f5cd999daee4f2b56aca9822d1780eaf7e2
-74752f809058be444f3459457af654215f11535fd3cd9770df78a85dcaf1b068
-eb918d9af73bc83ecd7be7f38cb5057b4826281928c23405bdfc8ecff3f80fd1
-6693af61471868d54175adec6c0af1d6ed2b7cf5877af7554c90c3f3b191838d
+97af2036465258632a60b09263eaf56a2f2fa0d12d8c32e2090c0ebcd24da431
+337627d5b861b0258ad1f1cf98d0e39317afa3fe6d5400fe0beae2c97fad5362
+c3e0606110ffe2e915ebeb18743303924f7999f51f7377a39c1c8e541bf37aba
+e97e68121468676c1d2c624f646d770b11111899d83b8013d5776056c7eaecb5
 ```
 
 `wire_enum_values.json` records the documented values of modeled response enums and the request,
@@ -70,7 +74,7 @@ the fixture lists the recognized values, including their fallback.
 
 ## Compatibility and derived cases
 
-Unless noted below, the top-level JSON files predate this capture set. Their original capture provenance is not recorded;
+Unless otherwise noted, the top-level JSON files predate this capture set. Their original capture provenance is not recorded;
 use them as targeted examples or compatibility cases. Required account, post-only, position cost-basis,
 margin, and instrument metadata fields are aligned with the current schemas where applicable.
 
@@ -86,10 +90,9 @@ a later fill for an unrelated order.
 The captures preserve these observed differences from the published schemas:
 
 - HTTP candle timestamps are integer epoch seconds; OpenAPI declares RFC 3339 strings.
-- Ticker price fields and estimated funding amounts can be null.
-- Login responses can contain `o: null`.
+- WebSocket ticker price fields and estimated funding amounts can be null; the market data AsyncAPI
+  declares them as strings.
 - Instrument `additional_product_specs` can be null.
-- Funding-slot responses include `slot_interval_minutes`, which OpenAPI does not list.
 
 Older ticker captures also omit mark price and instrument state. The decoder keeps those fields
 optional for compatibility. L2/L3 `st: false` frames are rejected because the adapter currently builds

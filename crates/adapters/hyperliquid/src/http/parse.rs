@@ -24,7 +24,10 @@ use nautilus_model::{
         PositionSide, TimeInForce, TriggerType,
     },
     identifiers::{AccountId, ClientOrderId, InstrumentId, Symbol, TradeId, VenueOrderId},
-    instruments::{BinaryOption, CryptoPerpetual, CurrencyPair, Instrument, InstrumentAny},
+    instruments::{
+        BinaryOption, CryptoPerpetual, CurrencyPair, Instrument, InstrumentAny,
+        tick_scheme::SIGNIFICANT_FIGURES_TICK_SCHEME_NAME,
+    },
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::{Currency, Money, Price, Quantity},
 };
@@ -823,6 +826,7 @@ pub fn create_instrument_from_def(
     let raw_symbol = Symbol::new(def.raw_symbol);
     let price_increment = Price::from(def.tick_size.to_string());
     let size_increment = Quantity::from(def.lot_size.to_string());
+    let tick_scheme = Ustr::from(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME);
 
     match def.market_type {
         HyperliquidMarketType::Spot => {
@@ -842,6 +846,7 @@ pub fn create_instrument_from_def(
                     .size_precision(def.size_decimals as u8)
                     .price_increment(price_increment)
                     .size_increment(size_increment)
+                    .tick_scheme(tick_scheme)
                     .maybe_min_notional(min_notional)
                     .info(info)
                     // Identical to ts_init for now
@@ -878,6 +883,7 @@ pub fn create_instrument_from_def(
                     .size_precision(def.size_decimals as u8)
                     .price_increment(price_increment)
                     .size_increment(size_increment)
+                    .tick_scheme(tick_scheme)
                     .maybe_min_notional(min_notional)
                     .info(info_with_asset_index(None, def.asset_index))
                     // Identical to ts_init for now
@@ -1986,6 +1992,10 @@ mod tests {
 
         match instrument {
             InstrumentAny::CurrencyPair(pair) => {
+                assert_eq!(
+                    pair.tick_scheme(),
+                    Some(Ustr::from(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME))
+                );
                 let min_notional = pair.min_notional.unwrap();
                 let info = pair.info.unwrap();
                 assert_eq!(min_notional.currency, Currency::USDC());

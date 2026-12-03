@@ -89,6 +89,7 @@ mod serial_tests {
                 futures_spread_es, index_instrument_spx, option_contract_appl, option_spread,
                 perpetual_contract_eurusd,
             },
+            tick_scheme::SIGNIFICANT_FIGURES_TICK_SCHEME_NAME,
         },
         orders::{Order, OrderAny, builder::OrderTestBuilder, stubs::TestOrderEventStubs},
         position::Position,
@@ -2587,6 +2588,78 @@ mod serial_tests {
             assert_eq!(serde_json::to_value(loaded.info()).unwrap(), info);
             assert_eq!(serde_json::to_value(all[&id].info()).unwrap(), info);
         }
+        reset_test_database(&database).await;
+        database.close().unwrap();
+    }
+
+    #[rstest]
+    #[case::perpetual("CRYPTO_PERPETUAL", crypto_perpetual_ethusdt().into_any())]
+    #[case::spot("CURRENCY_PAIR", currency_pair_ethusdt().into_any())]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_significant_figures_tick_scheme_round_trip(
+        #[case] kind: &str,
+        #[case] mut instrument: InstrumentAny,
+    ) {
+        let mut database = get_test_pg_cache_database().await.unwrap();
+        let unknown = Ustr::from("CACHE_TEST_UNREGISTERED_GRID");
+        let significant_figures = Ustr::from(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME);
+        let mut option = binary_option();
+        option.tick_scheme = Some(unknown);
+        let option = option.into_any();
+        let option_id = option.id();
+
+        for currency in [
+            instrument.base_currency(),
+            Some(instrument.quote_currency()),
+            Some(instrument.settlement_currency()),
+            Some(option.quote_currency()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            DatabaseQueries::add_currency(&database.pool, currency)
+                .await
+                .unwrap();
+        }
+
+        DatabaseQueries::add_instrument(&database.pool, "BINARY_OPTION", Box::new(option))
+            .await
+            .unwrap();
+
+        let id = instrument.id();
+        for (scheme, expected_scheme, expected_bid) in [
+            (None, None, "2599.99"),
+            (
+                Some(significant_figures),
+                Some(significant_figures),
+                "2599.90",
+            ),
+            (Some(unknown), None, "2599.99"),
+        ] {
+            match &mut instrument {
+                InstrumentAny::CryptoPerpetual(perpetual) => perpetual.tick_scheme = scheme,
+                InstrumentAny::CurrencyPair(spot) => spot.tick_scheme = scheme,
+                _ => unreachable!("expected a crypto perpetual or currency pair"),
+            }
+
+            DatabaseQueries::add_instrument(&database.pool, kind, Box::new(instrument.clone()))
+                .await
+                .unwrap();
+
+            let loaded = database.load_instrument(&id).await.unwrap().unwrap();
+            let all = database.load_instruments().await.unwrap();
+            assert_eq!(loaded.tick_scheme(), expected_scheme);
+            assert_eq!(all[&id].tick_scheme(), expected_scheme);
+            assert_eq!(all[&option_id].tick_scheme(), None);
+
+            if kind == "CRYPTO_PERPETUAL" {
+                assert_eq!(
+                    loaded.next_price_from_decimal(OrderSide::Buy, Decimal::from(2600), 1),
+                    Some(Price::from(expected_bid)),
+                );
+            }
+        }
+
         reset_test_database(&database).await;
         database.close().unwrap();
     }

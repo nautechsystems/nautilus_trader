@@ -163,6 +163,10 @@ struct TestServerState {
     user_trades_result: Arc<tokio::sync::Mutex<Value>>,
     positions_result: Arc<tokio::sync::Mutex<Option<Value>>>,
     instrument_requests: Arc<AtomicUsize>,
+    get_instruments_count: Arc<AtomicUsize>,
+    fail_get_instruments: Arc<AtomicBool>,
+    hold_ws_upgrades: Arc<AtomicBool>,
+    ws_upgrade_attempts: Arc<AtomicUsize>,
 }
 
 async fn handle_jsonrpc_request(
@@ -174,7 +178,19 @@ async fn handle_jsonrpc_request(
     let params = request.get("params").cloned();
 
     match method {
-        "public/get_instruments" => handle_get_instruments(id, params).await,
+        "public/get_instruments" => {
+            state.get_instruments_count.fetch_add(1, Ordering::SeqCst);
+            if state.fail_get_instruments.swap(false, Ordering::SeqCst) {
+                return Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": 10001, "message": "probe_reload_failed"}
+                }))
+                .into_response();
+            }
+
+            handle_get_instruments(id, params).await
+        }
         "public/get_instrument" => {
             state.instrument_requests.fetch_add(1, Ordering::Relaxed);
             let name = params
@@ -316,6 +332,17 @@ async fn handle_get_instruments(id: u64, params: Option<Value>) -> Response {
 }
 
 async fn handle_ws_upgrade(ws: WebSocketUpgrade, State(state): State<TestServerState>) -> Response {
+    state.ws_upgrade_attempts.fetch_add(1, Ordering::SeqCst);
+    if state.hold_ws_upgrades.load(Ordering::SeqCst) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+
+        while state.hold_ws_upgrades.load(Ordering::SeqCst)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     ws.on_upgrade(move |socket| handle_socket(socket, state))
 }
 
@@ -325,8 +352,17 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
         *count += 1;
     }
 
-    while let Some(message) = socket.recv().await {
-        let Ok(message) = message else { break };
+    loop {
+        if state.disconnect_trigger.load(Ordering::Relaxed) {
+            let _ = socket.send(Message::Close(None)).await;
+            break;
+        }
+
+        let message = match tokio::time::timeout(Duration::from_millis(50), socket.recv()).await {
+            Ok(Some(Ok(message))) => message,
+            Ok(Some(Err(_)) | None) => break,
+            Err(_) => continue,
+        };
 
         if state.disconnect_trigger.load(Ordering::Relaxed) {
             let _ = socket.send(Message::Close(None)).await;
@@ -894,6 +930,198 @@ async fn test_exec_client_connect_disconnect() {
     client.disconnect().await.unwrap();
     assert!(!client.is_connected());
     assert!(registry.handle(*DERIBIT_CLIENT_ID, endpoint).is_none());
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_exec_connect_waits_for_replacement_socket() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, _rx, _cache) = create_test_execution_client(addr);
+    client.connect().await.unwrap();
+    wait_until_async(
+        || async { *state.connection_count.lock().await == 1 },
+        Duration::from_secs(10),
+    )
+    .await;
+    let attempts_after_connect = state.ws_upgrade_attempts.load(Ordering::SeqCst);
+
+    state.hold_ws_upgrades.store(true, Ordering::SeqCst);
+    state.disconnect_trigger.store(true, Ordering::SeqCst);
+    wait_until_async(
+        || async {
+            *state.connection_count.lock().await == 0
+                && state.ws_upgrade_attempts.load(Ordering::SeqCst) == attempts_after_connect + 1
+        },
+        Duration::from_secs(15),
+    )
+    .await;
+
+    let attempts_while_down = state.ws_upgrade_attempts.load(Ordering::SeqCst);
+
+    {
+        let connect_again = client.connect();
+        let mut connect_again = std::pin::pin!(connect_again);
+        tokio::select! {
+            biased;
+            result = connect_again.as_mut() => {
+                panic!("connect returned while the socket was down: {result:?}");
+            }
+            () = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
+        assert_eq!(
+            state.ws_upgrade_attempts.load(Ordering::SeqCst),
+            attempts_while_down
+        );
+        assert_eq!(*state.connection_count.lock().await, 0);
+
+        state.disconnect_trigger.store(false, Ordering::SeqCst);
+        state.hold_ws_upgrades.store(false, Ordering::SeqCst);
+        let result = tokio::time::timeout(Duration::from_secs(8), connect_again)
+            .await
+            .expect("timed out waiting for the replacement socket");
+        assert!(result.is_ok(), "replacement wait failed: {result:?}");
+    }
+
+    wait_until_async(
+        || async { *state.connection_count.lock().await == 1 },
+        Duration::from_secs(10),
+    )
+    .await;
+    assert!(client.is_connected());
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_exec_stop_reset_reloads_instruments() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    client.connect().await.unwrap();
+    let after_first = state.get_instruments_count.load(Ordering::SeqCst);
+    assert!(
+        after_first >= 1,
+        "first connect did not request instruments"
+    );
+
+    client.stop().unwrap();
+    client.reset().unwrap();
+    cache.borrow_mut().reset();
+    client.connect().await.unwrap();
+
+    let after_second = state.get_instruments_count.load(Ordering::SeqCst);
+    assert!(
+        after_second > after_first,
+        "stopped client did not reload instruments, was {after_first} then {after_second}"
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_exec_reset_without_stop_reloads_instruments() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    client.connect().await.unwrap();
+    wait_until_async(
+        || async { *state.connection_count.lock().await == 1 },
+        Duration::from_secs(10),
+    )
+    .await;
+    let after_first = state.get_instruments_count.load(Ordering::SeqCst);
+    let attempts_after_connect = state.ws_upgrade_attempts.load(Ordering::SeqCst);
+    assert!(
+        after_first >= 1,
+        "first connect did not request instruments, was {after_first}"
+    );
+
+    client.reset().unwrap();
+    cache.borrow_mut().reset();
+    client.connect().await.unwrap();
+
+    let after_second = state.get_instruments_count.load(Ordering::SeqCst);
+    assert!(
+        after_second > after_first,
+        "reset without stop did not reload instruments, was {after_first} then {after_second}"
+    );
+    assert_eq!(
+        state.ws_upgrade_attempts.load(Ordering::SeqCst),
+        attempts_after_connect
+    );
+    assert_eq!(*state.connection_count.lock().await, 1);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_exec_reset_reload_failure_retries() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    client.connect().await.unwrap();
+    wait_until_async(
+        || async { *state.connection_count.lock().await == 1 },
+        Duration::from_secs(10),
+    )
+    .await;
+    let attempts_after_connect = state.ws_upgrade_attempts.load(Ordering::SeqCst);
+
+    state.fail_get_instruments.store(true, Ordering::SeqCst);
+    client.reset().unwrap();
+    cache.borrow_mut().reset();
+    let failed = client.connect().await;
+    assert!(failed.is_err(), "reload failure was {failed:?}");
+    assert!(client.is_connected());
+    assert_eq!(
+        state.ws_upgrade_attempts.load(Ordering::SeqCst),
+        attempts_after_connect
+    );
+
+    let after_failure = state.get_instruments_count.load(Ordering::SeqCst);
+    client.connect().await.unwrap();
+    assert!(
+        state.get_instruments_count.load(Ordering::SeqCst) > after_failure,
+        "retry after a failed reload did not request instruments"
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_exec_disconnect_keeps_instrument_fetch_skip() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, _rx, _cache) = create_test_execution_client(addr);
+    client.connect().await.unwrap();
+    let after_first = state.get_instruments_count.load(Ordering::SeqCst);
+
+    client.disconnect().await.unwrap();
+    client.connect().await.unwrap();
+
+    assert_eq!(
+        state.get_instruments_count.load(Ordering::SeqCst),
+        after_first
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_exec_dispose_closes_socket() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, _rx, _cache) = create_test_execution_client(addr);
+    client.connect().await.unwrap();
+    wait_until_async(
+        || async { *state.connection_count.lock().await == 1 },
+        Duration::from_secs(10),
+    )
+    .await;
+
+    client.dispose().unwrap();
+
+    assert!(!client.is_connected());
+    wait_until_async(
+        || async { *state.connection_count.lock().await == 0 },
+        Duration::from_secs(2),
+    )
+    .await;
 }
 
 #[rstest]
@@ -3169,6 +3397,30 @@ async fn test_explicit_scope_omits_cached_out_of_scope_orders() {
         InstrumentId::from("BTC-PERPETUAL.DERIBIT")
     );
     assert_eq!(orders[0].venue_order_id, VenueOrderId::from("BTC-OPEN"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_unreadable_position_fails_the_report_request() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut position = reconciliation_position("BTC-PERPETUAL", 1);
+    position["direction"] = json!("zero");
+    *state.positions_result.lock().await = Some(json!([position]));
+    let mut client = connect_scoped_client(addr, None).await;
+
+    let error = client
+        .generate_position_status_reports(&position_reports_command(None))
+        .await
+        .expect_err("zero direction with a non-zero size fails the request");
+    client.disconnect().await.unwrap();
+
+    let source = error.source().map_or_default(ToString::to_string);
+
+    assert_eq!(
+        error.to_string(),
+        "failed to parse position BTC-PERPETUAL.DERIBIT"
+    );
+    assert!(source.contains("has non-zero size"), "source was {source}");
 }
 
 #[rstest]

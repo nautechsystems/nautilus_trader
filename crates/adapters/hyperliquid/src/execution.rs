@@ -76,10 +76,10 @@ use crate::{
         credential::Secrets,
         enums::{HyperliquidAccountAbstraction, HyperliquidProductType},
         parse::{
-            clamp_price_to_precision, derive_limit_from_trigger, derive_market_order_price,
-            extract_error_message, extract_inner_error, extract_inner_errors,
-            normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
-            parse_combined_account_balances_and_margins, round_to_sig_figs,
+            derive_market_order_price, derive_trigger_limit_price, extract_error_message,
+            extract_inner_error, extract_inner_errors, normalize_or_validate_wire_price,
+            order_to_hyperliquid_request_with_optional_decimals,
+            parse_combined_account_balances_and_margins,
         },
     },
     config::HyperliquidExecutionClientConfig,
@@ -1534,15 +1534,12 @@ impl ExecutionClient for HyperliquidExecutionClient {
                         // Trigger changed but no explicit price: re-derive the
                         // slippage-adjusted limit from the new trigger
                         let is_buy = order.order_side() == OrderSide::Buy;
-                        let base = tp.as_decimal().normalize();
-                        let derived = derive_limit_from_trigger(base, is_buy, slippage_bps);
-                        let sig_rounded = round_to_sig_figs(derived, 5);
-                        req.price = clamp_price_to_precision(
-                            sig_rounded,
-                            price_decimals.unwrap_or(2),
+                        req.price = derive_trigger_limit_price(
+                            tp.as_decimal(),
                             is_buy,
-                        )
-                        .normalize();
+                            price_decimals.unwrap_or(2),
+                            slippage_bps,
+                        );
                     }
                     req.size = quantity.as_decimal().normalize();
 

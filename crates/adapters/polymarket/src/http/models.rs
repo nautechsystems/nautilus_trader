@@ -35,9 +35,9 @@ use crate::common::{
     parse::{
         deserialize_decimal_from_json, deserialize_decimal_from_json_number,
         deserialize_decimal_from_str, deserialize_optional_decimal_from_json,
-        deserialize_optional_decimal_from_json_number, deserialize_optional_polymarket_game_id,
-        serialize_decimal_as_json_number, serialize_decimal_as_str,
-        serialize_optional_decimal_as_json_number,
+        deserialize_optional_decimal_from_json_number, deserialize_optional_decimal_from_str,
+        deserialize_optional_polymarket_game_id, serialize_decimal_as_json_number,
+        serialize_decimal_as_str, serialize_optional_decimal_as_json_number,
     },
 };
 
@@ -589,6 +589,14 @@ pub struct ClobBookLevel {
 pub struct ClobBookResponse {
     pub bids: Vec<ClobBookLevel>,
     pub asks: Vec<ClobBookLevel>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ClobMarketOrderBook {
+    pub(crate) bids: Vec<ClobBookLevel>,
+    pub(crate) asks: Vec<ClobBookLevel>,
+    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    pub(crate) tick_size: Option<Decimal>,
 }
 
 /// A single outcome token in a CLOB market response.

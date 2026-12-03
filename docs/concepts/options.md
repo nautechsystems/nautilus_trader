@@ -183,6 +183,10 @@ without creating a position; the portfolio does not book it again.
 If leg preparation fails, the simulator skips that execution. Resting limit orders, including priced
 market-to-limit remainders, keep working; orders that cannot rest are canceled.
 
+When spread allocation searches a `SIGNIFICANT_FIGURES_5` price grid, the fallback examines up to
+128 ticks in each direction from the leg's quote-based reference price. The simulator skips the
+execution if it finds no exact allocation.
+
 Cost currency means quote currency for linear legs, base currency for inverse legs, and settlement
 currency for quanto legs.
 

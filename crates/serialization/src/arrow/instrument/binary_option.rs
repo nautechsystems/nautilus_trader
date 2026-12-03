@@ -520,6 +520,7 @@ enum TickSchemeDefinition {
     Tiered { ticks: Vec<Price>, precision: u8 },
     Betfair,
     Crypto,
+    SignificantFigures,
 }
 
 impl From<TickScheme> for TickSchemeDefinition {
@@ -534,6 +535,7 @@ impl From<TickScheme> for TickSchemeDefinition {
             },
             TickScheme::Betfair => Self::Betfair,
             TickScheme::Crypto => Self::Crypto,
+            TickScheme::SignificantFigures => Self::SignificantFigures,
         }
     }
 }
@@ -549,6 +551,7 @@ impl TryFrom<TickSchemeDefinition> for TickScheme {
             }
             TickSchemeDefinition::Betfair => Ok(Self::Betfair),
             TickSchemeDefinition::Crypto => Ok(Self::Crypto),
+            TickSchemeDefinition::SignificantFigures => Ok(Self::SignificantFigures),
         }
     }
 }

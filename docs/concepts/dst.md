@@ -819,14 +819,14 @@ The focused `nautilus-core` selection pins `wall_clock_now` against virtual time
 Each audited adapter runs its compatible integration `dst` tests under `simulation` without the crate's
 default features. These cases exercise transport wire fields and lifecycle behavior.
 See the tested scope for [OKX](../integrations/okx.md#deterministic-simulation-testing),
-[CoinAPI](../../crates/adapters/coinapi/tests/integration/dst.rs), and
+[CoinAPI](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/coinapi/tests/integration/dst.rs), and
 [Derive](../integrations/derive.md#deterministic-simulation-testing).
 WebSocket paths include subscribe bytes and authentication frames.
 
 FinFeed also runs its simulation-compatible library tests and other integration modules, including
 request, polling, and lifecycle tests. Bar tests reset the process-wide atomic clock before each
 simulated runtime starts its tasks, so sequential in-process seed repetitions remain isolated.
-Its [conformance reference](../../crates/adapters/finfeed/tests/README.md) maps exact HTTP request
+Its [conformance reference](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/finfeed/tests/README.md) maps exact HTTP request
 bytes, authentication and attribution headers, and domain output to the tested capabilities.
 
 #### Overall gate coverage

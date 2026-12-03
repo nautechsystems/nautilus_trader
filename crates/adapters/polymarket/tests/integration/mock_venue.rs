@@ -106,6 +106,10 @@ impl RequestGate {
         self.enabled.store(true, Ordering::Release);
     }
 
+    pub(super) fn disable(&self) {
+        self.enabled.store(false, Ordering::Release);
+    }
+
     pub(super) fn release(&self) {
         self.permits.add_permits(1);
     }
@@ -309,7 +313,8 @@ impl Default for TestServerState {
                     {"price": "0.51", "size": "120.00"},
                     {"price": "0.52", "size": "80.00"},
                     {"price": "0.53", "size": "90.00"}
-                ]
+                ],
+                "tick_size": "0.0001"
             })))),
             user_frames,
             user_socket_count: Arc::new(AtomicUsize::new(0)),

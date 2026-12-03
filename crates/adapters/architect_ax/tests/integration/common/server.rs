@@ -52,7 +52,10 @@ use ustr::Ustr;
 
 use super::adapter::{
     common::consts::AX_VENUE,
-    http::query::{GetFillsParams, GetInstrumentParams, GetOpenOrdersParams, GetOrderStatusParams},
+    http::query::{
+        GetFillsParams, GetInstrumentParams, GetOpenOrdersParams, GetOrderStatusParams,
+        GetUnderlyingPricesParams,
+    },
 };
 
 #[derive(Clone, Debug, Deserialize)]
@@ -105,6 +108,10 @@ pub(crate) struct TestServerState {
     pub instrument_response_dropped: Arc<tokio::sync::Notify>,
     pub instrument_response_entered: Arc<tokio::sync::Notify>,
     pub instrument_response_release: Arc<tokio::sync::Notify>,
+    pub underlying_prices_response_delay: Arc<AtomicBool>,
+    pub underlying_prices_response_dropped: Arc<tokio::sync::Notify>,
+    pub underlying_prices_response_entered: Arc<tokio::sync::Notify>,
+    pub underlying_prices_response_release: Arc<tokio::sync::Notify>,
     pub preview_count: Arc<AtomicUsize>,
     pub preview_empty: Arc<AtomicBool>,
     pub preview_fail: Arc<AtomicBool>,
@@ -173,6 +180,10 @@ impl Default for TestServerState {
             instrument_response_dropped: Arc::new(tokio::sync::Notify::new()),
             instrument_response_entered: Arc::new(tokio::sync::Notify::new()),
             instrument_response_release: Arc::new(tokio::sync::Notify::new()),
+            underlying_prices_response_delay: Arc::new(AtomicBool::new(false)),
+            underlying_prices_response_dropped: Arc::new(tokio::sync::Notify::new()),
+            underlying_prices_response_entered: Arc::new(tokio::sync::Notify::new()),
+            underlying_prices_response_release: Arc::new(tokio::sync::Notify::new()),
             preview_count: Arc::new(AtomicUsize::new(0)),
             preview_empty: Arc::new(AtomicBool::new(false)),
             preview_fail: Arc::new(AtomicBool::new(false)),
@@ -221,6 +232,8 @@ impl TestServerState {
         self.cancel_all_count.store(0, Ordering::Relaxed);
         self.instrument_fail.store(false, Ordering::Relaxed);
         self.instrument_response_delay
+            .store(false, Ordering::Relaxed);
+        self.underlying_prices_response_delay
             .store(false, Ordering::Relaxed);
         *self.instruments_payload.lock().await = None;
         *self.instrument_payload.lock().await = None;
@@ -1139,6 +1152,39 @@ async fn handle_positions(State(state): State<TestServerState>) -> Json<serde_js
     Json(load_test_data("http_get_positions.json"))
 }
 
+async fn handle_underlying_prices(
+    State(state): State<TestServerState>,
+    Query(params): Query<GetUnderlyingPricesParams>,
+) -> Response {
+    let mut payload = load_test_data("http_get_underlying_prices.json");
+    for row in payload["underlying_prices"].as_array_mut().unwrap() {
+        row["symbol"] = json!(params.symbol.as_str());
+    }
+
+    if state
+        .underlying_prices_response_delay
+        .load(Ordering::Relaxed)
+    {
+        let dropped = Arc::clone(&state.underlying_prices_response_dropped);
+        let entered = Arc::clone(&state.underlying_prices_response_entered);
+        let release = Arc::clone(&state.underlying_prices_response_release);
+
+        let body = Body::from_stream(stream::once(async move {
+            let _drop_signal = DropSignal(dropped);
+            entered.notify_one();
+            release.notified().await;
+            Ok::<Bytes, std::convert::Infallible>(Bytes::from(payload.to_string()))
+        }));
+
+        return Response::builder()
+            .header(CONTENT_TYPE, "application/json")
+            .body(body)
+            .expect("valid delayed underlying prices response");
+    }
+
+    Json(payload).into_response()
+}
+
 async fn handle_funding_rates() -> Json<serde_json::Value> {
     let mut payload = load_test_data("http_get_funding_rates.json");
     payload["funding_rates"].as_array_mut().unwrap().reverse();
@@ -1158,6 +1204,7 @@ fn create_test_router(state: TestServerState) -> Router {
         .route("/risk-snapshot", get(handle_get_risk_snapshot))
         .route("/whoami", get(handle_get_whoami))
         .route("/positions", get(handle_positions))
+        .route("/underlying-prices", get(handle_underlying_prices))
         .route("/funding-rates", get(handle_funding_rates))
         .route("/cancel-all-orders", post(handle_cancel_all_orders))
         .route(

@@ -85,8 +85,10 @@ use crate::{
         models::{DeribitCurrency, DeribitProductType},
     },
     websocket::{
-        auth::DERIBIT_DATA_SESSION_NAME, client::DeribitWebSocketClient,
-        enums::DeribitUpdateInterval, messages::NautilusWsMessage,
+        auth::DERIBIT_DATA_SESSION_NAME,
+        client::{DeribitWebSocketClient, TRANSPORT_ACTIVE_TIMEOUT_SECS},
+        enums::DeribitUpdateInterval,
+        messages::NautilusWsMessage,
     },
 };
 
@@ -871,7 +873,15 @@ impl DataClient for DeribitDataClient {
 
     async fn connect(&mut self) -> anyhow::Result<()> {
         if self.is_connected() && self.session_tasks.is_open() && self.command_tasks.is_open() {
-            return Ok(());
+            // Wait for the shared client's replacement instead of opening another socket
+            let Some(ws) = self.ws_client.as_ref() else {
+                anyhow::bail!("WebSocket client not initialized");
+            };
+
+            return ws
+                .await_transport_active()
+                .await
+                .context("WebSocket failed to become active");
         }
 
         self.prepare_task_groups().await?;
@@ -914,7 +924,7 @@ impl DataClient for DeribitDataClient {
         // Connect WebSocket and wait until active
         ws.connect().await.context("failed to connect WebSocket")?;
         let activation_result = async {
-            ws.wait_until_active(10.0)
+            ws.wait_until_active(TRANSPORT_ACTIVE_TIMEOUT_SECS)
                 .await
                 .context("WebSocket failed to become active")?;
 

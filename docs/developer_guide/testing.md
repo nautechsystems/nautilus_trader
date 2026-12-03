@@ -224,7 +224,7 @@ need separate setup or observations.
   in both callers. Avoid broad patterns that match unrelated behaviors or select expected results
   from hidden state.
 - **Fixtures**: Put construction shared by independent test targets in `tests/common/`, as with the
-  [startup client fixture](../../crates/live/tests/common/startup.rs). Keep fixtures used by only one
+  [startup client fixture](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/tests/common/startup.rs). Keep fixtures used by only one
   suite local to it.
 - **World**: Scope it to the workflow under test. Do not grow a shared `World` or a general fixture
   framework for hypothetical future features.
@@ -264,7 +264,7 @@ tests for additional combinations that illustrate the same rule.
 
 Run changed scenarios and affected existing tests. Use a standard Rust test harness with one
 `#[tokio::test]` per suite so nextest discovers it. Follow the
-[live runner](../../crates/live/tests/spec/main.rs):
+[live runner](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/tests/spec/main.rs):
 
 - Use `fail_on_skipped()` so unmatched steps fail.
 - Assert that `execution_has_failed()` is false and at least one step passed. Failed assertions,
@@ -387,9 +387,9 @@ doctests and focused tests known to work with the libtest runner.
 
 #### Gherkin startup reconciliation scenarios
 
-The live-node [feature file](../../crates/live/tests/spec/features/startup_reconciliation.feature)
+The live-node [feature file](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/tests/spec/features/startup_reconciliation.feature)
 describes startup reconciliation in Given/When/Then steps.
-The [Rust step definitions](../../crates/live/tests/spec/main.rs) run the real node with scripted
+The [Rust step definitions](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/tests/spec/main.rs) run the real node with scripted
 venue responses and observe recovered exposure inside the strategy's start callback.
 
 To display all scenarios and their steps, run:

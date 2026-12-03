@@ -19,7 +19,7 @@
 //! recovers crashed predecessors and a kernel that drops without explicit teardown
 //! still seals the run via [`Drop`].
 
-use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
+use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use ahash::AHashMap;
 use bytes::Bytes;
@@ -35,9 +35,10 @@ use nautilus_common::{
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_event_store::{
     AppendEntry, EventStore, EventStoreConfig, EventStoreEntry, EventStoreLifecycle, Headers,
-    PAYLOAD_TYPE_ACCOUNT_STATE, RedbBackend, RegisteredComponents, RetentionMode, RunIdentity,
-    RunManifest, RunStatus, SnapshotAnchor, Topic, compute_entry_hash,
-    compute_snapshot_content_hash, encode_account_state, recover_predecessors,
+    PAYLOAD_TYPE_ACCOUNT_STATE, PAYLOAD_TYPE_ORDER_FILLED, RedbBackend, RegisteredComponents,
+    RetentionMode, RunIdentity, RunManifest, RunStatus, SnapshotAnchor, Topic,
+    apply_cache_replay_entry, compute_entry_hash, compute_snapshot_content_hash,
+    encode_account_state, encode_order_filled, recover_predecessors,
 };
 use nautilus_execution::engine::{
     ExecutionEngine, config::ExecutionEngineConfig, stubs::StubExecutionClient,
@@ -48,10 +49,10 @@ use nautilus_model::{
         Bar, CustomData, DataType, FundingRateUpdate, InstrumentClose, QuoteTick, TradeTick,
         greeks::{GreeksData, YieldCurve},
     },
-    enums::{OmsType, OrderSide, OrderType},
+    enums::{OmsType, OrderSide, OrderStatus, OrderType},
     events::{
-        AccountState, OrderEventAny, OrderSnapshot, account::stubs::cash_account_state_million_usd,
-        position::snapshot::PositionSnapshot,
+        AccountState, OrderEventAny, OrderFilled, OrderSnapshot,
+        account::stubs::cash_account_state_million_usd, position::snapshot::PositionSnapshot,
     },
     identifiers::{
         AccountId, ActorId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId,
@@ -1200,9 +1201,114 @@ fn kernel_start_db_load_error_leaves_run_unopened() {
     assert_eq!(manifests[0].run_id, parent_run_id);
 }
 
+#[rstest]
+#[case::ignored("T-HISTORICAL-CLOSE", 0)]
+#[case::applied("T-CURRENT", 1)]
+fn replay_persists_only_applied_position_fills(#[case] trade_id: &str, #[case] writes: usize) {
+    let instrument = audusd_sim();
+    let instrument_any = InstrumentAny::CurrencyPair(instrument.clone());
+    let position_id = PositionId::from("P-REPLAY-PERSIST");
+    let account_id = AccountId::test_default();
+    let mut order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument.id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(1))
+        .build();
+    let submitted = TestOrderEventStubs::submitted(&order, account_id);
+    order.apply(submitted).unwrap();
+    let accepted = TestOrderEventStubs::accepted(&order, account_id, VenueOrderId::from("V-FRESH"));
+    order.apply(accepted).unwrap();
+    let fill: OrderFilled = TestOrderEventStubs::filled(
+        &order,
+        &instrument_any,
+        Some(TradeId::from(trade_id)),
+        Some(position_id),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(account_id),
+    )
+    .into();
+
+    let mut historical_open = fill.clone();
+    historical_open.client_order_id = ClientOrderId::from("O-HISTORICAL-OPEN");
+    historical_open.trade_id = TradeId::from("T-HISTORICAL-OPEN");
+    historical_open.event_id = UUID4::new();
+    let mut historical_close = historical_open.clone();
+    historical_close.client_order_id = ClientOrderId::from("O-HISTORICAL-CLOSE");
+    historical_close.trade_id = TradeId::from("T-HISTORICAL-CLOSE");
+    historical_close.order_side = OrderSide::Sell;
+    historical_close.event_id = UUID4::new();
+    let mut reopened = historical_open.clone();
+    reopened.client_order_id = ClientOrderId::from("O-REOPEN");
+    reopened.trade_id = TradeId::from("T-REOPEN");
+    reopened.event_id = UUID4::new();
+    let mut position = Position::new(&instrument_any, historical_open);
+    position.try_apply(&historical_close).unwrap();
+    position.try_apply(&reopened).unwrap();
+
+    let mut cache = Cache::default();
+    cache.add_instrument(instrument_any).unwrap();
+    cache
+        .add_position_without_order(&position, OmsType::Netting)
+        .unwrap();
+    cache
+        .add_order(order, Some(position_id), None, false)
+        .unwrap();
+    let calls = Arc::new(Mutex::new(0));
+    cache.set_database(Box::new(StubCacheDatabase {
+        position_updates: Arc::clone(&calls),
+        ..StubCacheDatabase::default()
+    }));
+
+    let encoded = encode_order_filled(&fill).unwrap();
+    let topic = Topic::from("events.order.SIM");
+    let headers = Headers::empty();
+
+    let entry = EventStoreEntry::new(
+        compute_entry_hash(
+            1,
+            fill.ts_event,
+            fill.ts_init,
+            topic.as_ref(),
+            PAYLOAD_TYPE_ORDER_FILLED,
+            &encoded.payload,
+            &headers,
+        ),
+        1,
+        headers,
+        topic,
+        Ustr::from(PAYLOAD_TYPE_ORDER_FILLED),
+        encoded.payload,
+        fill.ts_event,
+        fill.ts_init,
+    );
+
+    assert!(apply_cache_replay_entry(&mut cache, &entry).unwrap());
+
+    let order = cache.order_owned(&fill.client_order_id).unwrap();
+    assert_eq!(order.status(), OrderStatus::Filled);
+    assert_eq!(order.filled_qty(), fill.last_qty);
+    assert_eq!(order.last_trade_id(), Some(fill.trade_id));
+    assert_eq!(*calls.lock(), writes);
+    let position = cache.position_owned(&position_id).unwrap();
+
+    let expected_events = if writes == 0 {
+        vec![reopened]
+    } else {
+        vec![reopened, fill]
+    };
+
+    assert_eq!(position.events, expected_events);
+}
+
+#[derive(Default)]
 struct StubCacheDatabase {
     general: AHashMap<String, Bytes>,
     load_error: Option<String>,
+    position_updates: Arc<Mutex<usize>>,
 }
 
 impl StubCacheDatabase {
@@ -1211,14 +1317,14 @@ impl StubCacheDatabase {
         general.insert(blob_ref, blob);
         Self {
             general,
-            load_error: None,
+            ..Self::default()
         }
     }
 
     fn failing_load(message: &str) -> Self {
         Self {
-            general: AHashMap::new(),
             load_error: Some(message.to_string()),
+            ..Self::default()
         }
     }
 }
@@ -1501,6 +1607,7 @@ impl CacheDatabaseAdapter for StubCacheDatabase {
     }
 
     fn update_position(&self, _position: &Position) -> anyhow::Result<()> {
+        *self.position_updates.lock() += 1;
         Ok(())
     }
 
