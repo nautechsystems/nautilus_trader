@@ -35,8 +35,11 @@ Released on TBD (UTC).
 - Fixed blockchain reconnect keeping a stale in-flight slot that blocked new transactions
 - Fixed Bybit duplicate `OrderAccepted` for reconciled orders that are later canceled or filled
 - Fixed Deribit data and execution repeated connect reporting ready while the WebSocket is reconnecting
+- Fixed Deribit execution startup reporting ready before the engine has the account
+- Fixed Deribit startup reconciliation missing instrument definitions for open orders and positions
 - Fixed Deribit execution client skipping instrument reload after reset
-- Fixed Deribit execution client dispose leaving the WebSocket open
+- Fixed Deribit instrument reload skipping cached `load_ids` omitted from `product_types` queries
+- Fixed Deribit execution client dispose leaving the WebSocket open, including after a stop and reconnect
 - Fixed Deribit HTTP retries ignoring venue wait hints and reporting timeouts as network errors
 - Fixed Deribit position reports treating an unknown direction or a size that rounds to zero as flat
 - Fixed ExecTester one-shot limit repricing to use the instrument tick scheme

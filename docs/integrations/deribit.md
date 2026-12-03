@@ -59,10 +59,10 @@ Read the Deribit documentation with this NautilusTrader integration guide.
 
 Each client loads the product families listed in its `product_types` configuration on connect, plus any
 `load_ids` those families did not already include. The data client then refreshes those product families
-every `update_instruments_interval_mins` and publishes the definitions,
-including new listings. A failed refresh keeps the cached definitions and retries at the next interval.
-The execution client does not refresh its instrument caches, so restart the node to trade newly listed
-instruments. On the data client, `auto_load_missing_instruments` also fetches an uncached instrument on
+every `update_instruments_interval_mins` and publishes the definitions, including new listings.
+A failed refresh keeps the cached definitions and retries at the next interval. The execution client
+applies published definitions for its `product_types`, `load_ids`, and instruments loaded from account
+activity. On the data client, `auto_load_missing_instruments` also fetches an uncached instrument on
 first subscribe. See [Lazy-load on subscribe](#lazy-load-on-subscribe).
 
 | Product type      | Data feed | Trading | Notes                                          |
@@ -609,7 +609,7 @@ self.subscribe_data(
 
 ## Orders capability
 
-An order's instrument must be loaded by the execution client's `product_types` or `load_ids`.
+An order's instrument must be loaded by the execution client.
 The adapter validates order parameters and queues `OrderSubmitted` before sending an order.
 For an unsupported order type, the adapter queues `OrderDenied` with `UNSUPPORTED_ORDER_TYPE`
 and returns `Ok(())` without sending the order. If any other validation fails or the adapter
@@ -1102,8 +1102,23 @@ An unresolved closed order or fill inside the request window fails a direct repo
 mass-status query keeps the other reports and marks that history incomplete. An unbounded query does not.
 See [Bounded history safety](../concepts/execution/reconciliation.md#bounded-history-safety). Also set
 `reconciliation_instrument_ids` to the same set, or a continuous position check can treat an omitted
-position as flat. Connect loads named instruments that
-`product_types` did not already cache. Report generation does not fetch missing instruments.
+position as flat.
+
+The execution client waits up to 10 seconds after emitting the initial account snapshot for the
+account to appear in the engine cache. Connect fails if the account is still missing. If the private
+WebSocket reconnects, a repeated connect waits for the replacement session to authenticate and
+confirm its order, trade, and portfolio subscriptions.
+
+During startup the execution client spends up to five seconds trying to load missing definitions for
+in-scope open orders and non-flat positions. It publishes the definitions it loads before
+reconciliation and logs failed lookups. Report generation uses the adapter's HTTP cache and does
+not fetch missing definitions.
+
+After a stop or reset, the next connect refetches `load_ids` omitted from the `product_types` queries,
+even if they are cached. A new connection after stop also reloads the instruments needed by current
+account activity. Reset clears the adapter's HTTP and WebSocket instrument caches only when
+disconnected. A connected client keeps its definitions to decode order and fill updates and
+republishes retained account definitions missing from the engine cache on the next connect.
 
 ### Production configuration
 

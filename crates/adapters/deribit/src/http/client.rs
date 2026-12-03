@@ -17,6 +17,7 @@
 
 use std::{
     collections::HashMap,
+    future::ready,
     str::FromStr,
     sync::{
         Arc,
@@ -26,6 +27,7 @@ use std::{
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
+use futures_util::{Stream, StreamExt, stream};
 use indexmap::IndexMap;
 use jiff::Timestamp;
 use nautilus_common::cache::InstrumentLookupError;
@@ -117,6 +119,7 @@ pub const DERIBIT_HISTORICAL_TRADES_MAX_COUNT: u32 = 1000;
 
 const ORDER_HISTORY_PAGE_SIZE: u32 = 100;
 const INSTRUMENT_METHOD: &str = "public/get_instrument";
+const INSTRUMENT_REQUEST_CONCURRENCY: usize = 4;
 const TRANSACTION_LOG_METHOD: &str = "private/get_transaction_log";
 const RETRY_AFTER_HEADER: &str = "Retry-After";
 
@@ -1727,6 +1730,11 @@ impl DeribitHttpClient {
         self.cache_initialized.store(true, Ordering::Release);
     }
 
+    pub(crate) fn clear_cached_instruments(&self) {
+        self.instruments_cache.store(AHashMap::new());
+        self.cache_initialized.store(false, Ordering::Release);
+    }
+
     /// Retrieves a cached instrument by symbol.
     #[must_use]
     pub fn get_instrument(&self, symbol: &Ustr) -> Option<InstrumentAny> {
@@ -2413,11 +2421,7 @@ impl DeribitHttpClient {
         let mut reports = Vec::new();
 
         // Use ANY to get all positions across all currencies in one call
-        let params = GetPositionsParams {
-            currency: DeribitCurrency::ANY,
-            kind: None,
-        };
-
+        let params = GetPositionsParams::new(DeribitCurrency::ANY);
         if let Some(positions) = self.inner.get_positions(params).await?.result {
             for position in &positions {
                 // Skip flat positions (size == 0)
@@ -2475,22 +2479,87 @@ impl DeribitHttpClient {
                 continue;
             }
 
-            let instrument = self
-                .request_instrument(*instrument_id)
-                .await
-                .with_context(|| {
-                    format!("failed to load reconciliation instrument {instrument_id}")
-                })?;
-
-            anyhow::ensure!(
-                instrument.id() == *instrument_id,
-                "loaded instrument {} does not match required {instrument_id}",
-                instrument.id(),
-            );
-            loaded.push(instrument);
+            loaded.push(self.request_instrument_by_id(*instrument_id).await?);
         }
 
         Ok(loaded)
+    }
+
+    pub(crate) fn stream_account_instrument_ids(
+        &self,
+        scope: ReconciliationScope,
+    ) -> impl Stream<Item = InstrumentId> {
+        stream::select(
+            stream::once(self.request_open_order_instrument_ids()),
+            stream::once(self.request_position_instrument_ids()),
+        )
+        .flat_map(stream::iter)
+        .filter(move |id| ready(scope.includes(*id)))
+    }
+
+    async fn request_open_order_instrument_ids(&self) -> Vec<InstrumentId> {
+        match self
+            .inner
+            .get_open_orders(GetOpenOrdersParams::default())
+            .await
+        {
+            Ok(response) => response
+                .result
+                .into_iter()
+                .flatten()
+                .filter(|order| !is_historical_order_state(order.order_state.as_str()))
+                .map(|order| instrument_id_from_name(order.instrument_name))
+                .collect(),
+            Err(e) => {
+                log::warn!("Failed to read Deribit open orders during connect: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    async fn request_position_instrument_ids(&self) -> Vec<InstrumentId> {
+        match self
+            .inner
+            .get_positions(GetPositionsParams::new(DeribitCurrency::ANY))
+            .await
+        {
+            Ok(response) => response
+                .result
+                .into_iter()
+                .flatten()
+                .filter(|position| !position.size.is_zero())
+                .map(|position| instrument_id_from_name(position.instrument_name))
+                .collect(),
+            Err(e) => {
+                log::warn!("Failed to read Deribit positions during connect: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    pub(crate) fn request_instruments_by_id(
+        &self,
+        instrument_ids: impl Stream<Item = InstrumentId>,
+    ) -> impl Stream<Item = anyhow::Result<InstrumentAny>> {
+        instrument_ids
+            .map(|instrument_id| self.request_instrument_by_id(instrument_id))
+            .buffer_unordered(INSTRUMENT_REQUEST_CONCURRENCY)
+    }
+
+    async fn request_instrument_by_id(
+        &self,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<InstrumentAny> {
+        let instrument = self
+            .request_instrument(instrument_id)
+            .await
+            .with_context(|| format!("failed to load reconciliation instrument {instrument_id}"))?;
+        anyhow::ensure!(
+            instrument.id() == instrument_id,
+            "loaded instrument {} does not match required {instrument_id}",
+            instrument.id(),
+        );
+        Ok(instrument)
     }
 }
 
