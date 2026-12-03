@@ -20,7 +20,10 @@ use nautilus_model::{
         AccountId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, PositionId, StrategyId,
         Venue, VenueOrderId,
     },
+    position::Position,
+    types::{Currency, fixed::FIXED_PRECISION, money::MONEY_RAW_MAX},
 };
+use rust_decimal::Decimal;
 
 /// A key-value lookup index for a `Cache`.
 #[derive(Debug)]
@@ -36,6 +39,7 @@ pub(super) struct CacheIndex {
     pub(crate) position_strategy: AHashMap<PositionId, StrategyId>,
     pub(crate) position_oms: AHashMap<PositionId, OmsType>,
     pub(crate) position_orders: AHashMap<PositionId, AHashSet<ClientOrderId>>,
+    pub(crate) position_pnl_bounds: AHashMap<InstrumentId, Option<PositionPnlBound>>,
     pub(crate) instrument_orders: AHashMap<InstrumentId, AHashSet<ClientOrderId>>,
     pub(crate) instrument_positions: AHashMap<InstrumentId, AHashSet<PositionId>>,
     pub(crate) strategy_orders: AHashMap<StrategyId, AHashSet<ClientOrderId>>,
@@ -73,6 +77,7 @@ impl Default for CacheIndex {
             position_strategy: AHashMap::new(),
             position_oms: AHashMap::new(),
             position_orders: AHashMap::new(),
+            position_pnl_bounds: AHashMap::new(),
             instrument_orders: AHashMap::new(),
             instrument_positions: AHashMap::new(),
             strategy_orders: AHashMap::new(),
@@ -116,6 +121,7 @@ impl CacheIndex {
         self.order_strategy.clear();
         self.position_strategy.clear();
         self.position_orders.clear();
+        self.position_pnl_bounds.clear();
         self.instrument_orders.clear();
         self.instrument_positions.clear();
         self.strategy_orders.clear();
@@ -146,5 +152,65 @@ impl CacheIndex {
                 "Account {account_id} shares issuer {venue} with another account; venue-only account lookups for {venue} no longer resolve"
             );
         }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct PositionPnlBound {
+    currency: Currency,
+    max_abs_raw: u128,
+}
+
+impl PositionPnlBound {
+    pub(super) fn new(currency: Currency) -> Self {
+        Self {
+            currency,
+            max_abs_raw: 0,
+        }
+    }
+
+    pub(super) fn include(&mut self, position: &Position) -> bool {
+        if !self.matches_currency(position.settlement_currency) {
+            return false;
+        }
+
+        let Some(scale) = FIXED_PRECISION.checked_sub(self.currency.precision) else {
+            return false;
+        };
+
+        let Some(pnl) = position.realized_pnl else {
+            return true;
+        };
+
+        if !self.matches_currency(pnl.currency) {
+            return false;
+        }
+
+        #[allow(
+            clippy::useless_conversion,
+            reason = "Money raw width depends on precision mode"
+        )]
+        let abs_raw = u128::from(pnl.raw().unsigned_abs());
+
+        // Unit-rate conversion rounds each position before summing
+        let unit = 10_u128.pow(u32::from(scale));
+        let rounded_bound = abs_raw.div_ceil(unit).saturating_mul(unit);
+        self.max_abs_raw = self.max_abs_raw.max(rounded_bound);
+        true
+    }
+
+    pub(super) fn covers(&self, currency: Option<Currency>, position_count: usize) -> bool {
+        if position_count == 0 || currency.is_some_and(|currency| !self.matches_currency(currency))
+        {
+            return false;
+        }
+
+        // Bound every intermediate sum, regardless of position order
+        let max = (MONEY_RAW_MAX as u128).min(Decimal::MAX.mantissa().unsigned_abs());
+        self.max_abs_raw.saturating_mul(position_count as u128) <= max
+    }
+
+    fn matches_currency(&self, currency: Currency) -> bool {
+        self.currency == currency && self.currency.precision == currency.precision
     }
 }
