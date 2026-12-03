@@ -20,6 +20,7 @@ With an L1 book, including books updated from quotes, trades, or bars:
 
 For example, with `prob_slippage=0.5`, each BUY fill has a 50% chance of moving one tick higher.
 Set `random_seed` when a run must reproduce the model's random draws.
+`BacktestEngine.reset()` restarts an explicitly seeded built-in model from its seed.
 
 If a venue does not specify a fill model, it uses `DefaultFillModel` with:
 

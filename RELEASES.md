@@ -25,6 +25,7 @@ Released on TBD (UTC).
 ### Fixes
 
 - Fixed missing `to_dict` and `from_dict` on Python `PositionOpened`, `PositionChanged`, and `PositionClosed`
+- Fixed backtest reset carrying order ID counters and runtime state across runs (#5806), thanks @costajohnt and @sronix
 - Fixed `LiveNode` disposal hanging when Redis cache writes stall (#5737)
 - Fixed Redis message-bus workers staying active after asynchronous close
 - Fixed Architect AX loading delisted instruments into the instrument catalog
