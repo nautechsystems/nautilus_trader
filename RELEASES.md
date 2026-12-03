@@ -16,6 +16,7 @@ Released on TBD (UTC).
 - Changed Architect AX `AxPosition` and `AxPerSymbolRisk` to require `signed_cost_basis`; `signed_notional` is optional
 - Changed Deribit `DeribitHttpError` to add `retry_after` and retry-control variants. Update exhaustive matches
 - Changed Deribit `parse_position_status_report` to return `Result` for an unknown direction or zero-rounded size
+- Changed Kalshi to leave funding and trading status checks to the venue; expect `OrderRejected`, not `OrderDenied`
 - Changed Lighter `DAY` orders to expire at UTC midnight. Submit at least five minutes and one second
   before midnight and use matching expiries across nonzero-expiry legs in native order groups
 - Changed price-derived and Kraken L3 order IDs in non-AES builds. Use Kraken L3 snapshots and deltas from one version
@@ -47,6 +48,7 @@ Released on TBD (UTC).
 - Fixed Derive fallback cancels affecting orders on other instruments that share the same label
 - Fixed Hyperliquid order queries inferring fills without fees when a matching fill's fee is outside the `Money` range
 - Fixed Kalshi market data stalls during periodic metadata refresh (#5726), thanks for reporting @wangschien
+- Fixed Kalshi order submissions denied during account recovery (#5811), thanks for reporting @wangschien
 - Fixed Polymarket stale tick sizes after Gamma refreshes, reconnects, and resets (#5776), thanks @SoYuCry
 - Fixed Polymarket market orders using stale ticks and market BUY sizing that understated taker fees
 

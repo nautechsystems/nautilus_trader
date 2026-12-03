@@ -30,8 +30,7 @@ use nautilus_common::{
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
-    enums::OrderSide,
-    identifiers::{ClientOrderId, InstrumentId, VenueOrderId},
+    identifiers::{InstrumentId, VenueOrderId},
     instruments::{BinaryOption, InstrumentAny},
     orders::Order,
     reports::PositionStatusReport,
@@ -41,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     InstrumentDefinitions, KalshiExecutionSnapshot,
-    account::{RefreshTicket, ReservationId},
+    account::ReservationId,
     collect_recovery_snapshot,
     context::{OrderPlan, PrivateState, RecoveryContextError, RecoveryNotices, Settlement},
     load_definition, reports, timestamp,
@@ -144,13 +143,15 @@ impl PrivateStream {
             };
 
             match result {
-                Ok(RecoveryOutcome::Applied) => {
+                Ok(RecoveryOutcome::Complete) => {
                     if let Some(startup) = startup.take() {
                         let _ = startup.send(Ok(()));
                     }
                 }
-                Ok(RecoveryOutcome::Superseded) => {
-                    log::debug!("Kalshi account refresh superseded by local submission activity");
+                Ok(RecoveryOutcome::Incomplete(e)) => {
+                    log::debug!(
+                        "Kalshi private recovery applied venue evidence, readiness pending: {e:#}"
+                    );
                 }
                 Err(e) => {
                     let fatal = e.downcast_ref::<RecoveryContextError>().is_some();
@@ -192,27 +193,14 @@ impl PrivateStream {
 
         let query = self.config.account_query();
 
-        let (refresh_ticket, cash_initialized) = {
-            let state = self
-                .state
-                .lock()
-                .expect("private state lock is not poisoned");
-
-            (
-                state.ledger.begin_refresh(),
-                !state.ledger.total_is_unknown(),
-            )
-        };
-
         let mut notices = RecoveryNotices::default();
         let CollectedRecovery {
             balance,
             cash_changed,
             snapshot,
             started_at,
-        } = self
-            .collect(receiver, &query, cash_initialized, &mut notices)
-            .await?;
+            notices_cutoff,
+        } = self.collect(receiver, &query, &mut notices).await?;
         anyhow::ensure!(
             balance.balance_dollars.0 >= Decimal::ZERO
                 && balance.balance_dollars.0.normalize().scale() <= 4,
@@ -224,30 +212,28 @@ impl PrivateStream {
             .context("account timestamp overflow")?;
         let ts_event = UnixNanos::from(nanos);
 
-        let (settlements, plans, mut holds, pending_holds) = async {
+        let prepared = async {
             let settlements = self.prepare_settlements(&snapshot).await?;
             self.load_definitions(&snapshot, &settlements).await?;
-            let (plans, holds) = retry_if_cash_changed(
-                self.prepare_orders(&snapshot, started_at).await,
-                cash_changed,
-            )?;
-
-            let pending_holds = self.prepare_pending_holds(&snapshot).await?;
+            // Plans hold cancellations against every notice received so far
             self.check_preparation(receiver, &mut notices)?;
-            Ok::<_, anyhow::Error>((settlements, plans, holds, pending_holds))
+            let (plans, holds) = self.prepare_orders(&snapshot, started_at)?;
+            Ok::<_, anyhow::Error>((settlements, plans, holds))
         }
-        .await
-        .inspect_err(|_| {
-            self.confirm_orders_after_failed_preparation(
-                &snapshot,
-                epoch,
-                refresh_ticket,
-                receiver,
-                &mut notices,
-            );
-        })?;
+        .await;
 
-        notices.check_cash_initialized(cash_initialized)?;
+        let (settlements, mut plans, mut holds) = match prepared {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                self.confirm_orders_after_failed_preparation(
+                    &snapshot,
+                    epoch,
+                    receiver,
+                    &mut notices,
+                );
+                return retry_if_active(Err(e), cash_changed || notices.received());
+            }
+        };
 
         let mut external_leaves = HashMap::new();
 
@@ -272,77 +258,55 @@ impl PrivateStream {
             .state
             .lock()
             .expect("private state lock is not poisoned");
+        // REST reads can predate admitted reports; settling or advancing past them is unsafe
+        anyhow::ensure!(
+            !state.reports_admitted,
+            "execution reports were admitted during recovery"
+        );
 
         for source in &snapshot.orders {
             state.source_order(source)?;
         }
 
-        let stale = match state.ledger.check_refresh(refresh_ticket) {
-            Ok(()) => {
-                state.check_notices(&snapshot, &plans, &notices)?;
-                None
-            }
-            Err(e)
-                if !cash_changed
-                    && settlements.is_empty()
-                    && state.epoch == Some(epoch)
-                    && self.ready.load(Ordering::Acquire)
-                    && state.ledger.refresh_locally_superseded(refresh_ticket) =>
-            {
-                Some(e)
-            }
-            Err(e) => return Err(e),
+        plans.retain(|plan| state.plan_is_current(plan));
+
+        // REST can lack notices received after its reads began; those wait for the next pass
+        let (coverage, pending) = match state.check_notices(&snapshot, &plans, &notices, u64::MAX) {
+            Ok(()) => (Ok(u64::MAX), None),
+            Err(e) => (
+                state
+                    .check_notices(&snapshot, &plans, &notices, notices_cutoff)
+                    .map(|()| notices_cutoff),
+                Some(e.context("REST lacks notices received after its reads began")),
+            ),
         };
 
-        holds.extend(pending_holds.into_iter().filter_map(|(id, hold)| {
-            state
-                .orders
-                .get(&id)
-                .filter(|context| !context.order.is_closed())
-                .map(|_| (ReservationId::Client(id), hold))
-        }));
+        holds.extend(pending_holds(&state, &snapshot)?);
 
-        let openings = retry_if_cash_changed(
+        let openings = retry_if_active(
             state.openings(&plans, &snapshot.positions, &settlements),
-            cash_changed,
+            cash_changed || notices.received(),
         )?;
         let amendments = state.check_amendments(&plans);
         let mapped = plans.iter().all(|plan| plan.mapped);
         state.check_settlements(&plans, &settlements)?;
-        let (_, projected) = state.preview(
-            &plans,
-            &openings,
-            &settlements,
-            balance.balance_dollars.0,
-            cash_changed,
-            &mut holds,
-        )?;
+        let projected = state.preview(&plans, &openings, &settlements)?;
         let positions = self.prepare_positions(&snapshot, &projected)?;
         let exposure_changed =
             projected != state.positions || external_leaves != state.external_leaves;
 
-        if let Some(error) = stale {
-            // Keep the existing ledger and session when they already cover this pass
-            anyhow::ensure!(
-                !exposure_changed
-                    && amendments.is_ok()
-                    && plans.iter().all(OrderPlan::can_defer)
-                    && state.ledger.covers(balance.balance_dollars.0, &holds),
-                error
-            );
-            return Ok(RecoveryOutcome::Superseded);
-        }
-
-        if exposure_changed
-            || !state.ledger.matches(balance.balance_dollars.0, &holds)
-            || plans.iter().any(OrderPlan::has_events)
-        {
+        if exposure_changed || plans.iter().any(OrderPlan::has_events) || coverage.is_err() {
             self.ready.store(false, Ordering::Release);
             state.invalidate();
         }
 
+        state.ledger.refresh(balance.balance_dollars.0, holds)?;
+        state.record_execution(&plans);
         state.positions = openings;
         state.apply_plans(plans, &self.emitter)?;
+        if mapped && let Ok(covered) = coverage {
+            state.clear_notices(covered);
+        }
 
         for Settlement {
             instrument_id: id,
@@ -351,6 +315,11 @@ impl PrivateStream {
             ..
         } in settlements
         {
+            // Settlement seals the market's exposure, so it waits until REST covers its notices
+            if state.has_market_notice(id) {
+                continue;
+            }
+
             let definition = self
                 .instrument_definition(&id)
                 .context("settlement instrument definition missing")?;
@@ -367,71 +336,30 @@ impl PrivateStream {
             state.apply_position(position, &self.emitter)?;
         }
 
-        let ticket = state.ledger.begin_refresh();
-        state
-            .ledger
-            .apply_refresh(ticket, balance.balance_dollars.0, holds)?;
         state.external_leaves = external_leaves;
+        if let Err(e) = coverage {
+            state.publish_balance(&self.emitter, ts_event)?;
+            return Ok(RecoveryOutcome::Incomplete(e));
+        }
 
-        state.publish_balance(&self.emitter, ts_event)?;
-        state.epoch = Some(epoch);
         if mapped {
-            state.clear_notices();
             state.advance_recovery(started_at);
         }
+
+        if let Some(e) = pending {
+            state.publish_balance(&self.emitter, ts_event)?;
+            return Ok(RecoveryOutcome::Incomplete(e));
+        }
+
+        state.epoch = Some(epoch);
+        state.publish_balance(&self.emitter, ts_event)?;
 
         if let Err(e) = &amendments {
             log::debug!("Kalshi command admission remains blocked: {e}");
         }
 
         self.ready.store(amendments.is_ok(), Ordering::Release);
-        Ok(RecoveryOutcome::Applied)
-    }
-
-    async fn prepare_pending_holds(
-        &self,
-        snapshot: &KalshiExecutionSnapshot,
-    ) -> anyhow::Result<Vec<(ClientOrderId, Decimal)>> {
-        let missing: Vec<_> = {
-            let state = self
-                .state
-                .lock()
-                .expect("private state lock is not poisoned");
-            state
-                .orders
-                .values()
-                .map(|context| &context.order)
-                .filter(|order| !order.is_closed())
-                .filter(|order| {
-                    !snapshot.orders.iter().any(|source| {
-                        source.client_order_id == order.client_order_id().as_str()
-                            || order
-                                .venue_order_id()
-                                .is_some_and(|id| id.as_str() == source.order_id)
-                    })
-                })
-                .cloned()
-                .collect()
-        };
-
-        let mut holds = Vec::with_capacity(missing.len());
-        for order in missing {
-            holds.push((
-                order.client_order_id(),
-                self.hold(
-                    order.instrument_id(),
-                    order.order_side(),
-                    order.leaves_qty().as_decimal(),
-                    order
-                        .price()
-                        .context("pending order lacks price")?
-                        .as_decimal(),
-                )
-                .await?,
-            ));
-        }
-
-        Ok(holds)
+        Ok(RecoveryOutcome::Complete)
     }
 
     fn prepare_positions(
@@ -473,7 +401,6 @@ impl PrivateStream {
         &self,
         snapshot: &KalshiExecutionSnapshot,
         epoch: (u64, u64),
-        ticket: RefreshTicket,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
         notices: &mut RecoveryNotices,
     ) {
@@ -487,10 +414,6 @@ impl PrivateStream {
             .state
             .lock()
             .expect("private state lock is not poisoned");
-
-        if state.ledger.check_refresh(ticket).is_err() {
-            return;
-        }
 
         let orders: Vec<_> = snapshot
             .orders
@@ -511,7 +434,7 @@ impl PrivateStream {
             })
             .collect();
 
-        let _ = state.check_order_notices(orders);
+        let _ = state.check_order_notices(orders, u64::MAX);
     }
 
     async fn scope_position_notices(&self) -> anyhow::Result<()> {
@@ -632,7 +555,6 @@ impl PrivateStream {
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
         query: &AccountQuery,
-        cash_initialized: bool,
         notices: &mut RecoveryNotices,
     ) -> anyhow::Result<CollectedRecovery> {
         let http = self.http.clone();
@@ -640,13 +562,14 @@ impl PrivateStream {
             let before = http.get_account_balance(query).await?;
             let started_at = get_atomic_clock_realtime().get_time_ns();
 
-            let (start, tracked, owned, external): (_, Vec<_>, Vec<_>, Vec<_>) = {
-                let state = self
+            let (notices_cutoff, start, tracked, owned, external): (_, _, Vec<_>, Vec<_>, Vec<_>) = {
+                let mut state = self
                     .state
                     .lock()
                     .expect("private state lock is not poisoned");
 
                 (
+                    state.begin_recovery(),
                     state.start,
                     state.recovery_targets(),
                     state
@@ -680,33 +603,14 @@ impl PrivateStream {
                 snapshot.orders.push(order);
             }
 
-            let after = http.get_account_balance(query).await?;
-
-            // The breakdown spans all subaccounts; these balances follow the selected scope
-            let cash_changed = before.balance_dollars != after.balance_dollars;
-            anyhow::ensure!(
-                cash_changed || before.balance == after.balance,
-                "Kalshi account changed during recovery without matching dollar evidence"
-            );
-            anyhow::ensure!(
-                !cash_changed || cash_initialized,
-                "Kalshi account changed during recovery before cash was initialized"
-            );
-
-            if !cash_initialized {
-                for fill in &snapshot.fills {
-                    anyhow::ensure!(
-                        timestamp(&fill.created_time)? <= started_at,
-                        "private fill arrived during recovery before cash was initialized"
-                    );
-                }
-            }
+            let balance = http.get_account_balance(query).await?;
 
             Ok(CollectedRecovery {
-                balance: after,
-                cash_changed,
+                cash_changed: before.balance_dollars != balance.balance_dollars,
+                balance,
                 snapshot,
                 started_at,
+                notices_cutoff,
             })
         };
 
@@ -724,11 +628,7 @@ impl PrivateStream {
                     }
                     Some(_) => {},
                 },
-                result = &mut collection => {
-                    let result = result?;
-                    notices.check_cash_initialized(cash_initialized)?;
-                    return Ok(result);
-                }
+                result = &mut collection => return result,
 
             }
         }
@@ -988,7 +888,7 @@ impl PrivateStream {
         Ok(())
     }
 
-    async fn prepare_orders(
+    fn prepare_orders(
         &self,
         snapshot: &KalshiExecutionSnapshot,
         started_at: UnixNanos,
@@ -1043,13 +943,11 @@ impl PrivateStream {
                 let venue_id = VenueOrderId::new_checked(&source.order_id)?;
                 holds.insert(
                     ReservationId::Venue(venue_id),
-                    self.hold(
-                        id,
+                    super::account::hold(
                         side,
                         source.remaining_count_fp.0,
                         source.yes_price_dollars.0,
-                    )
-                    .await?,
+                    )?,
                 );
 
                 continue;
@@ -1104,7 +1002,7 @@ impl PrivateStream {
 
                 holds.insert(
                     ReservationId::Client(context.client_order_id()),
-                    self.hold(id, context.order_side(), qty, price).await?,
+                    super::account::hold(context.order_side(), qty, price)?,
                 );
             }
 
@@ -1114,19 +1012,6 @@ impl PrivateStream {
         }
 
         Ok((plans, holds))
-    }
-
-    async fn hold(
-        &self,
-        instrument_id: InstrumentId,
-        side: OrderSide,
-        qty: Decimal,
-        price: Decimal,
-    ) -> anyhow::Result<Decimal> {
-        let definition = self
-            .instrument_definition(&instrument_id)
-            .context("pending order instrument metadata is missing")?;
-        super::account::hold(&self.http, &definition, side, qty, price).await
     }
 
     fn instrument_definition(&self, id: &InstrumentId) -> Option<BinaryOption> {
@@ -1140,8 +1025,8 @@ impl PrivateStream {
 
 #[derive(Debug)]
 enum RecoveryOutcome {
-    Applied,
-    Superseded,
+    Complete,
+    Incomplete(anyhow::Error),
 }
 
 struct CollectedRecovery {
@@ -1149,15 +1034,53 @@ struct CollectedRecovery {
     cash_changed: bool,
     snapshot: KalshiExecutionSnapshot,
     started_at: UnixNanos,
+    notices_cutoff: u64,
 }
 
-fn retry_if_cash_changed<T>(result: anyhow::Result<T>, cash_changed: bool) -> anyhow::Result<T> {
+// Concurrent execution can explain missing context, so startup retries instead of failing
+fn retry_if_active<T>(result: anyhow::Result<T>, active: bool) -> anyhow::Result<T> {
     match result {
-        Err(e) if cash_changed && e.is::<RecoveryContextError>() => {
-            anyhow::bail!("Kalshi cash changed during recovery: {e}")
+        Err(e) if active && e.is::<RecoveryContextError>() => {
+            anyhow::bail!("Kalshi account changed during recovery: {e}")
         }
         result => result,
     }
+}
+
+// Read under the recovery lock so orders admitted during the pass keep their holds
+fn pending_holds(
+    state: &PrivateState,
+    snapshot: &KalshiExecutionSnapshot,
+) -> anyhow::Result<Vec<(ReservationId, Decimal)>> {
+    let mut holds = Vec::new();
+
+    for order in state
+        .orders
+        .values()
+        .map(|context| &context.order)
+        .filter(|order| !order.is_closed())
+    {
+        let reported = snapshot.orders.iter().any(|source| {
+            source.client_order_id == order.client_order_id().as_str()
+                || order
+                    .venue_order_id()
+                    .is_some_and(|id| id.as_str() == source.order_id)
+        });
+
+        if reported {
+            continue;
+        }
+
+        let price = order.price().context("pending order lacks price")?;
+        let hold = super::account::hold(
+            order.order_side(),
+            order.leaves_qty().as_decimal(),
+            price.as_decimal(),
+        )?;
+        holds.push((ReservationId::Client(order.client_order_id()), hold));
+    }
+
+    Ok(holds)
 }
 
 fn relevant(message: &KalshiWsMessage, scope: &AccountQuery) -> bool {
@@ -1197,6 +1120,8 @@ mod tests {
     #[cfg(not(all(feature = "simulation", madsim)))]
     use nautilus_core::UUID4;
     use nautilus_core::time::get_atomic_clock_realtime;
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    use nautilus_model::identifiers::ClientOrderId;
     use nautilus_model::{enums::AccountType, types::Currency};
     use rstest::rstest;
 
@@ -1290,8 +1215,8 @@ mod tests {
         let stream = stream(&KalshiDataClientConfig::default());
         let state = Arc::clone(&stream.state);
         let ready = Arc::clone(&stream.ready);
+        state.lock().unwrap().epoch = Some((1, 2));
         let session = state.lock().unwrap().session.clone();
-        let ticket = state.lock().unwrap().ledger.begin_refresh();
 
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         sender.send(event).unwrap();
@@ -1304,7 +1229,7 @@ mod tests {
         );
         assert!(!ready.load(Ordering::Acquire));
         assert_ne!(state.lock().unwrap().session, session);
-        assert!(state.lock().unwrap().ledger.check_refresh(ticket).is_err());
+        assert_eq!(state.lock().unwrap().epoch, None);
         assert!(receiver.try_recv().is_err());
     }
 
@@ -1351,13 +1276,11 @@ mod tests {
             ts_init: UnixNanos::from(543),
         };
 
-        let ticket = private.state.lock().unwrap().ledger.begin_refresh();
         let mut notices = RecoveryNotices::default();
 
         private.confirm_orders_after_failed_preparation(
             &snapshot,
             (0, 0),
-            ticket,
             &mut receiver,
             &mut notices,
         );
@@ -1369,7 +1292,7 @@ mod tests {
                 .state
                 .lock()
                 .unwrap()
-                .check_notices(&snapshot, &[], &notices)
+                .check_notices(&snapshot, &[], &notices, u64::MAX)
                 .unwrap_err()
                 .to_string(),
             "REST recovery lacks a notified order",
@@ -1477,7 +1400,7 @@ mod tests {
 
         let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
         private.emitter.set_sender(sender);
-        let result = private.prepare_orders(&snapshot, snapshot.ts_init).await;
+        let result = private.prepare_orders(&snapshot, snapshot.ts_init);
 
         if delayed {
             assert_eq!(
@@ -1499,7 +1422,6 @@ mod tests {
         assert_eq!(
             private
                 .prepare_orders(&snapshot, snapshot.ts_init)
-                .await
                 .err()
                 .unwrap()
                 .to_string(),
@@ -1507,82 +1429,6 @@ mod tests {
         );
         assert!(output.try_recv().is_err());
         assert!(private.state.lock().unwrap().ledger.total_is_unknown());
-    }
-
-    #[cfg(not(all(feature = "simulation", madsim)))]
-    #[rstest]
-    #[case::matching(None, None)]
-    #[case::wrong_event(Some("WRONG-EVENT"), None)]
-    #[case::wrong_series(None, Some("WRONG-SERIES"))]
-    #[tokio::test]
-    async fn reservation_fees_require_matching_response_identities(
-        #[case] event_ticker: Option<&'static str>,
-        #[case] series_ticker: Option<&'static str>,
-    ) {
-        use crate::http::{
-            models::{Event, Market},
-            parse::parse_instrument,
-        };
-
-        let definitions: serde_json::Value =
-            serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
-        let market: Market =
-            serde_json::from_value(definitions["definitions"]["live"]["market"].clone()).unwrap();
-        let event: Event =
-            serde_json::from_value(definitions["definitions"]["live"]["event"].clone()).unwrap();
-        let instrument = parse_instrument(&market, &event, UnixNanos::from(1)).unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-
-        let transport = KalshiDataClientConfig {
-            base_url_http: Some(format!("http://{}", listener.local_addr().unwrap()).into()),
-            ..Default::default()
-        };
-
-        let mut response_event = definitions["definitions"]["live"]["event"].clone();
-        let mut response_series = definitions["series"].clone();
-
-        if let Some(ticker) = event_ticker {
-            response_event["event_ticker"] = ticker.into();
-        }
-
-        if let Some(ticker) = series_ticker {
-            response_series["series"]["ticker"] = ticker.into();
-        }
-
-        let observed = Arc::new(Mutex::new(Vec::new()));
-
-        let server = serve_recovery(listener, observed, move |target| {
-            if target.starts_with("/events/") {
-                (
-                    200,
-                    serde_json::json!({"event": response_event, "markets": []}),
-                )
-            } else {
-                assert!(target.starts_with("/series/"));
-                (200, response_series.clone())
-            }
-        });
-
-        let server = tokio::spawn(server); // tokio-import-ok
-        let private = stream(&transport);
-        let id = instrument.id;
-        private.definitions.write().unwrap().insert(id, instrument);
-        let result = private
-            .hold(id, OrderSide::Buy, Decimal::ONE, Decimal::new(6001, 4))
-            .await;
-        server.abort();
-
-        match (event_ticker, series_ticker) {
-            (Some(_), _) => assert_eq!(
-                result.unwrap_err().to_string(),
-                "fee event identity mismatch"
-            ),
-            (_, Some(_)) => assert_eq!(
-                result.unwrap_err().to_string(),
-                "fee series identity mismatch"
-            ),
-            (None, None) => assert_eq!(result.unwrap(), Decimal::new(6277, 4)),
-        }
     }
 
     #[cfg(not(all(feature = "simulation", madsim)))]
@@ -1608,24 +1454,7 @@ mod tests {
             serde_json::from_value(definitions["definitions"]["live"]["event"].clone()).unwrap();
         let instrument = parse_instrument(&market, &event, UnixNanos::from(1)).unwrap();
         let id = instrument.id;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-
-        let transport = KalshiDataClientConfig {
-            base_url_http: Some(format!("http://{}", listener.local_addr().unwrap()).into()),
-            ..Default::default()
-        };
-
-        let server = serve_recovery(listener, Arc::new(Mutex::new(Vec::new())), move |target| {
-            if target.starts_with("/events/") {
-                (200, serde_json::json!({"event": event, "markets": []}))
-            } else {
-                assert!(target.starts_with("/series/"));
-                (200, definitions["series"].clone())
-            }
-        });
-
-        let server = tokio::spawn(server); // tokio-import-ok
-        let mut private = stream(&transport);
+        let mut private = stream(&KalshiDataClientConfig::default());
         private.definitions.write().unwrap().insert(id, instrument);
         let (sender, _output) = tokio::sync::mpsc::unbounded_channel();
         private.emitter.set_sender(sender);
@@ -1700,10 +1529,7 @@ mod tests {
             ts_init: UnixNanos::from(3),
         };
 
-        let (plans, holds) = private
-            .prepare_orders(&snapshot, snapshot.ts_init)
-            .await
-            .unwrap();
+        let (plans, holds) = private.prepare_orders(&snapshot, snapshot.ts_init).unwrap();
 
         assert_eq!(plans.len(), 1);
         assert!(plans[0].mapped);
@@ -1713,7 +1539,7 @@ mod tests {
         );
         assert_eq!(
             holds,
-            HashMap::from([(ReservationId::Client(client_id), Decimal::new(9095, 4))])
+            HashMap::from([(ReservationId::Client(client_id), Decimal::new(875, 3))])
         );
         assert!(private.state.lock().unwrap().mutations.is_empty());
         private
@@ -1732,11 +1558,7 @@ mod tests {
         next.created_time = Field::Value("2026-10-16T02:02:02.200000002Z".parse().unwrap());
         snapshot.fills.push(next);
 
-        let (plans, holds) = private
-            .prepare_orders(&snapshot, snapshot.ts_init)
-            .await
-            .unwrap();
-        server.abort();
+        let (plans, holds) = private.prepare_orders(&snapshot, snapshot.ts_init).unwrap();
 
         assert_eq!(plans.len(), 1);
         assert!(plans[0].mapped);
@@ -1746,7 +1568,7 @@ mod tests {
         );
         assert_eq!(
             holds,
-            HashMap::from([(ReservationId::Client(client_id), Decimal::new(87312, 5))])
+            HashMap::from([(ReservationId::Client(client_id), Decimal::new(84, 2))])
         );
     }
 
@@ -2149,7 +1971,7 @@ mod tests {
     #[case::transport_epoch(false)]
     #[case::settlement_signature(true)]
     #[tokio::test]
-    async fn stale_recovery_cannot_publish_or_block_settlement(#[case] settlement: bool) {
+    async fn failed_recovery_publishes_no_account_state(#[case] settlement: bool) {
         use futures_util::StreamExt;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -2247,8 +2069,7 @@ mod tests {
                 let mut state = private.state.lock().unwrap();
                 state.epoch = Some(epoch);
                 state.positions.insert(id, Decimal::ONE);
-                let ticket = state.ledger.begin_refresh();
-                state.ledger.apply_refresh(ticket, Decimal::new(10001, 4), HashMap::new()).unwrap();
+                state.ledger.refresh(Decimal::new(10001, 4), HashMap::new()).unwrap();
                 state.barrier.lock().unwrap().prepare(id, Decimal::ZERO, settled_at, Decimal::ONE).unwrap();
             }
 
@@ -2263,9 +2084,8 @@ mod tests {
 
             let expected = if settlement {
                 let mut state = private.state.lock().unwrap();
-                let ticket = state.ledger.begin_refresh();
                 state.ledger.reserve(ClientOrderId::from("overlap"), Decimal::new(1, 1)).unwrap();
-                state.ledger.check_refresh(ticket).unwrap_err().to_string()
+                "settlement signature changed".to_owned()
             } else {
                 ws_client.stop().await.unwrap();
                 ws_client.connect().await.unwrap();
@@ -2275,21 +2095,151 @@ mod tests {
 
             resume.notify_one();
             assert_eq!(recovery.await.unwrap_err().to_string(), expected);
-            assert!(events.try_recv().is_err(), "stale recovery emitted account state");
-
-            if settlement {
-                let barrier = Arc::clone(&private.state.lock().unwrap().barrier);
-                assert!(!barrier.lock().unwrap().is_blocked());
-                let (_pending, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-                assert_eq!(private.recover(&mut receiver).await.unwrap_err().to_string(), "settlement signature changed");
-                assert!(barrier.lock().unwrap().is_blocked());
-                assert!(events.try_recv().is_err());
-            }
+            assert!(events.try_recv().is_err(), "failed recovery emitted account state");
+            assert_eq!(private.state.lock().unwrap().barrier.lock().unwrap().is_blocked(), settlement);
 
             ws_client.stop().await.unwrap();
             http.abort();
             sockets.abort();
         }).await.unwrap();
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::covered_notice(true, false)]
+    #[case::uncovered_notice(false, false)]
+    #[case::report_admitted_during_pass(true, true)]
+    #[tokio::test]
+    async fn settlement_waits_for_rest_to_cover_notices_and_reports(
+        #[case] covered: bool,
+        #[case] admitted: bool,
+    ) {
+        use futures_util::StreamExt;
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let http_address = listener.local_addr().unwrap();
+            let websocket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ws_address = websocket.local_addr().unwrap();
+            let mut fixtures: serde_json::Value =
+                serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+            fixtures["balance"]["balance_dollars"] = "1.0001".into();
+            let definitions: serde_json::Value =
+                serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+            let market_json = definitions["definitions"]["settled"]["market"].clone();
+            let market: crate::http::models::Market =
+                serde_json::from_value(market_json.clone()).unwrap();
+            let event =
+                serde_json::from_value(definitions["definitions"]["settled"]["event"].clone())
+                    .unwrap();
+            let instrument =
+                crate::http::parse::parse_instrument(&market, &event, UnixNanos::from(1))
+                    .unwrap();
+            let id = instrument.id;
+            let mut position = fixtures["positions"]["market_positions"][0].clone();
+            position["ticker"] = market.ticker.clone().into();
+            position["position_fp"] = "0.00".into();
+            position["exchange_index"] = 2.into();
+            let settled = serde_json::json!({"market_positions": [position], "event_positions": [], "cursor": ""});
+            let market_reply = serde_json::json!({"market": market_json});
+
+            let transport = KalshiDataClientConfig {
+                api_key_id: Some("settlement-test".into()),
+                private_key: Some(keys::rsa_pkcs8().into()),
+                base_url_http: Some(format!("http://{http_address}").into()),
+                base_url_ws: Some(format!("ws://{ws_address}/ws").into()),
+                ..Default::default()
+            };
+
+            let mut private = stream(&transport);
+            let admission = Arc::clone(&private.state);
+
+            let server = serve_recovery(listener, Arc::default(), move |target| {
+                let path = target.split('?').next().unwrap();
+                let body = match path {
+                    "/account/limits" => &fixtures["limits"],
+                    "/account/endpoint_costs" => &fixtures["costs"],
+                    "/portfolio/balance" => &fixtures["balance"],
+                    "/historical/cutoff" => &fixtures["cutoff"],
+                    "/portfolio/orders" | "/historical/orders" => &fixtures["empty_orders"],
+                    "/portfolio/fills" | "/historical/fills" => {
+                        // A report query admits evidence after the pass began its REST reads
+                        admission.lock().unwrap().reports_admitted |= admitted;
+                        &fixtures["empty_fills"]
+                    }
+                    "/portfolio/positions" if target.contains("settlement_status=settled") => {
+                        &settled
+                    }
+                    "/portfolio/positions" | "/historical/positions" => {
+                        &fixtures["empty_positions"]
+                    }
+                    _ if path.starts_with("/markets/") => &market_reply,
+                    _ => panic!("unexpected request {target}"),
+                };
+
+                (200, body.clone())
+            });
+
+            let http = tokio::spawn(server); // tokio-import-ok
+
+            let sockets = tokio::spawn(async move { // tokio-import-ok
+                loop {
+                    let (socket, _) = websocket.accept().await.unwrap();
+                    let mut ws_client = tokio_tungstenite::accept_async(socket).await.unwrap();
+                    while ws_client.next().await.is_some() {}
+                }
+            });
+
+            private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
+            let (ws_client, _transport_events) = KalshiWebSocketClient::new(transport).unwrap();
+            ws_client.connect().await.unwrap();
+            private.ws_client = ws_client.clone();
+            private.config.exchange_index = 2;
+            private.definitions.write().unwrap().insert(id, instrument);
+
+            // The cached flat exposure is stale while REST lacks the notified position
+            let messages: serde_json::Value =
+                serde_json::from_str(include_str!("../../test_data/websocket_messages.json"))
+                    .unwrap();
+            let mut notice = messages["position_notice"].clone();
+            notice["msg"]["market_ticker"] = market.ticker.clone().into();
+            notice["msg"]["position_fp"] = if covered { "0.00" } else { "0.75" }.into();
+            notice["msg"]["volume_fp"] = "0.00".into();
+            notice["msg"]["realized_pnl_dollars"] = "-0.070007".into();
+            notice["msg"]["fees_paid_dollars"] = "0.040004".into();
+            let notice = serde_json::from_value(notice).unwrap();
+
+            {
+                let mut state = private.state.lock().unwrap();
+                state.positions.insert(id, Decimal::ZERO);
+                state.notice(&notice, false).unwrap();
+                // Reports admitted before the pass begins its REST reads fall inside its window
+                state.reports_admitted = true;
+            }
+
+            let (output, _events) = tokio::sync::mpsc::unbounded_channel();
+            private.emitter.set_sender(output);
+            let (_pending, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+            let outcome = private.recover(&mut receiver).await;
+            let settles = covered && !admitted;
+
+            {
+                let state = private.state.lock().unwrap();
+                assert_eq!(
+                    outcome.as_ref().err().map(ToString::to_string),
+                    admitted.then(|| "execution reports were admitted during recovery".to_owned())
+                );
+                assert_eq!(matches!(outcome, Ok(RecoveryOutcome::Complete)), settles);
+                assert_eq!(state.barrier.lock().unwrap().sealed(id), settles);
+                assert_eq!(state.notices_positions.contains_key(&id), !settles);
+            }
+
+            ws_client.stop().await.unwrap();
+            http.abort();
+            sockets.abort();
+        })
+        .await
+        .unwrap();
     }
 
     #[cfg(not(all(feature = "simulation", madsim)))]
