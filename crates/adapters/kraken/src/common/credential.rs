@@ -26,7 +26,7 @@ use aws_lc_rs::{digest, hmac};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use nautilus_core::{env::resolve_env_var_pair, string::secret::REDACTED};
 use serde_urlencoded;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::common::enums::{KrakenEnvironment, KrakenProductType};
 
@@ -169,9 +169,7 @@ impl KrakenCredential {
         nonce: u64,
         params: &HashMap<String, String>,
     ) -> anyhow::Result<(String, String)> {
-        let secret = STANDARD
-            .decode(&self.api_secret)
-            .map_err(|e| anyhow::anyhow!("Failed to decode API secret: {e}"))?;
+        let secret = self.decode_secret()?;
 
         let nonce_str = nonce.to_string();
         let mut post_data = format!("nonce={nonce_str}");
@@ -203,9 +201,7 @@ impl KrakenCredential {
         nonce: u64,
         json_body: &str,
     ) -> anyhow::Result<String> {
-        let secret = STANDARD
-            .decode(&self.api_secret)
-            .map_err(|e| anyhow::anyhow!("Failed to decode API secret: {e}"))?;
+        let secret = self.decode_secret()?;
 
         let nonce_str = nonce.to_string();
         let sha_input = format!("{nonce_str}{json_body}");
@@ -231,9 +227,7 @@ impl KrakenCredential {
     /// # References
     /// - <https://docs.kraken.com/api/docs/guides/futures-rest/>
     pub fn sign_futures(&self, path: &str, post_data: &str, nonce: u64) -> anyhow::Result<String> {
-        let secret = STANDARD
-            .decode(&self.api_secret)
-            .map_err(|e| anyhow::anyhow!("Failed to decode API secret: {e}"))?;
+        let secret = self.decode_secret()?;
 
         let signing_path = path.strip_prefix("/derivatives").unwrap_or(path);
         let message = format!("{post_data}{nonce}{signing_path}");
@@ -251,15 +245,21 @@ impl KrakenCredential {
     /// 2. HMAC-SHA-512 of the hash using decoded API secret
     /// 3. Base64 encode the result
     pub fn sign_ws_challenge(&self, challenge: &str) -> anyhow::Result<String> {
-        let secret = STANDARD
-            .decode(&self.api_secret)
-            .map_err(|e| anyhow::anyhow!("Failed to decode API secret: {e}"))?;
+        let secret = self.decode_secret()?;
 
         let hash = digest::digest(&digest::SHA256, challenge.as_bytes());
         let key = hmac::Key::new(hmac::HMAC_SHA512, &secret);
         let signature = hmac::sign(&key, hash.as_ref());
 
         Ok(STANDARD.encode(signature.as_ref()))
+    }
+
+    fn decode_secret(&self) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+        let mut secret = Zeroizing::new(Vec::new());
+        STANDARD
+            .decode_vec(&self.api_secret, &mut secret)
+            .map_err(|e| anyhow::anyhow!("Failed to decode API secret: {e}"))?;
+        Ok(secret)
     }
 
     /// Returns a masked version of the API key for logging purposes.
@@ -307,6 +307,33 @@ mod tests {
             nonces.len(),
             unique.len(),
             "Generated nonces should be unique"
+        );
+    }
+
+    #[rstest]
+    fn test_signing_with_decoded_secret() {
+        let secret = STANDARD.encode(b"test_secret_key_24bytes!");
+        let cred = KrakenCredential::new("test_key", secret);
+        let (spot, post_data) = cred
+            .sign_spot("/0/private/AddOrder", 7, &HashMap::new())
+            .unwrap();
+        let spot_json = cred
+            .sign_spot_json("/0/private/AddOrderBatch", 7, r#"{"orders":[]}"#)
+            .unwrap();
+        let futures = cred
+            .sign_futures("/derivatives/api/v3/sendorder", "symbol=PI_XBTUSD", 7)
+            .unwrap();
+        let ws = cred.sign_ws_challenge("challenge").unwrap();
+
+        assert_eq!(post_data, "nonce=7");
+        assert_eq!(
+            [spot, spot_json, futures, ws],
+            [
+                "eHANu/b337mln4HzdyYFzGnF0RkBNpTLSbkUTtEJgGa8DAf+dS4sXIbO0kNJU6X3YlukuVNTpxCvBzTgfIfqsw==",
+                "weLm9Y9lIkdlB5irRnVdpsG/EPDRX0+wta6itQnyzSmgzqEMSX79cgFKIi9OlKX58Sb6C/N4q6WcB4sThjd28g==",
+                "vCv3iSPgjyLHefJdDyrh3K9jrHpxImby7VpmiFWMUCURBJP67xTudn8aROrf99oR5s3Ij/A99eLyfnCD6rBuNg==",
+                "zFOlCI9i263NiPYij+3al1sXslbhk2+rUJy7Txqoo+ur8NDfskLmOXpPT7+aSA85+L+iYgQRIsP9bFlPruT6gA==",
+            ]
         );
     }
 

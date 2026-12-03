@@ -44,7 +44,7 @@ use nautilus_polymarket::{
     },
     positions::{PolymarketPositionClient, PolymarketPositionOutcome},
     signing::eip712::{
-        CTF_COLLATERAL_ADAPTER, DEPOSIT_WALLET_FACTORY, EXCHANGE_V3,
+        CTF_COLLATERAL_ADAPTER, DEPOSIT_WALLET_FACTORY, DepositWalletCall, EXCHANGE_V3,
         NEG_RISK_CTF_COLLATERAL_ADAPTER, POLYMARKET_COLLATERAL_TOKEN, POSITION_MANAGER, ROUTER,
     },
 };
@@ -772,6 +772,43 @@ async fn test_wait_rejects_mismatched_transaction_id(#[case] transaction_id: Opt
         .unwrap();
     let err = tx.wait().await.unwrap_err();
     assert!(err.to_string().contains("did not match transaction tx-1"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_relayer_preserves_signature_on_wire() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let client = PolymarketRelayerHttpClient::new(
+        RelayerApiKey::new("relayer-key".into(), TEST_SIGNER).unwrap(),
+        Some(format!("http://{addr}")),
+        2,
+    )
+    .unwrap();
+
+    let call = DepositWalletCall {
+        target: CTF_COLLATERAL_ADAPTER,
+        value: alloy_primitives::U256::ZERO,
+        data: alloy_primitives::Bytes::from_static(&[0xab, 0xcd]),
+    };
+
+    let signature = "synthetic-signature-sentinel";
+
+    client
+        .submit_wallet_batch(RelayerWalletSubmit {
+            signer: TEST_SIGNER.parse().unwrap(),
+            deposit_wallet: TEST_DEPOSIT_WALLET.parse().unwrap(),
+            nonce: alloy_primitives::U256::from(7),
+            deadline: alloy_primitives::U256::from(11),
+            signature,
+            metadata: "signature transport test",
+            calls: &[call],
+        })
+        .await
+        .unwrap();
+
+    let submit = state.last_submit.lock().await;
+    assert_eq!(submit.as_ref().unwrap()["signature"], signature);
 }
 
 #[rstest]

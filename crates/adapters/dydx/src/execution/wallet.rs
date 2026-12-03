@@ -20,14 +20,15 @@
 
 use std::fmt::Debug;
 
-use anyhow::Context;
 use cosmrs::{
     AccountId,
     crypto::{PublicKey, secp256k1::SigningKey},
     tx,
 };
-use nautilus_core::{hex, string::secret::REDACTED};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use nautilus_core::string::secret::REDACTED;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::common::credential::decode_private_key;
 
 /// Account prefix for dYdX addresses.
 ///
@@ -48,7 +49,7 @@ const BECH32_PREFIX_DYDX: &str = "dydx";
 pub struct Wallet {
     /// Raw private key bytes (32 bytes for secp256k1).
     /// Stored separately because `SigningKey` doesn't implement Clone or expose bytes.
-    private_key_bytes: Box<[u8]>,
+    private_key_bytes: Zeroizing<Box<[u8]>>,
     /// Pre-computed dYdX address (bech32 encoded).
     #[zeroize(skip)]
     address: String,
@@ -87,11 +88,10 @@ impl Wallet {
     ///
     /// Returns an error if the private key is invalid hex or not a valid secp256k1 key.
     pub fn from_private_key(private_key_hex: &str) -> anyhow::Result<Self> {
-        let key_bytes = hex::decode(private_key_hex.trim_start_matches("0x"))
-            .context("Invalid hex private key")?;
+        let private_key_bytes = decode_private_key(private_key_hex)?;
 
         // Validate the key and derive address/account_id
-        let signing_key = SigningKey::from_slice(&key_bytes)
+        let signing_key = SigningKey::from_slice(&private_key_bytes)
             .map_err(|e| anyhow::anyhow!("Invalid secp256k1 private key: {e}"))?;
 
         let public_key = signing_key.public_key();
@@ -101,7 +101,7 @@ impl Wallet {
         let address = account_id.to_string();
 
         Ok(Self {
-            private_key_bytes: key_bytes.into_boxed_slice(),
+            private_key_bytes,
             address,
             account_id,
         })
@@ -230,6 +230,7 @@ impl Subaccount {
 
 #[cfg(test)]
 mod tests {
+    use nautilus_core::hex;
     use rstest::rstest;
 
     use super::*;

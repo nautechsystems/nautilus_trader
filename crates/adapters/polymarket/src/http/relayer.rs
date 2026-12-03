@@ -15,10 +15,10 @@
 
 //! HTTP client for the Polymarket Relayer v2 API.
 
-use std::{collections::HashMap, result::Result as StdResult, str::from_utf8};
+use std::{collections::HashMap, fmt::Debug, result::Result as StdResult, str::from_utf8};
 
 use alloy_primitives::{Address, U256};
-use nautilus_core::time::get_atomic_clock_realtime;
+use nautilus_core::{string::secret::REDACTED, time::get_atomic_clock_realtime};
 use nautilus_network::{
     http::{
         HttpClient, HttpClientError, HttpRedirectPolicy, HttpResponse, Method,
@@ -376,7 +376,7 @@ enum RelayerAuthentication {
 }
 
 /// Signed Deposit Wallet batch submitted to the Relayer.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RelayerWalletSubmit<'a> {
     /// Signer address authorizing the batch.
     pub signer: Address,
@@ -392,6 +392,20 @@ pub struct RelayerWalletSubmit<'a> {
     pub metadata: &'a str,
     /// Ordered contract calls.
     pub calls: &'a [DepositWalletCall],
+}
+
+impl Debug for RelayerWalletSubmit<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(RelayerWalletSubmit))
+            .field("signer", &self.signer)
+            .field("deposit_wallet", &self.deposit_wallet)
+            .field("nonce", &self.nonce)
+            .field("deadline", &self.deadline)
+            .field("signature", &REDACTED)
+            .field("metadata", &self.metadata)
+            .field("calls", &self.calls)
+            .finish()
+    }
 }
 
 #[derive(Deserialize)]
@@ -520,10 +534,42 @@ fn decode_relayer_transaction(response: &HttpResponse) -> Result<RelayerTransact
 
 #[cfg(test)]
 mod tests {
+    use alloy_primitives::Bytes;
     use rstest::rstest;
     use serde_json::json;
 
     use super::*;
+
+    #[rstest]
+    fn test_wallet_submit_debug_redacts_signature() {
+        let signer = Address::repeat_byte(0x12);
+        let deposit_wallet = Address::repeat_byte(0x34);
+        let nonce = U256::from(7);
+        let deadline = U256::from(11);
+
+        let calls = [DepositWalletCall {
+            target: Address::repeat_byte(0x56),
+            value: U256::from(13),
+            data: Bytes::from_static(&[0xab, 0xcd]),
+        }];
+
+        let submit = RelayerWalletSubmit {
+            signer,
+            deposit_wallet,
+            nonce,
+            deadline,
+            signature: "synthetic-signature-sentinel",
+            metadata: "batch metadata",
+            calls: &calls,
+        };
+
+        let expected = format!(
+            "RelayerWalletSubmit {{ signer: {signer:?}, deposit_wallet: {deposit_wallet:?}, \
+             nonce: {nonce:?}, deadline: {deadline:?}, signature: \"<redacted>\", \
+             metadata: \"batch metadata\", calls: {calls:?} }}"
+        );
+        assert_eq!(format!("{submit:?}"), expected);
+    }
 
     #[rstest]
     fn test_relayer_transaction_state_terminal() {
