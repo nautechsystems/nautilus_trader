@@ -410,9 +410,9 @@ store = { path = '.supply-chain' }
 days = 3
 trusted-base = "origin/develop"
 
-# Remove this exception after 2026-12-02 06:38 UTC (RUSTSEC-2026-0620).
+# Remove this exception after 2026-12-05 16:29:14 UTC (upstream yanked 0.2.18)
 [workspace.metadata.cooldown.allow]
-curve25519-dalek = "5.1.0"
+pin-project-lite = "0.2.19"
 
 # -----------------------------------------------------------------------------
 # Profiles
