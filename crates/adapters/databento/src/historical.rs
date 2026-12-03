@@ -1153,7 +1153,7 @@ mod tests {
             flags: dbn::FlagSet::new(flags),
             channel_id: 1,
             action,
-            side: 'A' as c_char,
+            side: b'A' as c_char,
             ts_recv: ts_event,
             ts_in_delta: 0,
             sequence,
@@ -1244,9 +1244,9 @@ mod tests {
     async fn test_get_range_order_book_deltas_preserves_boundaries_and_drains_end() {
         let last = dbn::flags::LAST;
         let body = encode_mbo_response(&[
-            mbo_record('C' as c_char, 0, 1),
-            mbo_record('N' as c_char, last, 2),
-            mbo_record('C' as c_char, 0, 3),
+            mbo_record(b'C' as c_char, 0, 1),
+            mbo_record(b'N' as c_char, last, 2),
+            mbo_record(b'C' as c_char, 0, 3),
         ]);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}/", listener.local_addr().unwrap());
