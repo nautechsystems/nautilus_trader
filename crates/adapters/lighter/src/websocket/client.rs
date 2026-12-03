@@ -67,7 +67,7 @@ use crate::{
     websocket::{
         error::LighterWsError,
         handler::{FeedHandler, HandlerCommand},
-        messages::{LighterMarketSelection, LighterWsChannel, NautilusWsMessage},
+        messages::{LighterMarketSelection, LighterWsChannel, NautilusWsMessage, TX_ID_PREFIX},
     },
 };
 
@@ -1092,18 +1092,22 @@ impl LighterWebSocketClient {
         tx_type: u8,
         tx_info: Box<serde_json::value::RawValue>,
     ) -> Result<(), LighterWsError> {
-        self.send_tx_on_connection(tx_type, tx_info, self.connection_epoch())
+        self.send_tx_on_connection(tx_type, tx_info, None, self.connection_epoch())
             .await
     }
 
+    /// Dispatches a signed transaction on `connection_epoch`. Its `tx_hash` goes into the
+    /// request ID, which the venue echoes in its response, rejections included.
     pub(crate) async fn send_tx_on_connection(
         &self,
         tx_type: u8,
         tx_info: Box<serde_json::value::RawValue>,
+        tx_hash: Option<&str>,
         connection_epoch: u64,
     ) -> Result<(), LighterWsError> {
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
         self.send_cmd(HandlerCommand::SendTx {
+            id: tx_hash.map(|hash| format!("{TX_ID_PREFIX}{hash}")),
             tx_type,
             tx_info,
             connection_epoch,
