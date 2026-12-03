@@ -321,7 +321,7 @@ impl HyperliquidHttpClient {
     /// Request historical bars for an instrument.
     ///
     /// Fetches candle data from the Hyperliquid API and converts it to Nautilus bars.
-    /// Incomplete bars (where end_timestamp >= current time) are filtered out.
+    /// Incomplete bars (where `end_timestamp` >= current time) are filtered out.
     ///
     /// # Errors
     ///
@@ -545,7 +545,7 @@ impl HyperliquidHttpClient {
     /// Request order status reports for a user.
     ///
     /// Fetches frontend open orders from the default and all cached builder dexes when unfiltered,
-    /// or from the dex selected by an instrument filter, then parses them into OrderStatusReports.
+    /// or from the dex selected by an instrument filter, then parses them into `OrderStatusReports`.
     /// This method requires instruments to be added to the client cache via `cache_instrument()`.
     ///
     /// For vault tokens (starting with "vntls:") that are not in the cache, synthetic instruments
@@ -586,7 +586,7 @@ impl HyperliquidHttpClient {
     /// Request a single order status report by venue order ID.
     ///
     /// Queries `info_frontend_open_orders` and filters for the given oid so the
-    /// result includes trigger metadata (trigger_px, tpsl, trailing_stop, etc.).
+    /// result includes trigger metadata (`trigger_px`, tpsl, `trailing_stop`, etc.).
     /// Falls back to `info_order_status` when the order is no longer open.
     ///
     /// # Errors
@@ -647,7 +647,7 @@ impl HyperliquidHttpClient {
 
     /// Request fill reports for a user.
     ///
-    /// Fetches user fills via `info_user_fills` and parses them into FillReports.
+    /// Fetches user fills via `info_user_fills` and parses them into `FillReports`.
     /// This method requires instruments to be added to the client cache via `cache_instrument()`.
     ///
     /// For vault tokens (starting with "vntls:") that are not in the cache, synthetic instruments

@@ -21,7 +21,9 @@ use ahash::AHashSet;
 use indexmap::IndexMap;
 use nautilus_core::{
     UnixNanos,
-    correctness::{CorrectnessResult, CorrectnessResultExt, FAILED},
+    correctness::{
+        CorrectnessError, CorrectnessResult, CorrectnessResultExt, FAILED, check_predicate_true,
+    },
 };
 use rust_decimal::Decimal;
 
@@ -37,7 +39,7 @@ use crate::{
         BookIntegrityError, InvalidBookOperation,
         ladder::{BookLadder, BookPrice},
     },
-    types::{Price, Quantity, fixed::check_fixed_precision},
+    types::{Price, Quantity, fixed::check_fixed_precision, quantity::check_positive_quantity},
 };
 
 /// Provides a high-performance, versatile order book.
@@ -1289,14 +1291,44 @@ impl OrderBook {
     ///
     /// Returns an error if the book type is not `L1_MBP`.
     pub fn update_trade_tick(&mut self, trade: &TradeTick) -> Result<(), InvalidBookOperation> {
+        self.apply_trade(trade.price, trade.size, trade.ts_event)
+    }
+
+    /// Updates both sides of an L1 book at the trade price and size.
+    ///
+    /// Ignores trades older than the last book update.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the book type is not `L1_MBP`, the price is a sentinel,
+    /// or the size is zero or undefined.
+    pub fn update_trade(
+        &mut self,
+        price: Price,
+        size: Quantity,
+        ts_event: UnixNanos,
+    ) -> CorrectnessResult<()> {
+        check_predicate_true(!price.is_sentinel(), "trade price must be valid")?;
+        check_positive_quantity(size, stringify!(size))?;
+        self.apply_trade(price, size, ts_event)
+            .map_err(|e| CorrectnessError::PredicateViolation {
+                message: e.to_string(),
+            })
+    }
+
+    fn apply_trade(
+        &mut self,
+        price: Price,
+        size: Quantity,
+        ts_event: UnixNanos,
+    ) -> Result<(), InvalidBookOperation> {
         if self.book_type != BookType::L1_MBP {
             return Err(InvalidBookOperation::Update(self.book_type));
         }
 
-        if trade.ts_event < self.ts_last {
+        if ts_event < self.ts_last {
             log::warn!(
-                "Skipping stale trade: ts_event {} < ts_last {} (instrument_id={})",
-                trade.ts_event,
+                "Skipping stale trade: ts_event {ts_event} < ts_last {} (instrument_id={})",
                 self.ts_last,
                 self.instrument_id
             );
@@ -1305,36 +1337,18 @@ impl OrderBook {
 
         // Prices can be zero or negative for certain instruments (options, spreads)
         debug_assert!(
-            !trade.price.is_undefined() && !trade.price.is_error(),
-            "Trade has invalid/uninitialized price: {}",
-            trade.price
+            !price.is_undefined() && !price.is_error(),
+            "Trade has invalid/uninitialized price: {price}"
         );
+        debug_assert!(size.is_positive(), "Trade has non-positive size: {size}");
 
-        // TradeTick enforces positive size at construction, but assert as sanity check
-        debug_assert!(
-            trade.size.is_positive(),
-            "Trade has non-positive size: {}",
-            trade.size
-        );
-
-        let bid = BookOrder::new(
-            OrderSide::Buy,
-            trade.price,
-            trade.size,
-            OrderSide::Buy as u64,
-        );
-
-        let ask = BookOrder::new(
-            OrderSide::Sell,
-            trade.price,
-            trade.size,
-            OrderSide::Sell as u64,
-        );
+        let bid = BookOrder::new(OrderSide::Buy, price, size, OrderSide::Buy as u64);
+        let ask = BookOrder::new(OrderSide::Sell, price, size, OrderSide::Sell as u64);
 
         self.update_book_bid(bid);
         self.update_book_ask(ask);
 
-        self.increment(self.sequence.saturating_add(1), trade.ts_event, 0);
+        self.increment(self.sequence.saturating_add(1), ts_event, 0);
 
         Ok(())
     }

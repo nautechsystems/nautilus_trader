@@ -2650,8 +2650,8 @@ mod tests {
         component::{Component, deregister_component, register_component_actor},
         enums::ComponentState,
         logging::{
-            arm_shutdown_on_error, disarm_shutdown_on_error, init_logging,
-            take_shutdown_on_error_trigger,
+            arm_shutdown_on_error, disarm_shutdown_on_error, init_logging, logger::LoggerConfig,
+            take_shutdown_on_error_trigger, writer::FileWriterConfig,
         },
         msgbus::{
             self, MessagingSwitchboard, TypedHandler, TypedIntoHandler,
@@ -8827,8 +8827,8 @@ mod tests {
         let _guard = init_logging(
             TraderId::from("TRADER-001"),
             UUID4::new(),
-            Default::default(),
-            Default::default(),
+            LoggerConfig::default(),
+            FileWriterConfig::default(),
         )
         .unwrap();
         let mut strategy = create_test_strategy();

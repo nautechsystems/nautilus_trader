@@ -153,7 +153,7 @@ impl DydxHttpClient {
         })
     }
 
-    /// Gets an instrument from the cache by InstrumentId.
+    /// Gets an instrument from the cache by `InstrumentId`.
     #[pyo3(name = "get_instrument")]
     fn py_get_instrument(&self, py: Python<'_>, symbol: &str) -> PyResult<Option<Py<PyAny>>> {
         use nautilus_model::identifiers::Symbol;

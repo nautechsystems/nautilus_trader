@@ -7315,13 +7315,13 @@ mod tests {
     /// Replays the exact 5-message WS sequence from issue #3797.
     ///
     /// Messages in arrival order:
-    ///   (A) Order Canceled, size_matched=0
+    ///   (A) Order Canceled, `size_matched=0`
     ///   (B) Trade fill 1.219511 (maker side)
-    ///   (C) Order Canceled, size_matched=1.219511
-    ///   (D) Order Canceled, size_matched=2.560972 (capped to tracked)
+    ///   (C) Order Canceled, `size_matched=1.219511`
+    ///   (D) Order Canceled, `size_matched=2.560972` (capped to tracked)
     ///   (E) Trade fill 1.341461 (maker side)
     ///
-    /// Without the fix, the order ends in PartiallyFilled after (E).
+    /// Without the fix, the order ends in `PartiallyFilled` after (E).
     /// With the fix, a re-emitted cancel after (E) restores Canceled.
     #[rstest]
     fn test_issue_3797_interleaved_cancel_fill_sequence() {

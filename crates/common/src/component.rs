@@ -785,8 +785,8 @@ mod tests {
 
     use super::*;
     use crate::logging::{
-        arm_shutdown_on_error, disarm_shutdown_on_error, init_logging,
-        take_shutdown_on_error_trigger,
+        arm_shutdown_on_error, disarm_shutdown_on_error, init_logging, logger::LoggerConfig,
+        take_shutdown_on_error_trigger, writer::FileWriterConfig,
     };
 
     #[derive(Debug)]
@@ -1493,8 +1493,8 @@ mod tests {
         let _guard = init_logging(
             TraderId::from("TRADER-001"),
             UUID4::new(),
-            Default::default(),
-            Default::default(),
+            LoggerConfig::default(),
+            FileWriterConfig::default(),
         )
         .unwrap();
         let mut component = TestComponent::new("failing-hook", &NO_PANIC);

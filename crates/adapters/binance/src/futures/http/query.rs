@@ -216,7 +216,7 @@ pub struct BinanceIncomeHistoryParams {
     /// Filter by symbol.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
-    /// Income type filter (e.g., FUNDING_FEE).
+    /// Income type filter (e.g., `FUNDING_FEE`).
     #[serde(rename = "incomeType", skip_serializing_if = "Option::is_none")]
     pub income_type: Option<BinanceIncomeType>,
     /// Start time in milliseconds.
@@ -340,7 +340,7 @@ pub struct BinanceNewOrderParams {
     #[serde(rename = "callbackRate", skip_serializing_if = "Option::is_none")]
     #[builder(default)]
     pub callback_rate: Option<String>,
-    /// Working type (MARK_PRICE or CONTRACT_PRICE).
+    /// Working type (`MARK_PRICE` or `CONTRACT_PRICE`).
     #[serde(rename = "workingType", skip_serializing_if = "Option::is_none")]
     #[builder(default)]
     pub working_type: Option<BinanceWorkingType>,
@@ -517,7 +517,7 @@ pub struct BatchOrderItem {
     /// Callback rate for trailing stop orders (percentage).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub callback_rate: Option<String>,
-    /// Working type (MARK_PRICE or CONTRACT_PRICE).
+    /// Working type (`MARK_PRICE` or `CONTRACT_PRICE`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub working_type: Option<String>,
     /// Price protection flag.
@@ -620,7 +620,7 @@ pub struct BinanceNewAlgoOrderParams {
     pub symbol: String,
     /// Order side (required).
     pub side: BinanceSide,
-    /// Order type (required): STOP_MARKET, STOP, TAKE_PROFIT, TAKE_PROFIT_MARKET, TRAILING_STOP_MARKET.
+    /// Order type (required): `STOP_MARKET`, STOP, `TAKE_PROFIT`, `TAKE_PROFIT_MARKET`, `TRAILING_STOP_MARKET`.
     #[serde(rename = "type")]
     pub order_type: BinanceFuturesOrderType,
     /// Algo type (required). Currently only `Conditional` is supported.
@@ -634,7 +634,7 @@ pub struct BinanceNewAlgoOrderParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[builder(default)]
     pub quantity: Option<String>,
-    /// Limit price (for STOP/TAKE_PROFIT limit orders).
+    /// Limit price (for `STOP/TAKE_PROFIT` limit orders).
     #[serde(skip_serializing_if = "Option::is_none")]
     #[builder(default)]
     pub price: Option<String>,
@@ -646,7 +646,7 @@ pub struct BinanceNewAlgoOrderParams {
     #[serde(rename = "timeInForce", skip_serializing_if = "Option::is_none")]
     #[builder(default)]
     pub time_in_force: Option<BinanceTimeInForce>,
-    /// Working type for trigger price calculation (MARK_PRICE or CONTRACT_PRICE).
+    /// Working type for trigger price calculation (`MARK_PRICE` or `CONTRACT_PRICE`).
     #[serde(rename = "workingType", skip_serializing_if = "Option::is_none")]
     #[builder(default)]
     pub working_type: Option<BinanceWorkingType>,
@@ -662,11 +662,11 @@ pub struct BinanceNewAlgoOrderParams {
     #[serde(rename = "reduceOnly", skip_serializing_if = "Option::is_none")]
     #[builder(default)]
     pub reduce_only: Option<bool>,
-    /// Activation price for TRAILING_STOP_MARKET orders.
+    /// Activation price for `TRAILING_STOP_MARKET` orders.
     #[serde(rename = "activatePrice", skip_serializing_if = "Option::is_none")]
     #[builder(default)]
     pub activation_price: Option<String>,
-    /// Callback rate for TRAILING_STOP_MARKET orders (0.1 to 10, where 1 = 1%).
+    /// Callback rate for `TRAILING_STOP_MARKET` orders (0.1 to 10, where 1 = 1%).
     #[serde(rename = "callbackRate", skip_serializing_if = "Option::is_none")]
     #[builder(default)]
     pub callback_rate: Option<String>,

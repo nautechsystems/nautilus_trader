@@ -6,7 +6,7 @@
 
 [prek]
 kind = "tool"
-version = "0.5.11"
+version = "0.5.12"
 ci = true
 releases = "pypi:prek"
 
@@ -89,7 +89,7 @@ releases = "crates:cargo-binstall"
 
 [cargo-deny]
 kind = "tool"
-version = "0.22.0"
+version = "0.22.2"
 releases = "crates:cargo-deny"
 
 [cargo-edit]
@@ -152,11 +152,6 @@ kind = "tool"
 version = "2.7.1"
 releases = "github:google/osv-scanner"
 
-[capnp]
-kind = "tool"
-version = "1.5.0"
-releases = "github-tags:capnproto/capnproto"
-
 [codespell]
 kind = "python"
 version = "2.4.3"
@@ -207,7 +202,7 @@ pre-commit-fragment = "pre-commit/typos.yaml"
 
 [zizmor]
 kind = "tool"
-version = "1.32.0"
+version = "1.33.1"
 releases = "pypi:zizmor"
 pre-commit-repository = "https://github.com/zizmorcore/zizmor-pre-commit"
 pre-commit-revision = "v{version}"

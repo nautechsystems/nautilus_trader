@@ -71,7 +71,7 @@ use ustr::Ustr;
 
 use super::{
     enums::{DeribitBookMsgType, DeribitHeartbeatType, DeribitWsChannel, DeribitWsMethod},
-    error::DeribitWsError,
+    error::{DeribitWsError, map_ws_retry_error, should_retry_deribit_ws_error},
     failure::{
         REASON_CANCELED, classify_deribit_command_failure, classify_deribit_venue_error,
         sanitize_strategy_reason, terminal_reason,
@@ -273,6 +273,23 @@ struct TerminalOrderContext {
 /// Order fields used to identify a venue amendment.
 pub type OrderSignature = (Decimal, Option<Decimal>, Option<Decimal>);
 
+pub(super) enum SocketMessages {
+    Unscoped(tokio::sync::mpsc::UnboundedReceiver<Message>),
+    Scoped(tokio::sync::mpsc::UnboundedReceiver<(u64, Message)>),
+}
+
+impl SocketMessages {
+    async fn recv(&mut self) -> Option<(Option<u64>, Message)> {
+        match self {
+            Self::Unscoped(rx) => rx.recv().await.map(|message| (None, message)),
+            Self::Scoped(rx) => rx
+                .recv()
+                .await
+                .map(|(epoch, message)| (Some(epoch), message)),
+        }
+    }
+}
+
 /// Deribit WebSocket feed handler.
 ///
 /// Runs in a dedicated Tokio task, processing commands and raw WebSocket messages.
@@ -280,14 +297,17 @@ pub type OrderSignature = (Decimal, Option<Decimal>, Option<Decimal>);
 pub struct DeribitWsFeedHandler {
     clock: &'static AtomicTime,
     signal: Arc<AtomicBool>,
+    cancellation_token: CancellationToken,
     inner: Option<Arc<WebSocketClient>>,
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
     pending_command: Option<HandlerCommand>,
     subscription_requests: VecDeque<(u64, String)>,
     subscription_send: Option<SubscriptionSend>,
-    raw_rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
+    raw_rx: SocketMessages,
     out_tx: tokio::sync::mpsc::UnboundedSender<NautilusWsMessage>,
     auth_tracker: AuthTracker,
+    session_epoch: u64,
+    authenticated_epoch: Option<Arc<AtomicU64>>,
     subscriptions_state: SubscriptionState,
     retry_manager: RetryManager<DeribitWsError>,
     instruments_cache: Arc<AtomicMap<Ustr, InstrumentAny>>,
@@ -338,9 +358,41 @@ impl DeribitWsFeedHandler {
         bars_timestamp_on_close: bool,
         subscribe_errors: Arc<Mutex<Vec<String>>>,
     ) -> Self {
+        Self::new_with_messages(
+            signal,
+            cmd_rx,
+            SocketMessages::Unscoped(raw_rx),
+            out_tx,
+            auth_tracker,
+            subscriptions_state,
+            option_greeks_subs,
+            mark_price_subs,
+            index_price_subs,
+            account_id,
+            bars_timestamp_on_close,
+            subscribe_errors,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn new_with_messages(
+        signal: Arc<AtomicBool>,
+        cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
+        raw_rx: SocketMessages,
+        out_tx: tokio::sync::mpsc::UnboundedSender<NautilusWsMessage>,
+        auth_tracker: AuthTracker,
+        subscriptions_state: SubscriptionState,
+        option_greeks_subs: Arc<AtomicSet<InstrumentId>>,
+        mark_price_subs: Arc<AtomicSet<InstrumentId>>,
+        index_price_subs: Arc<AtomicSet<InstrumentId>>,
+        account_id: Option<AccountId>,
+        bars_timestamp_on_close: bool,
+        subscribe_errors: Arc<Mutex<Vec<String>>>,
+    ) -> Self {
         Self {
             clock: get_atomic_clock_realtime(),
             signal,
+            cancellation_token: CancellationToken::new(),
             inner: None,
             cmd_rx,
             pending_command: None,
@@ -349,6 +401,8 @@ impl DeribitWsFeedHandler {
             raw_rx,
             out_tx,
             auth_tracker,
+            session_epoch: 0,
+            authenticated_epoch: None,
             subscriptions_state,
             retry_manager: create_websocket_retry_manager(),
             instruments_cache: Arc::new(AtomicMap::new()),
@@ -375,6 +429,16 @@ impl DeribitWsFeedHandler {
             pending_outgoing: VecDeque::new(),
             subscribe_errors,
         }
+    }
+
+    pub(super) fn with_cancellation_token(mut self, cancellation_token: CancellationToken) -> Self {
+        self.cancellation_token = cancellation_token;
+        self
+    }
+
+    pub(super) fn with_authenticated_epoch(mut self, epoch: Option<Arc<AtomicU64>>) -> Self {
+        self.authenticated_epoch = epoch;
+        self
     }
 
     pub(super) fn with_instruments_cache(
@@ -478,6 +542,7 @@ impl DeribitWsFeedHandler {
     ) -> BoxFuture<'static, Result<(), DeribitWsError>> {
         let client = self.inner.clone();
         let retry_manager = self.retry_manager.clone();
+        let cancellation_token = self.cancellation_token.clone();
         let keys_owned: Option<Vec<Ustr>> = rate_limit_keys.map(<[Ustr]>::to_vec);
         Box::pin(async move {
             let Some(client) = client else {
@@ -498,9 +563,10 @@ impl DeribitWsFeedHandler {
                                 .map_err(|e| DeribitWsError::Send(e.to_string()))
                         }
                     },
-                    |e| matches!(e, DeribitWsError::Send(_)),
-                    |e| DeribitWsError::Timeout(e.to_string()),
+                    should_retry_deribit_ws_error,
+                    map_ws_retry_error,
                 )
+                .cancellation_token(&cancellation_token)
                 .execute()
                 .await
         })
@@ -992,7 +1058,7 @@ impl DeribitWsFeedHandler {
         self.send_tracked_request(request_id, payload, None).await
     }
 
-    /// Responds to a heartbeat test_request.
+    /// Responds to a heartbeat `test_request`.
     async fn handle_heartbeat_test_request(&mut self) -> Result<(), DeribitWsError> {
         let request_id = self.next_request_id();
 
@@ -3745,10 +3811,10 @@ impl DeribitWsFeedHandler {
                     self.process_command(cmd).await;
                 }
                 // Process raw WebSocket messages
-                Some(msg) = self.raw_rx.recv() => {
+                Some((epoch, msg)) = self.raw_rx.recv() => {
                     match msg {
                         Message::Text(text) => {
-                            if let Some(nautilus_msg) = self.process_raw_message(&text).await {
+                            if let Some(nautilus_msg) = self.process_socket_text(&text, epoch).await {
                                 // Send data messages to user stream
                                 match &nautilus_msg {
                                     NautilusWsMessage::Data(_)
@@ -3810,6 +3876,26 @@ impl DeribitWsFeedHandler {
                 }
             }
         }
+    }
+
+    async fn process_socket_text(
+        &mut self,
+        text: &str,
+        epoch: Option<u64>,
+    ) -> Option<NautilusWsMessage> {
+        let message = self.process_raw_message(text).await?;
+        if let (Some(epoch), Some(authenticated_epoch)) = (epoch, &self.authenticated_epoch) {
+            match &message {
+                NautilusWsMessage::Reconnected => self.session_epoch = epoch,
+                // The client resets subscriptions after the reconnect marker and before reauthenticating
+                NautilusWsMessage::Authenticated(_) if epoch == self.session_epoch => {
+                    authenticated_epoch.store(epoch, Ordering::Release);
+                }
+                _ => {}
+            }
+        }
+
+        Some(message)
     }
 }
 
@@ -3884,12 +3970,12 @@ fn book_instrument_id(channel: &str) -> Option<InstrumentId> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{task::Poll, time::Duration};
 
     use futures_util::{SinkExt, StreamExt};
     use nautilus_live::book::BookSyncSignalKind;
     use nautilus_model::{
-        enums::{BookType, LiquiditySide},
+        enums::{BookAction, BookType, LiquiditySide},
         events::OrderEventAny,
         instruments::Instrument,
         orderbook::OrderBook,
@@ -3944,6 +4030,53 @@ mod tests {
             .instruments_cache
             .insert(instrument.raw_symbol().inner(), instrument);
         handler
+    }
+
+    #[tokio::test]
+    async fn test_private_auth_acknowledgment_uses_socket_epoch() {
+        let authenticated_epoch = Arc::new(AtomicU64::new(u64::MAX));
+        let mut handler =
+            routing_test_handler().with_authenticated_epoch(Some(Arc::clone(&authenticated_epoch)));
+
+        let auth_ack = |request_id| {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": {
+                    "access_token": "fake_access_token",
+                    "refresh_token": "fake_refresh_token",
+                    "expires_in": 900,
+                    "scope": "session:test",
+                    "token_type": "bearer",
+                    "enabled_features": [],
+                },
+            })
+            .to_string()
+        };
+
+        for (request_id, epoch) in [(1, 0), (2, 1)] {
+            handler
+                .pending_requests
+                .insert(request_id, PendingRequestType::Authenticate);
+            let _ = handler
+                .process_socket_text(&auth_ack(request_id), Some(epoch))
+                .await;
+            assert_eq!(authenticated_epoch.load(Ordering::Acquire), 0);
+        }
+
+        assert!(matches!(
+            handler.process_socket_text(RECONNECTED, Some(1)).await,
+            Some(NautilusWsMessage::Reconnected)
+        ));
+
+        handler
+            .pending_requests
+            .insert(3, PendingRequestType::Authenticate);
+        assert!(matches!(
+            handler.process_socket_text(&auth_ack(3), Some(1)).await,
+            Some(NautilusWsMessage::Authenticated(_))
+        ));
+        assert_eq!(authenticated_epoch.load(Ordering::Acquire), 1);
     }
 
     fn order_data(order_state: &str, replaced: bool) -> serde_json::Value {
@@ -4243,7 +4376,7 @@ mod tests {
 
         let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
         let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
-        handler.raw_rx = raw_rx;
+        handler.raw_rx = SocketMessages::Unscoped(raw_rx);
         handler.out_tx = out_tx;
         let response = response.to_string();
         let messages = if subscription_first {
@@ -6302,6 +6435,92 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
+    async fn non_grouped_book_gap_before_second_channel_snapshot() {
+        let (mut handler, mut cmd_rx) = book_test_handler().await;
+        let raw_channel = "book.BTC-PERPETUAL.raw";
+        subscribe_channel(&mut handler, raw_channel).await;
+
+        let snapshot = handler
+            .process_raw_message(&book_message("snapshot", 100, None, 42500.0))
+            .await;
+        assert!(matches!(
+            snapshot,
+            Some(NautilusWsMessage::Deltas(deltas)) if deltas.sequence == 100
+        ));
+
+        let gap = handler
+            .process_raw_message(&book_message("change", 103, Some(102), 42501.0))
+            .await;
+        assert!(gap.is_none());
+        assert_eq!(handler.book_sync.work.len(), 1);
+
+        let command = tokio::time::timeout(
+            Duration::from_secs(5),
+            next_recover_command(&mut handler, &mut cmd_rx),
+        )
+        .await
+        .expect("recovery sends a replacement command");
+        handler.process_command(command).await;
+
+        let raw_snapshot =
+            book_message("snapshot", 300, None, 42502.0).replacen(BOOK_CHANNEL, raw_channel, 1);
+        assert!(handler.process_raw_message(&raw_snapshot).await.is_none());
+
+        for subscribe in [false, true] {
+            assert_eq!(handler.pending_requests.len(), 1);
+            let (&id, request) = handler.pending_requests.iter().next().unwrap();
+            let channels = match request {
+                PendingRequestType::Subscribe { channels } if subscribe => channels,
+                PendingRequestType::Unsubscribe { channels } if !subscribe => channels,
+                _ => panic!("unexpected replacement request: {request:?}"),
+            };
+
+            let mut channels = channels.clone();
+            channels.sort_unstable();
+            assert_eq!(channels, [BOOK_CHANNEL, raw_channel]);
+
+            let ack = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": channels});
+            handler.process_raw_message(&ack.to_string()).await;
+        }
+
+        let snapshot = handler
+            .process_raw_message(&book_message("snapshot", 200, None, 42503.0))
+            .await;
+        let change = handler
+            .process_raw_message(&book_message("change", 201, Some(200), 42504.0))
+            .await;
+        assert!(matches!(
+            snapshot,
+            Some(NautilusWsMessage::Deltas(deltas)) if deltas.sequence == 200
+        ));
+        assert!(matches!(
+            change,
+            Some(NautilusWsMessage::Deltas(deltas)) if deltas.sequence == 201
+        ));
+        let work = handler.book_sync.work.next();
+        assert!(matches!(
+            futures_util::poll!(Box::pin(work)),
+            Poll::Ready(Some(_))
+        ));
+
+        let raw_snapshot = handler.process_raw_message(&raw_snapshot).await;
+        assert!(matches!(
+            raw_snapshot,
+            Some(NautilusWsMessage::Deltas(deltas))
+                if deltas.instrument_id == InstrumentId::from("BTC-PERPETUAL.DERIBIT")
+                    && deltas.sequence == 300
+                    && deltas.deltas[0].action == BookAction::Clear
+        ));
+
+        let change = handler
+            .process_raw_message(&book_message("change", 302, Some(201), 42505.0))
+            .await;
+        assert!(change.is_none());
+        assert_eq!(handler.book_sync.work.len(), 1);
+    }
+
+    #[rstest]
+    #[tokio::test]
     async fn first_delta_without_snapshot_is_suppressed() {
         let (mut handler, _cmd_rx) = book_test_handler().await;
 
@@ -7317,7 +7536,7 @@ mod tests {
         handler.book_stale_threshold = Duration::from_secs(1);
 
         let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
-        handler.raw_rx = raw_rx;
+        handler.raw_rx = SocketMessages::Unscoped(raw_rx);
         let signal = handler.signal.clone();
 
         // Keep the socket busy with pings the handler answers without book work
@@ -8393,7 +8612,7 @@ mod tests {
 
         let mut handler = routing_test_handler();
         handler.inner = Some(Arc::new(ws_client));
-        handler.raw_rx = raw_rx;
+        handler.raw_rx = SocketMessages::Unscoped(raw_rx);
         let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
         handler.out_tx = out_tx;
         handler
@@ -8571,7 +8790,7 @@ mod tests {
     async fn subscription_send_wait_processes_heartbeat_and_authentication() {
         let mut handler = routing_test_handler();
         let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
-        handler.raw_rx = raw_rx;
+        handler.raw_rx = SocketMessages::Unscoped(raw_rx);
         handler.subscription_send = Some(Box::pin(std::future::pending()));
         handler
             .pending_requests

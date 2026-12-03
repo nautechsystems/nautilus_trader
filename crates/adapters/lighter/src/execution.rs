@@ -158,7 +158,7 @@ use crate::{
             collect_order_while_pending, derive_market_order_price_ticks, evict_terminal_mappings,
             fills_for_order, lookup_create_order_status_report, nautilus_to_lighter_order_type,
             nautilus_to_lighter_tif, order_expiry_for, parse_http_order_to_report, price_to_ticks,
-            quantity_to_ticks, tx_hash_matches,
+            quantity_to_ticks, tx_hash_matches, validate_day_order_expiry,
         },
         messages::{
             AccountStream, ExecutionReport as LighterExecutionReport, LighterWsChannel,
@@ -1918,12 +1918,11 @@ impl LighterExecutionClient {
             order.time_in_force(),
             order.is_post_only(),
         )?;
-        let now_ms = (self.clock.get_time_ns().as_u64() / 1_000_000) as i64;
         let order_expiry = order_expiry_for(
             order.order_type(),
             &order.time_in_force(),
             order.expire_time(),
-            now_ms,
+            self.clock.get_time_ns(),
             self.config.use_gtd,
         )?;
 
@@ -2463,7 +2462,12 @@ impl LighterExecutionClient {
             spawn_order_probe(&pending, probe_context, false);
 
             if let Err(e) = ws_client
-                .send_tx_on_connection(LighterTxType::ModifyOrder as u8, tx_info, connection_epoch)
+                .send_tx_on_connection(
+                    LighterTxType::ModifyOrder as u8,
+                    tx_info,
+                    Some(&pending.tx_hash),
+                    connection_epoch,
+                )
                 .await
             {
                 let failure = classify_lighter_ws_command_failure("modify_order", &e);
@@ -2800,13 +2804,14 @@ impl LighterExecutionClient {
                 nonce: captured_nonce,
                 nonce_allocation_id: send_reservation.allocation.id,
                 api_key_index: captured_api_key_index,
-                tx_hash: captured_tx_hash,
+                tx_hash: captured_tx_hash.clone(),
             });
 
             if let Err(e) = ws_client
                 .send_tx_on_connection(
                     LighterTxType::UpdateLeverage as u8,
                     tx_info,
+                    Some(&captured_tx_hash),
                     connection_epoch,
                 )
                 .await
@@ -3450,7 +3455,10 @@ impl FanoutDispatchContext {
 
                 rollback_guard.disarm();
                 let response = ws_client.send_tx_on_connection(
-                    LighterTxType::CancelAllOrders as u8, tx_info, connection_epoch,
+                    LighterTxType::CancelAllOrders as u8,
+                    tx_info,
+                    Some(&dispatched_hash),
+                    connection_epoch,
                 ).await;
 
                 if let Err(e) = &response {
@@ -3763,6 +3771,7 @@ impl FanoutDispatchContext {
     }
 
     fn sign_create_order(&self, plan: &CreateOrderPlan) -> anyhow::Result<PreparedCreateOrder> {
+        self.validate_day_expiry(plan)?;
         let k = fresh_k()?;
         let cloid = plan.order.client_order_id();
         let client_order_index = self.dispatch.register_create_identity(&plan.order)?;
@@ -3815,6 +3824,10 @@ impl FanoutDispatchContext {
     }
 
     fn sign_create_group(&self, plan: &CreateGroupPlan) -> anyhow::Result<PreparedBatchTx> {
+        for leg in &plan.orders {
+            self.validate_day_expiry(leg)?;
+        }
+
         let k = fresh_k()?;
         let reserved = self.build_tx_context()?;
         let mut guards = Vec::with_capacity(plan.orders.len());
@@ -3878,6 +3891,14 @@ impl FanoutDispatchContext {
         })
     }
 
+    fn validate_day_expiry(&self, plan: &CreateOrderPlan) -> anyhow::Result<()> {
+        if plan.order.time_in_force() == TimeInForce::Day {
+            validate_day_order_expiry(self.clock.get_time_ns(), plan.order_expiry)?;
+        }
+
+        Ok(())
+    }
+
     async fn send_create_order(&self, prepared: PreparedCreateOrder) {
         let PreparedCreateOrder {
             order,
@@ -3906,12 +3927,17 @@ impl FanoutDispatchContext {
             nonce,
             nonce_allocation_id: send_reservation.allocation.id,
             api_key_index,
-            tx_hash,
+            tx_hash: tx_hash.clone(),
         });
 
         if let Err(e) = self
             .ws_client
-            .send_tx_on_connection(LighterTxType::CreateOrder as u8, tx_info, connection_epoch)
+            .send_tx_on_connection(
+                LighterTxType::CreateOrder as u8,
+                tx_info,
+                Some(&tx_hash),
+                connection_epoch,
+            )
             .await
         {
             let failure = classify_lighter_ws_command_failure("submit_order", &e);
@@ -4055,6 +4081,7 @@ impl FanoutDispatchContext {
             .send_tx_on_connection(
                 LighterTxType::CancelOrder as u8,
                 prepared.tx_info.clone(),
+                Some(&prepared.tx_hash),
                 connection_epoch,
             )
             .await;
@@ -10056,16 +10083,18 @@ fn prepare_group_bodies(
     let parent_quantity = plans[0].order.quantity();
     let child_start = usize::from(has_parent);
 
-    let default_expiry = plans
-        .iter()
-        .find(|plan| {
-            plan.order_expiry != 0 && !(plan.order.time_in_force() == TimeInForce::Gtd && use_gtd)
-        })
-        .map_or(plans[child_start].order_expiry, |plan| plan.order_expiry);
+    let mut fallback_legs = plans.iter_mut().filter(|plan| {
+        plan.order_expiry != 0
+            && match plan.order.time_in_force() {
+                TimeInForce::Day => false,
+                TimeInForce::Gtd => !use_gtd,
+                _ => true,
+            }
+    });
 
-    for plan in plans.iter_mut() {
-        if plan.order_expiry != 0 && !(plan.order.time_in_force() == TimeInForce::Gtd && use_gtd) {
-            plan.order_expiry = default_expiry;
+    if let Some(first) = fallback_legs.next() {
+        for leg in fallback_legs {
+            leg.order_expiry = first.order_expiry;
         }
     }
 
@@ -12592,6 +12621,7 @@ mod tests {
         position::Position,
         types::{Currency, Money, Price},
     };
+    use nautilus_network::websocket::TransportBackend;
     use rstest::rstest;
 
     use super::*;
@@ -12601,7 +12631,9 @@ mod tests {
                 LIGHTER_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX,
                 LIGHTER_ROBINHOOD_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX, LIGHTER_VENUE,
             },
-            enums::{LighterDeployment, LighterEnvironment, LighterProductType},
+            enums::{
+                LighterDeployment, LighterEnvironment, LighterProductType, LighterTimeInForce,
+            },
         },
         http::models::{LighterNextNonce, LighterOrders, LighterTx},
         signing::tx::TX_HASH_BYTES,
@@ -12613,6 +12645,9 @@ mod tests {
     const TEST_ACCOUNT_INDEX_I64: i64 = 12345;
     const TEST_API_KEY_INDEX: u8 = 5;
     const TEST_NEXT_NONCE: i64 = 42;
+    const TEST_DAY_SUBMISSION_MS: u64 = 1_700_000_000_000;
+    const TEST_DAY_CUTOFF_MS: u64 = 1_700_006_099_000;
+    const TEST_DAY_EXPIRY_MS: u64 = 1_700_006_400_000;
     const TEST_MARKET_INDEX: i64 = 0;
     const TEST_ORDER_NONCE: i64 = 281_474_720_725_346;
     const TEST_SUBMISSION_NONCE: i64 = 2_042;
@@ -12694,7 +12729,7 @@ mod tests {
             market_order_slippage_bps: 50,
             rest_quota_per_min: None,
             sendtx_quota_per_min: None,
-            transport_backend: Default::default(),
+            transport_backend: TransportBackend::default(),
             use_gtd,
             scheduled_cancel_timeout_secs: None,
         }
@@ -14992,6 +15027,59 @@ mod tests {
         assert_nonce_reusable(&client.dispatch);
     }
 
+    #[rstest]
+    #[case::at_cutoff(TEST_DAY_CUTOFF_MS, 0, true)]
+    #[case::past_cutoff(TEST_DAY_CUTOFF_MS, 1, false)]
+    #[case::at_expiry(TEST_DAY_EXPIRY_MS, 0, false)]
+    fn sign_day_order_preserves_the_prepared_expiry(
+        #[case] signing_ms: u64,
+        #[case] offset_ns: u64,
+        #[case] can_sign: bool,
+    ) {
+        let (mut client, cache, _rx) = create_execution_client();
+        client.clock = Box::leak(Box::new(AtomicTime::new(
+            false,
+            UnixNanos::from_millis(TEST_DAY_SUBMISSION_MS),
+        )));
+        let instrument_id = register_test_instrument(&client, &cache);
+        let mut factory = test_order_factory();
+        let order = test_limit_order_with(
+            &mut factory,
+            instrument_id,
+            "O-DAY",
+            OrderSide::Buy,
+            TimeInForce::Day,
+            None,
+            false,
+        );
+        let plan = client.prepare_create_order_plan(&order, None).unwrap();
+        let context = client
+            .fanout_dispatch_context(client.credential.as_ref().unwrap())
+            .unwrap();
+
+        client
+            .clock
+            .set_time(UnixNanos::from_millis(signing_ms) + DurationNanos::new(offset_ns));
+
+        if can_sign {
+            let signed = context.sign_create_order(&plan).unwrap();
+            let body: serde_json::Value = serde_json::from_str(signed.tx_info.get()).unwrap();
+            assert_eq!(body["TimeInForce"], LighterTimeInForce::GoodTillTime as u8);
+            assert_eq!(body["OrderExpiry"], TEST_DAY_EXPIRY_MS);
+        } else {
+            let result = context.sign_create_order(&plan);
+            assert!(
+                result
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("DAY order expiry")
+            );
+            assert_eq!(client.dispatch.cloid_map.len(), 0);
+            assert_nonce_reusable(&client.dispatch);
+        }
+    }
+
     #[tokio::test]
     async fn submit_gtd_order_with_short_expiry_dispatches_when_use_gtd_false() {
         // With use_gtd=false the short strategy expire_time must not hit the venue
@@ -15723,16 +15811,26 @@ mod tests {
     }
 
     #[rstest]
-    #[case(true)]
-    #[case(false)]
-    fn native_group_preserves_explicit_gtd_expiries(#[case] matching: bool) {
-        let (client, cache, _rx) = create_execution_client();
+    #[case::gtd_match([TimeInForce::Gtd, TimeInForce::Gtd], 0, Some(1_700_000_600_000))]
+    #[case::gtd_mismatch([TimeInForce::Gtd, TimeInForce::Gtd], 1_000, None)]
+    #[case::day_match([TimeInForce::Day, TimeInForce::Day], 0, Some(TEST_DAY_EXPIRY_MS))]
+    #[case::day_first([TimeInForce::Day, TimeInForce::Gtc], 0, None)]
+    #[case::day_second([TimeInForce::Gtc, TimeInForce::Day], 0, None)]
+    fn native_group_preserves_fixed_expiries(
+        #[case] tifs: [TimeInForce; 2],
+        #[case] gtd_offset_ms: u64,
+        #[case] expected_expiry_ms: Option<u64>,
+    ) {
+        let (mut client, cache, _rx) = create_execution_client();
+        client.clock = Box::leak(Box::new(AtomicTime::new(
+            false,
+            UnixNanos::from_millis(TEST_DAY_SUBMISSION_MS),
+        )));
         let instrument = register_test_instrument(&client, &cache);
         let mut orders = test_native_group(instrument, LighterGroupingType::OneCancelsTheOther);
-        let expiry = client.clock.get_time_ns() + DurationNanos::from_mins(10);
-
         for (index, order) in orders.iter_mut().enumerate() {
-            *order = OrderTestBuilder::new(order.order_type())
+            let mut builder = OrderTestBuilder::new(order.order_type());
+            builder
                 .trader_id(order.trader_id())
                 .strategy_id(order.strategy_id())
                 .instrument_id(instrument)
@@ -15745,23 +15843,36 @@ mod tests {
                 .order_list_id(order.order_list_id().unwrap())
                 .contingency_type(ContingencyType::Oco)
                 .linked_order_ids(order.linked_order_ids().unwrap().to_vec())
-                .time_in_force(TimeInForce::Gtd)
-                .expire_time(UnixNanos::from(
-                    expiry.as_u64() + u64::from(!matching) * index as u64 * 1_000_000_000,
-                ))
-                .build();
+                .time_in_force(tifs[index]);
+            if tifs[index] == TimeInForce::Gtd {
+                builder.expire_time(UnixNanos::from_millis(
+                    1_700_000_600_000 + gtd_offset_ms * index as u64,
+                ));
+            }
+
+            *order = builder.build();
         }
 
         let result = client.prepare_create_group_plan(&orders, None);
-        if matching {
+        if let Some(expiry_ms) = expected_expiry_ms {
             let plan = result.unwrap();
             assert_eq!(
                 plan.orders
                     .iter()
                     .map(|leg| leg.order_expiry)
                     .collect::<Vec<_>>(),
-                vec![expiry.as_u64() as i64 / 1_000_000; 2]
+                vec![expiry_ms as i64; 2]
             );
+
+            if tifs == [TimeInForce::Day; 2] {
+                client.clock.set_time(UnixNanos::from_millis(expiry_ms));
+                let context = client
+                    .fanout_dispatch_context(client.credential.as_ref().unwrap())
+                    .unwrap();
+                let error = context.sign_create_group(&plan).err().unwrap();
+                assert!(error.to_string().contains("DAY order expiry"));
+                assert_nonce_reusable(&client.dispatch);
+            }
         } else {
             assert_eq!(
                 result.err().unwrap().to_string(),

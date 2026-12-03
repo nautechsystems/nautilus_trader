@@ -44,6 +44,11 @@ and both rights for the January 15, 2027 expiry on SMART. The ES lookup qualifie
 Its final lookup requests all strikes and both rights for the same expiry on CME. These expected
 request bodies were encoded from those selectors using the published protobuf field definitions.
 
+`eurex_option_refresh_responses.json` contains synthetic definitions for two EUREX calls with the same local
+symbol. The cached contract has conId 9001 and a tick of 1. Its refresh requests conId 9001 in EUR, with
+underlying symbol ESTX50 and trading class OESX. The response gives it a tick of 0.5. The row with conId 9002
+has a tick of 0.25 so the test can detect a refresh from the wrong contract.
+
 The dated ES cases qualify conId 501 with and without a security type before requesting the
 ES futures for CME, USD and trading class ES. The cached AAPL case requests conId 265598 as an
 option with put right, even when the provider already holds a stock with that ID.

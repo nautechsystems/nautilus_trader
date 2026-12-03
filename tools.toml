@@ -8,13 +8,13 @@
 # Local CLIs:        tools.toml
 # uv range:          python/pyproject.toml [tool.uv]
 
-# Temporary docs.rs pin for rust-lang/rust#159228
+# Nightly for the docs.rs compatibility check
 [nightly]
-version = "nightly-2026-08-21"
+version = "nightly-2026-11-07"
 
 [miri]
-version = "nightly-2026-08-23"
-rustc-version = "1.100.0"
+version = "nightly-2026-11-07"
+rustc-version = "1.101.0"
 
 [pypi-attestations]
 version = "0.0.32"

@@ -365,6 +365,57 @@ impl StrategyCore {
         DataActorNative::cache_rc(self)
     }
 
+    /// Checks that the order factory is available before stopping a backtest.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the order factory is already borrowed.
+    pub fn check_backtest_reset(&self) -> anyhow::Result<()> {
+        self.order_factory_for_reset().map(|_| ())
+    }
+
+    /// Clears strategy runtime state after the backtest order cache has been cleared.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the clock or order factory is already borrowed.
+    pub fn reset_backtest_state(&mut self) -> anyhow::Result<()> {
+        if let Some(mut factory) = self.order_factory_for_reset()? {
+            factory.reset_factory();
+        }
+
+        {
+            let mut clock = self.actor.try_clock_mut()?;
+            for (_, name) in self.gtd_timers.drain() {
+                clock.cancel_timer(name.as_str());
+            }
+
+            if self.is_exiting {
+                clock.cancel_timer(self.market_exit_timer_name.as_str());
+            }
+        }
+
+        self.managed_time_event_last_id = None;
+        self.reset_market_exit_state();
+
+        if let Some(manager) = &mut self.order_manager {
+            manager.reset();
+        }
+
+        Ok(())
+    }
+
+    fn order_factory_for_reset(&self) -> anyhow::Result<Option<RefMut<'_, OrderFactory>>> {
+        self.order_factory
+            .as_ref()
+            .map(|factory| {
+                factory
+                    .try_borrow_mut()
+                    .map_err(|e| anyhow::anyhow!("Cannot reset strategy order factory: {e}"))
+            })
+            .transpose()
+    }
+
     /// Resets the market exit state.
     pub fn reset_market_exit_state(&mut self) {
         self.is_exiting = false;

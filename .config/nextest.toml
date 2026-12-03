@@ -1,5 +1,6 @@
 [test-groups]
 serial-tests = { max-threads = 1 }
+redis-tests = { max-threads = 1 }
 
 [profile.default]
 # Default settings
@@ -15,6 +16,10 @@ slow-timeout = { period = "120s", terminate-after = 5 }
 
 [[profile.default.overrides]]
 # DeFi currency tests share Redis with tests that flush the whole database
+filter = 'package(=nautilus-infrastructure) & (test(/^(test_cache_redis|test_redis_queries|redis::msgbus)::serial_tests::/) | test(/^defi_currency::redis_tests::/))'
+test-group = 'redis-tests'
+
+[[profile.default.overrides]]
 # Blockchain execution client tests use per-test PostgreSQL pools that can exhaust connections.
 filter = 'test(serial_tests) | test(redis_tests) | (package(nautilus-blockchain) & test(execution::client::tests))'
 test-group = 'serial-tests'

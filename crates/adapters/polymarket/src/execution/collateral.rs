@@ -65,18 +65,11 @@ struct UnsettledBuySpend {
 impl CollateralLocks {
     pub(super) fn begin_refresh(&mut self, settlement: &SettlementRegistry) -> RefreshTicket {
         self.unsettled.next_epoch = self.unsettled.next_epoch.saturating_add(1);
-        let confirmed = settlement.confirmed_fills();
+
         RefreshTicket {
             epoch: self.unsettled.next_epoch,
             session: self.unsettled.session,
-            confirmed: self
-                .unsettled
-                .open
-                .keys()
-                .chain(self.unsettled.absorbed.keys())
-                .filter(|trade_id| confirmed.contains(trade_id))
-                .copied()
-                .collect(),
+            confirmed: self.confirmed_spend(settlement),
         }
     }
 
@@ -175,41 +168,12 @@ impl CollateralLocks {
             return Ok(AppliedBalance::Stale);
         }
 
-        let confirmed_spend = sum_money(
-            ticket.confirmed.iter().flat_map(|trade_id| {
-                self.unsettled
-                    .open
-                    .get(trade_id)
-                    .into_iter()
-                    .chain(self.unsettled.absorbed.get(trade_id))
-                    .copied()
-            }),
-            total,
-        )?;
-
-        let pending = self.pending_drain(total, &ticket.confirmed)?;
-        let open_spend = self.open_spend(total, &ticket.confirmed)?;
-        let reserved = self.reservation_sum(total)?;
-        let decrease = self.unsettled.anchor.map_or(Decimal::ZERO, |anchor| {
-            (anchor.as_decimal() - confirmed_spend.as_decimal() - total.as_decimal())
-                .max(Decimal::ZERO)
-        });
-
-        let covered = self.unsettled.anchor.is_some()
-            && !pending.as_decimal().is_zero()
-            && decrease >= pending.as_decimal();
-        let void_only = open_spend.as_decimal().is_zero() && !pending.as_decimal().is_zero();
-        let release = covered || void_only;
-
-        let open_after = if release {
-            Money::zero(total.currency)
-        } else {
-            uncovered_open_spend(open_spend, pending, decrease)?
-        };
-
-        let locked = reserved
-            .checked_add(open_after)
-            .context("invalid Polymarket unsettled buy spend")?;
+        let projection = self.project_lock(total, &ticket.confirmed)?;
+        let confirmed_spend = projection.confirmed_spend;
+        let pending = projection.pending;
+        let release = projection.release;
+        let decrease = projection.decrease;
+        let locked = projection.locked;
         let balance = AccountBalance::from_total_and_locked(
             total.as_decimal(),
             locked.as_decimal(),
@@ -312,6 +276,88 @@ impl CollateralLocks {
                     .context("invalid Polymarket order reservation total")
             })
     }
+
+    pub(super) fn balance_generation(&self) -> (u64, u64) {
+        (self.unsettled.session, self.unsettled.applied_epoch)
+    }
+
+    pub(super) fn confirmed_spend(&self, settlement: &SettlementRegistry) -> AHashSet<TradeId> {
+        let confirmed = settlement.confirmed_fills();
+        self.unsettled
+            .open
+            .keys()
+            .chain(self.unsettled.absorbed.keys())
+            .filter(|trade_id| confirmed.contains(trade_id))
+            .copied()
+            .collect()
+    }
+
+    /// Returns available pUSD after reservations and uncovered unsettled BUY spend.
+    pub(super) fn available_for_market_buy(
+        &self,
+        total: Money,
+        confirmed: &AHashSet<TradeId>,
+    ) -> anyhow::Result<Decimal> {
+        let locked = self.project_lock(total, confirmed)?.locked;
+        Ok((total.as_decimal() - locked.as_decimal()).max(Decimal::ZERO))
+    }
+
+    fn project_lock(
+        &self,
+        total: Money,
+        confirmed: &AHashSet<TradeId>,
+    ) -> anyhow::Result<CollateralProjection> {
+        let confirmed_spend = sum_money(
+            confirmed.iter().flat_map(|trade_id| {
+                self.unsettled
+                    .open
+                    .get(trade_id)
+                    .into_iter()
+                    .chain(self.unsettled.absorbed.get(trade_id))
+                    .copied()
+            }),
+            total,
+        )?;
+
+        let pending = self.pending_drain(total, confirmed)?;
+        let open_spend = self.open_spend(total, confirmed)?;
+        let reserved = self.reservation_sum(total)?;
+
+        let decrease = self.unsettled.anchor.map_or(Decimal::ZERO, |anchor| {
+            (anchor.as_decimal() - confirmed_spend.as_decimal() - total.as_decimal())
+                .max(Decimal::ZERO)
+        });
+
+        let covered = self.unsettled.anchor.is_some()
+            && !pending.as_decimal().is_zero()
+            && decrease >= pending.as_decimal();
+        let void_only = open_spend.as_decimal().is_zero() && !pending.as_decimal().is_zero();
+        let release = covered || void_only;
+        let open_after = if release {
+            Money::zero(total.currency)
+        } else {
+            uncovered_open_spend(open_spend, pending, decrease)?
+        };
+
+        let locked = reserved
+            .checked_add(open_after)
+            .context("invalid Polymarket unsettled buy spend")?;
+        Ok(CollateralProjection {
+            locked,
+            confirmed_spend,
+            pending,
+            release,
+            decrease,
+        })
+    }
+}
+
+struct CollateralProjection {
+    locked: Money,
+    confirmed_spend: Money,
+    pending: Money,
+    release: bool,
+    decrease: Decimal,
 }
 
 impl UnsettledBuySpend {

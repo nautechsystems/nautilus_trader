@@ -20,7 +20,7 @@
 //! unique identification, and coordinates with system engines.
 
 use std::{
-    cell::{OnceCell, RefCell},
+    cell::{OnceCell, RefCell, RefMut},
     fmt::Debug,
     rc::Rc,
 };
@@ -39,7 +39,7 @@ use nautilus_common::{
     component::{
         Component, component_state, deregister_component, dispose_component,
         register_component_actor, release_component_subscriptions, reset_component,
-        start_component, stop_component,
+        start_component, stop_component, with_component_registry,
     },
     enums::{ComponentState, ComponentTrigger, Environment},
     logging::RECV,
@@ -82,8 +82,14 @@ pub(crate) enum StrategyCommand {
 
 type ExecutionAlgorithmSubscriptionFn = Box<dyn FnMut() -> anyhow::Result<()>>;
 type PersistedComponentState = IndexMap<String, Vec<u8>>;
+type BacktestResetFn = fn(Ustr) -> anyhow::Result<()>;
 type ComponentStateLoadFn = fn(Ustr, PersistedComponentState) -> anyhow::Result<()>;
 type ComponentStateSaveFn = fn(Ustr) -> anyhow::Result<PersistedComponentState>;
+
+struct BacktestResetCallbacks {
+    check: Option<BacktestResetFn>,
+    reset: BacktestResetFn,
+}
 
 #[derive(Clone, Copy)]
 struct ComponentStateCallbacks {
@@ -142,6 +148,7 @@ pub struct Trader {
     /// Component clocks for individual components.
     pub(crate) clocks: IndexMap<ComponentId, Rc<RefCell<dyn Clock>>>,
     clocks_snapshot: OnceCell<ComponentClockSnapshot>,
+    backtest_reset_callbacks: IndexMap<ComponentId, BacktestResetCallbacks>,
     /// Timestamp when the trader was created.
     ts_created: UnixNanos,
     /// Timestamp when the trader was last started.
@@ -189,6 +196,7 @@ impl Trader {
             exec_algorithm_cleanup_fns: AHashMap::new(),
             clocks: IndexMap::new(),
             clocks_snapshot: OnceCell::new(),
+            backtest_reset_callbacks: IndexMap::new(),
             ts_created,
             ts_started: None,
             ts_stopped: None,
@@ -561,6 +569,14 @@ impl Trader {
         });
         self.strategy_stop_fns.insert(strategy_id, stop_fn);
 
+        self.backtest_reset_callbacks.insert(
+            ComponentId::from(strategy_id),
+            BacktestResetCallbacks {
+                check: Some(Self::check_backtest_strategy_reset::<T>),
+                reset: Self::reset_backtest_strategy::<T>,
+            },
+        );
+
         log::debug!(
             "Added strategy '{strategy_id}' to trader {} with event subscriptions",
             self.trader_id
@@ -792,12 +808,55 @@ impl Trader {
             .insert(exec_algorithm_id, restore_fn);
         self.exec_algorithm_cleanup_fns
             .insert(exec_algorithm_id, cleanup_fn);
+        self.backtest_reset_callbacks.insert(
+            component_id,
+            BacktestResetCallbacks {
+                check: None,
+                reset: Self::reset_backtest_exec_algorithm::<T>,
+            },
+        );
 
         log::info!(
             "Registered execution algorithm {exec_algorithm_id} with trader {}",
             self.trader_id
         );
 
+        Ok(())
+    }
+
+    fn check_backtest_strategy_reset<T>(id: Ustr) -> anyhow::Result<()>
+    where
+        T: Strategy + StrategyNative + DataActorNative + Debug + 'static,
+    {
+        let Some(mut strategy) = try_get_actor_unchecked::<T>(&id) else {
+            anyhow::bail!("Strategy {id} not found while checking backtest reset");
+        };
+
+        drop(strategy.try_clock_mut()?);
+        strategy.strategy_core().check_backtest_reset()
+    }
+
+    fn reset_backtest_strategy<T>(id: Ustr) -> anyhow::Result<()>
+    where
+        T: Strategy + StrategyNative + DataActorNative + Debug + 'static,
+    {
+        let Some(mut strategy) = try_get_actor_unchecked::<T>(&id) else {
+            anyhow::bail!("Strategy {id} not found while resetting backtest state");
+        };
+
+        strategy.strategy_core_mut().reset_backtest_state()
+    }
+
+    fn reset_backtest_exec_algorithm<T>(id: Ustr) -> anyhow::Result<()>
+    where
+        T: ExecutionAlgorithm + ExecutionAlgorithmNative + Debug + 'static,
+    {
+        let Some(mut algorithm) = try_get_actor_unchecked::<T>(&id) else {
+            anyhow::bail!("Execution algorithm {id} not found while resetting backtest state");
+        };
+
+        algorithm.unsubscribe_all_strategy_events();
+        algorithm.exec_algorithm_core_mut().reset();
         Ok(())
     }
 
@@ -1209,6 +1268,63 @@ impl Trader {
         stop_component(&component_id)
     }
 
+    /// Checks component clocks and strategy order factories before stopping components.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a clock, strategy, or order factory cannot be accessed.
+    pub fn check_backtest_reset(&self) -> anyhow::Result<()> {
+        for (component_id, clock) in &self.clocks {
+            drop(Self::clock_for_reset(*component_id, clock)?);
+        }
+
+        for (id, callbacks) in &self.backtest_reset_callbacks {
+            Self::check_backtest_component_borrow(id.inner())?;
+            if let Some(check) = callbacks.check {
+                check(id.inner())?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Clears framework-owned backtest state before component reset hooks run.
+    ///
+    /// Call after stopping the trader and clearing the order cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a component, clock, or order factory cannot be accessed.
+    pub fn reset_backtest_state(&self) -> anyhow::Result<()> {
+        for (component_id, clock) in &self.clocks {
+            Self::clock_for_reset(*component_id, clock)?.reset();
+        }
+
+        for (id, callbacks) in &self.backtest_reset_callbacks {
+            Self::check_backtest_component_borrow(id.inner())?;
+            (callbacks.reset)(id.inner())?;
+        }
+
+        Ok(())
+    }
+
+    fn check_backtest_component_borrow(id: Ustr) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !with_component_registry(|registry| registry.is_borrowed(&id)),
+            "Component '{id}' is already mutably borrowed"
+        );
+        Ok(())
+    }
+
+    fn clock_for_reset(
+        id: ComponentId,
+        clock: &RefCell<dyn Clock>,
+    ) -> anyhow::Result<RefMut<'_, dyn Clock>> {
+        clock
+            .try_borrow_mut()
+            .map_err(|e| anyhow::anyhow!("Cannot reset clock for {id}: {e}"))
+    }
+
     /// Resets all registered components.
     ///
     /// # Errors
@@ -1587,6 +1703,7 @@ impl Trader {
     /// path rejects a component ID this trader already tracks before it mutates anything.
     pub(crate) fn release_component(&mut self, component_id: ComponentId) {
         self.release_component_clock(component_id);
+        self.backtest_reset_callbacks.shift_remove(&component_id);
 
         let id = component_id.inner();
         deregister_component(&id);
@@ -5233,7 +5350,12 @@ class StateComponent:
         assert!(control_endpoint_registered(retired_id));
         assert!(control_endpoint_registered(retained_id));
 
+        let factory = get_actor_unchecked::<TestStrategy>(&retained_id.inner()).order_factory_rc();
+        factory.borrow_mut().set_client_order_id_count(7);
+
         trader.remove_strategy(&retired_id).unwrap();
+        trader.check_backtest_reset().unwrap();
+        trader.reset_backtest_state().unwrap();
 
         assert!(get_component(&retired_id.inner()).is_none());
         assert!(!actor_exists(&retired_id.inner()));
@@ -5247,6 +5369,7 @@ class StateComponent:
         assert!(get_component(&retained_id.inner()).is_some());
         assert!(actor_exists(&retained_id.inner()));
         assert!(trader.strategy_handler_ids.contains_key(&retained_id));
+        assert_eq!(factory.borrow().client_order_id_count(), 0);
         assert!(
             control_endpoint_registered(retained_id),
             "deregistration must not remove an unrelated strategy's control endpoint",
@@ -5510,6 +5633,7 @@ class StateComponent:
         }
 
         trader.clear_exec_algorithms().unwrap();
+        trader.reset_backtest_state().unwrap();
 
         for exec_algorithm_id in [first_id, second_id] {
             assert!(get_component(&exec_algorithm_id.inner()).is_none());

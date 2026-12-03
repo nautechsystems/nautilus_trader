@@ -2026,9 +2026,10 @@ mod tests {
                 expected_output: "0x".to_string(),
             }],
         };
+
         let deployment_manifest = crate::config::BlockchainDeploymentManifest {
             version: "arbitrum-v1".to_string(),
-            chain_id: 42_161,
+            chain_id: 42161,
             chain_name: "Arbitrum One".to_string(),
             contracts: vec![
                 contract(
@@ -2095,7 +2096,7 @@ mod tests {
                 },
             ],
             chain_anchor: BlockchainChainAnchorConfig {
-                chain_id: 42_161,
+                chain_id: 42161,
                 chain_name: "Arbitrum One".to_string(),
                 checkpoint_height: 1,
                 checkpoint_hash: b256!(

@@ -547,7 +547,7 @@ fn remove_owned_liquidation_sub(
     removed
 }
 
-/// Cached funding state per symbol: (funding_rate, next_funding_time, funding_interval_hour).
+/// Cached funding state per symbol: (`funding_rate`, `next_funding_time`, `funding_interval_hour`).
 type FundingCacheEntry = (Option<String>, Option<String>, Option<String>);
 
 #[expect(clippy::too_many_arguments)]

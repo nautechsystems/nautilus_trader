@@ -30,7 +30,7 @@ use nautilus_common::{
     cache::Cache,
     clock::VirtualClock,
     component::Component,
-    logging::{config::LoggerConfig, init_logging},
+    logging::{config::LoggerConfig, init_logging, writer::FileWriterConfig},
     nautilus_actor,
     runner::{SyncDataCommandSender, set_data_cmd_sender},
     signal::Signal,
@@ -56,7 +56,7 @@ fn main() -> anyhow::Result<()> {
             stdout_level: LevelFilter::Warn,
             ..Default::default()
         },
-        Default::default(),
+        FileWriterConfig::default(),
     )?;
 
     set_data_cmd_sender(Arc::new(SyncDataCommandSender));

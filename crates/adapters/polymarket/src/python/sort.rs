@@ -56,11 +56,11 @@ pub fn py_polymarket_trade_sort_key(
     Ok((timestamp, transaction_hash, asset, side, price, size))
 }
 
-/// Returns the composite Polymarket TradeId for a fill.
+/// Returns the composite Polymarket `TradeId` for a fill.
 ///
 /// Polygon transactions can settle multiple fills sharing the same
 /// `transaction_hash`. Using only the last 36 chars collapses them to a single
-/// TradeId and downstream catalog readers silently drop duplicates. The id
+/// `TradeId` and downstream catalog readers silently drop duplicates. The id
 /// composes a hash suffix, an asset suffix, and a per-(tx, asset) sequence so
 /// every fill is preserved.
 #[pyfunction]

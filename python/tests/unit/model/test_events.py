@@ -50,7 +50,10 @@ from nautilus_trader.model import OrderTriggered
 from nautilus_trader.model import OrderType
 from nautilus_trader.model import OrderUpdated
 from nautilus_trader.model import PortfolioSnapshot
+from nautilus_trader.model import PositionChanged
+from nautilus_trader.model import PositionClosed
 from nautilus_trader.model import PositionId
+from nautilus_trader.model import PositionOpened
 from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import StrategyId
@@ -1466,3 +1469,109 @@ def test_order_fill_voided_ordering_raises(order_fill_voided: object) -> None:
     """
     with pytest.raises(TypeError):
         _ = order_fill_voided < order_fill_voided
+
+
+@pytest.mark.parametrize(
+    ("event_type", "fields"),
+    [
+        pytest.param(PositionOpened, {"realized_pnl": "-12345678.12345678 USDT"}, id="opened"),
+        pytest.param(PositionOpened, {"realized_pnl": None}, id="opened-without-realized-pnl"),
+        pytest.param(
+            PositionChanged,
+            {
+                "peak_quantity": "23456789.234567891",
+                "avg_px_close": "2345.678901234567891234",
+                "realized_return": 0.03125,
+                "realized_pnl": "123456789.12345678 USDT",
+                "unrealized_pnl": "-234567890.23456789 USDT",
+                "ts_opened": 1_700_000_000_000_000_001,
+            },
+            id="changed",
+        ),
+        pytest.param(
+            PositionChanged,
+            {
+                "peak_quantity": "23456789.234567891",
+                "avg_px_close": None,
+                "realized_return": 0.0,
+                "realized_pnl": None,
+                "unrealized_pnl": "0.00000000 USDT",
+                "ts_opened": 1_700_000_000_000_000_005,
+            },
+            id="changed-without-close-price",
+        ),
+        pytest.param(
+            PositionClosed,
+            {
+                "closing_order_id": "O-CLOSE-002",
+                "side": "FLAT",
+                "signed_qty": "0",
+                "quantity": "0.000000000",
+                "peak_quantity": "34567890.345678912",
+                "avg_px_close": "4321.123456789123456789",
+                "realized_return": -0.0625,
+                "realized_pnl": "-345678901.34567891 USDT",
+                "unrealized_pnl": "0.00000000 USDT",
+                "duration": 1_234_567_890,
+                "ts_opened": 1_699_999_998_765_432_117,
+                "ts_closed": 1_700_000_000_000_000_007,
+            },
+            id="closed",
+        ),
+        pytest.param(
+            PositionClosed,
+            {
+                "closing_order_id": None,
+                "side": "FLAT",
+                "signed_qty": "0",
+                "quantity": "0.000000000",
+                "peak_quantity": "45678901.456789123",
+                "avg_px_close": None,
+                "realized_return": 0.0,
+                "realized_pnl": None,
+                "unrealized_pnl": "0.00000000 USDT",
+                "duration": 0,
+                "ts_opened": 1_700_000_000_000_000_002,
+                "ts_closed": None,
+            },
+            id="closed-without-optional-fields",
+        ),
+    ],
+)
+def test_position_lifecycle_event_to_dict_roundtrip(
+    event_type: type[PositionOpened | PositionChanged | PositionClosed],
+    fields: dict[str, str | int | float | None],
+) -> None:
+    """
+    Test that position event dictionaries preserve every field on round trip.
+    """
+    values = {
+        "type": event_type.__name__,
+        "trader_id": "TRADER-001",
+        "strategy_id": "TEST-002",
+        "instrument_id": "BTCUSDT.SIM",
+        "position_id": "P-003",
+        "account_id": "SIM-004",
+        "opening_order_id": "O-OPEN-001",
+        "entry": "SELL",
+        "side": "SHORT",
+        "signed_qty": "-12345678.123456789",
+        "quantity": "12345678.123456789",
+        "last_qty": "8765432.987654321",
+        "last_px": "9876.543210987",
+        "currency": "USDT",
+        "avg_px_open": "1234.567890123456789123",
+        "event_id": "91762096-b188-49ea-8562-8d8a4cc22ff2",
+        "ts_event": 1_700_000_000_000_000_011,
+        "ts_init": 1_700_000_000_000_000_019,
+        **fields,
+    }
+
+    event = event_type.from_dict(values)
+    encoded = event.to_dict()
+
+    assert encoded == values
+    for field, expected in values.items():
+        if field != "type":
+            actual = getattr(event, field)
+            assert (str(actual) if isinstance(expected, str) else actual) == expected

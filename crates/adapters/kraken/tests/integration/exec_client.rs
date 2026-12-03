@@ -43,7 +43,7 @@ use nautilus_common::{
     cache::Cache,
     clients::ExecutionClient,
     clock::{Clock, VirtualClock},
-    live::runner::set_exec_event_sender,
+    live::runner::{get_exec_event_sender, replace_exec_event_sender, set_exec_event_sender},
     messages::{
         ExecutionEvent,
         execution::{
@@ -52,14 +52,15 @@ use nautilus_common::{
             ModifyOrder, QueryOrder, SubmitOrder, SubmitOrderList,
         },
     },
+    msgbus::{self, MessagingSwitchboard, stubs::get_any_saving_handler},
     testing::wait_until_async,
 };
-use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_core::{DurationNanos, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_kraken::{
     common::{
         consts::{KRAKEN_CLIENT_ID, KRAKEN_VENUE},
         enums::{KrakenEnvironment, KrakenProductType},
-        parse::{parse_spot_instrument, parse_tokenized_instrument},
+        parse::{parse_spot_instrument, parse_tokenized_instrument, truncate_cl_ord_id},
     },
     config::{KrakenDataClientConfig, KrakenExecutionClientConfig},
     execution::{KrakenFuturesExecutionClient, KrakenSpotExecutionClient},
@@ -75,21 +76,24 @@ use nautilus_kraken::{
 use nautilus_live::{
     ExecutionClientCore,
     manager::{ExecutionManager, ExecutionManagerConfig},
-    testing::ExecutionHarness,
+    testing::{
+        ExecutionHarness, RoutedKind,
+        invariants::{assert_filled_qty, assert_order_status, assert_tracked_used_events},
+    },
 };
 use nautilus_model::{
     accounts::{AccountAny, CashAccount, MarginAccount},
     enums::{
         AccountType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, PositionSide,
-        TimeInForce,
+        TimeInForce, TrailingOffsetType, TriggerType,
     },
     events::{
-        AccountState, OrderAccepted, OrderDenied, OrderEventAny, OrderFilled, OrderPendingCancel,
-        OrderRejected, OrderSubmitted,
+        AccountState, OrderAccepted, OrderDenied, OrderEventAny, OrderEventType, OrderFilled,
+        OrderPendingCancel, OrderRejected, OrderSubmitted, OrderTriggered,
     },
     identifiers::{
-        AccountId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId, Symbol,
-        TradeId, TraderId, VenueOrderId,
+        AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
+        Symbol, TradeId, TraderId, VenueOrderId,
     },
     instruments::{CurrencyPair, Instrument, InstrumentAny},
     orders::{
@@ -120,6 +124,8 @@ enum SingleCancelResponse {
     AuthenticationFailure(StatusCode),
     NonOrderApiError,
     StructuredReject,
+    /// Answers with this JSON body.
+    Body(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -216,12 +222,62 @@ struct TestServerState {
     ws_connection_count: Arc<AtomicUsize>,
     /// The params of each executions subscribe the server received, without the token.
     ws_execution_subscriptions: Arc<std::sync::Mutex<Vec<Value>>>,
+    /// When set, every executions subscribe asking for `snap_orders` gets this message on its
+    /// socket before any later message, as Kraken answers with its open-orders snapshot first.
+    ws_executions_snapshot: Arc<tokio::sync::Mutex<Option<String>>>,
     /// Pushes a message to each connected WebSocket; `WS_DROP` drops the connection instead.
     ws_message_tx: tokio::sync::broadcast::Sender<String>,
+    /// Keyed by request path: the next request to that path pushes the message to each connected
+    /// WebSocket and answers only once the message is released, or with `500` when no release
+    /// comes, so a test never runs an ordering it did not establish.
+    ws_message_before_response: Arc<tokio::sync::Mutex<HashMap<String, HeldMessage>>>,
+}
+
+/// A message the mock pushes to each connected WebSocket, and the receiver that releases the
+/// response it holds back meanwhile.
+type HeldMessage = (String, tokio::sync::oneshot::Receiver<()>);
+
+const SPOT_OPEN_ORDERS_PATH: &str = "/0/private/OpenOrders";
+const SPOT_BALANCE_PATH: &str = "/0/private/Balance";
+const SPOT_CANCEL_ORDER_PATH: &str = "/0/private/CancelOrder";
+
+/// Holds the next response to `path` until `released` fires, and pushes `message` to each
+/// connected WebSocket when the request arrives.
+async fn hold_response_for_message(
+    state: &TestServerState,
+    path: &str,
+    message: String,
+    released: tokio::sync::oneshot::Receiver<()>,
+) {
+    state
+        .ws_message_before_response
+        .lock()
+        .await
+        .insert(path.to_string(), (message, released));
+}
+
+/// Waits until the server has received `count` executions subscribes. A socket carries the
+/// snapshot it answers a subscribe with ahead of every message pushed after the wait.
+async fn wait_for_executions_subscriptions(state: &TestServerState, count: usize) {
+    wait_until_async(
+        || async { state.ws_execution_subscriptions.lock().unwrap().len() >= count },
+        Duration::from_secs(5),
+    )
+    .await;
 }
 
 /// The `ws_message_tx` message that makes the server drop its WebSocket connections.
 const WS_DROP: &str = "drop";
+
+/// Drops the client's WebSocket once it has subscribed to executions, and waits until it has
+/// subscribed again. The subscription it replays asks for the open-orders snapshot, which the mock
+/// answers with `snapshot` ahead of every message pushed after the wait.
+async fn reconnect_with_snapshot(state: &TestServerState, snapshot: String) {
+    wait_for_executions_subscriptions(state, 1).await;
+    *state.ws_executions_snapshot.lock().await = Some(snapshot);
+    state.ws_message_tx.send(WS_DROP.to_string()).unwrap();
+    wait_for_executions_subscriptions(state, 2).await;
+}
 
 impl Default for TestServerState {
     fn default() -> Self {
@@ -237,6 +293,7 @@ impl Default for TestServerState {
             closed_orders_request_count: Arc::new(AtomicUsize::new(0)),
             ws_connection_count: Arc::new(AtomicUsize::new(0)),
             ws_execution_subscriptions: Arc::new(std::sync::Mutex::new(Vec::new())),
+            ws_executions_snapshot: Arc::new(tokio::sync::Mutex::new(None)),
             submit_request_count: Arc::new(AtomicUsize::new(0)),
             modify_request_count: Arc::new(AtomicUsize::new(0)),
             batch_submit_request_count: Arc::new(AtomicUsize::new(0)),
@@ -259,6 +316,7 @@ impl Default for TestServerState {
             futures_order_history_json: Arc::new(tokio::sync::Mutex::new(None)),
             futures_order_history_status: Arc::new(tokio::sync::Mutex::new(None)),
             ws_message_tx,
+            ws_message_before_response: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
 }
@@ -304,9 +362,11 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
                     continue;
                 };
 
-                if payload.get("method").and_then(Value::as_str) == Some("subscribe")
-                    && payload["params"]["channel"] == "executions"
-                {
+                let executions_subscribe = payload.get("method").and_then(Value::as_str)
+                    == Some("subscribe")
+                    && payload["params"]["channel"] == "executions";
+
+                if executions_subscribe {
                     let mut params = payload["params"].clone();
                     params.as_object_mut().unwrap().remove("token");
                     state
@@ -330,6 +390,16 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
                 {
                     break;
                 }
+
+                if executions_subscribe && payload["params"]["snap_orders"] == true {
+                    let snapshot = state.ws_executions_snapshot.lock().await.clone();
+
+                    if let Some(snapshot) = snapshot
+                        && socket.send(Message::Text(snapshot.into())).await.is_err()
+                    {
+                        break;
+                    }
+                }
             }
             Message::Ping(data) => {
                 let sent = socket.send(Message::Pong(data)).await;
@@ -350,6 +420,20 @@ fn ws_reply(payload: &Value) -> Option<Value> {
         return Some(json!({
             "event": "challenge",
             "message": "server-challenge",
+        }));
+    }
+
+    if payload.get("method").and_then(Value::as_str) == Some("amend_order") {
+        return Some(json!({
+            "method": "amend_order",
+            "req_id": payload["req_id"],
+            "success": true,
+            "result": {
+                "amend_id": "TTW6PD-RC36L-ZZSWNU",
+                "order_id": payload["params"]["order_id"],
+            },
+            "time_in": "2026-05-05T10:00:00.123Z",
+            "time_out": "2026-05-05T10:00:00.125Z",
         }));
     }
 
@@ -416,6 +500,27 @@ async fn handle_http_request(State(state): State<TestServerState>, req: Request)
         "/derivatives/api/v3/openorders" | "/0/private/OpenOrders"
     ) {
         *state.collection_request_ts.lock().await = Some(get_atomic_clock_realtime().get_time_ns());
+    }
+    let held = state
+        .ws_message_before_response
+        .lock()
+        .await
+        .remove(path.as_str());
+
+    if let Some((message, released)) = held {
+        state.ws_message_tx.send(message).unwrap();
+
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(5), released).await,
+            Ok(Ok(()))
+        ) {
+            return Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(Body::from(format!(
+                    "held message before {path} not released"
+                )))
+                .unwrap();
+        }
     }
 
     match path.as_str() {
@@ -568,6 +673,7 @@ async fn handle_http_request(State(state): State<TestServerState>, req: Request)
                     r#"{"result":"error","cancelStatus":{"status":"notFound","order_id":"V-SINGLE"}}"#
                         .to_string(),
                 ),
+                SingleCancelResponse::Body(body) => json_response(body.to_string()),
             }
         }
         "/derivatives/api/v3/batchorder" => {
@@ -819,6 +925,7 @@ async fn handle_http_request(State(state): State<TestServerState>, req: Request)
                 SingleCancelResponse::StructuredReject => {
                     json_response(r#"{"error":["EOrder:Unknown order"]}"#.to_string())
                 }
+                SingleCancelResponse::Body(body) => json_response(body.to_string()),
             }
         }
         "/0/private/CancelOrderBatch" => {
@@ -2225,21 +2332,31 @@ async fn connect_spot_wallet_client(harness: &ExecutionHarness, addr: SocketAddr
 }
 
 /// Generates the startup mass status through the registered client, as the node does.
-#[allow(
-    clippy::await_holding_refcell_ref,
-    reason = "single-threaded test only runs mock venue tasks during the await"
-)]
 async fn spot_mass_status(
     harness: &ExecutionHarness,
     lookback_mins: Option<u64>,
 ) -> ExecutionMassStatus {
+    try_spot_mass_status(harness, lookback_mins)
+        .await
+        .unwrap()
+        .expect("mass status available")
+}
+
+/// Generates the startup mass status through the registered client, as the node does, and returns
+/// what the client answers.
+#[allow(
+    clippy::await_holding_refcell_ref,
+    reason = "single-threaded test only runs mock venue tasks during the await"
+)]
+async fn try_spot_mass_status(
+    harness: &ExecutionHarness,
+    lookback_mins: Option<u64>,
+) -> anyhow::Result<Option<ExecutionMassStatus>> {
     harness
         .exec_engine()
         .borrow_mut()
         .generate_mass_status(&KRAKEN_CLIENT_ID, lookback_mins)
         .await
-        .unwrap()
-        .expect("mass status available")
 }
 
 /// A manager whose clock reads the wall time the mock venue stamps its rows with.
@@ -3204,6 +3321,3814 @@ async fn test_spot_startup_closes_cached_position_with_a_fill_before_the_lookbac
             inferred_qty: "0.20000000",
             inferred_px: "30000.0",
         },
+    );
+}
+
+const RESTORED_CLIENT_ORDER_ID: &str = "O-RESTORED";
+const RESTORED_VENUE_ORDER_ID: &str = "ORESTO-AAAAA-AAAAAA";
+
+/// The `exec_id` of Kraken's documented `trade` frame.
+const RESTORED_TRADE_ID: &str = "TGBB7L-HT5LX-J3BZ4A";
+
+/// How a restarted node's cache holds the SELL that Kraken rests as `RESTORED_VENUE_ORDER_ID`.
+#[derive(Clone, Copy, Debug)]
+enum CachedSpotOrder {
+    /// Submitted by this client and accepted.
+    Accepted,
+    /// Submitted by this client and not yet accepted, so without a venue order ID.
+    InFlight,
+    /// As `Accepted`, for a quote quantity.
+    QuoteQuantity,
+    /// As `InFlight`, for a quote quantity.
+    QuoteQuantityInFlight,
+    /// As `Accepted`, routed to another execution client.
+    OtherClient,
+    /// As `Accepted`, on another account.
+    OtherAccount,
+    /// As `Accepted`, owned by the `EXTERNAL` strategy.
+    External,
+    /// Built by reconciliation: never submitted, and accepted by a reconciliation event only.
+    Reconciled,
+    /// As `Accepted`, then canceled.
+    Closed,
+}
+
+/// Caches `client_order_id`, a SELL limit of 1.0 at 26599.9 on `instrument` that Kraken holds as
+/// `RESTORED_VENUE_ORDER_ID`, in the state `kind` names.
+fn add_cached_spot_order(
+    cache: &Rc<RefCell<Cache>>,
+    instrument: &InstrumentAny,
+    kind: CachedSpotOrder,
+    client_order_id: ClientOrderId,
+) -> OrderAny {
+    let strategy_id = match kind {
+        CachedSpotOrder::External => StrategyId::from("EXTERNAL"),
+        _ => test_strategy_id(),
+    };
+    let client_id = match kind {
+        CachedSpotOrder::OtherClient => ClientId::from("KRAKEN-OTHER"),
+        _ => *KRAKEN_CLIENT_ID,
+    };
+    let account_id = match kind {
+        CachedSpotOrder::OtherAccount => AccountId::from("KRAKEN-002"),
+        _ => test_account_id(),
+    };
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(test_trader_id())
+        .strategy_id(strategy_id)
+        .instrument_id(instrument.id())
+        .client_order_id(client_order_id)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from_decimal_dp(dec!(1.0), instrument.size_precision()).unwrap())
+        .price(Price::from_decimal_dp(dec!(26599.9), instrument.price_precision()).unwrap())
+        .time_in_force(TimeInForce::Gtc)
+        .quote_quantity(matches!(
+            kind,
+            CachedSpotOrder::QuoteQuantity | CachedSpotOrder::QuoteQuantityInFlight
+        ))
+        .build();
+    let venue_order_id = VenueOrderId::from(RESTORED_VENUE_ORDER_ID);
+    let OrderEventAny::Accepted(mut accepted) =
+        TestOrderEventStubs::accepted(&order, account_id, venue_order_id)
+    else {
+        panic!("expected an acceptance stub");
+    };
+    accepted.reconciliation = matches!(kind, CachedSpotOrder::Reconciled);
+
+    let mut events = Vec::new();
+
+    if !matches!(kind, CachedSpotOrder::Reconciled) {
+        events.push(TestOrderEventStubs::submitted(&order, account_id));
+    }
+
+    if !matches!(
+        kind,
+        CachedSpotOrder::InFlight | CachedSpotOrder::QuoteQuantityInFlight
+    ) {
+        events.push(OrderEventAny::Accepted(accepted));
+    }
+
+    if matches!(kind, CachedSpotOrder::Closed) {
+        events.push(TestOrderEventStubs::canceled(
+            &order,
+            account_id,
+            Some(venue_order_id),
+        ));
+    }
+
+    let mut cache = cache.borrow_mut();
+    cache
+        .add_order(order.clone(), None, Some(client_id), false)
+        .unwrap();
+
+    for event in &events {
+        cache.update_order(event).unwrap();
+    }
+    order
+}
+
+/// Connects a spot client over the harness cache, as a restarted node does, and registers it with
+/// the harness engine.
+async fn connect_restarted_spot_client(
+    harness: &ExecutionHarness,
+    addr: SocketAddr,
+    use_ws_trade: bool,
+) {
+    let core = ExecutionClientCore::new(
+        test_trader_id(),
+        *KRAKEN_CLIENT_ID,
+        *KRAKEN_VENUE,
+        OmsType::Netting,
+        test_account_id(),
+        AccountType::Cash,
+        None,
+        harness.cache().clone(),
+    );
+    let config = KrakenExecutionClientConfig {
+        use_ws_trade,
+        ..create_test_spot_exec_config(addr)
+    };
+    let mut client = KrakenSpotExecutionClient::new(core, config).unwrap();
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    harness.register_client(Box::new(client)).unwrap();
+}
+
+/// Generates the client's startup mass status without reconciling it, as a node reads the venue
+/// before it starts trading, which ends the client's startup read.
+async fn end_startup_read(harness: &ExecutionHarness) {
+    spot_mass_status(harness, Some(60)).await;
+}
+
+/// Kraken's documented `trade` frame as a 0.4 fill of `RESTORED_VENUE_ORDER_ID` on `instrument`.
+/// Like the documented frame, it carries no `order_qty`, and it carries `cl_ord_id` only when
+/// given one.
+fn restored_order_trade_frame(instrument: &InstrumentAny, cl_ord_id: Option<&str>) -> String {
+    let mut frame: Value =
+        serde_json::from_str(&load_test_data("ws_executions_trade_doc_example.json")).unwrap();
+    let exec = &mut frame["data"][0];
+    exec["order_id"] = json!(RESTORED_VENUE_ORDER_ID);
+    exec["symbol"] = json!(instrument.id().symbol.as_str());
+    exec["last_qty"] = json!(0.4);
+    exec["cum_qty"] = json!(0.4);
+    exec["cost"] = json!(10639.96);
+    exec["cum_cost"] = json!(10639.96);
+    exec["fees"][0]["asset"] = json!("USDT");
+    assert_eq!(exec["exec_id"], json!(RESTORED_TRADE_ID));
+    assert!(exec.get("order_qty").is_none() && exec.get("cl_ord_id").is_none());
+
+    if let Some(cl_ord_id) = cl_ord_id {
+        exec["cl_ord_id"] = json!(cl_ord_id);
+    }
+    frame.to_string()
+}
+
+/// Sends `frame` and routes the client's events until the order's fill lands, then briefly longer
+/// so that any later event lands too.
+async fn fill_restored_order(
+    harness: &mut ExecutionHarness,
+    state: &TestServerState,
+    frame: String,
+    client_order_id: ClientOrderId,
+) {
+    state.ws_message_tx.send(frame).unwrap();
+    let filled = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.filled_qty().is_positive())
+        })
+        .await;
+    assert!(filled, "no fill applied: {:?}", harness.routed());
+    harness.pump_for(Duration::from_millis(300)).await;
+}
+
+/// The trade ID of each fill `order` took, and whether it applied through reconciliation, as a
+/// fill report applies.
+fn applied_fills(order: &OrderAny) -> Vec<(TradeId, bool)> {
+    order
+        .events()
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some((fill.trade_id, fill.reconciliation)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// An order's status, quantities and the trade ID of each fill it took, in order.
+#[derive(Debug, PartialEq)]
+struct FillState {
+    status: OrderStatus,
+    quantity: Decimal,
+    filled: Decimal,
+    leaves: Decimal,
+    trade_ids: Vec<TradeId>,
+}
+
+impl FillState {
+    fn new(status: OrderStatus, quantity: Decimal, filled: Decimal, trade_ids: &[&str]) -> Self {
+        Self {
+            status,
+            quantity,
+            filled,
+            leaves: quantity - filled,
+            trade_ids: trade_ids.iter().map(|id| TradeId::from(*id)).collect(),
+        }
+    }
+}
+
+fn fill_state(cache: &Cache, client_order_id: &ClientOrderId) -> FillState {
+    let order = cache.order(client_order_id).expect("cached order");
+    FillState {
+        status: order.status(),
+        quantity: order.quantity().as_decimal(),
+        filled: order.filled_qty().as_decimal(),
+        leaves: order.leaves_qty().as_decimal(),
+        trade_ids: order.trade_ids().into_iter().copied().collect(),
+    }
+}
+
+/// An order the client submitted before a restart keeps its quantity when the stream reports its
+/// next fill without `order_qty`, and the fill applies once with the venue trade ID, whether the
+/// frame names the order by its venue order ID alone or also echoes its shortened `cl_ord_id`.
+#[rstest]
+#[case::venue_order_id_only(RESTORED_CLIENT_ORDER_ID, false)]
+#[case::echoed_shortened_cl_ord_id("O-20260515-120000-001-001-1", true)]
+#[tokio::test]
+async fn test_spot_restored_order_trade_frame_applies_as_its_fill(
+    #[case] client_order_id: &str,
+    #[case] echo_cl_ord_id: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let client_order_id = ClientOrderId::from(client_order_id);
+    let cl_ord_id = truncate_cl_ord_id(&client_order_id);
+    add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        CachedSpotOrder::Accepted,
+        client_order_id,
+    );
+    connect_restarted_spot_client(&harness, addr, false).await;
+    end_startup_read(&harness).await;
+    let frame = restored_order_trade_frame(&instrument, echo_cl_ord_id.then_some(&*cl_ord_id));
+
+    fill_restored_order(&mut harness, &state, frame, client_order_id).await;
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&client_order_id).unwrap();
+    assert_order_status(&cache, &client_order_id, OrderStatus::PartiallyFilled);
+    assert_eq!(cached.quantity().as_decimal(), dec!(1.0));
+    assert_filled_qty(&cache, &client_order_id, dec!(0.4));
+    assert_eq!(cached.trade_ids(), vec![&TradeId::from(RESTORED_TRADE_ID)]);
+    assert!(
+        !cached
+            .events()
+            .iter()
+            .any(|event| matches!(event, OrderEventAny::Updated(_))),
+        "{:?}",
+        cached.events(),
+    );
+    assert_tracked_used_events(harness.routed());
+}
+
+/// An order pending cancel at the restart stays pending cancel through its next fill, which
+/// applies once: as a fill report during the client's startup read, and as an order event after it.
+#[rstest]
+#[case::during_startup_read(true)]
+#[case::after_startup_read(false)]
+#[tokio::test]
+async fn test_spot_restored_pending_cancel_order_trade_frame_keeps_pending_cancel(
+    #[case] during_startup_read: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let order = add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        CachedSpotOrder::Accepted,
+        ClientOrderId::from(RESTORED_CLIENT_ORDER_ID),
+    );
+    let client_order_id = order.client_order_id();
+    harness.mark_pending_cancel(&order, None);
+    connect_restarted_spot_client(&harness, addr, false).await;
+
+    if !during_startup_read {
+        end_startup_read(&harness).await;
+    }
+    let frame = restored_order_trade_frame(&instrument, None);
+
+    fill_restored_order(&mut harness, &state, frame, client_order_id).await;
+
+    let cache = harness.cache().borrow();
+    assert_order_status(&cache, &client_order_id, OrderStatus::PendingCancel);
+    assert_filled_qty(&cache, &client_order_id, dec!(0.4));
+    assert_eq!(
+        applied_fills(&cache.order(&client_order_id).unwrap()),
+        [(TradeId::from(RESTORED_TRADE_ID), during_startup_read)],
+    );
+
+    if !during_startup_read {
+        assert_tracked_used_events(harness.routed());
+    }
+}
+
+/// A fill of a restored order as the client sent it to the engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SentFill {
+    /// An `OrderFilled` order event.
+    Event(TradeId),
+    /// A fill report.
+    Report(TradeId),
+}
+
+/// A receiver waiting for the client to send an event its predicate accepts.
+type TapWaiter = (
+    Box<dyn Fn(&ExecutionEvent) -> bool + Send>,
+    tokio::sync::oneshot::Sender<()>,
+);
+
+/// The events a client sends on their way to the harness engine: the fills among them, in order,
+/// and the waiters still to fire.
+#[derive(Clone, Default)]
+struct EventTap {
+    fills: Arc<std::sync::Mutex<Vec<SentFill>>>,
+    waiters: Arc<std::sync::Mutex<Vec<TapWaiter>>>,
+}
+
+impl EventTap {
+    /// Returns a receiver that fires once the client has sent an event `accepts` matches, after
+    /// that event and every one before it reached the engine's channel.
+    fn once(
+        &self,
+        accepts: impl Fn(&ExecutionEvent) -> bool + Send + 'static,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.waiters.lock().unwrap().push((Box::new(accepts), tx));
+        rx
+    }
+
+    /// Returns a receiver that fires once the client has sent a fill.
+    fn once_filled(&self) -> tokio::sync::oneshot::Receiver<()> {
+        self.once(|event| sent_fill(event).is_some())
+    }
+
+    /// The fills the client has sent, in order.
+    fn fills(&self) -> Vec<SentFill> {
+        self.fills.lock().unwrap().clone()
+    }
+}
+
+fn sent_fill(event: &ExecutionEvent) -> Option<SentFill> {
+    match event {
+        ExecutionEvent::Order(OrderEventAny::Filled(fill)) => Some(SentFill::Event(fill.trade_id)),
+        ExecutionEvent::Report(ExecutionReport::Fill(fill)) => {
+            Some(SentFill::Report(fill.trade_id))
+        }
+        _ => None,
+    }
+}
+
+/// Runs `connect`, which connects a client and registers it with the harness engine, with the
+/// client's events passing through a tap on their way to that engine.
+async fn connect_tapped(connect: impl Future<Output = ()>) -> EventTap {
+    let engine_sender = get_exec_event_sender();
+    let (tap_tx, mut tap_rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+    let tap = EventTap::default();
+    let observed = tap.clone();
+    let forward = engine_sender.clone();
+
+    tokio::spawn(async move {
+        while let Some(event) = tap_rx.recv().await {
+            let fill = sent_fill(&event);
+            let fired: Vec<TapWaiter> = {
+                let mut waiters = observed.waiters.lock().unwrap();
+                let (fired, pending) = waiters.drain(..).partition(|(accepts, _)| accepts(&event));
+                *waiters = pending;
+                fired
+            };
+            let _ = forward.send(event);
+
+            if let Some(fill) = fill {
+                observed.fills.lock().unwrap().push(fill);
+            }
+
+            for (_, released) in fired {
+                let _ = released.send(());
+            }
+        }
+    });
+
+    replace_exec_event_sender(tap_tx);
+    connect.await;
+    replace_exec_event_sender(engine_sender);
+    tap
+}
+
+/// Connects a wallet-report client as `connect_spot_wallet_client` does, with its events passing
+/// through a tap on their way to the harness engine.
+async fn connect_tapped_spot_wallet_client(
+    harness: &ExecutionHarness,
+    addr: SocketAddr,
+) -> EventTap {
+    connect_tapped(connect_spot_wallet_client(harness, addr)).await
+}
+
+/// Kraken's documented `trade` frame as the first fill of the offline close, `CLOSE_TRADE_IDS[0]`
+/// for 0.2 of `CACHED_SELL_TXID` at 30000.0, made at `time` in Unix seconds.
+fn closing_trade_frame(instrument: &InstrumentAny, time: u64) -> String {
+    let mut frame: Value =
+        serde_json::from_str(&load_test_data("ws_executions_trade_doc_example.json")).unwrap();
+    let exec = &mut frame["data"][0];
+    exec["order_id"] = json!(CACHED_SELL_TXID);
+    exec["exec_id"] = json!(CLOSE_TRADE_IDS[0]);
+    exec["symbol"] = json!(instrument.id().symbol.as_str());
+    exec["timestamp"] = json!(UnixNanos::from(time * 1_000_000_000).to_rfc3339());
+    exec["last_qty"] = json!(0.2);
+    exec["last_price"] = json!(30000.0);
+    exec["cost"] = json!(6000.0);
+    exec["cum_qty"] = json!(0.2);
+    exec["cum_cost"] = json!(6000.0);
+    exec["avg_price"] = json!(30000.0);
+    exec["fees"] = json!([{ "asset": "USDT", "qty": 1.2 }]);
+    frame.to_string()
+}
+
+/// `O-CLOSE`'s row in `OpenOrders`: the SELL limit of 0.5 at 30000.0 working as
+/// `CACHED_SELL_TXID` with `vol_exec` filled.
+fn closing_order_open_json(vol_exec: &str, now: u64) -> String {
+    let fixture: Value = serde_json::from_str(&load_test_data("http_open_orders.json")).unwrap();
+    let mut order = fixture["result"]["open"]["O26VBY-ISGAE-JP5TLU"].clone();
+    order["descr"]["type"] = json!("sell");
+    order["descr"]["price"] = json!("30000.0");
+    order["descr"]["order"] = json!("sell 0.50000000 XBTUSDT @ limit 30000.0");
+    order["vol_exec"] = json!(vol_exec);
+    order["cost"] = json!((vol_exec.parse::<Decimal>().unwrap() * dec!(30000.0)).to_string());
+    order["price"] = json!("30000.0");
+    order["opentm"] = json!(now - 600);
+    json!({ "error": [], "result": { "open": { CACHED_SELL_TXID: order } } }).to_string()
+}
+
+/// When a restored closing order's trade reaches the stream, relative to the client's startup read
+/// of the venue.
+#[derive(Clone, Copy, Debug)]
+enum StartupTrade {
+    /// After connect and before the read, whose order and trade reads do not hold it yet while its
+    /// balance read does.
+    BeforeRead,
+    /// During the read, after its trade read and before its balance read, which holds it.
+    DuringRead,
+    /// Before the read, whose order, trade and balance reads all hold it.
+    BeforeReadHoldingIt,
+    /// After the read, which does not hold it.
+    AfterRead,
+    /// After the read, whose order and trade reads do not hold it while its balance read does.
+    AfterReadHeldByBalance,
+    /// During the read, after its balance read sampled the wallet before the trade and before that
+    /// read returns.
+    DuringReadAfterBalanceSample,
+    /// After the read, none of whose reads hold it although the trade predates its balance read.
+    AfterReadLaggedByBalance,
+}
+
+/// A restored closing order's trade moves the order and the position once, whichever of the
+/// client's startup reads hold it and whenever its frame reaches the stream: a position correction
+/// from a balance that holds the trade covers its fill, and a balance without the trade leaves the
+/// position to its fill. The fill reaches the engine as a fill report while the read is open or
+/// when the trade predates the balance read, and as an order event otherwise.
+#[rstest]
+#[case::before_read(StartupTrade::BeforeRead)]
+#[case::during_read(StartupTrade::DuringRead)]
+#[case::before_read_holding_it(StartupTrade::BeforeReadHoldingIt)]
+#[case::after_read(StartupTrade::AfterRead)]
+#[case::after_read_held_by_balance(StartupTrade::AfterReadHeldByBalance)]
+#[case::during_read_after_balance_sample(StartupTrade::DuringReadAfterBalanceSample)]
+#[case::after_read_lagged_by_balance(StartupTrade::AfterReadLaggedByBalance)]
+#[tokio::test]
+async fn test_spot_restored_order_trade_around_the_startup_read_moves_the_position_once(
+    #[case] timing: StartupTrade,
+) {
+    let mut node = spot_node().await;
+    let closing_order_id =
+        add_cached_closing_order(node.harness.cache(), &node.instrument, node.position_id);
+    let now = now_secs();
+    let trade = offline_close_fills(now)[0];
+
+    // A wallet without the trade was sampled before it, or lags it
+    let (trade_time, wallet) = match timing {
+        StartupTrade::AfterRead | StartupTrade::DuringReadAfterBalanceSample => {
+            (now + 60, "0.50000000")
+        }
+        StartupTrade::AfterReadLaggedByBalance => (trade.5, "0.50000000"),
+        _ => (trade.5, "0.30000000"),
+    };
+    let frame = closing_trade_frame(&node.instrument, trade_time);
+    let read_holds_it = matches!(timing, StartupTrade::BeforeReadHoldingIt);
+    *node.state.spot_open_orders_json.lock().await = Some(closing_order_open_json(
+        if read_holds_it {
+            "0.20000000"
+        } else {
+            "0.00000000"
+        },
+        now,
+    ));
+    *node.state.trades_history_json.lock().await =
+        read_holds_it.then(|| offline_close_trades_json(&[trade]));
+    *node.state.spot_balance_json.lock().await = Some(spot_balance_json(&[
+        ("ZUSD", "0.0000"),
+        ("USDT", "6000.00000000"),
+        ("XXBT", wallet),
+    ]));
+    let tap = connect_tapped_spot_wallet_client(&node.harness, node.addr).await;
+    let fill_sent = tap.once_filled();
+
+    match timing {
+        StartupTrade::BeforeRead | StartupTrade::BeforeReadHoldingIt => {
+            node.state.ws_message_tx.send(frame.clone()).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), fill_sent)
+                .await
+                .expect("the trade's fill was not sent")
+                .unwrap();
+        }
+        StartupTrade::DuringRead | StartupTrade::DuringReadAfterBalanceSample => {
+            hold_response_for_message(&node.state, SPOT_BALANCE_PATH, frame.clone(), fill_sent)
+                .await;
+        }
+        StartupTrade::AfterRead
+        | StartupTrade::AfterReadHeldByBalance
+        | StartupTrade::AfterReadLaggedByBalance => {}
+    }
+    let mut manager = claiming_manager(&node.harness, false, true, Some(60));
+    let mass_status = spot_mass_status(&node.harness, Some(60)).await;
+    let result = manager.reconcile_execution_mass_status(&mass_status, node.harness.exec_engine());
+    assert!(
+        result.unresolved_positions.is_empty(),
+        "{:?}",
+        result.unresolved_positions
+    );
+    let (reconciled_position, reconciled_fill) = match timing {
+        StartupTrade::BeforeRead
+        | StartupTrade::DuringRead
+        | StartupTrade::AfterReadHeldByBalance => (dec!(0.3), dec!(0.0)),
+        StartupTrade::BeforeReadHoldingIt => (dec!(0.3), dec!(0.2)),
+        StartupTrade::AfterRead
+        | StartupTrade::DuringReadAfterBalanceSample
+        | StartupTrade::AfterReadLaggedByBalance => (dec!(0.5), dec!(0.0)),
+    };
+    {
+        let cache = node.harness.cache().borrow();
+        assert_eq!(
+            (
+                signed_open_qty(&cache, node.instrument.id()),
+                cache
+                    .order(&closing_order_id)
+                    .unwrap()
+                    .filled_qty()
+                    .as_decimal(),
+            ),
+            (reconciled_position, reconciled_fill),
+        );
+    }
+
+    if matches!(
+        timing,
+        StartupTrade::AfterRead
+            | StartupTrade::AfterReadHeldByBalance
+            | StartupTrade::AfterReadLaggedByBalance
+    ) {
+        node.state.ws_message_tx.send(frame).unwrap();
+    }
+    let traded = node
+        .harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&closing_order_id)
+                .is_some_and(|order| order.filled_qty().is_positive())
+        })
+        .await;
+    node.harness.pump_for(Duration::from_millis(300)).await;
+
+    let fill_reported = !matches!(timing, StartupTrade::AfterRead);
+    let trade_id = TradeId::from(CLOSE_TRADE_IDS[0]);
+    let cache = node.harness.cache().borrow();
+    let closing = cache.order(&closing_order_id).unwrap();
+    assert!(traded, "no fill applied: {:?}", node.harness.routed());
+    assert_eq!(signed_open_qty(&cache, node.instrument.id()), dec!(0.3));
+    let corrections: Vec<(OrderSide, Decimal)> =
+        reconciliation_orders(&cache, node.instrument.id())
+            .iter()
+            .map(|order| (order.order_side(), order.filled_qty().as_decimal()))
+            .collect();
+    let expected_corrections = match timing {
+        StartupTrade::BeforeRead
+        | StartupTrade::DuringRead
+        | StartupTrade::AfterReadHeldByBalance => {
+            vec![(OrderSide::Sell, dec!(0.2))]
+        }
+        StartupTrade::BeforeReadHoldingIt
+        | StartupTrade::AfterRead
+        | StartupTrade::DuringReadAfterBalanceSample
+        | StartupTrade::AfterReadLaggedByBalance => Vec::new(),
+    };
+    assert_eq!(corrections, expected_corrections);
+    assert_eq!(
+        (
+            closing.status(),
+            closing.filled_qty().as_decimal(),
+            closing.leaves_qty().as_decimal(),
+        ),
+        (OrderStatus::PartiallyFilled, dec!(0.2), dec!(0.3)),
+    );
+    assert_eq!(closing.trade_ids(), [&trade_id]);
+    assert_eq!(applied_fills(&closing), [(trade_id, fill_reported)]);
+    assert_eq!(
+        tap.fills(),
+        [if fill_reported {
+            SentFill::Report(trade_id)
+        } else {
+            SentFill::Event(trade_id)
+        }],
+    );
+}
+
+/// A startup read that fails ends the read, so a restored order's later trade applies as an order
+/// event.
+#[rstest]
+#[tokio::test]
+async fn test_spot_failed_startup_read_ends_the_startup_read() {
+    let mut node = spot_node().await;
+    let closing_order_id =
+        add_cached_closing_order(node.harness.cache(), &node.instrument, node.position_id);
+    let now = now_secs();
+    *node.state.spot_open_orders_json.lock().await =
+        Some(closing_order_open_json("0.00000000", now));
+    *node.state.spot_balance_json.lock().await =
+        Some(r#"{"error":["EGeneral:Internal error"]}"#.to_string());
+    let tap = connect_tapped_spot_wallet_client(&node.harness, node.addr).await;
+
+    let result = try_spot_mass_status(&node.harness, Some(60)).await;
+    assert!(result.is_err(), "{result:?}");
+    node.state
+        .ws_message_tx
+        .send(closing_trade_frame(&node.instrument, now - 5))
+        .unwrap();
+    let traded = node
+        .harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&closing_order_id)
+                .is_some_and(|order| order.filled_qty().is_positive())
+        })
+        .await;
+    node.harness.pump_for(Duration::from_millis(300)).await;
+
+    let trade_id = TradeId::from(CLOSE_TRADE_IDS[0]);
+    let cache = node.harness.cache().borrow();
+    assert!(traded, "no fill applied: {:?}", node.harness.routed());
+    assert_eq!(tap.fills(), [SentFill::Event(trade_id)]);
+    assert_eq!(
+        applied_fills(&cache.order(&closing_order_id).unwrap()),
+        [(trade_id, false)],
+    );
+}
+
+/// The trading command a client handles first after connect.
+#[derive(Clone, Copy, Debug)]
+enum FirstCommand {
+    Submit,
+    SubmitList,
+    Modify,
+    Cancel,
+    CancelAll,
+    BatchCancel,
+}
+
+/// The client's first trading command ends its startup read, since the trader sends commands only
+/// after startup reconciliation, so with reconciliation off a restored order's later trade applies
+/// as an order event.
+#[rstest]
+#[case::submit(FirstCommand::Submit)]
+#[case::submit_list(FirstCommand::SubmitList)]
+#[case::modify(FirstCommand::Modify)]
+#[case::cancel(FirstCommand::Cancel)]
+#[case::cancel_all(FirstCommand::CancelAll)]
+#[case::batch_cancel(FirstCommand::BatchCancel)]
+#[tokio::test]
+async fn test_spot_first_trading_command_ends_the_startup_read(#[case] command: FirstCommand) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let restored = add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        CachedSpotOrder::Accepted,
+        ClientOrderId::from(RESTORED_CLIENT_ORDER_ID),
+    );
+    let client_order_id = restored.client_order_id();
+    let venue_order_id = VenueOrderId::from(RESTORED_VENUE_ORDER_ID);
+    connect_restarted_spot_client(&harness, addr, false).await;
+    let new_orders = [
+        add_spot_limit_order_to_cache(harness.cache(), ClientOrderId::from("O-NEW-1")),
+        add_spot_limit_order_to_cache(harness.cache(), ClientOrderId::from("O-NEW-2")),
+    ];
+    let cancel = || spot_cancel_order_command(client_order_id, venue_order_id);
+
+    {
+        let engine = harness.exec_engine().borrow();
+        let client = engine.get_client(&KRAKEN_CLIENT_ID).unwrap();
+
+        match command {
+            FirstCommand::Submit => client.submit_order(submit_order_command(&new_orders[0])),
+            FirstCommand::SubmitList => client.submit_order_list(submit_order_list_command(
+                "OL-NEW",
+                test_spot_instrument_id(),
+                &new_orders,
+            )),
+            FirstCommand::Modify => {
+                client.modify_order(modify_order_command(&restored, venue_order_id))
+            }
+            FirstCommand::Cancel => client.cancel_order(cancel()),
+            FirstCommand::CancelAll => client.cancel_all_orders(spot_cancel_all_orders_command()),
+            FirstCommand::BatchCancel => {
+                client.batch_cancel_orders(spot_batch_cancel_command(vec![cancel()]))
+            }
+        }
+        .unwrap();
+    }
+    let frame = restored_order_trade_frame(&instrument, None);
+
+    fill_restored_order(&mut harness, &state, frame, client_order_id).await;
+
+    assert_eq!(
+        applied_fills(&harness.cache().borrow().order(&client_order_id).unwrap()),
+        [(TradeId::from(RESTORED_TRADE_ID), false)],
+    );
+}
+
+/// The trade that filled 0.4 of the restored order before the restart, as the cache holds it.
+const RESTORED_CACHED_TRADE_ID: &str = "TCACHE-AAAAA-000001";
+
+/// The trade that filled 0.3 of the restored order while the node was down.
+const RESTORED_OFFLINE_TRADE_ID: &str = "TOFFLN-AAAAA-000002";
+
+/// What the venue read at startup holds for a restored order that filled further while the node
+/// was down.
+#[derive(Clone, Copy, Debug)]
+enum OfflineFill {
+    /// Open with 0.7 filled, and the offline fill among the trades read.
+    Reported,
+    /// Open with 0.7 filled, and no trades read, as when the fills predate the lookback: the
+    /// engine infers the offline fill once the order's `filled` frame closes it.
+    Inferred,
+    /// Closed with 1.0 filled, and all three trades read: the final trade's frame was still in
+    /// flight when the node read the venue.
+    Completed,
+}
+
+/// Kraken's order row for the restored order, a SELL limit of `vol` at 26599.9 with `vol_exec`
+/// filled, in an `OpenOrders` result or, when `closed`, a `ClosedOrders` result.
+fn restored_order_rows_json(vol: &str, vol_exec: &str, closed: bool, now: u64) -> String {
+    let fixture: Value = serde_json::from_str(&load_test_data("http_open_orders.json")).unwrap();
+    let mut order = fixture["result"]["open"]["O26VBY-ISGAE-JP5TLU"].clone();
+    let filled = vol_exec.parse::<Decimal>().unwrap();
+    order["descr"]["type"] = json!("sell");
+    order["descr"]["price"] = json!("26599.9");
+    order["descr"]["order"] = json!(format!("sell {vol} XBTUSDT @ limit 26599.9"));
+    order["vol"] = json!(vol);
+    order["vol_exec"] = json!(vol_exec);
+    order["cost"] = json!((filled * dec!(26599.9)).to_string());
+    order["price"] = json!("26599.9");
+    order["opentm"] = json!(now - 3_000);
+
+    if closed {
+        order["status"] = json!("closed");
+        order["closetm"] = json!(now - 60);
+        json!({ "error": [], "result": { "closed": { RESTORED_VENUE_ORDER_ID: order }, "count": 1 } })
+    } else {
+        json!({ "error": [], "result": { "open": { RESTORED_VENUE_ORDER_ID: order } } })
+    }
+    .to_string()
+}
+
+/// One `TradesHistory` page of the restored order's `trades` at 26599.9, each a trade ID, a
+/// volume and its age in seconds.
+fn restored_order_trades_json(trades: &[(&str, &str, u64)], now: u64) -> String {
+    let rows: serde_json::Map<String, Value> = trades
+        .iter()
+        .zip(3001..)
+        .map(|((txid, vol, age), trade_id)| {
+            let cost = vol.parse::<Decimal>().unwrap() * dec!(26599.9);
+            let trade = json!({
+                "ordertxid": RESTORED_VENUE_ORDER_ID,
+                "postxid": "TKH2SE-M7IF5-CFI7LT",
+                "pair": "XBTUSDT",
+                "time": now - age,
+                "type": "sell",
+                "ordertype": "limit",
+                "price": "26599.9",
+                "cost": cost.to_string(),
+                "fee": "0.00000",
+                "vol": vol,
+                "margin": "0.00000",
+                "misc": "",
+                "trade_id": trade_id,
+                "maker": true,
+                "ledgers": [format!("LRESTO-AAAAA-{trade_id}")]
+            });
+            ((*txid).to_string(), trade)
+        })
+        .collect();
+    json!({ "error": [], "result": { "trades": rows, "count": trades.len() } }).to_string()
+}
+
+/// Kraken's documented `trade` frame as a fill of `last_qty` of `RESTORED_VENUE_ORDER_ID` on
+/// `instrument` at 26599.9 under `exec_id`, bringing `cum_qty` to `cum_qty`. As Kraken sends it, a
+/// trade that completes the order still states `partially_filled`.
+fn restored_order_trade(
+    instrument: &InstrumentAny,
+    exec_id: &str,
+    last_qty: Decimal,
+    cum_qty: Decimal,
+) -> String {
+    let mut trade: Value =
+        serde_json::from_str(&restored_order_trade_frame(instrument, None)).unwrap();
+    let exec = &mut trade["data"][0];
+    let cost = |qty: Decimal| json!((qty * dec!(26599.9)).to_string().parse::<f64>().unwrap());
+    exec["exec_id"] = json!(exec_id);
+    exec["last_qty"] = json!(last_qty.to_string().parse::<f64>().unwrap());
+    exec["cost"] = cost(last_qty);
+    exec["cum_qty"] = json!(cum_qty.to_string().parse::<f64>().unwrap());
+    exec["cum_cost"] = cost(cum_qty);
+    assert_eq!(exec["order_status"], json!("partially_filled"));
+    trade.to_string()
+}
+
+/// Kraken's `filled` frame for `RESTORED_VENUE_ORDER_ID` at `cum_qty`, which carries no fill.
+fn restored_order_filled_frame(cum_qty: Decimal) -> String {
+    json!({
+        "channel": "executions",
+        "type": "update",
+        "data": [{
+            "order_id": RESTORED_VENUE_ORDER_ID,
+            "exec_type": "filled",
+            "timestamp": "2023-09-22T10:33:05.709993Z",
+            "order_status": "filled",
+            "order_userref": 3,
+            "cum_qty": cum_qty.to_string().parse::<f64>().unwrap(),
+            "cum_cost": (cum_qty * dec!(26599.9)).to_string().parse::<f64>().unwrap(),
+            "avg_price": 26599.9,
+            "fee_usd_equiv": 0.0
+        }],
+        "sequence": 11
+    })
+    .to_string()
+}
+
+/// The restored order's final trade frame, a 0.3 fill that brings `cum_qty` to 1.0, then Kraken's
+/// `filled` frame.
+fn restored_order_final_frames(instrument: &InstrumentAny) -> [String; 2] {
+    [
+        restored_order_trade(instrument, RESTORED_TRADE_ID, dec!(0.3), dec!(1.0)),
+        restored_order_filled_frame(dec!(1.0)),
+    ]
+}
+
+/// A 0.4 fill at 26599.9 under `RESTORED_CACHED_TRADE_ID` of `client_order_id`, as `cache` holds it.
+fn restored_order_cached_fill(
+    cache: &Rc<RefCell<Cache>>,
+    instrument: &InstrumentAny,
+    client_order_id: ClientOrderId,
+) -> OrderEventAny {
+    let order = cache
+        .borrow()
+        .order(&client_order_id)
+        .map(|order| order.clone())
+        .unwrap();
+    TestOrderEventStubs::filled(
+        &order,
+        instrument,
+        Some(TradeId::from(RESTORED_CACHED_TRADE_ID)),
+        None,
+        Some(Price::from_decimal_dp(dec!(26599.9), instrument.price_precision()).unwrap()),
+        Some(Quantity::from_decimal_dp(dec!(0.4), instrument.size_precision()).unwrap()),
+        None,
+        None,
+        None,
+        Some(test_account_id()),
+    )
+}
+
+/// An order restored with 0.4 filled, which filled 0.3 more while the node was down, completes
+/// with each fill applied once: startup reconciliation applies the offline fill a trade read holds,
+/// and its final trade then completes it. Reconciliation infers no fill from the open row when no
+/// trade read holds the offline fill, and the order's `filled` frame reports the cumulative
+/// quantity the stream did not count, so the engine infers that fill as the order closes. An order
+/// the startup read reports closed has left dispatch, so its final trade reaches the engine as
+/// reports.
+#[rstest]
+#[case::offline_fill_reported(OfflineFill::Reported)]
+#[case::offline_fill_inferred(OfflineFill::Inferred)]
+#[case::final_trade_reported(OfflineFill::Completed)]
+#[tokio::test]
+async fn test_spot_restored_order_completes_with_each_offline_fill_applied_once(
+    #[case] offline: OfflineFill,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let client_order_id = ClientOrderId::from(RESTORED_CLIENT_ORDER_ID);
+    add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        CachedSpotOrder::Accepted,
+        client_order_id,
+    );
+    let cached_fill = restored_order_cached_fill(harness.cache(), &instrument, client_order_id);
+    harness
+        .cache()
+        .borrow_mut()
+        .update_order(&cached_fill)
+        .unwrap();
+    connect_restarted_spot_client(&harness, addr, false).await;
+
+    let now = now_secs();
+    let trades = [
+        (RESTORED_CACHED_TRADE_ID, "0.40000000", 2_400),
+        (RESTORED_OFFLINE_TRADE_ID, "0.30000000", 600),
+        (RESTORED_TRADE_ID, "0.30000000", 120),
+    ];
+    let (open_rows, closed_rows, trade_rows, reconciled_qty) = match offline {
+        OfflineFill::Reported => (
+            restored_order_rows_json("1.00000000", "0.70000000", false, now),
+            None,
+            Some(restored_order_trades_json(&trades[..2], now)),
+            dec!(0.7),
+        ),
+        OfflineFill::Inferred => (
+            restored_order_rows_json("1.00000000", "0.70000000", false, now),
+            None,
+            None,
+            dec!(0.4),
+        ),
+        OfflineFill::Completed => (
+            EMPTY_SPOT_OPEN_ORDERS.to_string(),
+            Some(restored_order_rows_json(
+                "1.00000000",
+                "1.00000000",
+                true,
+                now,
+            )),
+            Some(restored_order_trades_json(&trades, now)),
+            dec!(1.0),
+        ),
+    };
+    *state.spot_open_orders_json.lock().await = Some(open_rows);
+    *state.closed_orders_json.lock().await = closed_rows;
+    *state.trades_history_json.lock().await = trade_rows;
+    let mut manager = claiming_manager(&harness, false, true, Some(60));
+    let mass_status = spot_mass_status(&harness, Some(60)).await;
+    manager.reconcile_execution_mass_status(&mass_status, harness.exec_engine());
+    assert_filled_qty(&harness.cache().borrow(), &client_order_id, reconciled_qty);
+
+    for frame in restored_order_final_frames(&instrument) {
+        state.ws_message_tx.send(frame).unwrap();
+    }
+    let routed = harness
+        .pump_until_routed(Duration::from_secs(5), RoutedKind::Report)
+        .await;
+    assert!(routed, "final frames not routed: {:?}", harness.routed());
+    harness.pump_for(Duration::from_millis(300)).await;
+
+    let cache = harness.cache().borrow();
+    assert_order_status(&cache, &client_order_id, OrderStatus::Filled);
+    assert_filled_qty(&cache, &client_order_id, dec!(1.0));
+    let mut trade_ids: Vec<String> = cache
+        .order(&client_order_id)
+        .unwrap()
+        .trade_ids()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    trade_ids.sort();
+
+    if matches!(offline, OfflineFill::Inferred) {
+        assert_eq!(trade_ids.len(), 3, "{trade_ids:?}");
+        assert!(
+            trade_ids.contains(&RESTORED_CACHED_TRADE_ID.to_string())
+                && trade_ids.contains(&RESTORED_TRADE_ID.to_string())
+                && !trade_ids.contains(&RESTORED_OFFLINE_TRADE_ID.to_string()),
+            "{trade_ids:?}"
+        );
+    } else {
+        assert_eq!(
+            trade_ids,
+            [
+                RESTORED_CACHED_TRADE_ID,
+                RESTORED_TRADE_ID,
+                RESTORED_OFFLINE_TRADE_ID,
+            ]
+        );
+    }
+    let routed: Vec<RoutedKind> = harness
+        .routed()
+        .iter()
+        .copied()
+        .filter(|kind| *kind != RoutedKind::Account)
+        .collect();
+    let expected_routes = match offline {
+        OfflineFill::Reported | OfflineFill::Inferred => {
+            vec![RoutedKind::Order, RoutedKind::Report]
+        }
+        OfflineFill::Completed => vec![RoutedKind::Report; 3],
+    };
+    assert_eq!(routed, expected_routes);
+}
+
+/// A restored order whose fill no trade read holds, such as one older than the lookback, takes that
+/// fill when Kraken cancels or expires it: the frame states a cumulative quantity beyond the fills
+/// the stream delivered, so the engine infers them as it closes the order.
+#[rstest]
+#[case::canceled("canceled", OrderStatus::Canceled)]
+#[case::expired("expired", OrderStatus::Expired)]
+#[tokio::test]
+async fn test_spot_restored_order_closed_by_kraken_takes_the_fill_its_frame_counts(
+    #[case] closed: &str,
+    #[case] expected: OrderStatus,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let client_order_id = ClientOrderId::from(RESTORED_CLIENT_ORDER_ID);
+    add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        CachedSpotOrder::Accepted,
+        client_order_id,
+    );
+    let cached_fill = restored_order_cached_fill(harness.cache(), &instrument, client_order_id);
+    harness
+        .cache()
+        .borrow_mut()
+        .update_order(&cached_fill)
+        .unwrap();
+    connect_restarted_spot_client(&harness, addr, false).await;
+    *state.spot_open_orders_json.lock().await = Some(restored_order_rows_json(
+        "1.00000000",
+        "0.70000000",
+        false,
+        now_secs(),
+    ));
+    let mut manager = claiming_manager(&harness, false, true, Some(60));
+    let mass_status = spot_mass_status(&harness, Some(60)).await;
+    manager.reconcile_execution_mass_status(&mass_status, harness.exec_engine());
+    assert_filled_qty(&harness.cache().borrow(), &client_order_id, dec!(0.4));
+
+    let frame = captured_restored_order_frame(4, |exec| {
+        exec["exec_type"] = json!(closed);
+        exec["order_status"] = json!(closed);
+        exec["cum_qty"] = json!(0.7);
+        exec["cum_cost"] = json!(18619.93);
+        exec["avg_price"] = json!(26599.9);
+    });
+    state.ws_message_tx.send(frame).unwrap();
+    let settled = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.is_closed())
+        })
+        .await;
+    harness.pump_for(Duration::from_millis(300)).await;
+
+    let cache = harness.cache().borrow();
+    let order = cache.order(&client_order_id).unwrap();
+    assert!(settled, "order not closed: {:?}", harness.routed());
+    assert_eq!(
+        (order.status(), order.filled_qty().as_decimal()),
+        (expected, dec!(0.7)),
+    );
+    let trade_ids = order.trade_ids();
+    assert_eq!(trade_ids.len(), 2, "{trade_ids:?}");
+    assert!(trade_ids.contains(&&TradeId::from(RESTORED_CACHED_TRADE_ID)));
+    assert!(!trade_ids.contains(&&TradeId::from(RESTORED_OFFLINE_TRADE_ID)));
+}
+
+/// How startup reconciliation skips a restored order that filled further while the node was down.
+#[derive(Clone, Copy, Debug)]
+enum SkippedReconciliation {
+    /// Startup reconciliation is off, so no mass status runs.
+    Disabled,
+    /// The mass status runs, and the order is in `filtered_client_order_ids`.
+    Filtered,
+}
+
+/// A restored order that filled further while the node was down, which startup reconciliation
+/// skips, closes at Kraken's cumulative quantity on its `filled` frame: the engine infers the fill
+/// the stream did not deliver, also when Kraken reduced the order to what filled.
+#[rstest]
+#[case::disabled(SkippedReconciliation::Disabled, dec!(1.0))]
+#[case::filtered(SkippedReconciliation::Filtered, dec!(1.0))]
+#[case::disabled_reduced(SkippedReconciliation::Disabled, dec!(0.8))]
+#[tokio::test]
+async fn test_spot_restored_order_skipped_by_reconciliation_closes_at_its_cumulative_quantity(
+    #[case] skipped: SkippedReconciliation,
+    #[case] cum_qty: Decimal,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let client_order_id = ClientOrderId::from(RESTORED_CLIENT_ORDER_ID);
+    add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        CachedSpotOrder::Accepted,
+        client_order_id,
+    );
+    let cached_fill = restored_order_cached_fill(harness.cache(), &instrument, client_order_id);
+    harness
+        .cache()
+        .borrow_mut()
+        .update_order(&cached_fill)
+        .unwrap();
+
+    // Kraken states the order it reduced in the open-orders snapshot asked for at connect
+    if cum_qty != dec!(1.0) {
+        *state.ws_executions_snapshot.lock().await =
+            Some(captured_restored_order_frame(3, |exec| {
+                exec["symbol"] = json!(instrument.id().symbol.as_str());
+                exec["side"] = json!("sell");
+                exec["order_qty"] = json!(cum_qty.to_string().parse::<f64>().unwrap());
+                exec["limit_price"] = json!(26599.9);
+                exec["order_status"] = json!("partially_filled");
+                exec["cum_qty"] = json!(0.7);
+            }));
+    }
+    connect_restarted_spot_client(&harness, addr, false).await;
+    wait_for_executions_subscriptions(&state, 1).await;
+
+    if matches!(skipped, SkippedReconciliation::Filtered) {
+        let now = now_secs();
+        let trades = [
+            (RESTORED_CACHED_TRADE_ID, "0.40000000", 2_400),
+            (RESTORED_OFFLINE_TRADE_ID, "0.30000000", 600),
+        ];
+        *state.spot_open_orders_json.lock().await = Some(restored_order_rows_json(
+            "1.00000000",
+            "0.70000000",
+            false,
+            now,
+        ));
+        *state.trades_history_json.lock().await = Some(restored_order_trades_json(&trades, now));
+        let mut manager = spot_manager(
+            &harness,
+            ExecutionManagerConfig {
+                filtered_client_order_ids: [client_order_id].into_iter().collect(),
+                ..startup_manager_config(true, Some(60))
+            },
+        );
+        let mass_status = spot_mass_status(&harness, Some(60)).await;
+        manager.reconcile_execution_mass_status(&mass_status, harness.exec_engine());
+        assert_filled_qty(&harness.cache().borrow(), &client_order_id, dec!(0.4));
+    }
+
+    for frame in [
+        restored_order_trade(&instrument, RESTORED_TRADE_ID, cum_qty - dec!(0.7), cum_qty),
+        restored_order_filled_frame(cum_qty),
+    ] {
+        state.ws_message_tx.send(frame).unwrap();
+    }
+    let closed = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.is_closed())
+        })
+        .await;
+    harness.pump_for(Duration::from_millis(300)).await;
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&client_order_id).unwrap();
+    assert!(
+        closed,
+        "order left {:?}: {:?}",
+        cached.status(),
+        cached.events()
+    );
+    assert_eq!(
+        (
+            cached.status(),
+            cached.quantity().as_decimal(),
+            cached.filled_qty().as_decimal(),
+        ),
+        (OrderStatus::Filled, cum_qty, cum_qty),
+    );
+    let trade_ids: Vec<String> = cached.trade_ids().iter().map(ToString::to_string).collect();
+    assert_eq!(trade_ids.len(), 3, "{trade_ids:?}");
+    assert!(
+        trade_ids.contains(&RESTORED_CACHED_TRADE_ID.to_string())
+            && trade_ids.contains(&RESTORED_TRADE_ID.to_string())
+            && !trade_ids.contains(&RESTORED_OFFLINE_TRADE_ID.to_string()),
+        "{trade_ids:?}"
+    );
+}
+
+/// What a restored order does after startup reconciliation applies a resize Kraken made while the
+/// node was down.
+#[derive(Clone, Copy, Debug)]
+enum AfterOfflineResize {
+    /// A WebSocket modify of its price alone.
+    WsReprice,
+    /// A REST modify of its price alone, then its `amended` frame, which states no `order_qty`.
+    RestReprice,
+    /// Two trades of 1.0, then its `filled` frame.
+    Fills,
+}
+
+/// What Kraken states for a restored order of 1.0 that it resized while the node was down, in its
+/// open-orders snapshot at subscription and in the client's startup read of the open orders, and
+/// what reaches the order's dispatch while that read is in flight.
+#[derive(Clone, Copy, Debug)]
+enum OfflineResizeRead {
+    /// The order at 2.0, with nothing in flight.
+    Resized,
+    /// The order at 1.5, stated before an amendment back to 1.0 whose `amended` frame reaches
+    /// dispatch while the read is in flight.
+    AmendedBack,
+}
+
+/// A restored order that Kraken resized while the node was down keeps the latest quantity Kraken
+/// states for it: the 2.0 startup reconciliation applies, or the 1.0 of an amendment whose frame
+/// reaches dispatch while the read stating 1.5 is in flight. A modify of its price alone leaves
+/// it, and its trades complete the order at 2.0 as order events.
+#[rstest]
+#[case::ws_reprice(AfterOfflineResize::WsReprice, OfflineResizeRead::Resized)]
+#[case::rest_reprice(AfterOfflineResize::RestReprice, OfflineResizeRead::Resized)]
+#[case::fills(AfterOfflineResize::Fills, OfflineResizeRead::Resized)]
+#[case::ws_reprice_after_amend_back(AfterOfflineResize::WsReprice, OfflineResizeRead::AmendedBack)]
+#[case::rest_reprice_after_amend_back(
+    AfterOfflineResize::RestReprice,
+    OfflineResizeRead::AmendedBack
+)]
+#[tokio::test]
+async fn test_spot_restored_order_resized_offline_keeps_its_reconciled_quantity(
+    #[case] after: AfterOfflineResize,
+    #[case] read: OfflineResizeRead,
+) {
+    const FIRST_TRADE_ID: &str = "TOFRS1-AAAAA-000001";
+    const SECOND_TRADE_ID: &str = "TOFRS2-AAAAA-000002";
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let order = add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        CachedSpotOrder::Accepted,
+        ClientOrderId::from(RESTORED_CLIENT_ORDER_ID),
+    );
+    let client_order_id = order.client_order_id();
+    let use_ws_trade = matches!(after, AfterOfflineResize::WsReprice);
+    let (venue_qty, read_qty, kept_qty) = match read {
+        OfflineResizeRead::Resized => (2.0, "2.00000000", dec!(2.0)),
+        OfflineResizeRead::AmendedBack => (1.5, "1.50000000", dec!(1.0)),
+    };
+    *state.ws_executions_snapshot.lock().await =
+        Some(restored_order_snapshot_entry(&instrument, venue_qty, None));
+    let tap = connect_tapped(connect_restarted_spot_client(&harness, addr, use_ws_trade)).await;
+    wait_for_executions_subscriptions(&state, 1).await;
+    *state.spot_open_orders_json.lock().await = Some(restored_order_rows_json(
+        read_qty,
+        "0.00000000",
+        false,
+        now_secs(),
+    ));
+
+    if matches!(read, OfflineResizeRead::AmendedBack) {
+        let amended_back = captured_restored_order_frame(2, |exec| {
+            exec["order_qty"] = json!(1.0);
+            exec["limit_price"] = json!(26599.9);
+        });
+        let dispatched = tap.once(|event| {
+            matches!(
+                event,
+                ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, _))
+                    if report.quantity.as_decimal() == dec!(1.0)
+            )
+        });
+        hold_response_for_message(&state, SPOT_OPEN_ORDERS_PATH, amended_back, dispatched).await;
+    }
+    let mut manager = claiming_manager(&harness, false, true, Some(60));
+    let mass_status = spot_mass_status(&harness, Some(60)).await;
+    manager.reconcile_execution_mass_status(&mass_status, harness.exec_engine());
+    harness.pump_for(Duration::from_millis(300)).await;
+    assert_eq!(
+        fill_state(&harness.cache().borrow(), &client_order_id),
+        FillState::new(OrderStatus::Accepted, kept_qty, dec!(0.0), &[]),
+    );
+    let routed_by_reconciliation = harness.routed().len();
+    let price = Price::from_decimal_dp(dec!(26700.0), instrument.price_precision()).unwrap();
+
+    match after {
+        AfterOfflineResize::WsReprice => harness.modify_via_risk(&order, Some(price), None),
+        AfterOfflineResize::RestReprice => {
+            harness.modify_via_risk(&order, Some(price), None);
+            wait_for_count(&state.modify_request_count, 1).await;
+            let frame = captured_restored_order_frame(2, |exec| {
+                exec["limit_price"] = json!(26700.0);
+                exec.as_object_mut().unwrap().remove("order_qty");
+            });
+            state.ws_message_tx.send(frame).unwrap();
+        }
+        AfterOfflineResize::Fills => {
+            for frame in [
+                restored_order_trade(&instrument, FIRST_TRADE_ID, dec!(1.0), dec!(1.0)),
+                restored_order_trade(&instrument, SECOND_TRADE_ID, dec!(1.0), dec!(2.0)),
+                restored_order_filled_frame(dec!(2.0)),
+            ] {
+                state.ws_message_tx.send(frame).unwrap();
+            }
+        }
+    }
+    let settled = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| match after {
+                    AfterOfflineResize::Fills => order.is_closed(),
+                    _ => order.status() != OrderStatus::PendingUpdate,
+                })
+        })
+        .await;
+    harness.pump_for(Duration::from_millis(300)).await;
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&client_order_id).unwrap();
+    assert!(
+        settled,
+        "order left {:?}: {:?}",
+        cached.status(),
+        cached.events()
+    );
+
+    match after {
+        AfterOfflineResize::WsReprice | AfterOfflineResize::RestReprice => assert_eq!(
+            (
+                cached.status(),
+                cached.quantity().as_decimal(),
+                cached.price()
+            ),
+            (OrderStatus::Accepted, kept_qty, Some(price)),
+        ),
+        AfterOfflineResize::Fills => {
+            assert_eq!(
+                (
+                    cached.status(),
+                    cached.quantity().as_decimal(),
+                    cached.filled_qty().as_decimal(),
+                ),
+                (OrderStatus::Filled, dec!(2.0), dec!(2.0)),
+            );
+            assert_eq!(
+                cached.trade_ids(),
+                [
+                    &TradeId::from(FIRST_TRADE_ID),
+                    &TradeId::from(SECOND_TRADE_ID)
+                ],
+            );
+            assert_tracked_used_events(&harness.routed()[routed_by_reconciliation..]);
+        }
+    }
+}
+
+/// What the client's startup read of the open orders states for a restored order of 1.0 that
+/// Kraken resized to 2.0 while the node was down, read while the order's first trade of 1.0 is in
+/// flight.
+#[derive(Clone, Copy, Debug)]
+enum ResizedOrderRead {
+    /// The order with none filled and no trades, read before the trade.
+    BeforeFirstTrade,
+    /// The order with 1.0 filled and the trade among the trades read, read after the trade.
+    AfterFirstTrade,
+}
+
+/// A restored order that Kraken resized from 1.0 to 2.0 while the node was down, and states at 2.0
+/// in any open-orders snapshot the client asks for, stays working at 2.0 after a first trade of 1.0
+/// whose frame reaches dispatch before the client's startup read of the open orders returns,
+/// whether the read states the order before or after that trade, and its second trade and `filled`
+/// frame complete it at 2.0 with each venue trade, also when startup reconciliation skips the order.
+#[rstest]
+#[case::read_before_trade(None, Some(ResizedOrderRead::BeforeFirstTrade))]
+#[case::read_after_trade(None, Some(ResizedOrderRead::AfterFirstTrade))]
+#[case::filtered_read_before_trade(
+    Some(SkippedReconciliation::Filtered),
+    Some(ResizedOrderRead::BeforeFirstTrade)
+)]
+#[case::filtered_read_after_trade(
+    Some(SkippedReconciliation::Filtered),
+    Some(ResizedOrderRead::AfterFirstTrade)
+)]
+#[case::disabled(Some(SkippedReconciliation::Disabled), None)]
+#[tokio::test]
+async fn test_spot_restored_order_resized_offline_completes_after_a_trade_during_the_startup_read(
+    #[case] skipped: Option<SkippedReconciliation>,
+    #[case] read: Option<ResizedOrderRead>,
+) {
+    const FIRST_TRADE_ID: &str = "TOFRS1-AAAAA-000001";
+    const SECOND_TRADE_ID: &str = "TOFRS2-AAAAA-000002";
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let client_order_id = ClientOrderId::from(RESTORED_CLIENT_ORDER_ID);
+    add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        CachedSpotOrder::Accepted,
+        client_order_id,
+    );
+    *state.ws_executions_snapshot.lock().await =
+        Some(restored_order_snapshot_entry(&instrument, 2.0, None));
+    let tap = connect_tapped(connect_restarted_spot_client(&harness, addr, false)).await;
+    wait_for_executions_subscriptions(&state, 1).await;
+    let first_trade = restored_order_trade(&instrument, FIRST_TRADE_ID, dec!(1.0), dec!(1.0));
+    let first_trade_sent = tap.once_filled();
+
+    match read {
+        Some(read) => {
+            let now = now_secs();
+            let (vol_exec, trade_rows) = match read {
+                ResizedOrderRead::BeforeFirstTrade => ("0.00000000", None),
+                ResizedOrderRead::AfterFirstTrade => (
+                    "1.00000000",
+                    Some(restored_order_trades_json(
+                        &[(FIRST_TRADE_ID, "1.00000000", 30)],
+                        now,
+                    )),
+                ),
+            };
+            *state.spot_open_orders_json.lock().await =
+                Some(restored_order_rows_json("2.00000000", vol_exec, false, now));
+            *state.trades_history_json.lock().await = trade_rows;
+            hold_response_for_message(&state, SPOT_OPEN_ORDERS_PATH, first_trade, first_trade_sent)
+                .await;
+            let filtered = matches!(skipped, Some(SkippedReconciliation::Filtered));
+            let mut manager = spot_manager(
+                &harness,
+                ExecutionManagerConfig {
+                    filtered_client_order_ids: filtered
+                        .then_some(client_order_id)
+                        .into_iter()
+                        .collect(),
+                    ..startup_manager_config(true, Some(60))
+                },
+            );
+            let mass_status = spot_mass_status(&harness, Some(60)).await;
+            manager.reconcile_execution_mass_status(&mass_status, harness.exec_engine());
+        }
+        None => {
+            state.ws_message_tx.send(first_trade).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), first_trade_sent)
+                .await
+                .expect("the first trade's fill was not sent")
+                .unwrap();
+        }
+    }
+    let traded = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.filled_qty().is_positive())
+        })
+        .await;
+    harness.pump_for(Duration::from_millis(300)).await;
+    let after_first_trade = fill_state(&harness.cache().borrow(), &client_order_id);
+    assert!(traded, "first trade not applied: {after_first_trade:?}");
+    assert_eq!(
+        after_first_trade,
+        FillState::new(
+            OrderStatus::PartiallyFilled,
+            dec!(2.0),
+            dec!(1.0),
+            &[FIRST_TRADE_ID],
+        ),
+    );
+
+    for frame in [
+        restored_order_trade(&instrument, SECOND_TRADE_ID, dec!(1.0), dec!(2.0)),
+        restored_order_filled_frame(dec!(2.0)),
+    ] {
+        state.ws_message_tx.send(frame).unwrap();
+    }
+    let closed = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.is_closed() && order.trade_ids().len() > 1)
+        })
+        .await;
+    harness.pump_for(Duration::from_millis(300)).await;
+
+    let completed = fill_state(&harness.cache().borrow(), &client_order_id);
+    assert!(closed, "second trade not applied: {completed:?}");
+    assert_eq!(
+        completed,
+        FillState::new(
+            OrderStatus::Filled,
+            dec!(2.0),
+            dec!(2.0),
+            &[FIRST_TRADE_ID, SECOND_TRADE_ID],
+        ),
+    );
+}
+
+/// A restored order that Kraken resized from 1.0 to 2.0 while the node was down, whose open-orders
+/// snapshot reaches dispatch only after the client's startup read, is at 2.0 before its first trade,
+/// whether startup reconciliation applied the resize or filtered the order out, and its trades then
+/// complete it at 2.0 with each venue trade, each applied once.
+#[rstest]
+#[case::reconciled(false)]
+#[case::filtered(true)]
+#[tokio::test]
+async fn test_spot_restored_order_resized_offline_takes_its_snapshot_after_the_startup_read(
+    #[case] filtered: bool,
+) {
+    const FIRST_TRADE_ID: &str = "TOFRS1-AAAAA-000001";
+    const SECOND_TRADE_ID: &str = "TOFRS2-AAAAA-000002";
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let client_order_id = ClientOrderId::from(RESTORED_CLIENT_ORDER_ID);
+    add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        CachedSpotOrder::Accepted,
+        client_order_id,
+    );
+    connect_restarted_spot_client(&harness, addr, false).await;
+    wait_for_executions_subscriptions(&state, 1).await;
+    *state.spot_open_orders_json.lock().await = Some(restored_order_rows_json(
+        "2.00000000",
+        "0.00000000",
+        false,
+        now_secs(),
+    ));
+    let mut manager = spot_manager(
+        &harness,
+        ExecutionManagerConfig {
+            filtered_client_order_ids: filtered.then_some(client_order_id).into_iter().collect(),
+            ..startup_manager_config(true, Some(60))
+        },
+    );
+    let mass_status = spot_mass_status(&harness, Some(60)).await;
+    manager.reconcile_execution_mass_status(&mass_status, harness.exec_engine());
+    harness.pump_for(Duration::from_millis(300)).await;
+    assert_eq!(
+        fill_state(&harness.cache().borrow(), &client_order_id),
+        FillState::new(
+            OrderStatus::Accepted,
+            if filtered { dec!(1.0) } else { dec!(2.0) },
+            dec!(0.0),
+            &[],
+        ),
+    );
+
+    for frame in [
+        restored_order_snapshot_entry(&instrument, 2.0, None),
+        restored_order_trade(&instrument, FIRST_TRADE_ID, dec!(1.0), dec!(1.0)),
+    ] {
+        state.ws_message_tx.send(frame).unwrap();
+    }
+    let traded = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.filled_qty().is_positive())
+        })
+        .await;
+    harness.pump_for(Duration::from_millis(300)).await;
+    let after_first_trade = fill_state(&harness.cache().borrow(), &client_order_id);
+    assert!(traded, "first trade not applied: {after_first_trade:?}");
+    assert_eq!(
+        after_first_trade,
+        FillState::new(
+            OrderStatus::PartiallyFilled,
+            dec!(2.0),
+            dec!(1.0),
+            &[FIRST_TRADE_ID],
+        ),
+    );
+
+    for frame in [
+        restored_order_trade(&instrument, SECOND_TRADE_ID, dec!(1.0), dec!(2.0)),
+        restored_order_filled_frame(dec!(2.0)),
+    ] {
+        state.ws_message_tx.send(frame).unwrap();
+    }
+    let closed = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.is_closed() && order.trade_ids().len() > 1)
+        })
+        .await;
+    harness.pump_for(Duration::from_millis(300)).await;
+
+    let cache = harness.cache().borrow();
+    let completed = fill_state(&cache, &client_order_id);
+    assert!(closed, "second trade not applied: {completed:?}");
+    assert_eq!(
+        completed,
+        FillState::new(
+            OrderStatus::Filled,
+            dec!(2.0),
+            dec!(2.0),
+            &[FIRST_TRADE_ID, SECOND_TRADE_ID],
+        ),
+    );
+    let mut expected_events = vec![
+        OrderEventType::Initialized,
+        OrderEventType::Submitted,
+        OrderEventType::Accepted,
+        OrderEventType::Updated,
+    ];
+
+    if !filtered {
+        expected_events.push(OrderEventType::Updated);
+    }
+    expected_events.extend([OrderEventType::Filled, OrderEventType::Filled]);
+    assert_eq!(
+        event_types(&cache.order(&client_order_id).unwrap()),
+        expected_events,
+    );
+}
+
+/// When the frame of a restored order's trade reaches dispatch, relative to the client's startup
+/// read of the open orders.
+#[derive(Clone, Copy, Debug)]
+enum RowCountedTrade {
+    /// While the read is in flight, which reads the order's row after the trade.
+    DuringReadAfterTrade,
+    /// While the read is in flight, which reads the order's row before the trade.
+    DuringReadBeforeTrade,
+    /// After the startup mass status returns, whose row counts the trade.
+    AfterMassStatus,
+}
+
+/// A restored order's fill that no trade read holds applies once under its venue trade ID,
+/// whenever its frame reaches dispatch: startup reconciliation applies it when the frame arrives
+/// during the client's startup read, the read's row counts it and the order is not filtered out,
+/// and the frame applies it otherwise, since startup reconciliation infers no fill from an open row.
+#[rstest]
+#[case::during_read_after_trade(RowCountedTrade::DuringReadAfterTrade, false)]
+#[case::during_read_before_trade(RowCountedTrade::DuringReadBeforeTrade, false)]
+#[case::filtered_during_read_after_trade(RowCountedTrade::DuringReadAfterTrade, true)]
+#[case::after_mass_status(RowCountedTrade::AfterMassStatus, false)]
+#[tokio::test]
+async fn test_spot_restored_order_fill_missing_from_trade_history_applies_once_under_its_trade_id(
+    #[case] timing: RowCountedTrade,
+    #[case] filtered: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let client_order_id = ClientOrderId::from(RESTORED_CLIENT_ORDER_ID);
+    add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        CachedSpotOrder::Accepted,
+        client_order_id,
+    );
+    let tap = connect_tapped(connect_restarted_spot_client(&harness, addr, false)).await;
+    let now = now_secs();
+    let mut frame: Value =
+        serde_json::from_str(&restored_order_trade_frame(&instrument, None)).unwrap();
+    let vol_exec = match timing {
+        RowCountedTrade::DuringReadAfterTrade | RowCountedTrade::AfterMassStatus => "0.40000000",
+        RowCountedTrade::DuringReadBeforeTrade => {
+            // A row without the trade was read before it
+            frame["data"][0]["timestamp"] =
+                json!(UnixNanos::from((now + 60) * 1_000_000_000).to_rfc3339());
+            "0.00000000"
+        }
+    };
+    let reconciled = if matches!(timing, RowCountedTrade::DuringReadAfterTrade) && !filtered {
+        FillState::new(
+            OrderStatus::PartiallyFilled,
+            dec!(1.0),
+            dec!(0.4),
+            &[RESTORED_TRADE_ID],
+        )
+    } else {
+        FillState::new(OrderStatus::Accepted, dec!(1.0), dec!(0.0), &[])
+    };
+    *state.spot_open_orders_json.lock().await =
+        Some(restored_order_rows_json("1.00000000", vol_exec, false, now));
+
+    if !matches!(timing, RowCountedTrade::AfterMassStatus) {
+        hold_response_for_message(
+            &state,
+            SPOT_OPEN_ORDERS_PATH,
+            frame.to_string(),
+            tap.once_filled(),
+        )
+        .await;
+    }
+    let mut manager = spot_manager(
+        &harness,
+        ExecutionManagerConfig {
+            filtered_client_order_ids: filtered.then_some(client_order_id).into_iter().collect(),
+            ..startup_manager_config(true, Some(60))
+        },
+    );
+    let mass_status = spot_mass_status(&harness, Some(60)).await;
+    manager.reconcile_execution_mass_status(&mass_status, harness.exec_engine());
+    assert_eq!(
+        fill_state(&harness.cache().borrow(), &client_order_id),
+        reconciled,
+    );
+
+    if matches!(timing, RowCountedTrade::AfterMassStatus) {
+        state.ws_message_tx.send(frame.to_string()).unwrap();
+    }
+    let trade_id = TradeId::from(RESTORED_TRADE_ID);
+    let traded = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.trade_ids().contains(&&trade_id))
+        })
+        .await;
+    harness.pump_for(Duration::from_millis(300)).await;
+
+    let filled = fill_state(&harness.cache().borrow(), &client_order_id);
+    assert!(traded, "venue trade not applied: {filled:?}");
+    assert_eq!(
+        filled,
+        FillState::new(
+            OrderStatus::PartiallyFilled,
+            dec!(1.0),
+            dec!(0.4),
+            &[RESTORED_TRADE_ID],
+        ),
+    );
+}
+
+/// The client restores only the open or in-flight orders it submitted itself on its account, with
+/// a base quantity: a frame for any other cached order still reaches the engine as reports.
+#[rstest]
+#[case::quote_quantity(CachedSpotOrder::QuoteQuantity)]
+#[case::other_client(CachedSpotOrder::OtherClient)]
+#[case::other_account(CachedSpotOrder::OtherAccount)]
+#[case::external(CachedSpotOrder::External)]
+#[case::reconciled(CachedSpotOrder::Reconciled)]
+#[case::closed(CachedSpotOrder::Closed)]
+#[tokio::test]
+async fn test_spot_unrestored_order_trade_frame_reaches_engine_as_reports(
+    #[case] kind: CachedSpotOrder,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        kind,
+        ClientOrderId::from(RESTORED_CLIENT_ORDER_ID),
+    );
+    connect_restarted_spot_client(&harness, addr, false).await;
+
+    state
+        .ws_message_tx
+        .send(restored_order_trade_frame(&instrument, None))
+        .unwrap();
+    let reported = harness
+        .pump_until_routed(Duration::from_secs(3), RoutedKind::Report)
+        .await;
+    harness.pump_for(Duration::from_millis(300)).await;
+
+    let routed: Vec<RoutedKind> = harness
+        .routed()
+        .iter()
+        .copied()
+        .filter(|kind| *kind != RoutedKind::Account)
+        .collect();
+    assert!(reported, "frame reached no report route: {routed:?}");
+    assert_eq!(routed, [RoutedKind::Report, RoutedKind::Report]);
+}
+
+/// The client's first executions subscription asks Kraken for its open-orders snapshot exactly
+/// when the client restored an order it tracks, and asks for no trade snapshot.
+#[rstest]
+#[case::accepted(Some(CachedSpotOrder::Accepted), true)]
+#[case::in_flight(Some(CachedSpotOrder::InFlight), true)]
+#[case::no_cached_order(None, false)]
+#[case::quote_quantity(Some(CachedSpotOrder::QuoteQuantity), false)]
+#[case::other_client(Some(CachedSpotOrder::OtherClient), false)]
+#[case::other_account(Some(CachedSpotOrder::OtherAccount), false)]
+#[case::external(Some(CachedSpotOrder::External), false)]
+#[case::reconciled(Some(CachedSpotOrder::Reconciled), false)]
+#[case::closed(Some(CachedSpotOrder::Closed), false)]
+#[tokio::test]
+async fn test_spot_connect_asks_for_the_open_orders_snapshot_exactly_when_it_restores_an_order(
+    #[case] cached: Option<CachedSpotOrder>,
+    #[case] snap_orders: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let harness = spot_harness(&instrument);
+
+    if let Some(kind) = cached {
+        add_cached_spot_order(
+            harness.cache(),
+            &instrument,
+            kind,
+            ClientOrderId::from(RESTORED_CLIENT_ORDER_ID),
+        );
+    }
+    connect_restarted_spot_client(&harness, addr, false).await;
+    wait_for_executions_subscriptions(&state, 1).await;
+
+    let subscriptions = state.ws_execution_subscriptions.lock().unwrap().clone();
+    assert_eq!(
+        subscriptions
+            .iter()
+            .map(|params| (params["snap_orders"].clone(), params["snap_trades"].clone()))
+            .collect::<Vec<_>>(),
+        vec![(json!(snap_orders), json!(false))],
+    );
+}
+
+/// The venue order ID of an open order the client did not restore.
+const UNRESTORED_VENUE_ORDER_ID: &str = "OEXTRN-CCCCC-CCCCCC";
+
+/// Kraken's open-orders snapshot of `UNRESTORED_VENUE_ORDER_ID`, a BUY limit of 0.5 at 25000.0 on
+/// `instrument` echoing `cl_ord_id` when given one, then of the restored order resized to 2.0.
+fn unrestored_and_restored_snapshot(instrument: &InstrumentAny, cl_ord_id: Option<&str>) -> String {
+    let unrestored = captured_restored_order_frame(3, |exec| {
+        exec["order_id"] = json!(UNRESTORED_VENUE_ORDER_ID);
+        exec["symbol"] = json!(instrument.id().symbol.as_str());
+        exec["side"] = json!("buy");
+        exec["order_qty"] = json!(0.5);
+        exec["limit_price"] = json!(25000.0);
+        exec.as_object_mut().unwrap().remove("amended");
+
+        if let Some(cl_ord_id) = cl_ord_id {
+            exec["cl_ord_id"] = json!(cl_ord_id);
+        }
+    });
+    let restored: Value =
+        serde_json::from_str(&restored_order_snapshot_entry(instrument, 2.0, None)).unwrap();
+    let mut snapshot: Value = serde_json::from_str(&unrestored).unwrap();
+    snapshot["data"]
+        .as_array_mut()
+        .unwrap()
+        .push(restored["data"][0].clone());
+    snapshot.to_string()
+}
+
+/// An open order the client did not restore, which Kraken lists in the open-orders snapshot that
+/// the client's first executions subscription asks for, stays with startup reconciliation: its
+/// entry reaches the engine as no report and creates no order, while the restored order's entry
+/// restates that order.
+#[rstest]
+#[tokio::test]
+async fn test_spot_connect_snapshot_leaves_an_unrestored_open_order_to_reconciliation() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let client_order_id = ClientOrderId::from(RESTORED_CLIENT_ORDER_ID);
+    add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        CachedSpotOrder::Accepted,
+        client_order_id,
+    );
+    *state.ws_executions_snapshot.lock().await =
+        Some(unrestored_and_restored_snapshot(&instrument, None));
+    let (handler, reports) = get_any_saving_handler::<OrderStatusReport>(None);
+    let topic = MessagingSwitchboard::reconciliation_raw_order_status_report_topic();
+    msgbus::subscribe_any(topic.into(), handler.clone(), None);
+
+    connect_restarted_spot_client(&harness, addr, false).await;
+    let restated = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.quantity().as_decimal() == dec!(2.0))
+        })
+        .await;
+    harness.pump_for(Duration::from_millis(300)).await;
+    msgbus::unsubscribe_any(topic.into(), &handler);
+
+    let cache = harness.cache().borrow();
+    assert_eq!(
+        reports
+            .get_messages()
+            .iter()
+            .map(|report| report.venue_order_id)
+            .collect::<Vec<_>>(),
+        [VenueOrderId::from(RESTORED_VENUE_ORDER_ID)],
+    );
+    assert!(
+        cache
+            .client_order_id(&VenueOrderId::from(UNRESTORED_VENUE_ORDER_ID))
+            .is_none()
+    );
+    assert_eq!(cache.orders(None, None, None, None, None).len(), 1);
+    let restored = fill_state(&cache, &client_order_id);
+    assert!(restated, "restored order not restated: {restored:?}");
+    assert_eq!(
+        restored,
+        FillState::new(OrderStatus::Accepted, dec!(2.0), dec!(0.0), &[]),
+    );
+}
+
+/// What the entry of an open order the client did not restore echoes in an open-orders snapshot.
+#[derive(Clone, Copy, Debug)]
+enum UnrestoredEntry {
+    /// No `cl_ord_id`, as for an order placed outside the node.
+    External,
+    /// The restored order's shortened `cl_ord_id`, as for a new order reusing it.
+    EchoingRestoredClOrdId,
+}
+
+/// An open order the client did not restore keeps nothing from its entry in the open-orders
+/// snapshot asked for at connect, whatever `cl_ord_id` the entry echoes, so its later frame without
+/// `symbol` is dropped and left to reconciliation as on a subscription without the snapshot. A
+/// reconnect's snapshot imports it as an external order.
+#[rstest]
+#[case::external(UnrestoredEntry::External, false)]
+#[case::echoing_restored_cl_ord_id(UnrestoredEntry::EchoingRestoredClOrdId, false)]
+#[case::external_after_reconnect(UnrestoredEntry::External, true)]
+#[tokio::test]
+async fn test_spot_unrestored_open_order_is_imported_only_from_a_reconnect_snapshot(
+    #[case] entry: UnrestoredEntry,
+    #[case] reconnect: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let client_order_id = ClientOrderId::from("O-20260515-120000-001-001-1");
+    let cl_ord_id = truncate_cl_ord_id(&client_order_id);
+    add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        CachedSpotOrder::Accepted,
+        client_order_id,
+    );
+    let echoed = matches!(entry, UnrestoredEntry::EchoingRestoredClOrdId).then_some(&*cl_ord_id);
+    *state.ws_executions_snapshot.lock().await =
+        Some(unrestored_and_restored_snapshot(&instrument, echoed));
+    let (handler, reports) = get_any_saving_handler::<OrderStatusReport>(None);
+    let topic = MessagingSwitchboard::reconciliation_raw_order_status_report_topic();
+    msgbus::subscribe_any(topic.into(), handler.clone(), None);
+    connect_restarted_spot_client(&harness, addr, false).await;
+    let restated = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.quantity().as_decimal() == dec!(2.0))
+        })
+        .await;
+    assert!(
+        restated,
+        "restored order not restated: {:?}",
+        harness.routed()
+    );
+    let unrestored_venue_order_id = VenueOrderId::from(UNRESTORED_VENUE_ORDER_ID);
+    let price = Price::from_decimal_dp(dec!(26700.0), instrument.price_precision()).unwrap();
+
+    let settled = if reconnect {
+        state.ws_message_tx.send(WS_DROP.to_string()).unwrap();
+        wait_for_executions_subscriptions(&state, 2).await;
+        harness
+            .pump_until(Duration::from_secs(5), |cache| {
+                cache.client_order_id(&unrestored_venue_order_id).is_some()
+            })
+            .await
+    } else {
+        // The restored order's reprice follows the unrestored order's sparse amend on the socket
+        let sparse_amend = captured_restored_order_frame(2, |exec| {
+            exec["order_id"] = json!(UNRESTORED_VENUE_ORDER_ID);
+            exec["order_qty"] = json!(0.6);
+            exec["limit_price"] = json!(25000.0);
+        });
+        let reprice = captured_restored_order_frame(2, |exec| {
+            exec["limit_price"] = json!(26700.0);
+            exec.as_object_mut().unwrap().remove("order_qty");
+        });
+
+        for frame in [sparse_amend, reprice] {
+            state.ws_message_tx.send(frame).unwrap();
+        }
+        harness
+            .pump_until(Duration::from_secs(5), |cache| {
+                cache
+                    .order(&client_order_id)
+                    .is_some_and(|order| order.price() == Some(price))
+            })
+            .await
+    };
+    harness.pump_for(Duration::from_millis(300)).await;
+    msgbus::unsubscribe_any(topic.into(), &handler);
+
+    let cache = harness.cache().borrow();
+    let reported: Vec<VenueOrderId> = reports
+        .get_messages()
+        .iter()
+        .map(|report| report.venue_order_id)
+        .collect();
+    assert!(
+        settled,
+        "reported {reported:?}, routed {:?}",
+        harness.routed()
+    );
+
+    if reconnect {
+        assert!(
+            reported.contains(&unrestored_venue_order_id),
+            "{reported:?}"
+        );
+        let unrestored = cache
+            .client_order_id(&unrestored_venue_order_id)
+            .and_then(|id| cache.order(id))
+            .unwrap();
+        assert_eq!(
+            (
+                unrestored.strategy_id(),
+                unrestored.status(),
+                unrestored.quantity().as_decimal(),
+            ),
+            (
+                StrategyId::from("EXTERNAL"),
+                OrderStatus::Accepted,
+                dec!(0.5)
+            ),
+        );
+    } else {
+        // The restored order's snapshot entry and its reprice, both during the startup read
+        assert_eq!(reported, [VenueOrderId::from(RESTORED_VENUE_ORDER_ID); 2]);
+        assert!(cache.client_order_id(&unrestored_venue_order_id).is_none());
+        assert_eq!(cache.orders(None, None, None, None, None).len(), 1);
+    }
+}
+
+/// Kraken's documented `pending_new` frame, echoing `cl_ord_id`, then its `new` frame, for the
+/// placement of `RESTORED_VENUE_ORDER_ID` on `instrument`.
+fn restored_order_placement_frames(instrument: &InstrumentAny, cl_ord_id: &str) -> [String; 2] {
+    let mut pending: Value = serde_json::from_str(&load_test_data(
+        "ws_executions_pending_new_doc_example.json",
+    ))
+    .unwrap();
+    let exec = &mut pending["data"][0];
+    exec["order_id"] = json!(RESTORED_VENUE_ORDER_ID);
+    exec["symbol"] = json!(instrument.id().symbol.as_str());
+    exec["order_qty"] = json!(1.0);
+    exec["limit_price"] = json!(26599.9);
+    exec["cl_ord_id"] = json!(cl_ord_id);
+    let new = json!({
+        "channel": "executions",
+        "type": "update",
+        "data": [{
+            "timestamp": "2023-09-22T10:33:05.709982Z",
+            "order_status": "new",
+            "exec_type": "new",
+            "order_userref": 3,
+            "order_id": RESTORED_VENUE_ORDER_ID,
+        }],
+        "sequence": 9,
+    });
+    [pending.to_string(), new.to_string()]
+}
+
+/// Caches `O-20260515-120000-001-001-1`, a Nautilus ID longer than Kraken's free-text limit, in
+/// the state `kind` names, connects, and streams the placement frames echoing its shortened
+/// `cl_ord_id`. Returns once the order leaves `SUBMITTED`, or the wait expires.
+async fn accept_in_flight_order(kind: CachedSpotOrder) -> (ExecutionHarness, ClientOrderId) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let client_order_id = ClientOrderId::from("O-20260515-120000-001-001-1");
+    let cl_ord_id = truncate_cl_ord_id(&client_order_id);
+    assert_ne!(cl_ord_id, client_order_id.as_str());
+    add_cached_spot_order(harness.cache(), &instrument, kind, client_order_id);
+    connect_restarted_spot_client(&harness, addr, false).await;
+
+    for frame in restored_order_placement_frames(&instrument, &cl_ord_id) {
+        state.ws_message_tx.send(frame).unwrap();
+    }
+    harness
+        .pump_until(Duration::from_secs(3), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.status() != OrderStatus::Submitted)
+        })
+        .await;
+    harness.pump_for(Duration::from_millis(300)).await;
+    (harness, client_order_id)
+}
+
+/// The venue order ID the cached order's acceptance carries, and whether reconciliation applied it.
+fn acceptance(order: &OrderAny) -> Option<(VenueOrderId, bool)> {
+    order.events().iter().find_map(|event| match event {
+        OrderEventAny::Accepted(accepted) => {
+            Some((accepted.venue_order_id, accepted.reconciliation))
+        }
+        _ => None,
+    })
+}
+
+/// An order submitted before a restart and not yet accepted is accepted through the order event
+/// path when the stream echoes its shortened `cl_ord_id`.
+#[rstest]
+#[tokio::test]
+async fn test_spot_restored_in_flight_order_accepts_from_echoed_cl_ord_id() {
+    let (harness, client_order_id) = accept_in_flight_order(CachedSpotOrder::InFlight).await;
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&client_order_id).unwrap();
+    assert_order_status(&cache, &client_order_id, OrderStatus::Accepted);
+    assert_eq!(
+        acceptance(&cached),
+        Some((VenueOrderId::from(RESTORED_VENUE_ORDER_ID), false)),
+    );
+    assert_tracked_used_events(harness.routed());
+}
+
+/// A quote-quantity order submitted before a restart stays on the report path, and its reports
+/// name its full client order ID, so reconciliation applies them to the cached order.
+#[rstest]
+#[tokio::test]
+async fn test_spot_in_flight_quote_quantity_order_reports_name_its_full_client_order_id() {
+    let (harness, client_order_id) =
+        accept_in_flight_order(CachedSpotOrder::QuoteQuantityInFlight).await;
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&client_order_id).unwrap();
+    assert_order_status(&cache, &client_order_id, OrderStatus::Accepted);
+    assert_eq!(
+        acceptance(&cached),
+        Some((VenueOrderId::from(RESTORED_VENUE_ORDER_ID), true)),
+    );
+    assert_eq!(cache.orders(None, None, None, None, None).len(), 1);
+    assert!(!harness.routed().contains(&RoutedKind::Order));
+}
+
+/// An order submitted before a restart and not yet accepted, whose fill the stream reports during
+/// the client's startup read, is accepted before the fill applies.
+#[rstest]
+#[tokio::test]
+async fn test_spot_restored_in_flight_order_fill_during_startup_read_accepts_it_first() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let client_order_id = ClientOrderId::from("O-20260515-120000-001-001-1");
+    let cl_ord_id = truncate_cl_ord_id(&client_order_id);
+    add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        CachedSpotOrder::InFlight,
+        client_order_id,
+    );
+    connect_restarted_spot_client(&harness, addr, false).await;
+    let frame = restored_order_trade_frame(&instrument, Some(&cl_ord_id));
+
+    fill_restored_order(&mut harness, &state, frame, client_order_id).await;
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&client_order_id).unwrap();
+    assert_eq!(
+        event_types(&cached),
+        [
+            OrderEventType::Initialized,
+            OrderEventType::Submitted,
+            OrderEventType::Accepted,
+            OrderEventType::Filled,
+        ],
+    );
+    assert_eq!(
+        acceptance(&cached),
+        Some((VenueOrderId::from(RESTORED_VENUE_ORDER_ID), false)),
+    );
+    assert_eq!(
+        applied_fills(&cached),
+        [(TradeId::from(RESTORED_TRADE_ID), true)],
+    );
+}
+
+/// A restored order that Kraken grows from 1.0 to 2.0 while the client connects, and then fills for
+/// 1.0, takes the resize before the fill and leaves 1.0 working. During the startup read both reach
+/// the engine as reports, which a node connecting the client applies in stream order ahead of the
+/// order events it holds back.
+#[rstest]
+#[tokio::test]
+async fn test_spot_restored_order_resized_while_connecting_takes_the_resize_before_its_fill() {
+    const TRADE_ID: &str = "TRSZCN-AAAAA-000001";
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let client_order_id = ClientOrderId::from(RESTORED_CLIENT_ORDER_ID);
+    add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        CachedSpotOrder::Accepted,
+        client_order_id,
+    );
+    connect_restarted_spot_client(&harness, addr, false).await;
+    let resize = captured_restored_order_frame(2, |exec| {
+        assert_eq!(exec["exec_type"], json!("amended"));
+        exec["order_qty"] = json!(2.0);
+        exec["limit_price"] = json!(26599.9);
+        exec["cum_qty"] = json!(0.0);
+    });
+
+    for frame in [
+        resize,
+        restored_order_trade(&instrument, TRADE_ID, dec!(1.0), dec!(1.0)),
+    ] {
+        state.ws_message_tx.send(frame).unwrap();
+    }
+    let traded = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.filled_qty().is_positive())
+        })
+        .await;
+    harness.pump_for(Duration::from_millis(300)).await;
+
+    let filled = fill_state(&harness.cache().borrow(), &client_order_id);
+    assert!(traded, "trade not applied: {filled:?}");
+    assert_eq!(
+        filled,
+        FillState::new(
+            OrderStatus::PartiallyFilled,
+            dec!(2.0),
+            dec!(1.0),
+            &[TRADE_ID],
+        ),
+    );
+    assert!(
+        !harness.routed().contains(&RoutedKind::Order),
+        "routed {:?}",
+        harness.routed(),
+    );
+}
+
+/// A WebSocket amend acknowledgement for an order the client submitted before a restart updates
+/// the order.
+#[rstest]
+#[tokio::test]
+async fn test_spot_restored_order_ws_amend_ack_updates_order() {
+    let (addr, _state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let order = add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        CachedSpotOrder::Accepted,
+        ClientOrderId::from(RESTORED_CLIENT_ORDER_ID),
+    );
+    let client_order_id = order.client_order_id();
+    connect_restarted_spot_client(&harness, addr, true).await;
+    let quantity = Quantity::from_decimal_dp(dec!(0.8), instrument.size_precision()).unwrap();
+    let price = Price::from_decimal_dp(dec!(26700.0), instrument.price_precision()).unwrap();
+
+    harness.modify_via_risk(&order, Some(price), Some(quantity));
+    let updated = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.status() != OrderStatus::PendingUpdate)
+        })
+        .await;
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&client_order_id).unwrap();
+    assert!(updated, "amend left the order {:?}", cached.status());
+    assert_order_status(&cache, &client_order_id, OrderStatus::Accepted);
+    assert_eq!(cached.quantity(), quantity);
+    assert_eq!(cached.price(), Some(price));
+}
+
+/// Kraken's captured executions frame at `index` in `ws_executions_order_snapshot.json`, naming
+/// `RESTORED_VENUE_ORDER_ID` and edited by `edit`.
+fn captured_restored_order_frame(index: usize, edit: impl FnOnce(&mut Value)) -> String {
+    let mut messages: Vec<Value> =
+        serde_json::from_str(&load_test_data("ws_executions_order_snapshot.json")).unwrap();
+    let mut message = messages.swap_remove(index);
+    let exec = &mut message["data"][0];
+    exec["order_id"] = json!(RESTORED_VENUE_ORDER_ID);
+    edit(exec);
+    message.to_string()
+}
+
+/// A restored order closes on Kraken's captured `canceled` frame, which states no `symbol` or
+/// `cl_ord_id`.
+#[rstest]
+#[tokio::test]
+async fn test_spot_restored_order_takes_a_canceled_frame_without_symbol() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let order = add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        CachedSpotOrder::Accepted,
+        ClientOrderId::from(RESTORED_CLIENT_ORDER_ID),
+    );
+    connect_restarted_spot_client(&harness, addr, false).await;
+    let frame = captured_restored_order_frame(4, |exec| {
+        assert!(exec.get("symbol").is_none() && exec.get("cl_ord_id").is_none());
+    });
+
+    state.ws_message_tx.send(frame).unwrap();
+    let closed = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&order.client_order_id())
+                .is_some_and(|order| order.status() == OrderStatus::Canceled)
+        })
+        .await;
+
+    assert!(
+        closed,
+        "the cancel reached no order: {:?}",
+        harness.routed()
+    );
+}
+
+/// A restored order amended over REST takes Kraken's captured `amended` frame, which states no
+/// `symbol` or `cl_ord_id`. A resize takes the `order_qty` the frame states, and a reprice whose
+/// frame states no `order_qty` keeps the order's quantity.
+#[rstest]
+#[case::resize_states_order_qty(Some(dec!(0.8)), dec!(0.8))]
+#[case::reprice_states_no_order_qty(None, dec!(1.0))]
+#[tokio::test]
+async fn test_spot_restored_order_takes_its_amended_frame_without_symbol(
+    #[case] new_quantity: Option<Decimal>,
+    #[case] expected_quantity: Decimal,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let order = add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        CachedSpotOrder::Accepted,
+        ClientOrderId::from(RESTORED_CLIENT_ORDER_ID),
+    );
+    let client_order_id = order.client_order_id();
+    connect_restarted_spot_client(&harness, addr, false).await;
+    let price = Price::from_decimal_dp(dec!(26700.0), instrument.price_precision()).unwrap();
+
+    let quantity = new_quantity
+        .map(|qty| Quantity::from_decimal_dp(qty, instrument.size_precision()).unwrap());
+
+    harness.modify_via_risk(&order, Some(price), quantity);
+    wait_for_count(&state.modify_request_count, 1).await;
+    let frame = captured_restored_order_frame(2, |exec| {
+        assert!(exec.get("symbol").is_none() && exec.get("cl_ord_id").is_none());
+        exec["limit_price"] = json!(26700.0);
+
+        match new_quantity {
+            Some(qty) => exec["order_qty"] = json!(qty.to_string().parse::<f64>().unwrap()),
+            None => {
+                exec.as_object_mut().unwrap().remove("order_qty");
+            }
+        }
+    });
+    state.ws_message_tx.send(frame).unwrap();
+    let updated = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.status() != OrderStatus::PendingUpdate)
+        })
+        .await;
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&client_order_id).unwrap();
+    assert!(updated, "amend left the order {:?}", cached.status());
+    assert_order_status(&cache, &client_order_id, OrderStatus::Accepted);
+    assert_eq!(cached.quantity().as_decimal(), expected_quantity);
+    assert_eq!(cached.price(), Some(price));
+}
+
+/// Caches `RESTORED_CLIENT_ORDER_ID`, a SELL stop-limit of 1.0 at 26500.0 triggering at 26550.0
+/// on `instrument` that Kraken holds as `RESTORED_VENUE_ORDER_ID`, accepted and, when `triggered`,
+/// triggered.
+fn add_cached_stop_limit(
+    cache: &Rc<RefCell<Cache>>,
+    instrument: &InstrumentAny,
+    triggered: bool,
+) -> ClientOrderId {
+    let client_order_id = ClientOrderId::from(RESTORED_CLIENT_ORDER_ID);
+    let venue_order_id = VenueOrderId::from(RESTORED_VENUE_ORDER_ID);
+    let order = OrderTestBuilder::new(OrderType::StopLimit)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(instrument.id())
+        .client_order_id(client_order_id)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from_decimal_dp(dec!(1.0), instrument.size_precision()).unwrap())
+        .price(Price::from_decimal_dp(dec!(26500.0), instrument.price_precision()).unwrap())
+        .trigger_price(Price::from_decimal_dp(dec!(26550.0), instrument.price_precision()).unwrap())
+        .build();
+    let mut events = vec![
+        TestOrderEventStubs::submitted(&order, test_account_id()),
+        TestOrderEventStubs::accepted(&order, test_account_id(), venue_order_id),
+    ];
+
+    if triggered {
+        events.push(OrderEventAny::Triggered(OrderTriggered::new(
+            test_trader_id(),
+            test_strategy_id(),
+            instrument.id(),
+            client_order_id,
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            false,
+            Some(venue_order_id),
+            Some(test_account_id()),
+        )));
+    }
+
+    let mut cache = cache.borrow_mut();
+    cache
+        .add_order(order, None, Some(*KRAKEN_CLIENT_ID), false)
+        .unwrap();
+
+    for event in &events {
+        cache.update_order(event).unwrap();
+    }
+    client_order_id
+}
+
+/// A reconnect's open-orders snapshot entry for `RESTORED_VENUE_ORDER_ID`, stating `order_status`,
+/// `order_qty` and `limit_price`.
+fn stop_limit_snapshot_entry(order_status: &str, order_qty: f64, limit_price: f64) -> String {
+    json!({"channel": "executions", "type": "snapshot", "data": [{
+        "order_id": RESTORED_VENUE_ORDER_ID,
+        "exec_type": "new",
+        "order_status": order_status,
+        "order_qty": order_qty,
+        "limit_price": limit_price,
+        "timestamp": "2026-01-01T00:00:05.000000Z",
+    }]})
+    .to_string()
+}
+
+fn event_types(order: &OrderAny) -> Vec<OrderEventType> {
+    order
+        .events()
+        .iter()
+        .map(|event| event.event_type())
+        .collect()
+}
+
+/// A restored stop-limit order takes one `OrderTriggered` when a reconnect's open-orders snapshot
+/// restates it triggered, whether the cache holds it triggered or only accepted.
+#[rstest]
+#[case::cached_triggered(true)]
+#[case::cached_accepted(false)]
+#[tokio::test]
+async fn test_spot_restored_stop_limit_takes_its_trigger_once(#[case] cached_triggered: bool) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let client_order_id = add_cached_stop_limit(harness.cache(), &instrument, cached_triggered);
+    connect_restarted_spot_client(&harness, addr, false).await;
+
+    reconnect_with_snapshot(&state, stop_limit_snapshot_entry("triggered", 1.0, 26500.0)).await;
+    harness.pump_for(Duration::from_millis(500)).await;
+
+    let cache = harness.cache().borrow();
+    assert_order_status(&cache, &client_order_id, OrderStatus::Triggered);
+    assert_eq!(
+        event_types(&cache.order(&client_order_id).unwrap()),
+        [
+            OrderEventType::Initialized,
+            OrderEventType::Submitted,
+            OrderEventType::Accepted,
+            OrderEventType::Triggered,
+        ],
+    );
+    assert!(
+        !harness.routed().contains(&RoutedKind::Order),
+        "routed {:?}",
+        harness.routed(),
+    );
+}
+
+/// A restored stop-limit the cache holds as triggered stays triggered when a reconnect's
+/// open-orders snapshot restates its resting limit as `new`, resized while the stream was down: the
+/// restatement reports the order triggered at its new quantity.
+#[rstest]
+#[tokio::test]
+async fn test_spot_restored_triggered_stop_limit_takes_a_restatement_of_its_resting_limit() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let client_order_id = add_cached_stop_limit(harness.cache(), &instrument, true);
+    connect_restarted_spot_client(&harness, addr, false).await;
+    let (handler, reports) = get_any_saving_handler::<OrderStatusReport>(None);
+    let topic = MessagingSwitchboard::reconciliation_raw_order_status_report_topic();
+    msgbus::subscribe_any(topic.into(), handler.clone(), None);
+
+    reconnect_with_snapshot(&state, stop_limit_snapshot_entry("new", 2.0, 26500.0)).await;
+    let resized = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.quantity().as_decimal() == dec!(2.0))
+        })
+        .await;
+    harness.pump_for(Duration::from_millis(300)).await;
+    msgbus::unsubscribe_any(topic.into(), &handler);
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&client_order_id).unwrap();
+    assert!(resized, "restatement not applied: {:?}", cached.events());
+    assert_order_status(&cache, &client_order_id, OrderStatus::Triggered);
+    assert_eq!(
+        event_types(&cached),
+        [
+            OrderEventType::Initialized,
+            OrderEventType::Submitted,
+            OrderEventType::Accepted,
+            OrderEventType::Triggered,
+            OrderEventType::Updated,
+        ],
+    );
+    assert_eq!(
+        reports
+            .get_messages()
+            .iter()
+            .map(|report| (
+                report.venue_order_id,
+                report.order_status,
+                report.quantity.as_decimal()
+            ))
+            .collect::<Vec<_>>(),
+        [(
+            VenueOrderId::from(RESTORED_VENUE_ORDER_ID),
+            OrderStatus::Triggered,
+            dec!(2.0),
+        )],
+    );
+}
+
+/// A restored trailing stop-limit keeps its limit and trigger when a reconnect's open-orders snapshot
+/// restates it with a `limit_price`, which a trailing order's frame can state as an offset, and takes
+/// the restated quantity.
+#[rstest]
+#[tokio::test]
+async fn test_spot_restored_trailing_stop_limit_restatement_keeps_its_prices() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let client_order_id = ClientOrderId::from(RESTORED_CLIENT_ORDER_ID);
+    let price = Price::from_decimal_dp(dec!(26500.0), instrument.price_precision()).unwrap();
+    let trigger_price =
+        Price::from_decimal_dp(dec!(26550.0), instrument.price_precision()).unwrap();
+    let order = OrderTestBuilder::new(OrderType::TrailingStopLimit)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(instrument.id())
+        .client_order_id(client_order_id)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from_decimal_dp(dec!(1.0), instrument.size_precision()).unwrap())
+        .price(price)
+        .trigger_price(trigger_price)
+        .trigger_type(TriggerType::LastPrice)
+        .limit_offset(dec!(50))
+        .trailing_offset(dec!(50))
+        .trailing_offset_type(TrailingOffsetType::Price)
+        .build();
+    {
+        let mut cache = harness.cache().borrow_mut();
+        cache
+            .add_order(order.clone(), None, Some(*KRAKEN_CLIENT_ID), false)
+            .unwrap();
+        cache
+            .update_order(&TestOrderEventStubs::submitted(&order, test_account_id()))
+            .unwrap();
+        cache
+            .update_order(&TestOrderEventStubs::accepted(
+                &order,
+                test_account_id(),
+                VenueOrderId::from(RESTORED_VENUE_ORDER_ID),
+            ))
+            .unwrap();
+    }
+    connect_restarted_spot_client(&harness, addr, false).await;
+
+    reconnect_with_snapshot(&state, stop_limit_snapshot_entry("new", 2.0, 50.0)).await;
+    let resized = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.quantity().as_decimal() == dec!(2.0))
+        })
+        .await;
+    harness.pump_for(Duration::from_millis(300)).await;
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&client_order_id).unwrap();
+    assert!(resized, "restatement not applied: {:?}", cached.events());
+    assert_eq!(
+        (
+            cached.status(),
+            cached.quantity().as_decimal(),
+            cached.price(),
+            cached.trigger_price(),
+        ),
+        (
+            OrderStatus::Accepted,
+            dec!(2.0),
+            Some(price),
+            Some(trigger_price),
+        ),
+    );
+}
+
+/// A reconnect's restatement of a restored order states the fills the stream counted, so the engine
+/// infers no fill from an entry whose `cum_qty` counts a trade the stream missed. That trade stays
+/// with reconciliation under its venue trade ID.
+#[rstest]
+#[tokio::test]
+async fn test_spot_restored_order_restatement_infers_no_fill_the_stream_missed() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let client_order_id = ClientOrderId::from(RESTORED_CLIENT_ORDER_ID);
+    add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        CachedSpotOrder::Accepted,
+        client_order_id,
+    );
+    let cached_fill = restored_order_cached_fill(harness.cache(), &instrument, client_order_id);
+    harness
+        .cache()
+        .borrow_mut()
+        .update_order(&cached_fill)
+        .unwrap();
+    connect_restarted_spot_client(&harness, addr, false).await;
+    let snapshot = captured_restored_order_frame(3, |exec| {
+        exec["symbol"] = json!(instrument.id().symbol.as_str());
+        exec["side"] = json!("sell");
+        exec["order_qty"] = json!(2.0);
+        exec["limit_price"] = json!(26599.9);
+        exec["order_status"] = json!("partially_filled");
+        exec["cum_qty"] = json!(0.7);
+    });
+
+    reconnect_with_snapshot(&state, snapshot).await;
+    let resized = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.quantity().as_decimal() == dec!(2.0))
+        })
+        .await;
+    harness.pump_for(Duration::from_millis(300)).await;
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&client_order_id).unwrap();
+    assert!(resized, "restatement not applied: {:?}", cached.events());
+    assert_eq!(
+        (
+            cached.status(),
+            cached.quantity().as_decimal(),
+            cached.filled_qty().as_decimal(),
+        ),
+        (OrderStatus::PartiallyFilled, dec!(2.0), dec!(0.4)),
+    );
+    assert_eq!(
+        cached.trade_ids(),
+        [&TradeId::from(RESTORED_CACHED_TRADE_ID)]
+    );
+}
+
+/// A reconnect's restatement of an order submitted in the session, after the client's startup read
+/// and before the stream counts any fill of it, updates the order's terms alone, so the engine takes
+/// the restated terms and infers no fill from an entry whose `cum_qty` counts a trade the stream
+/// missed. That trade stays with reconciliation under its venue trade ID.
+#[rstest]
+fn test_spot_tracked_order_restatement_infers_no_fill_the_stream_missed() {
+    let instrument = usdc_eur_pair();
+    let harness = usdc_eur_harness();
+    let client_order_id = ClientOrderId::from("O-TRACKED-LIMIT");
+    let quantity = Quantity::from("5.00000000");
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(instrument.id())
+        .client_order_id(client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(quantity)
+        .price(Price::from("0.4571"))
+        .build();
+    let submitted = TestOrderEventStubs::submitted(&order, test_account_id());
+    {
+        let mut cache = harness.cache().borrow_mut();
+        cache
+            .add_order(order, None, Some(*KRAKEN_CLIENT_ID), false)
+            .unwrap();
+        cache.update_order(&submitted).unwrap();
+    }
+    let state = WsDispatchState::new();
+    state.register_identity(
+        client_order_id,
+        OrderIdentity {
+            strategy_id: test_strategy_id(),
+            instrument_id: instrument.id(),
+            order_side: OrderSide::Buy,
+            order_type: OrderType::Limit,
+            quantity,
+        },
+    );
+    let captured = captured_snapshot_frames();
+    let frames = [
+        patched_spot_frame(&captured[0], json!({"cl_ord_id": "O-TRACKED-LIMIT"})),
+        captured[1].clone(),
+        patched_spot_frame(
+            &captured[3],
+            json!({"order_status": "partially_filled", "cum_qty": 2.0, "cum_cost": 0.9142}),
+        ),
+    ];
+
+    let events = dispatch_spot_frames(&frames, &state, &instrument);
+    let restatement = match events[2].as_slice() {
+        [ExecutionEvent::Order(OrderEventAny::Updated(updated))] => {
+            Some((updated.quantity, updated.price, updated.trigger_price))
+        }
+        _ => None,
+    };
+    replay_spot_events(&harness, events);
+
+    let order = only_order(&harness);
+    assert_eq!(
+        (order.status(), order.quantity(), order.filled_qty()),
+        (
+            OrderStatus::Accepted,
+            Quantity::from("6.00000000"),
+            Quantity::from("0.00000000"),
+        ),
+    );
+    assert_eq!(
+        event_types(&order),
+        [
+            OrderEventType::Initialized,
+            OrderEventType::Submitted,
+            OrderEventType::Accepted,
+            OrderEventType::Updated,
+        ],
+    );
+    assert!(order.trade_ids().is_empty(), "{:?}", order.trade_ids());
+    assert_eq!(
+        restatement,
+        Some((
+            Quantity::from("6.00000000"),
+            Some(Price::from("0.4571")),
+            None
+        )),
+    );
+}
+
+/// Kraken's captured open-orders snapshot entry, restating `RESTORED_VENUE_ORDER_ID` on `instrument`
+/// as a SELL limit of `order_qty` at 26599.9 and echoing `cl_ord_id` when given one.
+fn restored_order_snapshot_entry(
+    instrument: &InstrumentAny,
+    order_qty: f64,
+    cl_ord_id: Option<&str>,
+) -> String {
+    captured_restored_order_frame(3, |exec| {
+        assert_eq!(exec["exec_type"], json!("new"));
+        exec["symbol"] = json!(instrument.id().symbol.as_str());
+        exec["side"] = json!("sell");
+        exec["order_qty"] = json!(order_qty);
+        exec["limit_price"] = json!(26599.9);
+
+        if let Some(cl_ord_id) = cl_ord_id {
+            exec["cl_ord_id"] = json!(cl_ord_id);
+        }
+    })
+}
+
+/// How an order that a reconnect's open-orders snapshot restates closes after its first trade.
+#[derive(Clone, Copy, Debug)]
+enum RestatedOrderClose {
+    /// Its second trade and its `filled` frame complete it.
+    Filled,
+    /// Kraken resolves the cancel the order had pending across the reconnect with its `canceled`
+    /// frame.
+    CancelResolved,
+    /// Kraken rejects the cancel the order had pending across the reconnect, answering it after the
+    /// first trade.
+    CancelRejected,
+}
+
+/// A working order takes the terms the reconnect's open-orders snapshot restates before its next
+/// fill, whether the client restored the order or submitted it in this session: its first trade, of
+/// half the restated quantity, leaves it working at the restated quantity and price, and its second
+/// trade completes it there. A cancel pending across the reconnect stays pending through the
+/// restatement, whether it states a larger quantity, a new price alone or unchanged terms, which
+/// update nothing, and through the trade, until Kraken resolves the cancel or rejects it, which
+/// leaves the order working at the restated quantity.
+#[rstest]
+#[case::filled(true, dec!(2.0), dec!(26599.9), RestatedOrderClose::Filled)]
+#[case::cancel_resolved(true, dec!(2.0), dec!(26599.9), RestatedOrderClose::CancelResolved)]
+#[case::cancel_rejected(true, dec!(2.0), dec!(26599.9), RestatedOrderClose::CancelRejected)]
+#[case::submitted_cancel_resolved(
+    false,
+    dec!(2.0),
+    dec!(26599.9),
+    RestatedOrderClose::CancelResolved
+)]
+#[case::repriced_cancel_resolved(
+    true,
+    dec!(1.0),
+    dec!(26700.0),
+    RestatedOrderClose::CancelResolved
+)]
+#[case::unchanged_cancel_resolved(
+    true,
+    dec!(1.0),
+    dec!(26599.9),
+    RestatedOrderClose::CancelResolved
+)]
+#[case::submitted_unchanged_cancel_resolved(
+    false,
+    dec!(1.0),
+    dec!(26599.9),
+    RestatedOrderClose::CancelResolved
+)]
+#[tokio::test]
+async fn test_spot_order_takes_its_reconnect_restatement_before_its_fills(
+    #[case] restored: bool,
+    #[case] restated_qty: Decimal,
+    #[case] restated_price: Decimal,
+    #[case] close: RestatedOrderClose,
+) {
+    const FIRST_TRADE_ID: &str = "TRSZ01-AAAAA-000001";
+    const SECOND_TRADE_ID: &str = "TRSZ02-AAAAA-000002";
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let client_order_id = ClientOrderId::from(if restored {
+        RESTORED_CLIENT_ORDER_ID
+    } else {
+        "O-SESSION"
+    });
+    let order = if restored {
+        let order = add_cached_spot_order(
+            harness.cache(),
+            &instrument,
+            CachedSpotOrder::Accepted,
+            client_order_id,
+        );
+        connect_restarted_spot_client(&harness, addr, false).await;
+        order
+    } else {
+        connect_restarted_spot_client(&harness, addr, false).await;
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(test_trader_id())
+            .strategy_id(test_strategy_id())
+            .instrument_id(instrument.id())
+            .client_order_id(client_order_id)
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from_decimal_dp(dec!(1.0), instrument.size_precision()).unwrap())
+            .price(Price::from_decimal_dp(dec!(26599.9), instrument.price_precision()).unwrap())
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        harness.submit_via_risk(&order);
+        wait_for_count(&state.submit_request_count, 1).await;
+
+        for frame in restored_order_placement_frames(&instrument, client_order_id.as_str()) {
+            state.ws_message_tx.send(frame).unwrap();
+        }
+        let accepted = harness
+            .pump_until(Duration::from_secs(5), |cache| {
+                cache
+                    .order(&client_order_id)
+                    .is_some_and(|order| order.status() == OrderStatus::Accepted)
+            })
+            .await;
+        assert!(accepted, "order not accepted: {:?}", harness.routed());
+        order
+    };
+    wait_for_executions_subscriptions(&state, 1).await;
+    let (release_cancel_response, cancel_response_released) = tokio::sync::oneshot::channel();
+
+    match close {
+        RestatedOrderClose::Filled => {
+            state.ws_message_tx.send(WS_DROP.to_string()).unwrap();
+        }
+        RestatedOrderClose::CancelResolved => {
+            harness.cancel_via_execution(&order);
+            wait_for_count(&state.cancel_request_count, 1).await;
+            state.ws_message_tx.send(WS_DROP.to_string()).unwrap();
+        }
+        RestatedOrderClose::CancelRejected => {
+            state.command_responses.lock().await.single_cancel =
+                SingleCancelResponse::Body(r#"{"error":["EOrder:Rate limit exceeded"]}"#);
+            hold_response_for_message(
+                &state,
+                SPOT_CANCEL_ORDER_PATH,
+                WS_DROP.to_string(),
+                cancel_response_released,
+            )
+            .await;
+            harness.cancel_via_execution(&order);
+        }
+    }
+    wait_for_executions_subscriptions(&state, 2).await;
+
+    let as_f64 = |value: Decimal| value.to_string().parse::<f64>().unwrap();
+    let at_restated_price = |frame: String, last_qty: Decimal, cum_qty: Decimal| {
+        let mut frame: Value = serde_json::from_str(&frame).unwrap();
+        let exec = &mut frame["data"][0];
+        exec["last_price"] = json!(as_f64(restated_price));
+        exec["avg_price"] = json!(as_f64(restated_price));
+        exec["cost"] = json!(as_f64(last_qty * restated_price));
+        exec["cum_cost"] = json!(as_f64(cum_qty * restated_price));
+        frame.to_string()
+    };
+    let mut snapshot: Value = serde_json::from_str(&restored_order_snapshot_entry(
+        &instrument,
+        as_f64(restated_qty),
+        None,
+    ))
+    .unwrap();
+    snapshot["data"][0]["limit_price"] = json!(as_f64(restated_price));
+    let first_qty = restated_qty / dec!(2);
+    let first_trade = at_restated_price(
+        restored_order_trade(&instrument, FIRST_TRADE_ID, first_qty, first_qty),
+        first_qty,
+        first_qty,
+    );
+
+    for frame in [snapshot.to_string(), first_trade] {
+        state.ws_message_tx.send(frame).unwrap();
+    }
+    let traded = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.filled_qty().is_positive())
+        })
+        .await;
+    harness.pump_for(Duration::from_millis(300)).await;
+
+    let price = Price::from_decimal_dp(restated_price, instrument.price_precision()).unwrap();
+    let cancel_pending = !matches!(close, RestatedOrderClose::Filled);
+    let after_pending_cancel = |order: &OrderAny| -> Vec<OrderEventType> {
+        event_types(order)
+            .into_iter()
+            .skip_while(|event_type| *event_type != OrderEventType::PendingCancel)
+            .skip(1)
+            .collect()
+    };
+    let mut restated_events = Vec::new();
+
+    if restated_qty != dec!(1.0) || restated_price != dec!(26599.9) {
+        restated_events.push(OrderEventType::Updated);
+    }
+    restated_events.push(OrderEventType::Filled);
+    {
+        let cache = harness.cache().borrow();
+        let after_first_trade = fill_state(&cache, &client_order_id);
+        let cached = cache.order(&client_order_id).unwrap();
+        assert!(traded, "first trade not applied: {after_first_trade:?}");
+        assert_eq!(
+            (after_first_trade, cached.price()),
+            (
+                FillState::new(
+                    if cancel_pending {
+                        OrderStatus::PendingCancel
+                    } else {
+                        OrderStatus::PartiallyFilled
+                    },
+                    restated_qty,
+                    first_qty,
+                    &[FIRST_TRADE_ID],
+                ),
+                Some(price),
+            ),
+        );
+
+        if cancel_pending {
+            assert_eq!(after_pending_cancel(&cached), restated_events);
+        }
+    }
+
+    let expected = match close {
+        RestatedOrderClose::Filled => {
+            for frame in [
+                at_restated_price(
+                    restored_order_trade(
+                        &instrument,
+                        SECOND_TRADE_ID,
+                        restated_qty - first_qty,
+                        restated_qty,
+                    ),
+                    restated_qty - first_qty,
+                    restated_qty,
+                ),
+                restored_order_filled_frame(restated_qty),
+            ] {
+                state.ws_message_tx.send(frame).unwrap();
+            }
+            FillState::new(
+                OrderStatus::Filled,
+                restated_qty,
+                restated_qty,
+                &[FIRST_TRADE_ID, SECOND_TRADE_ID],
+            )
+        }
+        RestatedOrderClose::CancelResolved => {
+            let canceled = captured_restored_order_frame(4, |exec| {
+                exec["cum_qty"] = json!(as_f64(first_qty));
+                exec["cum_cost"] = json!(as_f64(first_qty * restated_price));
+                exec["avg_price"] = json!(as_f64(restated_price));
+            });
+            state.ws_message_tx.send(canceled).unwrap();
+            restated_events.push(OrderEventType::Canceled);
+            FillState::new(
+                OrderStatus::Canceled,
+                restated_qty,
+                first_qty,
+                &[FIRST_TRADE_ID],
+            )
+        }
+        RestatedOrderClose::CancelRejected => {
+            release_cancel_response
+                .send(())
+                .expect("the cancel response was not held until the first trade");
+            restated_events.push(OrderEventType::CancelRejected);
+            FillState::new(
+                OrderStatus::PartiallyFilled,
+                restated_qty,
+                first_qty,
+                &[FIRST_TRADE_ID],
+            )
+        }
+    };
+    let settled = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            fill_state(cache, &client_order_id) == expected
+        })
+        .await;
+    harness.pump_for(Duration::from_millis(300)).await;
+
+    let cache = harness.cache().borrow();
+    let completed = fill_state(&cache, &client_order_id);
+    let cached = cache.order(&client_order_id).unwrap();
+    assert!(settled, "order left at {completed:?}");
+    assert_eq!((completed, cached.price()), (expected, Some(price)));
+
+    if cancel_pending {
+        assert_eq!(after_pending_cancel(&cached), restated_events);
+    }
+}
+
+/// A restored order with a reprice in flight across a reconnect keeps its pending update through a
+/// reconnect's open-orders snapshot that states the terms the engine holds, and takes the reprice
+/// from its `amended` frame. A snapshot that states the new price, whose `amended` frame the
+/// disconnect lost, applies it.
+#[rstest]
+#[case::snapshot_before_the_reprice(false)]
+#[case::snapshot_after_the_reprice(true)]
+#[tokio::test]
+async fn test_spot_restored_order_pending_update_takes_a_reconnect_snapshot(
+    #[case] repriced: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let order = add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        CachedSpotOrder::Accepted,
+        ClientOrderId::from(RESTORED_CLIENT_ORDER_ID),
+    );
+    let client_order_id = order.client_order_id();
+    connect_restarted_spot_client(&harness, addr, false).await;
+    let price = Price::from_decimal_dp(dec!(26700.0), instrument.price_precision()).unwrap();
+    harness.modify_via_risk(&order, Some(price), None);
+    wait_for_count(&state.modify_request_count, 1).await;
+    let pending = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.status() == OrderStatus::PendingUpdate)
+        })
+        .await;
+    assert!(pending, "modify not pending: {:?}", harness.routed());
+    let mut snapshot: Value =
+        serde_json::from_str(&restored_order_snapshot_entry(&instrument, 1.0, None)).unwrap();
+
+    if repriced {
+        snapshot["data"][0]["limit_price"] = json!(26700.0);
+    }
+    reconnect_with_snapshot(&state, snapshot.to_string()).await;
+
+    if !repriced {
+        harness.pump_for(Duration::from_millis(300)).await;
+        assert_order_status(
+            &harness.cache().borrow(),
+            &client_order_id,
+            OrderStatus::PendingUpdate,
+        );
+        let amended = captured_restored_order_frame(2, |exec| {
+            exec["limit_price"] = json!(26700.0);
+            exec.as_object_mut().unwrap().remove("order_qty");
+        });
+        state.ws_message_tx.send(amended).unwrap();
+    }
+    let updated = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.status() != OrderStatus::PendingUpdate)
+        })
+        .await;
+    harness.pump_for(Duration::from_millis(300)).await;
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&client_order_id).unwrap();
+    assert!(updated, "modify left the order {:?}", cached.events());
+    assert_eq!(
+        (
+            cached.status(),
+            cached.quantity().as_decimal(),
+            cached.price()
+        ),
+        (OrderStatus::Accepted, dec!(1.0), Some(price)),
+    );
+    assert_eq!(
+        event_types(&cached),
+        [
+            OrderEventType::Initialized,
+            OrderEventType::Submitted,
+            OrderEventType::Accepted,
+            OrderEventType::PendingUpdate,
+            OrderEventType::Updated,
+        ],
+    );
+}
+
+/// A restored order that Kraken resized and repriced on the client's modify takes no second update
+/// from a reconnect's open-orders snapshot stating the modified terms, whether the modify was
+/// confirmed by its WebSocket acknowledgement or by its `amended` frame.
+#[rstest]
+#[case::ws_acknowledgement(true)]
+#[case::amended_frame(false)]
+#[tokio::test]
+async fn test_spot_restored_order_modify_then_reconnect_snapshot_updates_it_once(
+    #[case] use_ws_trade: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let order = add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        CachedSpotOrder::Accepted,
+        ClientOrderId::from(RESTORED_CLIENT_ORDER_ID),
+    );
+    let client_order_id = order.client_order_id();
+    connect_restarted_spot_client(&harness, addr, use_ws_trade).await;
+    let quantity = Quantity::from_decimal_dp(dec!(0.8), instrument.size_precision()).unwrap();
+    let price = Price::from_decimal_dp(dec!(26700.0), instrument.price_precision()).unwrap();
+
+    harness.modify_via_risk(&order, Some(price), Some(quantity));
+
+    if !use_ws_trade {
+        wait_for_count(&state.modify_request_count, 1).await;
+        let amended = captured_restored_order_frame(2, |exec| {
+            exec["order_qty"] = json!(0.8);
+            exec["limit_price"] = json!(26700.0);
+        });
+        state.ws_message_tx.send(amended).unwrap();
+    }
+    let modified = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.status() == OrderStatus::Accepted)
+        })
+        .await;
+    assert!(modified, "modify not applied: {:?}", harness.routed());
+    let mut snapshot: Value =
+        serde_json::from_str(&restored_order_snapshot_entry(&instrument, 0.8, None)).unwrap();
+    snapshot["data"][0]["limit_price"] = json!(26700.0);
+    reconnect_with_snapshot(&state, snapshot.to_string()).await;
+    let mut trade: Value =
+        serde_json::from_str(&restored_order_trade_frame(&instrument, None)).unwrap();
+    let exec = &mut trade["data"][0];
+    exec["last_price"] = json!(26700.0);
+    exec["avg_price"] = json!(26700.0);
+    exec["cost"] = json!(10680.0);
+    exec["cum_cost"] = json!(10680.0);
+
+    fill_restored_order(&mut harness, &state, trade.to_string(), client_order_id).await;
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&client_order_id).unwrap();
+    assert_eq!(
+        (
+            cached.status(),
+            cached.quantity(),
+            cached.price(),
+            cached.filled_qty().as_decimal(),
+        ),
+        (
+            OrderStatus::PartiallyFilled,
+            quantity,
+            Some(price),
+            dec!(0.4)
+        ),
+    );
+    assert_eq!(
+        event_types(&cached),
+        [
+            OrderEventType::Initialized,
+            OrderEventType::Submitted,
+            OrderEventType::Accepted,
+            OrderEventType::PendingUpdate,
+            OrderEventType::Updated,
+            OrderEventType::Filled,
+        ],
+    );
+}
+
+/// What last moved a restored order's quantity before a sparse amend echoes its `cl_ord_id`.
+#[derive(Clone, Copy, Debug)]
+enum QuantityChange {
+    /// A REST resize's `amended` frame, which states no `cl_ord_id`, after a reconnect's snapshot
+    /// stated the order unchanged with its `cl_ord_id`.
+    Resize,
+    /// A reconnect's snapshot restating the order resized, with its `cl_ord_id`.
+    Snapshot,
+}
+
+/// A sparse `amended` frame that echoes a restored order's shortened `cl_ord_id` and states no
+/// `order_qty` keeps the latest quantity Kraken confirmed, whether a resize or a reconnect's
+/// snapshot confirmed it.
+#[rstest]
+#[case::resize(QuantityChange::Resize)]
+#[case::snapshot(QuantityChange::Snapshot)]
+#[tokio::test]
+async fn test_spot_restored_order_sparse_amend_echoing_its_cl_ord_id_keeps_its_latest_quantity(
+    #[case] change: QuantityChange,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let client_order_id = ClientOrderId::from("O-20260515-120000-001-001-1");
+    let cl_ord_id = truncate_cl_ord_id(&client_order_id);
+    assert_ne!(cl_ord_id, client_order_id.as_str());
+    add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        CachedSpotOrder::Accepted,
+        client_order_id,
+    );
+    connect_restarted_spot_client(&harness, addr, false).await;
+    let (snapshot_qty, mut frames) = match change {
+        QuantityChange::Resize => (
+            1.0,
+            vec![captured_restored_order_frame(2, |exec| {
+                assert!(exec.get("cl_ord_id").is_none());
+                exec["order_qty"] = json!(2.0);
+                exec["limit_price"] = json!(26599.9);
+            })],
+        ),
+        QuantityChange::Snapshot => (2.0, Vec::new()),
+    };
+    reconnect_with_snapshot(
+        &state,
+        restored_order_snapshot_entry(&instrument, snapshot_qty, Some(&cl_ord_id)),
+    )
+    .await;
+    frames.push(captured_restored_order_frame(2, |exec| {
+        exec["cl_ord_id"] = json!(cl_ord_id);
+        exec["limit_price"] = json!(26700.0);
+        exec.as_object_mut().unwrap().remove("order_qty");
+    }));
+    let price = Price::from_decimal_dp(dec!(26700.0), instrument.price_precision()).unwrap();
+
+    for frame in frames {
+        state.ws_message_tx.send(frame).unwrap();
+    }
+    let repriced = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.price() == Some(price))
+        })
+        .await;
+    harness.pump_for(Duration::from_millis(300)).await;
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&client_order_id).unwrap();
+    assert!(repriced, "sparse amend not applied: {:?}", cached.events());
+    assert_eq!(
+        (
+            cached.status(),
+            cached.quantity().as_decimal(),
+            cached.price()
+        ),
+        (OrderStatus::Accepted, dec!(2.0), Some(price)),
+    );
+}
+
+/// A restored order's frame that echoes its shortened `cl_ord_id` applies to the restored order after
+/// an order submitted in the session reuses that shortened ID: the frame's venue order ID resolves it
+/// first.
+#[rstest]
+#[tokio::test]
+async fn test_spot_restored_order_frame_resolves_by_venue_order_id_before_a_reused_cl_ord_id() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let restored_id = ClientOrderId::from("O-20260515-120000-001-001-1");
+    let reusing_id = ClientOrderId::from("O-20260516-120000-001-001-1");
+    let cl_ord_id = truncate_cl_ord_id(&restored_id);
+    assert_eq!(truncate_cl_ord_id(&reusing_id), cl_ord_id);
+    add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        CachedSpotOrder::Accepted,
+        restored_id,
+    );
+    connect_restarted_spot_client(&harness, addr, false).await;
+    let reusing = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(instrument.id())
+        .client_order_id(reusing_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from_decimal_dp(dec!(0.1), instrument.size_precision()).unwrap())
+        .price(Price::from_decimal_dp(dec!(26000.0), instrument.price_precision()).unwrap())
+        .build();
+    harness.submit_via_risk(&reusing);
+    wait_for_count(&state.submit_request_count, 1).await;
+    let frame = restored_order_trade_frame(&instrument, Some(&cl_ord_id));
+
+    fill_restored_order(&mut harness, &state, frame, restored_id).await;
+
+    let cache = harness.cache().borrow();
+    let restored = cache.order(&restored_id).unwrap();
+    assert_eq!(
+        (restored.status(), restored.filled_qty().as_decimal()),
+        (OrderStatus::PartiallyFilled, dec!(0.4)),
+    );
+    assert_eq!(restored.trade_ids(), [&TradeId::from(RESTORED_TRADE_ID)]);
+    assert_filled_qty(&cache, &reusing_id, dec!(0));
+}
+
+/// The venue order that reuses a restored order's `cl_ord_id`.
+const REUSING_VENUE_ORDER_ID: &str = "ONEWVO-BBBBB-BBBBBB";
+
+/// The executions frames of `REUSING_VENUE_ORDER_ID`, a SELL limit of 0.8 at 26700.0 on
+/// `instrument` echoing `cl_ord_id`: its entry in a reconnect's open-orders snapshot, its 0.4 trade,
+/// and Kraken's captured `canceled` frame, which states no `symbol` or `cl_ord_id`.
+fn reusing_order_frames(instrument: &InstrumentAny, cl_ord_id: &str) -> [String; 3] {
+    let snapshot = captured_restored_order_frame(3, |exec| {
+        exec["order_id"] = json!(REUSING_VENUE_ORDER_ID);
+        exec["symbol"] = json!(instrument.id().symbol.as_str());
+        exec["side"] = json!("sell");
+        exec["order_qty"] = json!(0.8);
+        exec["limit_price"] = json!(26700.0);
+        exec["cl_ord_id"] = json!(cl_ord_id);
+    });
+    let mut trade: Value =
+        serde_json::from_str(&restored_order_trade_frame(instrument, Some(cl_ord_id))).unwrap();
+    let exec = &mut trade["data"][0];
+    exec["order_id"] = json!(REUSING_VENUE_ORDER_ID);
+    exec["last_price"] = json!(26700.0);
+    exec["avg_price"] = json!(26700.0);
+    exec["cost"] = json!(10680.0);
+    exec["cum_cost"] = json!(10680.0);
+    let canceled = captured_restored_order_frame(4, |exec| {
+        exec["order_id"] = json!(REUSING_VENUE_ORDER_ID);
+    });
+    [snapshot, trade.to_string(), canceled]
+}
+
+/// The startup read when the reusing order was placed while the node was down: Kraken holds it
+/// open, with the restored order canceled. Returns the `OpenOrders` and `ClosedOrders` results.
+fn reused_cl_ord_id_rows_json(now: u64) -> (String, String) {
+    let fixture: Value = serde_json::from_str(&load_test_data("http_open_orders.json")).unwrap();
+    let row = |vol: &str, price: &str| {
+        let mut row = fixture["result"]["open"]["O26VBY-ISGAE-JP5TLU"].clone();
+        row["descr"]["type"] = json!("sell");
+        row["descr"]["price"] = json!(price);
+        row["descr"]["order"] = json!(format!("sell {vol} XBTUSDT @ limit {price}"));
+        row["vol"] = json!(vol);
+        row["price"] = json!("0.0");
+        row["opentm"] = json!(now - 3_000);
+        row
+    };
+    let open = row("0.80000000", "26700.0");
+    let mut canceled = row("1.00000000", "26599.9");
+    canceled["status"] = json!("canceled");
+    canceled["closetm"] = json!(now - 60);
+    (
+        json!({ "error": [], "result": { "open": { REUSING_VENUE_ORDER_ID: open } } }).to_string(),
+        json!({
+            "error": [],
+            "result": { "closed": { RESTORED_VENUE_ORDER_ID: canceled }, "count": 1 }
+        })
+        .to_string(),
+    )
+}
+
+/// A new venue order whose frames echo the `cl_ord_id` of an order restored at another venue order
+/// ID keeps its own venue order ID: its frames reach the engine as reports without the client
+/// order ID, so they apply to the order holding that venue order ID and leave the restored order
+/// alone. That holds for a shortened, an unshortened and a quote-quantity order's ID, whether the
+/// startup read imported the new order or it is first seen on the stream.
+#[rstest]
+#[case::shortened_new("O-20260515-120000-001-001-1", CachedSpotOrder::Accepted, false)]
+#[case::shortened_imported("O-20260515-120000-001-001-1", CachedSpotOrder::Accepted, true)]
+#[case::unshortened_new(RESTORED_CLIENT_ORDER_ID, CachedSpotOrder::Accepted, false)]
+#[case::unshortened_imported(RESTORED_CLIENT_ORDER_ID, CachedSpotOrder::Accepted, true)]
+#[case::quote_quantity_new("O-20260515-120000-001-001-1", CachedSpotOrder::QuoteQuantity, false)]
+#[case::quote_quantity_imported(
+    "O-20260515-120000-001-001-1",
+    CachedSpotOrder::QuoteQuantity,
+    true
+)]
+#[tokio::test]
+async fn test_spot_new_order_reusing_a_restored_cl_ord_id_keeps_its_venue_order_id(
+    #[case] client_order_id: &str,
+    #[case] kind: CachedSpotOrder,
+    #[case] imported: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let client_order_id = ClientOrderId::from(client_order_id);
+    let cl_ord_id = truncate_cl_ord_id(&client_order_id);
+    add_cached_spot_order(harness.cache(), &instrument, kind, client_order_id);
+    let [snapshot, trade, canceled] = reusing_order_frames(&instrument, &cl_ord_id);
+
+    // Kraken lists an order it held open at connect in the open-orders snapshot asked for then
+    if imported {
+        *state.ws_executions_snapshot.lock().await = Some(snapshot.clone());
+    }
+    connect_restarted_spot_client(&harness, addr, false).await;
+
+    if imported {
+        let (open_rows, closed_rows) = reused_cl_ord_id_rows_json(now_secs());
+        *state.spot_open_orders_json.lock().await = Some(open_rows);
+        *state.closed_orders_json.lock().await = Some(closed_rows);
+        let mut manager = claiming_manager(&harness, false, true, Some(60));
+        let mass_status = spot_mass_status(&harness, Some(60)).await;
+        manager.reconcile_execution_mass_status(&mass_status, harness.exec_engine());
+        assert!(
+            harness
+                .cache()
+                .borrow()
+                .client_order_id(&VenueOrderId::from(REUSING_VENUE_ORDER_ID))
+                .is_some(),
+            "startup reconciliation did not import the reusing order",
+        );
+    }
+    reconnect_with_snapshot(&state, snapshot).await;
+
+    for frame in [trade, canceled] {
+        state.ws_message_tx.send(frame).unwrap();
+    }
+    let reusing_order = |cache: &Cache| {
+        cache
+            .client_order_id(&VenueOrderId::from(REUSING_VENUE_ORDER_ID))
+            .and_then(|id| cache.order(id))
+            .map(|order| order.clone())
+    };
+    let canceled = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            reusing_order(cache).is_some_and(|order| order.status() == OrderStatus::Canceled)
+        })
+        .await;
+    harness.pump_for(Duration::from_millis(300)).await;
+
+    let cache = harness.cache().borrow();
+    let restored = cache.order(&client_order_id).unwrap();
+    let mut restored_events = vec![
+        OrderEventType::Initialized,
+        OrderEventType::Submitted,
+        OrderEventType::Accepted,
+    ];
+
+    if imported {
+        restored_events.push(OrderEventType::Canceled);
+    }
+    assert!(canceled, "routed {:?}", harness.routed());
+    assert_eq!(
+        (
+            event_types(&restored),
+            restored.filled_qty().as_decimal(),
+            restored.venue_order_id(),
+        ),
+        (
+            restored_events,
+            dec!(0),
+            Some(VenueOrderId::from(RESTORED_VENUE_ORDER_ID)),
+        ),
+    );
+    let reusing = reusing_order(&cache).unwrap();
+    assert_eq!(
+        (
+            reusing.client_order_id(),
+            reusing.status(),
+            reusing.quantity().as_decimal(),
+            reusing.filled_qty().as_decimal(),
+            reusing.price(),
+        ),
+        (
+            ClientOrderId::from(REUSING_VENUE_ORDER_ID),
+            OrderStatus::Canceled,
+            dec!(0.8),
+            dec!(0.4),
+            Some(Price::from_decimal_dp(dec!(26700.0), instrument.price_precision()).unwrap()),
+        ),
+    );
+    assert_eq!(reusing.trade_ids(), [&TradeId::from(RESTORED_TRADE_ID)]);
+    assert!(
+        harness
+            .routed()
+            .iter()
+            .all(|kind| matches!(kind, RoutedKind::Report | RoutedKind::Account)),
+        "routed {:?}",
+        harness.routed(),
+    );
+}
+
+/// When an open-order check reads a restored order's open row, which states a filled quantity,
+/// relative to the trade that filled it.
+#[derive(Clone, Copy, Debug)]
+enum OpenOrderCheck {
+    /// Before the trade's frame arrives, with 0.4 filled at Kraken.
+    BeforeTrade,
+    /// Before the trade's frame arrives, with 0.4 filled before the restart and 0.7 at Kraken.
+    BeforeTradeAfterCachedFill,
+    /// After the trade's frame applied.
+    AfterTrade,
+}
+
+/// Runs the periodic open-order check against the registered client and processes its events, as
+/// the node does.
+#[allow(
+    clippy::await_holding_refcell_ref,
+    reason = "single-threaded test only runs mock venue tasks during the await"
+)]
+async fn check_open_orders_once(manager: &mut ExecutionManager, harness: &ExecutionHarness) {
+    let events = {
+        let engine = harness.exec_engine().borrow();
+        let clients = engine.get_all_clients();
+        manager.check_open_orders(&clients).await
+    };
+
+    for event in &events {
+        harness.exec_engine().borrow_mut().process(event);
+    }
+}
+
+/// A manager whose open-order check reads every cached open order, open orders only when
+/// `open_only`.
+fn open_check_manager(harness: &ExecutionHarness, open_only: bool) -> ExecutionManager {
+    spot_manager(
+        harness,
+        ExecutionManagerConfig {
+            open_check_threshold_ns: DurationNanos::default(),
+            open_check_open_only: open_only,
+            ..Default::default()
+        },
+    )
+}
+
+/// An open-order check that reads a restored order's open row with a filled quantity infers no
+/// fill, so the trade the stream delivers books once, whether its frame arrives before or after
+/// the check and whether the check reads closed orders too.
+#[rstest]
+#[case::before_trade_open_only(OpenOrderCheck::BeforeTrade, true)]
+#[case::before_trade_with_closed_orders(OpenOrderCheck::BeforeTrade, false)]
+#[case::before_trade_after_cached_fill(OpenOrderCheck::BeforeTradeAfterCachedFill, true)]
+#[case::after_trade(OpenOrderCheck::AfterTrade, true)]
+#[tokio::test]
+async fn test_spot_open_order_check_books_a_streamed_trade_once(
+    #[case] check: OpenOrderCheck,
+    #[case] open_only: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let client_order_id = ClientOrderId::from(RESTORED_CLIENT_ORDER_ID);
+    add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        CachedSpotOrder::Accepted,
+        client_order_id,
+    );
+    let (vol_exec, trade, expected_filled, expected_trade_ids) = match check {
+        OpenOrderCheck::BeforeTradeAfterCachedFill => {
+            let cached_fill =
+                restored_order_cached_fill(harness.cache(), &instrument, client_order_id);
+            harness.exec_engine().borrow_mut().process(&cached_fill);
+            (
+                "0.70000000",
+                restored_order_trade(&instrument, RESTORED_TRADE_ID, dec!(0.3), dec!(0.7)),
+                dec!(0.7),
+                vec![
+                    TradeId::from(RESTORED_CACHED_TRADE_ID),
+                    TradeId::from(RESTORED_TRADE_ID),
+                ],
+            )
+        }
+        OpenOrderCheck::BeforeTrade | OpenOrderCheck::AfterTrade => (
+            "0.40000000",
+            restored_order_trade_frame(&instrument, None),
+            dec!(0.4),
+            vec![TradeId::from(RESTORED_TRADE_ID)],
+        ),
+    };
+    connect_restarted_spot_client(&harness, addr, false).await;
+    end_startup_read(&harness).await;
+    *state.spot_open_orders_json.lock().await = Some(restored_order_rows_json(
+        "1.00000000",
+        vol_exec,
+        false,
+        now_secs(),
+    ));
+    let mut manager = open_check_manager(&harness, open_only);
+    let traded = |cache: &Cache| {
+        cache.order(&client_order_id).is_some_and(|order| {
+            order
+                .trade_ids()
+                .contains(&&TradeId::from(RESTORED_TRADE_ID))
+        })
+    };
+
+    if matches!(check, OpenOrderCheck::AfterTrade) {
+        state.ws_message_tx.send(trade.clone()).unwrap();
+        assert!(harness.pump_until(Duration::from_secs(5), traded).await);
+    }
+    check_open_orders_once(&mut manager, &harness).await;
+
+    if !matches!(check, OpenOrderCheck::AfterTrade) {
+        state.ws_message_tx.send(trade).unwrap();
+        assert!(harness.pump_until(Duration::from_secs(5), traded).await);
+    }
+    harness.pump_for(Duration::from_millis(300)).await;
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&client_order_id).unwrap();
+    assert_eq!(
+        (cached.status(), cached.filled_qty().as_decimal()),
+        (OrderStatus::PartiallyFilled, expected_filled),
+    );
+    assert_eq!(
+        cached.trade_ids(),
+        expected_trade_ids.iter().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        signed_open_qty(&cache, instrument.id()),
+        -expected_filled,
+        "the position moves by each fill once",
+    );
+}
+
+/// An open-order check that reads the open row of an order the client did not restore, with a
+/// filled quantity, infers no fill for it either: the stream reports the order's trade.
+#[rstest]
+#[case::external(CachedSpotOrder::External)]
+#[case::reconciled(CachedSpotOrder::Reconciled)]
+#[tokio::test]
+async fn test_spot_open_order_check_infers_no_fill_of_an_unrestored_order(
+    #[case] kind: CachedSpotOrder,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let harness = spot_harness(&instrument);
+    let client_order_id = ClientOrderId::from(RESTORED_CLIENT_ORDER_ID);
+    add_cached_spot_order(harness.cache(), &instrument, kind, client_order_id);
+    connect_restarted_spot_client(&harness, addr, false).await;
+    *state.spot_open_orders_json.lock().await = Some(restored_order_rows_json(
+        "1.00000000",
+        "0.40000000",
+        false,
+        now_secs(),
+    ));
+    let before = event_types(&harness.cache().borrow().order(&client_order_id).unwrap());
+    let mut manager = open_check_manager(&harness, true);
+
+    check_open_orders_once(&mut manager, &harness).await;
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&client_order_id).unwrap();
+    assert_eq!(
+        (event_types(&cached), cached.filled_qty().as_decimal()),
+        (before, dec!(0)),
+    );
+}
+
+/// How the Spot client reads an order's row.
+#[derive(Clone, Copy, Debug)]
+enum OrderRowRead {
+    MassStatus,
+    OpenOrders,
+    OpenAndClosedOrders,
+    SingleOrder,
+}
+
+/// An open row with a filled quantity reports accepted with that filled quantity in every read,
+/// the startup mass status included, so reconciliation infers no fill from the row alone.
+#[rstest]
+#[case::mass_status(OrderRowRead::MassStatus)]
+#[case::open_orders(OrderRowRead::OpenOrders)]
+#[case::open_and_closed_orders(OrderRowRead::OpenAndClosedOrders)]
+#[case::single_order(OrderRowRead::SingleOrder)]
+#[tokio::test]
+async fn test_spot_open_row_with_a_fill_reports_accepted_in_every_read(#[case] read: OrderRowRead) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, _rx, cache) = create_test_spot_execution_client_with(addr, |_| {});
+    add_test_spot_account_to_cache(&cache);
+    client.connect().await.unwrap();
+    *state.spot_open_orders_json.lock().await = Some(restored_order_rows_json(
+        "1.00000000",
+        "0.40000000",
+        false,
+        now_secs(),
+    ));
+    let reports_command = |open_only| {
+        GenerateOrderStatusReports::new(
+            UUID4::new(),
+            UnixNanos::default(),
+            open_only,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+
+    let reports: Vec<OrderStatusReport> = match read {
+        OrderRowRead::MassStatus => client
+            .generate_mass_status(Some(60))
+            .await
+            .unwrap()
+            .unwrap()
+            .order_reports()
+            .into_values()
+            .collect(),
+        OrderRowRead::OpenOrders => client
+            .generate_order_status_reports(&reports_command(true))
+            .await
+            .unwrap(),
+        OrderRowRead::OpenAndClosedOrders => client
+            .generate_order_status_reports(&reports_command(false))
+            .await
+            .unwrap(),
+        OrderRowRead::SingleOrder => client
+            .generate_order_status_report(&GenerateOrderStatusReport::new(
+                UUID4::new(),
+                UnixNanos::default(),
+                Some(test_spot_instrument_id()),
+                None,
+                Some(VenueOrderId::from(RESTORED_VENUE_ORDER_ID)),
+                None,
+                None,
+            ))
+            .await
+            .unwrap()
+            .into_iter()
+            .collect(),
+    };
+
+    assert_eq!(
+        reports
+            .iter()
+            .map(|report| (
+                report.venue_order_id,
+                report.order_status,
+                report.filled_qty.as_decimal()
+            ))
+            .collect::<Vec<_>>(),
+        [(
+            VenueOrderId::from(RESTORED_VENUE_ORDER_ID),
+            OrderStatus::Accepted,
+            dec!(0.4)
+        )],
     );
 }
 

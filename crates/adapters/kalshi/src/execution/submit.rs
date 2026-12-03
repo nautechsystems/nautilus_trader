@@ -33,15 +33,12 @@ use tokio_util::sync::CancellationToken;
 
 use super::{account, context::PrivateState, stream::PrivateStreamCommand};
 use crate::{
-    common::{
-        enums::{MarketStatus, MarketType},
-        parse::KalshiPriceGrid,
-    },
+    common::parse::KalshiPriceGrid,
     http::{
         client::KalshiHttpClient,
         error::KalshiHttpError,
         models::{
-            BookSide, CreateOrderResponse, Field, FixedPoint, SelfTradePrevention,
+            BookSide, CreateOrderResponse, Field, FixedPoint, PriceRange, SelfTradePrevention,
             TimeInForce as VenueTimeInForce, VenueError,
         },
         query::CreateOrderRequest,
@@ -61,6 +58,7 @@ pub(super) struct Submission {
     pub(super) emitter: ExecutionEventEmitter,
     pub(super) ready: Arc<AtomicBool>,
     pub(super) ws_client: KalshiWebSocketClient,
+    pub(super) epoch: (u64, u64),
     pub(super) refresh: tokio::sync::mpsc::UnboundedSender<PrivateStreamCommand>,
     pub(super) session: String,
     pub(super) cancellation: CancellationToken,
@@ -68,10 +66,12 @@ pub(super) struct Submission {
 
 impl Submission {
     pub(super) async fn run(mut self) {
-        let prepared = tokio::select! {
-            biased;
-            () = self.cancellation.cancelled() => Err(anyhow::anyhow!("Kalshi submission canceled before dispatch")),
-            result = prepare(&self.http, &self.order, &self.definition, &self.request) => result,
+        let prepared = if self.cancellation.is_cancelled() {
+            Err(anyhow::anyhow!(
+                "Kalshi submission canceled before dispatch"
+            ))
+        } else {
+            prepare(&self.order, &self.definition, &self.request)
         };
 
         let state = Arc::clone(&self.state);
@@ -89,12 +89,14 @@ impl Submission {
             return;
         }
 
+        let session = self.order.is_reduce_only().then(|| self.session.clone());
         self.http = transport(
             &self.http,
             &self.state,
             &self.ws_client,
             &self.cancellation,
-            &self.session,
+            Some(self.epoch),
+            session,
         );
         let result = self.http.create_order(&self.request).await;
 
@@ -103,15 +105,23 @@ impl Submission {
 
     pub(super) fn admit(&mut self, state: &mut PrivateState, hold: Decimal) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.ready.load(Ordering::Acquire)
-                && state.session == self.session
-                && state.epoch.is_some()
-                && state.epoch == self.ws_client.connection_epoch()
-                && !state
-                    .barrier
-                    .lock()
-                    .expect("settlement barrier lock")
-                    .is_blocked(),
+            self.ws_client.connection_epoch() == Some(self.epoch),
+            "Kalshi submission requires an active execution connection"
+        );
+        anyhow::ensure!(
+            !state
+                .barrier
+                .lock()
+                .expect("settlement barrier lock")
+                .is_blocked(),
+            "Kalshi submission is blocked by settlement authority"
+        );
+        // Reduce-only capacity reads recovered positions and the cached strategy position
+        anyhow::ensure!(
+            !self.order.is_reduce_only()
+                || self.ready.load(Ordering::Acquire)
+                    && state.session == self.session
+                    && state.epoch == Some(self.epoch),
             "Kalshi submission requires current-session readiness"
         );
         expiry(
@@ -218,6 +228,7 @@ impl Submission {
             .checked_mul(1_000_000)
             .context("Kalshi acknowledgement timestamp overflow")?;
         let ts_event = UnixNanos::from(nanos);
+
         self.state
             .lock()
             .expect("private state lock is not poisoned")
@@ -225,6 +236,7 @@ impl Submission {
                 self.order.client_order_id(),
                 venue_id,
                 ts_event,
+                ack.fill_count.0,
                 &self.emitter,
             )
     }
@@ -242,29 +254,27 @@ impl Drop for Submission {
     }
 }
 
+// A session also requires the recovered state that admitted the command to remain current
 pub(super) fn transport(
     http: &KalshiHttpClient,
     state: &Arc<Mutex<PrivateState>>,
     ws_client: &KalshiWebSocketClient,
     cancellation: &CancellationToken,
-    session: &str,
+    epoch: Option<(u64, u64)>,
+    session: Option<String>,
 ) -> KalshiHttpClient {
     let state = Arc::clone(state);
-    let epoch = state
-        .lock()
-        .expect("private state lock is not poisoned")
-        .epoch;
     let ws_client = ws_client.clone();
     let cancellation = cancellation.clone();
-    let session = session.to_owned();
     http.clone()
         .with_dispatch_check(cancellation.clone(), move || {
             let state = state.lock().expect("private state lock is not poisoned");
             !cancellation.is_cancelled()
-                && state.session == session
                 && epoch.is_some()
-                && state.epoch == epoch
                 && ws_client.connection_epoch() == epoch
+                && session
+                    .as_ref()
+                    .is_none_or(|session| state.session == *session && state.epoch == epoch)
                 && !state
                     .barrier
                     .lock()
@@ -273,25 +283,12 @@ pub(super) fn transport(
         })
 }
 
-pub(super) async fn prepare(
-    http: &KalshiHttpClient,
+// Checks only cached instrument terms; Kalshi validates market and exchange state on receipt
+pub(super) fn prepare(
     order: &OrderAny,
     definition: &BinaryOption,
     request: &CreateOrderRequest,
 ) -> anyhow::Result<Decimal> {
-    let market = http.get_market(&request.ticker).await?.market;
-    anyhow::ensure!(
-        market.ticker == request.ticker
-            && market.event_ticker
-                == definition
-                    .event_id
-                    .context("Kalshi event identity missing")?
-                    .as_str()
-            && market.exchange_index == Field::Value(i32::try_from(request.exchange_index)?)
-            && market.market_type == MarketType::Binary
-            && market.notional_value_dollars.0 == Decimal::ONE,
-        "Kalshi submission market identity mismatch"
-    );
     let qty = order.quantity();
     anyhow::ensure!(
         qty.as_decimal() % definition.size_increment.as_decimal() == Decimal::ZERO
@@ -299,46 +296,25 @@ pub(super) async fn prepare(
             && definition.max_quantity.is_none_or(|max| qty <= max),
         "Kalshi quantity violates instrument limits"
     );
-    let now = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
+    let ranges: Vec<PriceRange> = serde_json::from_value(
+        definition
+            .info
+            .as_ref()
+            .and_then(|info| info.get("market"))
+            .and_then(|market| market.get("price_ranges"))
+            .context("Kalshi market price grid missing")?
+            .clone(),
+    )?;
     anyhow::ensure!(
-        market.status == MarketStatus::Active
-            && nautilus_core::datetime::try_datetime_to_unix_nanos(market.open_time)? <= now
-            && now < nautilus_core::datetime::try_datetime_to_unix_nanos(market.close_time)?,
-        "Kalshi market is not open for trading"
-    );
-    anyhow::ensure!(
-        KalshiPriceGrid::new(&market.price_ranges)?.contains(request.price.0),
+        KalshiPriceGrid::new(&ranges)?.contains(request.price.0),
         "Kalshi price is off the market grid"
     );
-    let exchange = http.get_status().await?;
-    anyhow::ensure!(
-        exchange.exchange_active && exchange.trading_active,
-        "Kalshi exchange is not trading"
-    );
-    let shard = i32::try_from(request.exchange_index)?;
-
-    if let Field::Value(statuses) = exchange.exchange_index_statuses {
-        anyhow::ensure!(
-            statuses.iter().any(|status| status.exchange_index == shard
-                && status.exchange_active
-                && status.trading_active),
-            "Kalshi shard is not trading"
-        );
-    } else {
-        anyhow::ensure!(
-            request.exchange_index == 0,
-            "Kalshi shard availability is unknown"
-        );
-    }
 
     account::hold(
-        http,
-        definition,
         order.order_side(),
         order.leaves_qty().as_decimal(),
         request.price.0,
     )
-    .await
 }
 
 /// Builds the V2 limit request the execution client sends for one order.
@@ -488,7 +464,8 @@ pub(super) fn classify_failure(error: &KalshiHttpError) -> CommandFailure {
         CommandFailure::not_sent(reason)
     } else if matches!(
         venue_code(error),
-        Some((400 | 401 | 403, code)) if rejection_code(code).is_some()
+        // Kalshi answers operations on a closed or settled market with HTTP 409
+        Some((400 | 401 | 403 | 409, code)) if rejection_code(code).is_some()
     ) {
         CommandFailure::venue_rejected(reason)
     } else {
@@ -550,6 +527,7 @@ pub(super) fn rejection_code(code: &str) -> Option<&'static str> {
         "invalid_order" => "Invalid order",
         "insufficient_balance" => "Insufficient balance",
         "market_closed" => "Market closed",
+        "market_inactive" => "Market inactive",
         "invalid_parameters" => "Invalid parameters",
         "invalid_order_size" => "Invalid order size",
         "invalid_order_price" => "Invalid order price",
@@ -561,6 +539,8 @@ pub(super) fn rejection_code(code: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use std::collections::HashMap;
+
     use nautilus_common::messages::ExecutionEvent;
     use nautilus_live::task::TaskGroup;
     use nautilus_model::{
@@ -637,6 +617,7 @@ pub(super) mod tests {
                 emitter,
                 ready: Arc::new(AtomicBool::new(false)),
                 ws_client,
+                epoch: (0, 0),
                 refresh,
                 session,
                 cancellation: CancellationToken::new(),
@@ -650,24 +631,70 @@ pub(super) mod tests {
         let (submission, mut output) = pending();
         submission.ready.store(true, Ordering::Release);
 
-        let ticket = {
-            let mut state = submission.state.lock().unwrap();
-            state.epoch = Some((3, 4));
-            state.ledger.begin_refresh()
-        };
+        submission.state.lock().unwrap().epoch = Some((3, 4));
 
         let resolved = submission.resolve(Err(KalshiHttpError::Status(503)));
 
-        let (epoch, refresh_valid) = {
-            let state = submission.state.lock().unwrap();
-            (state.epoch, state.ledger.check_refresh(ticket).is_ok())
-        };
-
         assert!(!resolved);
         assert!(!submission.ready.load(Ordering::Acquire));
-        assert_eq!(epoch, None);
-        assert!(!refresh_valid);
+        assert_eq!(submission.state.lock().unwrap().epoch, None);
         assert!(output.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::unfilled(0, 125, false)]
+    #[case::partially_filled(25, 100, true)]
+    #[case::short_remaining(0, 100, false)]
+    fn acknowledgement_invalidates_readiness_only_for_uncovered_fills(
+        #[case] filled: i64,
+        #[case] remaining: i64,
+        #[case] invalidated: bool,
+    ) {
+        let (mut submission, mut output) = pending();
+        let id = submission.order.client_order_id();
+
+        {
+            let mut state = submission.state.lock().unwrap();
+            state.ledger.refresh(Decimal::ONE, HashMap::new()).unwrap();
+            state
+                .submit(
+                    &mut submission.order,
+                    Decimal::new(7845, 4),
+                    None,
+                    &submission.emitter,
+                )
+                .unwrap();
+            state.epoch = Some((3, 4));
+        }
+
+        let ack = CreateOrderResponse {
+            order_id: "ack-venue".into(),
+            fill_count: FixedPoint(Decimal::new(filled, 2)),
+            remaining_count: FixedPoint(Decimal::new(remaining, 2)),
+            ts_ms: 1_792_800_001_000,
+            client_order_id: Field::Value(id.to_string()),
+            average_fill_price: Field::Missing,
+            average_fee_paid: Field::Missing,
+        };
+
+        submission.acknowledge(&ack).unwrap();
+
+        let state = submission.state.lock().unwrap();
+        assert_eq!(state.epoch.is_none(), invalidated);
+        assert_eq!(
+            state.orders[&id].order.venue_order_id(),
+            Some("ack-venue".into())
+        );
+        assert!(matches!(output.try_recv(), Ok(ExecutionEvent::Account(_))));
+        assert!(matches!(
+            output.try_recv(),
+            Ok(ExecutionEvent::Order(OrderEventAny::Submitted(_)))
+        ));
+        assert!(matches!(
+            output.try_recv(),
+            Ok(ExecutionEvent::Order(OrderEventAny::Accepted(_)))
+        ));
+        assert!(output.is_empty());
     }
 
     #[rstest]
@@ -722,9 +749,46 @@ pub(super) mod tests {
     }
 
     #[rstest]
+    #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+    #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+    async fn canceled_submission_is_denied_without_a_hold() {
+        let (submission, mut output) = pending();
+        let id = submission.order.client_order_id();
+        let state = Arc::clone(&submission.state);
+        state
+            .lock()
+            .unwrap()
+            .ledger
+            .refresh(Decimal::ONE, HashMap::new())
+            .unwrap();
+        submission.cancellation.cancel();
+
+        submission.run().await;
+
+        let ExecutionEvent::Order(OrderEventAny::Denied(denied)) = output.try_recv().unwrap()
+        else {
+            panic!("expected Denied");
+        };
+
+        let state = state.lock().unwrap();
+        assert_eq!(denied.client_order_id, id);
+        assert_eq!(
+            denied.reason.as_str(),
+            "VALIDATION_FAILED: Kalshi submission canceled before dispatch"
+        );
+        assert!(output.try_recv().is_err());
+        assert_eq!(state.orders[&id].order.status(), OrderStatus::Denied);
+        assert_eq!(
+            state.ledger.balance().unwrap().locked.as_decimal(),
+            Decimal::ZERO
+        );
+    }
+
+    #[rstest]
     #[case(400, "insufficient_balance", true)]
     #[case(400, "post_only_cross", true)]
     #[case(403, "authentication_error", true)]
+    #[case(409, "market_inactive", true)]
     #[case(400, "duplicate_client_order_id", false)]
     #[case(409, "duplicate_client_order_id", false)]
     #[case(400, "unrecognized_outcome", false)]

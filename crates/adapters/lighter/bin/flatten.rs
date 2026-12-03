@@ -33,7 +33,7 @@
 use std::{collections::HashSet, fmt::Display, str::FromStr, sync::Arc, time::Duration};
 
 use anyhow::Context;
-use nautilus_common::logging::{init_logging, logger::LoggerConfig};
+use nautilus_common::logging::{init_logging, logger::LoggerConfig, writer::FileWriterConfig};
 use nautilus_core::UUID4;
 use nautilus_lighter::{
     common::{
@@ -83,7 +83,7 @@ async fn main() -> anyhow::Result<()> {
             stdout_level: log::LevelFilter::Info,
             ..Default::default()
         },
-        Default::default(),
+        FileWriterConfig::default(),
     )?;
 
     let deployment: LighterDeployment = read_selection("LIGHTER_DEPLOYMENT")?;

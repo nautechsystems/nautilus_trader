@@ -16,7 +16,7 @@
 use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
 
 use nautilus_common::{
-    actor::{DataActor, DataActorCore},
+    actor::{DataActor, DataActorConfig, DataActorCore},
     cache::CacheView,
     clients::DataClient,
     clock::Clock,
@@ -276,7 +276,7 @@ async fn test_actor_lists_reach_databento_hooks_and_deliver_decoded_data() {
     ];
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     node.add_actor(BatchActor {
-        core: DataActorCore::new(Default::default()),
+        core: DataActorCore::new(DataActorConfig::default()),
         ids,
         bars,
         data: sender,

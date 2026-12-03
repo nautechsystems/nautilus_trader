@@ -163,7 +163,7 @@ impl PyCoinApiDataLoader {
     /// Creates parent directories and replaces the destination only after a complete download.
     /// Uses the configured credentials, proxy, retry, timeout, and concurrency controls.
     /// `timeout_secs` bounds each attempt, including admission and the complete body; defaults to 30.
-    /// `retry_max_elapsed_ms` bounds the whole call; defaults to 120_000. Raise both for large files.
+    /// `retry_max_elapsed_ms` bounds the whole call; defaults to `120_000`. Raise both for large files.
     /// Each retry restarts the download and can incur additional billed transfer.
     /// Flat Files usage does not consume the local REST credit allowance. Failures raise `RuntimeError`.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[None]", imports = ("typing",)))]

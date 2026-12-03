@@ -1667,6 +1667,7 @@ mod tests {
 
     use std::{
         cell::{Cell, RefCell},
+        collections::BTreeMap,
         rc::Rc,
         sync::Arc,
         thread,
@@ -1865,8 +1866,8 @@ mod tests {
         let slice = OptionChainSlice {
             series_id,
             atm_strike: None,
-            calls: Default::default(),
-            puts: Default::default(),
+            calls: BTreeMap::new(),
+            puts: BTreeMap::new(),
             ts_event: UnixNanos::default(),
             ts_init: UnixNanos::default(),
         };

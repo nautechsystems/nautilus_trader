@@ -349,7 +349,7 @@ pub fn parse_quote_from_snapshot(
     )?))
 }
 
-/// Parses a quote tick from a price change message using its best_bid/best_ask fields.
+/// Parses a quote tick from a price change message using its `best_bid/best_ask` fields.
 ///
 /// Returns `None` when either top-of-book side is absent or at the resolution
 /// boundary and `drop_quotes_missing_side` is enabled.

@@ -243,7 +243,7 @@ pub enum HyperliquidTpSl {
 /// Represents conditional/trigger order types.
 ///
 /// Hyperliquid supports various conditional order types that trigger
-/// based on market conditions. These map to Nautilus OrderType variants.
+/// based on market conditions. These map to Nautilus `OrderType` variants.
 #[derive(
     Clone,
     Copy,
@@ -319,7 +319,7 @@ impl From<OrderType> for HyperliquidConditionalOrderType {
 /// Trailing stops adjust dynamically based on market movement:
 /// - Price: Fixed price offset (e.g., $100)
 /// - Percentage: Percentage offset (e.g., 5%)
-/// - BasisPoints: Basis points offset (e.g., 250 bps = 2.5%)
+/// - `BasisPoints`: Basis points offset (e.g., 250 bps = 2.5%)
 #[derive(
     Clone,
     Copy,
@@ -454,7 +454,7 @@ pub enum HyperliquidRejectCode {
     Tick,
     /// Order must have minimum value of $10.
     MinTradeNtl,
-    /// Order must have minimum value of 10 {quote_token}.
+    /// Order must have minimum value of 10 {`quote_token`}.
     MinTradeSpotNtl,
     /// Insufficient margin to place order.
     PerpMargin,
@@ -756,10 +756,10 @@ impl HyperliquidOrderStatus {
 /// Represents the direction of a fill (open/close position).
 ///
 /// For perpetuals:
-/// - OpenLong: Opening a long position
-/// - OpenShort: Opening a short position
-/// - CloseLong: Closing an existing long position
-/// - CloseShort: Closing an existing short position
+/// - `OpenLong`: Opening a long position
+/// - `OpenShort`: Opening a short position
+/// - `CloseLong`: Closing an existing long position
+/// - `CloseShort`: Closing an existing short position
 ///
 /// For spot:
 /// - Sell: Selling an asset

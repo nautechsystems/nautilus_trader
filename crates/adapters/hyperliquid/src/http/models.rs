@@ -74,7 +74,7 @@ impl Cloid {
         Self(bytes)
     }
 
-    /// Returns whether the CLOID matches the UUIDv4 version and variant bits.
+    /// Returns whether the CLOID matches the `UUIDv4` version and variant bits.
     #[must_use]
     pub fn is_uuid_v4(&self) -> bool {
         self.0[6] >> 4 == 4 && matches!(self.0[8] >> 4, 8..=11)
@@ -265,7 +265,7 @@ pub struct SpotToken {
 pub struct SpotPair {
     /// Pair display name (e.g., "PURR/USDC").
     pub name: String,
-    /// Token indices [base_token_index, quote_token_index].
+    /// Token indices [`base_token_index`, `quote_token_index`].
     pub tokens: [u32; 2],
     /// Pair index.
     pub index: u32,

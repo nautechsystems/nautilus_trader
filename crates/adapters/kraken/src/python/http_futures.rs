@@ -514,7 +514,7 @@ impl KrakenFuturesHttpClient {
     ///
     /// Returns an error if:
     /// - Credentials are missing.
-    /// - Neither client_order_id nor venue_order_id is provided.
+    /// - Neither `client_order_id` nor `venue_order_id` is provided.
     /// - The request fails.
     /// - The order cancellation is rejected.
     #[pyo3(name = "cancel_order")]

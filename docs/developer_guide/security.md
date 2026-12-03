@@ -8,8 +8,8 @@ Use this page with:
 - [Supply chain policy](https://nautilustrader.io/security/supply-chain/), which states the public
   dependency and release integrity commitments.
 - [Releases](releases.md), which documents the release workflow and checklist.
-- [Security Policy](../../SECURITY.md), which gives consumer-facing verification commands.
-- [GitHub Actions overview](../../.github/OVERVIEW.md#security), which documents CI/CD controls.
+- [Security Policy](https://github.com/nautechsystems/nautilus_trader/blob/develop/SECURITY.md), which gives consumer-facing verification commands.
+- [GitHub Actions overview](https://github.com/nautechsystems/nautilus_trader/blob/develop/.github/OVERVIEW.md#security), which documents CI/CD controls.
 
 ## Security goals
 

@@ -31,7 +31,10 @@ use serde_json::{Value, from_str, to_string, value::RawValue};
 use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
-use super::{PolymarketDataClient, runtime::is_instrument_expired_and_not_reported_open};
+use super::{
+    PolymarketDataClient, runtime::is_instrument_expired_and_not_reported_open,
+    tick_recovery::TickRecovery,
+};
 use crate::{
     common::consts::GAMMA_CONDITION_IDS_BATCH_SIZE,
     config::PolymarketInstrumentProviderConfig,
@@ -47,7 +50,10 @@ use crate::{
         parse::{enrich_market_fee_schedule, is_market_closed},
         query::GetGammaMarketsParams,
     },
-    providers::{extract_condition_id, fetch_configured_instruments, validated_condition_id},
+    providers::{
+        extract_condition_id, fetch_configured_candidates, retain_first_instruments,
+        validated_condition_id,
+    },
     resolve::{ResolveContext, ResolveWatchEntry},
 };
 
@@ -62,13 +68,15 @@ pub(crate) struct TokenMeta {
 
 #[derive(Clone, Copy, Debug)]
 struct LiveTick {
-    tick_size: Decimal,
+    tick_size: Option<Decimal>,
     ts_event: UnixNanos,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct InstrumentUpdateState {
     live_ticks: AHashMap<Ustr, LiveTick>,
+    pub(super) disagreements: AHashMap<Ustr, super::tick_recovery::TickDisagreement>,
+    pub(super) tick_revision: u64,
     pub(super) retired: bool,
 }
 
@@ -78,9 +86,10 @@ impl InstrumentUpdateState {
     }
 
     pub(super) fn is_stale_tick(&self, token_id: &Ustr, ts_event: UnixNanos) -> bool {
-        self.live_ticks
-            .get(token_id)
-            .is_some_and(|current| current.ts_event > ts_event)
+        self.live_ticks.get(token_id).is_some_and(|current| {
+            current.ts_event > ts_event
+                || (current.tick_size.is_none() && current.ts_event == ts_event)
+        })
     }
 
     pub(super) fn record_live_tick(
@@ -89,10 +98,24 @@ impl InstrumentUpdateState {
         tick_size: Decimal,
         ts_event: UnixNanos,
     ) {
+        self.disagreements.remove(&token_id);
+        self.tick_revision += 1;
         self.live_ticks.insert(
             token_id,
             LiveTick {
-                tick_size,
+                tick_size: Some(tick_size),
+                ts_event,
+            },
+        );
+    }
+
+    pub(super) fn record_recovered_tick(&mut self, token_id: Ustr, ts_event: UnixNanos) {
+        self.disagreements.remove(&token_id);
+        self.tick_revision += 1;
+        self.live_ticks.insert(
+            token_id,
+            LiveTick {
+                tick_size: None,
                 ts_event,
             },
         );
@@ -101,16 +124,29 @@ impl InstrumentUpdateState {
     pub(super) fn compose_instrument(
         &self,
         instrument: &InstrumentAny,
+        cached: Option<&InstrumentAny>,
     ) -> anyhow::Result<InstrumentAny> {
-        let token_id = Ustr::from(instrument.raw_symbol().as_str());
-        let Some(live_tick) = self.live_ticks.get(&token_id) else {
+        let token_id = instrument.raw_symbol().inner();
+        let (tick, ts_event) = if let Some(live) = self.live_ticks.get(&token_id)
+            && let Some(tick) = live.tick_size
+        {
+            (tick, live.ts_event)
+        } else if let Some(previous) = cached
+            && previous.price_increment() != instrument.price_increment()
+        {
+            // Gamma can announce the next grid before the matching engine switches.
+            (
+                previous.price_increment().as_decimal(),
+                instrument.ts_event(),
+            )
+        } else {
             return Ok(instrument.clone());
         };
 
         crate::http::parse::rebuild_instrument_with_tick_size(
             instrument,
-            &live_tick.tick_size.to_string(),
-            live_tick.ts_event,
+            &tick.to_string(),
+            ts_event,
             instrument.ts_init(),
         )
     }
@@ -197,21 +233,33 @@ pub(super) fn select_current_instrument<'a>(
             return Err(InstrumentSelectionError::Unavailable);
         };
 
+        // Accept the definition that will be published, not a tick Gamma has only proposed
+        let (revision, effective) = {
+            let state = update_state.lock();
+            let effective = state
+                .compose_instrument(instrument, cached.get(&id))
+                .map_err(|e| {
+                    log::error!("Failed to compose instrument {id}: {e}");
+                    InstrumentSelectionError::Unavailable
+                })?;
+            (state.tick_revision, effective)
+        };
+
         // Predicates can inspect the cache, so evaluate outside the publication guard
-        let accepted = accept(instrument);
+        let accepted = accept(&effective);
         let update_state = update_state.lock();
         if update_state.retired || cancellation.is_cancelled() {
             return Err(InstrumentSelectionError::Unavailable);
         }
 
-        if !Arc::ptr_eq(&cached, &instruments.load()) {
+        if update_state.tick_revision != revision || !Arc::ptr_eq(&cached, &instruments.load()) {
             continue;
         }
 
         return if accepted {
             Ok(SelectedInstrument {
                 update_state,
-                instrument: instrument.clone(),
+                instrument: effective,
                 replace,
             })
         } else {
@@ -267,7 +315,9 @@ pub(super) fn apply_live_instrument_locked(
         return false;
     }
 
-    let instrument = match update_state.compose_instrument(instrument) {
+    let instrument = match update_state
+        .compose_instrument(instrument, instruments.load().get(&instrument.id()))
+    {
         Ok(instrument) => instrument,
         Err(e) => {
             log::error!(
@@ -371,60 +421,75 @@ fn cache_and_publish_instruments(
     token_meta: &Arc<DashMap<Ustr, TokenMeta>>,
     data_sender: &EventSender<DataEvent>,
     now_ns: UnixNanos,
-    instruments: Vec<&InstrumentAny>,
+    instruments: &[(&InstrumentAny, bool)],
     snapshot: Option<&AHashMap<InstrumentId, InstrumentAny>>,
-) -> usize {
-    let update_state = instrument_update_state.lock();
-    if update_state.retired {
-        return 0;
-    }
-
-    let mut pending = Vec::with_capacity(instruments.len());
-    let cached = instruments_cache.load();
-
-    for definition in instruments {
-        let id = definition.id();
-        let instrument =
-            if snapshot.is_none_or(|snapshot| definition_superseded(snapshot, &cached, id)) {
-                cached.get(&id).unwrap_or(definition)
-            } else {
-                definition
-            };
-
-        if is_instrument_expired_and_not_reported_open(instrument, now_ns) {
-            log::debug!(
-                "Skipping expired instrument {} during live cache publish",
-                instrument.id()
-            );
-            continue;
+    filters: &[Arc<dyn InstrumentFilter>],
+    observe: impl FnOnce(&mut InstrumentUpdateState, &[InstrumentAny]),
+) -> (usize, Vec<InstrumentAny>) {
+    let (pending, mut update_state) = loop {
+        let update_state = instrument_update_state.lock();
+        if update_state.retired {
+            return (0, Vec::new());
         }
 
-        match update_state.compose_instrument(instrument) {
-            Ok(instrument) => pending.push(instrument),
-            Err(e) => log::error!(
-                "Failed to apply live tick to instrument {}: {e}",
-                instrument.id()
-            ),
-        }
-    }
+        let cached = Arc::clone(&instruments_cache.load());
+        let mut pending = Vec::with_capacity(instruments.len());
+        for &(definition, explicit) in instruments {
+            let id = definition.id();
+            let instrument =
+                if snapshot.is_none_or(|snapshot| definition_superseded(snapshot, &cached, id)) {
+                    cached.get(&id).unwrap_or(definition)
+                } else {
+                    definition
+                };
 
+            match update_state.compose_instrument(instrument, cached.get(&id)) {
+                Ok(instrument) => pending.push((instrument, explicit)),
+                Err(e) => log::error!("Failed to apply live tick to instrument {id}: {e}"),
+            }
+        }
+
+        let revision = update_state.tick_revision;
+        drop(update_state);
+        pending.retain(|(instrument, explicit)| {
+            *explicit || filters.iter().all(|filter| filter.accept(instrument))
+        });
+
+        let update_state = instrument_update_state.lock();
+        if update_state.retired {
+            return (0, Vec::new());
+        }
+
+        if update_state.tick_revision == revision && Arc::ptr_eq(&cached, &instruments_cache.load())
+        {
+            break (pending, update_state);
+        }
+    };
+
+    let accepted: Vec<_> = pending
+        .into_iter()
+        .map(|(instrument, _)| instrument)
+        .collect();
+    observe(&mut update_state, &accepted);
     let terminal_conditions = closed_condition_ids.lock();
-    pending.retain(|instrument| {
-        !extract_condition_id(&instrument.id())
-            .is_ok_and(|condition_id| terminal_conditions.contains(&condition_id))
-    });
 
-    if pending.is_empty() {
-        return 0;
+    let pending: Vec<_> = accepted
+        .iter()
+        .filter(|instrument| {
+            !is_instrument_expired_and_not_reported_open(instrument, now_ns)
+                && !extract_condition_id(&instrument.id())
+                    .is_ok_and(|condition_id| terminal_conditions.contains(&condition_id))
+        })
+        .cloned()
+        .collect();
+
+    let total = pending.len();
+    if total != 0 {
+        cache_instruments_unchecked(instruments_cache, token_meta, &pending);
+        publish_instrument_definitions(pending, data_sender);
     }
 
-    cache_instruments_unchecked(instruments_cache, token_meta, &pending);
-    let total = pending.len();
-
-    // Keep the update guard through publication so live tick updates cannot overtake this batch
-    publish_instrument_definitions(pending, data_sender);
-
-    total
+    (total, accepted)
 }
 
 async fn refresh_instruments(
@@ -432,7 +497,7 @@ async fn refresh_instruments(
     config: Option<&PolymarketInstrumentProviderConfig>,
     filters: &[Arc<dyn InstrumentFilter>],
     ctx: &ResolveContext,
-    update_state: &Mutex<InstrumentUpdateState>,
+    recovery: &super::tick_recovery::TickRecovery,
     max_wait: DurationNanos,
 ) -> usize {
     let mut discovery_events = AHashMap::new();
@@ -440,18 +505,27 @@ async fn refresh_instruments(
     let discovery = if config.is_some() || !filters.is_empty() {
         let snapshot = Arc::clone(&ctx.instruments.load());
         let config = config.cloned().unwrap_or_default();
-        match fetch_configured_instruments(http, &config, filters).await {
-            Ok(instruments) => {
-                apply_instrument_refresh(
+        match fetch_configured_candidates(http, &config, filters).await {
+            Ok((mut candidates, explicit)) => {
+                let checks = recovery.observe_batch(&snapshot, candidates.iter().chain(&explicit));
+                retain_first_instruments(&mut candidates);
+
+                let published = apply_instrument_refresh(
                     ctx,
-                    update_state,
+                    &recovery.state,
                     &snapshot,
-                    instruments,
-                    false,
+                    RefreshScope::Discovery {
+                        candidates,
+                        explicit,
+                        filters,
+                    },
                     max_wait,
                     &mut discovery_events,
                 )
-                .await
+                .await;
+
+                recovery.schedule(checks);
+                published
             }
             Err(e) => {
                 log::warn!("Failed to refresh Polymarket discovery instruments: {e}");
@@ -496,17 +570,18 @@ async fn refresh_instruments(
                 }
             };
 
+        let checks = recovery.observe_batch(&snapshot, &instruments);
         total += apply_instrument_refresh(
             ctx,
-            update_state,
+            &recovery.state,
             &snapshot,
-            instruments,
-            true,
+            RefreshScope::Tracked(instruments),
             max_wait,
             &mut discovery_events,
         )
         .await
         .len();
+        recovery.schedule(checks);
     }
 
     total
@@ -609,32 +684,99 @@ async fn apply_instrument_refresh(
     ctx: &ResolveContext,
     update_state: &Mutex<InstrumentUpdateState>,
     snapshot: &AHashMap<InstrumentId, InstrumentAny>,
-    instruments: Vec<InstrumentAny>,
-    tracked_only: bool,
+    scope: RefreshScope<'_>,
     max_wait: DurationNanos,
     discovery_events: &mut AHashMap<InstrumentId, DeferredDiscoveryEvent>,
 ) -> AHashSet<InstrumentId> {
-    let conditions = prepare_refresh_batches(
-        snapshot,
-        instruments,
-        discovery_events,
-        ctx.clock.get_time_ns(),
-    );
-    let (published, resumed) = commit_instrument_refresh(
-        ctx,
-        update_state,
-        snapshot,
-        conditions,
-        tracked_only,
-        max_wait,
-        discovery_events,
-    );
+    let (published, resumed) = {
+        let now = ctx.clock.get_time_ns();
+        let tracked_only = matches!(&scope, RefreshScope::Tracked(_));
+
+        let (state, conditions) = match scope {
+            RefreshScope::Tracked(instruments) => {
+                let conditions =
+                    prepare_refresh_batches(snapshot, instruments, discovery_events, now);
+                (update_state.lock(), conditions)
+            }
+            RefreshScope::Discovery {
+                candidates,
+                explicit,
+                filters,
+            } => loop {
+                let state = update_state.lock();
+                if state.retired || ctx.cancellation_token.is_cancelled() {
+                    return AHashSet::new();
+                }
+
+                let revision = state.tick_revision;
+                let cached = Arc::clone(&ctx.instruments.load());
+
+                #[expect(
+                    clippy::needless_collect,
+                    reason = "Predicates run outside the state lock"
+                )]
+                let effective: Vec<_> = candidates
+                    .iter()
+                    .filter_map(|instrument| {
+                        state
+                            .compose_instrument(instrument, cached.get(&instrument.id()))
+                            .inspect_err(|e| {
+                                log::error!(
+                                    "Failed to compose instrument {}: {e}",
+                                    instrument.id()
+                                );
+                            })
+                            .ok()
+                            .map(|effective| (instrument, effective))
+                    })
+                    .collect();
+
+                drop(state);
+
+                let mut seen = AHashSet::new();
+                let instruments = effective
+                    .into_iter()
+                    .filter(|(_, effective)| filters.iter().all(|f| f.accept(effective)))
+                    .map(|(instrument, _)| instrument)
+                    .chain(&explicit)
+                    .filter(|instrument| seen.insert(instrument.id()))
+                    .cloned()
+                    .collect();
+                let conditions =
+                    prepare_refresh_batches(snapshot, instruments, discovery_events, now);
+                let state = update_state.lock();
+                if state.tick_revision == revision && Arc::ptr_eq(&cached, &ctx.instruments.load())
+                {
+                    break (state, conditions);
+                }
+            },
+        };
+
+        commit_instrument_refresh(
+            ctx,
+            &state,
+            snapshot,
+            conditions,
+            tracked_only,
+            max_wait,
+            discovery_events,
+        )
+    };
 
     for (id, token) in resumed {
         ctx.sync_ws_subscription(id, token).await;
     }
 
     published
+}
+
+enum RefreshScope<'a> {
+    Discovery {
+        candidates: Vec<InstrumentAny>,
+        explicit: Vec<InstrumentAny>,
+        filters: &'a [Arc<dyn InstrumentFilter>],
+    },
+    Tracked(Vec<InstrumentAny>),
 }
 
 struct DeferredDiscoveryEvent {
@@ -676,14 +818,13 @@ fn prepare_refresh_batches(
 
 fn commit_instrument_refresh(
     ctx: &ResolveContext,
-    update_state: &Mutex<InstrumentUpdateState>,
+    update_state: &MutexGuard<'_, InstrumentUpdateState>,
     snapshot: &AHashMap<InstrumentId, InstrumentAny>,
     conditions: AHashMap<String, Vec<InstrumentAny>>,
     tracked_only: bool,
     max_wait: DurationNanos,
     discovery_events: &mut AHashMap<InstrumentId, DeferredDiscoveryEvent>,
 ) -> (AHashSet<InstrumentId>, Vec<(InstrumentId, String)>) {
-    let update_state = update_state.lock();
     let _owners = ctx.apply_mutex.lock();
     if update_state.retired || ctx.cancellation_token.is_cancelled() {
         return (AHashSet::new(), Vec::new());
@@ -721,7 +862,7 @@ fn commit_instrument_refresh(
         }
 
         let updates = prepare_condition_refresh(
-            &update_state,
+            update_state,
             snapshot,
             &cached,
             instruments,
@@ -924,7 +1065,7 @@ fn prepare_instrument_refresh(
     }
 
     state
-        .compose_instrument(&instrument)
+        .compose_instrument(&instrument, current)
         .inspect_err(|e| {
             log::warn!(
                 "Failed to apply live tick to instrument {}: {e}",
@@ -1229,21 +1370,68 @@ fn publish_market_closure_updates(
 
 impl PolymarketDataClient {
     pub(super) async fn bootstrap_instruments(&mut self) -> anyhow::Result<()> {
-        let snapshot =
-            (!self.provider.store().is_initialized()).then(|| Arc::clone(&self.instruments.load()));
-        self.provider.initialize(false).await?;
+        let filters = self.provider.filters();
+        let config = self.provider.config();
+        let configured = config.should_load_all() || config.has_load_ids() || !filters.is_empty();
+        let fetch =
+            configured && (self.reload_instruments || !self.provider.store().is_initialized());
+        let snapshot = fetch.then(|| Arc::clone(&self.instruments.load()));
+        let (candidates, explicit) = if fetch {
+            self.provider.fetch_bootstrap_candidates().await?
+        } else {
+            self.provider.initialize(false).await?;
+            (Vec::new(), Vec::new())
+        };
 
-        let total = cache_and_publish_instruments(
+        let fetched = merge_bootstrap_scopes(&candidates, &explicit);
+        let definitions: Vec<_> = if fetch {
+            fetched
+                .iter()
+                .map(|(instrument, explicit)| (instrument, *explicit))
+                .collect()
+        } else {
+            self.provider
+                .store()
+                .list_all()
+                .into_iter()
+                .map(|instrument| (instrument, true))
+                .collect()
+        };
+
+        let recovery = self.tick_recovery()?;
+        let mut checks = Vec::new();
+
+        let observations = snapshot.is_some().then(|| {
+            TickRecovery::observations(definitions.iter().map(|&(instrument, _)| instrument))
+        });
+
+        let (total, accepted) = cache_and_publish_instruments(
             &self.subscriptions.closed_condition_ids,
             &self.instrument_update_state,
             &self.instruments,
             &self.subscriptions.token_meta,
             &self.data_sender,
             self.clock.get_time_ns(),
-            self.provider.store().list_all(),
+            &definitions,
             snapshot.as_deref(),
+            &filters,
+            |state, accepted| {
+                if let (Some(snapshot), Some(observations)) = (snapshot.as_deref(), observations) {
+                    let admitted: AHashSet<_> = accepted.iter().map(Instrument::id).collect();
+                    let observations = observations
+                        .into_iter()
+                        .filter(|(instrument, _)| admitted.contains(&instrument.id()));
+                    checks = recovery.observe_locked(snapshot, observations, state);
+                }
+            },
         );
 
+        if fetch {
+            self.provider.replace_bootstrap_instruments(accepted);
+        }
+
+        self.reload_instruments = false;
+        recovery.schedule(checks);
         log::debug!("Published {total} Polymarket instruments to data engine");
         Ok(())
     }
@@ -1263,7 +1451,7 @@ impl PolymarketDataClient {
         let filters = self.provider.filters();
         let config = self.config.instrument_config.clone();
         let ctx = self.resolution_context();
-        let update_state = self.instrument_update_state.clone();
+        let recovery = self.tick_recovery()?;
         let max_wait = self
             .config
             .resolve_poll_max_wait_secs
@@ -1282,7 +1470,7 @@ impl PolymarketDataClient {
                 let total = tokio::select! {
                     biased;
                     () = cancellation.cancelled() => break,
-                    total = refresh_instruments(&http, config.as_ref(), &filters, &ctx, &update_state, max_wait) => total,
+                    total = refresh_instruments(&http, config.as_ref(), &filters, &ctx, &recovery, max_wait) => total,
                 };
 
                 if total > 0 {
@@ -1298,6 +1486,49 @@ impl PolymarketDataClient {
         })?;
         Ok(())
     }
+}
+
+fn merge_bootstrap_scopes(
+    candidates: &[InstrumentAny],
+    explicit: &[InstrumentAny],
+) -> Vec<(InstrumentAny, bool)> {
+    let mut indexes = AHashMap::<_, usize>::new();
+    let mut definitions = Vec::new();
+    let mut events = AHashMap::new();
+    let mut event_sources = AHashMap::new();
+    let scoped = candidates
+        .iter()
+        .map(|instrument| (instrument, false))
+        .chain(explicit.iter().map(|instrument| (instrument, true)));
+
+    for (instrument, explicit) in scoped {
+        let id = instrument.id();
+        if let Some(info) = instrument
+            .info()
+            .filter(|info| info.contains_key("gamma_event"))
+        {
+            event_sources.insert(id, info);
+        }
+
+        let index = *indexes.entry(id).or_insert(definitions.len());
+        if index == definitions.len() {
+            definitions.push((instrument, explicit));
+        } else {
+            definitions[index] = (instrument, explicit);
+        }
+    }
+
+    definitions
+        .into_iter()
+        .map(|(instrument, explicit)| {
+            let mut definition = instrument.clone();
+            if let Some(source) = event_sources.get(&instrument.id()) {
+                restore_refresh_event(&mut definition, source, &mut events, instrument.ts_init());
+            }
+
+            (definition, explicit)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1320,7 +1551,7 @@ mod tests {
         serve,
     };
     use nautilus_common::live::runner::replace_data_event_sender;
-    use nautilus_core::UnixNanos;
+    use nautilus_core::{UnixNanos, time::AtomicTime};
     use nautilus_model::{
         data::Data,
         enums::AssetClass,
@@ -1339,7 +1570,7 @@ mod tests {
         common::consts::WS_DEFAULT_SUBSCRIPTIONS,
         config::PolymarketDataClientConfig,
         data::subscriptions::SubscriptionKind,
-        filters::{PredicateFilter, TagFilter},
+        filters::{EventSlugFilter, GammaQueryFilter, PredicateFilter, TagFilter},
         http::{
             clob::PolymarketClobPublicClient, data_api::PolymarketDataApiHttpClient,
             gamma::PolymarketGammaHttpClient,
@@ -1579,15 +1810,17 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let snapshot = Arc::clone(&instruments.load());
 
-        let total = cache_and_publish_instruments(
+        let (total, _) = cache_and_publish_instruments(
             &Arc::new(Mutex::new(AHashSet::new())),
             &instrument_update_state,
             &instruments,
             &token_meta,
             &tx.into(),
             UnixNanos::default(),
-            vec![&provider, &added, &invalid],
+            &[(&provider, true), (&added, true), (&invalid, true)],
             (!replay).then_some(snapshot.as_ref()),
+            &[],
+            |_, _| {},
         );
         let events = std::iter::from_fn(|| rx.try_recv().ok())
             .map(|event| match event {
@@ -1633,15 +1866,17 @@ mod tests {
         let instrument =
             stub_instrument("terminal-token", Price::from("0.01"), Quantity::from("0.1"));
 
-        let total = cache_and_publish_instruments(
+        let (total, _) = cache_and_publish_instruments(
             &closed_condition_ids,
             &instrument_update_state,
             &instruments,
             &token_meta,
             &tx.into(),
             UnixNanos::default(),
-            vec![&instrument],
+            &[(&instrument, true)],
             None,
+            &[],
+            |_, _| {},
         );
 
         assert_eq!(total, 0);
@@ -1665,15 +1900,17 @@ mod tests {
         let token_meta = Arc::new(DashMap::new());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
-        let total = cache_and_publish_instruments(
+        let (total, _) = cache_and_publish_instruments(
             &Arc::new(Mutex::new(AHashSet::new())),
             &Arc::new(Mutex::new(InstrumentUpdateState::default())),
             &instruments,
             &token_meta,
             &tx.into(),
             now_ns,
-            vec![&instrument],
+            &[(&instrument, true)],
             None,
+            &[],
+            |_, _| {},
         );
         let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
 
@@ -1730,7 +1967,7 @@ mod tests {
                 Some(&config),
                 &[],
                 &client.resolution_context(),
-                &client.instrument_update_state,
+                &client.tick_recovery().unwrap(),
                 DurationNanos::MAX,
             )
             .await;
@@ -1872,16 +2109,8 @@ mod tests {
             ..Default::default()
         };
 
-        let refresh = || {
-            refresh_instruments(
-                &http,
-                Some(&config),
-                &[],
-                &ctx,
-                &client.instrument_update_state,
-                max_wait,
-            )
-        };
+        let recovery = client.tick_recovery().unwrap();
+        let refresh = || refresh_instruments(&http, Some(&config), &[], &ctx, &recovery, max_wait);
 
         assert_eq!(refresh().await, 2);
         assert_eq!(
@@ -1955,8 +2184,7 @@ mod tests {
                 &ctx,
                 &client.instrument_update_state,
                 &snapshot,
-                initial,
-                true,
+                RefreshScope::Tracked(initial),
                 max_wait,
                 &mut AHashMap::new(),
             )
@@ -2012,8 +2240,7 @@ mod tests {
             &ctx,
             &client.instrument_update_state,
             &snapshot,
-            updated,
-            true,
+            RefreshScope::Tracked(updated),
             max_wait,
             &mut AHashMap::new(),
         )
@@ -2057,8 +2284,7 @@ mod tests {
             &ctx,
             &client.instrument_update_state,
             &snapshot,
-            refreshed.clone(),
-            true,
+            RefreshScope::Tracked(refreshed.clone()),
             DurationNanos::MAX,
             &mut AHashMap::new(),
         )
@@ -2153,8 +2379,11 @@ mod tests {
             &ctx,
             &client.instrument_update_state,
             &snapshot,
-            vec![discovered[1].clone()],
-            false,
+            RefreshScope::Discovery {
+                candidates: vec![],
+                explicit: vec![discovered[1].clone()],
+                filters: &[],
+            },
             DurationNanos::MAX,
             &mut discovery_events,
         )
@@ -2181,8 +2410,7 @@ mod tests {
             &ctx,
             &client.instrument_update_state,
             &fallback_snapshot,
-            updates,
-            true,
+            RefreshScope::Tracked(updates),
             DurationNanos::MAX,
             &mut discovery_events,
         )
@@ -2203,6 +2431,361 @@ mod tests {
                 info.get("gamma_event").unwrap(),
                 source.info().unwrap().get("gamma_event").unwrap()
             ));
+        }
+    }
+
+    #[rstest]
+    #[case::tracked(true)]
+    #[case::filtered_discovery(false)]
+    #[tokio::test]
+    async fn gamma_refresh_retains_cached_tick_after_parent_event_restoration(
+        #[case] tracked: bool,
+    ) {
+        let mut client = make_client(PolymarketDataClientConfig::default());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        client.data_sender = tx.into();
+        client.clock = Box::leak(Box::new(AtomicTime::new(
+            false,
+            UnixNanos::from(1_800_000_000_000_000_000),
+        )));
+        let ctx = client.resolution_context();
+        let mut previous = tracked_market("2099-01-01T00:00:00Z", "0.03", false);
+        previous.parent_event = Some(Arc::new(
+            from_str(r#"{"id":"123","gameId":"456","category":"Sports"}"#).unwrap(),
+        ));
+        let initial = parse_markets_with_transient(&[previous], UnixNanos::default()).0;
+        cache_instruments_unchecked(&ctx.instruments, &ctx.subscriptions.token_meta, &initial);
+
+        let filters: Vec<Arc<dyn InstrumentFilter>> = if tracked {
+            upsert_resolve_watch_entry_from_instrument(
+                &ctx.watchlist,
+                &initial[0],
+                PositionId::from("P-1"),
+            );
+            vec![]
+        } else {
+            vec![
+                Arc::new(GammaQueryFilter::new(GetGammaMarketsParams::default())),
+                Arc::new(PredicateFilter::new("cached grid", |instrument| {
+                    instrument.price_increment() == Price::from("0.01")
+                })),
+            ]
+        };
+
+        let mut raw: Value =
+            from_str(&tracked_market("2099-12-01T00:00:00Z", "0.07", false).raw).unwrap();
+        raw["orderPriceMinTickSize"] = serde_json::json!(0.001);
+
+        let app = Router::new()
+            .route(
+                "/markets/keyset",
+                get(move || {
+                    let body = serde_json::json!({"markets": [raw]});
+                    async move { Json(body) }
+                }),
+            )
+            .route(
+                "/book",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "tick_size": "0.001", "timestamp": "1800000001000",
+                    }))
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move { serve(listener, app).await.unwrap() });
+        client.clob_public_client =
+            PolymarketClobPublicClient::new(Some(format!("http://{addr}")), 1).unwrap();
+        let http = PolymarketGammaHttpClient::new(
+            Some(format!("http://{addr}")),
+            1,
+            RetryConfig::default(),
+        )
+        .unwrap();
+        let published = refresh_instruments(
+            &http,
+            None,
+            &filters,
+            &ctx,
+            &client.tick_recovery().unwrap(),
+            DurationNanos::MAX,
+        )
+        .await;
+        assert_eq!(published, 2);
+
+        for _ in 0..published {
+            let DataEvent::Data(Data::Instrument(updated)) = rx.try_recv().unwrap() else {
+                panic!("expected tracked instrument");
+            };
+            let info = updated.info().unwrap();
+            assert_eq!(info.get_str("game_id"), Some("456"));
+            assert_eq!(info["fee_schedule"]["rate"], "0.07");
+            assert_eq!(updated.price_increment(), Price::from("0.01"));
+            assert_eq!(
+                ctx.instruments.load()[&updated.id()].price_increment(),
+                updated.price_increment()
+            );
+        }
+
+        if !tracked {
+            client
+                .clock
+                .increment_time(DurationNanos::from_secs(601))
+                .unwrap();
+            let recovery = client.tick_recovery().unwrap();
+            refresh_instruments(&http, None, &filters, &ctx, &recovery, DurationNanos::MAX).await;
+
+            let confirmed = tokio::time::timeout(Duration::from_secs(3), async {
+                let mut ids = AHashSet::new();
+                while ids.len() < initial.len() {
+                    let DataEvent::Data(Data::Instrument(updated)) = rx.recv().await.unwrap()
+                    else {
+                        panic!("expected instrument update");
+                    };
+
+                    if updated.price_increment() == Price::from("0.001") {
+                        assert_eq!(updated.info().unwrap()["fee_schedule"]["rate"], "0.07");
+                        ids.insert(updated.id());
+                    }
+                }
+
+                ids
+            })
+            .await
+            .unwrap();
+
+            assert_eq!(confirmed, initial.iter().map(Instrument::id).collect());
+        }
+    }
+
+    #[rstest]
+    #[case::agreement(true)]
+    #[case::missing_tick(false)]
+    #[tokio::test]
+    async fn gamma_refresh_uses_latest_reported_tick_from_overlapping_filters(
+        #[case] reports_tick: bool,
+    ) {
+        let mut client = make_client(PolymarketDataClientConfig::default());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        client.data_sender = tx.into();
+        client.clock = Box::leak(Box::new(AtomicTime::new(
+            false,
+            UnixNanos::from(1_800_000_000_000_000_000),
+        )));
+        let ctx = client.resolution_context();
+        let previous = tracked_market("2099-01-01T00:00:00Z", "0.03", false);
+        let initial = parse_markets_with_transient(&[previous], UnixNanos::default()).0;
+        cache_instruments_unchecked(&ctx.instruments, &ctx.subscriptions.token_meta, &initial);
+
+        let mut later: Value =
+            from_str(&tracked_market("2099-01-01T00:00:00Z", "0.09", false).raw).unwrap();
+
+        if !reports_tick {
+            later["orderPriceMinTickSize"] = Value::Null;
+        }
+
+        let mut proposal: Value =
+            from_str(&tracked_market("2099-01-01T00:00:00Z", "0.07", false).raw).unwrap();
+        proposal["orderPriceMinTickSize"] = serde_json::json!(0.001);
+
+        let hits = Arc::new(AtomicUsize::new(0));
+
+        let app = Router::new().route(
+            "/markets/keyset",
+            get(move |RawQuery(query): RawQuery| {
+                let row = if query.unwrap_or_default().contains("tag_id=2") {
+                    later.clone()
+                } else {
+                    proposal.clone()
+                };
+
+                async move { Json(serde_json::json!({"markets": [row]})) }
+            }),
+        ).route("/book", get({
+            let hits = hits.clone();
+            move || {
+                hits.fetch_add(1, Ordering::SeqCst);
+                async { Json(serde_json::json!({"tick_size": "0.001", "timestamp": "1800000001000"})) }
+            }
+        }));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { serve(listener, app).await.unwrap() });
+        client.clob_public_client =
+            PolymarketClobPublicClient::new(Some(format!("http://{addr}")), 1).unwrap();
+        let http = PolymarketGammaHttpClient::new(
+            Some(format!("http://{addr}")),
+            1,
+            RetryConfig::default(),
+        )
+        .unwrap();
+
+        let filters: Vec<Arc<dyn InstrumentFilter>> = [1, 2]
+            .into_iter()
+            .map(|tag| {
+                Arc::new(GammaQueryFilter::new(GetGammaMarketsParams {
+                    tag_id: Some(vec![tag]),
+                    ..Default::default()
+                })) as Arc<dyn InstrumentFilter>
+            })
+            .collect();
+
+        let recovery = client.tick_recovery().unwrap();
+
+        refresh_instruments(
+            &http,
+            None,
+            &filters[..1],
+            &ctx,
+            &recovery,
+            DurationNanos::MAX,
+        )
+        .await;
+        assert_eq!(
+            client.instrument_update_state.lock().disagreements.len(),
+            initial.len()
+        );
+
+        client
+            .clock
+            .increment_time(DurationNanos::from_secs(601))
+            .unwrap();
+        refresh_instruments(&http, None, &filters, &ctx, &recovery, DurationNanos::MAX).await;
+
+        let expected_tick = if reports_tick {
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+            Price::from("0.01")
+        } else {
+            let tick = Price::from("0.001");
+
+            let ids = tokio::time::timeout(Duration::from_secs(3), async {
+                let mut ids = AHashSet::new();
+                while ids.len() < initial.len() {
+                    let DataEvent::Data(Data::Instrument(instrument)) = rx.recv().await.unwrap()
+                    else {
+                        panic!("expected instrument update");
+                    };
+
+                    if instrument.price_increment() == tick {
+                        ids.insert(instrument.id());
+                    }
+                }
+
+                ids
+            })
+            .await
+            .unwrap();
+
+            assert_eq!(ids, initial.iter().map(Instrument::id).collect());
+            assert_eq!(hits.load(Ordering::SeqCst), initial.len());
+            tick
+        };
+
+        assert!(
+            client
+                .instrument_update_state
+                .lock()
+                .disagreements
+                .is_empty()
+        );
+
+        for instrument in ctx.instruments.load().values() {
+            assert_eq!(instrument.price_increment(), expected_tick);
+            assert_eq!(instrument.info().unwrap()["fee_schedule"]["rate"], "0.07");
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn gamma_refresh_rechecks_filter_after_live_tick_change() {
+        let client = make_client(PolymarketDataClientConfig::default());
+        let ctx = client.resolution_context();
+        let market = tracked_market("2099-01-01T00:00:00Z", "0.03", false);
+        let instrument = parse_markets_with_transient(&[market], UnixNanos::from(1))
+            .0
+            .remove(0);
+        cache_instrument_unchecked(&ctx.instruments, &ctx.subscriptions.token_meta, &instrument);
+
+        let state = client.instrument_update_state.clone();
+        let token = instrument.raw_symbol().inner();
+        let visits = Arc::new(AtomicUsize::new(0));
+        let count = visits.clone();
+        let filters: Vec<Arc<dyn InstrumentFilter>> = vec![Arc::new(PredicateFilter::new(
+            "cached grid",
+            move |candidate| {
+                if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    state.lock().record_live_tick(
+                        token,
+                        Price::from("0.001").as_decimal(),
+                        UnixNanos::from(2),
+                    );
+                }
+                candidate.price_increment() == Price::from("0.01")
+            },
+        ))];
+        let snapshot = Arc::clone(&ctx.instruments.load());
+
+        let scope = RefreshScope::Discovery {
+            candidates: vec![instrument],
+            explicit: vec![],
+            filters: &filters,
+        };
+
+        let published = apply_instrument_refresh(
+            &ctx,
+            &client.instrument_update_state,
+            &snapshot,
+            scope,
+            DurationNanos::MAX,
+            &mut AHashMap::new(),
+        )
+        .await;
+
+        assert_eq!(visits.load(Ordering::SeqCst), 2);
+        assert!(published.is_empty());
+    }
+
+    #[rstest]
+    #[case::filter_for_cached_tick("0.01", true)]
+    #[case::filter_for_gamma_tick("0.001", false)]
+    fn selection_applies_predicate_to_effective_tick(#[case] wanted: &str, #[case] accepted: bool) {
+        let client = make_client(PolymarketDataClientConfig::default());
+        let ctx = client.resolution_context();
+        let market = tracked_market("2099-01-01T00:00:00Z", "0.03", false);
+        let cached =
+            parse_markets_with_transient(std::slice::from_ref(&market), UnixNanos::from(1))
+                .0
+                .remove(0);
+        cache_instrument_unchecked(&ctx.instruments, &ctx.subscriptions.token_meta, &cached);
+        let snapshot = Arc::clone(&ctx.instruments.load());
+        let mut raw: Value = from_str(&market.raw).unwrap();
+        raw["orderPriceMinTickSize"] = serde_json::json!(0.001);
+        let fetched = parse_markets_with_transient(&[from_value(raw).unwrap()], UnixNanos::from(2))
+            .0
+            .remove(0);
+        assert_eq!(fetched.price_increment(), Price::from("0.001"));
+
+        let wanted = Price::from(wanted);
+        let selected = select_current_instrument(
+            &client.instrument_update_state,
+            &ctx.instruments,
+            &snapshot,
+            &fetched,
+            |instrument| instrument.price_increment() == wanted,
+            &ctx.cancellation_token,
+        );
+
+        match selected {
+            Ok(selected) => {
+                assert!(accepted);
+                assert_eq!(selected.instrument.price_increment(), Price::from("0.01"));
+            }
+            Err(InstrumentSelectionError::Filtered) => assert!(!accepted),
+            Err(InstrumentSelectionError::Unavailable) => panic!("expected a selection"),
         }
     }
 
@@ -2232,7 +2815,7 @@ mod tests {
         );
         let (published, _) = commit_instrument_refresh(
             &ctx,
-            &client.instrument_update_state,
+            &client.instrument_update_state.lock(),
             &snapshot,
             conditions,
             false,
@@ -2578,6 +3161,284 @@ mod tests {
 
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         addr
+    }
+
+    #[rstest]
+    #[case::effective_tick("0.01", true, false)]
+    #[case::gamma_tick("0.001", false, false)]
+    #[case::event_filter_and_load_ids("0.01", true, true)]
+    #[tokio::test]
+    async fn bootstrap_filters_effective_tick_and_preserves_explicit_event(
+        #[case] tick: &str,
+        #[case] bulk_accepted: bool,
+        #[case] event_filter: bool,
+    ) {
+        let mut market = past_end_open_market();
+        market["endDate"] = serde_json::json!("2099-01-01T00:00:00Z");
+        market["orderPriceMinTickSize"] = serde_json::json!(0.01);
+        let cached = parse_markets_with_transient(
+            &[from_value(market.clone()).unwrap()],
+            UnixNanos::default(),
+        )
+        .0;
+        market["orderPriceMinTickSize"] = serde_json::json!(0.001);
+        market["question"] = serde_json::json!("Refreshed question");
+
+        let mut explicit = market.clone();
+        explicit["conditionId"] = serde_json::json!(format!("0x{}", "a".repeat(64)));
+        explicit["clobTokenIds"] = serde_json::json!(r#"["1234","5678"]"#);
+        explicit["events"] = serde_json::json!([{"id": "300"}]);
+        let event = serde_json::json!({
+            "id": "300",
+            "slug": "explicit-event",
+            "title": "Explicit event",
+            "markets": [explicit.clone()],
+        });
+
+        if event_filter {
+            explicit["orderPriceMinTickSize"] = serde_json::json!(0.0001);
+        }
+
+        let explicit_ids = parse_markets_with_transient(
+            &[from_value(explicit.clone()).unwrap()],
+            UnixNanos::default(),
+        )
+        .0;
+        assert_eq!(explicit_ids.len(), 2);
+        let gamma = parse_markets_with_transient(
+            &[from_value(market.clone()).unwrap()],
+            UnixNanos::default(),
+        )
+        .0;
+
+        let app = Router::new()
+            .route(
+                "/markets/keyset",
+                get(move |RawQuery(query): RawQuery| {
+                    let result = if query.unwrap_or_default().contains("condition_ids=") {
+                        StatusCode::BAD_REQUEST.into_response()
+                    } else {
+                        Json(serde_json::json!({"markets": [market, explicit]})).into_response()
+                    };
+
+                    async move { result }
+                }),
+            )
+            .route("/events", get(move || async move { Json([event]) }))
+            .route("/book", get(std::future::pending::<Json<Value>>));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { serve(listener, app).await.unwrap() });
+        let http = PolymarketGammaHttpClient::new(
+            Some(format!("http://{addr}")),
+            1,
+            RetryConfig::default(),
+        )
+        .unwrap();
+
+        let config = PolymarketInstrumentProviderConfig {
+            event_slugs: (!event_filter).then(|| vec!["explicit-event".into()]),
+            load_ids: event_filter.then(|| explicit_ids.iter().map(Instrument::id).collect()),
+            ..Default::default()
+        };
+
+        let wanted = Price::from(tick);
+        let mut filters: Vec<Arc<dyn InstrumentFilter>> = vec![
+            Arc::new(GammaQueryFilter::new(GetGammaMarketsParams::default())),
+            Arc::new(PredicateFilter::new("effective tick", move |instrument| {
+                instrument.price_increment() == wanted
+            })),
+        ];
+
+        if event_filter {
+            filters.insert(
+                0,
+                Arc::new(EventSlugFilter::from_slugs(vec!["explicit-event".into()])),
+            );
+        }
+
+        let mut client = make_client(PolymarketDataClientConfig::default());
+        client.clob_public_client =
+            PolymarketClobPublicClient::new(Some(format!("http://{addr}")), 1).unwrap();
+        client.clock = Box::leak(Box::new(AtomicTime::new(
+            false,
+            UnixNanos::from(1_800_000_000_000_000_000),
+        )));
+        client.provider = crate::providers::PolymarketInstrumentProvider::with_filters(
+            http,
+            Some(config),
+            filters,
+        )
+        .unwrap();
+        cache_instruments_unchecked(
+            &client.instruments,
+            &client.subscriptions.token_meta,
+            &cached,
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        client.data_sender = tx.into();
+        if !bulk_accepted {
+            let recovery = client.tick_recovery().unwrap();
+            let snapshot = Arc::clone(&client.instruments.load());
+            assert!(recovery.observe_batch(&snapshot, &gamma).is_empty());
+            client
+                .clock
+                .increment_time(DurationNanos::from_secs(601))
+                .unwrap();
+        }
+
+        client.bootstrap_instruments().await.unwrap();
+        assert!(
+            client.tasks.is_empty(),
+            "rejected candidates must not start CLOB recovery"
+        );
+
+        let published: AHashMap<_, _> = from_fn(|| rx.try_recv().ok())
+            .map(|event| match event {
+                DataEvent::Data(Data::Instrument(instrument)) => (instrument.id(), instrument),
+                _ => panic!("expected instrument"),
+            })
+            .collect();
+
+        assert_eq!(published.len(), if bulk_accepted { 4 } else { 2 });
+
+        for instrument in cached {
+            assert_eq!(published.contains_key(&instrument.id()), bulk_accepted);
+
+            if bulk_accepted {
+                let instrument = &published[&instrument.id()];
+                assert_eq!(instrument.price_increment(), Price::from("0.01"));
+                assert!(
+                    instrument
+                        .info()
+                        .unwrap()
+                        .get_str("gamma_market")
+                        .unwrap()
+                        .contains("Refreshed question")
+                );
+            }
+        }
+
+        for instrument in explicit_ids {
+            let published = &published[&instrument.id()];
+
+            let tick = if event_filter { "0.0001" } else { "0.001" };
+            assert_eq!(published.price_increment(), Price::from(tick));
+            assert!(published.info().unwrap().contains_key("gamma_event"));
+        }
+    }
+
+    #[rstest]
+    fn bootstrap_merges_event_metadata_into_later_market_definition() {
+        let mut event_row = tracked_market("2099-01-01T00:00:00Z", "0.02", false);
+        event_row.parent_event = Some(Arc::new(
+            from_str(r#"{"id":"123","gameId":"456","category":"Sports"}"#).unwrap(),
+        ));
+        event_row.game_id = Some("456".into());
+        let event_definition = parse_markets_with_transient(&[event_row], UnixNanos::from(1))
+            .0
+            .swap_remove(0);
+        let mut raw: Value =
+            from_str(&tracked_market("2099-02-01T00:00:00Z", "0.03", false).raw).unwrap();
+        raw["orderPriceMinTickSize"] = serde_json::json!(0.001);
+        let market_definition =
+            parse_markets_with_transient(&[from_value(raw).unwrap()], UnixNanos::from(2))
+                .0
+                .swap_remove(0);
+        let expected_id = market_definition.id();
+        let expected_expiry = market_definition.expiration_ns();
+
+        let definitions = merge_bootstrap_scopes(&[], &[event_definition, market_definition]);
+
+        let [(merged, true)] = definitions.as_slice() else {
+            panic!("expected one explicit definition");
+        };
+
+        assert_eq!(merged.id(), expected_id);
+        assert_eq!(merged.expiration_ns(), expected_expiry);
+        assert_eq!(merged.price_increment(), Price::from("0.001"));
+        let metadata = merged.info().unwrap();
+        assert_eq!(metadata.get_str("game_id"), Some("456"));
+        assert!(metadata.contains_key("gamma_event"));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn reset_bootstrap_reloads_current_tick() {
+        let market = tracked_market("2099-01-01T00:00:00Z", "0.03", false);
+        let id = parse_markets_with_transient(std::slice::from_ref(&market), UnixNanos::default())
+            .0[0]
+            .id();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        let app = Router::new().route(
+            "/markets/keyset",
+            get(move || {
+                let mut raw: Value = from_str(&market.raw).unwrap();
+                let request = count.fetch_add(1, Ordering::SeqCst);
+                let markets = match request {
+                    0 => vec![raw],
+                    1 => {
+                        raw["orderPriceMinTickSize"] = serde_json::json!(0.001);
+                        vec![raw]
+                    }
+                    _ => vec![],
+                };
+
+                async move { Json(serde_json::json!({"markets": markets})) }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { serve(listener, app).await.unwrap() });
+        let http = PolymarketGammaHttpClient::new(
+            Some(format!("http://{addr}")),
+            1,
+            RetryConfig::default(),
+        )
+        .unwrap();
+        let config = crate::config::PolymarketInstrumentProviderConfig {
+            load_ids: Some(vec![id]),
+            ..Default::default()
+        };
+        let mut client = make_client(PolymarketDataClientConfig::default());
+        client.provider =
+            crate::providers::PolymarketInstrumentProvider::new(http, Some(config)).unwrap();
+
+        client.bootstrap_instruments().await.unwrap();
+        assert_eq!(
+            client.instruments.load()[&id].price_increment(),
+            Price::from("0.01")
+        );
+
+        client.reset_client();
+        client
+            .await_tasks_with_timeout(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        client.tasks.start_generation().unwrap();
+        client.cancellation_token = client.tasks.cancellation_token();
+        client.bootstrap_instruments().await.unwrap();
+
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            client.instruments.load()[&id].price_increment(),
+            Price::from("0.001")
+        );
+
+        client.reset_client();
+        client
+            .await_tasks_with_timeout(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        client.tasks.start_generation().unwrap();
+        client.cancellation_token = client.tasks.cancellation_token();
+        client.bootstrap_instruments().await.unwrap();
+
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert_eq!(client.provider.store().count(), 0);
+        assert!(!client.instruments.contains_key(&id));
     }
 
     #[rstest]

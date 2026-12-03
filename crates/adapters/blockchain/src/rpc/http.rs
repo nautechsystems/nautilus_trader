@@ -1186,7 +1186,7 @@ pub(crate) mod tests {
 
         let chain_id = client.chain_id().await.unwrap();
 
-        assert_eq!(chain_id, 42_161);
+        assert_eq!(chain_id, 42161);
         assert_eq!(state.recorded_requests().len(), 1);
     }
 

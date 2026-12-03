@@ -1015,7 +1015,10 @@ mod tests {
         };
 
         let result = if supplied {
-            let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+            let provider = InteractiveBrokersInstrumentProvider::new(
+                InteractiveBrokersInstrumentProviderConfig::default(),
+            )
+            .unwrap();
 
             HistoricalInteractiveBrokersClient::connect_with_provider(provider, config).await
         } else {

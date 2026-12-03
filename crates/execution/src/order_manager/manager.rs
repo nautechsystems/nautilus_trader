@@ -36,6 +36,12 @@ use nautilus_model::{
 
 use super::OrderManagerAction;
 
+struct OuoResize {
+    requested: Quantity,
+    target: Quantity,
+    filled_at_request: Quantity,
+}
+
 /// Manages the lifecycle and state of orders with contingency handling.
 ///
 /// The order manager is responsible for managing local order state, handling
@@ -48,6 +54,7 @@ pub struct OrderManager {
     active_local: bool,
     submit_order_commands: AHashMap<ClientOrderId, SubmitOrder>,
     oto_target_quantities: AHashMap<ClientOrderId, Quantity>,
+    ouo_resizes: AHashMap<ClientOrderId, OuoResize>,
 }
 
 impl Debug for OrderManager {
@@ -71,6 +78,7 @@ impl OrderManager {
             active_local,
             submit_order_commands: AHashMap::new(),
             oto_target_quantities: AHashMap::new(),
+            ouo_resizes: AHashMap::new(),
         }
     }
 
@@ -98,6 +106,7 @@ impl OrderManager {
     pub fn reset(&mut self) {
         self.submit_order_commands.clear();
         self.oto_target_quantities.clear();
+        self.ouo_resizes.clear();
     }
 
     /// Cancels an order if it's not already pending cancellation or closed.
@@ -204,6 +213,7 @@ impl OrderManager {
             OrderEventAny::Denied(event) => {
                 self.submit_order_commands.remove(&event.client_order_id);
                 self.oto_target_quantities.remove(&event.client_order_id);
+                self.ouo_resizes.remove(&event.client_order_id);
                 let order = self.cache.borrow().order_owned(&event.client_order_id);
 
                 match order {
@@ -221,21 +231,54 @@ impl OrderManager {
             OrderEventAny::Expired(event) => self.handle_order_expired(*event),
             OrderEventAny::Updated(event) => self.handle_order_updated(*event),
             OrderEventAny::ModifyDenied(_) | OrderEventAny::ModifyRejected(_) => {
-                let client_order_id = event.client_order_id();
-                if !self
-                    .cache
-                    .borrow()
-                    .order(&client_order_id)
-                    .is_some_and(|order| order.has_pending_update_command())
-                {
-                    self.oto_target_quantities.remove(&client_order_id);
-                }
-
-                Vec::new()
+                self.handle_modify_refused(event.client_order_id())
+            }
+            OrderEventAny::CancelDenied(_) | OrderEventAny::CancelRejected(_) => {
+                self.handle_cancel_refused(event.client_order_id())
             }
             OrderEventAny::Filled(event) => self.handle_order_filled(event),
             _ => Vec::new(),
         }
+    }
+
+    fn handle_modify_refused(&mut self, id: ClientOrderId) -> Vec<OrderManagerAction> {
+        let order = self.cache.borrow().order_owned(&id);
+        if order
+            .as_ref()
+            .is_some_and(Order::has_pending_update_command)
+        {
+            return Vec::new();
+        }
+
+        self.oto_target_quantities.remove(&id);
+
+        let Some(order) = order else {
+            self.ouo_resizes.remove(&id);
+            return Vec::new();
+        };
+
+        let filled_during_increase = self.ouo_resizes.get(&id).is_some_and(|resize| {
+            resize.requested > order.quantity() && order.filled_qty() > resize.filled_at_request
+        });
+
+        if let Some(actions) = self.handle_ouo_resize_response(&order, None) {
+            actions
+        } else if filled_during_increase && order.contingency_type() == Some(ContingencyType::Ouo) {
+            self.handle_contingencies_resize(&order, true)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn handle_cancel_refused(&mut self, id: ClientOrderId) -> Vec<OrderManagerAction> {
+        if !self.ouo_resizes.contains_key(&id) {
+            return Vec::new();
+        }
+
+        let order = self.cache.borrow().order_owned(&id);
+        order
+            .and_then(|order| self.handle_ouo_resize_response(&order, None))
+            .unwrap_or_default()
     }
 
     /// Handles an order rejected event and manages any contingent orders.
@@ -279,6 +322,11 @@ impl OrderManager {
             self.oto_target_quantities.remove(&updated.client_order_id);
         }
 
+        if let Some(ouo_actions) = self.handle_ouo_resize_response(&order, Some(updated.quantity)) {
+            actions.extend(ouo_actions);
+            return actions;
+        }
+
         // A later fill or terminal event that closed the source handles its contingencies instead
         if order.contingency_type().is_some() && !self.is_closed_by_later_event(&order, &updated) {
             actions.extend(self.handle_contingencies_update(&order));
@@ -302,6 +350,7 @@ impl OrderManager {
 
         if !self.should_manage_order(&order) || order.is_closed() {
             self.oto_target_quantities.remove(&filled.client_order_id);
+            self.ouo_resizes.remove(&filled.client_order_id);
         }
 
         match order.contingency_type() {
@@ -445,6 +494,14 @@ impl OrderManager {
 
     /// Returns cancellation and quantity-update actions for linked orders.
     pub fn handle_contingencies(&mut self, order: &OrderAny) -> Vec<OrderManagerAction> {
+        self.handle_contingencies_resize(order, false)
+    }
+
+    fn handle_contingencies_resize(
+        &mut self,
+        order: &OrderAny,
+        reduce_ouo_only: bool,
+    ) -> Vec<OrderManagerAction> {
         let mut actions = Vec::new();
 
         let (filled_qty, leaves_qty, is_spawn_active) =
@@ -536,15 +593,13 @@ impl OrderManager {
                     actions.extend(self.cancel_order(&contingent_order));
                 }
                 Some(ContingencyType::Ouo) => {
-                    if (leaves_qty.is_zero() && order.exec_spawn_id().is_some())
-                        || (order.is_closed()
-                            && (order.exec_spawn_id().is_none() || !is_spawn_active))
-                        || contingent_order.filled_qty() >= leaves_qty
-                    {
-                        actions.extend(self.cancel_order(&contingent_order));
-                    } else if leaves_qty != contingent_order.leaves_qty() {
-                        actions.extend(self.modify_order_quantity(&contingent_order, leaves_qty));
-                    }
+                    actions.extend(self.sync_ouo_after_fill(
+                        order,
+                        &contingent_order,
+                        leaves_qty,
+                        is_spawn_active,
+                        reduce_ouo_only,
+                    ));
                 }
                 _ => {}
             }
@@ -650,16 +705,17 @@ impl OrderManager {
 
                     actions.extend(self.sync_oto_quantity(&contingent_order, child_quantity));
                 }
-                // Siblings already tracking the same remaining quantity need no action, which also
-                // ends the reciprocal update a resize triggers.
-                Some(ContingencyType::Ouo) if leaves_qty == contingent_order.leaves_qty() => {}
+                Some(ContingencyType::Ouo)
+                    if leaves_qty
+                        == self.ouo_resize_leaves(
+                            &contingent_order,
+                            contingent_order.leaves_qty(),
+                        ) => {}
                 Some(ContingencyType::Ouo) if contingent_order.filled_qty() >= quantity => {
                     actions.extend(self.cancel_order(&contingent_order));
                 }
                 Some(ContingencyType::Ouo) => {
-                    // The modify sets the sibling's total quantity, so add back its own fills
-                    let quantity = contingent_order.filled_qty() + leaves_qty;
-                    actions.extend(self.modify_order_quantity(&contingent_order, quantity));
+                    actions.extend(self.sync_ouo_quantity(&contingent_order, leaves_qty));
                 }
                 _ => {}
             }
@@ -674,6 +730,7 @@ impl OrderManager {
     ) -> Vec<OrderManagerAction> {
         let client_order_id = event.client_order_id();
         self.oto_target_quantities.remove(&client_order_id);
+        self.ouo_resizes.remove(&client_order_id);
 
         let Some(order) = self.cache.borrow().order_owned(&client_order_id) else {
             log::error!(
@@ -865,5 +922,153 @@ impl OrderManager {
 
         self.oto_target_quantities.insert(client_order_id, quantity);
         self.modify_order_quantity(order, quantity)
+    }
+
+    fn sync_ouo_after_fill(
+        &mut self,
+        order: &OrderAny,
+        sibling: &OrderAny,
+        leaves_qty: Quantity,
+        is_spawn_active: bool,
+        only_reduce: bool,
+    ) -> Vec<OrderManagerAction> {
+        let target_leaves = self.ouo_resize_leaves(order, leaves_qty);
+        if only_reduce && target_leaves >= self.ouo_resize_leaves(sibling, sibling.leaves_qty()) {
+            return Vec::new();
+        }
+
+        if (order.is_closed() && !is_spawn_active) || sibling.filled_qty() >= target_leaves {
+            self.cancel_order(sibling)
+        } else {
+            self.sync_ouo_quantity(sibling, target_leaves)
+        }
+    }
+
+    fn ouo_resize_leaves(&self, order: &OrderAny, leaves_qty: Quantity) -> Quantity {
+        let Some(resize) = self.ouo_resizes.get(&order.client_order_id()) else {
+            return leaves_qty;
+        };
+
+        let order_leaves = order.leaves_qty();
+        let non_working_qty = order.quantity().saturating_sub(order_leaves);
+        let projected = resize
+            .target
+            .checked_sub(non_working_qty)
+            .unwrap_or_else(|| Quantity::zero(resize.target.precision));
+
+        // For a spawned order, retain the leaves of the other slices
+        leaves_qty
+            .checked_sub(order_leaves)
+            .and_then(|other| other.checked_add(projected))
+            .unwrap_or(leaves_qty)
+    }
+
+    fn sync_ouo_quantity(
+        &mut self,
+        order: &OrderAny,
+        leaves_qty: Quantity,
+    ) -> Vec<OrderManagerAction> {
+        let non_working_qty = order.quantity().saturating_sub(order.leaves_qty());
+
+        let Some(quantity) = non_working_qty.checked_add(leaves_qty) else {
+            log::error!(
+                "OUO quantity overflow for order {}",
+                order.client_order_id()
+            );
+            return Vec::new();
+        };
+
+        self.request_ouo_resize(order, quantity)
+    }
+
+    fn request_ouo_resize(
+        &mut self,
+        order: &OrderAny,
+        quantity: Quantity,
+    ) -> Vec<OrderManagerAction> {
+        let id = order.client_order_id();
+        if let Some(resize) = self.ouo_resizes.get_mut(&id) {
+            resize.target = quantity;
+            return Vec::new();
+        }
+
+        if order.quantity() == quantity || order.has_pending_cancel_command() {
+            return Vec::new();
+        }
+
+        let quantity = self.ouo_resize_precision(order, quantity);
+
+        // The emulator applies local updates directly to the cache without an acknowledgement
+        if self.active_local {
+            return self.modify_order_quantity(order, quantity);
+        }
+
+        self.ouo_resizes.insert(
+            id,
+            OuoResize {
+                requested: quantity,
+                target: quantity,
+                filled_at_request: order.filled_qty(),
+            },
+        );
+
+        self.modify_order_quantity(order, quantity)
+    }
+
+    fn ouo_resize_precision(&self, order: &OrderAny, quantity: Quantity) -> Quantity {
+        let cache = self.cache.borrow();
+
+        let Some(instrument) = cache.instrument(&order.instrument_id()) else {
+            return quantity;
+        };
+
+        let precision = instrument.size_precision();
+        if quantity.precision <= precision {
+            return quantity;
+        }
+
+        Quantity::from_decimal_dp(quantity.as_decimal(), precision)
+            .ok()
+            .filter(|normalized| *normalized == quantity)
+            .unwrap_or(quantity)
+    }
+
+    fn handle_ouo_resize_response(
+        &mut self,
+        order: &OrderAny,
+        updated_quantity: Option<Quantity>,
+    ) -> Option<Vec<OrderManagerAction>> {
+        let id = order.client_order_id();
+        let resize = self.ouo_resizes.get(&id)?;
+        if updated_quantity.is_some_and(|quantity| quantity != resize.requested) {
+            self.ouo_resizes.remove(&id);
+            return None;
+        }
+
+        if order.has_pending_update_command() {
+            return Some(Vec::new());
+        }
+
+        let target = resize.target;
+        let queued = target != resize.requested;
+        if queued && order.has_pending_cancel_command() {
+            return Some(Vec::new());
+        }
+
+        self.ouo_resizes.remove(&id);
+
+        if !self.should_manage_order(order) || order.is_closed() {
+            return None;
+        }
+
+        if order.quantity() == target {
+            Some(Vec::new())
+        } else if !queued {
+            None
+        } else if order.filled_qty() >= target {
+            Some(self.cancel_order(order))
+        } else {
+            Some(self.request_ouo_resize(order, target))
+        }
     }
 }

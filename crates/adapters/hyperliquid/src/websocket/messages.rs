@@ -407,7 +407,7 @@ pub enum HyperliquidWsMessage {
     UserNonFundingLedgerUpdates { data: serde_json::Value },
     /// Active asset context.
     ActiveAssetCtx { data: WsActiveAssetCtxData },
-    /// Active spot asset context (same data as ActiveAssetCtx, different channel name).
+    /// Active spot asset context (same data as `ActiveAssetCtx`, different channel name).
     ActiveSpotAssetCtx { data: WsActiveAssetCtxData },
     /// Active asset data.
     ActiveAssetData { data: WsActiveAssetData },

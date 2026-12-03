@@ -719,6 +719,14 @@ impl DatabaseQueries {
         con: &mut ConnectionManager,
         pattern: String,
     ) -> anyhow::Result<Vec<String>> {
+        Self::scan_keys_with_progress(con, pattern, || {}).await
+    }
+
+    async fn scan_keys_with_progress(
+        con: &mut ConnectionManager,
+        pattern: String,
+        on_reply: impl Fn() + Send + Sync,
+    ) -> anyhow::Result<Vec<String>> {
         let mut result = Vec::new();
         let mut cursor = 0_u64;
 
@@ -731,6 +739,7 @@ impl DatabaseQueries {
                 .arg(5000)
                 .query_async(con)
                 .await?;
+            on_reply();
 
             let (new_cursor, keys) = scan_result;
             result.extend(keys);
@@ -787,6 +796,15 @@ impl DatabaseQueries {
         keys: &[String],
         batch_size: usize,
     ) -> anyhow::Result<Vec<Option<Bytes>>> {
+        Self::read_bulk_batched_with_progress(con, keys, batch_size, || {}).await
+    }
+
+    async fn read_bulk_batched_with_progress(
+        con: &ConnectionManager,
+        keys: &[String],
+        batch_size: usize,
+        on_reply: impl Fn() + Send + Sync,
+    ) -> anyhow::Result<Vec<Option<Bytes>>> {
         if batch_size == 0 {
             anyhow::bail!("`batch_size` must be greater than zero");
         }
@@ -802,6 +820,7 @@ impl DatabaseQueries {
 
             let results: Vec<Option<Vec<u8>>> =
                 redis::cmd("MGET").arg(chunk).query_async(&mut con).await?;
+            on_reply();
 
             all_results.extend(results.into_iter().map(|opt| opt.map(Bytes::from)));
         }
@@ -963,20 +982,31 @@ impl DatabaseQueries {
         encoding: SerializationEncoding,
         batch_size: usize,
     ) -> anyhow::Result<AHashMap<Ustr, Currency>> {
+        Self::load_currencies_batched_with_progress(con, trader_key, encoding, batch_size, || {})
+            .await
+    }
+
+    pub(crate) async fn load_currencies_batched_with_progress(
+        con: &ConnectionManager,
+        trader_key: &str,
+        encoding: SerializationEncoding,
+        batch_size: usize,
+        on_reply: impl Fn() + Send + Sync,
+    ) -> anyhow::Result<AHashMap<Ustr, Currency>> {
         let mut currencies = AHashMap::new();
         let prefix = format!("{trader_key}{REDIS_DELIMITER}{CURRENCIES}{REDIS_DELIMITER}");
         let pattern = format!("{prefix}*");
         log::debug!("Loading {pattern}");
 
         let mut con = con.clone();
-        let keys = Self::scan_keys(&mut con, pattern).await?;
-
+        let keys = Self::scan_keys_with_progress(&mut con, pattern, &on_reply).await?;
         if keys.is_empty() {
             return Ok(currencies);
         }
 
         // Use bulk loading with MGET for efficiency
-        let bulk_values = Self::read_bulk_batched(&con, &keys, batch_size).await?;
+        let bulk_values =
+            Self::read_bulk_batched_with_progress(&con, &keys, batch_size, &on_reply).await?;
 
         // Process the bulk results
         for (key, value_opt) in keys.iter().zip(bulk_values.iter()) {

@@ -47,6 +47,7 @@ use nautilus_polymarket::{
     signing::eip712::{PolymarketApproval, approval_plan, approval_plan_v2},
 };
 use rust_decimal::Decimal;
+use zeroize::Zeroizing;
 
 const DEFAULT_POLYGON_RPC_URL: &str = "https://polygon.drpc.org";
 const POLYGON_CHAIN_ID: u64 = 137;
@@ -66,8 +67,11 @@ alloy::sol! {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
-    let private_key =
-        std::env::var("POLYMARKET_PK").expect("POLYMARKET_PK environment variable must be set");
+
+    let private_key = Zeroizing::new(
+        std::env::var("POLYMARKET_PK").expect("POLYMARKET_PK environment variable must be set"),
+    );
+
     let rpc_url =
         std::env::var("POLYGON_RPC_URL").unwrap_or_else(|_| DEFAULT_POLYGON_RPC_URL.to_string());
 

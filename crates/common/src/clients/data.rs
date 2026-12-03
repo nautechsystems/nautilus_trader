@@ -65,6 +65,11 @@ pub trait DataClient {
     /// Returns the optional venue this client is associated with.
     fn venue(&self) -> Option<Venue>;
 
+    /// Returns whether a venue-less client can become the default without explicit routing.
+    fn allows_implicit_default_routing(&self) -> bool {
+        true
+    }
+
     /// Starts the data client.
     ///
     /// # Errors

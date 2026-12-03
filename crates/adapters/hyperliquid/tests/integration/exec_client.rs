@@ -25,7 +25,7 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Once,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -105,6 +105,7 @@ use nautilus_network::{
     http::{HttpClient, Method},
     websocket::TransportBackend,
 };
+use parking_lot::Mutex;
 use rstest::rstest;
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
@@ -8067,6 +8068,127 @@ async fn test_query_order_fill_during_history_collection_books_once(#[case] trac
     client.disconnect().await.unwrap();
 }
 
+struct QueryOrderWarnings(Mutex<Vec<String>>);
+
+impl log::Log for QueryOrderWarnings {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() == log::Level::Warn
+            && metadata.target() == "nautilus_hyperliquid::execution"
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            self.0.lock().push(record.args().to_string());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+#[rstest]
+#[case::complete_history(None, false)]
+#[case::invalid_unrelated_timestamp(Some("time"), false)]
+#[case::missing_unrelated_fee(Some("fee"), false)]
+#[case::invalid_matching_timestamp(Some("time"), true)]
+#[case::missing_matching_closed_pnl(Some("closedPnl"), true)]
+#[case::invalid_matching_price(Some("px"), true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_query_order_defers_unrepresentable_commission(
+    #[case] invalid_field: Option<&str>,
+    #[case] invalid_matching_row: bool,
+) {
+    static WARNINGS: QueryOrderWarnings = QueryOrderWarnings(Mutex::new(Vec::new()));
+    static INSTALL: Once = Once::new();
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    let _capture_guard = LOCK.lock().await;
+    INSTALL.call_once(|| {
+        log::set_logger(&WARNINGS).unwrap();
+        log::set_max_level(log::LevelFilter::Warn);
+    });
+
+    WARNINGS.0.lock().clear();
+    let state = query_recovery_state().await;
+    let mut fills = query_recovery_fills();
+    fills[1]["fee"] = json!("100000000000000");
+
+    if let Some(field) = invalid_field {
+        let invalid = if invalid_matching_row {
+            &mut fills[1]
+        } else {
+            let unrelated = user_fill("ETH", 123);
+            fills.as_array_mut().unwrap().insert(0, unrelated);
+            &mut fills[0]
+        };
+
+        match field {
+            "time" => invalid[field] = json!(u64::MAX),
+            "px" => invalid[field] = json!("1000000000000000000"),
+            _ => {
+                invalid.as_object_mut().unwrap().remove(field).unwrap();
+            }
+        }
+    }
+
+    *state.user_fills_response.lock().await = Some(fills);
+    let order = query_recovery_order();
+    let coid = order.client_order_id();
+    let (mut client, mut rx, cache, mut engine) =
+        query_recovery_client(state.clone(), order.clone()).await;
+    let query = make_query_order_cmd(coid, order.venue_order_id());
+
+    client.query_order(query.clone()).unwrap();
+    wait_until_async(
+        || async { client.pending_tasks_all_finished() },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    assert!(apply_query_events(&mut engine, &mut rx).is_empty());
+    assert!(WARNINGS.0.lock().iter().any(|message| {
+        message.starts_with("query_order failed: failed to recover fills for O-QUERY-RECOVER")
+            && message.contains("venue order 900029")
+            && message.contains("Failed to create commission from fee")
+    }));
+
+    {
+        let cache = cache.borrow();
+        let current = cache.order(&coid).unwrap();
+        assert_eq!(current.status(), OrderStatus::Accepted);
+        assert_eq!(current.filled_qty(), Quantity::from("0.00000"));
+        assert_eq!(current.events_ref(), order.events_ref());
+        assert!(current.trade_ids().is_empty());
+        assert!(current.commissions().is_empty());
+        assert!(
+            cache
+                .positions_open(None, None, None, None, None)
+                .is_empty()
+        );
+    }
+
+    *state.user_fills_response.lock().await = Some(query_recovery_fills());
+
+    let fees = [
+        (Money::from("0.010 USDC"), Currency::USD()),
+        (Money::from("-0.002 USDC"), Currency::USD()),
+    ];
+
+    for expected_reports in [2, 0] {
+        client.query_order(query.clone()).unwrap();
+        wait_until_async(
+            || async { client.pending_tasks_all_finished() },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        let reports = apply_query_events(&mut engine, &mut rx);
+        assert_eq!(reports.len(), expected_reports);
+        assert_query_recovery_cache(&cache.borrow(), coid, &[Money::from("0.008 USDC")], fees);
+    }
+
+    client.disconnect().await.unwrap();
+}
+
 #[rstest]
 #[case::missing("missing")]
 #[case::empty("empty")]
@@ -8086,6 +8208,10 @@ async fn test_query_order_fill_during_history_collection_books_once(#[case] trac
 #[case::quantity_precision("quantity_precision")]
 #[case::price_precision("price_precision")]
 #[case::fee_precision("fee_precision")]
+#[case::unrelated_fee_out_of_range("unrelated_fee_out_of_range")]
+#[case::wrong_instrument_fee_out_of_range("wrong_instrument_fee_out_of_range")]
+#[case::wrong_side_fee_out_of_range("wrong_side_fee_out_of_range")]
+#[case::wrong_cloid_fee_out_of_range("wrong_cloid_fee_out_of_range")]
 #[case::capped_missing("capped_missing")]
 #[case::http_failure("http_failure")]
 #[case::fill_cloid("fill_cloid")]
@@ -8182,6 +8308,24 @@ fn change_query_recovery_evidence(fills: &mut Value, failure: &str) {
         "quantity_precision" => fills[1]["sz"] = json!("0.0006001"),
         "price_precision" => fills[1]["px"] = json!("91000.123456789"),
         "fee_precision" => fills[1]["fee"] = json!("-0.002000001"),
+        "unrelated_fee_out_of_range" => {
+            let mut unrelated = user_fill("ETH", 123);
+            unrelated["fee"] = json!("100000000000000");
+            fills.as_array_mut().unwrap().push(unrelated);
+        }
+        "wrong_instrument_fee_out_of_range" => {
+            fills[1]["coin"] = json!("ETH");
+            fills[1]["fee"] = json!("100000000000000");
+        }
+        "wrong_side_fee_out_of_range" => {
+            fills[1]["side"] = json!("A");
+            fills[1]["fee"] = json!("100000000000000");
+        }
+        "wrong_cloid_fee_out_of_range" => {
+            fills[1]["cloid"] =
+                json!(Cloid::from_client_order_id(ClientOrderId::from("OTHER-ORDER")).to_hex());
+            fills[1]["fee"] = json!("100000000000000");
+        }
         "capped_missing" => {
             let rows = fills.as_array_mut().unwrap();
             rows.pop();

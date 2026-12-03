@@ -16,6 +16,7 @@
 use std::{
     collections::HashMap,
     sync::{Arc, atomic::Ordering},
+    time::Duration,
 };
 
 use anyhow::Context;
@@ -23,25 +24,22 @@ use nautilus_live::execution::failure::CommandFailure;
 use nautilus_model::{enums::OrderStatus, orders::Order};
 use nautilus_network::http::Method;
 use rust_decimal::Decimal;
-use tokio_util::sync::CancellationToken;
 
 use super::{
-    mutation::{Mutation, RECOVERY_POLL_INTERVAL},
+    mutation::Mutation,
     stream::PrivateStreamCommand,
     submit::{self, Submission},
 };
-use crate::{
-    http::{
-        client::KalshiHttpClient,
-        error::KalshiHttpError,
-        models::{
-            BatchCancelOrder, BatchCancelResponse, BatchCreateOrder, BatchCreateResponse,
-            CreateOrderResponse, Field,
-        },
-        query::{BatchCancelRequest, BatchCreateRequest, CancelOrderRequest},
+use crate::http::{
+    error::KalshiHttpError,
+    models::{
+        BatchCancelOrder, BatchCancelResponse, BatchCreateOrder, BatchCreateResponse,
+        CreateOrderResponse, Field,
     },
-    websocket::client::KalshiWebSocketClient,
+    query::{BatchCancelRequest, BatchCreateRequest, CancelOrderRequest},
 };
+
+const RECOVERY_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 pub(super) struct SubmissionBatch {
     pub(super) submissions: Vec<Submission>,
@@ -88,10 +86,11 @@ impl SubmissionBatch {
         let size = self.submissions[0].http.batch_size(Method::POST).await?;
         let mut holds = Vec::with_capacity(self.submissions.len());
         for child in &self.submissions {
-            holds.push(
-                submit::prepare(&child.http, &child.order, &child.definition, &child.request)
-                    .await?,
-            );
+            holds.push(submit::prepare(
+                &child.order,
+                &child.definition,
+                &child.request,
+            )?);
         }
 
         Ok((holds, size))
@@ -174,12 +173,11 @@ impl CancellationBatch {
                     epoch.is_some() && first.ws_client.connection_epoch() == epoch,
                     "Kalshi batch cancellation generation changed"
                 );
-                let barrier = state.barrier.lock().expect("settlement barrier lock");
-                let ready = first.ready.load(Ordering::Acquire)
-                    && state.epoch == epoch
-                    && barrier.is_observed()
-                    && !barrier.is_blocked();
-                drop(barrier);
+                let admissible = !state
+                    .barrier
+                    .lock()
+                    .expect("settlement barrier lock")
+                    .is_blocked();
                 let mut resolved = Vec::new();
 
                 for child in &mut self.mutations {
@@ -210,7 +208,7 @@ impl CancellationBatch {
                 }
 
                 (
-                    ready
+                    admissible
                         && self
                             .mutations
                             .iter()
@@ -250,7 +248,14 @@ async fn submit_orders(chunk: &[Submission], epoch: Option<(u64, u64)>) -> bool 
         orders: chunk.iter().map(|child| child.request.clone()).collect(),
     };
 
-    let http = transport(&first.http, &first.ws_client, &first.cancellation, epoch);
+    let http = submit::transport(
+        &first.http,
+        &first.state,
+        &first.ws_client,
+        &first.cancellation,
+        epoch,
+        None,
+    );
 
     let result = http.create_batch(&request, false).await;
     let complete = resolve_submissions(chunk, result);
@@ -409,7 +414,14 @@ async fn cancel_orders(chunk: &[Mutation], epoch: Option<(u64, u64)>) -> bool {
             .collect(),
     };
 
-    let http = transport(&first.http, &first.ws_client, &first.cancellation, epoch);
+    let http = submit::transport(
+        &first.http,
+        &first.state,
+        &first.ws_client,
+        &first.cancellation,
+        epoch,
+        None,
+    );
 
     let result = http.cancel_batch(&request, false).await;
     let complete = resolve_cancellations(&chunk, result);
@@ -445,14 +457,13 @@ fn admit_cancellations(
             && first.ws_client.connection_epoch() == epoch,
         "Kalshi batch cancel generation changed"
     );
-    let barrier = state.barrier.lock().expect("settlement barrier lock");
-    let ready = first.ready.load(Ordering::Acquire)
-        && state.epoch == epoch
-        && barrier.is_observed()
-        && !barrier.is_blocked();
-    drop(barrier);
+    let admissible = !state
+        .barrier
+        .lock()
+        .expect("settlement barrier lock")
+        .is_blocked();
 
-    if !ready {
+    if !admissible {
         return Ok(None);
     }
 
@@ -573,20 +584,6 @@ fn resolve_cancellation(child: &Mutation, item: &BatchCancelOrder) -> bool {
     true
 }
 
-fn transport(
-    http: &KalshiHttpClient,
-    ws_client: &KalshiWebSocketClient,
-    cancellation: &CancellationToken,
-    epoch: Option<(u64, u64)>,
-) -> KalshiHttpClient {
-    let ws_client = ws_client.clone();
-    let cancellation = cancellation.clone();
-    http.clone()
-        .with_dispatch_check(cancellation.clone(), move || {
-            !cancellation.is_cancelled() && epoch.is_some() && ws_client.connection_epoch() == epoch
-        })
-}
-
 fn acknowledgement(result: &BatchCreateOrder) -> anyhow::Result<CreateOrderResponse> {
     let (
         Field::Value(order_id),
@@ -647,11 +644,7 @@ mod tests {
         let (submission, mut output) = pending();
         submission.ready.store(true, Ordering::Release);
 
-        let ticket = {
-            let mut state = submission.state.lock().unwrap();
-            state.epoch = Some((3, 4));
-            state.ledger.begin_refresh()
-        };
+        submission.state.lock().unwrap().epoch = Some((3, 4));
 
         let fixtures: serde_json::Value =
             serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
@@ -678,15 +671,9 @@ mod tests {
 
         let complete = resolve_submissions(&chunk, response);
 
-        let (epoch, refresh_valid) = {
-            let state = chunk[0].state.lock().unwrap();
-            (state.epoch, state.ledger.check_refresh(ticket).is_ok())
-        };
-
         assert!(!complete);
         assert!(!chunk[0].ready.load(Ordering::Acquire));
-        assert_eq!(epoch, None);
-        assert!(!refresh_valid);
+        assert_eq!(chunk[0].state.lock().unwrap().epoch, None);
         assert!(output.try_recv().is_err());
     }
 }

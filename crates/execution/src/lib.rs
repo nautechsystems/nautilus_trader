@@ -60,6 +60,7 @@
     clippy::manual_let_else,
     clippy::option_if_let_else,
     clippy::or_fun_call,
+    clippy::redundant_closure_for_method_calls,
     clippy::redundant_else,
     clippy::similar_names,
     clippy::single_match_else,
@@ -127,7 +128,6 @@
 #![cfg_attr(
     test,
     allow(
-        clippy::default_trait_access,
         clippy::float_cmp,
         clippy::should_panic_without_expect,
         clippy::unreadable_literal,

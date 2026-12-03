@@ -22,6 +22,7 @@ use ibapi::contracts::{
     Contract, Currency as IBCurrency, Exchange as IBExchange, OptionRight, SecurityIdType,
     SecurityType, Symbol,
 };
+use indexmap::IndexMap;
 use nautilus_core::Params;
 use serde_json::Value;
 
@@ -151,7 +152,7 @@ pub fn contract_to_json_value(contract: &Contract) -> Value {
 pub fn contract_to_params(contract: &Contract) -> Params {
     let map = match contract_to_json_value(contract) {
         Value::Object(map) => map.into_iter().collect(),
-        _ => Default::default(),
+        _ => IndexMap::new(),
     };
 
     Params::new(map)
@@ -166,7 +167,7 @@ fn security_type_to_code(security_type: &SecurityType) -> String {
 
 /// Parse IB contract from JSON dictionary.
 ///
-/// This function parses a JSON object (dictionary) representing an IBContract
+/// This function parses a JSON object (dictionary) representing an `IBContract`
 /// and converts it to a rust-ibapi Contract struct.
 ///
 /// # Errors

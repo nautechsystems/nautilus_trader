@@ -33,27 +33,27 @@ use ustr::Ustr;
 
 #[must_use]
 pub const fn parse_optional_bool(c: c_char) -> Option<bool> {
-    match c as u8 as char {
-        'Y' => Some(true),
-        'N' => Some(false),
+    match c.to_ne_bytes()[0] {
+        b'Y' => Some(true),
+        b'N' => Some(false),
         _ => None,
     }
 }
 
 #[must_use]
 pub const fn parse_order_side(c: c_char) -> Option<OrderSide> {
-    match c as u8 as char {
-        'A' => Some(OrderSide::Sell),
-        'B' => Some(OrderSide::Buy),
+    match c.to_ne_bytes()[0] {
+        b'A' => Some(OrderSide::Sell),
+        b'B' => Some(OrderSide::Buy),
         _ => None,
     }
 }
 
 #[must_use]
 pub const fn parse_aggressor_side(c: c_char) -> AggressorSide {
-    match c as u8 as char {
-        'A' => AggressorSide::Sell,
-        'B' => AggressorSide::Buy,
+    match c.to_ne_bytes()[0] {
+        b'A' => AggressorSide::Sell,
+        b'B' => AggressorSide::Buy,
         _ => AggressorSide::NoAggressor,
     }
 }
@@ -64,7 +64,7 @@ pub const fn parse_aggressor_side(c: c_char) -> AggressorSide {
 ///
 /// Returns an error if `c` is not a valid `BookAction` character.
 pub fn parse_book_action(c: c_char) -> anyhow::Result<BookAction> {
-    match c as u8 as char {
+    match char::from(c.to_ne_bytes()[0]) {
         'A' => Ok(BookAction::Add),
         'C' => Ok(BookAction::Delete),
         'M' => Ok(BookAction::Update),
@@ -83,7 +83,7 @@ pub fn parse_book_action(c: c_char) -> anyhow::Result<BookAction> {
 ///
 /// Returns an error if `c` is not a valid `OptionKind` character.
 pub fn parse_option_kind(c: c_char) -> anyhow::Result<OptionKind> {
-    match c as u8 as char {
+    match char::from(c.to_ne_bytes()[0]) {
         'C' => Ok(OptionKind::Call),
         'P' => Ok(OptionKind::Put),
         invalid => anyhow::bail!("Invalid `OptionKind`, was '{invalid}'"),

@@ -145,8 +145,8 @@ const DYDX_INDEXER_REPORT_LIMIT: u32 = 1_000;
 
 /// Live execution client for the dYdX v4 exchange adapter.
 ///
-/// Supports Market, Limit, Stop Market, Stop Limit, Take Profit Market (MarketIfTouched),
-/// and Take Profit Limit (LimitIfTouched) orders via gRPC. Trailing stops are NOT supported
+/// Supports Market, Limit, Stop Market, Stop Limit, Take Profit Market (`MarketIfTouched`),
+/// and Take Profit Limit (`LimitIfTouched`) orders via gRPC. Trailing stops are NOT supported
 /// by the dYdX v4 protocol. dYdX requires u32 client IDs - strings are hashed to fit.
 ///
 /// # Architecture

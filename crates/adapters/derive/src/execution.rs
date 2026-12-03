@@ -142,7 +142,6 @@ use crate::{
         DeriveWsMessage, OrderIdentity, WsDispatchState,
         client::{BoundCancelAdmission, ReconnectSocket, ReconnectWindow},
         dispatch::{OrderBinding, ReplaceCompletion},
-        parse::parse_ticker_quote_from_rest,
     },
 };
 
@@ -625,7 +624,7 @@ impl DeriveExecutionClient {
         let http_client = self.http_client.clone();
         let ws_exec = self.ws_exec.clone();
         let subaccount_id = self.credential.subaccount_id();
-        let venue_symbol = format_venue_symbol(&cmd.instrument_id)?.to_string();
+        let venue_symbol = format_venue_symbol(&cmd.instrument_id)?;
         let emitter = self.emitter.clone();
         let clock = self.clock;
         let account_id = self.core.account_id;
@@ -686,10 +685,10 @@ impl DeriveExecutionClient {
                     .await
                     .map(|()| None),
                 None => ws_exec
-                    .cancel_by_label(&DeriveCancelByLabelParams::new(
-                        subaccount_id,
-                        client_order_id.as_str(),
-                    ))
+                    .cancel_by_label(
+                        &DeriveCancelByLabelParams::new(subaccount_id, client_order_id.as_str())
+                            .with_instrument_name(venue_symbol),
+                    )
                     .await
                     .map(|result| {
                         if result.cancelled_orders == 0 {
@@ -1920,6 +1919,13 @@ impl ExecutionClient for DeriveExecutionClient {
         let slippage_bps = self.signing.market_order_slippage_bps;
         let dispatch_state = self.dispatch_state.clone();
 
+        // The task cannot borrow the cache, so capture the market-order quote here
+        let market_quote = if order.order_type() == OrderType::Market {
+            self.core.cache().quote(&instrument_id).copied()
+        } else {
+            None
+        };
+
         self.spawn_task("submit_order", async move {
             let _write = write;
 
@@ -1971,8 +1977,8 @@ impl ExecutionClient for DeriveExecutionClient {
             }
 
             let explicit_price = match resolve_submit_price(
-                &http_client, &venue_symbol, &instrument, &order_for_task, clock, slippage_bps,
-            ).await {
+                &instrument, &order_for_task, market_quote.as_ref(), slippage_bps,
+            ) {
                 Ok(price) => price,
                 Err(e) => {
                     log::warn!("{e}");
@@ -7683,12 +7689,10 @@ fn normal_order_signature_expiry(
     })
 }
 
-async fn resolve_submit_price(
-    http_client: &DeriveHttpClient,
-    venue_symbol: &str,
+fn resolve_submit_price(
     instrument: &DeriveInstrument,
     order: &OrderAny,
-    clock: &'static AtomicTime,
+    quote: Option<&QuoteTick>,
     slippage_bps: u32,
 ) -> anyhow::Result<Option<Decimal>> {
     let client_order_id = order.client_order_id();
@@ -7697,13 +7701,10 @@ async fn resolve_submit_price(
 
     match order.order_type() {
         OrderType::Market => {
-            let quote = refresh_market_order_quote(http_client, venue_symbol, instrument, clock)
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!("market-order quote refresh failed for {client_order_id}: {e}")
-                })?;
+            let quote = quote
+                .with_context(|| format!("market order {client_order_id} has no cached quote"))?;
 
-            let price = market_order_limit_price(&quote, side, slippage_bps, tick_size)
+            let price = market_order_limit_price(quote, side, slippage_bps, tick_size)
                 .ok_or_else(|| anyhow::anyhow!("market-order slippage bound is non-positive for {client_order_id} ({slippage_bps} bps)"))?;
             Ok(Some(price))
         }
@@ -7718,30 +7719,6 @@ async fn resolve_submit_price(
         }
         _ => Ok(None),
     }
-}
-
-async fn refresh_market_order_quote(
-    http_client: &DeriveHttpClient,
-    venue_symbol: &str,
-    instrument: &DeriveInstrument,
-    clock: &'static AtomicTime,
-) -> anyhow::Result<QuoteTick> {
-    let ticker = http_client.get_ticker(venue_symbol).await?;
-    let price_precision =
-        Price::from_decimal_dp(instrument.tick_size, instrument.tick_size.scale() as u8)
-            .with_context(|| format!("invalid Derive tick_size for {venue_symbol}"))?
-            .precision;
-    let size_precision =
-        Quantity::from_decimal_dp(instrument.amount_step, instrument.amount_step.scale() as u8)
-            .with_context(|| format!("invalid Derive amount_step for {venue_symbol}"))?
-            .precision;
-
-    parse_ticker_quote_from_rest(
-        &ticker,
-        price_precision,
-        size_precision,
-        clock.get_time_ns(),
-    )
 }
 
 // Round buys up and sells down so tick alignment does not tighten the signed bound

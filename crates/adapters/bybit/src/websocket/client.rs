@@ -2207,8 +2207,8 @@ impl BybitWebSocketClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if symbol parsing fails or if neither venue_order_id
-    /// nor client_order_id is provided.
+    /// Returns an error if symbol parsing fails or if neither `venue_order_id`
+    /// nor `client_order_id` is provided.
     pub fn build_cancel_order_params(
         &self,
         product_type: BybitProductType,

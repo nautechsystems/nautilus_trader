@@ -13,20 +13,13 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Integration tests for AxExecutionClient.
+//! Integration tests for `AxExecutionClient`.
 //!
 //! These tests use the mock HTTP+WS server from `common::server` to verify
 //! client creation, connection lifecycle, and account state handling.
 
-use std::{
-    cell::RefCell,
-    collections::HashSet,
-    rc::Rc,
-    sync::{Arc, atomic::Ordering},
-    time::Duration,
-};
+use std::{cell::RefCell, collections::HashSet, rc::Rc, sync::atomic::Ordering, time::Duration};
 
-use futures_util::StreamExt;
 use nautilus_common::{
     cache::Cache,
     clients::{ExecutionClient, ExecutionReportTask},
@@ -36,12 +29,11 @@ use nautilus_common::{
     messages::{
         ExecutionEvent, ExecutionReport, SystemEvent,
         execution::{
-            BatchCancelOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
-            GenerateFillReportsBuilder, GenerateOrderStatusReport,
-            GenerateOrderStatusReportBuilder, GenerateOrderStatusReports,
-            GenerateOrderStatusReportsBuilder, GeneratePositionStatusReports,
-            GeneratePositionStatusReportsBuilder, ModifyOrder, QueryAccount, QueryOrder,
-            SubmitOrder, SubmitOrderList,
+            BatchCancelOrders, CancelOrder, GenerateFillReports, GenerateFillReportsBuilder,
+            GenerateOrderStatusReport, GenerateOrderStatusReportBuilder,
+            GenerateOrderStatusReports, GenerateOrderStatusReportsBuilder,
+            GeneratePositionStatusReports, GeneratePositionStatusReportsBuilder, ModifyOrder,
+            QueryAccount, SubmitOrderList,
         },
         system::SocketState,
     },
@@ -59,19 +51,13 @@ use nautilus_model::{
         AccountType, AvgPxReconciliation, LiquiditySide, OmsType, OrderSide, OrderStatus,
         OrderType, PositionSide, TimeInForce, TriggerType,
     },
-    events::{
-        OrderAccepted, OrderCanceled, OrderEventAny, OrderPendingUpdate, OrderRejected,
-        OrderSubmitted,
-    },
+    events::{OrderAccepted, OrderEventAny, OrderRejected, OrderSubmitted},
     identifiers::{
         AccountId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId, TradeId,
         TraderId, VenueOrderId,
     },
     instruments::{Instrument, InstrumentAny, stubs::crypto_perpetual_ethusdt},
-    orders::{
-        LimitOrder, Order, OrderAny, OrderList, builder::OrderTestBuilder,
-        stubs::TestOrderEventStubs,
-    },
+    orders::{Order, OrderAny, OrderList, builder::OrderTestBuilder, stubs::TestOrderEventStubs},
     position::Position,
     reports::{ExecutionMassStatus, OrderStatusReport, PositionStatusReport},
     types::{Currency, Money, Price, Quantity},
@@ -98,15 +84,16 @@ use super::{
             parse::{parse_fill_report, parse_instrument, parse_order_detail_status_report},
             query::GetOrdersParams,
         },
-        websocket::messages::AxOrdersWsMessage,
     },
-    execution::{
-        add_test_account_to_cache, collect_order_events, create_test_exec_config,
-        create_test_execution_client, create_test_execution_client_from_config, drain_rx,
-        setup_exec_channel,
+    common::{
+        execution::{
+            add_open_order_to_cache, add_test_account_to_cache, collect_order_events,
+            create_test_exec_config, create_test_execution_client,
+            create_test_execution_client_from_config, drain_rx, make_submit_order_cmd,
+            setup_exec_channel,
+        },
+        server::{TestServerState, load_test_data, start_test_server},
     },
-    server::{TestServerState, load_test_data, start_test_server},
-    wait_for_order_commands, wait_for_pending_tasks,
 };
 
 #[rstest]
@@ -571,7 +558,7 @@ async fn test_connect_restores_order_before_first_stream_fill(
     let instrument_id = InstrumentId::from(format!("{symbol}.AX"));
     let mut instrument = load_test_data("http_get_instruments.json")["instruments"][0].clone();
     instrument["symbol"] = serde_json::json!(symbol);
-    instrument["state"] = serde_json::json!("DELISTED");
+    instrument["delisted_at"] = serde_json::json!("2026-11-30T21:00:00Z");
     if persisted {
         let instrument = serde_json::from_value(instrument.clone()).unwrap();
         let instrument =
@@ -1242,318 +1229,6 @@ async fn test_query_account_does_not_block_within_runtime() {
         matches!(event, ExecutionEvent::Account(_)),
         "Expected Account event, was {event:?}"
     );
-
-    client.disconnect().await.expect("Failed to disconnect");
-}
-
-fn add_open_order_to_cache(
-    cache: &Rc<RefCell<Cache>>,
-    client_order_id: &str,
-    venue_order_id: &str,
-    instrument_id: InstrumentId,
-    side: OrderSide,
-    strategy_id: &str,
-) {
-    let trader_id = TraderId::from("TESTER-001");
-    let strategy_id = StrategyId::from(strategy_id);
-    let coid = ClientOrderId::from(client_order_id);
-
-    let order = LimitOrder::new(
-        trader_id,
-        strategy_id,
-        instrument_id,
-        coid,
-        side,
-        Quantity::from("1"),
-        Price::from("50000.00"),
-        TimeInForce::Gtc,
-        None,  // expire_time
-        false, // post_only
-        false, // reduce_only
-        false, // quote_quantity
-        None,  // display_qty
-        None,  // emulation_trigger
-        None,  // trigger_instrument_id
-        None,  // contingency_type
-        None,  // order_list_id
-        None,  // linked_order_ids
-        None,  // parent_order_id
-        None,  // exec_algorithm_id
-        None,  // exec_algorithm_params
-        None,  // exec_spawn_id
-        None,  // tags
-        UUID4::new(),
-        UnixNanos::default(),
-    );
-
-    let order_any: OrderAny = order.into();
-
-    let accepted = OrderAccepted::new(
-        trader_id,
-        strategy_id,
-        instrument_id,
-        coid,
-        VenueOrderId::new(venue_order_id),
-        AccountId::from("AX-001"),
-        UUID4::new(),
-        UnixNanos::default(),
-        UnixNanos::default(),
-        false,
-    );
-
-    cache
-        .borrow_mut()
-        .add_order(order_any, None, None, false)
-        .unwrap();
-    cache
-        .borrow_mut()
-        .update_order(&OrderEventAny::Accepted(accepted))
-        .unwrap();
-}
-
-#[rstest]
-#[tokio::test]
-async fn test_cancel_all_orders_uses_http_endpoint() {
-    let (addr, state) = start_test_server().await.unwrap();
-    let (mut client, mut rx, cache) = create_test_execution_client(addr);
-
-    add_test_account_to_cache(&cache, AccountId::from("AX-001"));
-
-    client.start().expect("Failed to start");
-    client.connect().await.expect("Failed to connect");
-
-    let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
-    add_open_order_to_cache(
-        &cache,
-        "O-001",
-        "VOI-001",
-        instrument_id,
-        OrderSide::Buy,
-        "S-001",
-    );
-    add_open_order_to_cache(
-        &cache,
-        "O-002",
-        "VOI-002",
-        instrument_id,
-        OrderSide::Buy,
-        "S-001",
-    );
-
-    let cmd = CancelAllOrders {
-        trader_id: TraderId::from("TESTER-001"),
-        client_id: Some(*AX_CLIENT_ID),
-        strategy_id: StrategyId::from("S-001"),
-        instrument_id,
-        order_side: None,
-        command_id: UUID4::new(),
-        ts_init: UnixNanos::default(),
-        params: None,
-        correlation_id: None,
-        causation_id: None,
-    };
-
-    client
-        .cancel_all_orders(cmd)
-        .expect("cancel_all_orders should not error");
-
-    let canceled = tokio::time::timeout(Duration::from_secs(5), async {
-        let mut canceled = Vec::new();
-        while canceled.len() < 2 {
-            let event = rx.recv().await.expect("execution event channel open");
-            if let ExecutionEvent::Order(OrderEventAny::Canceled(event)) = event {
-                canceled.push(event.client_order_id);
-            }
-        }
-
-        canceled.sort();
-        canceled
-    })
-    .await
-    .expect("cancel-all should emit both cancellations");
-
-    assert_eq!(
-        canceled,
-        vec![ClientOrderId::from("O-001"), ClientOrderId::from("O-002")]
-    );
-
-    assert_eq!(
-        state
-            .cancel_all_count
-            .load(std::sync::atomic::Ordering::Relaxed),
-        1,
-        "Expected HTTP cancel_all_orders endpoint to be called once"
-    );
-
-    wait_for_order_commands(&client, &state).await;
-    let messages = state.get_messages().await;
-    let ws_cancel_count = messages
-        .iter()
-        .filter(|m| m.get("t").and_then(|v| v.as_str()) == Some("x"))
-        .count();
-    assert_eq!(ws_cancel_count, 0);
-
-    client.disconnect().await.expect("Failed to disconnect");
-}
-
-#[rstest]
-#[case::buy(OrderSide::Buy, vec!["VOI-BUY-1", "VOI-BUY-2"])]
-#[case::sell(OrderSide::Sell, vec!["VOI-SELL-1"])]
-#[tokio::test]
-async fn test_cancel_all_orders_with_side_cancels_matching_side_via_batch(
-    #[case] order_side: OrderSide,
-    #[case] expected_venue_order_ids: Vec<&str>,
-) {
-    let (addr, state) = start_test_server().await.unwrap();
-    let (mut client, _rx, cache) = create_test_execution_client(addr);
-
-    add_test_account_to_cache(&cache, AccountId::from("AX-001"));
-
-    client.start().expect("Failed to start");
-    client.connect().await.expect("Failed to connect");
-
-    let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
-    let other_instrument_id = InstrumentId::from("BTC-PERP.AX");
-
-    add_open_order_to_cache(
-        &cache,
-        "O-BUY-1",
-        "VOI-BUY-1",
-        instrument_id,
-        OrderSide::Buy,
-        "S-001",
-    );
-    add_open_order_to_cache(
-        &cache,
-        "O-BUY-2",
-        "VOI-BUY-2",
-        instrument_id,
-        OrderSide::Buy,
-        "S-002",
-    );
-    add_open_order_to_cache(
-        &cache,
-        "O-SELL-1",
-        "VOI-SELL-1",
-        instrument_id,
-        OrderSide::Sell,
-        "S-001",
-    );
-    add_open_order_to_cache(
-        &cache,
-        "O-OTHER",
-        "VOI-OTHER",
-        other_instrument_id,
-        OrderSide::Buy,
-        "S-001",
-    );
-
-    let cmd = CancelAllOrders {
-        trader_id: TraderId::from("TESTER-001"),
-        client_id: Some(*AX_CLIENT_ID),
-        strategy_id: StrategyId::from("S-001"),
-        instrument_id,
-        order_side: Some(order_side),
-        command_id: UUID4::new(),
-        ts_init: UnixNanos::default(),
-        params: None,
-        correlation_id: None,
-        causation_id: None,
-    };
-
-    client
-        .cancel_all_orders(cmd)
-        .expect("cancel_all_orders should not error");
-
-    wait_for_order_commands(&client, &state).await;
-
-    assert_eq!(
-        state
-            .cancel_all_count
-            .load(std::sync::atomic::Ordering::Relaxed),
-        0,
-        "Sided cancel-all must not hit the venue-wide HTTP cancel-all endpoint"
-    );
-
-    let messages = state.get_messages().await;
-    let mut canceled_oids: Vec<String> = messages
-        .iter()
-        .filter(|m| m.get("t").and_then(|v| v.as_str()) == Some("x"))
-        .filter_map(|m| m.get("oid").and_then(|v| v.as_str()))
-        .map(str::to_string)
-        .collect();
-
-    canceled_oids.sort();
-    let mut expected_oids: Vec<String> = expected_venue_order_ids
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    expected_oids.sort();
-
-    assert_eq!(
-        canceled_oids, expected_oids,
-        "Only matching-side open orders on the instrument should be canceled"
-    );
-
-    client.disconnect().await.expect("Failed to disconnect");
-}
-
-#[rstest]
-#[tokio::test]
-async fn test_cancel_all_orders_with_side_and_empty_cache_sends_nothing() {
-    let (addr, state) = start_test_server().await.unwrap();
-    let (mut client, _rx, cache) = create_test_execution_client(addr);
-
-    add_test_account_to_cache(&cache, AccountId::from("AX-001"));
-
-    client.start().expect("Failed to start");
-    client.connect().await.expect("Failed to connect");
-
-    let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
-    // Open order on another instrument only; the sided cancel-all for
-    // `instrument_id` must not touch it.
-    let other_instrument_id = InstrumentId::from("BTC-PERP.AX");
-    add_open_order_to_cache(
-        &cache,
-        "O-OTHER",
-        "VOI-OTHER",
-        other_instrument_id,
-        OrderSide::Buy,
-        "S-001",
-    );
-
-    let cmd = CancelAllOrders {
-        trader_id: TraderId::from("TESTER-001"),
-        client_id: Some(*AX_CLIENT_ID),
-        strategy_id: StrategyId::from("S-001"),
-        instrument_id,
-        order_side: Some(OrderSide::Buy),
-        command_id: UUID4::new(),
-        ts_init: UnixNanos::default(),
-        params: None,
-        correlation_id: None,
-        causation_id: None,
-    };
-
-    client
-        .cancel_all_orders(cmd)
-        .expect("cancel_all_orders should not error");
-    wait_for_order_commands(&client, &state).await;
-
-    assert_eq!(
-        state
-            .cancel_all_count
-            .load(std::sync::atomic::Ordering::Relaxed),
-        0,
-        "Empty sided cancel-all must not hit the HTTP cancel-all endpoint"
-    );
-
-    let messages = state.get_messages().await;
-    let ws_cancel_count = messages
-        .iter()
-        .filter(|m| m.get("t").and_then(|v| v.as_str()) == Some("x"))
-        .count();
-    assert_eq!(ws_cancel_count, 0, "No WS cancels should be sent");
 
     client.disconnect().await.expect("Failed to disconnect");
 }
@@ -3410,7 +3085,7 @@ async fn test_generate_mass_status_aborts_on_uncached_instrument_failure(
     client.disconnect().await.expect("Failed to disconnect");
 }
 
-async fn set_uncached_mass_status_payload(state: &super::server::TestServerState) {
+async fn set_uncached_mass_status_payload(state: &super::common::server::TestServerState) {
     *state.orders_payload.lock().await = Some(serde_json::json!({
         "orders": [{
             "ts": 1_704_067_200,
@@ -3454,7 +3129,7 @@ async fn set_uncached_mass_status_payload(state: &super::server::TestServerState
             "account_id": "account-1",
             "symbol": "GBPUSD-PERP",
             "signed_quantity": 100,
-            "signed_notional": "108.40",
+            "signed_cost_basis": "108.40",
             "timestamp": "2024-01-01T00:00:00Z",
             "realized_pnl": "1.25"
         }]
@@ -4903,209 +4578,6 @@ fn assert_commission_recovery_order(
 
 #[rstest]
 #[tokio::test]
-async fn test_submit_transport_failure_emits_no_order_rejected() {
-    let (addr, state) = start_test_server().await.unwrap();
-    let (mut client, mut rx, cache) = create_test_execution_client(addr);
-    add_test_account_to_cache(&cache, AccountId::from("AX-001"));
-    client.start().expect("Failed to start");
-    client
-        .ws_orders
-        .cache_instrument(super::server::create_test_instrument("EURUSD-PERP"));
-    client.ws_orders.connect("test-token").await.unwrap();
-    let stream = client.ws_orders.stream();
-    futures_util::pin_mut!(stream);
-    drain_rx(&mut rx);
-
-    state.order_upgrade_reject.store(true, Ordering::Relaxed);
-    state
-        .disconnect_trigger
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    wait_until_async(
-        || async { *state.connection_count.lock().await == 0 && !client.ws_orders.is_active() },
-        Duration::from_secs(5),
-    )
-    .await;
-    let places_before = state
-        .get_messages()
-        .await
-        .iter()
-        .filter(|message| message.get("t").and_then(|value| value.as_str()) == Some("p"))
-        .count();
-
-    let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
-    let client_order_id = ClientOrderId::from("O-SUBMIT-TRANSPORT");
-    let order = OrderTestBuilder::new(OrderType::Limit)
-        .trader_id(TraderId::from("TESTER-001"))
-        .strategy_id(StrategyId::from("S-001"))
-        .instrument_id(instrument_id)
-        .client_order_id(client_order_id)
-        .side(OrderSide::Buy)
-        .quantity(Quantity::from("1"))
-        .price(Price::from("1.00"))
-        .time_in_force(TimeInForce::Gtc)
-        .build();
-    cache
-        .borrow_mut()
-        .add_order(order.clone(), None, Some(*AX_CLIENT_ID), false)
-        .unwrap();
-
-    client
-        .submit_order(make_submit_order_cmd(&order))
-        .expect("submit_order should not error");
-
-    // The transport waits for its five-second connect deadline before failing a queued send
-    let message = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let message = stream.next().await.expect("orders stream open");
-            match message {
-                AxOrdersWsMessage::Error(_) => break message,
-                AxOrdersWsMessage::PlaceOrderError { .. } => {
-                    panic!("transport failure must not reject the order: {message:?}");
-                }
-                _ => {}
-            }
-        }
-    })
-    .await
-    .expect("transport send should report its failure");
-
-    let AxOrdersWsMessage::Error(error) = &message else {
-        unreachable!();
-    };
-
-    assert!(
-        error.message.contains("Failed to send place order"),
-        "unexpected transport error: {error:?}"
-    );
-    super::super::dispatch_ws_message(
-        message,
-        &client.emitter,
-        client.ws_orders.caches(),
-        client.core.account_id,
-        &client.ws_orders.instruments_cache(),
-        &client.http_client.account_fee_rates,
-        client.clock,
-    );
-    wait_for_pending_tasks(&client).await;
-    let submitted = rx.try_recv().unwrap();
-    assert!(
-        matches!(submitted, ExecutionEvent::Order(OrderEventAny::Submitted(event))
-        if event.client_order_id == client_order_id)
-    );
-    assert_eq!(
-        rx.try_recv().unwrap_err(),
-        tokio::sync::mpsc::error::TryRecvError::Empty
-    );
-    assert!(
-        client
-            .ws_orders
-            .orders_metadata()
-            .contains_key(&client_order_id)
-    );
-    let places_after = state
-        .get_messages()
-        .await
-        .iter()
-        .filter(|message| message.get("t").and_then(|value| value.as_str()) == Some("p"))
-        .count();
-    assert_eq!(
-        places_after, places_before,
-        "place must not reach the dropped socket, before {places_before}, after {places_after}"
-    );
-
-    client.disconnect().await.expect("Failed to disconnect");
-}
-
-#[rstest]
-#[tokio::test]
-async fn test_cancel_already_terminal_order_is_forwarded() {
-    let (addr, state) = start_test_server().await.unwrap();
-    let (mut client, mut rx, cache) = create_test_execution_client(addr);
-    add_test_account_to_cache(&cache, AccountId::from("AX-001"));
-    client.start().expect("Failed to start");
-    client.connect().await.expect("Failed to connect");
-    drain_rx(&mut rx);
-
-    let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
-    let client_order_id = ClientOrderId::from("O-CANCEL-TWICE");
-    let venue_order_id = VenueOrderId::new("OID-CANCEL-TWICE");
-    client.register_external_order(
-        client_order_id,
-        venue_order_id,
-        instrument_id,
-        StrategyId::from("S-001"),
-        UnixNanos::default(),
-    );
-    add_open_order_to_cache(
-        &cache,
-        client_order_id.as_str(),
-        venue_order_id.as_str(),
-        instrument_id,
-        OrderSide::Buy,
-        "S-001",
-    );
-    cache
-        .borrow_mut()
-        .update_order(&OrderEventAny::Canceled(OrderCanceled::new(
-            TraderId::from("TESTER-001"),
-            StrategyId::from("S-001"),
-            instrument_id,
-            client_order_id,
-            UUID4::new(),
-            UnixNanos::default(),
-            UnixNanos::default(),
-            false,
-            Some(venue_order_id),
-            Some(AccountId::from("AX-001")),
-            None,
-        )))
-        .expect("mark order canceled");
-
-    let cancel = || {
-        CancelOrder::new(
-            TraderId::from("TESTER-001"),
-            Some(*AX_CLIENT_ID),
-            StrategyId::from("S-001"),
-            instrument_id,
-            client_order_id,
-            Some(venue_order_id),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-        )
-    };
-
-    client
-        .cancel_order(cancel())
-        .expect("first cancel should not error");
-    client
-        .cancel_order(cancel())
-        .expect("second cancel should not error");
-
-    wait_until_async(
-        || async {
-            state
-                .get_messages()
-                .await
-                .iter()
-                .filter(|message| message.get("t").and_then(|value| value.as_str()) == Some("x"))
-                .count()
-                >= 2
-        },
-        std::time::Duration::from_secs(5),
-    )
-    .await;
-
-    wait_for_order_commands(&client, &state).await;
-    let events = collect_order_events(&client, &state, &mut rx).await;
-    assert!(events.is_empty(), "forwarded cancels emitted {events:?}");
-
-    client.disconnect().await.expect("Failed to disconnect");
-}
-
-#[rstest]
-#[tokio::test]
 async fn test_generate_position_status_reports_filters() {
     let (addr, state) = start_test_server().await.unwrap();
 
@@ -5115,7 +4587,7 @@ async fn test_generate_position_status_reports_filters() {
                 "account_id": "u",
                 "symbol": "EURUSD-PERP",
                 "signed_quantity": 100,
-                "signed_notional": "108400.00",
+                "signed_cost_basis": "108400.00",
                 "timestamp": "2024-01-15T10:30:45Z",
                 "realized_pnl": "0"
             },
@@ -5123,7 +4595,7 @@ async fn test_generate_position_status_reports_filters() {
                 "account_id": "u",
                 "symbol": "XAU-PERP",
                 "signed_quantity": -5,
-                "signed_notional": "-10000.00",
+                "signed_cost_basis": "-10000.00",
                 "timestamp": "2024-01-15T10:31:00Z",
                 "realized_pnl": "0"
             },
@@ -5131,7 +4603,7 @@ async fn test_generate_position_status_reports_filters() {
                 "account_id": "u",
                 "symbol": "NVDA-PERP",
                 "signed_quantity": 0,
-                "signed_notional": "0",
+                "signed_cost_basis": "0",
                 "timestamp": "2024-01-15T10:32:00Z",
                 "realized_pnl": "0"
             }
@@ -5153,6 +4625,7 @@ async fn test_generate_position_status_reports_filters() {
         None,
         None,
     );
+
     let reports = client
         .generate_position_status_reports(&cmd)
         .await
@@ -5180,6 +4653,7 @@ async fn test_generate_position_status_reports_filters() {
     let reports = client.generate_position_status_reports(&cmd).await.unwrap();
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].instrument_id, InstrumentId::from("XAU-PERP.AX"),);
+    assert_eq!(reports[0].avg_px_open, Some(dec!(2000)));
 
     client.disconnect().await.expect("Failed to disconnect");
 }
@@ -5412,283 +4886,6 @@ async fn test_modify_order_while_disconnected_emits_local_denial() {
 }
 
 #[rstest]
-#[case::current(false)]
-#[case::stale_caller(true)]
-#[tokio::test]
-async fn test_modify_order_success_emits_no_rejection(#[case] stale: bool) {
-    let (addr, state) = start_test_server().await.unwrap();
-    let (mut client, mut rx, cache) = create_test_execution_client(addr);
-    add_test_account_to_cache(&cache, AccountId::from("AX-001"));
-    client.start().expect("Failed to start");
-    client.connect().await.expect("Failed to connect");
-    drain_rx(&mut rx);
-
-    let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
-    let client_order_id = ClientOrderId::from("O-MOD-OK");
-    let old_venue_order_id = VenueOrderId::new("OLD-OID");
-
-    // Register the order metadata in the WS orders cache so the modify
-    // success path finds it when updating venue_to_client_id and metadata.
-    client.register_external_order(
-        client_order_id,
-        old_venue_order_id,
-        instrument_id,
-        StrategyId::from("S-001"),
-        UnixNanos::default(),
-    );
-
-    let cmd = ModifyOrder::new(
-        TraderId::from("TESTER-001"),
-        Some(*AX_CLIENT_ID),
-        StrategyId::from("S-001"),
-        instrument_id,
-        client_order_id,
-        Some(if stale {
-            VenueOrderId::from("STALE-CALLER-ID")
-        } else {
-            old_venue_order_id
-        }),
-        Some(Quantity::from("5")),
-        Some(Price::from("50001.00")),
-        None,
-        UUID4::new(),
-        UnixNanos::default(),
-        None,
-        None, // correlation_id
-    );
-
-    client
-        .modify_order(cmd)
-        .expect("modify_order should not error");
-
-    wait_until_async(
-        || async {
-            state
-                .replace_order_count
-                .load(std::sync::atomic::Ordering::Relaxed)
-                > 0
-        },
-        std::time::Duration::from_secs(5),
-    )
-    .await;
-
-    let requests = state.replace_order_requests.lock().await.clone();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(
-        requests[0]["oid"],
-        serde_json::json!(old_venue_order_id.as_str())
-    );
-    assert_eq!(requests[0]["p"], serde_json::json!("50001.00"));
-    assert_eq!(requests[0]["q"], serde_json::json!(5));
-
-    // No rejection event expected on success path
-    wait_for_pending_tasks(&client).await;
-    assert_eq!(
-        rx.try_recv().unwrap_err(),
-        tokio::sync::mpsc::error::TryRecvError::Empty
-    );
-
-    client.disconnect().await.expect("Failed to disconnect");
-}
-
-#[rstest]
-#[tokio::test]
-async fn test_modify_order_http_error_emits_no_rejection() {
-    let (addr, state) = start_test_server().await.unwrap();
-    state
-        .replace_order_fail
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-
-    let (mut client, mut rx, cache) = create_test_execution_client(addr);
-    add_test_account_to_cache(&cache, AccountId::from("AX-001"));
-    client.start().expect("Failed to start");
-    client.connect().await.expect("Failed to connect");
-    drain_rx(&mut rx);
-
-    let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
-    let client_order_id = ClientOrderId::from("O-MOD-ERR");
-    let venue_order_id = VenueOrderId::new("OLD-OID-ERR");
-    client.register_external_order(
-        client_order_id,
-        venue_order_id,
-        instrument_id,
-        StrategyId::from("S-001"),
-        UnixNanos::default(),
-    );
-
-    let cmd = ModifyOrder::new(
-        TraderId::from("TESTER-001"),
-        Some(*AX_CLIENT_ID),
-        StrategyId::from("S-001"),
-        instrument_id,
-        client_order_id,
-        Some(venue_order_id),
-        Some(Quantity::from("5")),
-        Some(Price::from("50001.00")),
-        None,
-        UUID4::new(),
-        UnixNanos::default(),
-        None,
-        None, // correlation_id
-    );
-
-    client
-        .modify_order(cmd)
-        .expect("modify_order should not error");
-
-    wait_until_async(
-        || async {
-            state
-                .replace_order_count
-                .load(std::sync::atomic::Ordering::Relaxed)
-                > 0
-        },
-        std::time::Duration::from_secs(5),
-    )
-    .await;
-
-    // Ambiguous HTTP failure: no rejection event, outcome left to reconciliation
-    wait_for_pending_tasks(&client).await;
-    assert_eq!(
-        rx.try_recv().unwrap_err(),
-        tokio::sync::mpsc::error::TryRecvError::Empty
-    );
-
-    client.disconnect().await.expect("Failed to disconnect");
-}
-
-#[rstest]
-#[tokio::test]
-async fn test_modify_order_invalid_replacement_id_does_not_panic_or_reject() {
-    let (addr, state) = start_test_server().await.unwrap();
-    *state.replace_order_oid.lock().await = Some(" \n".to_string());
-
-    let (mut client, mut rx, cache) = create_test_execution_client(addr);
-    add_test_account_to_cache(&cache, AccountId::from("AX-001"));
-    client.start().expect("Failed to start");
-    client.connect().await.expect("Failed to connect");
-    drain_rx(&mut rx);
-
-    let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
-    let client_order_id = ClientOrderId::from("O-MOD-BAD-OID");
-    let venue_order_id = VenueOrderId::new("OLD-OID-BAD-OID");
-    client.register_external_order(
-        client_order_id,
-        venue_order_id,
-        instrument_id,
-        StrategyId::from("S-001"),
-        UnixNanos::default(),
-    );
-    let cmd = ModifyOrder::new(
-        TraderId::from("TESTER-001"),
-        Some(*AX_CLIENT_ID),
-        StrategyId::from("S-001"),
-        instrument_id,
-        client_order_id,
-        Some(venue_order_id),
-        Some(Quantity::from("5")),
-        Some(Price::from("50001.00")),
-        None,
-        UUID4::new(),
-        UnixNanos::default(),
-        None,
-        None,
-    );
-
-    client
-        .modify_order(cmd)
-        .expect("modify_order should not error");
-    wait_until_async(
-        || async {
-            state
-                .replace_order_count
-                .load(std::sync::atomic::Ordering::Relaxed)
-                > 0
-        },
-        std::time::Duration::from_secs(5),
-    )
-    .await;
-
-    wait_for_pending_tasks(&client).await;
-    assert_eq!(
-        rx.try_recv().unwrap_err(),
-        tokio::sync::mpsc::error::TryRecvError::Empty
-    );
-
-    client.disconnect().await.expect("Failed to disconnect");
-}
-
-#[rstest]
-#[tokio::test]
-async fn test_cancel_all_orders_http_failure_emits_no_cancel_rejected() {
-    let (addr, state) = start_test_server().await.unwrap();
-    state
-        .cancel_all_fail
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-
-    let (mut client, mut rx, cache) = create_test_execution_client(addr);
-    add_test_account_to_cache(&cache, AccountId::from("AX-001"));
-    client.start().expect("Failed to start");
-    client.connect().await.expect("Failed to connect");
-    drain_rx(&mut rx);
-
-    let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
-    add_open_order_to_cache(
-        &cache,
-        "O-CA-1",
-        "VOI-CA-1",
-        instrument_id,
-        OrderSide::Buy,
-        "S-001",
-    );
-    add_open_order_to_cache(
-        &cache,
-        "O-CA-2",
-        "VOI-CA-2",
-        instrument_id,
-        OrderSide::Buy,
-        "S-001",
-    );
-
-    let cmd = CancelAllOrders {
-        trader_id: TraderId::from("TESTER-001"),
-        client_id: Some(*AX_CLIENT_ID),
-        strategy_id: StrategyId::from("S-001"),
-        instrument_id,
-        order_side: None,
-        command_id: UUID4::new(),
-        ts_init: UnixNanos::default(),
-        params: None,
-        correlation_id: None,
-        causation_id: None,
-    };
-
-    client
-        .cancel_all_orders(cmd)
-        .expect("cancel_all_orders should not return an error");
-
-    wait_until_async(
-        || async {
-            state
-                .cancel_all_count
-                .load(std::sync::atomic::Ordering::Relaxed)
-                > 0
-        },
-        std::time::Duration::from_secs(5),
-    )
-    .await;
-
-    // A whole-request failure must not become one rejection per order
-    wait_for_pending_tasks(&client).await;
-    assert_eq!(
-        rx.try_recv().unwrap_err(),
-        tokio::sync::mpsc::error::TryRecvError::Empty
-    );
-
-    client.disconnect().await.expect("Failed to disconnect");
-}
-
-#[rstest]
 #[tokio::test]
 async fn test_batch_cancel_orders_emits_one_ws_cancel_per_entry() {
     let (addr, state) = start_test_server().await.unwrap();
@@ -5796,17 +4993,6 @@ async fn test_batch_cancel_orders_emits_one_ws_cancel_per_entry() {
     }
 
     client.disconnect().await.expect("Failed to disconnect");
-}
-
-fn make_submit_order_cmd(order: &OrderAny) -> SubmitOrder {
-    SubmitOrder::from_order(
-        order,
-        TraderId::from("TESTER-001"),
-        Some(*AX_CLIENT_ID),
-        None,
-        UUID4::new(),
-        UnixNanos::default(),
-    )
 }
 
 #[rstest]
@@ -6447,284 +5633,6 @@ async fn test_submit_market_order_uses_preview_price() {
 }
 
 #[rstest]
-#[case::canceled(true, false)]
-#[case::receipt_only(false, false)]
-#[case::queried_partial_fill(true, true)]
-#[tokio::test]
-async fn test_cancel_before_place_response(#[case] canceled: bool, #[case] via_query: bool) {
-    let (addr, state) = start_test_server().await.unwrap();
-    let (mut client, mut rx, cache) = create_test_execution_client(addr);
-    add_test_account_to_cache(&cache, AccountId::from("AX-001"));
-    client.start().unwrap();
-    client.connect().await.unwrap();
-    drain_rx(&mut rx);
-
-    let release = Arc::new(tokio::sync::Notify::new());
-    *state.place_order_response_release.lock().await = Some(release.clone());
-    let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
-    let client_order_id = ClientOrderId::from("O-CANCEL-BEFORE-ACK");
-    let order = OrderTestBuilder::new(OrderType::Limit)
-        .trader_id(TraderId::from("TESTER-001"))
-        .strategy_id(StrategyId::from("S-001"))
-        .instrument_id(instrument_id)
-        .client_order_id(client_order_id)
-        .side(OrderSide::Buy)
-        .price(Price::from("1.09"))
-        .quantity(Quantity::from("100"))
-        .build();
-
-    cache
-        .borrow_mut()
-        .add_order(order.clone(), None, Some(*AX_CLIENT_ID), false)
-        .unwrap();
-    client.submit_order(make_submit_order_cmd(&order)).unwrap();
-    let submitted = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-        .await
-        .unwrap();
-
-    let Some(ExecutionEvent::Order(event @ OrderEventAny::Submitted(_))) = submitted else {
-        panic!("expected a submitted order, received {submitted:?}");
-    };
-
-    cache.borrow_mut().update_order(&event).unwrap();
-
-    client
-        .cancel_order(CancelOrder::new(
-            order.trader_id(),
-            Some(*AX_CLIENT_ID),
-            order.strategy_id(),
-            instrument_id,
-            client_order_id,
-            None,
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-        ))
-        .unwrap();
-    wait_for_pending_tasks(&client).await;
-    assert!(rx.try_recv().is_err());
-
-    let queried_order_id = VenueOrderId::from("OID-QUERY-CANCEL");
-
-    if via_query {
-        state
-            .omit_place_order_response
-            .store(true, Ordering::Relaxed);
-        let mut status = load_test_data("http_get_order_status.json");
-        status["status"]["order_id"] = queried_order_id.as_str().into();
-        status["status"]["clord_id"] = client_order_id_to_cid(&client_order_id).into();
-        status["status"]["filled_quantity"] = 30.into();
-        status["status"]["remaining_quantity"] = 70.into();
-
-        let query = QueryOrder::new(
-            order.trader_id(),
-            Some(*AX_CLIENT_ID),
-            order.strategy_id(),
-            instrument_id,
-            client_order_id,
-            None,
-            UUID4::new(),
-            0.into(),
-            None,
-            None,
-        );
-
-        for (key, value) in [("clord_id", 0.into()), ("symbol", "GBPUSD-PERP".into())] {
-            let mut mismatched = status.clone();
-            mismatched["status"][key] = value;
-            *state.order_status_response.lock().await = Some((200, mismatched));
-            client.query_order(query.clone()).unwrap();
-            wait_for_pending_tasks(&client).await;
-            assert!(rx.try_recv().is_err());
-        }
-
-        *state.order_status_response.lock().await = Some((200, status));
-        client.query_order(query).unwrap();
-        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap();
-
-        let Some(ExecutionEvent::Report(ExecutionReport::Order(report))) = event else {
-            panic!("expected a query report, received {event:?}");
-        };
-
-        assert_eq!(report.venue_order_id, queried_order_id);
-        assert_eq!(report.order_status, OrderStatus::PartiallyFilled);
-        assert_eq!(report.filled_qty, Quantity::from("30"));
-    }
-
-    release.notify_one();
-    wait_until_async(
-        || async {
-            state
-                .get_messages()
-                .await
-                .iter()
-                .any(|message| message["t"] == "x")
-        },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let messages = state.get_messages().await;
-    let placement = messages.iter().find(|message| message["t"] == "p").unwrap();
-
-    let venue_order_id = if via_query {
-        queried_order_id.to_string()
-    } else {
-        format!("order-{}", placement["rid"].as_i64().unwrap())
-    };
-
-    let cancels: Vec<_> = messages
-        .iter()
-        .filter(|message| message["t"] == "x")
-        .collect();
-    assert_eq!(cancels.len(), 1);
-    assert_eq!(cancels[0]["oid"], venue_order_id);
-
-    let mut acknowledged = load_test_data("ws_order_acknowledged.json");
-    acknowledged["o"]["oid"] = venue_order_id.as_str().into();
-    acknowledged["o"]["cid"] = placement["cid"].clone();
-    state.order_injected_events.lock().await.push(acknowledged);
-    let next = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-        .await
-        .unwrap();
-
-    let Some(ExecutionEvent::Order(OrderEventAny::Accepted(event))) = next else {
-        panic!("expected an accepted order after the cancel receipt, received {next:?}");
-    };
-
-    assert_eq!(event.client_order_id, client_order_id);
-    assert_eq!(event.venue_order_id.as_str(), venue_order_id);
-
-    if canceled {
-        let mut cancel = load_test_data("ws_order_canceled.json");
-        cancel["o"]["oid"] = venue_order_id.as_str().into();
-        cancel["o"]["cid"] = placement["cid"].clone();
-        state.order_injected_events.lock().await.push(cancel);
-        let next = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap();
-
-        let Some(ExecutionEvent::Order(OrderEventAny::Canceled(event))) = next else {
-            panic!("expected a canceled order, received {next:?}");
-        };
-
-        assert_eq!(event.client_order_id, client_order_id);
-        assert_eq!(
-            event.venue_order_id,
-            Some(VenueOrderId::from(venue_order_id.as_str()))
-        );
-        client.disconnect().await.unwrap();
-    } else {
-        let error = client.disconnect().await.unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("AX cancellations unresolved at disconnect")
-        );
-        assert!(!client.is_connected());
-    }
-}
-
-#[rstest]
-#[tokio::test]
-async fn test_query_order_uses_venue_id_from_place_response() {
-    let (addr, state) = start_test_server().await.unwrap();
-    let (mut client, mut rx, cache) = create_test_execution_client(addr);
-
-    add_test_account_to_cache(&cache, AccountId::from("AX-001"));
-    client.start().expect("Failed to start");
-    client.connect().await.expect("Failed to connect");
-    drain_rx(&mut rx);
-
-    let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
-    let client_order_id = ClientOrderId::from("O-QUERY-CACHED-OID");
-    let order = OrderTestBuilder::new(OrderType::Limit)
-        .trader_id(TraderId::from("TESTER-001"))
-        .strategy_id(StrategyId::from("S-001"))
-        .instrument_id(instrument_id)
-        .client_order_id(client_order_id)
-        .side(OrderSide::Buy)
-        .price(Price::from("50000.00"))
-        .quantity(Quantity::from("100"))
-        .time_in_force(TimeInForce::Gtc)
-        .build();
-
-    cache
-        .borrow_mut()
-        .add_order(order.clone(), None, Some(*AX_CLIENT_ID), false)
-        .unwrap();
-    client
-        .submit_order(make_submit_order_cmd(&order))
-        .expect("submit_order should not error");
-
-    wait_until_async(
-        || async {
-            state
-                .get_messages()
-                .await
-                .iter()
-                .any(|message| message.get("t").and_then(|value| value.as_str()) == Some("p"))
-        },
-        std::time::Duration::from_secs(5),
-    )
-    .await;
-
-    let request_id = state
-        .get_messages()
-        .await
-        .into_iter()
-        .find(|message| message.get("t").and_then(|value| value.as_str()) == Some("p"))
-        .and_then(|message| message.get("rid").and_then(|value| value.as_i64()))
-        .expect("place request should contain rid");
-    let expected_venue_order_id = format!("order-{request_id}");
-
-    wait_until_async(
-        || async {
-            client
-                .ws_orders
-                .orders_metadata()
-                .get(&client_order_id)
-                .is_some_and(|metadata| {
-                    metadata.venue_order_id
-                        == Some(VenueOrderId::from(expected_venue_order_id.as_str()))
-                })
-        },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    client
-        .query_order(QueryOrder::new(
-            TraderId::from("TESTER-001"),
-            Some(*AX_CLIENT_ID),
-            StrategyId::from("S-001"),
-            instrument_id,
-            client_order_id,
-            Some(VenueOrderId::from("STALE-CALLER-ID")),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-        ))
-        .unwrap();
-    wait_for_pending_tasks(&client).await;
-    let queries = state.order_status_queries.lock().await;
-    assert_eq!(queries.len(), 1);
-    let venue_query = &queries[0];
-    assert_eq!(
-        venue_query.order_id.as_deref(),
-        Some(expected_venue_order_id.as_str())
-    );
-    assert_eq!(venue_query.client_order_id, None);
-    drop(queries);
-
-    client.disconnect().await.expect("Failed to disconnect");
-}
-
-#[rstest]
 #[case::empty_liquidity(true, false, "No liquidity available")]
 #[case::preview_request_failure(false, true, "Failed to preview aggressive limit order")]
 #[tokio::test]
@@ -7126,7 +6034,7 @@ async fn test_owned_report_delay_allows_core_progress(#[case] cancel: bool) {
     );
     cache
         .borrow_mut()
-        .add_instrument(super::server::create_test_instrument("CORE-PERP"))
+        .add_instrument(super::common::server::create_test_instrument("CORE-PERP"))
         .unwrap();
 
     if cancel {
@@ -7517,199 +6425,4 @@ async fn test_single_closed_order_uses_latest_fill_timestamp() {
     assert_reports_equal(vec![report], vec![expected], before);
     assert_eq!(state.fills_queries.lock().await.len(), 1);
     client.disconnect().await.unwrap();
-}
-
-#[rstest]
-#[case::http_first(false, 1)]
-#[case::stream_first(true, 1)]
-#[case::overlapping_modifies(true, 2)]
-#[tokio::test]
-async fn test_post_only_replace_rejection_preserves_parent(
-    #[case] stream_first: bool,
-    #[case] attempts: usize,
-) {
-    let (addr, state) = start_test_server().await.unwrap();
-    state
-        .replace_order_response_delay
-        .store(stream_first, std::sync::atomic::Ordering::Relaxed);
-    *state.replace_order_oid.lock().await = Some("PROPOSED-OID".to_string());
-    let (mut client, mut rx, cache) = create_test_execution_client(addr);
-    add_test_account_to_cache(&cache, AccountId::from("AX-001"));
-    client.start().unwrap();
-    client.connect().await.unwrap();
-    drain_rx(&mut rx);
-    let client_order_id = ClientOrderId::from("O-POST-ONLY-MOD");
-    let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
-    let strategy_id = StrategyId::from("S-001");
-    let parent = VenueOrderId::from("PARENT-OID");
-    client.register_external_order(
-        client_order_id,
-        parent,
-        instrument_id,
-        strategy_id,
-        UnixNanos::default(),
-    );
-    let mut local_order = OrderTestBuilder::new(OrderType::Limit)
-        .trader_id(TraderId::from("TESTER-001"))
-        .strategy_id(strategy_id)
-        .instrument_id(instrument_id)
-        .client_order_id(client_order_id)
-        .side(OrderSide::Buy)
-        .quantity(Quantity::from("100"))
-        .price(Price::from("1.1230"))
-        .time_in_force(TimeInForce::Gtc)
-        .post_only(true)
-        .build();
-    let submitted = TestOrderEventStubs::submitted(&local_order, AccountId::from("AX-001"));
-    local_order.apply(submitted).unwrap();
-    let accepted = TestOrderEventStubs::accepted(&local_order, AccountId::from("AX-001"), parent);
-    local_order.apply(accepted).unwrap();
-    local_order
-        .apply(OrderEventAny::PendingUpdate(OrderPendingUpdate::new(
-            TraderId::from("TESTER-001"),
-            strategy_id,
-            instrument_id,
-            client_order_id,
-            Some(AccountId::from("AX-001")),
-            UUID4::new(),
-            UnixNanos::default(),
-            UnixNanos::default(),
-            false,
-            Some(parent),
-        )))
-        .unwrap();
-    let capture = load_test_data("captured/post-only-replace-rejected.json");
-
-    for _ in 0..attempts {
-        client
-            .modify_order(ModifyOrder::new(
-                TraderId::from("TESTER-001"),
-                Some(*AX_CLIENT_ID),
-                strategy_id,
-                instrument_id,
-                client_order_id,
-                Some(parent),
-                None,
-                Some(Price::from("1.1252")),
-                None,
-                UUID4::new(),
-                UnixNanos::default(),
-                None,
-                None,
-            ))
-            .unwrap();
-    }
-
-    wait_until_async(
-        || async {
-            state
-                .replace_order_count
-                .load(std::sync::atomic::Ordering::Relaxed)
-                == attempts
-        },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    if !stream_first {
-        state.replace_order_response_sent.notified().await;
-    }
-
-    for _ in 0..attempts {
-        state
-            .order_injected_events
-            .lock()
-            .await
-            .push(capture["events"][1].clone());
-    }
-
-    for _ in 0..attempts {
-        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-
-        let ExecutionEvent::Order(OrderEventAny::ModifyRejected(rejected)) = event else {
-            panic!("expected modify rejection, was {event:?}");
-        };
-
-        assert_eq!(rejected.trader_id, TraderId::from("TESTER-001"));
-        assert_eq!(rejected.strategy_id, strategy_id);
-        assert_eq!(rejected.instrument_id, instrument_id);
-        assert_eq!(rejected.client_order_id, client_order_id);
-        assert_eq!(rejected.venue_order_id, Some(parent));
-        assert_eq!(rejected.account_id, Some(AccountId::from("AX-001")));
-        assert_eq!(rejected.reason, "post-only order would cross the book");
-        assert!(!rejected.reconciliation);
-        local_order
-            .apply(OrderEventAny::ModifyRejected(rejected))
-            .unwrap();
-        assert_eq!(local_order.status(), OrderStatus::Accepted);
-        assert_eq!(local_order.venue_order_id(), Some(parent));
-        assert_eq!(local_order.price(), Some(Price::from("1.1230")));
-    }
-
-    if stream_first {
-        for _ in 0..attempts {
-            state.replace_order_response_release.notify_one();
-            state.replace_order_response_sent.notified().await;
-        }
-    }
-
-    // A late HTTP receipt must not redirect the next query or cancel
-    wait_for_pending_tasks(&client).await;
-    let events = collect_order_events(&client, &state, &mut rx).await;
-    assert!(events.is_empty(), "late receipt emitted {events:?}");
-    client
-        .query_order(QueryOrder::new(
-            TraderId::from("TESTER-001"),
-            Some(*AX_CLIENT_ID),
-            strategy_id,
-            instrument_id,
-            client_order_id,
-            Some(parent),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-        ))
-        .unwrap();
-    client
-        .cancel_order(CancelOrder::new(
-            TraderId::from("TESTER-001"),
-            Some(*AX_CLIENT_ID),
-            strategy_id,
-            instrument_id,
-            client_order_id,
-            Some(parent),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-        ))
-        .unwrap();
-    wait_until_async(
-        || async {
-            !state.order_status_queries.lock().await.is_empty()
-                && state
-                    .get_messages()
-                    .await
-                    .iter()
-                    .any(|message| message["t"] == "x")
-        },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let queries = state.order_status_queries.lock().await.clone();
-    let messages = state.get_messages().await;
-    let cancels: Vec<_> = messages
-        .iter()
-        .filter(|message| message["t"] == "x")
-        .collect();
-    client.disconnect().await.unwrap();
-    assert_eq!(queries.len(), 1);
-    assert_eq!(queries[0].order_id.as_deref(), Some("PARENT-OID"));
-    assert_eq!(cancels.len(), 1);
-    assert_eq!(cancels[0]["oid"], "PARENT-OID");
 }

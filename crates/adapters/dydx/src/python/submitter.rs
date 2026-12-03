@@ -37,7 +37,7 @@ use crate::{
     http::client::DydxHttpClient,
 };
 
-/// Python wrapper for OrderSubmitter.
+/// Python wrapper for `OrderSubmitter`.
 ///
 /// # Breaking Change
 ///
@@ -80,7 +80,7 @@ impl PyDydxOrderSubmitter {
     ///
     /// # Errors
     ///
-    /// Returns an error if chain_id is invalid or wallet creation fails.
+    /// Returns an error if `chain_id` is invalid or wallet creation fails.
     #[new]
     #[pyo3(signature = (
         grpc_client,
@@ -190,7 +190,7 @@ impl PyDydxOrderSubmitter {
 
     /// Resolve authenticator IDs for permissioned key trading.
     ///
-    /// Call this during connect() when using an API trading key.
+    /// Call this during `connect()` when using an API trading key.
     /// Automatically detects if the signing wallet differs from the main account
     /// and fetches matching authenticators from the chain.
     ///
@@ -520,8 +520,8 @@ impl PyDydxOrderSubmitter {
 
     /// Cancel multiple orders in a single transaction.
     ///
-    /// Each order is specified as (instrument_id, client_order_id, time_in_force, expire_time_ns).
-    /// For simplified usage, time_in_force and expire_time_ns can be omitted (defaults to GTC).
+    /// Each order is specified as (`instrument_id`, `client_order_id`, `time_in_force`, `expire_time_ns`).
+    /// For simplified usage, `time_in_force` and `expire_time_ns` can be omitted (defaults to GTC).
     #[pyo3(name = "cancel_orders_batch")]
     fn py_cancel_orders_batch<'py>(
         &self,

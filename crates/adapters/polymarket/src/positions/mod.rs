@@ -386,11 +386,11 @@ impl PolymarketPositionClient {
         self.submit_call(call, "Redeem V2 position").await
     }
 
-    /// Approves ExchangeV3 trading from the Deposit Wallet holding the assets.
+    /// Approves `ExchangeV3` trading from the Deposit Wallet holding the assets.
     ///
     /// `collateral_limit` is an explicit pUSD limit covering BUY spend plus fees. The same batch
-    /// enables ExchangeV3 to transfer V2 positions for SELL orders. It does not redeem positions.
-    /// The Relayer requires unlimited ExchangeV3 approvals and rejects this bounded request.
+    /// enables `ExchangeV3` to transfer V2 positions for SELL orders. It does not redeem positions.
+    /// The Relayer requires unlimited `ExchangeV3` approvals and rejects this bounded request.
     /// V2 trading from a Deposit Wallet therefore requires existing approvals.
     ///
     /// # Errors

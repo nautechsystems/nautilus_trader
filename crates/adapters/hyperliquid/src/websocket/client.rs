@@ -70,10 +70,9 @@ use crate::{
         consts::{HEARTBEAT_INTERVAL, HTTP_TIMEOUT, ws_url},
         enums::{HyperliquidBarInterval, HyperliquidEnvironment},
         parse::{
-            bar_type_to_interval, clamp_price_to_precision, derive_limit_from_trigger,
-            determine_order_list_grouping, extract_error_message, extract_inner_error,
-            extract_inner_errors, normalize_or_validate_wire_price,
-            order_to_hyperliquid_request_with_optional_decimals, round_to_sig_figs,
+            bar_type_to_interval, derive_trigger_limit_price, determine_order_list_grouping,
+            extract_error_message, extract_inner_error, extract_inner_errors,
+            normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
             time_in_force_to_hyperliquid_tif,
         },
     },
@@ -132,7 +131,7 @@ pub(super) enum AssetContextDataType {
 /// Hyperliquid WebSocket client.
 ///
 /// Orchestrates WebSocket connection and subscriptions using a command-based architecture,
-/// where the inner FeedHandler owns the WebSocketClient and handles all I/O.
+/// where the inner `FeedHandler` owns the `WebSocketClient` and handles all I/O.
 #[derive(Debug)]
 pub struct HyperliquidWebSocketClient {
     url: ConnectionUrl,
@@ -813,16 +812,12 @@ impl HyperliquidWebSocketClient {
             ) =>
             {
                 match trigger_price {
-                    Some(tp) => {
-                        let derived = derive_limit_from_trigger(
-                            tp.as_decimal().normalize(),
-                            is_buy,
-                            signer.market_order_slippage_bps(),
-                        );
-                        let sig_rounded = round_to_sig_figs(derived, 5);
-                        clamp_price_to_precision(sig_rounded, price_precision.unwrap_or(2), is_buy)
-                            .normalize()
-                    }
+                    Some(tp) => derive_trigger_limit_price(
+                        tp.as_decimal(),
+                        is_buy,
+                        price_precision.unwrap_or(2),
+                        signer.market_order_slippage_bps(),
+                    ),
                     None => Decimal::ZERO,
                 }
             }
@@ -1413,9 +1408,9 @@ impl HyperliquidWebSocketClient {
     /// Caches multiple instruments.
     ///
     /// Clears the existing cache first, then adds all provided instruments.
-    /// Instruments are keyed by their raw_symbol which is unique per instrument:
+    /// Instruments are keyed by their `raw_symbol` which is unique per instrument:
     /// - Perps use base currency (e.g., "BTC")
-    /// - Spot uses @{pair_index} format (e.g., "@107") or slash format for PURR
+    /// - Spot uses @{`pair_index`} format (e.g., "@107") or slash format for PURR
     pub fn cache_instruments(&mut self, instruments: Vec<InstrumentAny>) {
         let mut map = AHashMap::new();
 
@@ -1431,7 +1426,7 @@ impl HyperliquidWebSocketClient {
 
     /// Caches a single instrument.
     ///
-    /// Any existing instrument with the same raw_symbol will be replaced.
+    /// Any existing instrument with the same `raw_symbol` will be replaced.
     pub fn cache_instrument(&self, instrument: InstrumentAny) {
         self.merge_instruments(&[instrument]);
     }
@@ -1472,10 +1467,10 @@ impl HyperliquidWebSocketClient {
         }
     }
 
-    /// Caches a venue CLOID to client_order_id mapping for order/fill resolution.
+    /// Caches a venue CLOID to `client_order_id` mapping for order/fill resolution.
     ///
     /// This mapping allows WebSocket order status and fill reports to be resolved back to
-    /// the original client_order_id.
+    /// the original `client_order_id`.
     ///
     /// This writes directly to a shared cache that the handler reads from, avoiding any
     /// race conditions between caching and WebSocket message processing.
@@ -1513,7 +1508,7 @@ impl HyperliquidWebSocketClient {
         self.cloid_cache.lock().len()
     }
 
-    /// Looks up a client_order_id by its venue CLOID.
+    /// Looks up a `client_order_id` by its venue CLOID.
     ///
     /// Returns `Some(ClientOrderId)` if the mapping exists, `None` otherwise.
     #[must_use]
@@ -1532,7 +1527,7 @@ impl HyperliquidWebSocketClient {
             .cloned()
     }
 
-    /// Gets an instrument from the cache by raw_symbol (coin).
+    /// Gets an instrument from the cache by `raw_symbol` (coin).
     pub fn get_instrument_by_symbol(&self, symbol: &Ustr) -> Option<InstrumentAny> {
         self.instruments.get_cloned(symbol)
     }

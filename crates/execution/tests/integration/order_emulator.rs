@@ -30,11 +30,14 @@ use nautilus_execution::{
 };
 use nautilus_model::{
     data::QuoteTick,
-    enums::{OrderSide, OrderStatus, OrderType, TrailingOffsetType, TriggerType},
+    enums::{ContingencyType, OrderSide, OrderStatus, OrderType, TrailingOffsetType, TriggerType},
     events::{OrderEventAny, OrderEventType, OrderInitialized},
-    identifiers::{AccountId, ClientOrderId, VenueOrderId},
+    identifiers::{AccountId, ClientOrderId, TradeId, VenueOrderId},
     instruments::{CryptoPerpetual, Instrument, InstrumentAny, stubs::crypto_perpetual_ethusdt},
-    orders::{Order, OrderAny, OrderTestBuilder, stubs::TestOrderEventStubs},
+    orders::{
+        Order, OrderAny, OrderTestBuilder,
+        stubs::{OrderFilledTestBuilder, TestOrderEventStubs},
+    },
     types::{Price, Quantity},
 };
 use rstest::rstest;
@@ -84,6 +87,76 @@ fn test_stop_limit_order_triggered_before_market_data_retains_command(
     assert!(matching_core.ask.is_some());
     assert_eq!(matching_core.bid.unwrap(), Price::from("5060.00"));
     assert_eq!(matching_core.ask.unwrap(), Price::from("5070.00"));
+}
+
+#[rstest]
+fn test_ouo_resizes_emulated_sibling_on_successive_fills(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    cache
+        .borrow_mut()
+        .add_instrument(instrument.clone())
+        .unwrap();
+    let emulator = Rc::new(RefCell::new(OrderEmulator::new(clock, cache.clone())));
+    OrderEmulator::register_msgbus_handlers(&emulator);
+    let stop_id = ClientOrderId::from("O-STOP");
+    let leg_id = ClientOrderId::from("O-LEG");
+    let stop = OrderTestBuilder::new(OrderType::StopMarket)
+        .instrument_id(instrument.id())
+        .client_order_id(stop_id)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("1.000"))
+        .trigger_price(Price::from("4900.00"))
+        .emulation_trigger(TriggerType::BidAsk)
+        .contingency_type(ContingencyType::Ouo)
+        .linked_order_ids(vec![leg_id])
+        .build();
+    let leg = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .client_order_id(leg_id)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("1.000"))
+        .price(Price::from("5000.00"))
+        .contingency_type(ContingencyType::Ouo)
+        .linked_order_ids(vec![stop_id])
+        .submit(true)
+        .build();
+    cache
+        .borrow_mut()
+        .add_order(stop.clone(), None, None, false)
+        .unwrap();
+    cache
+        .borrow_mut()
+        .add_order(leg.clone(), None, None, false)
+        .unwrap();
+    msgbus::send_trading_command(
+        MessagingSwitchboard::order_emulator_execute(),
+        submit_command(&stop),
+    );
+
+    let account_id = AccountId::from("BINANCE-001");
+    let accepted = TestOrderEventStubs::accepted(&leg, account_id, VenueOrderId::from("V-LEG"));
+    cache.borrow_mut().update_order(&accepted).unwrap();
+
+    for (trade, size, expected) in [("T-1", "0.100", "0.900"), ("T-2", "0.200", "0.700")] {
+        let filled = OrderFilledTestBuilder::new(&leg, &instrument)
+            .trade_id(TradeId::from(trade))
+            .account_id(account_id)
+            .last_qty(Quantity::from(size))
+            .without_position_id()
+            .build();
+        cache.borrow_mut().update_order(&filled).unwrap();
+        emulator.borrow_mut().on_event(&filled);
+
+        let cache = cache.borrow();
+        let stop = cache.order(&stop_id).unwrap();
+        assert_eq!(stop.status(), OrderStatus::Emulated);
+        assert_eq!(stop.quantity(), Quantity::from(expected));
+        assert_eq!(stop.leaves_qty(), Quantity::from(expected));
+    }
 }
 
 #[rstest]

@@ -76,10 +76,10 @@ use crate::{
         credential::Secrets,
         enums::{HyperliquidAccountAbstraction, HyperliquidProductType},
         parse::{
-            clamp_price_to_precision, derive_limit_from_trigger, derive_market_order_price,
-            extract_error_message, extract_inner_error, extract_inner_errors,
-            normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
-            parse_combined_account_balances_and_margins, round_to_sig_figs,
+            derive_market_order_price, derive_trigger_limit_price, extract_error_message,
+            extract_inner_error, extract_inner_errors, normalize_or_validate_wire_price,
+            order_to_hyperliquid_request_with_optional_decimals,
+            parse_combined_account_balances_and_margins,
         },
     },
     config::HyperliquidExecutionClientConfig,
@@ -93,7 +93,7 @@ use crate::{
             HyperliquidExchangePlaceOrderRequest, HyperliquidExchangeTpSl, HyperliquidFills,
             HyperliquidOrderStatusEntry, SpotClearinghouseState,
         },
-        parse::derive_outcome_settlements,
+        parse::{FillCommissionError, derive_outcome_settlements},
     },
     outcome_settlement::{OutcomeSettlementTracker, build_settlement_fills},
     websocket::{
@@ -1534,15 +1534,12 @@ impl ExecutionClient for HyperliquidExecutionClient {
                         // Trigger changed but no explicit price: re-derive the
                         // slippage-adjusted limit from the new trigger
                         let is_buy = order.order_side() == OrderSide::Buy;
-                        let base = tp.as_decimal().normalize();
-                        let derived = derive_limit_from_trigger(base, is_buy, slippage_bps);
-                        let sig_rounded = round_to_sig_figs(derived, 5);
-                        req.price = clamp_price_to_precision(
-                            sig_rounded,
-                            price_decimals.unwrap_or(2),
+                        req.price = derive_trigger_limit_price(
+                            tp.as_decimal(),
                             is_buy,
-                        )
-                        .normalize();
+                            price_decimals.unwrap_or(2),
+                            slippage_bps,
+                        );
                     }
                     req.size = quantity.as_decimal().normalize();
 
@@ -2141,7 +2138,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                                 &dispatch_state,
                                 &emitter,
                             )
-                            .await;
+                            .await?;
                         }
 
                         attach_known_client_order_id(&mut report, client_order_id);
@@ -3729,7 +3726,7 @@ async fn recover_query_order_fills(
     venue_order_id: Option<VenueOrderId>,
     dispatch_state: &WsDispatchState,
     emitter: &ExecutionEventEmitter,
-) {
+) -> anyhow::Result<()> {
     let client_order_id = context.identity.client_order_id;
     let cloid = http_client
         .cached_client_order_id_cloid(&client_order_id)
@@ -3748,17 +3745,17 @@ async fn recover_query_order_fills(
             .is_some_and(|id| id != client_order_id && id.as_str() != cloid_hex)
         || is_binding_changed(dispatch_state, &client_order_id, venue_order_id, report)
     {
-        return;
+        return Ok(());
     }
 
     let fills =
         match collect_query_order_fills(http_client, account_address, report, context, cloid).await
         {
-            Ok(fills) => fills,
-            Err(e) => {
+            Err(e) if !e.is::<FillCommissionError>() => {
                 log::warn!("Failed to recover fills for {client_order_id}: {e:#}");
-                return;
+                return Ok(());
             }
+            result => result,
         };
 
     // Admission does not own a leg across HTTP awaits; only unchanged bindings may recover
@@ -3769,12 +3766,15 @@ async fn recover_query_order_fills(
         log::warn!(
             "Discarding query fill recovery for {client_order_id}: order binding or terms changed"
         );
-        return;
+        return Ok(());
     }
 
+    let fills = fills.with_context(|| format!("failed to recover fills for {client_order_id}"))?;
     for fill in fills {
         emitter.send_fill_report(fill);
     }
+
+    Ok(())
 }
 
 // Only a query that started without a venue order ID may still be unbound
@@ -3801,10 +3801,11 @@ async fn collect_query_order_fills(
         anyhow::bail!("fill history account does not match the execution account");
     }
 
-    let mut fills = http_client.info_user_fills(account_address).await?;
-    fills.retain(|fill| http_client.allows_venue_coin(&fill.coin));
     let oid = report.venue_order_id.as_str().parse::<u64>()?;
-
+    let mut fills = http_client
+        .info_query_order_fills(account_address, oid, report, cloid)
+        .await?;
+    fills.retain(|fill| http_client.allows_venue_coin(&fill.coin));
     if let Some(fill) = fills
         .iter()
         .find(|fill| fill.time.checked_mul(1_000_000).is_none())
@@ -3828,8 +3829,7 @@ async fn collect_query_order_fills(
         }
     }
 
-    let mut sweep = http_client.fill_reports_from_response(fills.clone(), None)?;
-
+    let mut sweep = http_client.fill_reports_from_response(&fills, None)?;
     if !sweep.complete {
         anyhow::bail!("fill history could not be fully resolved or parsed");
     }
@@ -5848,8 +5848,8 @@ mod tests {
             None, // exec_algorithm_params
             None, // exec_spawn_id
             None, // tags
-            Default::default(),
-            Default::default(),
+            UUID4::new(),
+            UnixNanos::default(),
         ))
     }
 
@@ -5884,8 +5884,8 @@ mod tests {
             None, // exec_algorithm_params
             None, // exec_spawn_id
             None, // tags
-            Default::default(),
-            Default::default(),
+            UUID4::new(),
+            UnixNanos::default(),
         ))
     }
 
@@ -6184,8 +6184,8 @@ mod tests {
             None,
             None,
             None,
-            Default::default(),
-            Default::default(),
+            UUID4::new(),
+            UnixNanos::default(),
         ))
     }
 
@@ -7663,7 +7663,7 @@ mod tests {
 
     /// GH-4270: when a status-only `FILLED` marker arrives before the
     /// replacement fill and the `ACCEPTED(new_voi)` is dropped, the fill itself
-    /// promotes the binding (OrderUpdated then OrderFilled) and, being terminal
+    /// promotes the binding (`OrderUpdated` then `OrderFilled`) and, being terminal
     /// and no longer buffered, completes the deferred cloid eviction.
     #[rstest]
     fn test_handle_execution_report_fill_under_filled_marker_promotes_and_evicts_cloid() {
@@ -8301,8 +8301,8 @@ mod tests {
             None,
             None,
             None,
-            Default::default(),
-            Default::default(),
+            UUID4::new(),
+            UnixNanos::default(),
         ))
     }
 
@@ -8331,8 +8331,8 @@ mod tests {
             None,
             None,
             None,
-            Default::default(),
-            Default::default(),
+            UUID4::new(),
+            UnixNanos::default(),
         ))
     }
 
@@ -8361,8 +8361,8 @@ mod tests {
             None,
             None,
             None,
-            Default::default(),
-            Default::default(),
+            UUID4::new(),
+            UnixNanos::default(),
         ))
     }
 

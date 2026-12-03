@@ -44,7 +44,7 @@ pub struct GetExpirationsParams {
     pub currency: String,
     /// Instrument kind filter.
     pub kind: DeribitExpirationKind,
-    /// Optional currency pair filter (e.g., "btc_usd").
+    /// Optional currency pair filter (e.g., `"btc_usd"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     #[builder(default)]
     pub currency_pair: Option<String>,
@@ -370,8 +370,8 @@ impl GetOpenOrdersParams {
 pub struct GetOpenOrdersByInstrumentParams {
     /// Instrument name (e.g., "BTC-PERPETUAL")
     pub instrument_name: String,
-    /// Order type filter: "all", "limit", "stop_all", "stop_limit", "stop_market",
-    /// "take_all", "take_limit", "take_market", "trailing_all", "trailing_stop"
+    /// Order type filter: `"all"`, `"limit"`, `"stop_all"`, `"stop_limit"`, `"stop_market"`,
+    /// `"take_all"`, `"take_limit"`, `"take_market"`, `"trailing_all"`, `"trailing_stop"`
     #[serde(skip_serializing_if = "Option::is_none")]
     #[builder(default)]
     pub r#type: Option<String>,

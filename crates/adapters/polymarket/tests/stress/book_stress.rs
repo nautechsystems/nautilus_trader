@@ -38,7 +38,7 @@ mod stress;
 
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     net::SocketAddr,
     rc::Rc,
     str::FromStr,
@@ -1369,7 +1369,7 @@ fn check_oracle_samples() {
         timestamp,
         book: WireBook {
             bids: [(Decimal::new(172, 3), Decimal::from(size))].into(),
-            asks: Default::default(),
+            asks: BTreeMap::new(),
         },
     };
 
@@ -1444,7 +1444,7 @@ fn check_oracle_samples() {
                 timestamp: 1_000_000,
                 book: WireBook {
                     bids: [(Decimal::new(40, 2), Decimal::from(9))].into(),
-                    asks: Default::default(),
+                    asks: BTreeMap::new(),
                 },
             },
         })
@@ -1472,7 +1472,7 @@ fn check_oracle_samples() {
             timestamp: 1_000_000,
             book: WireBook {
                 bids: [(Decimal::new(40, 2), Decimal::from(7))].into(),
-                asks: Default::default(),
+                asks: BTreeMap::new(),
             },
         })
     );
@@ -1499,7 +1499,10 @@ fn check_lagging_dump() {
     connection.apply(snapshot);
     connection.apply(&captured["newer_update"]);
     let expected = connection.books[token].clone();
-    assert_eq!(expected.asks[&Decimal::new(7, 2)], Decimal::new(6991471, 1));
+    assert_eq!(
+        expected.asks[&Decimal::new(7, 2)],
+        Decimal::new(6_991_471, 1)
+    );
     let timestamp = snapshot["timestamp"]
         .as_str()
         .unwrap()
@@ -1521,7 +1524,7 @@ fn check_lagging_dump() {
     let following = captured["following_updates"].as_array().unwrap();
     assert_eq!(following.len(), 2);
 
-    for (event, size) in following.iter().zip([8833274, 8992774]) {
+    for (event, size) in following.iter().zip([8_833_274, 8_992_774]) {
         connection.apply(event);
         let timestamp = event["timestamp"].as_str().unwrap().parse::<u64>().unwrap() * 1_000_000;
         let mut book = expected.top(DEPTH);

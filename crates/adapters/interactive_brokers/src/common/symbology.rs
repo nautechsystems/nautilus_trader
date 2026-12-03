@@ -151,9 +151,9 @@ fn ib_option_right_to_option_right(right: IbOptionRight) -> OptionRight {
     }
 }
 
-/// Convert an IB Contract to an InstrumentId using simplified symbology.
+/// Convert an IB Contract to an `InstrumentId` using simplified symbology.
 ///
-/// This implements IB_SIMPLIFIED symbology: clean, readable symbols.
+/// This implements `IB_SIMPLIFIED` symbology: clean, readable symbols.
 /// For example:
 /// - STK: "AAPL" -> "AAPL.SMART"
 /// - CASH: "EUR.USD" -> "EUR/USD.IDEALPRO"
@@ -361,9 +361,9 @@ fn contract_to_instrument_id_simplified(
     InstrumentId::new(symbol, venue)
 }
 
-/// Convert an IB Contract to an InstrumentId using raw symbology.
+/// Convert an IB Contract to an `InstrumentId` using raw symbology.
 ///
-/// This implements IB_RAW symbology: preserves IB raw format with security type suffix.
+/// This implements `IB_RAW` symbology: preserves IB raw format with security type suffix.
 /// For example:
 /// - "AAPL=STK.SMART"
 /// - "EUR.USD=CASH.IDEALPRO"
@@ -666,7 +666,7 @@ pub fn symbol_mic_venue(
 ///
 /// This implements the same logic as Python's `determine_venue_from_contract`:
 /// 1. Check symbol-specific venue mapping first (prefix matching)
-/// 2. Use VENUE_MEMBERS mapping if convert_exchange_to_mic_venue is enabled
+/// 2. Use `VENUE_MEMBERS` mapping if `convert_exchange_to_mic_venue` is enabled
 /// 3. Fall back to exchange
 pub fn determine_venue_from_contract(
     contract: &Contract,

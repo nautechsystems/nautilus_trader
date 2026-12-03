@@ -121,7 +121,7 @@ use self::{
     },
     responses::extract_response,
 };
-use super::runtime::PythonOperation;
+use super::{INSTRUMENT_HANDLER_NAME, runtime::PythonOperation};
 
 static CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -1962,7 +1962,7 @@ impl PythonExecutionClient {
     fn apply_instrument(runtime: &Py<PyAny>, client_id: ClientId, instrument: InstrumentAny) {
         if let Err(e) = Python::attach(|py| -> PyResult<()> {
             let instrument = instrument_any_to_pyobject(py, instrument)?;
-            runtime.call_method1(py, "admit", ("_on_instrument", (instrument,)))?;
+            runtime.call_method1(py, "admit", (INSTRUMENT_HANDLER_NAME, (instrument,)))?;
             Ok(())
         }) {
             log::error!("Client {client_id} instrument update failed: {e}");
@@ -2619,7 +2619,7 @@ class Runtime:
             for call in calls.bind(py).try_iter().unwrap() {
                 let call = call.unwrap();
                 let operation = call.get_item(0).unwrap();
-                if operation.extract::<String>().unwrap() == "_on_instrument" {
+                if operation.extract::<String>().unwrap() == INSTRUMENT_HANDLER_NAME {
                     let payload = call.get_item(1).unwrap().get_item(0).unwrap();
                     let instrument = payload.extract::<PyRef<'_, CryptoPerpetual>>().unwrap();
                     received.push(instrument.id);

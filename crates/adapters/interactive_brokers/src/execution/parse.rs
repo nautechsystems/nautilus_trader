@@ -499,7 +499,7 @@ pub(crate) fn normalized_order_ref(order_ref: &str) -> Option<&str> {
     )
 }
 
-/// Parse an IB execution to a Nautilus FillReport.
+/// Parse an IB execution to a Nautilus `FillReport`.
 ///
 /// # Errors
 ///
@@ -508,7 +508,7 @@ pub(crate) fn normalized_order_ref(order_ref: &str) -> Option<&str> {
 /// # Note
 ///
 /// The `avg_px` parameter is stored from order status updates and is available for
-/// future use when FillReport supports additional metadata fields.
+/// future use when `FillReport` supports additional metadata fields.
 #[allow(clippy::too_many_arguments)]
 pub fn parse_execution_to_fill_report(
     execution: &Execution,
@@ -598,7 +598,7 @@ fn execution_liquidity_side(liquidity: &Liquidity) -> LiquiditySide {
     }
 }
 
-/// Parse an IB order status to a Nautilus OrderStatusReport.
+/// Parse an IB order status to a Nautilus `OrderStatusReport`.
 ///
 /// # Errors
 ///
@@ -883,17 +883,17 @@ fn decimal_from_f64(value: f64) -> anyhow::Result<Decimal> {
         .with_context(|| format!("Failed to convert IB floating-point value {value} to Decimal"))
 }
 
-/// Parse execution time string to UnixNanos.
+/// Parse execution time string to `UnixNanos`.
 ///
-/// Parse IB execution time to UnixNanos.
+/// Parse IB execution time to `UnixNanos`.
 ///
 /// Supported IB formats:
-/// - "20230223 00:43:36 Universal"
-/// - "20230223 00:43:36 UTC"
-/// - "20230223 00:43:36 MET"
-/// - "20230223 00:43:36 America/New_York"
-/// - "20230223 00:43:36" (assumed UTC)
-/// - "20250225-15:15:00" (assumed UTC)
+/// - `20230223 00:43:36 Universal`
+/// - `20230223 00:43:36 UTC`
+/// - `20230223 00:43:36 MET`
+/// - `20230223 00:43:36 America/New_York`
+/// - `20230223 00:43:36` (assumed UTC)
+/// - `20250225-15:15:00` (assumed UTC)
 ///
 /// Timezones are resolved through Jiff's bundled IANA tz database, so any
 /// region abbreviation or name that IB stamps the execution with (e.g. `MET`,

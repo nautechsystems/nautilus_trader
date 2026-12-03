@@ -41,7 +41,7 @@ pub use depth_diff::DepthDiffStreamEvent;
 pub use depth_snapshot::DepthSnapshotStreamEvent;
 pub use trades::{Trade, TradesStreamEvent};
 
-/// Stream schema ID (from stream_1_0.xml).
+/// Stream schema ID (from `stream_1_0.xml`).
 pub const STREAM_SCHEMA_ID: u16 = 1;
 
 /// Stream schema version.

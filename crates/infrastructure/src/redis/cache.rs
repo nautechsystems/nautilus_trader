@@ -29,17 +29,21 @@
 //! created on the Nautilus runtime.
 //!
 //! Synchronous callers (`close`, `flushdb_sync`) use `std::sync::mpsc` reply
-//! channels to block until the background task confirms completion. When
-//! called from the Nautilus runtime itself, `block_in_place` is used
-//! automatically to avoid stalling the worker thread.
+//! channels to wait for the background task. `close` requests cancellation
+//! after five seconds without write progress. Pending writes may not have
+//! been persisted. On the Nautilus runtime, both calls use
+//! `block_in_place` to let other tasks run while the caller waits.
 
 use std::{
     collections::VecDeque,
     fmt::{Debug, Write as _},
     ops::ControlFlow,
     pin::Pin,
-    sync::mpsc::{self, SyncSender},
-    time::Duration,
+    sync::{
+        Arc, Mutex, OnceLock, PoisonError,
+        mpsc::{self, SyncSender},
+    },
+    time::{Duration, Instant},
 };
 
 use ahash::AHashMap;
@@ -101,6 +105,7 @@ use crate::redis::{
 const CACHE_READ: &str = "cache-read";
 const CACHE_WRITE: &str = "cache-write";
 const CACHE_PROCESS: &str = "cache-process";
+const CACHE_WRITE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 // Error constants
 const FAILED_TX_CHANNEL: &str = "Failed to send to channel";
@@ -332,7 +337,8 @@ pub struct RedisCacheDatabase {
     pub bulk_read_batch_size: Option<usize>,
     timestamps_as_iso8601: bool,
     tx: tokio::sync::mpsc::UnboundedSender<DatabaseCommand>,
-    handle: Option<tokio::task::JoinHandle<()>>,
+    handle: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
+    shutdown_progress: Arc<OnceLock<Mutex<Instant>>>,
 }
 
 impl Debug for RedisCacheDatabase {
@@ -368,13 +374,18 @@ impl RedisCacheDatabase {
         let encoding = config.encoding;
         let bulk_read_batch_size = config.bulk_read_batch_size;
         let timestamps_as_iso8601 = config.timestamps_as_iso8601;
+        let shutdown_progress = Arc::new(OnceLock::new());
+        let shutdown_progress_writer = Arc::clone(&shutdown_progress);
 
         let handle = get_runtime().spawn(async move {
-            if let Err(e) =
-                process_commands(rx, trader_key_clone, config.clone(), database.clone()).await
-            {
-                log::error!("Error in task '{CACHE_PROCESS}': {e}");
-            }
+            process_commands(
+                rx,
+                trader_key_clone,
+                config,
+                database,
+                shutdown_progress_writer,
+            )
+            .await
         });
 
         Ok(Self {
@@ -386,6 +397,7 @@ impl RedisCacheDatabase {
             timestamps_as_iso8601,
             tx,
             handle: Some(handle),
+            shutdown_progress,
         })
     }
 
@@ -399,13 +411,24 @@ impl RedisCacheDatabase {
         &self.trader_key
     }
 
+    /// Closes the cache writer and logs an error if the drain fails or stalls.
     pub fn close(&mut self) {
+        if let Err(e) = self.close_writer() {
+            log::error!("Failed to close Redis cache writer: {e:#}");
+        }
+    }
+
+    fn close_writer(&mut self) -> anyhow::Result<()> {
         log::debug!("Closing");
 
         let Some(handle) = self.handle.take() else {
             log::debug!("Already closed");
-            return;
+            return Ok(());
         };
+
+        let progress = self
+            .shutdown_progress
+            .get_or_init(|| Mutex::new(Instant::now()));
 
         if let Err(e) = self.tx.send(DatabaseCommand::close()) {
             log::debug!("Error sending close command: {e:?}");
@@ -413,17 +436,24 @@ impl RedisCacheDatabase {
 
         log_task_awaiting(CACHE_PROCESS);
 
-        let (tx, rx) = mpsc::sync_channel(1);
-
-        get_runtime().spawn(async move {
-            if let Err(e) = handle.await {
-                log::error!("Error awaiting task '{CACHE_PROCESS}': {e:?}");
+        let joined = match wait_for_writer(handle, progress) {
+            Ok(joined) => joined,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Reject subsequent writes even before the runtime drops the aborted receiver.
+                (self.tx, _) = tokio::sync::mpsc::unbounded_channel();
+                anyhow::bail!(
+                    "Redis cache writer made no progress for {CACHE_WRITE_SHUTDOWN_TIMEOUT:?} during shutdown, pending writes may not have been persisted"
+                );
             }
-            let _ = tx.send(());
-        });
-        let _ = blocking_recv(&rx);
+            Err(e) => {
+                return Err(e).context("failed to receive Redis cache writer shutdown result");
+            }
+        };
+
+        joined?;
 
         log::debug!("Closed");
+        Ok(())
     }
 
     pub async fn flushdb(&mut self) {
@@ -779,19 +809,65 @@ impl RedisCacheDatabase {
     }
 }
 
-/// Receives a reply, handing off the worker first when called from the Nautilus runtime.
+fn blocking_recv<T>(rx: &mpsc::Receiver<T>) -> Result<T, mpsc::RecvError> {
+    block_for_redis_reply(|| rx.recv())
+}
+
+/// Waits for a reply, handing off the worker first when called from the Nautilus runtime.
 ///
 /// The check is whether a runtime handle is current, not whether this thread is a runtime worker.
 /// Both branches block the caller, so a caller that must not block, such as a live node driven by
 /// a host event loop, cannot use these paths at all and is rejected before it reaches them.
-fn blocking_recv<T>(rx: &mpsc::Receiver<T>) -> Result<T, mpsc::RecvError> {
+fn block_for_redis_reply<T>(receive: impl FnOnce() -> T) -> T {
     let on_nautilus_runtime =
         tokio::runtime::Handle::try_current().is_ok_and(|h| h.id() == get_runtime().handle().id());
 
     if on_nautilus_runtime {
-        tokio::task::block_in_place(|| rx.recv())
+        tokio::task::block_in_place(receive)
     } else {
-        rx.recv()
+        receive()
+    }
+}
+
+fn wait_for_writer(
+    handle: tokio::task::JoinHandle<anyhow::Result<()>>,
+    progress: &Mutex<Instant>,
+) -> Result<anyhow::Result<()>, mpsc::RecvTimeoutError> {
+    let abort = handle.abort_handle();
+    let (tx, rx) = mpsc::sync_channel(1);
+
+    get_runtime().spawn(async move {
+        let result = handle
+            .await
+            .context("Redis cache writer stopped unexpectedly")
+            .flatten();
+        let _ = tx.send(result);
+    });
+
+    let result = block_for_redis_reply(|| recv_until_writer_stalls(&rx, progress));
+
+    if matches!(result, Err(mpsc::RecvTimeoutError::Timeout)) {
+        abort.abort();
+    }
+
+    result
+}
+
+fn recv_until_writer_stalls<T>(
+    rx: &mpsc::Receiver<T>,
+    progress: &Mutex<Instant>,
+) -> Result<T, mpsc::RecvTimeoutError> {
+    loop {
+        let remaining = CACHE_WRITE_SHUTDOWN_TIMEOUT.saturating_sub(
+            progress
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .elapsed(),
+        );
+        let result = rx.recv_timeout(remaining);
+        if !matches!(result, Err(mpsc::RecvTimeoutError::Timeout)) || remaining.is_zero() {
+            return result;
+        }
     }
 }
 
@@ -800,10 +876,20 @@ async fn process_commands(
     trader_key: String,
     config: CacheConfig,
     database: RedisCacheConfig,
+    shutdown_progress: Arc<OnceLock<Mutex<Instant>>>,
 ) -> anyhow::Result<()> {
     log_task_started(CACHE_PROCESS);
 
-    let mut con = create_redis_connection(CACHE_WRITE, &database).await?;
+    let con = create_redis_connection(CACHE_WRITE, &database)
+        .await
+        .inspect_err(|e| log::error!("Error in task '{CACHE_PROCESS}': {e}"))
+        .context("Failed to start Redis cache writer")?;
+
+    let mut writer = CacheWriter {
+        con,
+        shutdown_progress,
+        shutdown_error: None,
+    };
 
     // Buffering
     let mut buffer: VecDeque<DatabaseCommand> = VecDeque::new();
@@ -823,7 +909,7 @@ async fn process_commands(
                     maybe_cmd,
                     &mut buffer,
                     buffer_interval,
-                    &mut con,
+                    &mut writer,
                     &trader_key,
                     &config,
                 ).await;
@@ -835,7 +921,7 @@ async fn process_commands(
             () = &mut flush_timer, if !buffer_interval.is_zero() => {
                 flush_buffer(
                     &mut buffer,
-                    &mut con,
+                    &mut writer,
                     &trader_key,
                     &config,
                     &mut flush_timer,
@@ -847,18 +933,88 @@ async fn process_commands(
 
     // Drain any remaining messages
     if !buffer.is_empty() {
-        drain_buffer(&mut con, &trader_key, &config, &mut buffer).await;
+        drain_buffer(&mut writer, &trader_key, &config, &mut buffer).await;
     }
 
     log_task_stopped(CACHE_PROCESS);
-    Ok(())
+    writer
+        .shutdown_error
+        .map_or(Ok(()), Err)
+        .context("Redis cache writer failed to persist pending writes")
+}
+
+struct CacheWriter {
+    con: ConnectionManager,
+    shutdown_progress: Arc<OnceLock<Mutex<Instant>>>,
+    shutdown_error: Option<anyhow::Error>,
+}
+
+impl CacheWriter {
+    async fn write_pipeline(&mut self, pipe: &Pipeline) -> anyhow::Result<()> {
+        // Skip MULTI and queued-command replies to inspect EXEC before Redis decodes the pipeline.
+        let mut response = self
+            .con
+            .send_packed_commands(pipe, pipe.len() + 1, 1)
+            .await?;
+
+        let replies = match response.pop() {
+            Some(redis::Value::Array(replies)) => replies,
+            Some(redis::Value::ServerError(e)) => return Err(redis::RedisError::from(e).into()),
+            _ => anyhow::bail!("Redis cache transaction returned no write results"),
+        };
+
+        if replies
+            .iter()
+            .any(|reply| !matches!(reply, redis::Value::ServerError(_)))
+        {
+            self.record_progress();
+        }
+
+        let mut first_error = None;
+
+        for (index, reply) in replies.into_iter().enumerate() {
+            if let redis::Value::ServerError(e) = reply {
+                let error = anyhow::Error::new(redis::RedisError::from(e))
+                    .context(format!("Redis cache transaction command {index} failed"));
+
+                if first_error.is_some() {
+                    log::error!("{error:#}");
+                } else {
+                    first_error = Some(error);
+                }
+            }
+        }
+
+        first_error.map_or(Ok(()), Err)
+    }
+
+    fn record_progress(&self) {
+        if let Some(progress) = self.shutdown_progress.get() {
+            *progress.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+        }
+    }
+
+    fn record_error(&mut self, e: anyhow::Error) {
+        log::error!("{e:#}");
+
+        if self.shutdown_progress.get().is_some() {
+            self.shutdown_error.get_or_insert(e);
+        }
+    }
+
+    fn record_result(&mut self, result: anyhow::Result<()>) {
+        match result {
+            Ok(()) => self.record_progress(),
+            Err(e) => self.record_error(e),
+        }
+    }
 }
 
 async fn handle_command(
     maybe_cmd: Option<DatabaseCommand>,
     buffer: &mut VecDeque<DatabaseCommand>,
     buffer_interval: Duration,
-    con: &mut ConnectionManager,
+    writer: &mut CacheWriter,
     trader_key: &str,
     config: &CacheConfig,
 ) -> ControlFlow<()> {
@@ -878,13 +1034,13 @@ async fn handle_command(
             reply,
         } => {
             if !buffer.is_empty() {
-                drain_buffer(con, trader_key, config, buffer).await;
+                drain_buffer(writer, trader_key, config, buffer).await;
             }
 
             let result = match (cmd.key, cmd.payload) {
                 (Some(key), Some(payloads)) => {
                     DatabaseQueries::write_defi(
-                        con,
+                        &mut writer.con,
                         trader_key,
                         config.encoding,
                         &key,
@@ -902,17 +1058,14 @@ async fn handle_command(
             return ControlFlow::Continue(());
         }
         DatabaseOperation::Close => {
-            if !buffer.is_empty() {
-                drain_buffer(con, trader_key, config, buffer).await;
-            }
             return ControlFlow::Break(());
         }
         DatabaseOperation::Flush(reply_tx) => {
             if !buffer.is_empty() {
-                drain_buffer(con, trader_key, config, buffer).await;
+                drain_buffer(writer, trader_key, config, buffer).await;
             }
 
-            let result = flush_redis(con).await;
+            let result = flush_redis(&mut writer.con).await;
             let _ = reply_tx.send(result);
             return ControlFlow::Continue(());
         }
@@ -921,7 +1074,7 @@ async fn handle_command(
 
     buffer.push_back(cmd);
     if buffer_interval.is_zero() {
-        drain_buffer(con, trader_key, config, buffer).await;
+        drain_buffer(writer, trader_key, config, buffer).await;
     }
 
     ControlFlow::Continue(())
@@ -929,14 +1082,14 @@ async fn handle_command(
 
 async fn flush_buffer(
     buffer: &mut VecDeque<DatabaseCommand>,
-    con: &mut ConnectionManager,
+    writer: &mut CacheWriter,
     trader_key: &str,
     config: &CacheConfig,
     flush_timer: &mut Pin<&mut tokio::time::Sleep>,
     buffer_interval: Duration,
 ) {
     if !buffer.is_empty() {
-        drain_buffer(con, trader_key, config, buffer).await;
+        drain_buffer(writer, trader_key, config, buffer).await;
     }
     flush_timer
         .as_mut()
@@ -944,7 +1097,7 @@ async fn flush_buffer(
 }
 
 async fn drain_buffer(
-    conn: &mut ConnectionManager,
+    writer: &mut CacheWriter,
     trader_key: &str,
     config: &CacheConfig,
     buffer: &mut VecDeque<DatabaseCommand>,
@@ -955,14 +1108,14 @@ async fn drain_buffer(
 
     for msg in buffer.drain(..) {
         let Some(key) = msg.key else {
-            log::error!("Null key found for message: {msg:?}");
+            writer.record_error(anyhow::anyhow!("Null key found for message: {msg:?}"));
             continue;
         };
 
         let (collection, id) = match split_collection_key(&key) {
             Ok(parts) => parts,
             Err(e) => {
-                log::error!("{e}");
+                writer.record_error(e);
                 continue;
             }
         };
@@ -975,32 +1128,31 @@ async fn drain_buffer(
                     | DatabaseOperation::PurgeAccountEvents { .. }
             )
         {
-            flush_pending_pipeline(conn, &mut pipe, &mut has_pending_ops).await;
-
-            if let Err(e) =
-                execute_account_command(conn, config, trader_key, id, msg.op_type, msg.payload)
+            flush_pending_pipeline(writer, &mut pipe, &mut has_pending_ops).await;
+            let result =
+                execute_account_command(writer, config, trader_key, id, msg.op_type, msg.payload)
                     .await
-            {
-                log::error!("Failed to persist account {id}: {e:#}");
-            }
+                    .with_context(|| format!("Failed to persist account {id}"));
+            writer.record_result(result);
 
             continue;
         }
 
         let key = format!("{trader_key}{REDIS_DELIMITER}{key}");
 
-        let result = match msg.op_type {
+        match msg.op_type {
             DatabaseOperation::UpdateOrder | DatabaseOperation::DeletePositionIndex => {
-                flush_pending_pipeline(conn, &mut pipe, &mut has_pending_ops).await;
-                execute_state_command(
-                    conn,
+                flush_pending_pipeline(writer, &mut pipe, &mut has_pending_ops).await;
+                let result = execute_state_command(
+                    writer,
                     trader_key,
                     config.encoding,
                     &key,
                     msg.op_type,
                     msg.payload,
                 )
-                .await
+                .await;
+                writer.record_result(result);
             }
             #[cfg(feature = "defi")]
             DatabaseOperation::Defi { .. } => unreachable!("DeFi writes execute before buffering"),
@@ -1015,21 +1167,20 @@ async fn drain_buffer(
                     &operation,
                     msg.payload,
                 );
-                has_pending_ops |= result.is_ok();
-                result
-            }
-        };
 
-        if let Err(e) = result {
-            log::error!("{e}");
+                match result {
+                    Ok(()) => has_pending_ops = true,
+                    Err(e) => writer.record_error(e),
+                }
+            }
         }
     }
 
-    flush_pending_pipeline(conn, &mut pipe, &mut has_pending_ops).await;
+    flush_pending_pipeline(writer, &mut pipe, &mut has_pending_ops).await;
 }
 
 async fn execute_account_command(
-    conn: &mut ConnectionManager,
+    writer: &mut CacheWriter,
     config: &CacheConfig,
     trader_key: &str,
     account_id: &str,
@@ -1046,7 +1197,7 @@ async fn execute_account_command(
             lookback_secs,
         } => {
             return account
-                .purge(conn, config, trader_key, ts_now, lookback_secs)
+                .purge(writer, config, trader_key, ts_now, lookback_secs)
                 .await;
         }
         _ => unreachable!("only account event operations are dispatched here"),
@@ -1056,7 +1207,9 @@ async fn execute_account_command(
         .as_deref()
         .and_then(<[_]>::first)
         .context("missing account event payload")?;
-    account.append(conn, config.encoding, payload, insert).await
+    account
+        .append(writer, config.encoding, payload, insert)
+        .await
 }
 
 struct AccountKey {
@@ -1074,13 +1227,15 @@ impl AccountKey {
 
     async fn append(
         &self,
-        conn: &mut ConnectionManager,
+        writer: &mut CacheWriter,
         encoding: SerializationEncoding,
         payload: &Bytes,
         insert: bool,
     ) -> anyhow::Result<()> {
         let incoming = DatabaseQueries::account_event_id(encoding, payload, &self.key, self.id)?;
-        let rows: Vec<Bytes> = conn.lrange(&self.key, -1, -1).await?;
+        let rows: Vec<Bytes> = writer.con.lrange(&self.key, -1, -1).await?;
+        writer.record_progress();
+
         if let Some(last) = rows.first() {
             let event = DatabaseQueries::account_event_id(encoding, last, &self.key, self.id)?;
             if event == incoming {
@@ -1089,9 +1244,14 @@ impl AccountKey {
         }
 
         if insert {
-            conn.rpush::<_, _, ()>(&self.key, payload.as_ref()).await?;
+            writer
+                .con
+                .rpush::<_, _, ()>(&self.key, payload.as_ref())
+                .await?;
         } else {
-            conn.rpush_exists::<_, _, ()>(&self.key, payload.as_ref())
+            writer
+                .con
+                .rpush_exists::<_, _, ()>(&self.key, payload.as_ref())
                 .await?;
         }
 
@@ -1100,13 +1260,14 @@ impl AccountKey {
 
     async fn purge(
         &self,
-        conn: &mut ConnectionManager,
+        writer: &mut CacheWriter,
         config: &CacheConfig,
         trader_key: &str,
         ts_now: UnixNanos,
         lookback_secs: u64,
     ) -> anyhow::Result<()> {
-        let rows: Vec<Bytes> = conn.lrange(&self.key, 0, -1).await?;
+        let rows: Vec<Bytes> = writer.con.lrange(&self.key, 0, -1).await?;
+        writer.record_progress();
 
         let compact = || {
             DatabaseQueries::compact_account_events(
@@ -1123,10 +1284,11 @@ impl AccountKey {
             Ok(replacement) => replacement,
             Err(e) => {
                 register_persisted_currencies(
-                    conn,
+                    &writer.con,
                     trader_key,
                     config.encoding,
                     config.bulk_read_batch_size.unwrap_or(usize::MAX),
+                    || writer.record_progress(),
                 )
                 .await
                 .with_context(|| {
@@ -1143,7 +1305,7 @@ impl AccountKey {
             let mut pipe = redis::pipe();
             pipe.atomic();
             replace_list(&mut pipe, &self.key, replacement);
-            pipe.query_async::<()>(conn).await?;
+            writer.write_pipeline(&pipe).await?;
         }
 
         Ok(())
@@ -1224,7 +1386,7 @@ fn write_position(
 }
 
 async fn execute_state_command(
-    conn: &mut ConnectionManager,
+    writer: &mut CacheWriter,
     trader_key: &str,
     encoding: SerializationEncoding,
     key: &str,
@@ -1236,20 +1398,20 @@ async fn execute_state_command(
     match operation {
         DatabaseOperation::UpdateOrder => {
             log::debug!("Processing UPDATE_ORDER for key: {key}");
-            update_order_event_log(conn, trader_key, encoding, key, &payload).await
+            update_order_event_log(writer, trader_key, encoding, key, &payload).await
         }
         DatabaseOperation::DeletePositionIndex => {
             let position_id = payload
                 .first()
                 .ok_or_else(|| anyhow::anyhow!("Empty position mapping payload"))?;
-            delete_position_index(conn, key, position_id).await
+            delete_position_index(writer, key, position_id).await
         }
         _ => unreachable!("only stateful operations require a pipeline drain"),
     }
 }
 
 async fn flush_pending_pipeline(
-    conn: &mut ConnectionManager,
+    writer: &mut CacheWriter,
     pipe: &mut Pipeline,
     has_pending_ops: &mut bool,
 ) {
@@ -1257,8 +1419,8 @@ async fn flush_pending_pipeline(
         return;
     }
 
-    if let Err(e) = pipe.query_async::<()>(conn).await {
-        log::error!("{e}");
+    if let Err(e) = writer.write_pipeline(pipe).await {
+        writer.record_error(e);
     }
 
     *pipe = redis::pipe();
@@ -1267,11 +1429,12 @@ async fn flush_pending_pipeline(
 }
 
 async fn delete_position_index(
-    conn: &mut ConnectionManager,
+    writer: &mut CacheWriter,
     key: &str,
     position_id: &Bytes,
 ) -> anyhow::Result<()> {
-    let mappings: Vec<(String, String)> = conn.hgetall(key).await?;
+    let mappings: Vec<(String, String)> = writer.con.hgetall(key).await?;
+    writer.record_progress();
 
     let orders: Vec<_> = mappings
         .into_iter()
@@ -1281,14 +1444,14 @@ async fn delete_position_index(
         .collect();
 
     if !orders.is_empty() {
-        conn.hdel::<_, _, ()>(key, orders).await?;
+        writer.con.hdel::<_, _, ()>(key, orders).await?;
     }
 
     Ok(())
 }
 
 async fn update_order_event_log(
-    conn: &mut ConnectionManager,
+    writer: &mut CacheWriter,
     trader_key: &str,
     encoding: SerializationEncoding,
     key: &str,
@@ -1296,7 +1459,9 @@ async fn update_order_event_log(
 ) -> anyhow::Result<()> {
     check_slice_not_empty(value, stringify!(value))?;
 
-    let result: Vec<Bytes> = conn.lrange(key, 0, -1).await?;
+    let result: Vec<Bytes> = writer.con.lrange(key, 0, -1).await?;
+    writer.record_progress();
+
     if result.is_empty() {
         log::warn!("Cannot update order in Redis, no existing state at {key}");
         return Ok(());
@@ -1305,7 +1470,7 @@ async fn update_order_event_log(
     let mut append_pipe = redis::pipe();
     append_pipe.atomic();
     update_list(&mut append_pipe, key, value[0].as_ref());
-    append_pipe.query_async::<()>(conn).await?;
+    writer.write_pipeline(&append_pipe).await?;
 
     let mut payloads = result;
     payloads.push(value[0].clone());
@@ -1317,7 +1482,7 @@ async fn update_order_event_log(
     let mut pipe = redis::pipe();
     pipe.atomic();
     update_order_indexes(&mut pipe, trader_key, &order);
-    pipe.query_async::<()>(conn).await?;
+    writer.write_pipeline(&pipe).await?;
 
     Ok(())
 }
@@ -1784,8 +1949,7 @@ impl CacheDatabaseFactory for RedisCacheConfig {
 #[async_trait::async_trait]
 impl CacheDatabaseAdapter for RedisCacheDatabaseAdapter {
     fn close(&mut self) -> anyhow::Result<()> {
-        self.database.close();
-        Ok(())
+        self.database.close_writer()
     }
 
     fn flush(&mut self) -> anyhow::Result<()> {
@@ -2512,7 +2676,7 @@ async fn load_instrument(
     encoding: SerializationEncoding,
     batch_size: usize,
 ) -> anyhow::Result<Option<InstrumentAny>> {
-    register_persisted_currencies(con, trader_key, encoding, batch_size).await?;
+    register_persisted_currencies(con, trader_key, encoding, batch_size, || {}).await?;
     DatabaseQueries::load_instrument(con, trader_key, instrument_id, encoding).await
 }
 
@@ -2521,9 +2685,12 @@ async fn register_persisted_currencies(
     trader_key: &str,
     encoding: SerializationEncoding,
     batch_size: usize,
+    on_reply: impl Fn() + Send + Sync,
 ) -> anyhow::Result<()> {
-    let mut currencies =
-        DatabaseQueries::load_currencies_batched(con, trader_key, encoding, batch_size).await?;
+    let mut currencies = DatabaseQueries::load_currencies_batched_with_progress(
+        con, trader_key, encoding, batch_size, on_reply,
+    )
+    .await?;
     register_loaded_currencies(&mut currencies)
 }
 
@@ -2532,6 +2699,31 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[tokio::test]
+    async fn test_wait_for_writer_cancels_the_stalled_task() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (mut pending_tx, pending_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let handle = tokio::spawn(async move {
+            started_tx.send(()).unwrap();
+            pending_rx.await?;
+            Ok(())
+        });
+
+        started_rx.await.unwrap();
+        let last_progress = Instant::now()
+            .checked_sub(CACHE_WRITE_SHUTDOWN_TIMEOUT)
+            .unwrap();
+        let progress = Mutex::new(last_progress);
+
+        let outcome = wait_for_writer(handle, &progress);
+
+        assert!(matches!(outcome, Err(mpsc::RecvTimeoutError::Timeout)));
+        tokio::time::timeout(Duration::from_secs(5), pending_tx.closed())
+            .await
+            .expect("Stalled writer retained its receiver");
+    }
 
     #[rstest]
     fn test_get_trader_key_with_prefix_and_instance_id() {

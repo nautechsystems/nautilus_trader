@@ -540,7 +540,7 @@ impl DydxWebSocketClient {
         self.instrument_cache.len()
     }
 
-    /// Retrieves an instrument from the cache by InstrumentId.
+    /// Retrieves an instrument from the cache by `InstrumentId`.
     ///
     /// Returns `None` if the instrument is not found.
     #[must_use]

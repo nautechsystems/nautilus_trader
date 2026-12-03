@@ -57,6 +57,7 @@ STRATEGY_ID = StrategyId.from_str("EXEC_TESTER-001")
 INSTRUMENT_ID = InstrumentId.from_str(f"XAG-PERP.{AX}")
 ORDER_QTY = "1"
 TOB_OFFSET_TICKS = 1
+RECONCILIATION_LOOKBACK_MINS = 3 * 24 * 60
 
 
 def main() -> None:
@@ -73,6 +74,7 @@ def main() -> None:
             ),
         )
         .with_reconciliation(reconciliation=True)
+        .with_reconciliation_lookback_mins(RECONCILIATION_LOOKBACK_MINS)
         .with_risk_engine_config(LiveRiskEngineConfig(bypass=True))
         .with_timeout_disconnection_secs(10)
         .with_delay_post_stop_secs(5)

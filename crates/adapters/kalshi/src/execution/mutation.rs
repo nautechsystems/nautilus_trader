@@ -53,7 +53,6 @@ use crate::{
     websocket::client::KalshiWebSocketClient,
 };
 
-pub(super) const RECOVERY_POLL_INTERVAL: Duration = Duration::from_millis(20);
 pub(super) const ADMISSION_TIMEOUT: Duration = Duration::from_secs(15);
 const ADMISSION_TIMEOUT_REASON: &str = "Kalshi change admission timed out before dispatch";
 
@@ -71,21 +70,15 @@ pub(super) struct Mutation {
     pub(super) epoch: (u64, u64),
     pub(super) deadline: Instant,
     pub(super) refresh: tokio::sync::mpsc::UnboundedSender<PrivateStreamCommand>,
-    pub(super) session: String,
     pub(super) cancellation: CancellationToken,
 }
 
 impl Mutation {
     pub(super) async fn run(mut self) {
-        let cancellation = self.cancellation.clone();
-        let timeout = self.deadline.saturating_duration_since(Instant::now());
-        let prepared = tokio::select! {
-            biased;
-            () = cancellation.cancelled() => Err(anyhow::anyhow!("Kalshi change canceled before dispatch")),
-            result = nautilus_network::dst::time::timeout(timeout, self.admit()) => match result {
-                Ok(prepared) => prepared,
-                Err(_) => Err(anyhow::anyhow!(ADMISSION_TIMEOUT_REASON)),
-            },
+        let prepared = if self.cancellation.is_cancelled() {
+            Err(anyhow::anyhow!("Kalshi change canceled before dispatch"))
+        } else {
+            self.admit()
         };
 
         let prepared = match prepared {
@@ -101,7 +94,8 @@ impl Mutation {
             &self.state,
             &self.ws_client,
             &self.cancellation,
-            &self.session,
+            Some(self.epoch),
+            None,
         );
         let result = self.send(&prepared).await;
 
@@ -131,67 +125,35 @@ impl Mutation {
         }
     }
 
-    async fn admit(&mut self) -> anyhow::Result<Prepared> {
-        loop {
-            self.wait_for_recovery().await?;
-            let (prepared, hold) = self.prepare().await?;
-            let mut state = self
-                .state
-                .lock()
-                .expect("private state lock is not poisoned");
+    fn admit(&self) -> anyhow::Result<Prepared> {
+        let prepared = self.prepare()?;
+        let mut state = self
+            .state
+            .lock()
+            .expect("private state lock is not poisoned");
 
-            anyhow::ensure!(Instant::now() < self.deadline, ADMISSION_TIMEOUT_REASON);
+        anyhow::ensure!(Instant::now() < self.deadline, ADMISSION_TIMEOUT_REASON);
+        self.check_admission(&state)?;
+        let current = &state
+            .orders
+            .get(&self.order.client_order_id())
+            .context("Kalshi change context missing")?
+            .order;
+        anyhow::ensure!(
+            current.instrument_id() == self.order.instrument_id()
+                && (current.strategy_id() == self.order.strategy_id()
+                    || current.strategy_id().is_external())
+                && current.order_side() == self.order.order_side()
+                && current.venue_order_id() == self.order.venue_order_id()
+                && (matches!(&self.command, Command::Cancel(_))
+                    || current.quantity() == self.order.quantity()
+                        && current.price() == self.order.price()
+                        && current.filled_qty() == self.order.filled_qty()),
+            "Kalshi order changed before admission"
+        );
 
-            if !self.ready.load(Ordering::Acquire) || state.session != self.session {
-                continue;
-            }
-
-            let authoritative = {
-                let barrier = state.barrier.lock().expect("settlement barrier lock");
-                state.epoch == Some(self.epoch)
-                    && self.ws_client.connection_epoch() == Some(self.epoch)
-                    && barrier.is_observed()
-                    && !barrier.is_blocked()
-            };
-
-            anyhow::ensure!(
-                authoritative,
-                "Kalshi change requires current-session readiness"
-            );
-            let current = &state
-                .orders
-                .get(&self.order.client_order_id())
-                .context("Kalshi change context missing")?
-                .order;
-            anyhow::ensure!(!current.is_closed(), "Kalshi order is already closed");
-            anyhow::ensure!(
-                current.instrument_id() == self.order.instrument_id()
-                    && (current.strategy_id() == self.order.strategy_id()
-                        || current.strategy_id().is_external())
-                    && current.order_side() == self.order.order_side()
-                    && current.venue_order_id() == self.order.venue_order_id()
-                    && (matches!(&self.command, Command::Cancel(_))
-                        || current.quantity() == self.order.quantity()
-                            && current.price() == self.order.price()
-                            && current.filled_qty() == self.order.filled_qty()),
-                "Kalshi order changed before admission"
-            );
-
-            if let (Some(hold), Prepared::Amend { target, .. }) = (hold, &prepared) {
-                let increase = (target.quantity().as_decimal()
-                    - self.order.quantity().as_decimal())
-                .max(Decimal::ZERO);
-                state.ledger.reserve_amendment(
-                    self.order.client_order_id(),
-                    hold,
-                    target.leaves_qty().as_decimal(),
-                    increase,
-                )?;
-            }
-
-            self.mark_dispatched(&mut state, prepared.terms())?;
-            return Ok(prepared);
-        }
+        self.mark_dispatched(&mut state, prepared.terms())?;
+        Ok(prepared)
     }
 
     pub(super) fn mark_dispatched(
@@ -217,7 +179,6 @@ impl Mutation {
         pending.terms = terms;
         pending.dispatched = true;
         state.mutations_dispatched.insert(self.command.id());
-        state.ledger.invalidate();
         self.ready.store(false, Ordering::Release);
         Ok(())
     }
@@ -271,44 +232,28 @@ impl Mutation {
         Ok(())
     }
 
-    async fn wait_for_recovery(&mut self) -> anyhow::Result<()> {
-        let epoch = self.epoch;
-
-        loop {
-            {
-                let state = self
-                    .state
-                    .lock()
-                    .expect("private state lock is not poisoned");
-                anyhow::ensure!(
-                    self.ws_client.connection_epoch() == Some(epoch),
-                    "Kalshi change connection generation changed before admission"
-                );
-                let current = state
-                    .orders
-                    .get(&self.order.client_order_id())
-                    .context("Kalshi change context missing")?;
-                anyhow::ensure!(!current.order.is_closed(), "Kalshi order is already closed");
-                let barrier = state.barrier.lock().expect("settlement barrier lock");
-                anyhow::ensure!(
-                    !barrier.is_blocked(),
-                    "Kalshi change is blocked by settlement authority"
-                );
-
-                if self.ready.load(Ordering::Acquire)
-                    && state.epoch == Some(epoch)
-                    && barrier.is_observed()
-                {
-                    self.session = state.session.clone();
-                    return Ok(());
-                }
-            }
-
-            nautilus_network::dst::time::sleep(RECOVERY_POLL_INTERVAL).await;
-        }
+    fn check_admission(&self, state: &PrivateState) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.ws_client.connection_epoch() == Some(self.epoch),
+            "Kalshi change connection generation changed before admission"
+        );
+        let current = state
+            .orders
+            .get(&self.order.client_order_id())
+            .context("Kalshi change context missing")?;
+        anyhow::ensure!(!current.order.is_closed(), "Kalshi order is already closed");
+        anyhow::ensure!(
+            !state
+                .barrier
+                .lock()
+                .expect("settlement barrier lock")
+                .is_blocked(),
+            "Kalshi change is blocked by settlement authority"
+        );
+        Ok(())
     }
 
-    async fn prepare(&self) -> anyhow::Result<(Prepared, Option<Decimal>)> {
+    fn prepare(&self) -> anyhow::Result<Prepared> {
         let prepared = prepare(
             &self.command,
             &self.order,
@@ -316,12 +261,12 @@ impl Mutation {
             self.subaccount,
             &self.definition,
         )?;
-        let mut hold = None;
+
         if let Prepared::Amend { target, request } = &prepared {
-            hold = Some(submit::prepare(&self.http, target, &self.definition, request).await?);
+            submit::prepare(target, &self.definition, request)?;
         }
 
-        Ok((prepared, hold))
+        Ok(prepared)
     }
 
     async fn send(
@@ -734,10 +679,11 @@ fn prepare(
 
 #[cfg(test)]
 mod tests {
+    use nautilus_common::messages::ExecutionEvent;
     use nautilus_core::Params;
     use nautilus_model::{
-        enums::{LiquiditySide, OrderSide, TimeInForce},
-        events::{OrderAccepted, OrderFilled},
+        enums::{LiquiditySide, OrderSide, OrderStatus, TimeInForce},
+        events::{OrderAccepted, OrderFilled, OrderSubmitted},
         identifiers::VenueOrderId,
         orders::builder::OrderTestBuilder,
         types::{Currency, Money},
@@ -908,5 +854,111 @@ mod tests {
             pending.covered(&result, UnixNanos::from(timestamp)),
             expected
         );
+    }
+
+    #[tokio::test]
+    async fn change_canceled_before_dispatch_is_denied_without_a_write() {
+        let (mut submission, mut output) = submit::tests::pending();
+        let order = &mut submission.order;
+
+        let submitted = OrderSubmitted::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            "KALSHI-007".into(),
+            UUID4::new(),
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        );
+
+        order.apply(OrderEventAny::Submitted(submitted)).unwrap();
+
+        let accepted = OrderAccepted::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            VenueOrderId::from("venue-order"),
+            "KALSHI-007".into(),
+            UUID4::new(),
+            UnixNanos::from(2),
+            UnixNanos::from(2),
+            false,
+        );
+
+        order.apply(OrderEventAny::Accepted(accepted)).unwrap();
+        let order = submission.order.clone();
+        let id = order.client_order_id();
+
+        let command = ModifyOrder::new(
+            order.trader_id(),
+            None,
+            order.strategy_id(),
+            order.instrument_id(),
+            id,
+            order.venue_order_id(),
+            None,
+            Some(Price::from("0.500000")),
+            None,
+            UUID4::new(),
+            UnixNanos::from(3),
+            None,
+            None,
+        );
+
+        {
+            let mut state = submission.state.lock().unwrap();
+            state.restore(order.clone());
+            state.mutations.insert(
+                id,
+                PendingMutation {
+                    command_id: command.command_id,
+                    started: UnixNanos::from(3),
+                    dispatched: false,
+                    acknowledgement: None,
+                    terms: None,
+                },
+            );
+        }
+
+        let (refresh, _refreshes) = tokio::sync::mpsc::unbounded_channel();
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+
+        let mutation = Mutation {
+            command: Command::Modify(command),
+            order: order.clone(),
+            definition: submission.definition.clone(),
+            shard: 3,
+            subaccount: 0,
+            http: submission.http.clone(),
+            state: Arc::clone(&submission.state),
+            emitter: submission.emitter.clone(),
+            ready: Arc::clone(&submission.ready),
+            ws_client: submission.ws_client.clone(),
+            epoch: (0, 0),
+            deadline: Instant::now() + ADMISSION_TIMEOUT,
+            refresh,
+            cancellation,
+        };
+
+        mutation.run().await;
+
+        let Ok(ExecutionEvent::Order(OrderEventAny::ModifyDenied(denied))) = output.try_recv()
+        else {
+            panic!("expected ModifyDenied");
+        };
+
+        assert_eq!(denied.client_order_id, id);
+        assert_eq!(denied.venue_order_id, order.venue_order_id());
+        assert_eq!(
+            denied.reason.as_str(),
+            "VALIDATION_FAILED: Kalshi change canceled before dispatch"
+        );
+        assert!(output.try_recv().is_err());
+        let state = submission.state.lock().unwrap();
+        assert_eq!(state.orders[&id].order.status(), OrderStatus::Accepted);
+        assert!(state.mutations.is_empty());
     }
 }

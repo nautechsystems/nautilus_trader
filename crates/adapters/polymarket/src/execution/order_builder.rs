@@ -17,7 +17,7 @@
 //!
 //! Centralizes all order construction logic:
 //! - Limit and market order building
-//! - Order validation (side, TIF, quote_quantity)
+//! - Order validation (side, TIF, `quote_quantity`)
 //! - EIP-712 signing
 //! - Maker/taker amount computation
 //!

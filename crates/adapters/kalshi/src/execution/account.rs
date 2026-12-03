@@ -16,36 +16,23 @@
 use std::collections::HashMap;
 
 use anyhow::Context;
-use nautilus_core::UUID4;
 use nautilus_model::{
     enums::OrderSide,
     identifiers::{ClientOrderId, VenueOrderId},
-    instruments::BinaryOption,
     types::{AccountBalance, Currency, Money},
 };
 use rust_decimal::Decimal;
 
-use crate::{
-    common::enums::FeeType,
-    http::{client::KalshiHttpClient, models::Field, query::EventQuery},
-};
-
 #[derive(Clone, Debug)]
 pub(super) struct AccountLedger {
-    session: UUID4,
-    revision: u64,
     total: Option<Decimal>,
-    unsettled: bool,
     reservations: HashMap<ReservationId, Decimal>,
 }
 
 impl AccountLedger {
     pub(super) fn new() -> Self {
         Self {
-            session: UUID4::new(),
-            revision: 0,
             total: None,
-            unsettled: false,
             reservations: HashMap::new(),
         }
     }
@@ -54,111 +41,27 @@ impl AccountLedger {
         self.total.is_none()
     }
 
-    pub(super) fn invalidate(&mut self) {
-        self.session = UUID4::new();
-        self.revision = self.revision.wrapping_add(1);
-    }
-
-    pub(super) fn matches(
-        &self,
-        total: Decimal,
-        reservations: &HashMap<ReservationId, Decimal>,
-    ) -> bool {
-        !self.unsettled && self.total == Some(total) && self.reservations == *reservations
-    }
-
-    pub(super) fn cash_change_matches(&self, total: Decimal) -> bool {
-        self.unsettled && self.total == Some(total)
-    }
-
     pub(super) fn rebase(&mut self) {
-        self.invalidate();
         self.total = None;
-        self.unsettled = false;
     }
 
-    pub(super) fn begin_refresh(&self) -> RefreshTicket {
-        RefreshTicket {
-            session: self.session,
-            revision: self.revision,
-        }
-    }
-
-    pub(super) fn check_refresh(&self, ticket: RefreshTicket) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            ticket.session == self.session && ticket.revision == self.revision,
-            "stale Kalshi account refresh"
-        );
+    pub(super) fn refresh(
+        &mut self,
+        total: Decimal,
+        reservations: HashMap<ReservationId, Decimal>,
+    ) -> anyhow::Result<()> {
+        balance(total, &reservations)?;
+        self.total = Some(total);
+        self.reservations = reservations;
         Ok(())
     }
 
-    pub(super) fn apply_refresh(
-        &mut self,
-        ticket: RefreshTicket,
-        total: Decimal,
-        reservations: HashMap<ReservationId, Decimal>,
-    ) -> anyhow::Result<AccountBalance> {
-        self.check_refresh(ticket)?;
-        anyhow::ensure!(
-            !self.unsettled || self.cash_change_matches(total),
-            "Kalshi cash does not yet cover collected execution evidence"
-        );
-        let balance = balance(total, &reservations)?;
-        self.total = Some(total);
-        self.unsettled = false;
-        self.reservations = reservations;
-        self.revision = self.revision.wrapping_add(1);
-        Ok(balance)
-    }
-
-    pub(super) fn reserve(
-        &mut self,
-        id: ClientOrderId,
-        amount: Decimal,
-    ) -> anyhow::Result<AccountBalance> {
+    pub(super) fn reserve(&mut self, id: ClientOrderId, amount: Decimal) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.reservations.contains_key(&ReservationId::Client(id)),
             "Kalshi command already owns funds"
         );
-        let total = self.total.context("Kalshi cash is not initialized")?;
-        let mut reservations = self.reservations.clone();
-        reservations.insert(ReservationId::Client(id), amount);
-        let balance = balance(total, &reservations)?;
-        self.reservations = reservations;
-        self.revision = self.revision.wrapping_add(1);
-        Ok(balance)
-    }
-
-    pub(super) fn reserve_amendment(
-        &mut self,
-        id: ClientOrderId,
-        amount: Decimal,
-        leaves: Decimal,
-        increase: Decimal,
-    ) -> anyhow::Result<()> {
-        let mut reservations = self.reservations.clone();
-        let prior = reservations
-            .get(&ReservationId::Client(id))
-            .copied()
-            .context("Kalshi order reservation is missing")?;
-
-        let maximum = if increase > Decimal::ZERO {
-            amount
-                .checked_div(leaves)
-                .and_then(|unit| unit.checked_mul(increase))
-                .and_then(|additional| prior.checked_add(additional))
-                .context("Kalshi amendment hold overflow")?
-        } else {
-            prior
-        };
-
-        reservations.insert(ReservationId::Client(id), amount.max(maximum));
-        balance(
-            self.total.context("Kalshi cash is not initialized")?,
-            &reservations,
-        )?;
-        self.reservations = reservations;
-        self.invalidate();
+        self.reservations.insert(ReservationId::Client(id), amount);
         Ok(())
     }
 
@@ -170,105 +73,27 @@ impl AccountLedger {
     }
 
     pub(super) fn release(&mut self, client_order_id: ClientOrderId) {
-        if self
-            .reservations
-            .remove(&ReservationId::Client(client_order_id))
-            .is_some()
-        {
-            self.revision = self.revision.wrapping_add(1);
-        }
+        self.reservations
+            .remove(&ReservationId::Client(client_order_id));
     }
 
     pub(super) fn has_external(&self, venue_order_id: VenueOrderId) -> bool {
         self.reservations
             .contains_key(&ReservationId::Venue(venue_order_id))
     }
-
-    pub(super) fn reservation(&self, id: ClientOrderId) -> Option<Decimal> {
-        self.reservations.get(&ReservationId::Client(id)).copied()
-    }
-
-    pub(super) fn note_cash_change(&mut self, change: Decimal) -> anyhow::Result<()> {
-        if let Some(total) = self.total {
-            let next = total.checked_add(change).context("Kalshi cash overflow")?;
-            Money::from_decimal_exact(next, Currency::USD())?;
-            self.total = Some(next);
-            self.unsettled = true;
-        }
-
-        self.revision = self.revision.wrapping_add(1);
-        Ok(())
-    }
 }
 
-pub(super) async fn hold(
-    http: &KalshiHttpClient,
-    definition: &BinaryOption,
-    side: OrderSide,
-    qty: Decimal,
-    price: Decimal,
-) -> anyhow::Result<Decimal> {
-    let event_id = definition
-        .event_id
-        .context("pending order event identity is missing")?;
-
-    let event = http
-        .get_event(
-            event_id.as_str(),
-            &EventQuery {
-                exclude_markets: Some(true),
-                ..Default::default()
-            },
-        )
-        .await?
-        .event;
-
-    anyhow::ensure!(
-        event.event_ticker == event_id.as_str(),
-        "fee event identity mismatch"
-    );
-
-    let series = http.get_series(&event.series_ticker).await?.series;
-    anyhow::ensure!(
-        series.ticker == event.series_ticker,
-        "fee series identity mismatch"
-    );
-
-    let (kind, multiplier) = match (&event.fee_type_override, &event.fee_multiplier_override) {
-        (Field::Value(kind), Field::Value(multiplier)) => (kind, multiplier.0),
-        (Field::Missing | Field::Null, Field::Missing | Field::Null) => {
-            (&series.fee_type, series.fee_multiplier.0)
-        }
-        _ => anyhow::bail!("incomplete event fee override"),
-    };
-
-    anyhow::ensure!(
-        matches!(kind, FeeType::Quadratic | FeeType::QuadraticWithMakerFees)
-            && multiplier >= Decimal::ZERO,
-        "unqualified Kalshi fee model"
-    );
-
+// Holds report order principal; Kalshi charges fees on fills and enforces funding itself
+pub(super) fn hold(side: OrderSide, qty: Decimal, price: Decimal) -> anyhow::Result<Decimal> {
     let principal = if side == OrderSide::Buy {
         price
     } else {
         Decimal::ONE - price
     };
 
-    // Each 0.01-contract fill can add at most 0.000001 fee rounding and 0.0001 cash alignment
-    let fees = Decimal::new(175, 4)
-        .checked_mul(multiplier)
-        .and_then(|fee| fee.checked_add(Decimal::new(101, 4)));
-    let hold = fees
-        .and_then(|fee| fee.checked_add(principal))
-        .and_then(|unit| unit.checked_mul(qty))
-        .context("Kalshi admission hold overflow")?;
-    Ok(hold)
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct RefreshTicket {
-    session: UUID4,
-    revision: u64,
+    principal
+        .checked_mul(qty)
+        .context("Kalshi admission hold overflow")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -291,13 +116,11 @@ fn balance(
             .context("Kalshi hold overflow")?;
     }
 
+    // Holds report committed cash; Kalshi rejects an order the venue balance cannot fund
+    let locked = locked.min(total);
     let free = total
         .checked_sub(locked)
         .context("Kalshi free cash overflow")?;
-    anyhow::ensure!(
-        free >= Decimal::ZERO,
-        "insufficient Kalshi cash for admission holds"
-    );
     let currency = Currency::USD();
     let total = Money::from_decimal_exact(total, currency)?;
     let locked = Money::from_decimal_exact(locked, currency)?;
@@ -319,28 +142,23 @@ mod tests {
 
     fn initialized() -> AccountLedger {
         let mut ledger = AccountLedger::new();
-        let ticket = ledger.begin_refresh();
-        ledger
-            .apply_refresh(ticket, amount("1.0001"), HashMap::new())
-            .unwrap();
+        ledger.refresh(amount("1.0001"), HashMap::new()).unwrap();
         ledger
     }
 
     #[rstest]
-    fn pending_admission_preserves_external_holds_and_fences_refresh() {
+    fn reservations_report_locked_cash_up_to_the_total() {
         let mut ledger = initialized();
         let external = ReservationId::Venue(VenueOrderId::from("external"));
-        let ticket = ledger.begin_refresh();
         ledger
-            .apply_refresh(
-                ticket,
+            .refresh(
                 amount("1.0001"),
                 HashMap::from([(external, amount("0.25"))]),
             )
             .unwrap();
-        let stale = ledger.begin_refresh();
         let id = ClientOrderId::from("pending");
-        let held = ledger.reserve(id, amount("0.600001")).unwrap();
+        ledger.reserve(id, amount("0.600001")).unwrap();
+        let held = ledger.balance().unwrap();
         assert_eq!(held.total.as_decimal(), amount("1.0001"));
         assert_eq!(held.locked.as_decimal(), amount("0.850001"));
         assert_eq!(held.free.as_decimal(), amount("0.150099"));
@@ -348,20 +166,12 @@ mod tests {
             ledger.reserve(id, amount("0.01")).unwrap_err().to_string(),
             "Kalshi command already owns funds"
         );
-        assert_eq!(
-            ledger
-                .reserve(ClientOrderId::from("competing"), amount("0.150100"))
-                .unwrap_err()
-                .to_string(),
-            "insufficient Kalshi cash for admission holds"
-        );
-        assert_eq!(
-            ledger
-                .apply_refresh(stale, amount("1.0001"), HashMap::new())
-                .unwrap_err()
-                .to_string(),
-            "stale Kalshi account refresh"
-        );
+        let competing = ClientOrderId::from("competing");
+        ledger.reserve(competing, amount("0.150100")).unwrap();
+        let over = ledger.balance().unwrap();
+        assert_eq!(over.locked.as_decimal(), amount("1.0001"));
+        assert_eq!(over.free.as_decimal(), Decimal::ZERO);
+        ledger.release(competing);
         assert_eq!(ledger.balance().unwrap(), held);
         ledger.release(id);
         let balance = ledger.balance().unwrap();
@@ -370,7 +180,7 @@ mod tests {
     }
 
     #[rstest]
-    fn concurrent_admission_can_spend_free_cash_only_once() {
+    fn concurrent_reservations_report_locked_cash_up_to_the_total() {
         let ledger = std::sync::Arc::new(std::sync::Mutex::new(initialized()));
         let start = std::sync::Arc::new(std::sync::Barrier::new(3));
 
@@ -391,91 +201,34 @@ mod tests {
             .into_iter()
             .map(|handle| handle.join().unwrap())
             .collect();
-        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert!(results.iter().all(Result::is_ok));
+        let ledger = ledger.lock().unwrap();
         assert_eq!(
-            results
-                .iter()
-                .filter_map(|result| result.as_ref().err())
-                .map(ToString::to_string)
-                .collect::<Vec<_>>(),
-            vec!["insufficient Kalshi cash for admission holds"]
+            ledger.reservations,
+            HashMap::from([
+                (
+                    ReservationId::Client(ClientOrderId::from("concurrent-a")),
+                    amount("0.600001")
+                ),
+                (
+                    ReservationId::Client(ClientOrderId::from("concurrent-b")),
+                    amount("0.600001")
+                ),
+            ])
         );
-        let balance = ledger.lock().unwrap().balance().unwrap();
+        let balance = ledger.balance().unwrap();
         assert_eq!(balance.total.as_decimal(), amount("1.0001"));
-        assert_eq!(balance.locked.as_decimal(), amount("0.600001"));
-        assert_eq!(balance.free.as_decimal(), amount("0.400099"));
+        assert_eq!(balance.locked.as_decimal(), amount("1.0001"));
+        assert_eq!(balance.free.as_decimal(), Decimal::ZERO);
     }
 
     #[rstest]
-    fn refresh_cannot_release_a_newer_reservation_in_the_same_connection() {
+    fn exact_balance_survives_without_rounding() {
         let mut ledger = initialized();
-        let ticket = ledger.begin_refresh();
-        let id = ClientOrderId::from("O-001");
-        ledger
-            .apply_refresh(
-                ticket,
-                amount("1.0001"),
-                HashMap::from([(ReservationId::Client(id), amount("0.123456"))]),
-            )
-            .unwrap();
-        assert_eq!(
-            ledger
-                .apply_refresh(ticket, amount("1.0001"), HashMap::new())
-                .unwrap_err()
-                .to_string(),
-            "stale Kalshi account refresh"
-        );
-        assert_eq!(
-            ledger.reservations,
-            HashMap::from([(ReservationId::Client(id), amount("0.123456"))])
-        );
-        assert_eq!(ledger.total, Some(amount("1.0001")));
-    }
-
-    #[rstest]
-    fn reconnect_invalidates_refresh_without_releasing_an_uncertain_hold() {
-        let mut ledger = initialized();
-        let id = ClientOrderId::from("O-002");
-        let initial = ledger.begin_refresh();
-        ledger
-            .apply_refresh(
-                initial,
-                amount("1.0001"),
-                HashMap::from([(ReservationId::Client(id), amount("0.234567"))]),
-            )
-            .unwrap();
-        let ticket = ledger.begin_refresh();
-        ledger.invalidate();
-        assert_eq!(
-            ledger
-                .apply_refresh(ticket, amount("1.0001"), HashMap::new())
-                .unwrap_err()
-                .to_string(),
-            "stale Kalshi account refresh"
-        );
-        assert_eq!(
-            ledger.reservations,
-            HashMap::from([(ReservationId::Client(id), amount("0.234567"))])
-        );
-    }
-
-    #[rstest]
-    fn exact_balance_and_fee_cash_survive_without_rounding_or_duplicate_debits() {
-        let mut ledger = initialized();
-        ledger.note_cash_change(amount("-0.100001")).unwrap();
-        let ticket = ledger.begin_refresh();
-        assert_eq!(
-            ledger
-                .apply_refresh(ticket, amount("1.0001"), HashMap::new())
-                .unwrap_err()
-                .to_string(),
-            "Kalshi cash does not yet cover collected execution evidence"
-        );
         let id = ClientOrderId::from("O-003");
         let reservations = HashMap::from([(ReservationId::Client(id), amount("0.123456"))]);
-        let balance = ledger
-            .apply_refresh(ticket, amount("0.900099"), reservations)
-            .unwrap();
+        ledger.refresh(amount("0.900099"), reservations).unwrap();
+        let balance = ledger.balance().unwrap();
         assert_eq!(balance.total.as_decimal(), amount("0.900099"));
         assert_eq!(balance.locked.as_decimal(), amount("0.123456"));
         assert_eq!(balance.free.as_decimal(), amount("0.776643"));
@@ -486,56 +239,47 @@ mod tests {
     }
 
     #[rstest]
-    fn failed_reservation_leaves_the_ledger_unchanged() {
+    #[case::negative_hold("1.0001", "-0.300001", "negative Kalshi admission hold")]
+    #[case::negative_cash("-0.0001", "0.25", "negative Kalshi balance")]
+    fn failed_refresh_leaves_the_ledger_unchanged(
+        #[case] total: &str,
+        #[case] hold: &str,
+        #[case] expected: &str,
+    ) {
         let mut ledger = initialized();
         let id = ClientOrderId::from("O-004");
-        let initial = ledger.begin_refresh();
+        let reservations = HashMap::from([(ReservationId::Client(id), amount("0.800001"))]);
         ledger
-            .apply_refresh(
-                initial,
-                amount("1.0001"),
-                HashMap::from([(ReservationId::Client(id), amount("0.800001"))]),
-            )
+            .refresh(amount("1.0001"), reservations.clone())
             .unwrap();
-        let revision = ledger.revision;
         assert_eq!(
             ledger
-                .apply_refresh(
-                    ledger.begin_refresh(),
-                    amount("1.0001"),
+                .refresh(
+                    amount(total),
                     HashMap::from([
                         (ReservationId::Client(id), amount("0.800001")),
                         (
                             ReservationId::Client(ClientOrderId::from("O-005")),
-                            amount("0.300001")
+                            amount(hold)
                         )
                     ])
                 )
                 .unwrap_err()
                 .to_string(),
-            "insufficient Kalshi cash for admission holds"
+            expected
         );
-        assert_eq!(ledger.revision, revision);
         assert_eq!(ledger.total, Some(amount("1.0001")));
-        assert_eq!(
-            ledger.reservations,
-            HashMap::from([(ReservationId::Client(id), amount("0.800001"))])
-        );
+        assert_eq!(ledger.reservations, reservations);
     }
 
     #[rstest]
-    fn authoritative_non_fill_cash_change_keeps_existing_holds() {
+    fn authoritative_cash_change_keeps_existing_holds() {
         let mut ledger = initialized();
         let id = ClientOrderId::from("O-006");
         let holds = HashMap::from([(ReservationId::Client(id), amount("0.123456"))]);
-        let ticket = ledger.begin_refresh();
-        ledger
-            .apply_refresh(ticket, amount("1.0001"), holds.clone())
-            .unwrap();
-        let ticket = ledger.begin_refresh();
-        let balance = ledger
-            .apply_refresh(ticket, amount("2.0002"), holds.clone())
-            .unwrap();
+        ledger.refresh(amount("1.0001"), holds.clone()).unwrap();
+        ledger.refresh(amount("2.0002"), holds.clone()).unwrap();
+        let balance = ledger.balance().unwrap();
         assert_eq!(balance.total.as_decimal(), amount("2.0002"));
         assert_eq!(balance.locked.as_decimal(), amount("0.123456"));
         assert_eq!(balance.free.as_decimal(), amount("1.876744"));
@@ -551,15 +295,9 @@ mod tests {
             (ReservationId::Client(id), amount("0.123456")),
             (external, amount("0.234567")),
         ]);
-        let ticket = ledger.begin_refresh();
-        ledger
-            .apply_refresh(ticket, amount("1.0001"), reservations)
-            .unwrap();
+        ledger.refresh(amount("1.0001"), reservations).unwrap();
         ledger.release(id);
-        let ticket = ledger.begin_refresh();
-        let balance = ledger
-            .apply_refresh(ticket, amount("1.0001"), ledger.reservations.clone())
-            .unwrap();
+        let balance = ledger.balance().unwrap();
         assert_eq!(
             ledger.reservations,
             HashMap::from([(external, amount("0.234567"))])
@@ -570,63 +308,17 @@ mod tests {
     }
 
     #[rstest]
-    fn rebase_invalidates_the_old_cash_anchor_without_releasing_holds() {
+    fn rebase_forgets_cash_without_releasing_holds() {
         let mut ledger = initialized();
         let id = ClientOrderId::from("pending");
-        let ticket = ledger.begin_refresh();
-        ledger
-            .apply_refresh(
-                ticket,
-                amount("1.0001"),
-                HashMap::from([(ReservationId::Client(id), amount("0.25"))]),
-            )
-            .unwrap();
-        let ticket = ledger.begin_refresh();
+        let holds = HashMap::from([(ReservationId::Client(id), amount("0.25"))]);
+        ledger.refresh(amount("1.0001"), holds.clone()).unwrap();
         ledger.rebase();
         assert!(ledger.total_is_unknown());
+        assert_eq!(ledger.reservations, holds);
         assert_eq!(
-            ledger.reservations,
-            HashMap::from([(ReservationId::Client(id), amount("0.25"))])
+            ledger.balance().unwrap_err().to_string(),
+            "Kalshi cash is not initialized"
         );
-        assert_eq!(
-            ledger
-                .apply_refresh(ticket, amount("1.0001"), HashMap::new())
-                .unwrap_err()
-                .to_string(),
-            "stale Kalshi account refresh"
-        );
-        let current = ledger.begin_refresh();
-        let balance = ledger
-            .apply_refresh(
-                current,
-                amount("2.0002"),
-                HashMap::from([(ReservationId::Client(id), amount("0.25"))]),
-            )
-            .unwrap();
-        assert_eq!(balance.total.as_decimal(), amount("2.0002"));
-        assert_eq!(balance.locked.as_decimal(), amount("0.25"));
-        assert_eq!(balance.free.as_decimal(), amount("1.7502"));
-    }
-
-    #[rstest]
-    fn signed_recovery_deltas_require_a_nonnegative_final_cash_balance() {
-        let mut ledger = initialized();
-        ledger.note_cash_change(amount("-1.0002")).unwrap();
-        let ticket = ledger.begin_refresh();
-        assert_eq!(
-            ledger
-                .apply_refresh(ticket, amount("-0.0001"), HashMap::new())
-                .unwrap_err()
-                .to_string(),
-            "negative Kalshi balance"
-        );
-        ledger.note_cash_change(amount("0.0003")).unwrap();
-        let ticket = ledger.begin_refresh();
-        let balance = ledger
-            .apply_refresh(ticket, amount("0.0002"), HashMap::new())
-            .unwrap();
-        assert_eq!(balance.total.as_decimal(), amount("0.0002"));
-        assert_eq!(balance.free.as_decimal(), amount("0.0002"));
-        assert_eq!(balance.locked.as_decimal(), Decimal::ZERO);
     }
 }

@@ -130,12 +130,12 @@ impl OcmState {
         Ok(())
     }
 
-    /// Registers a customer_order_ref mapping for a new order.
+    /// Registers a `customer_order_ref` mapping for a new order.
     pub fn register_customer_order_ref(&mut self, client_order_id: ClientOrderId) {
         let _ = self.register_order_ref(client_order_id);
     }
 
-    /// Registers both current and legacy customer_order_ref truncations.
+    /// Registers both current and legacy `customer_order_ref` truncations.
     pub fn register_customer_order_ref_with_legacy(&mut self, client_order_id: ClientOrderId) {
         let current = make_customer_order_ref(client_order_id.as_str());
         let legacy = make_customer_order_ref_legacy(client_order_id.as_str());
@@ -331,7 +331,7 @@ impl OcmState {
         }
     }
 
-    /// Removes customer_order_ref mappings for a client_order_id.
+    /// Removes `customer_order_ref` mappings for a `client_order_id`.
     pub fn remove_customer_order_refs(&mut self, client_order_id: &ClientOrderId) {
         self.remove_order_correlation(client_order_id);
     }
@@ -391,7 +391,7 @@ impl OcmState {
         owners.next().is_none().then_some(owner)
     }
 
-    /// Resolves a client_order_id from the unmatched order's rfo field.
+    /// Resolves a `client_order_id` from the unmatched order's rfo field.
     pub fn resolve_client_order_id(&self, rfo: Option<&str>) -> Option<ClientOrderId> {
         rfo.and_then(|customer_order_ref| {
             self.customer_order_ref_resolution(customer_order_ref)

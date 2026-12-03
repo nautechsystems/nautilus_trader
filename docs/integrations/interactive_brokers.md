@@ -396,8 +396,9 @@ instead of looping.
 A bar request with a start time returns the bars closing within `[start, end]`. The adapter fetches it in one
 request, or for one-second bars in consecutive requests of at most `2000 S`, IB's limit for that bar size. IB's
 pacing rules refuse six or more requests for one contract within two seconds, so a one-second range over about
-10,000 seconds can fail. On an IB request error, the historical client returns the error. The data client
-returns `DataRequestFailed` with the bars it has already fetched.
+10,000 seconds can fail. On an IB request error, the historical client returns the error. The data client skips
+a page when IB explicitly reports that the query returned no data. Other request errors return
+`DataRequestFailed` with the bars fetched so far.
 
 Historical trade ticks with IB's zero size are skipped before constructing the positive-quantity Nautilus
 type. Other invalid conversions still fail the request.
@@ -437,8 +438,9 @@ trade ticks it received before the notice.
 
 The data client expects `HistoricalDataEnd` on every bar page. For a bounded request, the reported start and end
 must cover the whole page. If the marker is missing or its bounds fall short, paging stops and `DataRequestFailed`
-includes usable bars from the current and earlier pages. If a fetch fails, including with IB error 162 when the
-window has no data, ibapi discards the current page. Only bars from earlier pages are available.
+includes usable bars from the current and earlier pages. When IB reports `HMDS query returned no data` (code 162),
+the data client continues to the next page. It returns a plain response for that window because IB did not confirm
+the page bounds. Other HMDS errors, including pacing and permission failures, still stop the request.
 
 Only a complete window is written back to a catalog when the request sets `params={"update_catalog": True}`. The data
 engine rejects a request that sets both `update_catalog` and `limit`. See
@@ -452,7 +454,8 @@ them without catalog write-back.
 
 A forced `request_instruments` refresh returns the definitions received for the requested contracts.
 Without an explicit contract list, it refreshes the instruments already known to the live provider for
-the requested venue. A forced batch skips catalog write-back. For a request with `start` or `end`,
+the requested venue. When IB has qualified a contract, the refresh uses its IB contract ID, currency and exchange,
+including on a bounded lookup. A forced batch skips catalog write-back. For a request with `start` or `end`,
 the adapter keeps current IB definitions available to the caller. It only permits catalog write-back
 if every returned definition's `ts_init` falls within the requested bounds, inclusive.
 A bounded lookup uses a temporary provider and leaves the live provider's disk cache untouched.
@@ -460,7 +463,8 @@ A bounded lookup uses a temporary provider and leaves the live provider's disk c
 An invalid `ib_contracts` value or a contract specification that fails to parse, fails to load, or produces no
 instruments fails the request. A `conId` must be a JSON integer in the range 0 to 2147483647. Zero means
 unspecified and requires another contract selector (for example, a symbol). If a spec fails, the response
-includes instruments loaded from the other specs and any rows already loaded from the failed spec.
+includes instruments loaded from the other specs and any usable rows from the failed spec. A row with an
+invalid price increment fails individually, and later valid definitions still appear in the response.
 When the request specifies a venue, only instruments with that Nautilus venue appear in the response.
 
 ## Execution capabilities

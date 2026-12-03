@@ -78,7 +78,7 @@ pub struct BinanceSpotExecutionReport {
     /// Side.
     #[serde(rename = "S")]
     pub side: BinanceSide,
-    /// Order type (LIMIT, MARKET, STOP_LOSS, etc.).
+    /// Order type (LIMIT, MARKET, `STOP_LOSS`, etc.).
     #[serde(rename = "o")]
     pub order_type: String,
     /// Time in force.

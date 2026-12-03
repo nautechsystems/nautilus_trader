@@ -100,7 +100,7 @@ pub struct FillListQuery {
 
 /// Request body for `POST /api/v3/brokerage/orders/edit` (Edit Order).
 ///
-/// Coinbase restricts edits to GTC variants of LIMIT (and limited STOP_LIMIT
+/// Coinbase restricts edits to GTC variants of LIMIT (and limited `STOP_LIMIT`
 /// configurations). Each field is optional so callers can edit a subset.
 ///
 /// # References

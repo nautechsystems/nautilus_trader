@@ -379,7 +379,7 @@ pub enum DeriveMarginType {
     #[serde(rename = "PM")]
     #[strum(serialize = "PM")]
     Pm,
-    /// Portfolio Margin v2 (PMRM_2).
+    /// Portfolio Margin v2 (`PMRM_2`).
     #[serde(rename = "PM2")]
     #[strum(serialize = "PM2")]
     Pm2,

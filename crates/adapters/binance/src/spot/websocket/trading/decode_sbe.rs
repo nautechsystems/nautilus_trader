@@ -15,8 +15,8 @@
 
 //! SBE decoders for Binance Spot user data stream events.
 //!
-//! Decodes schema 3:5 templates 601 (BalanceUpdateEvent), 603 (ExecutionReportEvent),
-//! 606 (ListStatusEvent), and 607 (OutboundAccountPositionEvent) into venue structs.
+//! Decodes schema 3:5 templates 601 (`BalanceUpdateEvent`), 603 (`ExecutionReportEvent`),
+//! 606 (`ListStatusEvent`), and 607 (`OutboundAccountPositionEvent`) into venue structs.
 //! Execution reports and account positions convert to Nautilus types in [`super::parse`].
 //! The Spot execution client dispatches list lifecycle updates directly.
 
@@ -63,7 +63,7 @@ const EXECUTION_REPORT_VAR_DATA_FIELDS: [&str; 6] = [
     "counter_symbol",
 ];
 
-/// Decodes an SBE ExecutionReportEvent (template 603) into a [`BinanceSpotExecutionReport`].
+/// Decodes an SBE `ExecutionReportEvent` (template 603) into a [`BinanceSpotExecutionReport`].
 ///
 /// The input buffer must include the 8-byte SBE message header.
 ///
@@ -439,7 +439,7 @@ fn execution_report_min_block_length(version: u16) -> usize {
     }
 }
 
-/// Decodes an SBE OutboundAccountPositionEvent (template 607) into a
+/// Decodes an SBE `OutboundAccountPositionEvent` (template 607) into a
 /// [`BinanceSpotAccountPositionMsg`].
 ///
 /// The input buffer must include the 8-byte SBE message header.
@@ -572,7 +572,7 @@ pub fn decode_account_position(data: &[u8]) -> anyhow::Result<BinanceSpotAccount
     })
 }
 
-/// Decodes an SBE BalanceUpdateEvent (template 601) into a [`BinanceSpotBalanceUpdateMsg`].
+/// Decodes an SBE `BalanceUpdateEvent` (template 601) into a [`BinanceSpotBalanceUpdateMsg`].
 ///
 /// The input buffer must include the 8-byte SBE message header.
 ///

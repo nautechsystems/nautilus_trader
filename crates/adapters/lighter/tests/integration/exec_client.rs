@@ -104,7 +104,10 @@ use nautilus_model::{
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
-use nautilus_network::ratelimiter::{RateLimiter, quota::Quota};
+use nautilus_network::{
+    ratelimiter::{RateLimiter, quota::Quota},
+    websocket::TransportBackend,
+};
 use rstest::rstest;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -885,6 +888,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
                         {
                             break;
                         }
+                        let _ = state.send_tx_completed.send(());
                     }
                     _ => {}
                 }
@@ -1045,14 +1049,14 @@ fn build_config(addr: SocketAddr) -> LighterExecutionClientConfig {
         base_url_ws: Some(format!("ws://{addr}/stream")),
         proxy_url: None,
         environment: LighterEnvironment::Testnet,
-        deployment: Default::default(),
+        deployment: LighterDeployment::default(),
         venue: None,
         http_timeout_secs: 5,
         ws_timeout_secs: 5,
         market_order_slippage_bps: 50,
         rest_quota_per_min: None,
         sendtx_quota_per_min: None,
-        transport_backend: Default::default(),
+        transport_backend: TransportBackend::default(),
         use_gtd: true,
         scheduled_cancel_timeout_secs: None,
     }
@@ -4451,6 +4455,260 @@ async fn test_submit_order_subscription_error_does_not_reject() {
         follow_up.is_none(),
         "subscription error must not reject the pending order, was {follow_up:?}",
     );
+
+    client.disconnect().await.expect("disconnect");
+}
+
+const RATE_LIMITED: &str = "Too Many Requests!: L1Address ratelimit reached \
+    0x0000000000000000000000000000000000000000. 40 requests per 60 second is allowed";
+
+#[rstest]
+#[case::nested(false)]
+#[case::flat(true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_rejection_echoing_request_id_rejects_its_order(#[case] flat: bool) {
+    // The venue rejects a rate-limited sendTx with a frame that carries no
+    // `tx_hash` and a code outside the transaction range, echoing only the
+    // request ID. The ID names the signed transaction, so its order is
+    // rejected and its nonce, still the latest issued, is signed again.
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+
+    let baseline = state.send_txs().await.len();
+    let mut completions = state.send_tx_completed.subscribe();
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    let order = make_limit_order(
+        "O-RATE-LIMITED",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    cache_order(&cache, order.clone());
+    client.submit_order(submit_command(&order)).expect("submit");
+    await_send_tx_completions(&mut completions, 1).await;
+
+    let frame = state.send_txs().await[baseline].clone();
+    let info = send_tx_info(&frame);
+    let tx_hash = order_tx_hash(14, &info, state.chain_id.load(Ordering::Relaxed));
+    assert_eq!(frame["data"]["id"], json!(format!("tx:{tx_hash}")));
+
+    let error = if flat {
+        json!({"type": "error", "code": 23000, "message": RATE_LIMITED, "id": frame["data"]["id"]})
+    } else {
+        json!({"error": {"code": 23000, "message": RATE_LIMITED}, "id": frame["data"]["id"]})
+    };
+    state.push_frame(&error);
+
+    let submitted = next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("expected OrderSubmitted");
+    assert!(matches!(submitted, OrderEventAny::Submitted(_)));
+
+    match next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("expected OrderRejected")
+    {
+        OrderEventAny::Rejected(r) => {
+            assert_eq!(r.client_order_id, order.client_order_id());
+            assert_eq!(r.reason.as_str(), format!("LIGHTER_23000: {RATE_LIMITED}"));
+        }
+        other => panic!("expected OrderRejected, was {other:?}"),
+    }
+    assert_eq!(client.dispatch.pending_sendtx_len(), 0);
+
+    let retry = make_limit_order(
+        "O-RATE-LIMITED-RETRY",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    cache_order(&cache, retry.clone());
+    client
+        .submit_order(submit_command(&retry))
+        .expect("submit retry");
+    await_send_tx_count(&state, baseline + 2).await;
+    assert_eq!(
+        send_tx_info(&state.send_txs().await[baseline + 1])["Nonce"],
+        info["Nonce"],
+    );
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_rejections_echoing_request_ids_reject_each_pending_order() {
+    // Three creates in flight, as when a burst exceeds the venue's rate limit:
+    // the first two are rate-limited and the third, signed after a rejected
+    // nonce, is refused for its nonce. The rejections arrive out of order and
+    // name their transactions only by request ID. Each rejects its own order,
+    // the invalid nonce refreshes the baseline, and the next order re-signs the
+    // first rejected nonce, since rejected transactions consume none.
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+
+    let baseline = state.send_txs().await.len();
+    let mut orders = Vec::new();
+    let mut completions = state.send_tx_completed.subscribe();
+
+    for i in 0..3 {
+        *state.next_send_tx_ack.lock().await = Some(Value::Null);
+        let order = make_limit_order(
+            &format!("O-IN-FLIGHT-{i}"),
+            OrderSide::Buy,
+            Quantity::from("0.0050"),
+            Price::from("2361.31"),
+            TimeInForce::Gtc,
+            false,
+            false,
+        );
+        cache_order(&cache, order.clone());
+        client.submit_order(submit_command(&order)).expect("submit");
+        // The mock records the request before it consumes the one-shot override.
+        await_send_tx_completions(&mut completions, 1).await;
+        orders.push(order);
+    }
+
+    let frames = state.send_txs().await;
+    let sent = &frames[baseline..baseline + 3];
+    for (i, frame) in sent.iter().enumerate() {
+        assert_eq!(
+            send_tx_info(frame)["Nonce"],
+            json!(TEST_NEXT_NONCE + i as i64)
+        );
+    }
+
+    let first_reason = format!("{RATE_LIMITED} (first request)");
+    let second_reason = format!("{RATE_LIMITED} (second request)");
+
+    for (i, code, message) in [
+        (2, 21104, "invalid nonce"),
+        (1, 23000, second_reason.as_str()),
+        (0, 23000, first_reason.as_str()),
+    ] {
+        state.push_frame(&json!({
+            "error": {"code": code, "message": message},
+            "id": sent[i]["data"]["id"],
+        }));
+    }
+
+    let mut rejected = std::collections::HashMap::new();
+    while rejected.len() < 3 {
+        match next_order_event(&mut rx, Duration::from_secs(2))
+            .await
+            .expect("expected an order event")
+        {
+            OrderEventAny::Submitted(_) => {}
+            OrderEventAny::Rejected(r) => {
+                rejected.insert(r.client_order_id, r.reason.to_string());
+            }
+            other => panic!("expected OrderSubmitted or OrderRejected, was {other:?}"),
+        }
+    }
+    assert_eq!(
+        rejected[&orders[0].client_order_id()],
+        format!("LIGHTER_23000: {first_reason}")
+    );
+    assert_eq!(
+        rejected[&orders[1].client_order_id()],
+        format!("LIGHTER_23000: {second_reason}")
+    );
+    assert_eq!(
+        rejected[&orders[2].client_order_id()],
+        "LIGHTER_21104: invalid nonce"
+    );
+    assert_eq!(client.dispatch.pending_sendtx_len(), 0);
+
+    let next = make_limit_order(
+        "O-AFTER-REJECTIONS",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    cache_order(&cache, next.clone());
+    client.submit_order(submit_command(&next)).expect("submit");
+    await_send_tx_count(&state, baseline + 4).await;
+    assert_eq!(
+        send_tx_info(&state.send_txs().await[baseline + 3])["Nonce"],
+        json!(TEST_NEXT_NONCE)
+    );
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cancel_rejection_echoing_request_id_emits_cancel_rejected() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+
+    let order = make_limit_order(
+        "O-CANCEL-RATE-LIMITED",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    let client_order_id = order.client_order_id();
+    let venue_order_id = VenueOrderId::from("281476929510112");
+    cache_pending_cancel_order(&cache, order, venue_order_id);
+
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    let baseline = state.send_txs().await.len();
+    let cmd = CancelOrder::new(
+        trader_id(),
+        Some(client_id()),
+        strategy_id(),
+        eth_perp_id(),
+        client_order_id,
+        Some(venue_order_id),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+    client.cancel_order(cmd).expect("cancel_order");
+    await_send_tx_count(&state, baseline + 1).await;
+
+    let frame = state.send_txs().await[baseline].clone();
+    assert_eq!(send_tx_type(&frame), 15);
+    let tx_hash = cancel_tx_hash(
+        &send_tx_info(&frame),
+        state.chain_id.load(Ordering::Relaxed),
+    );
+    assert_eq!(frame["data"]["id"], json!(format!("tx:{tx_hash}")));
+
+    state.push_frame(&json!({
+        "error": {"code": 23000, "message": RATE_LIMITED},
+        "id": frame["data"]["id"],
+    }));
+
+    match next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("expected OrderCancelRejected")
+    {
+        OrderEventAny::CancelRejected(e) => {
+            assert_eq!(e.client_order_id, client_order_id);
+            assert_eq!(e.venue_order_id, Some(venue_order_id));
+            assert_eq!(e.reason.as_str(), format!("LIGHTER_23000: {RATE_LIMITED}"));
+        }
+        other => panic!("expected OrderCancelRejected, was {other:?}"),
+    }
+    assert_eq!(client.dispatch.pending_sendtx_len(), 0);
 
     client.disconnect().await.expect("disconnect");
 }

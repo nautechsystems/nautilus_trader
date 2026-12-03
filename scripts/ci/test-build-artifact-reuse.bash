@@ -52,6 +52,9 @@ printf '%s\n' \
   'if [ -n "${CARGO_PLATFORM_LOG:-}" ]; then' \
   '  printf "%s\n" "${CARGO_BUILD_TARGET:-}" "${CARGO_TARGET_DIR:-}" "${SDKROOT:-}" "${PYO3_CROSS_PYTHON_VERSION:-}" > "$CARGO_PLATFORM_LOG"' \
   'fi' \
+  'if [ -n "${CARGO_WORKERS_LOG:-}" ]; then' \
+  '  printf "%s\n" "${NAUTILUS_WORKER_THREADS:-}" > "$CARGO_WORKERS_LOG"' \
+  'fi' \
   'exit "${CARGO_EXIT_STATUS:-0}"' > "$MOCK_BIN/cargo"
 
 chmod +x "$MOCK_BIN/uv" "$MOCK_BIN/cargo"
@@ -203,7 +206,7 @@ docs_commands=$(make -C "$REPO_ROOT" -n --no-print-directory UV_SYNC_FLAGS= docs
 [[ "$docs_commands" == *"uv sync --locked --group docs --no-install-project --inexact"* ]] ||
   fail "The Python docs build did not preserve the existing installation"
 isolated_existing_commands=$(make -C "$REPO_ROOT" -n --no-print-directory -o sync pytest-isolated)
-expected_isolation_heading='printf "\033[0;34m> Checking %s ...\033[0m\n" "Python package isolation"'
+expected_isolation_heading='printf "\033[0;34m> Checking %s\033[0m\n" "Python package isolation"'
 expected_isolation_env='CHECKING_COLOR="\033[0;34m" CHECKING_RESET="\033[0m"'
 expected_isolation_command="bash \"$REPO_ROOT/scripts/strip-adapter-env.bash\" bash scripts/test-python-isolation.bash"
 [[ "$isolated_existing_commands" == "$expected_isolation_heading"$'\n'"$expected_isolation_env $expected_isolation_command" ]] ||
@@ -273,6 +276,22 @@ nightly_doctest_job=$(awk '
 [[ "$nightly_doctest_job" == *'EXTRA_FEATURES="hypersync,nautilus-common/sbe,nautilus-infrastructure/postgres"'* ]] ||
   fail "Nightly Rust doctests do not preserve the CI feature set"
 
+run_workspace_tests() (
+  unset MAKEFLAGS MFLAGS
+  PATH="$MOCK_BIN:$PATH" CARGO_LOG="$CARGO_LOG" CARGO_WORKERS_LOG="$CASE_ROOT/workers.log" \
+    "$MAKE_BIN" -C "$REPO_ROOT" --no-print-directory -o check-cargo-cooldown -o check-nextest-installed \
+    "$@" cargo-test > /dev/null && cat "$CASE_ROOT/workers.log"
+)
+
+(
+  unset NAUTILUS_WORKER_THREADS
+  [[ "$(run_workspace_tests)" == 2 ]] || fail "Workspace tests did not cap the Nautilus runtime workers"
+  [[ "$(NAUTILUS_WORKER_THREADS=3 run_workspace_tests)" == 3 ]] ||
+    fail "Workspace tests ignored the environment's Nautilus worker count"
+  [[ "$(run_workspace_tests NAUTILUS_WORKER_THREADS=4)" == 4 ]] ||
+    fail "Workspace tests ignored the Make override for the Nautilus worker count"
+)
+
 : > "$CARGO_LOG"
 # Cargo ignores target rustflags when the caller exports RUSTFLAGS
 PATH="$MOCK_BIN:$PATH" \
@@ -282,7 +301,9 @@ PATH="$MOCK_BIN:$PATH" \
   CARGO_CI_PROFILE=nextest \
   NEXTEST_PROFILE=ci \
   cargo-test-sim > "$CASE_ROOT/sim.log"
-[[ "$(grep -o 'Checking .* \.\.\.' "$CASE_ROOT/sim.log")" == $'Checking Rust DST tests ...\nChecking Rust adapter DST integration tests ...\nChecking Rust high-precision DST tests ...' ]] ||
+expected_sim_headings=$(printf '\033[0;34m> Checking %s\033[0m\n' \
+  'Rust DST tests' 'Rust adapter DST integration tests' 'Rust high-precision DST tests')
+[[ "$(grep -F '> Checking ' "$CASE_ROOT/sim.log")" == "$expected_sim_headings" ]] ||
   fail "DST tests did not report progress for each simulation leg"
 [[ "$(grep -Fc 'args=nextest run ' "$CARGO_LOG")" -eq 3 ]] ||
   fail "DST smoke tests did not use three feature-coherent nextest runs"
@@ -291,8 +312,10 @@ if grep -Eq 'args=build( |$)' "$CARGO_LOG"; then
 fi
 [[ "$(grep -Ec '^rustflags=--cfg madsim( |$)' "$CARGO_LOG")" -eq "$(wc -l < "$CARGO_LOG")" ]] ||
   fail "DST smoke tests did not prepend the madsim cfg to inherited RUSTFLAGS"
+expected_sim_packages='-p nautilus-common -p nautilus-core -p nautilus-event-store'
+expected_sim_packages+=' -p nautilus-network -p nautilus-execution -p nautilus-live -p nautilus-aperiodic'
 grep -Fq \
-  'rustflags=--cfg madsim -Dwarnings -C debuginfo=0 args=nextest run --locked -p nautilus-common -p nautilus-core -p nautilus-event-store -p nautilus-network -p nautilus-execution -p nautilus-live --lib --tests --features simulation' \
+  "rustflags=--cfg madsim -Dwarnings -C debuginfo=0 args=nextest run --locked $expected_sim_packages --lib --tests --features simulation" \
   "$CARGO_LOG" || fail "Standard-precision DST tests did not compile the full package scope together"
 grep -Fq \
   'rustflags=--cfg madsim -Dwarnings -C debuginfo=0 args=nextest run --locked -p nautilus-okx -p nautilus-coinapi -p nautilus-derive -p nautilus-finfeed -p nautilus-kalshi --lib --test integration --no-default-features --features simulation' \
@@ -314,7 +337,7 @@ PATH="$MOCK_BIN:$PATH" \
 [[ "$(grep -Ec '^rustflags=--cfg madsim( |$)' "$CARGO_LOG")" -eq "$(wc -l < "$CARGO_LOG")" ]] ||
   fail "DST clippy did not prepend the madsim cfg to inherited RUSTFLAGS"
 grep -Fq \
-  'rustflags=--cfg madsim -Dwarnings -C debuginfo=0 args=clippy --locked -p nautilus-common -p nautilus-core -p nautilus-event-store -p nautilus-network -p nautilus-execution -p nautilus-live --lib --tests --features simulation --profile nextest -- -D warnings' \
+  "rustflags=--cfg madsim -Dwarnings -C debuginfo=0 args=clippy --locked $expected_sim_packages --lib --tests --features simulation --profile nextest -- -D warnings" \
   "$CARGO_LOG" || fail "Standard-precision DST clippy did not lint the full package scope together"
 grep -Fq \
   'rustflags=--cfg madsim -Dwarnings -C debuginfo=0 args=clippy --locked -p nautilus-okx -p nautilus-coinapi -p nautilus-derive -p nautilus-finfeed -p nautilus-kalshi --lib --tests --no-default-features --features simulation --profile nextest -- -D warnings' \
@@ -654,7 +677,7 @@ run_quiet_script_tests() (
     "$MAKE_BIN" -C "$REPO_ROOT" --no-print-directory test-scripts-quiet 2>&1
 )
 
-script_test_heading=$'\033[0;34m> Checking repository scripts ...\033[0m'
+script_test_heading=$'\033[0;34m> Checking repository scripts\033[0m'
 script_test_output=$(run_quiet_script_tests)
 expected_dots=$(sed 's/.*/./' "$script_test_log" | tr -d '\n')
 [[ "$expected_dots" == ...* && "$script_test_output" == *"$script_test_heading"$'\n'"$expected_dots" ]] ||

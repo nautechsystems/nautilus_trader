@@ -93,7 +93,7 @@ pub struct OrderIdentity {
     pub venue_position_id: Option<PositionId>,
 }
 
-/// Tracks which type of WS request is pending for a given req_id.
+/// Tracks which type of WS request is pending for a given `req_id`.
 #[derive(Clone, Copy, Debug)]
 pub enum PendingOperation {
     Place,
@@ -261,6 +261,24 @@ impl WsDispatchState {
         );
     }
 
+    pub(crate) fn seed_report_snapshot(
+        &self,
+        client_order_id: ClientOrderId,
+        report: &OrderStatusReport,
+    ) {
+        let ts_venue = Some(report.ts_last);
+        self.order_snapshots
+            .entry(client_order_id)
+            .or_insert_with(|| OrderStateSnapshot {
+                quantity: report.quantity,
+                price: report.price,
+                trigger_price: report.trigger_price,
+                ts_price: report.price.and(ts_venue),
+                ts_trigger_price: report.trigger_price.and(ts_venue),
+                ts_venue,
+            });
+    }
+
     pub(crate) fn track_quote_market_order(&self, order: &OrderAny, product: BybitProductType) {
         if product == BybitProductType::Spot
             && order.order_type() == OrderType::Market
@@ -333,7 +351,11 @@ impl WsDispatchState {
         }
     }
 
-    fn insert_accepted(&self, cid: ClientOrderId) {
+    pub(crate) fn insert_accepted(&self, cid: ClientOrderId) {
+        if self.emitted_accepted.contains(&cid) {
+            return;
+        }
+
         self.evict_if_full(&self.emitted_accepted);
         self.emitted_accepted.insert(cid);
     }
@@ -376,7 +398,7 @@ impl WsDispatchState {
 /// Dispatches a WebSocket message with cross-stream deduplication.
 ///
 /// For orders with a tracked identity (submitted through this client), produces
-/// proper order events (OrderAccepted, OrderCanceled, OrderFilled, etc.).
+/// proper order events (`OrderAccepted`, `OrderCanceled`, `OrderFilled`, etc.).
 /// For untracked orders (external or pre-existing), falls back to execution
 /// reports for downstream reconciliation.
 pub fn dispatch_ws_message(
@@ -557,8 +579,8 @@ fn parse_execution_fee_rate(fee_rate: &BybitFeeRate) -> anyhow::Result<MakerTake
 
 /// Dispatches a single order status update.
 ///
-/// Tracked orders produce lifecycle events (OrderAccepted, OrderTriggered,
-/// OrderCanceled, OrderRejected). Untracked orders fall back to
+/// Tracked orders produce lifecycle events (`OrderAccepted`, `OrderTriggered`,
+/// `OrderCanceled`, `OrderRejected`). Untracked orders fall back to
 /// `OrderStatusReport` for reconciliation.
 fn dispatch_order_update(
     order: &BybitWsAccountOrder,
@@ -2408,7 +2430,7 @@ mod tests {
     use nautilus_live::{emitter::ExecutionEventEmitter, testing::ExecutionHarness};
     use nautilus_model::{
         accounts::MarginAccount,
-        enums::{AccountType, OrderSide, OrderStatus, OrderType},
+        enums::{AccountType, OrderSide, OrderStatus, OrderType, TimeInForce},
         events::OrderEventAny,
         identifiers::{
             AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TraderId, VenueOrderId,
@@ -4164,6 +4186,60 @@ mod tests {
         assert!(state.insert_execution(first));
         assert_eq!(state.execution_ids.ids.len(), DEDUP_CAPACITY);
         assert!(!state.insert_execution(first));
+    }
+
+    #[rstest]
+    fn test_insert_accepted_keeps_markers_when_reobserved_at_capacity() {
+        let state = WsDispatchState::default();
+        for index in 0..DEDUP_CAPACITY {
+            state.insert_accepted(ClientOrderId::from(format!("O-{index}").as_str()));
+        }
+
+        state.insert_accepted(ClientOrderId::from("O-0"));
+
+        assert_eq!(state.emitted_accepted.len(), DEDUP_CAPACITY);
+    }
+
+    #[rstest]
+    #[case::priced(Some("30000.5"), Some("29000.5"))]
+    #[case::unpriced(None, None)]
+    fn test_seed_report_snapshot_uses_report_values_and_time(
+        #[case] price: Option<&str>,
+        #[case] trigger_price: Option<&str>,
+    ) {
+        let state = WsDispatchState::default();
+        let client_order_id = ClientOrderId::from("client-1");
+        let ts_last = UnixNanos::from(1_700_000_004_000_000_000);
+
+        let mut report = OrderStatusReport::new(
+            AccountId::from("BYBIT-001"),
+            InstrumentId::from("BTCUSDT-LINEAR.BYBIT"),
+            Some(client_order_id),
+            VenueOrderId::from("abcdef123456"),
+            Some(OrderSide::Buy),
+            OrderType::StopLimit,
+            TimeInForce::Gtc,
+            OrderStatus::Accepted,
+            Quantity::from("0.020"),
+            Quantity::from("0.005"),
+            UnixNanos::default(),
+            ts_last,
+            UnixNanos::default(),
+            None,
+        );
+
+        report.price = price.map(Price::from);
+        report.trigger_price = trigger_price.map(Price::from);
+
+        state.seed_report_snapshot(client_order_id, &report);
+
+        let snapshot = state.order_snapshots.get(&client_order_id).unwrap();
+        assert_eq!(snapshot.quantity, Quantity::from("0.020"));
+        assert_eq!(snapshot.price, price.map(Price::from));
+        assert_eq!(snapshot.trigger_price, trigger_price.map(Price::from));
+        assert_eq!(snapshot.ts_price, price.map(|_| ts_last));
+        assert_eq!(snapshot.ts_trigger_price, trigger_price.map(|_| ts_last));
+        assert_eq!(snapshot.ts_venue, Some(ts_last));
     }
 
     #[rstest]

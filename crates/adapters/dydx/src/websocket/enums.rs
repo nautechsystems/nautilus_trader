@@ -184,7 +184,7 @@ pub enum DydxWsMessage {
     Unsubscribed(DydxWsSubscriptionMsg),
     /// Subaccounts subscription with initial account state.
     SubaccountsSubscribed(DydxWsSubaccountsSubscribed),
-    /// Connected acknowledgement with connection_id.
+    /// Connected acknowledgement with `connection_id`.
     Connected(DydxWsConnectedMsg),
     /// Error received from the venue or client lifecycle.
     Error(DydxWebSocketError),

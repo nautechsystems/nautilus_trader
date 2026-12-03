@@ -90,29 +90,27 @@ const TASK_FORCE: Duration = Duration::from_secs(2);
 ///
 /// Historical series require a start and share the configured attempt budget.
 ///
-/// - Trades and quotes retrieve covering UTC hours with checked overlapping continuation, then filter
-///   and order records by exposed timestamps. Completeness under provider processing-time selection
-///   remains unverified.
+/// - Trades and quotes follow whole-hour cursors, then filter and order records by exposed
+///   timestamps. File availability and timing can leave gaps.
 /// - Quotes use entry time for `ts_event` and receive time for `ts_init`.
-/// - Trades use their sole timestamp for both fields and infer no aggressor side.
+/// - Trades use the exchange timestamp for `ts_event` and the provider processing timestamp for
+///   `ts_init`, falling back to the exchange timestamp. Trades infer no aggressor side.
 /// - Bars continue from validated period ends, including short nonempty pages, and emit only complete
 ///   external OHLCV periods contained in the requested window.
 ///
 /// # Historical Books
 ///
-/// Historical L2 books use hour-boundary selectors with checked overlapping continuation and replay
-/// returned records from a snapshot seed assumed to be complete. Source coverage, bounded timestamp
-/// delay, and continuity remain assumptions.
+/// Historical L2 books follow whole-hour cursors and replay the returned records from a snapshot
+/// seed. Source coverage, bounded timestamp delay, and book-state continuity remain assumptions.
 ///
-/// - Numeric actions `0`, `1`, and `3` mean relative ADD, absolute SET, and replacement snapshot.
+/// - Actions `0`, `1`, `2`, and `3` mean relative ADD, absolute SET, relative SUB, and replacement.
 /// - Source order and exchange timestamps are preserved. Each completed group's derived `ts_init`
 ///   is the cumulative maximum of processing clocks when present and exchange clocks otherwise.
 ///   Seed placement and window bounds use this ordering clock, not measured receipt time.
 /// - Series begin with a generated replacement at start. Point snapshots select an `end` timestamp
 ///   in request params.
-/// - Changed or noncontiguous overlap, nonprogress, exhausted allowance, missing seeds, rewound lower
-///   selectors at or past their hourly upper bound, and unsupported actions fail without
-///   partial delivery.
+/// - Invalid cursors, exhausted allowance, missing seeds, and invalid or unsupported actions fail
+///   without partial delivery.
 ///
 /// # Validation and Failures
 ///

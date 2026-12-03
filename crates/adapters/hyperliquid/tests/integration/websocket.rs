@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Integration tests for HyperLiquid WebSocket client using a mock server.
+//! Integration tests for Hyperliquid WebSocket client using a mock server.
 
 use std::{
     net::SocketAddr,

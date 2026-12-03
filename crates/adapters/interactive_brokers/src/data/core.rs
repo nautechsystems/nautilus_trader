@@ -379,13 +379,13 @@ impl InteractiveBrokersDataClient {
 
     /// Batch load multiple instrument IDs using the internal IB client.
     ///
-    /// This method calls the provider's batch_load with the data client's IB client.
+    /// This method calls the provider's `batch_load` with the data client's IB client.
     ///
     /// # Errors
     ///
     /// Returns an error if:
     /// - The client is not connected.
-    /// - The provider batch_load fails.
+    /// - The provider `batch_load` fails.
     pub async fn batch_load_instruments(
         &self,
         instrument_ids: Vec<InstrumentId>,
@@ -409,7 +409,7 @@ impl InteractiveBrokersDataClient {
 
     /// Fetch option chain for an underlying contract with expiry filtering.
     ///
-    /// This method calls the provider's fetch_option_chain_by_range with the data client's IB client.
+    /// This method calls the provider's `fetch_option_chain_by_range` with the data client's IB client.
     ///
     /// # Errors
     ///
@@ -466,7 +466,7 @@ impl InteractiveBrokersDataClient {
 
     /// Fetch futures chain for a given underlying symbol.
     ///
-    /// This method calls the provider's fetch_futures_chain with the data client's IB client.
+    /// This method calls the provider's `fetch_futures_chain` with the data client's IB client.
     ///
     /// # Errors
     ///
@@ -508,7 +508,7 @@ impl InteractiveBrokersDataClient {
 
     /// Fetch BAG (spread) contract details.
     ///
-    /// This method calls the provider's fetch_bag_contract with the data client's IB client.
+    /// This method calls the provider's `fetch_bag_contract` with the data client's IB client.
     ///
     /// # Errors
     ///
@@ -1675,9 +1675,8 @@ impl DataClient for InteractiveBrokersDataClient {
                 }
 
                 if refresh_all {
-                    let ids = live_provider.get_all().iter().map(Instrument::id)
-                        .filter(matches_venue).collect();
-                    let mut refreshed = instrument_provider.refresh_instruments(&client_clone, ids).await;
+                    let mut refreshed = instrument_provider
+                        .refresh_instruments(&client_clone, &live_provider, cmd.venue).await;
                     loaded_instrument_ids.append(&mut refreshed.instrument_ids);
                     failures.append(&mut refreshed.failures);
                 }
@@ -2258,7 +2257,7 @@ impl DataClient for InteractiveBrokersDataClient {
             // Taken before the first fetch, which serves the end of the window
             let requested_at = clock.get_time_ns();
 
-            let (mut all_bars, failures) = match range {
+            let (mut all_bars, page_coverage) = match range {
                 Some(range) => {
                     fetch_bar_window(
                         bar_type,
@@ -2277,7 +2276,7 @@ impl DataClient for InteractiveBrokersDataClient {
                     )
                     .await
                 }
-                None => (Vec::new(), Vec::new()),
+                None => (Vec::new(), HistoryCoverage::Unverified),
             };
 
             // Return aggregated results
@@ -2317,7 +2316,7 @@ impl DataClient for InteractiveBrokersDataClient {
                 limit,
                 final_window,
                 ib_serves_historical_price_type(bar_type.spec().price_type),
-                &failures,
+                page_coverage,
             );
 
             if let Err(e) = data_sender.send(history_event(request_id, response, coverage)) {
@@ -2691,32 +2690,42 @@ fn bar_coverage(
     limit: Option<usize>,
     final_window: bool,
     price_type_served: bool,
-    failures: &[String],
+    page_coverage: HistoryCoverage,
 ) -> HistoryCoverage {
-    let coverage = match range {
-        Some(BarRequestRange::Between(..))
+    match (range, page_coverage) {
+        (Some(BarRequestRange::Between(..)), coverage)
             if final_window && price_type_served && limit.is_none() =>
         {
-            HistoryCoverage::Complete
+            coverage
         }
+        (_, failed @ HistoryCoverage::Failed(_)) => failed,
         _ => HistoryCoverage::Unverified,
-    };
-
-    HistoryCoverage::unless_failed(failures, coverage)
+    }
 }
 
-/// Returns the bars of the IB requests fetching a bars window, and what failed.
+/// IB also uses code 162 for other HMDS errors, including pacing and permission failures.
+fn is_empty_bar_page(notice: &ibapi::Notice) -> bool {
+    let message = notice
+        .message
+        .strip_prefix("Historical Market Data Service error message:")
+        .unwrap_or(&notice.message)
+        .trim();
+    notice.code == 162 && message.split(':').next() == Some("HMDS query returned no data")
+}
+
+/// Returns the bars of the IB requests fetching a bars window, and their coverage.
 ///
 /// `fetch` runs one request; each request keeps the bars IB stamps within its own bounds (see
 /// [`BarRequest::keeps`]), and `convert` turns an IB bar into a Nautilus bar, or `None` when the
-/// bar falls outside the window. A failed fetch or an incomplete page stops pagination. Bars
+/// bar falls outside the window. An explicit no-data notice allows paging to continue but leaves
+/// the bounds unverified. A failed fetch or an incomplete page stops pagination. Bars
 /// from earlier fetches stay in the response, along with usable rows on any returned page.
 async fn fetch_bar_window<F, Fut>(
     bar_type: BarType,
     requests: Vec<BarRequest>,
     mut fetch: F,
     mut convert: impl FnMut(&ibapi::market_data::historical::Bar) -> anyhow::Result<Option<Bar>>,
-) -> (Vec<Bar>, Vec<String>)
+) -> (Vec<Bar>, HistoryCoverage)
 where
     F: FnMut(BarRequest) -> Fut,
     Fut: std::future::Future<
@@ -2725,10 +2734,15 @@ where
 {
     let mut bars = Vec::new();
     let mut failures = Vec::new();
+    let mut coverage = HistoryCoverage::Complete;
 
     for bar_request in requests {
         let historical_data = match fetch(bar_request).await {
             Ok(historical_data) => historical_data,
+            Err(ibapi::Error::Notice(notice)) if is_empty_bar_page(&notice) => {
+                coverage = HistoryCoverage::Unverified;
+                continue;
+            }
             Err(e) => {
                 tracing::warn!(
                     "Historical data request failed for {bar_type} over {bar_request:?}: {e}"
@@ -2764,7 +2778,7 @@ where
         }
     }
 
-    (bars, failures)
+    (bars, HistoryCoverage::unless_failed(&failures, coverage))
 }
 
 /// The pinned ibapi leaves both bounds at the Unix epoch if the stream closes before
@@ -3401,13 +3415,20 @@ mod tests {
     }
 
     #[rstest]
-    #[case::between(Some(between_range()), None, true, true, &[], HistoryCoverage::Complete)]
+    #[case::between(
+        Some(between_range()),
+        None,
+        true,
+        true,
+        HistoryCoverage::Complete,
+        HistoryCoverage::Complete
+    )]
     #[case::window_not_final(
         Some(between_range()),
         None,
         false,
         true,
-        &[],
+        HistoryCoverage::Complete,
         HistoryCoverage::Unverified
     )]
     #[case::price_type_ib_does_not_serve(
@@ -3415,7 +3436,7 @@ mod tests {
         None,
         true,
         false,
-        &[],
+        HistoryCoverage::Complete,
         HistoryCoverage::Unverified
     )]
     #[case::between_failed(
@@ -3423,31 +3444,43 @@ mod tests {
         None,
         true,
         true,
-        &["request failed"],
+        HistoryCoverage::Failed("request failed".into()),
         HistoryCoverage::Failed("request failed".to_string())
     )]
-    #[case::limit(Some(between_range()), Some(10), true, true, &[], HistoryCoverage::Unverified)]
+    #[case::limit(
+        Some(between_range()),
+        Some(10),
+        true,
+        true,
+        HistoryCoverage::Complete,
+        HistoryCoverage::Unverified
+    )]
     #[case::duration(
         Some(BarRequestRange::Ending(None, IBDuration::days(1))),
         None,
         true,
         true,
-        &[],
+        HistoryCoverage::Complete,
         HistoryCoverage::Unverified
     )]
-    #[case::empty_window(None, None, true, true, &[], HistoryCoverage::Unverified)]
+    #[case::empty_window(
+        None,
+        None,
+        true,
+        true,
+        HistoryCoverage::Complete,
+        HistoryCoverage::Unverified
+    )]
     fn test_bar_coverage(
         #[case] range: Option<BarRequestRange>,
         #[case] limit: Option<usize>,
         #[case] final_window: bool,
         #[case] price_type_served: bool,
-        #[case] failures: &[&str],
+        #[case] page_coverage: HistoryCoverage,
         #[case] expected: HistoryCoverage,
     ) {
-        let failures: Vec<String> = failures.iter().map(ToString::to_string).collect();
-
         assert_eq!(
-            bar_coverage(range, limit, final_window, price_type_served, &failures),
+            bar_coverage(range, limit, final_window, price_type_served, page_coverage),
             expected
         );
     }
@@ -3652,6 +3685,101 @@ mod tests {
         };
         assert_eq!(option.option_kind, OptionKind::Put);
         assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+
+    #[rstest]
+    #[case::live(false, true)]
+    #[case::bounded(true, true)]
+    #[case::different_con_id(false, false)]
+    #[tokio::test]
+    async fn test_batch_refresh_uses_qualified_eurex_option(
+        #[case] bounded: bool,
+        #[case] matching_row: bool,
+    ) {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        nautilus_common::live::runner::replace_data_event_sender(sender);
+        let config = InteractiveBrokersDataClientConfig::default();
+        let provider = Arc::new(
+            InteractiveBrokersInstrumentProvider::new(config.instrument_provider.clone()).unwrap(),
+        );
+        let id = InstrumentId::from("C OESX 20270219 4775.EUREX");
+        let details = ibapi::contracts::ContractDetails {
+            contract: parse_requested_contract(&serde_json::json!({
+                "conId": 9001, "symbol": "ESTX50", "secType": "OPT",
+                "lastTradeDateOrContractMonth": "20270219", "strike": 4775.0, "right": "C",
+                "multiplier": "10", "exchange": "EUREX", "currency": "EUR",
+                "localSymbol": "C OESX 20270219 4775", "tradingClass": "OESX",
+            }))
+            .unwrap(),
+            min_tick: 1.0,
+            under_symbol: "ESTX50".to_string(),
+            under_security_type: "IND".to_string(),
+            ..Default::default()
+        };
+        let cached =
+            crate::providers::parse::parse_ib_contract_to_instrument(&details, id).unwrap();
+        assert_eq!(provider.add_cached_instruments([cached]), 1);
+        let mut client =
+            InteractiveBrokersDataClient::new(*IB_CLIENT_ID, config, provider.clone()).unwrap();
+        let mut exchanges: Vec<IbExchange> = serde_json::from_str(include_str!(
+            "../../test_data/eurex_option_refresh_responses.json"
+        ))
+        .unwrap();
+        crate::stubs::check_ib_request_bodies(&mut exchanges, "eurex_option_refresh");
+
+        if !matching_row {
+            exchanges[1].responses.remove(0); // Keep only the other conId and the end marker
+        }
+        let (ib, done, server) = instrument_replay_connection(exchanges).await;
+        client.ib_client = Some(ib);
+        let request_id = UUID4::new();
+        client
+            .request_instruments(RequestInstruments::new(
+                bounded.then_some(jiff::Timestamp::UNIX_EPOCH),
+                None,
+                Some(*IB_CLIENT_ID),
+                Some(id.venue),
+                request_id,
+                UnixNanos::default(),
+                Some(Params::new(
+                    [("force_instrument_update".into(), serde_json::json!(true))].into(),
+                )),
+            ))
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(8), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        client.ib_client.as_ref().unwrap().disconnect().await;
+        let _ = done.send(());
+        server.await.unwrap();
+        let response = match event {
+            DataEvent::Response(response) if matching_row => response,
+            DataEvent::RequestFailed(failed) if !matching_row => {
+                assert_eq!(failed.request_id, request_id);
+                failed.response.unwrap()
+            }
+            other => panic!("unexpected refresh event: {other:?}"),
+        };
+        let DataResponse::Instruments(batch) = response else {
+            panic!("expected instrument batch");
+        };
+
+        if matching_row {
+            let [option] = batch.data.as_slice() else {
+                panic!("expected the qualified option");
+            };
+            assert_eq!(option.id(), id);
+            assert_eq!(option.quote_currency().code.as_str(), "EUR");
+            assert_eq!(option.price_increment(), Price::from("0.5"));
+        } else {
+            assert!(batch.data.is_empty());
+        }
+        let live_tick = if matching_row && !bounded { "0.5" } else { "1" };
+        assert_eq!(
+            provider.find(&id).unwrap().price_increment(),
+            Price::from(live_tick)
+        );
     }
 
     #[rstest]
@@ -3921,7 +4049,7 @@ mod tests {
     fn run_bar_window(
         downloads: Vec<Result<ibapi::market_data::historical::HistoricalData, ibapi::Error>>,
         bad_bars: &[u64],
-    ) -> (Vec<Bar>, Vec<String>) {
+    ) -> (Vec<Bar>, HistoryCoverage) {
         let bar_type = BarType::from(BAR_TYPE);
         let requests = vec![BarRequest::Ending(None, IBDuration::days(1)); downloads.len()];
         let mut downloads = downloads.into_iter();
@@ -3955,18 +4083,18 @@ mod tests {
 
     #[rstest]
     fn test_fetch_bar_window_finished_downloads() {
-        let (bars, failures) = run_bar_window(
+        let (bars, coverage) = run_bar_window(
             vec![Ok(ib_download(60, 120, 2)), Ok(ib_download(0, 60, 1))],
             &[],
         );
 
         assert_eq!(bars.len(), 3);
-        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(coverage, HistoryCoverage::Complete);
     }
 
     #[rstest]
     fn test_fetch_bar_window_keeps_bars_when_a_later_request_fails() {
-        let (bars, failures) = run_bar_window(
+        let (bars, coverage) = run_bar_window(
             vec![
                 Ok(ib_download(60, 120, 2)),
                 Err(ibapi::Error::UnexpectedEndOfStream),
@@ -3977,28 +4105,90 @@ mod tests {
 
         assert_eq!(bars.len(), 2);
         assert_eq!(
-            failures,
-            vec![format!(
+            coverage,
+            HistoryCoverage::Failed(format!(
                 "Historical data request failed for {BAR_TYPE} over {:?}: UnexpectedEndOfStream",
                 BarRequest::Ending(None, IBDuration::days(1))
-            )]
+            ))
+        );
+    }
+
+    fn ib_bar_notice(code: i32, message: &str) -> ibapi::Error {
+        ibapi::Error::Notice(ibapi::Notice {
+            request_id: Some(1),
+            code,
+            message: message.into(),
+            error_time: None,
+            advanced_order_reject_json: String::new(),
+        })
+    }
+
+    #[rstest]
+    fn test_fetch_bar_window_explicitly_empty_window() {
+        let (bars, coverage) = run_bar_window(
+            vec![Err(ib_bar_notice(162, "HMDS query returned no data"))],
+            &[],
+        );
+        assert!(bars.is_empty());
+        assert_eq!(
+            bar_coverage(Some(between_range()), None, true, true, coverage),
+            HistoryCoverage::Unverified
         );
     }
 
     #[rstest]
+    #[case::empty_page(
+        162,
+        "Historical Market Data Service error message:HMDS query returned no data: AAPL@SMART Trades",
+        true
+    )]
+    #[case::pacing(
+        162,
+        "Historical Market Data Service error message:Historical data request pacing violation",
+        false
+    )]
+    #[case::permissions(162, "No market data permissions", false)]
+    #[case::other_code(200, "HMDS query returned no data", false)]
+    fn test_fetch_bar_window_hmds_notice(
+        #[case] code: i32,
+        #[case] message: &str,
+        #[case] empty_page: bool,
+    ) {
+        let (bars, coverage) = run_bar_window(
+            vec![
+                Ok(ib_download(180, 240, 1)),
+                Err(ib_bar_notice(code, message)),
+                Ok(ib_download(60, 120, 2)),
+            ],
+            &[],
+        );
+        let coverage = bar_coverage(Some(between_range()), None, true, true, coverage);
+
+        if empty_page {
+            assert_eq!(bars.len(), 3);
+            assert_eq!(coverage, HistoryCoverage::Unverified);
+        } else {
+            assert_eq!(bars.len(), 1);
+            assert!(
+                matches!(coverage, HistoryCoverage::Failed(reason) if reason.contains(message))
+            );
+        }
+    }
+
+    #[rstest]
     fn test_fetch_bar_window_fails_a_download_without_historical_data_end() {
-        let (bars, failures) = run_bar_window(
+        let (bars, coverage) = run_bar_window(
             vec![Ok(ib_download(0, 0, 2)), Ok(ib_download(0, 60, 1))],
             &[],
         );
 
         assert_eq!(bars.len(), 2);
         assert_eq!(
-            failures,
-            vec![format!(
+            coverage,
+            HistoryCoverage::Failed(format!(
                 "Historical data download for {BAR_TYPE} over {:?} ended before IB sent HistoricalDataEnd",
                 BarRequest::Ending(None, IBDuration::days(1))
-            )]
+            ))
         );
     }
 
@@ -4024,7 +4214,7 @@ mod tests {
         ))
         .unwrap();
         exchanges.truncate(1 + requests.len()); // Start API, then the requested pages
-        let (bars, failures) = with_ib_replay(exchanges, async |ib| {
+        let (bars, coverage) = with_ib_replay(exchanges, async |ib| {
             let contract = Contract::stock("AAPL").build();
             let size = bar_type_to_ib_bar_size(&bar_type).unwrap();
             fetch_bar_window(
@@ -4046,7 +4236,7 @@ mod tests {
             .map(|s| s.parse::<jiff::Timestamp>().unwrap())
             .collect();
         assert_eq!(closes, expected);
-        let coverage = bar_coverage(Some(range), None, true, true, &failures);
+        let coverage = bar_coverage(Some(range), None, true, true, coverage);
         assert!(
             matches!(&coverage, HistoryCoverage::Failed(reason) if reason.contains("HistoricalDataEnd")),
             "{coverage:?}"
@@ -4073,7 +4263,7 @@ mod tests {
             .into();
         download.bars[1].volume = volume;
 
-        let (bars, failures) = get_runtime().block_on(fetch_bar_window(
+        let (bars, coverage) = get_runtime().block_on(fetch_bar_window(
             bar_type,
             range.requests(&bar_type.spec()),
             |_| std::future::ready(Ok(download.clone())),
@@ -4082,9 +4272,8 @@ mod tests {
 
         let closes: Vec<_> = bars.iter().map(|bar| bar.ts_event.as_u64()).collect();
         assert_eq!(closes, [120_000_000_000, 240_000_000_000]);
-        assert_eq!(failures.len(), 1);
         assert!(matches!(
-            bar_coverage(Some(range), None, true, true, &failures),
+            bar_coverage(Some(range), None, true, true, coverage),
             HistoryCoverage::Failed(reason) if reason.contains(field)
         ));
     }
@@ -4100,7 +4289,7 @@ mod tests {
         let at = |second: i64| jiff::Timestamp::from_second(second).unwrap();
         let mut converted = 0_u64;
 
-        let (bars, failures) = get_runtime().block_on(fetch_bar_window(
+        let (bars, coverage) = get_runtime().block_on(fetch_bar_window(
             bar_type,
             vec![BarRequest::Between(at(120), at(240))],
             |_| async { Ok(ib_download(start, end, 4)) },
@@ -4126,7 +4315,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![120_000_000_000, 180_000_000_000]
         );
-        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(coverage, HistoryCoverage::Complete);
     }
 
     #[rstest]
@@ -4154,14 +4343,14 @@ mod tests {
 
     #[rstest]
     fn test_fetch_bar_window_records_bars_that_fail_to_convert() {
-        let (bars, failures) = run_bar_window(vec![Ok(ib_download(60, 120, 3))], &[2]);
+        let (bars, coverage) = run_bar_window(vec![Ok(ib_download(60, 120, 3))], &[2]);
 
         assert_eq!(bars.len(), 2);
         assert_eq!(
-            failures,
-            vec![format!(
+            coverage,
+            HistoryCoverage::Failed(format!(
                 "Failed to convert IB bar for {BAR_TYPE}: bad bar 2"
-            )]
+            ))
         );
     }
 }

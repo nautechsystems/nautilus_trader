@@ -160,8 +160,11 @@ pub mod plugin;
 use builder::ExternalMessageBusIngress;
 pub use builder::LiveNodeBuilder;
 use config::{LiveNodeConfig, PluginConfig, live_deadline, validate_live_environment};
-pub use metrics::{RunnerChannelMetricsSnapshot, RunnerMetricsDelta, RunnerMetricsSnapshot};
-use metrics::{RunnerChannelQueueDepths, RunnerMetrics};
+use metrics::RunnerChannelQueueDepths;
+pub(crate) use metrics::RunnerMetrics;
+pub use metrics::{
+    FinalDrainSnapshot, RunnerChannelMetricsSnapshot, RunnerMetricsDelta, RunnerMetricsSnapshot,
+};
 use queue::{QueueMonitor, QueueStateTransition};
 use reconciliation::{
     OpenOrderReportCollection, OpenOrderReportTask, PositionFillReportResult, PositionReportTask,
@@ -669,8 +672,9 @@ impl LiveNode {
         };
 
         let deferred_exec_events = std::mem::take(&mut self.deferred_exec_events);
+        let metrics = self.handle.metrics.clone();
 
-        let processed = runner.poll_pending(deferred_exec_events.into_iter(), |event| {
+        let processed = runner.poll_pending(&metrics, deferred_exec_events.into_iter(), |event| {
             self.process_runner_event(event);
         });
 
@@ -1169,6 +1173,7 @@ impl LiveNode {
             mut data_cmd_rx,
         } = runner.take_channels();
 
+        let metrics = self.handle.metrics.clone();
         let mut receivers = RunnerReceivers {
             time_evt: &mut time_evt_rx,
             system_evt: &mut system_evt_rx,
@@ -1177,6 +1182,7 @@ impl LiveNode {
             exec_cmd: &mut exec_cmd_rx,
             data_evt: &mut data_evt_rx,
             data_cmd: &mut data_cmd_rx,
+            metrics: &metrics,
         };
 
         log::info!("Event loop starting");
@@ -1517,7 +1523,6 @@ impl LiveNode {
         let mut targeted_order_report_task: Option<TargetedOrderReportTask> = None;
         let mut position_report_task: Option<PositionReportTask> = None;
 
-        let metrics = self.handle.metrics.clone();
         let metrics_start = dst::time::Instant::now();
         metrics.reset();
         let mut queue_monitor = self
@@ -2626,6 +2631,7 @@ impl LiveNode {
         receivers: &mut RunnerReceivers<'_>,
         deferred_exec_events: impl ExactSizeIterator<Item = DispatchMessage<ExecutionEvent>>,
     ) {
+        let metrics = receivers.metrics;
         let pending = receivers.time_evt.len()
             + receivers.system_evt.len()
             + receivers.system_cmd.len()
@@ -2634,12 +2640,14 @@ impl LiveNode {
             + receivers.exec_cmd.len()
             + receivers.data_evt.len()
             + receivers.data_cmd.len();
+        metrics.record_final_drain(pending, 0, false);
         log::debug!("Draining shutdown queues ({pending} events initially pending)");
 
         let mut drained = 0;
 
         let log_progress = |processed: usize| {
             if processed.is_multiple_of(10_000) {
+                metrics.record_final_drain(pending, processed, false);
                 log::debug!("Processed {processed} events during shutdown drain");
             }
         };
@@ -2685,6 +2693,7 @@ impl LiveNode {
             log_progress(drained);
         }
 
+        metrics.record_final_drain(pending, drained, true);
         log::debug!("Drained {drained} remaining events during shutdown");
     }
 
@@ -3331,6 +3340,7 @@ struct RunnerReceivers<'a> {
     exec_cmd: &'a mut tokio::sync::mpsc::UnboundedReceiver<DispatchMessage<TradingCommandMessage>>,
     data_evt: &'a mut tokio::sync::mpsc::UnboundedReceiver<DispatchMessage<DataEvent>>,
     data_cmd: &'a mut tokio::sync::mpsc::UnboundedReceiver<DispatchMessage<DataCommand>>,
+    metrics: &'a RunnerMetrics,
 }
 
 /// Flushes data events and commands from both `pending` and the channel receivers
@@ -4148,6 +4158,7 @@ mod tests {
         }
 
         let state = node.state();
+        let final_drain = node.handle().metrics_snapshot().final_drain;
         let trader_stopped = node.kernel.trader.borrow().is_stopped();
         let failure = actor::callback_failure();
         node.dispose();
@@ -4158,6 +4169,7 @@ mod tests {
         );
         assert_eq!(*received.borrow(), [17]);
         assert_eq!(state, NodeState::Stopped);
+        assert_eq!(final_drain, None);
         assert!(trader_stopped);
         assert_eq!(failure, Some(CallbackDispatchError::DeliveryUnwound));
         assert_eq!(actor::callback_failure(), None);
@@ -9313,9 +9325,10 @@ mod tests {
     #[rstest]
     #[case::manual(false)]
     #[case::integrated(true)]
-    fn test_shutdown_drain_logs_progress(
+    fn test_shutdown_drain_reports_progress(
         #[case] integrated: bool,
         #[values(0, 9_999, 10_000, 20_001)] pending: usize,
+        #[values(LevelFilter::Debug, LevelFilter::Off)] log_level: LevelFilter,
     ) {
         struct DrainLogCapture(Mutex<Vec<String>>);
 
@@ -9334,16 +9347,28 @@ mod tests {
 
         static LOGS: DrainLogCapture = DrainLogCapture(Mutex::new(Vec::new()));
         log::set_logger(&LOGS).unwrap();
-        log::set_max_level(LevelFilter::Debug);
+        log::set_max_level(log_level);
 
+        let handle = LiveNodeHandle::new();
+        let snapshot = |processed, complete| {
+            Some(FinalDrainSnapshot {
+                initial_backlog: pending,
+                processed,
+                complete,
+            })
+        };
         let mut runner = AsyncRunner::new();
         runner.bind_senders();
         let event = TimeEvent::new("drain".into(), UUID4::new(), 0.into(), 0.into());
 
-        for _ in 0..pending {
+        for processed in 0..pending {
+            let handle = handle.clone();
+            let expected = snapshot(processed / 10_000 * 10_000, false);
             nautilus_common::runner::get_time_event_sender().send(TimeEventMessage::new(
                 event.clone(),
-                TimeEventCallback::from(|_: TimeEvent| {}),
+                TimeEventCallback::from(move |_: TimeEvent| {
+                    assert_eq!(handle.metrics_snapshot().final_drain, expected);
+                }),
             ));
         }
 
@@ -9358,12 +9383,26 @@ mod tests {
                 exec_cmd: &mut channels.exec_cmd_rx,
                 data_evt: &mut channels.data_evt_rx,
                 data_cmd: &mut channels.data_cmd_rx,
+                metrics: &handle.metrics,
             };
 
             LiveNode::drain_channels(&mut receivers);
         } else {
-            assert_eq!(runner.poll_pending(std::iter::empty(), |_| {}), pending);
+            let drained = runner.poll_pending(&handle.metrics, std::iter::empty(), |event| {
+                let PendingRunnerEvent::TimeEvent(event) = event else {
+                    unreachable!("Expected a time event");
+                };
+                assert!(AsyncRunner::handle_time_event(event));
+            });
+            assert_eq!(drained, pending);
         }
+
+        assert_eq!(
+            handle.metrics_snapshot().final_drain,
+            snapshot(pending, true)
+        );
+        handle.set_starting();
+        assert!(handle.metrics_snapshot().final_drain.is_none());
 
         let mut expected = vec![format!(
             "Draining shutdown queues ({pending} events initially pending)"
@@ -9376,6 +9415,10 @@ mod tests {
         expected.push(format!(
             "Drained {pending} remaining events during shutdown"
         ));
+
+        if log_level == LevelFilter::Off {
+            expected.clear();
+        }
         assert_eq!(*LOGS.0.lock(), expected);
     }
 
@@ -10331,6 +10374,7 @@ mod tests {
             exec_cmd: &mut exec_cmd_rx,
             data_evt: &mut data_evt_rx,
             data_cmd: &mut data_cmd_rx,
+            metrics: &RunnerMetrics::default(),
         };
 
         flush_all_pending(&mut pending, &mut receivers);
@@ -10418,6 +10462,7 @@ mod tests {
             exec_cmd: &mut exec_cmd_rx,
             data_evt: &mut data_evt_rx,
             data_cmd: &mut data_cmd_rx,
+            metrics: &RunnerMetrics::default(),
         };
 
         flush_all_pending(&mut pending, &mut receivers);
@@ -10457,6 +10502,7 @@ mod tests {
             exec_cmd: &mut exec_cmd_rx,
             data_evt: &mut data_evt_rx,
             data_cmd: &mut data_cmd_rx,
+            metrics: &RunnerMetrics::default(),
         };
 
         flush_all_pending(&mut pending, &mut receivers);
@@ -10635,6 +10681,7 @@ mod tests {
             exec_cmd: &mut channels.exec_cmd_rx,
             data_evt: &mut channels.data_evt_rx,
             data_cmd: &mut channels.data_cmd_rx,
+            metrics: &RunnerMetrics::default(),
         };
 
         let received = Rc::new(RefCell::new(Vec::new()));
@@ -14223,6 +14270,8 @@ mod tests {
             }
 
             late_fill.await.unwrap();
+            let final_drain = node.handle().metrics_snapshot().final_drain.unwrap();
+            assert!(final_drain.complete);
             let commands = submitted.borrow();
             assert_eq!(commands.len(), 1);
             assert_eq!(commands[0].order_init.order_side, OrderSide::Sell);

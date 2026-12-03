@@ -19,7 +19,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fmt::{Debug, Display},
     num::NonZeroU32,
     sync::{
@@ -61,11 +61,11 @@ use super::{
     error::{BybitCancelOrderError, BybitHttpError, BybitModifyOrderError, BybitSubmitOrderError},
     models::{
         BybitAccountDetailsResponse, BybitAccountInfoResponse, BybitBorrowResponse,
-        BybitEscrowSubMembersResponse, BybitFeeRate, BybitFeeRateResponse, BybitFundingResponse,
-        BybitInstrumentInverse, BybitInstrumentInverseResponse, BybitInstrumentLinear,
-        BybitInstrumentLinearResponse, BybitInstrumentOption, BybitInstrumentOptionResponse,
-        BybitInstrumentSpot, BybitInstrumentSpotResponse, BybitKlinesResponse,
-        BybitNoConvertRepayResponse, BybitOpenOrdersResponse, BybitOrder,
+        BybitEscrowSubMembersResponse, BybitExecution, BybitFeeRate, BybitFeeRateResponse,
+        BybitFundingResponse, BybitInstrumentInverse, BybitInstrumentInverseResponse,
+        BybitInstrumentLinear, BybitInstrumentLinearResponse, BybitInstrumentOption,
+        BybitInstrumentOptionResponse, BybitInstrumentSpot, BybitInstrumentSpotResponse,
+        BybitKlinesResponse, BybitNoConvertRepayResponse, BybitOpenOrdersResponse, BybitOrder,
         BybitOrderHistoryResponse, BybitOrderbookResponse, BybitPlaceOrderResponse,
         BybitPositionListResponse, BybitRepayResponse, BybitServerTimeResponse,
         BybitSetLeverageResponse, BybitSetMarginModeResponse, BybitSetTradingStopResponse,
@@ -103,14 +103,15 @@ use crate::common::{
         BybitRepayStatus, BybitTpSlMode,
     },
     instruments::economics_differ,
-    models::{BybitCursorListResponse, BybitErrorCheck, BybitResponseCheck},
+    models::{BybitCursorList, BybitCursorListResponse, BybitErrorCheck, BybitResponseCheck},
     parse::{
-        bar_spec_to_bybit_interval, bybit_rejection_due_post_only, make_bybit_symbol,
-        map_time_in_force, parse_account_state, parse_fill_report, parse_funding_rate,
-        parse_inverse_instrument, parse_kline_bar, parse_linear_instrument,
-        parse_option_instrument, parse_order_status_report, parse_orderbook,
-        parse_position_status_report, parse_spot_instrument, parse_trade_tick, spot_leverage,
-        spot_market_unit, trigger_direction,
+        BybitFillCommissionError, bar_spec_to_bybit_interval, bybit_rejection_due_post_only,
+        make_bybit_symbol, map_time_in_force, parse_account_state, parse_execution_commission,
+        parse_fill_commission, parse_fill_report, parse_funding_rate, parse_inverse_instrument,
+        parse_kline_bar, parse_linear_instrument, parse_millis_timestamp, parse_option_instrument,
+        parse_order_status_report, parse_orderbook, parse_position_status_report,
+        parse_spot_instrument, parse_trade_tick, spot_leverage, spot_market_unit,
+        trigger_direction,
     },
     rate_limit::{
         BYBIT_RATE_LIMIT_HEADER, BYBIT_RATE_LIMIT_RESET_HEADER, BYBIT_RATE_LIMIT_STATUS_HEADER,
@@ -4616,6 +4617,7 @@ impl BybitHttpClient {
                 start.map(|ts| ts.as_millisecond()),
                 end.map(|ts| ts.as_millisecond()),
             ),
+            false,
         )
         .await?
         .into_reports()
@@ -4633,9 +4635,8 @@ impl BybitHttpClient {
         limit: Option<u32>,
         load_ids: Option<&[InstrumentId]>,
         history_window: (Option<i64>, Option<i64>),
+        retain_order_identities: bool,
     ) -> anyhow::Result<ReportRead<OrderStatusReport>> {
-        let (history_start, history_end) = history_window;
-
         if let Some(instrument_id) = instrument_id {
             anyhow::ensure!(
                 instrument_in_scope(instrument_id, load_ids),
@@ -4794,7 +4795,7 @@ impl BybitHttpClient {
 
                     loop {
                         let remaining = if let Some(limit) = remaining_limit {
-                            (limit as usize).saturating_sub(open_orders.len())
+                            (limit as usize).saturating_sub(seen_open_ids.len())
                         } else {
                             usize::MAX
                         };
@@ -4838,8 +4839,7 @@ impl BybitHttpClient {
                             .await?;
 
                         for order in open_response.result.list {
-                            if !seen_open_ids.contains(&order.order_id) {
-                                seen_open_ids.insert(order.order_id);
+                            if seen_open_ids.insert(order.order_id) || retain_order_identities {
                                 open_orders.push(order);
                             }
                         }
@@ -4854,7 +4854,7 @@ impl BybitHttpClient {
                 }
 
                 let seen_order_ids: AHashSet<Ustr> = seen_open_ids;
-                let total_open_orders = open_orders.len();
+                let total_open_orders = seen_order_ids.len();
 
                 all_orders.extend(open_orders);
 
@@ -4920,9 +4920,10 @@ impl BybitHttpClient {
 
                         // Open orders might appear in both realtime and history
                         for order in history_response.result.list {
-                            if !seen_order_ids.contains(&order.order_id) {
+                            let seen = seen_order_ids.contains(&order.order_id);
+                            if !seen || retain_order_identities {
                                 all_orders.push(order);
-                                total_history_orders += 1;
+                                total_history_orders += usize::from(!seen);
                             }
                         }
 
@@ -4944,19 +4945,41 @@ impl BybitHttpClient {
             all_collected_orders.extend(orders_for_coin);
         }
 
+        self.parse_reconciliation_orders(
+            all_collected_orders,
+            account_id,
+            product_type,
+            instrument_id,
+            load_ids,
+            history_window,
+            retain_order_identities,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn parse_reconciliation_orders(
+        &self,
+        orders: Vec<BybitOrder>,
+        account_id: AccountId,
+        product_type: BybitProductType,
+        instrument_id: Option<InstrumentId>,
+        load_ids: Option<&[InstrumentId]>,
+        history_window: (Option<i64>, Option<i64>),
+        retain_order_identities: bool,
+    ) -> anyhow::Result<ReportRead<OrderStatusReport>> {
         let ts_init = self.generate_ts_init();
         let mut read = ReportRead::new();
+        let mut reported = AHashSet::new();
 
-        for order in all_collected_orders {
+        for order in orders {
             anyhow::ensure!(!order.symbol.is_empty(), "order symbol is empty");
             let symbol = Symbol::from_ustr_unchecked(make_bybit_symbol(order.symbol, product_type));
             let id = InstrumentId::new(symbol, *BYBIT_VENUE);
+            let in_scope = instrument_id.is_none_or(|requested| requested == id)
+                && instrument_in_scope(id, load_ids);
 
-            if instrument_id.is_some_and(|requested| requested != id)
-                || !instrument_in_scope(id, load_ids)
-            {
+            if !in_scope {
                 log::debug!("Skipping out-of-scope order report for {id}");
-                continue;
             }
 
             let historical = matches!(
@@ -4968,24 +4991,62 @@ impl BybitHttpClient {
                     | BybitOrderStatus::Deactivated
             );
 
-            if historical && !millis_in_window(&order.updated_time, history_start, history_end)? {
+            let supplemental = !in_scope || reported.contains(&order.order_id);
+            if historical && !order_updated_in_window(&order, history_window, supplemental)? {
                 continue;
             }
 
-            let instrument = match self.instrument_from_cache(&symbol) {
-                Ok(instrument) => instrument,
-                Err(_) if historical => {
-                    read.record_historical_miss(id);
-                    continue;
-                }
-                Err(e) => return Err(e),
+            if retain_order_identities {
+                read.observe_order(
+                    order.order_id.as_str(),
+                    account_id,
+                    Some(id),
+                    Some(order.order_link_id.as_str()),
+                    order.side.into(),
+                );
+            }
+
+            if supplemental {
+                continue;
+            }
+
+            let Some(report) = self.parse_reconciliation_order(
+                &order, id, account_id, ts_init, historical, &mut read,
+            )?
+            else {
+                continue;
             };
 
-            let report = parse_order_status_report(&order, &instrument, account_id, ts_init)?;
             read.reports.push(report);
+
+            if retain_order_identities {
+                reported.insert(order.order_id);
+            }
         }
 
         Ok(read)
+    }
+
+    fn parse_reconciliation_order(
+        &self,
+        order: &BybitOrder,
+        instrument_id: InstrumentId,
+        account_id: AccountId,
+        ts_init: UnixNanos,
+        historical: bool,
+        read: &mut ReportRead<OrderStatusReport>,
+    ) -> anyhow::Result<Option<OrderStatusReport>> {
+        let instrument = match self.instrument_from_cache(&instrument_id.symbol) {
+            Ok(instrument) => instrument,
+            Err(_) if historical => {
+                read.record_historical_miss(instrument_id);
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+
+        let report = parse_order_status_report(order, &instrument, account_id, ts_init)?;
+        Ok(Some(report))
     }
 
     /// Fetches execution history (fills) for the account and returns a list of [`FillReport`]s.
@@ -5021,6 +5082,7 @@ impl BybitHttpClient {
             end,
             limit,
             None,
+            false,
         )
         .await?
         .into_reports()
@@ -5037,6 +5099,7 @@ impl BybitHttpClient {
         end: Option<i64>,
         limit: Option<u32>,
         load_ids: Option<&[InstrumentId]>,
+        allow_incomplete_history: bool,
     ) -> anyhow::Result<ReportRead<FillReport>> {
         if let Some(instrument_id) = instrument_id {
             anyhow::ensure!(
@@ -5053,40 +5116,248 @@ impl BybitHttpClient {
             None
         };
 
-        // Fetch all executions with pagination
-        let mut all_executions = Vec::new();
-        let mut cursor: Option<String> = None;
+        let base_coins = match (product_type, symbol.as_ref(), venue_order_id, load_ids) {
+            (BybitProductType::Option, None, None, Some(ids)) if !ids.is_empty() => {
+                Self::option_fill_base_coins(ids)
+                    .into_iter()
+                    .map(Some)
+                    .collect()
+            }
+            _ => vec![None],
+        };
+
+        let allow_incomplete_history =
+            allow_incomplete_history && base_coins.first().is_some_and(Option::is_some);
+
+        let params = BybitTradeHistoryParams {
+            category: product_type,
+            symbol,
+            order_id: venue_order_id.map(|id| id.to_string()),
+            start_time: start,
+            end_time: end,
+            ..Default::default()
+        };
+
+        let partial_scope = load_ids.filter(|_| allow_incomplete_history);
+        let history = self
+            .request_execution_history(account_id, params, &base_coins, limit, partial_scope)
+            .await?;
+
+        self.parse_reconciliation_fills(
+            account_id,
+            product_type,
+            instrument_id,
+            venue_order_id,
+            (start, end),
+            load_ids,
+            allow_incomplete_history,
+            history,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn parse_reconciliation_fills(
+        &self,
+        account_id: AccountId,
+        product_type: BybitProductType,
+        instrument_id: Option<InstrumentId>,
+        venue_order_id: Option<VenueOrderId>,
+        window: (Option<i64>, Option<i64>),
+        load_ids: Option<&[InstrumentId]>,
+        allow_incomplete_history: bool,
+        history: ReportRead<BybitExecution>,
+    ) -> anyhow::Result<ReportRead<FillReport>> {
+        let mut read = ReportRead {
+            reports: Vec::new(),
+            historical_incomplete: history.historical_incomplete,
+            order_identities: history.order_identities,
+        };
+
+        let ts_init = self.generate_ts_init();
+
+        for execution in history.reports {
+            if execution.symbol.is_empty() {
+                anyhow::ensure!(allow_incomplete_history, "execution symbol is empty");
+
+                if execution_outside_window(&execution.exec_time, window, true)? {
+                    continue;
+                }
+
+                parse_fill_commission(&execution)?;
+                read.observe_order(
+                    execution.order_id.as_str(),
+                    account_id,
+                    None,
+                    Some(execution.order_link_id.as_str()),
+                    execution.side.into(),
+                );
+
+                log::warn!("Option fill history contains an execution without a symbol");
+                read.historical_incomplete = true;
+                continue;
+            }
+
+            anyhow::ensure!(
+                venue_order_id.is_none_or(|id| id.as_str() == execution.order_id.as_str()),
+                "execution does not match requested order",
+            );
+            let symbol =
+                Symbol::from_ustr_unchecked(make_bybit_symbol(execution.symbol, product_type));
+            let id = InstrumentId::new(symbol, *BYBIT_VENUE);
+            let in_scope = instrument_id.is_none_or(|requested| requested == id)
+                && instrument_in_scope(id, load_ids);
+
+            if !in_scope {
+                log::debug!("Skipping out-of-scope fill report for {id}");
+            }
+
+            self.record_execution_fill(
+                &execution,
+                account_id,
+                id,
+                window,
+                ts_init,
+                in_scope,
+                allow_incomplete_history,
+                &mut read,
+            )?;
+        }
+
+        Ok(read)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn record_execution_fill(
+        &self,
+        execution: &BybitExecution,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        window: (Option<i64>, Option<i64>),
+        ts_init: UnixNanos,
+        in_scope: bool,
+        allow_incomplete_history: bool,
+        read: &mut ReportRead<FillReport>,
+    ) -> anyhow::Result<()> {
+        if (!in_scope && !allow_incomplete_history)
+            || execution_outside_window(&execution.exec_time, window, allow_incomplete_history)?
+        {
+            return Ok(());
+        }
+
+        if allow_incomplete_history {
+            read.observe_order(
+                execution.order_id.as_str(),
+                account_id,
+                Some(instrument_id),
+                Some(execution.order_link_id.as_str()),
+                execution.side.into(),
+            );
+        }
+
+        if !in_scope {
+            return Ok(());
+        }
+
+        let Ok(instrument) = self.instrument_from_cache(&instrument_id.symbol) else {
+            if allow_incomplete_history {
+                parse_fill_commission(execution)?;
+            }
+
+            read.record_historical_miss(instrument_id);
+            return Ok(());
+        };
+
+        match parse_fill_report(execution, account_id, &instrument, ts_init) {
+            Ok(report) => read.reports.push(report),
+            Err(e) if allow_incomplete_history && !e.is::<BybitFillCommissionError>() => {
+                log::warn!("Invalid option fill report for {instrument_id}: {e:#}");
+                read.historical_incomplete = true;
+            }
+            Err(e) => return Err(e),
+        }
+
+        Ok(())
+    }
+
+    fn option_fill_base_coins(ids: &[InstrumentId]) -> BTreeSet<&str> {
+        ids.iter()
+            .filter(|id| {
+                id.venue == *BYBIT_VENUE
+                    && BybitProductType::from_suffix(id.symbol.as_str())
+                        == Some(BybitProductType::Option)
+            })
+            .filter_map(|id| id.symbol.as_str().split_once('-').map(|(base, _)| base))
+            .collect()
+    }
+
+    async fn request_execution_history(
+        &self,
+        account_id: AccountId,
+        params: BybitTradeHistoryParams,
+        base_coins: &[Option<&str>],
+        limit: Option<u32>,
+        partial_scope: Option<&[InstrumentId]>,
+    ) -> anyhow::Result<ReportRead<BybitExecution>> {
+        let mut read = ReportRead::new();
+
+        for base_coin in base_coins {
+            let params = BybitTradeHistoryParams {
+                base_coin: base_coin.map(str::to_owned),
+                ..params.clone()
+            };
+
+            if let Err(e) = self
+                .request_execution_pages(account_id, params, limit, partial_scope, &mut read)
+                .await
+            {
+                if partial_scope.is_none()
+                    || !matches!(
+                        e.downcast_ref::<BybitHttpError>(),
+                        Some(
+                            BybitHttpError::BybitError { .. }
+                                | BybitHttpError::JsonError(_)
+                                | BybitHttpError::NetworkError(_)
+                                | BybitHttpError::UnexpectedStatus { .. }
+                        )
+                    )
+                {
+                    return Err(e);
+                }
+
+                log::warn!("Option fill history for {base_coin:?} is incomplete: {e:#}");
+                read.historical_incomplete = true;
+            }
+        }
+
+        Ok(read)
+    }
+
+    async fn request_execution_pages(
+        &self,
+        account_id: AccountId,
+        mut params: BybitTradeHistoryParams,
+        limit: Option<u32>,
+        partial_scope: Option<&[InstrumentId]>,
+        read: &mut ReportRead<BybitExecution>,
+    ) -> anyhow::Result<()> {
         let mut cursor_walk = CursorWalk::default();
 
         loop {
-            // Calculate how many more executions we can request
-            let remaining = limit.map_or(usize::MAX, |limit| {
-                (limit as usize).saturating_sub(all_executions.len())
+            let remaining = limit.map_or(100, |limit| {
+                (limit as usize).saturating_sub(read.reports.len()).min(100)
             });
 
-            // If we've reached the limit, stop
             if remaining == 0 {
                 break;
             }
 
-            // Size the page request to respect caller's limit (max 100 per Bybit API)
-            let page_limit = std::cmp::min(remaining, 100);
+            params.limit = Some(remaining as u32);
 
-            let params = BybitTradeHistoryParams {
-                category: product_type,
-                symbol: symbol.clone(),
-                base_coin: None,
-                order_id: venue_order_id.map(|id| id.to_string()),
-                order_link_id: None,
-                start_time: start,
-                end_time: end,
-                exec_type: None,
-                limit: Some(page_limit as u32),
-                cursor: cursor.clone(),
-            };
+            let result = self
+                .read_execution_page(account_id, &params, partial_scope, read)
+                .await?;
 
-            let response = self.inner.get_trade_history(&params).await?;
-            for execution in response.result.list {
+            for execution in result.list {
                 if execution.exec_type == BybitExecType::Funding {
                     log::debug!(
                         "Skipping funding execution: symbol={}, order_id={}, exec_id={}",
@@ -5097,49 +5368,66 @@ impl BybitHttpClient {
                     continue;
                 }
 
-                all_executions.push(execution);
+                read.reports.push(execution);
             }
 
-            cursor = cursor_walk.advance(BYBIT_EXECUTION_LIST, response.result.next_page_cursor)?;
-            if cursor.is_none() {
+            params.cursor = match cursor_walk.advance(BYBIT_EXECUTION_LIST, result.next_page_cursor)
+            {
+                Ok(cursor) => cursor,
+                Err(e) if partial_scope.is_some() => {
+                    log::warn!("Option fill history pagination is incomplete: {e:#}");
+                    read.historical_incomplete = true;
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
+
+            if params.cursor.is_none() {
                 break;
             }
         }
 
-        let ts_init = self.generate_ts_init();
-        let mut read = ReportRead::new();
+        Ok(())
+    }
 
-        for execution in all_executions {
-            anyhow::ensure!(!execution.symbol.is_empty(), "execution symbol is empty");
-            anyhow::ensure!(
-                venue_order_id.is_none_or(|id| id.as_str() == execution.order_id.as_str()),
-                "execution does not match requested order",
-            );
-            let symbol =
-                Symbol::from_ustr_unchecked(make_bybit_symbol(execution.symbol, product_type));
-            let id = InstrumentId::new(symbol, *BYBIT_VENUE);
+    async fn read_execution_page(
+        &self,
+        account_id: AccountId,
+        params: &BybitTradeHistoryParams,
+        partial_scope: Option<&[InstrumentId]>,
+        read: &mut ReportRead<BybitExecution>,
+    ) -> anyhow::Result<BybitCursorList<BybitExecution>> {
+        let Some(scope) = partial_scope else {
+            return Ok(self.inner.get_trade_history(params).await?.result);
+        };
 
-            if instrument_id.is_some_and(|requested| requested != id)
-                || !instrument_in_scope(id, load_ids)
-            {
-                log::debug!("Skipping out-of-scope fill report for {id}");
-                continue;
+        let response: BybitCursorListResponse<serde_json::Value> = self
+            .inner
+            .send_request(Method::GET, BYBIT_EXECUTION_LIST, Some(params), None, true)
+            .await?;
+        let mut list = Vec::with_capacity(response.result.list.len());
+        for row in response.result.list {
+            match BybitExecution::deserialize(&row) {
+                Ok(execution) => list.push(execution),
+                Err(e) if option_execution_in_window(&row, params) => {
+                    let instrument = observe_option_execution(&row, account_id, read);
+                    if instrument.is_none_or(|id| scope.contains(&id)) {
+                        let fee = execution_commission_field(&row, "execFee")?;
+                        let currency = execution_commission_field(&row, "feeCurrency")?;
+                        parse_execution_commission(fee, currency)?;
+                        log::warn!("Invalid option execution history row: {e}");
+                        read.historical_incomplete = true;
+                    }
+                }
+                Err(_) => {}
             }
-
-            if !millis_in_window(&execution.exec_time, start, end)? {
-                continue;
-            }
-
-            let Ok(instrument) = self.instrument_from_cache(&symbol) else {
-                read.record_historical_miss(id);
-                continue;
-            };
-
-            let report = parse_fill_report(&execution, account_id, &instrument, ts_init)?;
-            read.reports.push(report);
         }
 
-        Ok(read)
+        Ok(BybitCursorList {
+            list,
+            next_page_cursor: response.result.next_page_cursor,
+            category: response.result.category,
+        })
     }
 
     /// Fetches position information for the account and returns a list of [`PositionStatusReport`]s.
@@ -5371,6 +5659,85 @@ fn perp_status(status: MarketStatusAction, is_scheduled_perp: bool) -> MarketSta
     } else {
         status
     }
+}
+
+fn order_updated_in_window(
+    order: &BybitOrder,
+    (start, end): (Option<i64>, Option<i64>),
+    supplemental: bool,
+) -> anyhow::Result<bool> {
+    match millis_in_window(&order.updated_time, start, end) {
+        Err(_) if supplemental => Ok(true),
+        result => result,
+    }
+}
+
+fn option_execution_in_window(row: &serde_json::Value, params: &BybitTradeHistoryParams) -> bool {
+    row["execType"].as_str() != Some("Funding")
+        && !row["execTime"].as_str().is_some_and(|time| {
+            matches!(
+                execution_outside_window(time, (params.start_time, params.end_time), true),
+                Ok(true)
+            )
+        })
+}
+
+fn observe_option_execution(
+    row: &serde_json::Value,
+    account_id: AccountId,
+    read: &mut ReportRead<BybitExecution>,
+) -> Option<InstrumentId> {
+    let instrument_id = row["symbol"]
+        .as_str()
+        .filter(|symbol| !symbol.is_empty())
+        .map(|symbol| {
+            let symbol =
+                Symbol::from_ustr_unchecked(make_bybit_symbol(symbol, BybitProductType::Option));
+            InstrumentId::new(symbol, *BYBIT_VENUE)
+        });
+
+    if let Some(order_id) = row["orderId"].as_str() {
+        let side = match row["side"].as_str() {
+            Some("Buy") => Some(OrderSide::Buy),
+            Some("Sell") => Some(OrderSide::Sell),
+            _ => None,
+        };
+
+        read.observe_order(
+            order_id,
+            account_id,
+            instrument_id,
+            row["orderLinkId"].as_str(),
+            side,
+        );
+    }
+
+    instrument_id
+}
+
+fn execution_outside_window(
+    time: &str,
+    (start, end): (Option<i64>, Option<i64>),
+    allow_incomplete_history: bool,
+) -> anyhow::Result<bool> {
+    match millis_in_window(time, start, end) {
+        Ok(false) => {
+            Ok(!allow_incomplete_history
+                || parse_millis_timestamp(time, "execution.execTime").is_ok())
+        }
+        Err(e) if !allow_incomplete_history => Err(e),
+        _ => Ok(false),
+    }
+}
+
+fn execution_commission_field<'a>(
+    row: &'a serde_json::Value,
+    field: &str,
+) -> anyhow::Result<&'a str> {
+    row.get(field)
+        .with_context(|| format!("missing field `{field}`"))?
+        .as_str()
+        .with_context(|| format!("invalid field `{field}`"))
 }
 
 #[cfg(test)]

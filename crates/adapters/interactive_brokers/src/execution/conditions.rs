@@ -35,7 +35,7 @@ use crate::common::enums::{
 ///
 /// # Errors
 ///
-/// Returns an error if conditions_data is not an array or if any condition is invalid.
+/// Returns an error if `conditions_data` is not an array or if any condition is invalid.
 pub fn create_ib_conditions(conditions_data: &Value) -> anyhow::Result<Vec<OrderCondition>> {
     let conditions_array = conditions_data
         .as_array()

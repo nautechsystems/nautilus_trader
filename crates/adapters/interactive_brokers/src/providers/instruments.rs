@@ -72,7 +72,7 @@ struct InstrumentCache {
     /// Instrument ID to IB contract details.
     #[serde(default)]
     contract_details: Vec<(String, ibapi::contracts::ContractDetails)>,
-    /// Instruments serialized as JSON strings (since InstrumentAny is serializable).
+    /// Instruments serialized as JSON strings (since `InstrumentAny` is serializable).
     instruments: Vec<(String, String)>, // (instrument_id, json)
 }
 
@@ -796,12 +796,24 @@ impl InteractiveBrokersInstrumentProvider {
             return Ok(());
         }
 
+        self.fetch_contract_rows_into(client, contract, None, options, load)
+            .await
+    }
+
+    async fn fetch_contract_rows_into(
+        &self,
+        client: &ibapi::Client,
+        contract: &Contract,
+        venue: Option<Venue>,
+        options: LoadOptions,
+        load: &mut ContractSpecLoad,
+    ) -> anyhow::Result<()> {
         let mut rows =
             contract_rows_for_load(client, contract, options, &mut load.failures).await?;
         if contract.contract_id != 0 {
             rows.retain(|row| row.contract.contract_id == contract.contract_id);
         }
-        self.process_contract_details(rows, None, options.force_update, load);
+        self.process_contract_details(rows, venue, options.force_update, load);
         Ok(())
     }
 
@@ -2004,21 +2016,43 @@ impl InteractiveBrokersInstrumentProvider {
         }
     }
 
-    /// Refreshes the requested instruments and reports only definitions supplied by TWS.
+    /// Refreshes instruments using the live provider's selectors. For bounded requests,
+    /// the received definitions go into this request's temporary provider.
     pub(crate) async fn refresh_instruments(
         &self,
         client: &ibapi::Client,
-        mut instrument_ids: Vec<InstrumentId>,
+        live_provider: &Self,
+        venue: Option<Venue>,
     ) -> ContractSpecLoad {
+        let mut instrument_ids: Vec<_> = live_provider
+            .instruments
+            .iter()
+            .map(|entry| *entry.key())
+            .filter(|id| venue.is_none_or(|venue| id.venue == venue))
+            .collect();
         instrument_ids.sort_unstable();
-        instrument_ids.dedup();
         let mut batch = ContractSpecLoad::default();
 
         for id in instrument_ids {
-            match self
-                .load_instrument_with_failures(client, id, true, None)
-                .await
+            let result = if !is_spread_instrument_id(&id)
+                && let Some(contract) = live_provider
+                    .instrument_id_to_ib_contract(&id)
+                    .filter(|contract| contract.contract_id != 0)
             {
+                let mut load = ContractSpecLoad::default();
+                let options = LoadOptions {
+                    force_update: true,
+                    allow_partial: true,
+                };
+                self.fetch_contract_rows_into(client, &contract, Some(id.venue), options, &mut load)
+                    .await
+                    .map(|()| load)
+            } else {
+                self.load_instrument_with_failures(client, id, true, None)
+                    .await
+            };
+
+            match result {
                 Ok(load) => {
                     if load.instrument_ids.contains(&id) {
                         batch.instrument_ids.push(id);
@@ -2522,7 +2556,7 @@ impl InteractiveBrokersInstrumentProvider {
     ///
     /// This method fetches contract details for a spread contract by requesting
     /// contract details with a BAG contract. The BAG contract should have its
-    /// combo_legs populated with the individual leg contract IDs.
+    /// `combo_legs` populated with the individual leg contract IDs.
     ///
     /// # Returns
     ///
@@ -2534,7 +2568,7 @@ impl InteractiveBrokersInstrumentProvider {
     ///
     /// # Notes
     ///
-    /// This method now auto-loads all leg instruments from combo_legs and creates
+    /// This method now auto-loads all leg instruments from `combo_legs` and creates
     /// a proper spread instrument, matching Python's `_load_bag_contract` behavior.
     pub async fn fetch_bag_contract(
         &self,
@@ -3177,7 +3211,7 @@ mod tests {
 
         crate::stubs::with_ib_replay(exchanges, async |client| {
             let load = provider
-                .refresh_instruments(&client, vec![wanted, missing])
+                .refresh_instruments(&client, &provider, Some(wanted.venue))
                 .await;
             assert_eq!(load.instrument_ids, [wanted]);
             assert_eq!(load.failures.len(), 1);
@@ -3640,6 +3674,61 @@ mod tests {
     }
 
     #[rstest]
+    #[case::zero_price_increment(0.0, "USD", "price_increment")]
+    #[case::unknown_currency(0.01, "UNKNOWN", "UNKNOWN")]
+    fn test_contract_rows_keep_equities_around_an_invalid_definition(
+        #[case] min_tick: f64,
+        #[case] currency: &str,
+        #[case] reason: &str,
+    ) {
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
+        let mut load = ContractSpecLoad::default();
+        let rows = [
+            ("AAPL", 101, 0.01, "USD"),
+            ("IBM", 102, min_tick, currency),
+            ("MSFT", 103, 0.01, "USD"),
+        ]
+        .map(|(symbol, contract_id, min_tick, currency)| {
+            ibapi::contracts::ContractDetails {
+                contract: Contract {
+                    contract_id,
+                    currency: ibapi::contracts::Currency::from(currency),
+                    local_symbol: symbol.to_string(),
+                    ..Contract::stock(symbol).build()
+                },
+                min_tick,
+                ..Default::default()
+            }
+        });
+
+        provider.process_contract_details(
+            rows.into(),
+            Some(Venue::from("NASDAQ")),
+            false,
+            &mut load,
+        );
+
+        assert_eq!(
+            load.instrument_ids,
+            [
+                InstrumentId::from("AAPL.NASDAQ"),
+                InstrumentId::from("MSFT.NASDAQ")
+            ]
+        );
+        assert_eq!(load.failures.len(), 1);
+        assert!(
+            load.failures[0].contains("con_id=102") && load.failures[0].contains(reason),
+            "{:?}",
+            load.failures
+        );
+        assert_eq!(provider.count(), 2);
+        assert!(provider.get_instrument_id_by_contract_id(102).is_none());
+    }
+
+    #[rstest]
     fn test_process_contract_detail_fails_a_contract_that_does_not_parse() {
         let provider = InteractiveBrokersInstrumentProvider::new(
             InteractiveBrokersInstrumentProviderConfig::default(),
@@ -3663,7 +3752,10 @@ mod tests {
         #[case] known: bool,
         #[values(false, true)] cache: bool,
     ) {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let underlying_id = InstrumentId::from("AAPL.NASDAQ");
 
         if known {
@@ -3703,7 +3795,10 @@ mod tests {
 
     #[rstest]
     fn test_qualified_opra_details_preserve_canonical_instrument_identity() {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let requested_id = InstrumentId::from("AAPL  270115P00155000.OPRA");
         let request = provider
             .resolve_contract_for_instrument(requested_id)
@@ -4098,7 +4193,10 @@ mod tests {
 
     #[rstest]
     fn test_add_cached_instruments_only_seeds_ib_contracts() {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let ib_instrument_id = InstrumentId::new(Symbol::from("AAPL"), Venue::from("XNAS"));
         let non_ib_instrument_id =
             InstrumentId::new(Symbol::from("BTCUSDT"), Venue::from("BINANCE"));
@@ -4150,7 +4248,10 @@ mod tests {
 
     #[rstest]
     fn test_add_cached_instruments_cuts_stored_expiry_to_date() {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let instrument_id = InstrumentId::new(Symbol::from("ESZ6"), Venue::from("CME"));
         let contract = create_future_contract_with_expiry_time();
         let instrument = create_test_instrument_with_info(
@@ -4275,7 +4376,10 @@ mod tests {
     }
     #[rstest]
     fn restored_cache_seeds_provider_with_price_magnifier() {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let mut cache = Cache::default();
         assert_eq!(provider.seed_from_cache(&cache), 0);
         let instrument_id = InstrumentId::from("AAPL.NASDAQ");
@@ -4312,7 +4416,10 @@ mod tests {
     fn cached_instrument_without_valid_magnifier_requires_qualification(
         #[case] magnifier: Option<i32>,
     ) {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let instrument_id = InstrumentId::from("AAPL.NASDAQ");
 
         let contract = Contract {
@@ -4330,7 +4437,10 @@ mod tests {
 
     #[rstest]
     fn price_magnifier_is_none_until_contract_metadata_is_loaded() {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let instrument_id = InstrumentId::from("ZCZ6.CBOT");
         provider
             .instruments
@@ -4351,7 +4461,10 @@ mod tests {
 
     #[rstest]
     fn instrument_cached_after_seeding_supplies_its_price_magnifier() {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let mut cache = Cache::default();
         let instrument_id = InstrumentId::from("ZCZ6.CBOT");
         assert_eq!(provider.seed_from_cache(&cache), 0);
@@ -4388,7 +4501,10 @@ mod tests {
 
     #[tokio::test]
     async fn ensure_price_magnifier_skips_the_request_when_the_magnifier_is_known() {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let instrument_id = InstrumentId::from("ZCZ6.CBOT");
         provider.price_magnifiers.insert(instrument_id, 100);
         let requests = AtomicUsize::new(0);
@@ -4407,7 +4523,10 @@ mod tests {
 
     #[tokio::test]
     async fn ensure_price_magnifier_takes_it_from_requested_contract_details() {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let instrument_id = InstrumentId::from("ZCZ6.CBOT");
 
         let magnifier = provider
@@ -4433,7 +4552,10 @@ mod tests {
         #[case] request_fails: bool,
         #[case] expected: &str,
     ) {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let instrument_id = InstrumentId::from("ZCZ6.CBOT");
 
         let error = provider
@@ -4453,7 +4575,10 @@ mod tests {
     #[rstest]
     #[tokio::test(start_paused = true)]
     async fn ensure_price_magnifier_times_out_when_the_request_never_completes() {
-        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
         let instrument_id = InstrumentId::from("ZCZ6.CBOT");
         let timeout = Duration::from_secs(5);
         let start = tokio::time::Instant::now();

@@ -46,7 +46,10 @@ pub enum KrakenSpotWsMessage {
         is_snapshot: bool,
     },
     Ohlc(Vec<KrakenWsOhlcData>),
-    Execution(Vec<KrakenWsExecutionData>),
+    Execution {
+        data: Vec<KrakenWsExecutionData>,
+        is_snapshot: bool,
+    },
     OrderResponse(KrakenWsOrderResponse),
     L3Snapshot(KrakenL3Snapshot),
     L3Update(KrakenL3UpdateData),
@@ -672,7 +675,7 @@ pub struct KrakenWsExecutionData {
         with = "optional_decimal"
     )]
     pub fee_usd_equiv: Option<Decimal>,
-    /// Cancel reason (when exec_type is Canceled/Expired).
+    /// Cancel reason (when `exec_type` is Canceled/Expired).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }

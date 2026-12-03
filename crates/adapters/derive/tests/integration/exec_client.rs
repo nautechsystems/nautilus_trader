@@ -149,7 +149,6 @@ struct RestState {
     trade_history_response: Arc<tokio::sync::Mutex<Value>>,
     trade_history_pages: Arc<tokio::sync::Mutex<Vec<Value>>>,
     positions_response: Arc<tokio::sync::Mutex<Value>>,
-    ticker_response: Arc<tokio::sync::Mutex<Value>>,
     get_order_response: Arc<tokio::sync::Mutex<Value>>,
     get_order_responses: Arc<tokio::sync::Mutex<HashMap<String, Value>>>,
     get_instrument_response: Arc<tokio::sync::Mutex<Value>>,
@@ -180,6 +179,7 @@ struct WsState {
     cancelled_orders: Arc<tokio::sync::Mutex<Vec<Value>>>,
     cancelled_trigger_orders: Arc<tokio::sync::Mutex<Vec<Value>>>,
     cancelled_labels: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    label_open_orders: Arc<tokio::sync::Mutex<Option<Vec<Value>>>>,
     cancel_by_instrument_calls: Arc<tokio::sync::Mutex<Vec<Value>>>,
     cancel_all_calls: Arc<tokio::sync::Mutex<Vec<Value>>>,
     replace_orders: Arc<tokio::sync::Mutex<Vec<Value>>>,
@@ -226,6 +226,7 @@ impl Default for WsState {
             cancelled_orders: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             cancelled_trigger_orders: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             cancelled_labels: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            label_open_orders: Arc::new(tokio::sync::Mutex::new(None)),
             cancel_by_instrument_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             cancel_all_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             replace_orders: Arc::new(tokio::sync::Mutex::new(Vec::new())),
@@ -444,31 +445,12 @@ async fn handle_get_positions(State(state): State<RestState>, body: axum::body::
     (StatusCode::OK, Json(body)).into_response()
 }
 
-async fn handle_get_tickers(State(state): State<RestState>, body: axum::body::Bytes) -> Response {
+async fn handle_get_ticker(State(state): State<RestState>, body: axum::body::Bytes) -> Response {
     let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     state.ticker_calls.lock().await.push(parsed);
 
-    let response = state.ticker_response.lock().await.clone();
-
-    let response = if response.is_null() {
-        sample_ticker_json("ETH-PERP", 1_700_000_000_013_i64)
-    } else {
-        response
-    };
-
-    let body = if response.get("error").is_some() {
-        response
-    } else if response.get("tickers").is_some() {
-        json!({"id": 1, "result": response})
-    } else {
-        let instrument_name = response
-            .get("instrument_name")
-            .and_then(Value::as_str)
-            .unwrap_or("ETH-PERP");
-        json!({"id": 1, "result": {"tickers": {instrument_name: response}}})
-    };
-
-    (StatusCode::OK, Json(body)).into_response()
+    let ticker = sample_ticker_json("ETH-PERP", 1_700_000_000_013_i64);
+    (StatusCode::OK, Json(json!({"id": 1, "result": ticker}))).into_response()
 }
 
 async fn handle_get_instrument(
@@ -543,7 +525,7 @@ async fn start_rest_server(state: RestState) -> SocketAddr {
         .route("/private/get_order_history", post(handle_get_order_history))
         .route("/private/get_trade_history", post(handle_get_trade_history))
         .route("/private/get_positions", post(handle_get_positions))
-        .route("/public/get_tickers", post(handle_get_tickers))
+        .route("/public/get_ticker", post(handle_get_ticker))
         .route("/public/get_instrument", post(handle_get_instrument))
         .with_state(state);
 
@@ -829,9 +811,10 @@ async fn handle_ws(mut socket: WebSocket, state: WsState) {
                                 .await
                             }
                             "private/cancel_by_label" => {
+                                let count = cancel_label_orders(&state, &params).await;
                                 state.cancelled_labels.lock().await.push(params);
                                 ws_reply(id, &state.cancel_by_label_reply, || {
-                                    json!({"result": {"cancelled_orders": 1}})
+                                    json!({"result": {"cancelled_orders": count}})
                                 })
                                 .await
                             }
@@ -932,6 +915,23 @@ async fn handle_ws(mut socket: WebSocket, state: WsState) {
     }
 
     state.connection_count.fetch_sub(1, Ordering::SeqCst);
+}
+
+async fn cancel_label_orders(state: &WsState, params: &Value) -> i64 {
+    let mut orders = state.label_open_orders.lock().await;
+
+    let Some(orders) = orders.as_mut() else {
+        return 1;
+    };
+
+    let instrument = params["instrument_name"].as_str();
+    let before = orders.len();
+    orders.retain(|order| {
+        order["label"] != params["label"]
+            || instrument.is_some_and(|name| order["instrument_name"] != name)
+    });
+
+    instrument.map_or(-1, |_| i64::try_from(before - orders.len()).unwrap())
 }
 
 async fn record_native_orders(state: &WsState, frame: &Value) {
@@ -2014,8 +2014,12 @@ async fn test_cancel_on_disconnect_setup_cannot_authorize_pending_order() {
         })
         .await;
 
-    let instrument: DeriveInstrument = serde_json::from_value(sample_instrument_json()).unwrap();
-    tc.client.cache_instrument(instrument).unwrap();
+    // Leave the client cache empty so the pending order waits on the instrument lookup
+    let definition: DeriveInstrument = serde_json::from_value(sample_instrument_json()).unwrap();
+    let instrument = parse_derive_instrument_any(&definition, UnixNanos::default())
+        .unwrap()
+        .unwrap();
+    tc.cache.borrow_mut().add_instrument(instrument).unwrap();
     let instrument_id = InstrumentId::from("ETH-PERP.DERIVE");
     let client_order_id = ClientOrderId::from("COD-PENDING-1");
 
@@ -2039,12 +2043,12 @@ async fn test_cancel_on_disconnect_setup_cannot_authorize_pending_order() {
         .borrow_mut()
         .add_order(order.clone(), None, None, false)
         .unwrap();
-    let ticker_reply = rest_state.ticker_response.lock().await;
+    let instrument_reply = rest_state.get_instrument_response.lock().await;
     let account_reply = rest_state.get_account_reply.lock().await;
     tc.client.submit_order(submit_cmd(&order)).unwrap();
     wait_until(
-        || async { !rest_state.ticker_calls.lock().await.is_empty() },
-        "pending order waits for ticker",
+        || async { !rest_state.get_instrument_calls.lock().await.is_empty() },
+        "pending order waits for instrument",
     )
     .await;
     let (connected, outcome) = tokio::join!(tc.client.connect(), async {
@@ -2053,7 +2057,7 @@ async fn test_cancel_on_disconnect_setup_cannot_authorize_pending_order() {
             "COD setup waits for account confirmation",
         )
         .await;
-        drop(ticker_reply);
+        drop(instrument_reply);
         let outcome = tokio::select! {
             event = drain_until(
                 &mut tc.rx,
@@ -4793,9 +4797,6 @@ async fn test_submit_order_market_with_quote_uses_rounded_slippage_bound(
 ) {
     let rest_state = RestState::default();
     let ws_state = WsState::default();
-    let mut refreshed_ticker = sample_ticker_json("ETH-PERP", 1_700_000_000_013_i64);
-    refreshed_ticker["best_ask_price"] = json!("3501.00");
-    *rest_state.ticker_response.lock().await = refreshed_ticker;
 
     let mut tc =
         build_client_with_config(rest_state.clone(), ws_state.clone(), None, |mut config| {
@@ -4848,9 +4849,9 @@ async fn test_submit_order_market_with_quote_uses_rounded_slippage_bound(
     let posts = ws_state.submitted_orders.lock().await;
     let body = &posts[0];
     assert_eq!(body["order_type"].as_str(), Some("market"));
-    // Refreshed REST ask, not stale cache: 3501 * 1.005 -> 3518.51
-    assert_eq!(body["limit_price"].as_str(), Some("3518.51"));
-    assert_eq!(rest_state.ticker_calls.lock().await.len(), 1);
+    // Cached ask 3101 * 1.005 = 3116.505, rounded up to 3116.51
+    assert_eq!(body["limit_price"].as_str(), Some("3116.51"));
+    assert!(rest_state.ticker_calls.lock().await.is_empty());
 
     assert_eq!(body.get("mmp"), None);
 
@@ -4900,81 +4901,6 @@ async fn test_submit_order_market_without_quote_is_denied() {
 
     assert!(ws_state.submitted_orders.lock().await.is_empty());
     assert!(rest_state.ticker_calls.lock().await.is_empty());
-
-    tc.client.disconnect().await.expect("disconnect");
-}
-
-#[rstest]
-#[tokio::test]
-async fn test_submit_order_market_rejects_when_quote_refresh_fails_without_posting() {
-    let rest_state = RestState::default();
-    let ws_state = WsState::default();
-    *rest_state.ticker_response.lock().await = json!({
-        "id": 1,
-        "error": {"code": -32000, "message": "ticker unavailable"},
-    });
-    let mut tc = build_client(rest_state.clone(), ws_state.clone()).await;
-    tc.client.connect().await.expect("connect succeeds");
-
-    let instrument_id = InstrumentId::from("ETH-PERP.DERIVE");
-    let client_order_id = ClientOrderId::from("STRAT-MARKET-REFRESH-FAIL");
-
-    let quote = QuoteTick::new(
-        instrument_id,
-        Price::from("3500.00"),
-        Price::from("3501.00"),
-        Quantity::from("1.000"),
-        Quantity::from("1.000"),
-        UnixNanos::default(),
-        UnixNanos::default(),
-    );
-    tc.cache
-        .borrow_mut()
-        .add_quote(quote)
-        .expect("quote insert");
-    let order = build_market_order(
-        instrument_id,
-        client_order_id,
-        OrderSide::Buy,
-        Quantity::from("0.500"),
-    );
-    tc.cache
-        .borrow_mut()
-        .add_order(order.clone(), None, None, false)
-        .expect("cache insert");
-
-    tc.client
-        .submit_order(submit_cmd(&order))
-        .expect("submit Ok");
-
-    let _ = drain_until(
-        &mut tc.rx,
-        |event| matches!(event, ExecutionEvent::Order(OrderEventAny::Submitted(_))),
-        "OrderSubmitted event",
-    )
-    .await;
-    let event = drain_until(
-        &mut tc.rx,
-        |event| matches!(event, ExecutionEvent::Order(OrderEventAny::Rejected(_))),
-        "OrderRejected event",
-    )
-    .await;
-
-    if let ExecutionEvent::Order(OrderEventAny::Rejected(rejected)) = event {
-        assert_eq!(rejected.client_order_id, order.client_order_id());
-        assert!(
-            rejected
-                .reason
-                .contains("market-order quote refresh failed"),
-            "unexpected reject reason: {}",
-            rejected.reason,
-        );
-    } else {
-        unreachable!();
-    }
-
-    assert!(!rest_state.ticker_calls.lock().await.is_empty());
-    assert!(ws_state.submitted_orders.lock().await.is_empty());
 
     tc.client.disconnect().await.expect("disconnect");
 }
@@ -7923,29 +7849,17 @@ async fn test_cancel_trigger_order_without_venue_id_denies_lookup_failure(
 }
 
 #[rstest]
-#[case(-1)]
-#[case(2)]
 #[tokio::test]
-async fn test_cancel_order_without_venue_id_calls_private_cancel_by_label(#[case] count: i64) {
+async fn test_cancel_order_without_venue_id_only_cancels_label_on_requested_instrument() {
     let rest_state = RestState::default();
     let ws_state = WsState::default();
-    *ws_state.cancel_by_label_reply.lock().await = Some(
-        serde_json::from_str(include_str!(
-            "../../test_data/common/ws_cancel_by_label_nonzero.json"
-        ))
-        .expect("nonzero cancel-by-label fixture is valid JSON"),
-    );
-    ws_state
-        .cancel_by_label_reply
-        .lock()
-        .await
-        .as_mut()
-        .unwrap()["result"]["cancelled_orders"] = json!(count);
-    let mut tc = build_client(rest_state, ws_state.clone()).await;
-    tc.client.connect().await.expect("connect succeeds");
-
     let instrument_id = InstrumentId::from("ETH-PERP.DERIVE");
     let client_order_id = ClientOrderId::from("STRAT-CXL-BY-LABEL");
+    let eth_order = json!({"instrument_name": "ETH-PERP", "label": client_order_id.as_str()});
+    let btc_order = json!({"instrument_name": "BTC-PERP", "label": client_order_id.as_str()});
+    *ws_state.label_open_orders.lock().await = Some(vec![eth_order, btc_order.clone()]);
+    let mut tc = build_client(rest_state, ws_state.clone()).await;
+    tc.client.connect().await.expect("connect succeeds");
 
     let cancel = CancelOrder::new(
         TraderId::from("TRADER-001"),
@@ -7970,26 +7884,26 @@ async fn test_cancel_order_without_venue_id_calls_private_cancel_by_label(#[case
     )
     .await;
 
-    let posts = ws_state.cancelled_labels.lock().await;
-    assert_eq!(posts.len(), 1);
-    assert_eq!(posts[0]["subaccount_id"].as_u64(), Some(TEST_SUBACCOUNT));
-    assert_eq!(posts[0]["label"].as_str(), Some(client_order_id.as_str()));
+    assert_eq!(
+        *ws_state.cancelled_labels.lock().await,
+        [json!({
+            "subaccount_id": TEST_SUBACCOUNT,
+            "label": client_order_id.as_str(),
+            "instrument_name": "ETH-PERP"
+        })]
+    );
+    assert_eq!(
+        *ws_state.label_open_orders.lock().await,
+        Some(vec![btc_order])
+    );
     assert!(ws_state.cancelled_orders.lock().await.is_empty());
-    drop(posts);
 
     let outcome = tokio::time::timeout(Duration::from_millis(200), async {
         loop {
             match tc.rx.recv().await {
-                Some(ExecutionEvent::Report(ExecutionReport::Order(report)))
-                    if report.client_order_id == Some(client_order_id) =>
-                {
-                    return Some("OrderCanceled before venue notification");
-                }
-                Some(ExecutionEvent::Order(OrderEventAny::CancelRejected(_))) => {
-                    return Some("OrderCancelRejected for nonzero count");
-                }
+                Some(event) if is_cancel_outcome(&event, client_order_id) => return Some(event),
                 Some(_) => {}
-                None => return Some("execution event channel closed"),
+                None => return None,
             }
         }
     })
@@ -7997,7 +7911,7 @@ async fn test_cancel_order_without_venue_id_calls_private_cancel_by_label(#[case
 
     assert!(
         outcome.is_err(),
-        "nonzero cancel-by-label must wait for venue notification, was {outcome:?}",
+        "positive label cancel count must wait for venue notification, was {outcome:?}",
     );
 
     let orders_channel = format!("{TEST_SUBACCOUNT}.orders");
@@ -8087,18 +8001,18 @@ async fn test_cancel_order_by_label_zero_count_emits_cancel_rejected() {
 }
 
 #[rstest]
-#[case::internal_error(-32603)]
-#[case::order_confirmation_timeout(9000)]
-#[case::engine_confirmation_timeout(9001)]
+#[case::internal_error(json!({"error": {"code": -32603, "message": "Internal venue error"}}))]
+#[case::order_confirmation_timeout(json!({"error": {"code": 9000, "message": "Order confirmation timeout"}}))]
+#[case::engine_confirmation_timeout(json!({"error": {"code": 9001, "message": "Engine confirmation timeout"}}))]
+#[case::unexpected_async_ack(json!({"result": {"cancelled_orders": -1}}))]
+#[case::positional_zero(json!({"result": [0]}))]
 #[tokio::test]
-async fn test_cancel_order_by_label_jsonrpc_ambiguous_does_not_emit_cancel_rejected(
-    #[case] code: i64,
+async fn test_cancel_order_by_label_ambiguous_response_does_not_emit_cancel_rejected(
+    #[case] reply: Value,
 ) {
     let rest_state = RestState::default();
     let ws_state = WsState::default();
-    *ws_state.cancel_by_label_reply.lock().await = Some(json!({
-        "error": {"code": code, "message": "Internal venue error"}
-    }));
+    *ws_state.cancel_by_label_reply.lock().await = Some(reply);
     let mut tc = build_client(rest_state, ws_state.clone()).await;
     tc.client.connect().await.expect("connect succeeds");
 
@@ -8130,11 +8044,9 @@ async fn test_cancel_order_by_label_jsonrpc_ambiguous_does_not_emit_cancel_rejec
     let outcome = tokio::time::timeout(Duration::from_millis(200), async {
         loop {
             match tc.rx.recv().await {
-                Some(ExecutionEvent::Order(OrderEventAny::CancelRejected(_))) => {
-                    return Some("OrderCancelRejected for ambiguous outcome");
-                }
+                Some(event) if is_cancel_outcome(&event, client_order_id) => return Some(event),
                 Some(_) => {}
-                None => return Some("execution event channel closed"),
+                None => return None,
             }
         }
     })
@@ -8142,7 +8054,7 @@ async fn test_cancel_order_by_label_jsonrpc_ambiguous_does_not_emit_cancel_rejec
 
     assert!(
         outcome.is_err(),
-        "ambiguous cancel-by-label must not emit a terminal rejection, was {outcome:?}",
+        "ambiguous label cancel must wait for venue notification, was {outcome:?}",
     );
 
     let orders_channel = format!("{TEST_SUBACCOUNT}.orders");
@@ -8174,6 +8086,24 @@ async fn test_cancel_order_by_label_jsonrpc_ambiguous_does_not_emit_cancel_rejec
     }
 
     tc.client.disconnect().await.expect("disconnect");
+}
+
+fn is_cancel_outcome(event: &ExecutionEvent, client_order_id: ClientOrderId) -> bool {
+    match event {
+        ExecutionEvent::Report(ExecutionReport::Order(report)) => {
+            report.client_order_id == Some(client_order_id) && report.order_status.is_closed()
+        }
+        ExecutionEvent::Order(event) => {
+            event.client_order_id() == client_order_id
+                && matches!(
+                    event,
+                    OrderEventAny::Canceled(_)
+                        | OrderEventAny::CancelDenied(_)
+                        | OrderEventAny::CancelRejected(_)
+                )
+        }
+        _ => false,
+    }
 }
 
 #[rstest]
@@ -10122,7 +10052,11 @@ async fn test_batch_cancel_orders_routes_each_order_by_its_current_binding(
     assert_eq!(ids, ["ord-known", "ord-mock-1"]);
     assert_eq!(
         *ws.cancelled_labels.lock().await,
-        [json!({"subaccount_id": TEST_SUBACCOUNT, "label": "untracked"})]
+        [json!({
+            "subaccount_id": TEST_SUBACCOUNT,
+            "label": "untracked",
+            "instrument_name": "ETH-PERP"
+        })]
     );
 
     let mut native = rest.get_order_responses.lock().await[venue_id.as_str()].clone();

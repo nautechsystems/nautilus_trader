@@ -43,7 +43,7 @@ use axum::{
 use futures_util::StreamExt;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use nautilus_common::{
-    actor::{DataActor, DataActorCore},
+    actor::{DataActor, DataActorConfig, DataActorCore},
     clients::DataClient,
     enums::Environment,
     live::runner::{replace_system_event_sender, set_data_event_sender},
@@ -3679,7 +3679,7 @@ async fn test_instrument_request_failure_completes_actor_and_group() {
         .build()
         .unwrap();
     node.add_actor(InstrumentRequestActor {
-        core: DataActorCore::new(Default::default()),
+        core: DataActorCore::new(DataActorConfig::default()),
         handle: node.handle(),
         requests: requests.clone(),
         responses: responses.clone(),

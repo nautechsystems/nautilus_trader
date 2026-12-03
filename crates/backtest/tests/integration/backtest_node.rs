@@ -15,7 +15,7 @@
 
 #![cfg(feature = "streaming")]
 
-//! Integration tests for BacktestNode streaming runs.
+//! Integration tests for `BacktestNode` streaming runs.
 //!
 //! Tests that arm shutdown-on-error use global logging state. Run with cargo-nextest for process
 //! isolation, or use --test-threads=1.

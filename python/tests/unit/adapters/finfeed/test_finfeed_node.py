@@ -934,6 +934,24 @@ def test_public_activity_history_preserves_every_field_and_ties(polling_node, fa
     node, observed, requests = polling_node
     start = datetime(2026, 10, 11, 0, 0, 1, tzinfo=UTC)
     end = datetime(2026, 10, 11, 0, 0, 2, tzinfo=UTC)
+    guid = "00000000-0000-4000-8000-000000000001"
+    body = (TEST_DATA / f"client-{family}.json").read_bytes()
+    if family == "trades":
+        rows = json.loads(body)
+        rows[1].update(
+            trade_id_exch_guid=guid,
+            timestamp="2026-10-11T00:00:00Z",
+            time_coinapi="2026-10-11T00:00:02Z",
+        )
+        rows[3].update(
+            trade_id_exch_int_inc=9_007_199_254_740_993,
+            time_coinapi="2026-10-11T00:00:02Z",
+        )
+        rows[4].update(
+            timestamp="2026-10-11T00:00:02Z",
+            time_coinapi="2026-10-11T00:00:03Z",
+        )
+        body = json.dumps(rows).encode()
 
     class HistoryConsumer(DataActor):
         def __init__(self) -> None:
@@ -968,7 +986,7 @@ def test_public_activity_history_preserves_every_field_and_ties(polling_node, fa
                 "time_start=2026-10-11T00%3A00%3A00.0000000Z&"
                 "time_end=2026-10-11T01%3A00%3A00.0000000Z&limit=10000"
             )
-            reply.put((TEST_DATA / f"client-{family}.json").read_bytes())
+            reply.put(body)
             await eventually(lambda: consumer.records is not None, timeout_secs=POLL_TIMEOUT_SECS)
         finally:
             handle.stop()
@@ -1036,15 +1054,15 @@ def test_public_activity_history_preserves_every_field_and_ties(polling_node, fa
                 stamp,
             ),
             (
-                "trade-1",
+                guid,
                 Decimal(".31"),
                 Decimal("2.000002"),
                 AggressorSide.NO_AGGRESSOR,
-                stamp + 1_000_000_000,
+                stamp - 1_000_000_000,
                 stamp + 1_000_000_000,
             ),
             (
-                "trade-3",
+                "9007199254740993",
                 Decimal(".32"),
                 Decimal("4.000004"),
                 AggressorSide.NO_AGGRESSOR,

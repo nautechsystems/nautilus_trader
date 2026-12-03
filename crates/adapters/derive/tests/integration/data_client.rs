@@ -321,7 +321,7 @@ fn datetime_from_secs(secs: i64) -> Timestamp {
     Timestamp::from_second(secs).unwrap()
 }
 
-async fn handle_get_tickers(State(state): State<RestState>, body: axum::body::Bytes) -> Response {
+async fn handle_get_ticker(State(state): State<RestState>, body: axum::body::Bytes) -> Response {
     let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     state.ticker_calls.lock().await.push(parsed);
 
@@ -331,14 +331,8 @@ async fn handle_get_tickers(State(state): State<RestState>, body: axum::body::By
     // the REST-error path; any other value is wrapped as a `result` envelope.
     let body = if response_value.get("error").is_some() {
         response_value
-    } else if response_value.get("tickers").is_some() {
-        json!({"id": 1, "result": response_value})
     } else {
-        let instrument_name = response_value
-            .get("instrument_name")
-            .and_then(Value::as_str)
-            .unwrap_or("ETH-PERP");
-        json!({"id": 1, "result": {"tickers": {instrument_name: response_value}}})
+        json!({"id": 1, "result": response_value})
     };
 
     (StatusCode::OK, Json(body)).into_response()
@@ -394,7 +388,7 @@ async fn start_rest_server(state: RestState) -> SocketAddr {
             "/public/get_tradingview_chart_data",
             post(handle_get_tradingview_chart_data),
         )
-        .route("/public/get_tickers", post(handle_get_tickers))
+        .route("/public/get_ticker", post(handle_get_ticker))
         .route("/health", get(handle_rest_health))
         .with_state(state);
 
@@ -3881,10 +3875,10 @@ async fn test_option_chain_reference_price_emits_price() {
     );
 
     let calls = rest_state.ticker_calls().await;
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0]["instrument_type"], "option");
-    assert_eq!(calls[0]["currency"], "ETH");
-    assert_eq!(calls[0]["expiry_date"], "20260627");
+    assert_eq!(
+        calls,
+        vec![json!({"instrument_name": "ETH-20260627-3500-C"})]
+    );
 }
 
 #[rstest]
@@ -4594,10 +4588,7 @@ async fn test_request_quotes_emits_response_with_single_tick() {
     assert_eq!(quotes.data[0].ask_size, Quantity::from("1.200"));
 
     let calls = rest_state.ticker_calls().await;
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0]["instrument_type"], "perp");
-    assert_eq!(calls[0]["currency"], "ETH");
-    assert!(calls[0].get("expiry_date").is_none());
+    assert_eq!(calls, vec![json!({"instrument_name": "ETH-PERP"})]);
 }
 
 #[rstest]

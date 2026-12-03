@@ -2474,7 +2474,7 @@ struct PaginatedTradeState {
 }
 
 /// Paginator mock that produces exactly `limit` trades on every call (saturating the
-/// client's page_limit) down to a configurable floor, then empty. Satisfies the
+/// client's `page_limit`) down to a configurable floor, then empty. Satisfies the
 /// paginator's "don't break on partial page" criterion so multi-page behavior is
 /// exercised end-to-end.
 async fn handle_saturating_trades(

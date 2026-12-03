@@ -14,7 +14,7 @@
 // -------------------------------------------------------------------------------------------------
 
 //! Integration tests for the Derive WebSocket client against an axum mock
-//! server. Reuses the SESSION_KEY_HEX / TEST_WALLET constants from
+//! server. Reuses the `SESSION_KEY_HEX` / `TEST_WALLET` constants from
 //! `derive/tests/integration/http.rs`.
 
 use std::{

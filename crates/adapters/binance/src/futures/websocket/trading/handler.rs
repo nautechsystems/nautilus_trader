@@ -44,7 +44,7 @@ use super::{
     },
 };
 use crate::{
-    common::credential::{SigningCredential, canonical_ws_query_string},
+    common::credential::{SigningCredential, ws_signature_payload},
     futures::http::query::{
         BinanceCancelOrderParams, BinanceModifyOrderParams, BinanceNewOrderParams,
     },
@@ -268,10 +268,7 @@ impl BinanceFuturesWsTradingHandler {
             }
         }
 
-        // Sign over a key-sorted query string: Binance's WS API verifies the
-        // signature against the parameters sorted by key, which must not depend
-        // on serde_json's Map iteration order (issue #4410).
-        let query_string = canonical_ws_query_string(
+        let payload = ws_signature_payload(
             params
                 .as_object()
                 .into_iter()
@@ -279,7 +276,7 @@ impl BinanceFuturesWsTradingHandler {
                 .map(|(k, v)| (k.as_str(), v)),
         )
         .map_err(|e| BinanceFuturesWsApiError::ClientError(e.to_string()))?;
-        let signature = self.credential.sign(&query_string);
+        let signature = self.credential.sign(&payload);
 
         if let Some(obj) = params.as_object_mut() {
             obj.insert("signature".to_string(), serde_json::json!(signature));
@@ -484,25 +481,23 @@ mod tests {
         )
         .with_recv_window(Some(30_000));
 
+        let symbol = "\u{9f99}\u{867e}USDT";
         let signed = handler
-            .sign_params(serde_json::json!({"symbol": "BTCUSDT"}))
+            .sign_params(serde_json::json!({"symbol": symbol}))
             .unwrap();
-        let mut unsigned = signed.clone();
-        let signature = unsigned
-            .as_object_mut()
-            .unwrap()
-            .remove("signature")
-            .unwrap();
-        let query = canonical_ws_query_string(
-            unsigned
-                .as_object()
-                .unwrap()
-                .iter()
-                .map(|(key, value)| (key.as_str(), value)),
-        )
-        .unwrap();
+        let timestamp = signed["timestamp"].as_i64().unwrap();
+        let payload =
+            format!("apiKey=api-key&recvWindow=30000&symbol={symbol}&timestamp={timestamp}");
 
-        assert_eq!(signed["recvWindow"], 30_000);
-        assert_eq!(signature, credential.sign(&query));
+        assert_eq!(
+            signed,
+            serde_json::json!({
+                "apiKey": "api-key",
+                "recvWindow": 30_000,
+                "symbol": symbol,
+                "timestamp": timestamp,
+                "signature": credential.sign(&payload),
+            })
+        );
     }
 }

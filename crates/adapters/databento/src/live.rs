@@ -1546,7 +1546,7 @@ fn resolve_price_precision(
 /// Processes an MBO delta through the buffering state machine.
 ///
 /// Returns `Some(deltas)` when a complete batch is ready to emit (non-snapshot
-/// F_LAST with replay buffering complete), or `None` when still accumulating.
+/// `F_LAST` with replay buffering complete), or `None` when still accumulating.
 fn process_mbo_delta(
     delta: OrderBookDelta,
     flags: u8,

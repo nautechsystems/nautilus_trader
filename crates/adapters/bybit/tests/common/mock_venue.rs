@@ -36,6 +36,7 @@ use axum::{
     response::{IntoResponse, Json, Response},
     routing::{get, post},
 };
+use nautilus_network::websocket::TransportBackend;
 use serde_json::{Value, json};
 
 use super::{BybitEnvironment, BybitExecutionClientConfig, BybitProductType};
@@ -1062,7 +1063,7 @@ pub(super) fn create_test_exec_config(addr: SocketAddr) -> BybitExecutionClientC
         futures_leverages: None,
         position_mode: None,
         margin_mode: None,
-        transport_backend: Default::default(),
+        transport_backend: TransportBackend::default(),
         ..Default::default()
     }
 }

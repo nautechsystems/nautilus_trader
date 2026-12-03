@@ -428,7 +428,7 @@ pub struct BybitWsBatchCancelOrderArgs {
     pub request: Vec<BybitWsBatchCancelItem>,
 }
 
-/// Item in a batch place request (same as BybitWsPlaceOrderParams but without category).
+/// Item in a batch place request (same as `BybitWsPlaceOrderParams` but without category).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitWsBatchPlaceItem {
@@ -561,7 +561,7 @@ pub struct BybitWsOrderResponse {
 impl BybitWsOrderResponse {
     /// Extracts individual order errors from retExtInfo for batch operations.
     ///
-    /// For batch operations, even when ret_code is 0, individual orders may fail.
+    /// For batch operations, even when `ret_code` is 0, individual orders may fail.
     /// These failures are reported in retExtInfo.list as an array of {code, msg} objects.
     #[must_use]
     pub fn extract_batch_errors(&self) -> Vec<BybitBatchOrderError> {
@@ -883,7 +883,9 @@ pub struct BybitWsAccountOrder {
     pub stop_loss: String,
     pub tp_trigger_by: BybitTriggerType,
     pub sl_trigger_by: BybitTriggerType,
+    #[serde(default)]
     pub tp_limit_price: String,
+    #[serde(default)]
     pub sl_limit_price: String,
     pub close_on_trigger: bool,
     pub place_type: Ustr,
@@ -1029,6 +1031,8 @@ pub struct BybitWsAccountWalletCoin {
     #[serde(default, rename = "totalPositionMM")]
     pub total_position_mm: Option<String>,
     pub equity: String,
+    #[serde(default, deserialize_with = "deserialize_optional_decimal_or_zero")]
+    pub locked: Decimal,
     #[serde(default, deserialize_with = "deserialize_optional_decimal_or_zero")]
     pub spot_borrow: Decimal,
 }

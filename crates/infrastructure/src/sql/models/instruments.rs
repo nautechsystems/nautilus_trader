@@ -27,7 +27,7 @@ use nautilus_model::{
         BettingInstrument, BinaryOption, Cfd, Commodity, CryptoFuture, CryptoFuturesSpread,
         CryptoOption, CryptoOptionSpread, CryptoPerpetual, CurrencyPair, Equity, FuturesContract,
         FuturesSpread, IndexInstrument, Instrument, InstrumentAny, OptionContract, OptionSpread,
-        PerpetualContract, TokenizedAsset,
+        PerpetualContract, TokenizedAsset, tick_scheme::tick_scheme_rule_from_name,
     },
     types::{Currency, Price, Quantity},
 };
@@ -638,6 +638,7 @@ impl<'r> FromRow<'r, PgRow> for CryptoPerpetualRow {
         let ts_event = row.try_get::<String, _>("ts_event").map(UnixNanos::from)?;
         let ts_init = row.try_get::<String, _>("ts_init").map(UnixNanos::from)?;
 
+        let tick_scheme = registered_tick_scheme(row)?;
         let info: Option<Json<Params>> = row.try_get("info")?;
 
         let inst = CryptoPerpetual::builder()
@@ -661,11 +662,12 @@ impl<'r> FromRow<'r, PgRow> for CryptoPerpetualRow {
             .maybe_min_price(min_price)
             .maybe_margin_init(margin_init)
             .maybe_margin_maint(margin_maint)
+            .maybe_tick_scheme(tick_scheme)
             .maybe_info(info.map(|info| info.0))
             .ts_event(ts_event)
             .ts_init(ts_init)
             .build()
-            .unwrap();
+            .map_err(|e| sqlx::Error::Decode(e.to_string().into()))?;
         Ok(Self(inst))
     }
 }
@@ -733,6 +735,7 @@ impl<'r> FromRow<'r, PgRow> for CurrencyPairRow {
         let ts_event = row.try_get::<String, _>("ts_event").map(UnixNanos::from)?;
         let ts_init = row.try_get::<String, _>("ts_init").map(UnixNanos::from)?;
 
+        let tick_scheme = registered_tick_scheme(row)?;
         let info: Option<Json<Params>> = row.try_get("info")?;
 
         let inst = CurrencyPair::builder()
@@ -754,13 +757,22 @@ impl<'r> FromRow<'r, PgRow> for CurrencyPairRow {
             .maybe_min_price(min_price)
             .maybe_margin_init(margin_init)
             .maybe_margin_maint(margin_maint)
+            .maybe_tick_scheme(tick_scheme)
             .maybe_info(info.map(|info| info.0))
             .ts_event(ts_event)
             .ts_init(ts_init)
             .build()
-            .unwrap();
+            .map_err(|e| sqlx::Error::Decode(e.to_string().into()))?;
         Ok(Self(inst))
     }
+}
+
+fn registered_tick_scheme(row: &PgRow) -> Result<Option<Ustr>, sqlx::Error> {
+    let name: Option<&str> = row.try_get("tick_scheme")?;
+    // A process-local scheme may be absent when restoring the cache.
+    Ok(name
+        .filter(|name| tick_scheme_rule_from_name(name).is_some())
+        .map(Ustr::from))
 }
 
 impl<'r> FromRow<'r, PgRow> for EquityRow {

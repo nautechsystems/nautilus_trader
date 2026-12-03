@@ -69,7 +69,7 @@ pub struct AxMdSubscribe {
     pub msg_type: AxMdRequestType,
     /// Instrument symbol.
     pub symbol: Ustr,
-    /// Market data level (LEVEL_1, LEVEL_2, LEVEL_3, TRADES).
+    /// Market data level (`LEVEL_1`, `LEVEL_2`, `LEVEL_3`, TRADES).
     pub level: AxMarketDataLevel,
     /// Whether book-level subscriptions should include trade prints.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -104,7 +104,7 @@ pub struct AxMdSubscribeCandles {
     /// Client request ID for correlation.
     #[serde(alias = "request_id")]
     pub rid: i64,
-    /// Request type (always "subscribe_candles").
+    /// Request type (always `"subscribe_candles"`).
     #[serde(rename = "type")]
     pub msg_type: AxMdRequestType,
     /// Instrument symbol.
@@ -122,7 +122,7 @@ pub struct AxMdUnsubscribeCandles {
     /// Client request ID for correlation.
     #[serde(alias = "request_id")]
     pub rid: i64,
-    /// Request type (always "unsubscribe_candles").
+    /// Request type (always `"unsubscribe_candles"`).
     #[serde(rename = "type")]
     pub msg_type: AxMdRequestType,
     /// Instrument symbol.
@@ -904,7 +904,7 @@ pub enum AxWsOrderEvent {
 pub(crate) enum AxWsOrderResponse {
     /// Place order response (res has "oid").
     PlaceOrder(AxWsPlaceOrderResponse),
-    /// Cancel order response (res has "cxl_rx").
+    /// Cancel order response (res has `"cxl_rx"`).
     CancelOrder(AxWsCancelOrderResponse),
     /// Open orders response (res has "orders").
     OpenOrders(AxWsOpenOrdersResponse),

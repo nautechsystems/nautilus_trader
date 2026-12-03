@@ -21,6 +21,7 @@
 //! data or an [`Error`].
 
 use std::{
+    borrow::Borrow,
     collections::HashMap,
     num::NonZeroU32,
     sync::{Arc, LazyLock},
@@ -33,6 +34,7 @@ use nautilus_common::cache::InstrumentLookupError;
 use nautilus_core::{
     AtomicMap, UUID4, UnixNanos,
     datetime::datetime_to_unix_nanos,
+    serialization::deserialize_decimal_from_str,
     string::secret::SecretString,
     time::{AtomicTime, get_atomic_clock_realtime},
 };
@@ -58,6 +60,7 @@ use nautilus_network::{
 };
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
+use serde::Deserialize;
 use serde_json::Value;
 use ustr::Ustr;
 
@@ -72,14 +75,15 @@ use crate::{
         enums::{
             HyperliquidAccountAbstraction, HyperliquidBarInterval, HyperliquidEnvironment,
             HyperliquidOrderStatus as HyperliquidOrderStatusEnum, HyperliquidProductType,
+            HyperliquidSide,
         },
         parse::{
-            bar_type_to_interval, cache_alias_for_symbol, clamp_price_to_precision,
-            derive_limit_from_trigger, determine_order_list_grouping, extract_inner_error,
-            normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
+            bar_type_to_interval, cache_alias_for_symbol, derive_trigger_limit_price,
+            determine_order_list_grouping, extract_inner_error, normalize_or_validate_wire_price,
+            order_to_hyperliquid_request_with_optional_decimals,
             parse_combined_account_balances_and_margins, parse_outcome_symbol,
             parse_spot_account_balances, parse_trigger_order_type, parse_trigger_order_type_label,
-            round_to_sig_figs, time_in_force_to_hyperliquid_tif,
+            time_in_force_to_hyperliquid_tif,
         },
     },
     data::{candle_to_bar, funding_entry_to_update},
@@ -98,15 +102,17 @@ use crate::{
             HyperliquidExchangeRequest, HyperliquidExchangeResponse,
             HyperliquidExchangeResponseData, HyperliquidExchangeSplitOutcomeParams,
             HyperliquidExchangeTif, HyperliquidExchangeTpSl, HyperliquidExchangeTriggerParams,
-            HyperliquidExchangeUserOutcomeOp, HyperliquidFills, HyperliquidFundingHistoryEntry,
-            HyperliquidL2Book, HyperliquidMeta, HyperliquidOrderStatus,
-            HyperliquidOrderStatusEntry, HyperliquidRecentTrade, OutcomeMeta, PerpDex, PerpMeta,
-            PerpMetaAndCtxs, RESPONSE_STATUS_OK, SpotClearinghouseState, SpotMeta, SpotMetaAndCtxs,
+            HyperliquidExchangeUserOutcomeOp, HyperliquidFill, HyperliquidFills,
+            HyperliquidFundingHistoryEntry, HyperliquidL2Book, HyperliquidMeta,
+            HyperliquidOrderStatus, HyperliquidOrderStatusEntry, HyperliquidRecentTrade,
+            OutcomeMeta, PerpDex, PerpMeta, PerpMetaAndCtxs, RESPONSE_STATUS_OK,
+            SpotClearinghouseState, SpotMeta, SpotMetaAndCtxs,
         },
         parse::{
-            DEFAULT_OUTCOME_QUOTE_CURRENCY, HyperliquidInstrumentDef, create_instrument_from_def,
-            filter_recent_public_trades, get_outcome_currency, instruments_from_defs_owned,
-            parse_fill_report, parse_order_status_report_from_basic, parse_outcome_instruments,
+            DEFAULT_OUTCOME_QUOTE_CURRENCY, FillCommissionError, HyperliquidInstrumentDef,
+            create_instrument_from_def, filter_recent_public_trades, get_outcome_currency,
+            instruments_from_defs_owned, parse_fill_commission, parse_fill_report,
+            parse_order_status_report_from_basic, parse_outcome_instruments,
             parse_perp_instruments_with_collateral, parse_position_status_report,
             parse_recent_public_trade, parse_spot_instruments, parse_spot_position_status_report,
             parse_unlisted_outcome_instrument, resolve_perp_collateral_currency,
@@ -542,9 +548,13 @@ impl HyperliquidRawHttpClient {
 
     /// Get user fills (trading history).
     pub async fn info_user_fills(&self, user: &str) -> Result<HyperliquidFills> {
-        let request = InfoRequest::user_fills(user);
-        let response = self.send_info_request(&request).await?;
+        let response = self.info_user_fills_response(user).await?;
         serde_json::from_value(response).map_err(Error::Serde)
+    }
+
+    async fn info_user_fills_response(&self, user: &str) -> Result<Value> {
+        let request = InfoRequest::user_fills(user);
+        self.send_info_request(&request).await
     }
 
     /// Get order status for a user.
@@ -838,7 +848,7 @@ impl HyperliquidRawHttpClient {
         }
     }
 
-    /// Build a signed exchange request using the typed HyperliquidExchangeAction enum.
+    /// Build a signed exchange request using the typed `HyperliquidExchangeAction` enum.
     ///
     /// # Errors
     ///
@@ -897,7 +907,7 @@ impl HyperliquidRawHttpClient {
         Ok(request)
     }
 
-    /// Send a signed action to the exchange using the typed HyperliquidExchangeAction enum.
+    /// Send a signed action to the exchange using the typed `HyperliquidExchangeAction` enum.
     ///
     /// This is the preferred method for placing orders as it uses properly typed
     /// structures that match Hyperliquid's API expectations exactly.
@@ -1316,7 +1326,7 @@ impl HyperliquidHttpClient {
         self.normalize_prices
     }
 
-    /// Sets whether to normalize order prices to 5 significant figures.
+    /// Sets whether to normalize order prices to the venue price grid.
     pub fn set_normalize_prices(&mut self, value: bool) {
         self.normalize_prices = value;
     }
@@ -1374,12 +1384,12 @@ impl HyperliquidHttpClient {
         }
     }
 
-    /// Gets the account address for queries: account_address if configured
+    /// Gets the account address for queries: `account_address` if configured
     /// (agent wallet), then vault address, otherwise the user (EOA) address.
     ///
     /// # Errors
     ///
-    /// Returns an error if the client has no signer configured and no account_address override is
+    /// Returns an error if the client has no signer configured and no `account_address` override is
     /// set.
     pub fn get_account_address(&self) -> Result<String> {
         if let Some(addr) = &self.account_address {
@@ -1929,8 +1939,8 @@ impl HyperliquidHttpClient {
     /// Get asset index for a symbol from the cached map.
     ///
     /// For perps: index in meta.universe (0, 1, 2, ...).
-    /// For spot: 10_000 + index in spotMeta.universe.
-    /// For HIP-3: 100_000 + dex_index * 10_000 + index in dex meta.universe.
+    /// For spot: `10_000` + index in spotMeta.universe.
+    /// For HIP-3: `100_000` + `dex_index` * `10_000` + index in dex meta.universe.
     ///
     /// Returns `None` if the symbol is not found in the map.
     pub fn get_asset_index(&self, symbol: &str) -> Option<u32> {
@@ -2043,6 +2053,52 @@ impl HyperliquidHttpClient {
     /// Get user fills (trading history).
     pub async fn info_user_fills(&self, user: &str) -> Result<HyperliquidFills> {
         self.inner.info_user_fills(user).await
+    }
+
+    pub(crate) async fn info_query_order_fills(
+        &self,
+        user: &str,
+        oid: u64,
+        report: &OrderStatusReport,
+        cloid: Cloid,
+    ) -> anyhow::Result<HyperliquidFills> {
+        let response = self.inner.info_user_fills_response(user).await?;
+
+        // Identify an owned fee before fields needed only for a fill report can reject the row
+        for row in response.as_array().into_iter().flatten() {
+            if row["oid"].as_u64() != Some(oid) {
+                continue;
+            }
+
+            let Ok(fill) = QueryOrderFillFee::deserialize(row) else {
+                continue;
+            };
+
+            if Some(fill.side.into()) != report.order_side
+                || fill
+                    .cloid
+                    .is_some_and(|value| Cloid::from_hex(value).ok() != Some(cloid))
+            {
+                continue;
+            }
+
+            let product_type = self.product_type_for_venue_coin(&fill.coin);
+            if !self.allows_product(product_type) {
+                continue;
+            }
+
+            if let Some(instrument) = self.get_or_create_instrument(&fill.coin, Some(product_type))
+                && instrument.id() == report.instrument_id
+                && let Err(e) =
+                    parse_fill_commission(fill.fee, fill.fee_token.as_str(), &instrument)
+                && e.is::<FillCommissionError>()
+            {
+                return Err(e.context(format!("venue order {oid}")));
+            }
+        }
+
+        let fills = serde_json::from_value(response).map_err(Error::Serde)?;
+        Ok(fills)
     }
 
     /// Get order status for a user.
@@ -2587,7 +2643,7 @@ impl HyperliquidHttpClient {
     /// Request order status reports for a user.
     ///
     /// Fetches frontend open orders from the default and all cached builder dexes when unfiltered,
-    /// or from the dex selected by an instrument filter, then parses them into OrderStatusReports.
+    /// or from the dex selected by an instrument filter, then parses them into `OrderStatusReports`.
     /// This method requires instruments to be added to the client cache via `cache_instrument()`.
     ///
     /// For vault tokens (starting with "vntls:") that are not in the cache, synthetic instruments
@@ -2815,7 +2871,7 @@ impl HyperliquidHttpClient {
     /// Request a single order status report by venue order ID.
     ///
     /// Queries `info_frontend_open_orders` and filters for the given oid so the
-    /// result includes trigger metadata (trigger_px, tpsl, trailing_stop, etc.).
+    /// result includes trigger metadata (`trigger_px`, tpsl, `trailing_stop`, etc.).
     /// Falls back to `info_order_status` when the order is no longer open.
     ///
     /// # Errors
@@ -3076,7 +3132,7 @@ impl HyperliquidHttpClient {
 
     /// Request fill reports for a user.
     ///
-    /// Fetches user fills via `info_user_fills` and parses them into FillReports.
+    /// Fetches user fills via `info_user_fills` and parses them into `FillReports`.
     /// This method requires instruments to be added to the client cache via `cache_instrument()`.
     ///
     /// For vault tokens (starting with "vntls:") that are not in the cache, synthetic instruments
@@ -3108,7 +3164,7 @@ impl HyperliquidHttpClient {
 
     pub(crate) fn fill_reports_from_response(
         &self,
-        fills_response: HyperliquidFills,
+        fills: impl IntoIterator<Item = impl Borrow<HyperliquidFill>>,
         instrument_id: Option<InstrumentId>,
     ) -> Result<ReportSweep<FillReport>> {
         if instrument_id.is_some_and(|id| !self.allows_instrument(id)) {
@@ -3125,7 +3181,8 @@ impl HyperliquidHttpClient {
         let mut complete = true;
         let ts_init = self.clock.get_time_ns();
 
-        for fill in fills_response {
+        for fill in fills {
+            let fill = fill.borrow();
             let product_type = self.product_type_for_venue_coin(&fill.coin);
             if !self.allows_product(product_type) {
                 continue;
@@ -3149,7 +3206,7 @@ impl HyperliquidHttpClient {
             }
 
             // Parse to FillReport
-            match parse_fill_report(&fill, &instrument, account_id, ts_init) {
+            match parse_fill_report(fill, &instrument, account_id, ts_init) {
                 Ok(report) => reports.push(report),
                 Err(e) => {
                     log::error!("Failed to parse fill report: {e}");
@@ -3506,7 +3563,7 @@ impl HyperliquidHttpClient {
     /// Request historical bars for an instrument.
     ///
     /// Fetches candle data from the Hyperliquid API and converts it to Nautilus bars.
-    /// Incomplete bars (where end_timestamp >= current time) are filtered out.
+    /// Incomplete bars (where `end_timestamp` >= current time) are filtered out.
     ///
     /// # Errors
     ///
@@ -3831,16 +3888,12 @@ impl HyperliquidHttpClient {
             ) =>
             {
                 match trigger_price {
-                    Some(tp) => {
-                        let derived = derive_limit_from_trigger(
-                            tp.as_decimal().normalize(),
-                            is_buy,
-                            self.market_order_slippage_bps,
-                        );
-                        let sig_rounded = round_to_sig_figs(derived, 5);
-                        clamp_price_to_precision(sig_rounded, price_precision.unwrap_or(2), is_buy)
-                            .normalize()
-                    }
+                    Some(tp) => derive_trigger_limit_price(
+                        tp.as_decimal(),
+                        is_buy,
+                        price_precision.unwrap_or(2),
+                        self.market_order_slippage_bps,
+                    ),
                     None => Decimal::ZERO,
                 }
             }
@@ -3965,9 +4018,9 @@ impl HyperliquidHttpClient {
         })
     }
 
-    /// Submit an order using an OrderAny object.
+    /// Submit an order using an `OrderAny` object.
     ///
-    /// This is a convenience method that wraps submit_order.
+    /// This is a convenience method that wraps `submit_order`.
     ///
     /// # Errors
     ///
@@ -4406,6 +4459,17 @@ impl HyperliquidHttpClient {
     }
 }
 
+#[derive(Deserialize)]
+struct QueryOrderFillFee {
+    coin: Ustr,
+    side: HyperliquidSide,
+    cloid: Option<String>,
+    #[serde(deserialize_with = "deserialize_decimal_from_str")]
+    fee: Decimal,
+    #[serde(rename = "feeToken")]
+    fee_token: Ustr,
+}
+
 // A reconciliation snapshot with its completeness flag: `complete` is false when
 // at least one venue row could not be decoded, resolved to an instrument, or
 // converted into a report. Callers whose contract cannot carry the flag fail
@@ -4511,7 +4575,7 @@ fn resolve_perp_dex_name(
 /// Returns the asset index base for a perp dex.
 ///
 /// Standard perps (dex 0) start at 0. HIP-3 dexes start at
-/// 100_000 + dex_index * 10_000.
+/// `100_000` + `dex_index` * `10_000`.
 fn perp_dex_asset_index_base(dex_index: usize) -> u32 {
     if dex_index == 0 {
         0
@@ -5858,8 +5922,8 @@ mod tests {
                 .raw_symbol(raw_symbol)
                 .asset_class(AssetClass::Alternative)
                 .currency(usdh)
-                .activation_ns(Default::default())
-                .expiration_ns(Default::default())
+                .activation_ns(UnixNanos::default())
+                .expiration_ns(UnixNanos::default())
                 .price_precision(4)
                 .size_precision(2)
                 .price_increment(Price::from("0.0001"))

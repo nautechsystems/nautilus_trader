@@ -7722,7 +7722,7 @@ fn test_realized_pnl_outside_money_bounds_returns_none(
 }
 
 #[rstest]
-fn test_realized_pnl_cache_clears_when_recalculation_fails(
+fn test_realized_pnl_overflow_marks_position_calculations_pending(
     mut portfolio: Portfolio,
     instrument_audusd: InstrumentAny,
 ) {
@@ -7734,7 +7734,7 @@ fn test_realized_pnl_cache_clears_when_recalculation_fails(
         OrderSide::Buy,
         Quantity::from("1"),
         Price::from("1.00"),
-        PositionId::new("P-CACHED-REALIZED-XRATE"),
+        PositionId::new("P-REALIZED-MAX-1"),
     );
     let mut position = Position::new(&instrument_audusd, fill);
     position.realized_pnl = Some(Money::from("10.00 USD"));
@@ -7755,12 +7755,15 @@ fn test_realized_pnl_cache_clears_when_recalculation_fails(
         OrderSide::Sell,
         Quantity::from("1"),
         Price::from("1.00"),
-        PositionId::new("P-CACHED-REALIZED-MAX-2"),
+        PositionId::new("P-REALIZED-MAX-2"),
     );
     let mut second_position = Position::new(&instrument_audusd, second_fill);
     second_position.realized_pnl = Some(Money::new(MONEY_MAX, Currency::USD()));
+    let quote = get_quote_tick(&instrument_audusd, 1.0, 1.0, 1.0, 1.0);
+
     {
         let mut cache = portfolio.cache().borrow_mut();
+        cache.add_quote(quote).unwrap();
         cache.update_position(&position).unwrap();
         cache
             .add_position(&second_position, OmsType::Hedging)
@@ -7769,8 +7772,93 @@ fn test_realized_pnl_cache_clears_when_recalculation_fails(
     portfolio.update_position(&PositionEvent::PositionChanged(get_changed_position(
         &position,
     )));
+    portfolio.update_quote_tick(&quote);
 
+    assert!(portfolio.is_initialized());
     assert_eq!(portfolio.realized_pnl(&instrument_audusd.id()), None);
+}
+
+#[rstest]
+fn test_position_event_captures_realized_pnl_xrate_for_historical_currency(
+    mut simple_cache: Cache,
+    clock: VirtualClock,
+    instrument_audusd: InstrumentAny,
+) {
+    let usd = Currency::USD();
+    let eur = Currency::EUR();
+    let account_id = AccountId::new("SIM-001");
+    let config = PortfolioConfig::builder()
+        .use_mark_xrates(true)
+        .equity_curve(false)
+        .build()
+        .unwrap();
+    simple_cache
+        .add_instrument(instrument_audusd.clone())
+        .unwrap();
+    simple_cache.set_mark_xrate(usd, eur, 0.9);
+
+    let mut portfolio = Portfolio::new(
+        Rc::new(RefCell::new(clock)),
+        Rc::new(RefCell::new(simple_cache)),
+        Some(config),
+    );
+
+    let balance = Money::from("1000.00 EUR");
+    portfolio.update_account(&AccountState::new(
+        account_id,
+        AccountType::Cash,
+        vec![AccountBalance::new(balance, Money::zero(eur), balance)],
+        vec![],
+        true,
+        uuid4(),
+        0.into(),
+        0.into(),
+        Some(eur),
+    ));
+
+    let position_id = PositionId::new("P-HISTORICAL-USD");
+    let qty = Quantity::from("10");
+    let buy = make_fill_for_account(
+        &instrument_audusd,
+        account_id,
+        OrderSide::Buy,
+        qty,
+        Price::from("1.00000"),
+        position_id,
+    );
+    let sell = make_fill_for_account(
+        &instrument_audusd,
+        account_id,
+        OrderSide::Sell,
+        qty,
+        Price::from("2.00000"),
+        position_id,
+    );
+    let mut position = Position::new(&instrument_audusd, buy);
+    position.apply(&sell);
+
+    let InstrumentAny::CurrencyPair(mut redefined) = instrument_audusd else {
+        unreachable!();
+    };
+
+    redefined.quote_currency = eur;
+    let instrument = InstrumentAny::CurrencyPair(redefined);
+
+    {
+        let mut cache = portfolio.cache().borrow_mut();
+        cache.add_position(&position, OmsType::Hedging).unwrap();
+        cache.add_instrument(instrument).unwrap();
+    }
+
+    portfolio.update_position(&PositionEvent::PositionClosed(get_close_position(
+        &position,
+    )));
+    portfolio.cache().borrow_mut().clear_mark_xrates();
+
+    assert_eq!(
+        portfolio.realized_pnl(&position.instrument_id),
+        Some(Money::from("9.00 EUR"))
+    );
 }
 
 #[rstest]

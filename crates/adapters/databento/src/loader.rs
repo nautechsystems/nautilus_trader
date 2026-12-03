@@ -1106,7 +1106,7 @@ mod tests {
             flags: dbn::FlagSet::new(flags),
             channel_id: 1,
             action,
-            side: 'A' as c_char,
+            side: b'A' as c_char,
             ts_recv: ts_event,
             ts_in_delta: 0,
             sequence,
@@ -1321,13 +1321,13 @@ mod tests {
         let instrument_id = InstrumentId::from("ESM4.GLBX");
         let last = dbn::flags::LAST;
         let mut records = vec![mbo_record(
-            'C' as c_char,
+            b'C' as c_char,
             if inline_last { last } else { 0 },
             1,
         )];
 
         if !inline_last {
-            records.push(mbo_record('N' as c_char, last, 2));
+            records.push(mbo_record(b'N' as c_char, last, 2));
         }
         let path = write_mbo_records(&records);
 
@@ -1347,7 +1347,7 @@ mod tests {
     #[rstest]
     fn test_read_order_book_deltas_drains_before_terminal_error(loader: DatabentoDataLoader) {
         let instrument_id = InstrumentId::from("ESM4.GLBX");
-        let path = write_mbo_records(&[mbo_record('C' as c_char, 0, 1)]);
+        let path = write_mbo_records(&[mbo_record(b'C' as c_char, 0, 1)]);
         OpenOptions::new()
             .append(true)
             .open(&path)

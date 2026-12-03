@@ -38,7 +38,10 @@ from nautilus_trader.live.clients import ExecutionClientFactory
 from nautilus_trader.model import AccountId
 from nautilus_trader.model import AccountType
 from nautilus_trader.model import ClientId
+from nautilus_trader.model import Currency
+from nautilus_trader.model import CurrencyPair
 from nautilus_trader.model import ExecutionMassStatus
+from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import LiquiditySide
 from nautilus_trader.model import Money
 from nautilus_trader.model import OmsType
@@ -52,10 +55,12 @@ from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import QuoteTick
 from nautilus_trader.model import StrategyId
+from nautilus_trader.model import Symbol
 from nautilus_trader.model import TimeInForce
 from nautilus_trader.model import TraderId
 from nautilus_trader.model import Venue
 from nautilus_trader.model import VenueOrderId
+from nautilus_trader.testkit.functions import eventually
 from nautilus_trader.trading import Strategy
 from tests.unit.model.factories import make_fill_report
 from tests.unit.model.factories import make_order_status_report
@@ -161,6 +166,92 @@ def test_deterministic_template_runs_through_live_engines(launch) -> None:
     assert fill.liquidity_side == LiquiditySide.TAKER
     assert node.cache.order(strategy.order.client_order_id).status == OrderStatus.FILLED
     assert node.cache.quote(INSTRUMENT_ID).bid_price == Price.from_str("1.12345")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [1024, 1025])
+async def test_startup_instrument_burst_reaches_execution_client(count: int) -> None:
+    """
+    Deliver every instrument published by the data client during startup.
+    """
+    instruments = [
+        CurrencyPair(
+            instrument_id=InstrumentId(Symbol(f"EURUSD{index}"), VENUE),
+            raw_symbol=Symbol(f"EURUSD{index}"),
+            base_currency=Currency.from_str("EUR"),
+            quote_currency=Currency.from_str("USD"),
+            price_precision=5,
+            size_precision=0,
+            price_increment=Price.from_str("0.00001"),
+            size_increment=Quantity.from_str("1"),
+            ts_event=11,
+            ts_init=13,
+        )
+        for index in range(count)
+    ]
+    cached_at_connect = []
+    received = []
+    first_callback = asyncio.Event()
+
+    class DataClient(TemplateDataClient):
+        async def _connect(self):
+            for instrument in instruments:
+                self._handle_instrument(instrument)
+
+    class DataFactory(TemplateDataClientFactory):
+        @staticmethod
+        def create(**kwargs: object) -> DataClient:
+            return DataClient(**kwargs, venue=VENUE)
+
+    class ExecClient(TemplateExecutionClient):
+        async def _connect(self):
+            cached_at_connect.extend(self.cache.instrument(item.id) for item in instruments)
+            await first_callback.wait()
+            await super()._connect()
+
+        async def _on_instrument(self, instrument):
+            received.append(instrument.to_dict())
+            first_callback.set()
+
+    class ExecFactory(ExecutionClientFactory):
+        @staticmethod
+        def create(**kwargs: object) -> ExecClient:
+            return ExecClient(
+                **kwargs,
+                venue=VENUE,
+                account_id=AccountId("TEMPLATE-001"),
+                account_type=AccountType.CASH,
+                oms_type=OmsType.NETTING,
+            )
+
+    node = LiveNode.build(
+        "PYTHON-STARTUP-INSTRUMENTS",
+        LiveNodeConfig(
+            environment=Environment.SANDBOX,
+            trader_id=TraderId("TEMPLATE-001"),
+            timeout_connection_secs=5,
+            timeout_reconciliation_secs=5,
+            timeout_portfolio_secs=5,
+            delay_post_stop_secs=0,
+            data_clients={"TEMPLATE": DataClientConfig()},
+            exec_clients={"TEMPLATE": ExecutionClientConfig()},
+        ),
+        data_factories={"TEMPLATE": DataFactory},
+        exec_factories={"TEMPLATE": ExecFactory},
+    )
+    handle = node.handle()
+    async with asyncio.timeout(10):
+        task = asyncio.create_task(node.run_async())
+        try:
+            await eventually(lambda: handle.is_running or task.done(), timeout_secs=9)
+            running = handle.is_running
+        finally:
+            handle.stop()
+            await task
+
+    assert running is True
+    assert cached_at_connect == instruments
+    assert received == [instrument.to_dict() for instrument in instruments]
 
 
 def test_node_rejects_replacement_during_client_disposal(monkeypatch) -> None:

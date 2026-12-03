@@ -25,7 +25,7 @@
 //!
 //! The sponge is the "overwrite" variant the Lighter reference uses: each
 //! absorption block writes the input block into the leading [`RATE`] state
-//! positions (without XORing into prior state) and then permutes; the capacity
+//! positions (without XOR-ing into prior state) and then permutes; the capacity
 //! `WIDTH - RATE` positions are never touched by absorption. Squeezing reads
 //! [`RATE`] elements at a time and re-permutes on demand. No length padding is
 //! applied; callers are responsible for domain separation.

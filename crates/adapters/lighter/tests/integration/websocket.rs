@@ -472,7 +472,7 @@ async fn await_subscription_count_at_most(client: &LighterWebSocketClient, targe
     .await;
 }
 
-/// Returns a clone of the order_book fixture rewritten to target a specific
+/// Returns a clone of the `order_book` fixture rewritten to target a specific
 /// `market_index`.
 fn book_snapshot_frame_for_market(market_index: i64) -> Value {
     let mut frame = load_json("ws_order_book_subscribed.json");

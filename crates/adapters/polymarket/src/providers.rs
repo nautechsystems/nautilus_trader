@@ -45,7 +45,7 @@ use crate::{
 /// Provides Polymarket instruments via the Gamma API.
 ///
 /// Wraps [`PolymarketGammaHttpClient`] with an [`InstrumentStore`] and a
-/// token_id index for resolving WebSocket asset IDs to instruments.
+/// `token_id` index for resolving WebSocket asset IDs to instruments.
 ///
 /// Optional [`InstrumentFilter`]s control which instruments are loaded
 /// during `load_all()`. Without filters, all active markets are fetched.
@@ -245,14 +245,7 @@ impl PolymarketInstrumentProvider {
 
         // Registered `InstrumentFilter`s take precedence over the Gamma filter map,
         // so say when the map is being dropped rather than ignoring it silently.
-        if self.config.log_warnings
-            && !self.filters.is_empty()
-            && self.config.has_nonempty_filters()
-        {
-            log::warn!(
-                "Registered instrument filters take precedence: instrument_config.filters is ignored for this bootstrap"
-            );
-        }
+        self.log_filter_precedence();
 
         if should_load_all {
             self.load_scoped_all().await?;
@@ -278,6 +271,24 @@ impl PolymarketInstrumentProvider {
 
         self.store.set_initialized();
         Ok(())
+    }
+
+    pub(crate) async fn fetch_bootstrap_candidates(
+        &self,
+    ) -> anyhow::Result<(Vec<InstrumentAny>, Vec<InstrumentAny>)> {
+        self.log_filter_precedence();
+        fetch_configured_scope(&self.http_client, &self.config, &self.filters, true).await
+    }
+
+    fn log_filter_precedence(&self) {
+        if self.config.log_warnings
+            && !self.filters.is_empty()
+            && self.config.has_nonempty_filters()
+        {
+            log::warn!(
+                "Registered instrument filters take precedence: instrument_config.filters is ignored for this bootstrap"
+            );
+        }
     }
 
     async fn load_scoped_all(&mut self) -> anyhow::Result<()> {
@@ -360,10 +371,33 @@ impl PolymarketInstrumentProvider {
         self.token_index.clear();
         self.add_instruments(instruments);
     }
+
+    pub(crate) fn replace_bootstrap_instruments(&mut self, instruments: Vec<InstrumentAny>) {
+        self.replace_instruments(instruments);
+
+        if self.config.has_load_ids() || self.filters.is_empty() || self.store.count() != 0 {
+            self.store.set_initialized();
+        }
+    }
 }
 
 /// Fetches instruments from the Gamma API, respecting any configured filters.
 pub async fn fetch_instruments(
+    http_client: &PolymarketGammaHttpClient,
+    filters: &[Arc<dyn InstrumentFilter>],
+) -> anyhow::Result<Vec<InstrumentAny>> {
+    let mut instruments = fetch_instrument_sources(http_client, filters).await?;
+    retain_first_instruments(&mut instruments);
+    instruments.retain(|inst| filters.iter().all(|f| f.accept(inst)));
+    Ok(instruments)
+}
+
+pub(crate) fn retain_first_instruments(instruments: &mut Vec<InstrumentAny>) {
+    let mut seen = AHashSet::new();
+    instruments.retain(|inst| seen.insert(inst.id()));
+}
+
+pub(crate) async fn fetch_instrument_sources(
     http_client: &PolymarketGammaHttpClient,
     filters: &[Arc<dyn InstrumentFilter>],
 ) -> anyhow::Result<Vec<InstrumentAny>> {
@@ -417,10 +451,6 @@ pub async fn fetch_instruments(
         }
     }
 
-    let mut seen = AHashSet::new();
-    instruments.retain(|inst| seen.insert(inst.id()));
-    instruments.retain(|inst| filters.iter().all(|f| f.accept(inst)));
-
     Ok(instruments)
 }
 
@@ -431,8 +461,34 @@ pub async fn fetch_configured_instruments(
     config: &PolymarketInstrumentProviderConfig,
     filters: &[Arc<dyn InstrumentFilter>],
 ) -> anyhow::Result<Vec<InstrumentAny>> {
+    let (mut candidates, explicit) =
+        fetch_configured_candidates(http_client, config, filters).await?;
+    retain_first_instruments(&mut candidates);
+    candidates.retain(|inst| filters.iter().all(|f| f.accept(inst)));
+    candidates.extend(explicit);
+    let mut seen = AHashSet::new();
+    candidates.retain(|inst| seen.insert(inst.id()));
+    Ok(candidates)
+}
+
+// Explicit scopes bypass acceptance predicates, including when they overlap a filter source.
+pub(crate) async fn fetch_configured_candidates(
+    http_client: &PolymarketGammaHttpClient,
+    config: &PolymarketInstrumentProviderConfig,
+    filters: &[Arc<dyn InstrumentFilter>],
+) -> anyhow::Result<(Vec<InstrumentAny>, Vec<InstrumentAny>)> {
+    fetch_configured_scope(http_client, config, filters, false).await
+}
+
+async fn fetch_configured_scope(
+    http_client: &PolymarketGammaHttpClient,
+    config: &PolymarketInstrumentProviderConfig,
+    filters: &[Arc<dyn InstrumentFilter>],
+    bootstrap: bool,
+) -> anyhow::Result<(Vec<InstrumentAny>, Vec<InstrumentAny>)> {
     config.validate()?;
 
+    let mut candidates = Vec::new();
     let mut instruments = Vec::new();
 
     if has_bootstrap_scope(config, filters) {
@@ -455,7 +511,7 @@ pub async fn fetch_configured_instruments(
         // This mirrors `load_scoped_all`, which the interval refresh and
         // `request_instruments` paths must stay consistent with.
         if !filters.is_empty() {
-            instruments.extend(fetch_instruments(http_client, filters).await?);
+            candidates = fetch_instrument_sources(http_client, filters).await?;
         } else if let Some(map) = config.filters.as_ref().filter(|map| !map.is_empty()) {
             let params = build_gamma_params_from_hashmap(map)?;
             instruments.extend(http_client.request_instruments_by_params(params).await?);
@@ -489,38 +545,75 @@ pub async fn fetch_configured_instruments(
     }
 
     if config.has_load_ids() {
-        // Queried by condition ID alone. Merging `config.filters` in here would
-        // intersect an explicit scope with a filter scope, so an ID outside those
-        // filters would never load despite being named directly. Mirrors the
-        // `load_ids` call in `initialize`.
-        let condition_ids = config
-            .load_ids
-            .clone()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|id| validated_condition_id(&id))
-            .collect::<anyhow::Result<AHashSet<_>>>()?
-            .into_iter()
-            .collect::<Vec<_>>();
+        let load_ids = config.load_ids.as_deref().unwrap_or_default();
+        load_configured_ids(
+            http_client,
+            load_ids,
+            &candidates,
+            &mut instruments,
+            bootstrap,
+        )
+        .await?;
+    }
 
-        for chunk in condition_ids.chunks(GAMMA_CONDITION_IDS_BATCH_SIZE) {
-            let params = GetGammaMarketsParams {
-                condition_ids: Some(chunk.to_vec()),
-                ..Default::default()
-            };
-            instruments.extend(http_client.request_instruments_by_params(params).await?);
+    Ok((candidates, instruments))
+}
+
+async fn load_configured_ids(
+    http_client: &PolymarketGammaHttpClient,
+    load_ids: &[InstrumentId],
+    candidates: &[InstrumentAny],
+    explicit: &mut Vec<InstrumentAny>,
+    reuse_loaded_ids: bool,
+) -> anyhow::Result<()> {
+    let mut conditions = if reuse_loaded_ids {
+        missing_configured_conditions(load_ids, candidates, explicit)?
+    } else {
+        load_ids
+            .iter()
+            .map(validated_condition_id)
+            .collect::<anyhow::Result<Vec<_>>>()?
+    };
+
+    conditions.sort_unstable();
+    conditions.dedup();
+
+    // Extra predicates would omit instruments explicitly named outside the discovery scope
+    for chunk in conditions.chunks(GAMMA_CONDITION_IDS_BATCH_SIZE) {
+        let params = GetGammaMarketsParams {
+            condition_ids: Some(chunk.to_vec()),
+            ..Default::default()
+        };
+
+        explicit.extend(http_client.request_instruments_by_params(params).await?);
+    }
+
+    Ok(())
+}
+
+fn missing_configured_conditions(
+    load_ids: &[InstrumentId],
+    candidates: &[InstrumentAny],
+    explicit: &mut Vec<InstrumentAny>,
+) -> anyhow::Result<Vec<String>> {
+    let mut found: AHashSet<_> = explicit.iter().map(Instrument::id).collect();
+    let candidates: AHashMap<_, _> = candidates.iter().map(|inst| (inst.id(), inst)).collect();
+    let mut missing = Vec::new();
+
+    for id in load_ids {
+        let condition = validated_condition_id(id)?;
+        if !found.insert(*id) {
+            continue;
+        }
+
+        if let Some(instrument) = candidates.get(id) {
+            explicit.push((*instrument).clone());
+        } else {
+            missing.push(condition);
         }
     }
 
-    // Deduplicated but NOT filtered by `accept` here. `fetch_instruments` already
-    // applies acceptance to the results of filter-driven queries, which is the only
-    // place it belongs: applying it again across the whole collection would let a
-    // registered filter reject series, slug, and ID instruments that the provider's
-    // `load_scoped_all` adds unconditionally, so a refresh would silently drop
-    // instruments the bootstrap had loaded.
-    let mut seen = AHashSet::new();
-    instruments.retain(|inst| seen.insert(inst.id()));
-    Ok(instruments)
+    Ok(missing)
 }
 
 // Registered filters live on the provider, not the config, so the config predicate alone cannot
@@ -547,8 +640,8 @@ fn series_events_params(series_ids: Vec<u64>) -> GetGammaEventsParams {
 /// Extracts the condition ID from an instrument symbol.
 ///
 /// Polymarket instrument symbols follow the pattern `{condition_id}-{token_id}`.
-/// The condition_id is a hex string (e.g. `0xabc123...`) and the token_id is a
-/// large decimal number. This extracts the condition_id by splitting at the last `-`.
+/// The `condition_id` is a hex string (e.g. `0xabc123...`) and the `token_id` is a
+/// large decimal number. This extracts the `condition_id` by splitting at the last `-`.
 pub fn extract_condition_id(instrument_id: &InstrumentId) -> anyhow::Result<String> {
     let symbol = instrument_id.symbol.as_str();
     symbol
@@ -578,7 +671,7 @@ pub(crate) fn validated_condition_id(instrument_id: &InstrumentId) -> anyhow::Re
 /// Extracts the token ID from an instrument symbol.
 ///
 /// Polymarket instrument symbols follow the pattern `{condition_id}-{token_id}`. This extracts the
-/// token_id by splitting at the last `-`.
+/// `token_id` by splitting at the last `-`.
 pub(crate) fn extract_token_id(instrument_id: &InstrumentId) -> anyhow::Result<String> {
     let symbol = instrument_id.symbol.as_str();
     symbol

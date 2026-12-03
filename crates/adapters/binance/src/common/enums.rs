@@ -286,8 +286,8 @@ pub enum BinanceOrderStatus {
 /// Algo order status lifecycle values (Binance Futures Algo Service).
 ///
 /// These statuses are specific to conditional orders submitted via the
-/// `/fapi/v1/algoOrder` endpoint (STOP_MARKET, STOP_LIMIT, TAKE_PROFIT,
-/// TAKE_PROFIT_MARKET, TRAILING_STOP_MARKET).
+/// `/fapi/v1/algoOrder` endpoint (`STOP_MARKET`, `STOP_LIMIT`, `TAKE_PROFIT`,
+/// `TAKE_PROFIT_MARKET`, `TRAILING_STOP_MARKET`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BinanceAlgoStatus {

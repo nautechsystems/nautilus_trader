@@ -4280,8 +4280,8 @@ mod tests {
         enums::ComponentState,
         live::runner::replace_system_command_sender,
         logging::{
-            arm_shutdown_on_error, disarm_shutdown_on_error, init_logging,
-            take_shutdown_on_error_trigger,
+            arm_shutdown_on_error, disarm_shutdown_on_error, init_logging, logger::LoggerConfig,
+            take_shutdown_on_error_trigger, writer::FileWriterConfig,
         },
         messages::{
             SystemCommand,
@@ -5764,8 +5764,8 @@ class IndicatorEventStrategy:
         let _guard = init_logging(
             TraderId::from("TRADER-001"),
             UUID4::new(),
-            Default::default(),
-            Default::default(),
+            LoggerConfig::default(),
+            FileWriterConfig::default(),
         )
         .unwrap();
         let (py_strategy, mut rust_strategy) = create_registered_tracking_strategy(py);
@@ -5810,8 +5810,8 @@ class IndicatorEventStrategy:
         let _guard = init_logging(
             TraderId::from("TRADER-001"),
             UUID4::new(),
-            Default::default(),
-            Default::default(),
+            LoggerConfig::default(),
+            FileWriterConfig::default(),
         )
         .unwrap();
         Python::attach(|py| {
@@ -7454,8 +7454,8 @@ class IndicatorEventStrategy:
         let _guard = init_logging(
             TraderId::from("TRADER-001"),
             UUID4::new(),
-            Default::default(),
-            Default::default(),
+            LoggerConfig::default(),
+            FileWriterConfig::default(),
         )
         .unwrap();
         Python::attach(|py| {
@@ -7505,8 +7505,8 @@ class IndicatorEventStrategy:
         let _guard = init_logging(
             TraderId::from("TRADER-001"),
             UUID4::new(),
-            Default::default(),
-            Default::default(),
+            LoggerConfig::default(),
+            FileWriterConfig::default(),
         )
         .unwrap();
         Python::attach(|py| {
@@ -7553,8 +7553,8 @@ class IndicatorEventStrategy:
         let _guard = init_logging(
             TraderId::from("TRADER-001"),
             UUID4::new(),
-            Default::default(),
-            Default::default(),
+            LoggerConfig::default(),
+            FileWriterConfig::default(),
         )
         .unwrap();
         Python::attach(|py| {

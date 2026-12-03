@@ -59,7 +59,8 @@ pub const LIGHTER_MAINNET_CHAIN_ID: u32 = 304;
 pub const LIGHTER_TESTNET_CHAIN_ID: u32 = 300;
 
 /// L2 chain id for Robinhood Mainnet.
-pub const LIGHTER_ROBINHOOD_CHAIN_ID: u32 = 466_324;
+#[allow(clippy::unreadable_literal, reason = "chain IDs")]
+pub const LIGHTER_ROBINHOOD_CHAIN_ID: u32 = 466324;
 
 /// Nautilus integrator account index on Lighter.
 pub const LIGHTER_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX: u64 = 723_813;

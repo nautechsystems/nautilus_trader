@@ -1686,8 +1686,8 @@ impl BinanceRawFuturesHttpClient {
 
     /// Submits a new algo order (conditional order).
     ///
-    /// Algo orders include STOP_MARKET, STOP (stop-limit), TAKE_PROFIT, TAKE_PROFIT_MARKET,
-    /// and TRAILING_STOP_MARKET order types.
+    /// Algo orders include `STOP_MARKET`, STOP (stop-limit), `TAKE_PROFIT`, `TAKE_PROFIT_MARKET`,
+    /// and `TRAILING_STOP_MARKET` order types.
     ///
     /// # Errors
     ///
@@ -2020,7 +2020,7 @@ impl BinanceFuturesHttpClient {
         self
     }
 
-    /// Returns the product type (UsdM or CoinM).
+    /// Returns the product type (`UsdM` or `CoinM`).
     #[must_use]
     pub const fn product_type(&self) -> BinanceProductType {
         self.product_type
@@ -2925,8 +2925,8 @@ impl BinanceFuturesHttpClient {
     /// Submits an algo order (conditional order) to the Binance Algo Service.
     ///
     /// As of 2025-12-09, Binance migrated conditional order types to the Algo Service API.
-    /// This method handles StopMarket, StopLimit, MarketIfTouched, LimitIfTouched,
-    /// and TrailingStopMarket orders.
+    /// This method handles `StopMarket`, `StopLimit`, `MarketIfTouched`, `LimitIfTouched`,
+    /// and `TrailingStopMarket` orders.
     ///
     /// # Errors
     ///
@@ -3073,7 +3073,7 @@ impl BinanceFuturesHttpClient {
     /// # Errors
     ///
     /// Returns an error if:
-    /// - Neither venue_order_id nor client_order_id is provided.
+    /// - Neither `venue_order_id` nor `client_order_id` is provided.
     /// - The instrument is not cached.
     /// - The request fails.
     #[expect(clippy::too_many_arguments)]
@@ -3147,7 +3147,7 @@ impl BinanceFuturesHttpClient {
     /// # Errors
     ///
     /// Returns an error if:
-    /// - Neither venue_order_id nor client_order_id is provided.
+    /// - Neither `venue_order_id` nor `client_order_id` is provided.
     /// - The request fails.
     pub async fn cancel_order(
         &self,
@@ -3302,7 +3302,7 @@ impl BinanceFuturesHttpClient {
         self.inner.query_open_algo_orders(&params).await
     }
 
-    /// Queries a single algo order by client_order_id.
+    /// Queries a single algo order by `client_order_id`.
     ///
     /// # Errors
     ///

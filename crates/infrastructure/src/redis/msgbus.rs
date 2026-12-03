@@ -32,7 +32,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fmt::Debug,
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -75,6 +75,7 @@ const TRIM_BUFFER_SECS: u64 = 60;
 const PUBLISH_BATCH_SIZE: usize = 1_000;
 
 type RedisStreamBulk = Vec<HashMap<String, Vec<HashMap<String, redis::Value>>>>;
+type PublishProgress = OnceLock<Mutex<tokio::time::Instant>>;
 
 /// Configuration for a Redis-backed message bus backing.
 ///
@@ -252,6 +253,7 @@ pub struct RedisMessageBusBacking {
     pub instance_id: UUID4,
     pub_tx: tokio::sync::mpsc::UnboundedSender<BusMessage>,
     pub_handle: Option<tokio::task::JoinHandle<()>>,
+    pub_progress: Arc<PublishProgress>,
     stream_rx: Option<tokio::sync::mpsc::Receiver<BusMessage>>,
     stream_handle: Option<tokio::task::JoinHandle<()>>,
     stream_signal: Arc<AtomicBool>,
@@ -291,10 +293,20 @@ impl RedisMessageBusBacking {
         let publish = backing.clone();
 
         let (pub_tx, pub_rx) = tokio::sync::mpsc::unbounded_channel::<BusMessage>();
+        let pub_progress = Arc::new(OnceLock::new());
+        let progress = Arc::clone(&pub_progress);
 
         // Create publish task (start the runtime here for now)
         let pub_handle = Some(get_runtime().spawn(async move {
-            if let Err(e) = publish_messages(pub_rx, trader_id, instance_id, config, publish).await
+            if let Err(e) = publish_messages_with_progress(
+                pub_rx,
+                trader_id,
+                instance_id,
+                config,
+                publish,
+                Some(progress),
+            )
+            .await
             {
                 log_task_error(MSGBUS_PUBLISH, &e);
             }
@@ -342,6 +354,7 @@ impl RedisMessageBusBacking {
             instance_id,
             pub_tx,
             pub_handle,
+            pub_progress,
             stream_rx,
             stream_handle,
             stream_signal,
@@ -370,27 +383,10 @@ impl MessageBusBacking for RedisMessageBusBacking {
 
     /// Closes the message bus backing.
     fn close(&mut self) {
-        log::debug!("Closing");
-
-        self.stream_signal.store(true, Ordering::Relaxed);
-        self.heartbeat_signal.store(true, Ordering::Relaxed);
-
-        if !self.pub_tx.is_closed() {
-            let msg = BusMessage::new_close();
-
-            if let Err(e) = self.pub_tx.send(msg) {
-                log::warn!("Failed to send close message: {e:?}");
-            }
-        }
-
         // Keep close sync for now to avoid async trait method
         tokio::task::block_in_place(|| {
-            get_runtime().block_on(async {
-                self.close_async().await;
-            });
+            get_runtime().block_on(self.close_async());
         });
-
-        log::debug!("Closed");
     }
 }
 
@@ -419,10 +415,34 @@ impl RedisMessageBusBacking {
         }
     }
 
+    /// Requests worker shutdown and gives the publisher time to flush queued messages.
+    ///
+    /// Successful Redis writes renew the publisher's shutdown deadline. On timeout, requests
+    /// cancellation and retains the worker handle so a later close can observe termination.
     pub async fn close_async(&mut self) {
-        await_handle(self.pub_handle.take(), MSGBUS_PUBLISH).await;
-        await_handle(self.stream_handle.take(), MSGBUS_STREAM).await;
-        await_handle(self.heartbeat_handle.take(), MSGBUS_HEARTBEAT).await;
+        log::debug!("Closing");
+
+        self.stream_signal.store(true, Ordering::Relaxed);
+        self.heartbeat_signal.store(true, Ordering::Relaxed);
+
+        let first_close = self.pub_progress.get().is_none();
+        let progress = self
+            .pub_progress
+            .get_or_init(|| Mutex::new(tokio::time::Instant::now()));
+
+        if first_close
+            && self.pub_handle.is_some()
+            && !self.pub_tx.is_closed()
+            && let Err(e) = self.pub_tx.send(BusMessage::new_close())
+        {
+            log::warn!("Failed to send close message: {e:?}");
+        }
+
+        await_handle(&mut self.pub_handle, MSGBUS_PUBLISH, Some(progress)).await;
+        await_handle(&mut self.stream_handle, MSGBUS_STREAM, None).await;
+        await_handle(&mut self.heartbeat_handle, MSGBUS_HEARTBEAT, None).await;
+
+        log::debug!("Closed");
     }
 }
 
@@ -441,11 +461,22 @@ impl RedisMessageBusBacking {
 /// - A Redis write fails with a non-retryable error.
 /// - The buffered messages cannot be written when the task closes.
 pub async fn publish_messages(
+    rx: tokio::sync::mpsc::UnboundedReceiver<BusMessage>,
+    trader_id: TraderId,
+    instance_id: UUID4,
+    config: MessageBusConfig,
+    backing: RedisMessageBusConfig,
+) -> anyhow::Result<()> {
+    publish_messages_with_progress(rx, trader_id, instance_id, config, backing, None).await
+}
+
+async fn publish_messages_with_progress(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<BusMessage>,
     trader_id: TraderId,
     instance_id: UUID4,
     config: MessageBusConfig,
     backing: RedisMessageBusConfig,
+    progress: Option<Arc<PublishProgress>>,
 ) -> anyhow::Result<()> {
     log_task_started(MSGBUS_PUBLISH);
 
@@ -478,6 +509,7 @@ pub async fn publish_messages(
         last_trim_index: HashMap::new(),
         buffer: VecDeque::new(),
         write_error_count: 0,
+        progress,
     };
 
     // Buffering
@@ -565,6 +597,7 @@ struct StreamWriter {
     last_trim_index: HashMap<String, usize>,
     buffer: VecDeque<BusMessage>,
     write_error_count: usize,
+    progress: Option<Arc<PublishProgress>>,
 }
 
 impl StreamWriter {
@@ -613,6 +646,11 @@ impl StreamWriter {
                     self.buffer.drain(..count);
                     self.con = Some(con);
                     self.write_error_count = 0;
+
+                    if let Some(last_write) = self.progress.as_deref().and_then(OnceLock::get) {
+                        *last_write.lock().unwrap_or_else(PoisonError::into_inner) =
+                            tokio::time::Instant::now();
+                    }
                 }
                 Err(e) if is_retryable_write_error(&e) => {
                     log::error!("Error publishing to stream: {e:?}");
@@ -1548,6 +1586,73 @@ mod tests {
     }
 
     #[rstest]
+    #[case::uninterrupted(false)]
+    #[case::resumed(true)]
+    #[tokio::test(start_paused = true)]
+    async fn test_close_async_cancels_stalled_worker(#[case] interrupt: bool) {
+        let (stream_tx, stream_rx) = tokio::sync::mpsc::channel(1);
+        let mut db = backing_with_stream_receiver(stream_rx);
+
+        db.stream_handle = Some(tokio::spawn(async move {
+            std::future::pending::<()>().await;
+            drop(stream_tx);
+        }));
+
+        let mut receiver = db.get_stream_receiver().unwrap();
+        if interrupt {
+            let close = db.close_async();
+            tokio::pin!(close);
+            assert!(futures::poll!(close.as_mut()).is_pending());
+        }
+
+        {
+            let close = db.close_async();
+            tokio::pin!(close);
+            assert!(futures::poll!(close.as_mut()).is_pending());
+            tokio::time::advance(Duration::from_millis(1_999)).await;
+            assert!(futures::poll!(close.as_mut()).is_pending());
+
+            tokio::time::timeout(Duration::from_millis(10), close)
+                .await
+                .expect("close should return within the worker shutdown bound");
+        }
+
+        assert!(db.stream_handle.is_some());
+        let received = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
+            .await
+            .expect("the stalled worker should release its sender");
+
+        db.close_async().await;
+
+        assert!(received.is_none());
+        assert!(db.stream_handle.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_close_async_drains_while_redis_writes_make_progress() {
+        let fake = FakeRedis::start("ERR syntax error", Duration::from_secs(1)).await;
+        fake.accept_writes.store(true, Ordering::SeqCst);
+        let mut db = RedisMessageBusBacking::new(
+            TraderId::from("tester-001"),
+            UUID4::new(),
+            MessageBusConfig::default(),
+            fake.config(),
+        )
+        .unwrap();
+
+        for _ in 0..3 {
+            db.publish(fake_bus_message());
+        }
+
+        tokio::time::timeout(Duration::from_secs(10), db.close_async())
+            .await
+            .expect("close should return after draining the publisher");
+
+        assert_eq!(fake.committed.load(Ordering::SeqCst), 3);
+        assert!(db.is_closed());
+    }
+
+    #[rstest]
     #[case::loading("LOADING Redis is loading the dataset in memory")]
     #[case::master_down(
         "MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'."
@@ -1556,7 +1661,7 @@ mod tests {
     async fn test_publish_messages_retries_transaction_aborted_by_retryable_error(
         #[case] queued_error: &'static str,
     ) {
-        let fake = FakeRedis::start(queued_error).await;
+        let fake = FakeRedis::start(queued_error, Duration::ZERO).await;
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<BusMessage>();
         let backing = fake.config();
 
@@ -1601,7 +1706,7 @@ mod tests {
     #[rstest]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_publish_messages_returns_transaction_aborted_by_unrecoverable_error() {
-        let fake = FakeRedis::start("ERR syntax error").await;
+        let fake = FakeRedis::start("ERR syntax error", Duration::ZERO).await;
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<BusMessage>();
         let backing = fake.config();
 
@@ -1662,6 +1767,7 @@ mod tests {
             instance_id: UUID4::new(),
             pub_tx,
             pub_handle: None,
+            pub_progress: Arc::new(OnceLock::new()),
             stream_rx: Some(stream_rx),
             stream_handle: None,
             stream_signal: Arc::new(AtomicBool::new(false)),
@@ -1689,7 +1795,7 @@ mod tests {
     }
 
     impl FakeRedis {
-        async fn start(queued_error: &'static str) -> Self {
+        async fn start(queued_error: &'static str, exec_delay: Duration) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let accept_writes = Arc::new(AtomicBool::new(false));
@@ -1737,6 +1843,10 @@ mod tests {
                                         .to_string()
                                 }
                                 b"EXEC" => {
+                                    if !exec_delay.is_zero() {
+                                        tokio::time::sleep(exec_delay).await;
+                                    }
+
                                     committed.fetch_add(1, Ordering::SeqCst);
                                     format!("*{queued}\r\n{}", "$3\r\n0-1\r\n".repeat(queued))
                                 }
@@ -2745,14 +2855,26 @@ mod serial_tests {
     }
 
     #[rstest]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_close() {
+    #[case::synchronous(false)]
+    #[case::asynchronous(true)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_close_drains_and_stops_workers(
+        #[future] redis_connection: ConnectionManager,
+        #[case] asynchronous: bool,
+    ) {
+        let mut con = redis_connection.await;
         let trader_id = TraderId::from("tester-001");
         let instance_id = UUID4::new();
         let config = MessageBusConfig {
             use_instance_id: true,
+            buffer_interval_ms: Some(60_000),
+            stream_per_topic: false,
+            external_streams: Some(vec![format!("external-{instance_id}")]),
+            heartbeat_interval_secs: Some(1),
             ..Default::default()
         };
+
+        let stream_key = get_stream_key(trader_id, instance_id, &config);
 
         let mut db = RedisMessageBusBacking::new(
             trader_id,
@@ -2761,9 +2883,39 @@ mod serial_tests {
             RedisMessageBusConfig::default(),
         )
         .unwrap();
+        let mut stream_rx = db.get_stream_receiver().unwrap();
+        let heartbeat = db.heartbeat_handle.as_ref().unwrap().abort_handle();
+        db.publish(test_bus_message("first"));
+        db.publish(test_bus_message("second"));
+        if asynchronous {
+            db.close_async().await;
+        } else {
+            MessageBusBacking::close(&mut db);
+        }
 
-        // Close the message bus backing (test should not hang)
-        MessageBusBacking::close(&mut db);
+        let publisher_closed = db.is_closed();
+        let ingress = stream_rx.try_recv();
+        let heartbeat_stopped = heartbeat.is_finished();
+
+        if asynchronous {
+            db.close_async().await;
+        } else {
+            MessageBusBacking::close(&mut db);
+        }
+
+        let mut topics = read_stream_topics(&mut con, &stream_key).await;
+        let _: usize = con.del(&stream_key).await.unwrap();
+        topics.retain(|topic| topic != HEARTBEAT_TOPIC);
+
+        assert_eq!(topics, ["first", "second"]);
+        assert!(db.stream_signal.load(Ordering::Relaxed));
+        assert!(db.heartbeat_signal.load(Ordering::Relaxed));
+        assert!(publisher_closed);
+        assert!(matches!(
+            ingress,
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
+        assert!(heartbeat_stopped);
     }
 
     #[rstest]

@@ -1054,7 +1054,9 @@ mod redis_tests {
 #[cfg(feature = "postgres")]
 mod postgres_tests {
     use nautilus_infrastructure::sql::{
-        cache::PostgresCacheDatabase, pg::get_postgres_connect_options, queries::DatabaseQueries,
+        cache::{PostgresCacheConfig, PostgresCacheDatabase},
+        pg::get_postgres_connect_options,
+        queries::DatabaseQueries,
     };
     use nautilus_model::{
         enums::TriggerType,
@@ -1076,10 +1078,12 @@ mod postgres_tests {
             .unwrap_or_else(|| format!("defi_currency_{}", UUID4::new()).replace('-', "_"));
         let pool = pool(&schema, child.is_none()).await;
         if child.is_some() {
-            let error =
-                PostgresCacheDatabase::connect(Default::default(), TraderId::from("DEFI-001"))
-                    .await
-                    .unwrap_err();
+            let error = PostgresCacheDatabase::connect(
+                PostgresCacheConfig::default(),
+                TraderId::from("DEFI-001"),
+            )
+            .await
+            .unwrap_err();
 
             let missing = if missing_table {
                 "defi_currency.currency_id"
@@ -1137,10 +1141,12 @@ mod postgres_tests {
             .unwrap_or_else(|| format!("defi_currency_{}", UUID4::new()).replace('-', "_"));
         let pool = pool(&schema, child.is_none()).await;
         if child.is_some() {
-            let adapter =
-                PostgresCacheDatabase::connect(Default::default(), TraderId::from("DEFI-001"))
-                    .await
-                    .unwrap();
+            let adapter = PostgresCacheDatabase::connect(
+                PostgresCacheConfig::default(),
+                TraderId::from("DEFI-001"),
+            )
+            .await
+            .unwrap();
             let mut cache = Cache::new(None, Some(Box::new(adapter)));
             let error = cache.add_instrument(legacy_instrument()).unwrap_err();
             assert_eq!(cache.instrument(&InstrumentId::from("ABCABC.DEFI")), None);
@@ -1597,16 +1603,18 @@ mod postgres_tests {
             if mode == "scoped_archive" {
                 let position = closed_position(&legacy_instrument());
                 assert_ne!(position.trader_id, trader_id);
-                let archive =
-                    PostgresCacheDatabase::connect(Default::default(), position.trader_id)
-                        .await
-                        .unwrap();
+                let archive = PostgresCacheDatabase::connect(
+                    PostgresCacheConfig::default(),
+                    position.trader_id,
+                )
+                .await
+                .unwrap();
                 let mut cache = Cache::new(None, Some(Box::new(archive)));
                 cache.snapshot_position_encoded(&position).unwrap();
                 cache.dispose();
             }
 
-            let adapter = PostgresCacheDatabase::connect(Default::default(), trader_id)
+            let adapter = PostgresCacheDatabase::connect(PostgresCacheConfig::default(), trader_id)
                 .await
                 .unwrap();
             let mut cache = Cache::new(None, Some(Box::new(adapter)));

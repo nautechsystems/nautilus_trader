@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::{fs, process::Command};
+use std::{fs, path::Path, process::Command};
 
 use rstest::rstest;
 
@@ -23,7 +23,8 @@ fn test_enum_strum_serde_compiles_with_renamed_serde() {
     let source_dir = temp_dir.path().join("src");
     fs::create_dir(&source_dir).unwrap();
 
-    let model_path = env!("CARGO_MANIFEST_DIR").replace('\\', "/");
+    let model_dir = env!("CARGO_MANIFEST_DIR");
+    let model_path = model_dir.replace('\\', "/");
     let manifest = format!(
         r#"[package]
 name = "serde-renamed-consumer"
@@ -44,7 +45,28 @@ renamed-serde = {{ package = "serde", version = "1" }}
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO"))
+    let cargo = env!("CARGO");
+    let workspace = Command::new(cargo)
+        .args(["locate-project", "--workspace", "--message-format", "plain"])
+        .current_dir(model_dir)
+        .output()
+        .unwrap();
+    assert!(
+        workspace.status.success(),
+        "failed to locate Cargo workspace: {}",
+        String::from_utf8_lossy(&workspace.stderr),
+    );
+    let workspace_manifest = String::from_utf8(workspace.stdout).unwrap();
+    let workspace_lock = Path::new(workspace_manifest.trim_end()).with_file_name("Cargo.lock");
+
+    // A fresh offline resolution can pick incompatible versions from the local cache
+    fs::write(
+        temp_dir.path().join("Cargo.lock"),
+        fs::read(workspace_lock).unwrap(),
+    )
+    .unwrap();
+
+    let output = Command::new(cargo)
         .args([
             "check",
             "--offline",

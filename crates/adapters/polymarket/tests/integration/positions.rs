@@ -44,7 +44,7 @@ use nautilus_polymarket::{
     },
     positions::{PolymarketPositionClient, PolymarketPositionOutcome},
     signing::eip712::{
-        CTF_COLLATERAL_ADAPTER, DEPOSIT_WALLET_FACTORY, EXCHANGE_V3,
+        CTF_COLLATERAL_ADAPTER, DEPOSIT_WALLET_FACTORY, DepositWalletCall, EXCHANGE_V3,
         NEG_RISK_CTF_COLLATERAL_ADAPTER, POLYMARKET_COLLATERAL_TOKEN, POSITION_MANAGER, ROUTER,
     },
 };
@@ -776,6 +776,43 @@ async fn test_wait_rejects_mismatched_transaction_id(#[case] transaction_id: Opt
 
 #[rstest]
 #[tokio::test]
+async fn test_relayer_preserves_signature_on_wire() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let client = PolymarketRelayerHttpClient::new(
+        RelayerApiKey::new("relayer-key".into(), TEST_SIGNER).unwrap(),
+        Some(format!("http://{addr}")),
+        2,
+    )
+    .unwrap();
+
+    let call = DepositWalletCall {
+        target: CTF_COLLATERAL_ADAPTER,
+        value: alloy_primitives::U256::ZERO,
+        data: alloy_primitives::Bytes::from_static(&[0xab, 0xcd]),
+    };
+
+    let signature = "synthetic-signature-sentinel";
+
+    client
+        .submit_wallet_batch(RelayerWalletSubmit {
+            signer: TEST_SIGNER.parse().unwrap(),
+            deposit_wallet: TEST_DEPOSIT_WALLET.parse().unwrap(),
+            nonce: alloy_primitives::U256::from(7),
+            deadline: alloy_primitives::U256::from(11),
+            signature,
+            metadata: "signature transport test",
+            calls: &[call],
+        })
+        .await
+        .unwrap();
+
+    let submit = state.last_submit.lock().await;
+    assert_eq!(submit.as_ref().unwrap()["signature"], signature);
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_relayer_rejects_cross_origin_redirect() {
     let sink_state = TestServerState::default();
     let sink = start_mock_server(sink_state.clone()).await;
@@ -802,16 +839,16 @@ async fn test_relayer_rejects_cross_origin_redirect() {
 
     let call = nautilus_polymarket::signing::eip712::DepositWalletCall {
         target: CTF_COLLATERAL_ADAPTER,
-        value: Default::default(),
-        data: Default::default(),
+        value: alloy_primitives::U256::ZERO,
+        data: alloy_primitives::Bytes::new(),
     };
 
     let err = client
         .submit_wallet_batch(RelayerWalletSubmit {
             signer: TEST_SIGNER.parse().unwrap(),
             deposit_wallet: TEST_DEPOSIT_WALLET.parse().unwrap(),
-            nonce: Default::default(),
-            deadline: Default::default(),
+            nonce: alloy_primitives::U256::ZERO,
+            deadline: alloy_primitives::U256::ZERO,
             signature: "dummy-signature",
             metadata: "redirect test",
             calls: &[call],

@@ -21,7 +21,11 @@ pub mod queries;
 
 mod stream_fields;
 
-use std::{fmt::Write as _, time::Duration};
+use std::{
+    fmt::Write as _,
+    sync::{Mutex, PoisonError},
+    time::Duration,
+};
 
 use nautilus_common::{logging::log_task_awaiting, msgbus::MessageBusConfig};
 use nautilus_core::{UUID4, string::semver::SemVer};
@@ -53,21 +57,47 @@ pub(crate) fn get_index_key(key: &str) -> anyhow::Result<&str> {
     anyhow::bail!("Invalid index key format: {key}")
 }
 
-async fn await_handle(handle: Option<tokio::task::JoinHandle<()>>, task_name: &str) {
-    if let Some(handle) = handle {
-        log_task_awaiting(task_name);
+async fn await_handle(
+    handle: &mut Option<tokio::task::JoinHandle<()>>,
+    task_name: &str,
+    progress: Option<&Mutex<tokio::time::Instant>>,
+) {
+    let Some(task) = handle.as_mut() else {
+        return;
+    };
 
-        let timeout = Duration::from_secs(2);
-        match tokio::time::timeout(timeout, handle).await {
-            Ok(result) => {
-                if let Err(e) = result {
-                    log::error!("Error awaiting task '{task_name}': {e:?}");
-                }
+    log_task_awaiting(task_name);
+
+    let timeout = Duration::from_secs(2);
+    let start = tokio::time::Instant::now();
+    let deadline = || {
+        progress.map_or(start, |last_write| {
+            *last_write.lock().unwrap_or_else(PoisonError::into_inner)
+        }) + timeout
+    };
+
+    let mut expires_at = deadline();
+    loop {
+        if let Ok(result) = tokio::time::timeout_at(expires_at, &mut *task).await {
+            if let Err(e) = result
+                && !e.is_cancelled()
+            {
+                log::error!("Error awaiting task '{task_name}': {e:?}");
             }
-            Err(_) => {
-                log::warn!("Timeout {timeout:?} awaiting task '{task_name}'");
-            }
+
+            *handle = None;
+            return;
         }
+
+        let next = deadline();
+        if next == expires_at {
+            // Keep the handle so a later close can join after cancellation
+            task.abort();
+            log::warn!("Aborting task '{task_name}' after {timeout:?} shutdown timeout");
+            return;
+        }
+
+        expires_at = next;
     }
 }
 

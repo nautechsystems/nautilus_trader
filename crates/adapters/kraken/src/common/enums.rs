@@ -661,9 +661,9 @@ pub enum KrakenApiResult {
 #[serde(rename_all = "snake_case")]
 #[strum(ascii_case_insensitive, serialize_all = "snake_case")]
 pub enum KrakenInstrumentType {
-    /// Inverse perpetual futures (e.g., PI_XBTUSD).
+    /// Inverse perpetual futures (e.g., `PI_XBTUSD`).
     FuturesInverse,
-    /// Flexible/linear perpetual futures (e.g., PF_XBTUSD).
+    /// Flexible/linear perpetual futures (e.g., `PF_XBTUSD`).
     FlexibleFutures,
 }
 

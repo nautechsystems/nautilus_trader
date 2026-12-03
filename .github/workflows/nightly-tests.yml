@@ -93,7 +93,7 @@ jobs:
           rustup +"${MIRI_TOOLCHAIN}" component add rust-src
 
       - name: Verify Miri toolchain compatibility
-        run: bash scripts/ci/check-miri-toolchain.bash --verify-installed
+        run: bash scripts/ci/check-nightly-toolchain.bash miri --verify-installed
 
       - name: Setup miri sysroot
         run: cargo +"${MIRI_TOOLCHAIN}" miri setup

@@ -123,7 +123,7 @@ fn write_var_data(buf: &mut Vec<u8>, data: &[u8]) {
     buf.extend_from_slice(data);
 }
 
-/// Build a WebSocketResponse envelope with the given status, request ID, and result payload.
+/// Build a `WebSocketResponse` envelope with the given status, request ID, and result payload.
 fn build_ws_response_envelope(status: u16, request_id: &str, result: &[u8]) -> Vec<u8> {
     let mut buf = Vec::with_capacity(256);
 
@@ -152,7 +152,7 @@ fn build_ws_response_envelope(status: u16, request_id: &str, result: &[u8]) -> V
     buf
 }
 
-/// Build a mock NewOrderFull SBE response.
+/// Build a mock `NewOrderFull` SBE response.
 fn build_new_order_full_response(order_id: u64, client_order_id: &str, symbol: &str) -> Vec<u8> {
     // Simplified mock - just enough to be parsed
     let mut buf = Vec::new();

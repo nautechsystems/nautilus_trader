@@ -223,9 +223,10 @@ Callers can also use `PolymarketPositionClient::approve_v2_trading` in Rust or
 `PolymarketPositionClient.approve_v2_trading` in Python; both use the same blocked Deposit Wallet route.
 The explicit limit is in pUSD and includes fees. These approvals grant neither `Router` nor
 `AutoRedeemer` permission.
-BUY fills and fees consume this allowance. Calling approval again replaces the remaining limit;
-it does not add to it. The adapter sizes market BUYs against the pUSD balance, not the allowance.
-Refresh and check the remaining allowance before trading; an exhausted limit causes venue rejection.
+BUY fills and fees consume this allowance. Calling approval again replaces the remaining limit.
+The adapter uses available pUSD to size market BUYs and leaves room for taker fees. Refresh and
+check the remaining allowance before trading. The venue rejects orders that exceed the allowance.
+See [Balance calculation](#balance-calculation).
 [AutoRedeemer permission](https://docs.polymarket.com/migrate/polymarket-v2/contract-integrations#enable-v2-automatic-redemption)
 is optional, does not schedule redemption, and is not required to trade.
 
@@ -1296,8 +1297,9 @@ settlement report gate.
 
 Polymarket enforces different precision constraints based on tick size and `orderType`.
 Every Polymarket `BinaryOption` uses a canonical `price_precision` of 4, independent of its active
-tick size. The instrument's `price_increment` carries the active tick, and order signing derives
-the venue tick decimals from that increment.
+tick size. Limit order signing uses the instrument's `price_increment`. Market order signing uses
+the tick from the same book snapshot that sets the crossing price and derives amount precision
+from that tick. The adapter denies the order if the snapshot has no tick.
 
 Binary option instruments typically support up to six decimal places for amounts with a 0.0001 tick size.
 The signing rules also depend on the venue order type.
@@ -1324,7 +1326,7 @@ the shares up to 75.81582 would put the signed price below 0.999 and prevent mat
 
 For both these immediate BUYs and market BUYs, the signed amount ratio must remain strictly below
 the limit plus 0.0001, the finest supported tick. This prevents matching at a higher legal price even
-if the cached market tick becomes finer. The adapter blocks unsafe orders before signing. Immediate
+if the market tick becomes finer after signing. The adapter blocks unsafe orders before signing. Immediate
 limit BUYs emit `OrderSubmitted` followed by `OrderRejected`; market BUYs emit `OrderDenied`.
 
 A later fill can still raise the quantity to the actual matched size. A budget that truncates to
@@ -1384,17 +1386,38 @@ adapter treats the change as a book epoch transition:
 1. Drop the local order book for the instrument.
 1. Gate incremental `price_change` book deltas on a fresh snapshot and request recovery.
 1. Resubscribe the market until the venue replays a snapshot.
-1. Reseed the book from the snapshot and resume normal processing.
+1. Reseed the book from the snapshot and resume normal processing. A replacement snapshot's
+   prices must fit the new grid. If it reports a tick, that tick must match. Otherwise the
+   snapshot must be no older than the tick change. When the adapter discards the baseline, including
+   on reconnect or delta unsubscription, it checks the next snapshot against the same grid.
+   After reseeding, it still rejects off-grid frames at the replacement snapshot's venue timestamp
+   until it publishes a newer book update.
 
 Trade ticks and the instrument update flow through unchanged. Quote handling follows
 `drop_quotes_missing_side`: when enabled, quote ticks require both bid and ask prices. When disabled, missing
 sides use Polymarket boundary prices with zero size. The adapter can keep quotes flowing during the gap by
-reading `best_bid` and `best_ask` from each `price_change`.
+reading `best_bid` and `best_ask` from each `price_change`. During the grid check, reported quote
+prices must fit the new grid and bounds. Quotes are serialized with tick publication, so a quote
+published after the instrument update uses the new bounds.
 
-Gamma instrument data supplies the active tick until the first `tick_size_change` for that token.
-The WebSocket tick then remains authoritative across later Gamma refreshes and instrument requests.
-The adapter ignores older tick-size events by venue timestamp. A data-client reset starts a new
-generation and allows Gamma to supply each token's tick again.
+Gamma supplies the initial tick for a new instrument. Once the adapter caches the instrument,
+Gamma refreshes keep its current tick while other market metadata can change. A WebSocket
+`tick_size_change` updates the tick immediately. The adapter ignores older events by venue timestamp.
+
+A token can change grids before its first subscription or during a disconnect. If Gamma keeps
+reporting the same different tick for 10 minutes, the next live refresh checks the token against
+the CLOB `GET /book` endpoint. When the book reports the same tick as Gamma and is at least as
+recent as the last known tick change, the adapter publishes the recovered tick. It requests a fresh
+snapshot for an active book and also checks the first snapshot if the book subscribes later.
+The adapter ignores tick changes at or before the CLOB book's venue timestamp and rejects
+snapshots older than that timestamp. A different tick, stale reply, or failed lookup keeps the
+cached tick and starts another 10-minute wait.
+A WebSocket tick update or a Gamma refresh that reports the cached tick clears the pending check.
+Bulk requests can return the cached tick while a CLOB check is pending. Filters see the same tick
+that the adapter publishes.
+
+A data-client reset starts a new generation. The next connect fetches the configured instruments from
+Gamma again, so each token's initial tick reflects the current market rather than the original load.
 
 ## Trades
 
@@ -2429,9 +2452,15 @@ when a snapshot matches the newest withheld update's non-empty hash. The snapsho
 the published book. Incremental input advances the mark even while gated; snapshots advance it only
 after validation and acceptance.
 
-- Book-delta unsubscribe, shard reconnect, and tick-size changes reset the mark.
 - Recovery subscription cycles retain it.
-- Disconnect clears it. A retained published book can still reject older snapshots.
+- A WebSocket tick change resets it. A book-delta unsubscribe resets it unless the adapter has
+  recorded a WebSocket or CLOB tick change for the instrument.
+- A CLOB-confirmed tick sets it to the later of the CLOB book's venue timestamp and the last
+  publication.
+- Reconnects and disconnects clear the mark except for the publication and tick timestamps retained
+  for instruments with a recorded WebSocket or CLOB tick change. A WebSocket tick change's
+  timestamp applies to snapshots without a tick field until the book is first reseeded.
+- After a disconnect, a retained book can still reject snapshots older than its last update.
 
 Equal millisecond timestamps do not establish source order.
 
@@ -3262,6 +3291,7 @@ Class/struct: `PolymarketDataClientConfig`.
 | `api_key`, `api_secret`, `passphrase` | `None`    | CLOB L2 credentials for PolyBolt price channels; fall back to `POLYMARKET_*` variables.       |
 | `proxy_url`                           | `None`    | HTTP or HTTPS proxy for every data transport.                                                 |
 | `http_timeout_secs`                   | `60`      | HTTP timeout in seconds.                                                                      |
+| `gamma_http_max_retries`              | `3`       | Gamma client retries per HTTP request. `0` disables these retries.                            |
 | `ws_timeout_secs`                     | `30`      | Positive WebSocket timeout in seconds per connection attempt, including reconnects.           |
 | `ws_max_subscriptions`                | `200`     | Per-connection subscription cap; the market pool shards across connections at this bound.     |
 | `update_instruments_interval_mins`    | `60`      | Interval (minutes) between instrument catalog refreshes. `None` disables periodic refresh.    |
@@ -3284,7 +3314,10 @@ Class/struct: `PolymarketDataClientConfig`.
 | `book_stale_check_interval_secs`      | `5`       | Interval (seconds) between book feed staleness checks.                                        |
 | `book_stale_threshold_secs`           | `0`       | Maximum book feed silence in seconds before reporting stale; `0` disables the monitor.        |
 
-Retry delays must be finite and nonnegative, and the maximum must be at least the initial delay.
+The HTTP transport can still replay Gamma requests after certain HTTP/2 errors. Auto-load and
+market resolution use separate retry policies.
+
+Auto-load retry delays must be finite and nonnegative, and the maximum must be at least the initial delay.
 Both must fit in a Rust duration after adding up to 25% jitter. A zero delay permits an immediate retry;
 use `auto_load_max_retries=0` to disable retries.
 

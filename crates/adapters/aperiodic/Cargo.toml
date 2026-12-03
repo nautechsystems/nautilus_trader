@@ -1,0 +1,113 @@
+[package]
+name = "nautilus-aperiodic"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Aperiodic market data integration adapter for the Nautilus trading engine"
+categories.workspace = true
+keywords.workspace = true
+documentation.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+name = "nautilus_aperiodic"
+crate-type = ["rlib"]
+
+[features]
+examples = ["nautilus-live/node"]
+extension-module = ["python", "pyo3/extension-module"]
+fuzz = ["nautilus-live/fuzz"]
+high-precision = ["nautilus-model/high-precision"]
+python = [
+  "dep:nautilus-system",
+  "nautilus-core/python",
+  "nautilus-model/python",
+  "nautilus-system/python",
+  "pyo3",
+  "dep:pyo3-async-runtimes",
+  "pyo3-stub-gen",
+]
+simulation = [
+  "dep:madsim",
+  "nautilus-common/simulation",
+  "nautilus-core/simulation",
+  "nautilus-live/simulation",
+  "nautilus-network/simulation",
+]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+nautilus-common = { workspace = true, features = ["live"] }
+nautilus-core = { workspace = true }
+nautilus-live = { workspace = true }
+nautilus-model = { workspace = true }
+nautilus-network = { workspace = true, features = ["transport-sockudo"] }
+nautilus-system = { workspace = true, optional = true }
+
+anyhow = { workspace = true }
+arrow = { workspace = true }
+async-trait = { workspace = true }
+bon = { workspace = true }
+bytes = { workspace = true }
+futures-util = { workspace = true }
+jiff = { workspace = true }
+log = { workspace = true }
+parking_lot = { workspace = true }
+parquet = { workspace = true, features = ["zstd"] }
+rust_decimal = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+url = { workspace = true }
+
+madsim = { workspace = true, optional = true }
+pyo3 = { workspace = true, optional = true }
+pyo3-async-runtimes = { workspace = true, optional = true }
+pyo3-stub-gen = { workspace = true, optional = true }
+
+[dev-dependencies]
+nautilus-data = { workspace = true }
+
+criterion = { workspace = true }
+rstest = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+tokio-tungstenite = { workspace = true }
+
+[[bench]]
+name = "data"
+harness = false
+
+[[example]]
+name = "historical_data"
+path = "examples/historical_data.rs"
+
+[[example]]
+name = "node_data_tester"
+path = "examples/node_data_tester.rs"
+required-features = ["examples"]
+
+[[bin]]
+name = "fuzz-json"
+path = "fuzz/fuzz_targets/fuzz_json.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz-parquet"
+path = "fuzz/fuzz_targets/fuzz_parquet.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+bench = false

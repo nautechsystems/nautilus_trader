@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use arrow::{array::StringArray, datatypes::DataType as ArrowDataType, record_batch::RecordBatch};
 use nautilus_core::UnixNanos;
@@ -48,7 +48,7 @@ fn account_ids_round_trip(#[case] optional: Vec<Option<&str>>) {
         .enumerate()
         .map(|(i, account)| account_data(i, account))
         .collect();
-    let batch = AccountData::encode_batch(&Default::default(), &original).unwrap();
+    let batch = AccountData::encode_batch(&HashMap::new(), &original).unwrap();
     let decoded =
         AccountData::decode_data_batch(&batch.schema().metadata().into(), batch.clone()).unwrap();
     let expected_type = serde_json::to_value(DataType::new("AccountData", None, None)).unwrap();
@@ -89,7 +89,7 @@ fn invalid_account_id_returns_parse_error(
         account_data(2, Some("OPTIONAL-002")),
     ];
 
-    let batch = AccountData::encode_batch(&Default::default(), &original).unwrap();
+    let batch = AccountData::encode_batch(&HashMap::new(), &original).unwrap();
     let values = batch
         .column(index)
         .as_any()

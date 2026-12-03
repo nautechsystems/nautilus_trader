@@ -1,6 +1,97 @@
-# NautilusTrader 2.0.0rc10
+# NautilusTrader 2.0.0rc11
 
 Released on TBD (UTC).
+
+### Enhancements
+
+- Added `Cache` accessors to discover market data IDs, custom data types, currencies, yield curves, and client routes
+- Added indexed `Cache` reads for instrument statuses and position snapshots
+- Added `events_ref` to `OrderAny` and `AccountAny` to read event histories without cloning
+- Added `OrderBook::update_trade` to update an L1 book from a price, size, and timestamp
+- Added Aperiodic aggregate discovery, history, and live data for Binance USD-M, OKX, and Hyperliquid
+- Added Aperiodic all-symbol WebSocket subscriptions in Rust and Python for entitled plans
+- Added Architect AX index price subscriptions
+
+### Breaking Changes
+
+- Removed Architect AX `AxInstrument.state`; use `delisted_at` for delisting and `InstrumentStatus` for trading state
+- Changed Architect AX `AxPosition` and `AxPerSymbolRisk` to require `signed_cost_basis`; `signed_notional` is optional
+- Changed Deribit `DeribitHttpError` to add `retry_after` and retry-control variants. Update exhaustive matches
+- Changed Deribit `parse_position_status_report` to return `Result` for an unknown direction or zero-rounded size
+- Changed Kalshi to leave funding and trading status checks to the venue; expect `OrderRejected`, not `OrderDenied`
+- Changed Lighter `DAY` orders to expire at UTC midnight. Submit at least five minutes and one second
+  before midnight and use matching expiries across nonzero-expiry legs in native order groups
+- Changed price-derived and Kraken L3 order IDs in non-AES builds. Use Kraken L3 snapshots and deltas from one version
+
+### Security
+
+### Fixes
+
+- Fixed missing `to_dict` and `from_dict` on Python `PositionOpened`, `PositionChanged`, and `PositionClosed`
+- Fixed backtest reset carrying order ID counters and runtime state across runs (#5806), thanks @costajohnt and @sronix
+- Fixed simulated order liquidity reporting to match recorded fills, including sandbox orders restored on startup
+- Fixed `LiveNode` disposal hanging when Redis cache writes stall (#5737)
+- Fixed Redis message-bus workers staying active after asynchronous close
+- Fixed replay when the snapshot covers a legacy flip fill and Redis already holds the replacement
+- Fixed duplicate Redis position writes when replaying legacy flip openings and ignored fills
+- Fixed Python `None` becoming `"None"` in instrument provider filters and plug-in configuration
+- Fixed Python execution clients dropping instrument updates during startup (#5716), thanks for reporting @wmysteel
+- Fixed Aperiodic WebSocket Slippage row loss when `slippage_mean` cannot be represented exactly as a `Decimal`
+- Fixed Aperiodic WebSocket replay gaps caused by stopping after the first truncated page
+- Fixed Architect AX loading delisted instruments into the instrument catalog
+- Fixed Binance instrument provider config to raise `ValueError` for `None` filter values
+- Fixed Binance WebSocket signatures for non-ASCII symbols (#5796), thanks for reporting @vhuichen
+- Fixed blockchain restart recovery leaving partially filled BUY swap orders open
+- Fixed blockchain reconnect keeping a stale in-flight slot that blocked new transactions
+- Fixed blockchain HyperSync block feed stopping after height, request, or malformed-block failures
+- Fixed blockchain HyperSync DEX event feed not starting after its initial height request fails
+- Fixed Bybit duplicate `OrderAccepted` for reconciled orders that are later canceled or filled
+- Fixed Bybit portfolio margin account state missing USD margin and WebSocket Spot order locks
+- Fixed Deribit data and execution repeated connect reporting ready while the WebSocket is reconnecting
+- Fixed Deribit execution startup reporting ready before the engine has the account
+- Fixed Deribit startup reconciliation missing instrument definitions for open orders and positions
+- Fixed Deribit execution client skipping instrument reload after reset
+- Fixed Deribit instrument reload skipping cached `load_ids` omitted from `product_types` queries
+- Fixed Deribit execution client dispose leaving the WebSocket open, including after a stop and reconnect
+- Fixed Deribit HTTP retries ignoring venue wait hints and reporting timeouts as network errors
+- Fixed Deribit position reports treating an unknown direction or a size that rounds to zero as flat
+- Fixed ExecTester one-shot limit repricing to use the instrument tick scheme
+- Fixed Derive fallback cancels affecting orders on other instruments that share the same label
+- Fixed Hyperliquid order queries inferring fills without fees when a matching fill's fee is outside the `Money` range
+- Fixed Kalshi market data stalls during periodic metadata refresh (#5726), thanks for reporting @wangschien
+- Fixed Kalshi order submissions denied during account recovery (#5811), thanks for reporting @wangschien
+- Fixed Polymarket stale tick sizes after Gamma refreshes, reconnects, and resets (#5776), thanks @SoYuCry
+- Fixed Polymarket market orders using stale ticks and market BUY sizing that understated taker fees
+
+### Internal Improvements
+
+- Reduced allocations in trading command dispatch, backtest queue draining, and initial order event lookup
+- Optimized backtest `LAST` and `MID` bar execution by skipping unused trade ID generation
+- Optimized HEDGING portfolio updates with many closed positions when realized PnL needs no currency conversion (#5730)
+- Optimized Architect AX funding rate polling with one poller for all subscribed instruments
+- Improved Derive market orders to price from the cached quote without a REST request
+- Improved Derive single-instrument ticker requests to use `public/get_ticker`
+- Upgraded Rust (MSRV) to 1.100.1
+- Upgraded `cargo-deny` tool to v0.22.2
+- Upgraded `prek` tool to v0.5.12
+- Upgraded `zizmor` pre-commit hook to v1.33.1
+- Upgraded `ahash` crate to v0.8.15
+- Upgraded `blake3` crate to v1.8.8
+- Upgraded `toml` crate to v1.2.3
+- Upgraded `ty` package (dev) to v0.0.108
+
+### Documentation Updates
+
+- Clarified pre-fill and activation checks for bracket orders in the execution test specification
+- Clarified Deribit recovery behavior for multiple non-grouped book channels on one instrument
+
+### Deprecations
+
+---
+
+# NautilusTrader 2.0.0rc10
+
+Released on 30th November 2026 (UTC).
 
 ### Enhancements
 
@@ -48,7 +139,7 @@ Released on TBD (UTC).
 - Removed `with_delay_shutdown_secs` from `LiveNodeBuilder` (#5767), thanks for reporting @bayquant
 - Removed `LiveNodeConfig.timeout_shutdown`, `timeout_shutdown_secs`, and `NautilusKernelConfig::timeout_shutdown`
 - Removed blockchain cache `toggle_performance_settings` and `toggle_perf_sync_settings`; sync uses server settings
-- Removed the `nautilus blockchain` command and the `nautilus-cli` crate's `defi` feature. Build `nautilus-blockchain` with `--features hypersync`
+- Removed `nautilus blockchain` and `nautilus-cli`'s `defi`. Build `nautilus-blockchain` with `--features hypersync`
 - Removed Bybit `api_key` Python getters; use `api_key_masked` to correlate credentials
 - Removed OKX spot margin position reports derived from `spotInUseAmt`, a Portfolio margin hedging amount
 - Removed `OKXHttpClient::request_spot_margin_position_reports` and `parse_spot_margin_position_from_balance`
@@ -76,7 +167,7 @@ Released on TBD (UTC).
 - Changed PostgreSQL OMS recovery to restore `UNSPECIFIED` for legacy positions whose OMS metadata has no trader ID
 - Changed PostgreSQL `Cache::add` to persist per trader and skip legacy shared user entries on restore
 - Changed Redis cache startup and PostgreSQL bulk position loads to fail on unreadable records
-- Changed `purge_from_database` to purge Redis account events. Keep it disabled until all Redis cache readers are upgraded
+- Changed `purge_from_database` to purge Redis account events. Enable after upgrading all Redis cache readers
 - Changed Redis account writes to require `LRANGE` access to account lists
 - Changed Redis `DatabaseOperation` to include `PurgeAccountEvents`. Update exhaustive matches
 - Changed Redis `DatabaseOperation::Flush` to take `SyncSender<RedisResult<()>>`. Send `Ok(())` or the error
@@ -110,22 +201,23 @@ Released on TBD (UTC).
 - Changed `ParquetDataCatalog::query` to a builder; set filters with setters and finish with `execute()`
 - Changed `ParquetDataCatalog` typed queries such as `bars()` to return a builder; call `execute()`
 - Changed `ParquetDataCatalog::from_uri` to take `impl AsRef<Path>`; pass paths, not `&Cow<str>` values
-- Changed Databento and Interactive Brokers share-class stock IDs to use a space (`BRK B`) (#5606), thanks @mmatvien
-- Changed Databento generic loader bounds to `dbn::v3::HasRType` for DBN v1-v3 records
-- Changed Databento GLBX to skip outright futures and options with a missing multiplier. Supply `price_precision` for their market data
 - Changed Architect AX derived `cid` values. Reconcile outstanding orders without a venue order ID before upgrading
 - Changed `BinanceDataClientConfig` literals to require `use_usdm_raw_trades`. Use `false` for aggregate trades (#5643)
 - Changed `BinanceFuturesTradeMsg` literals to require `trade_type` (#5643)
+- Changed `HypersyncLog` and `transform_hypersync_block` to use adapter types with Alloy primitives
 - Changed `BybitExecutionClientConfig` literals; add `load_ids: None`
 - Changed Bybit HTTP reports to fail on uncached in-scope instruments; load instruments first
 - Changed Bybit `use_ws_execution_fast` to reject the Option product type; use the standard stream
 - Changed Python `CoinApiDataLoader` history `start` and `end` to timezone-aware `datetime` (microsecond precision)
 - Changed `CoinbaseDataClientConfig` literals to require `book_snapshot_timeout_secs`. Use `10` by default (#5613)
+- Changed Databento and Interactive Brokers share-class stock IDs to use a space (`BRK B`) (#5606), thanks @mmatvien
+- Changed Databento generic loader bounds to `dbn::v3::HasRType` for DBN v1-v3 records
+- Changed Databento GLBX to skip outright futures/options without multipliers. Set `price_precision` for market data
 - Changed Python `FinFeedDataLoader` history `start` and `end` to timezone-aware `datetime` (microsecond precision)
 - Changed `FinFeedHttpConfig` literals; add `kalshi_metadata_url: None`
 - Changed FinFeed HTTP errors with `KalshiMetadata`; update exhaustive matches
 - Changed `KalshiExecutionClientConfig` literals; add `subaccount: 0` for the primary account
-- Changed `KalshiHttpClient::amend_order`/`decrease_order` and Kalshi `execution::request`; pass `subaccount` (`0` for primary)
+- Changed `KalshiHttpClient::amend_order`/`decrease_order` and `execution::request`. Pass `subaccount` (`0` for primary)
 - Changed Kalshi `collect_snapshot`; pass `&AccountQuery { subaccount: 0, exchange_index }` for the primary account
 - Changed `FuturesEditOrderResponse` literals and reads. Add `error` and handle optional `edit_status` (#5614)
 - Changed `KrakenSpotHttpClient::modify_order` to return `Result<Option<VenueOrderId>>`. Handle `None` (#5661)
@@ -134,7 +226,6 @@ Released on TBD (UTC).
 - Changed `KrakenWsExecutionData` literals to require `display_qty`, `expire_time`, and `triggers` (#5704)
 - Changed Kraken Spot checksum recovery to retain the last book and keep validating checksums (#5300)
 - Changed order IDs in Kraken Spot L3 books. Restart for a fresh snapshot and preserve it in cross-version recordings
-- Changed `HypersyncLog` and `transform_hypersync_block` to use adapter types with Alloy primitives
 - Changed Lighter derived `client_order_index` values. Reconcile orders recoverable only by client ID before upgrading
 - Changed Lighter `From<LighterTradeType>` for `LighterTradeQueryType` to `TryFrom`; handle the error
 - Changed Lighter position and asset frame literals; add `transaction_time: None` and update exhaustive matches
@@ -151,8 +242,8 @@ Released on TBD (UTC).
 ### Security
 
 - Fixed cross-origin HTTP redirects leaking venue API keys and other custom credential headers
+- Fixed AVX-512 scalar multiplication on attacker-chosen points with `curve25519-dalek` v5.1.0 (RUSTSEC-2026-0620)
 - Fixed failed blockchain pool snapshot writes leaving inconsistent snapshots that pool profiler restores could load
-- Fixed incorrect AVX-512 scalar multiplication on attacker-chosen points in `curve25519-dalek` (RUSTSEC-2026-0620)
 - Fixed Bybit diagnostics exposing endpoint credentials, API keys, and authentication frames
 - Fixed Coinbase authentication errors exposing private key data from malformed PEM credentials
 - Hardened Lighter signing with uniform nonzero OS nonces; no specific NautilusTrader vulnerability was fixed
@@ -162,7 +253,7 @@ Released on TBD (UTC).
 
 - Fixed simulated realtime clock carryover for runs started with `block_on_simulation`
 - Fixed CFD swap rollover scheduling across daylight saving changes (#5762), thanks @madebymlai
-- Fixed a hang in forked backtest workers by raising an error that directs users to `spawn` (#5768), thanks for reporting @mi-netizen007
+- Fixed forked backtest workers hanging. The error directs users to `spawn` (#5768), thanks for reporting @mi-netizen007
 - Fixed `BacktestEngineConfig.bypass_logging` being ignored and bypassed logging starting a thread or opening log files
 - Fixed option-chain subscribers replacing each other's managers and releasing shared feeds early
 - Fixed data client removal leaving option-chain managers, timers, and pending requests active
@@ -318,9 +409,10 @@ Released on TBD (UTC).
 - Fixed Lighter raw WebSocket frames losing `subscribed/` types and unmodeled fields
 - Fixed Lighter recovery of unacknowledged order creates on reconnect (#5696), thanks @aaurix
 - Fixed Lighter IOC recovery after a lost acknowledgement (#5701), thanks for reporting @AlphaTraderK
-- Fixed Lighter recovery of unfilled bracket child cancellations when trade history is unavailable (#5683), thanks for reporting @YTsnipers
+- Fixed Lighter missing unfilled bracket child cancels without trade history (#5683), thanks for reporting @YTsnipers
 - Fixed Lighter order queries and fill recovery during unresolved modifies (#5725), thanks for reporting @Industrial
 - Fixed Lighter reissuing a transaction nonce after rollback and acknowledgement
+- Fixed Lighter stale WebSocket rejections rolling back a reissued transaction nonce
 - Fixed Lighter assigning the reserved client order index zero during order submission
 - Fixed Lighter briefly losing order identity while retiring a terminal order
 - Fixed Lighter bounded reconciliation omitting orders updated in the first or last second of the window
@@ -365,6 +457,8 @@ Released on TBD (UTC).
 - Improved DST convention checks to keep production code after test-gated items in scope
 - Improved TLS `certs_dir` loading to warn when the directory is world-writable on Unix
 - Improved portfolio position-event benchmark coverage
+- Improved Cargo publishing by packaging new workspace crate versions together before the registry cooldown applies
+- Improved nightly packaging by using ThinLTO for macOS ARM64 wheels and Linux ARM64 Docker images
 - Improved Kraken logging for subscription commands dropped without an active WebSocket client
 - Improved Polymarket price-change benchmark coverage for local book application
 - Replaced the Envio HyperSync SDK with its JSON API
@@ -380,6 +474,7 @@ Released on TBD (UTC).
 - Optimized OKX public WebSocket decoding for quotes, trades, and index prices
 - Optimized memory used by pending Polymarket subscription changes (#5657), thanks @imbolc
 - Optimized Polymarket WebSocket processing for batched messages (#5769), thanks @songgaoye
+- Updated Lighter Testnet REST and WebSocket endpoints to the venue-published host
 - Upgraded Rust (MSRV) to 1.100.0
 - Upgraded `cargo-audit` tool to v0.23.0
 - Upgraded `cargo-binstall` tool to v1.28.0
@@ -408,7 +503,6 @@ Released on TBD (UTC).
 - Upgraded `arrow` and `parquet` crates to v60.2.0
 - Upgraded `bytes` crate to v1.12.2
 - Upgraded `clap` crate to v4.6.10
-- Upgraded `curve25519-dalek` crate to v5.1.0
 - Upgraded `databento` crate to v0.65.0
 - Upgraded `datafusion` crate to v56.0.0
 - Upgraded `flate2` crate to v1.1.11
@@ -426,6 +520,7 @@ Released on TBD (UTC).
 - Upgraded `syn` crate to v3.0.10
 - Upgraded `sysinfo` crate to v0.40.4
 - Upgraded `toml` crate to v1.2.2
+- Upgraded `url` crate to v2.5.9
 - Upgraded `uuid` crate to v1.29.3
 - Upgraded `webpki-roots` crate to v1.0.12
 - Upgraded `zeroize` crate to v1.9.2
@@ -441,8 +536,8 @@ Released on TBD (UTC).
 
 ### Documentation Updates
 
-- Added Rust program to the CoinAPI Lighter pre-IPO order book backtest tutorial
 - Added VS Code setup for Python development (#5746), thanks @Genaro-Vogelius
+- Added Rust program to the CoinAPI Lighter pre-IPO order book backtest tutorial
 - Added a latency comparison and replay input checks to the FinFeed Polymarket backtest tutorial
 - Added a FinFeed tutorial for replaying Kalshi NFL point spread trades with an EMA crossover
 - Documented backtest account-history purging and its effect on balance reports

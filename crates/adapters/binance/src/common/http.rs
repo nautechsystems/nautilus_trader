@@ -488,8 +488,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_backoff_only_extends(#[case] status: u16) {
         let backoff = BinanceHttpBackoff {
-            ip: Default::default(),
-            orders: Some(Default::default()),
+            ip: Arc::default(),
+            orders: Some(Arc::default()),
         };
 
         backoff.observe(status, None, Some(Duration::from_secs(10)));
@@ -516,7 +516,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_command_does_not_wait_for_local_quota() {
         let backoff = BinanceHttpBackoff {
-            ip: Default::default(),
+            ip: Arc::default(),
             orders: None,
         };
 
@@ -548,8 +548,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_backoff_rechecks_after_quota_wait() {
         let backoff = BinanceHttpBackoff {
-            ip: Default::default(),
-            orders: Some(Default::default()),
+            ip: Arc::default(),
+            orders: Some(Arc::default()),
         };
 
         let client = HttpClient::builder()
@@ -585,7 +585,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_backoff_rechecks_extended_deadline() {
         let backoff = BinanceHttpBackoff {
-            ip: Default::default(),
+            ip: Arc::default(),
             orders: None,
         };
 
@@ -622,7 +622,7 @@ mod tests {
         #[case] expected: Result<Duration, ()>,
     ) {
         let backoff = BinanceHttpBackoff {
-            ip: Default::default(),
+            ip: Arc::default(),
             orders: None,
         };
 
@@ -742,8 +742,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_backoff_account_limit_preserves_ip_traffic() {
         let backoff = BinanceHttpBackoff {
-            ip: Default::default(),
-            orders: Some(Default::default()),
+            ip: Arc::default(),
+            orders: Some(Arc::default()),
         };
 
         backoff.observe(

@@ -695,6 +695,7 @@ where
 /// [`Self::events`]; use [`Self::prepend_events`] to retain history when transforming an order,
 /// or [`OrderAny::from_events`] to reconstruct its state from an event stream.
 /// Outstanding command correlations distinguish overlapping operations independently of status.
+/// A temporary liquidity side for simulated matching is kept only in memory.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OrderCore {
     events: Vec<OrderEventAny>,
@@ -706,6 +707,8 @@ pub struct OrderCore {
     fill_totals: Option<FillTotals>,
     #[serde(skip)]
     fill_index: Option<AHashMap<TradeId, FillRecord>>,
+    #[serde(skip)]
+    matching_liquidity_side: Option<LiquiditySide>,
     pub commissions: IndexMap<Currency, Money>,
     pub venue_order_ids: Vec<VenueOrderId>,
     pub trade_ids: Vec<TradeId>,
@@ -767,6 +770,7 @@ impl OrderCore {
             pending_previous_status: None,
             fill_totals: Some(FillTotals::default()),
             fill_index: None,
+            matching_liquidity_side: None,
             commissions: IndexMap::new(),
             venue_order_ids: Vec::new(),
             trade_ids: Vec::new(),
@@ -1483,6 +1487,7 @@ impl OrderCore {
         self.last_trade_id = last_trade_id;
         self.position_id = position_id;
         self.liquidity_side = liquidity_side;
+        self.matching_liquidity_side = None;
 
         non_reopened_voided
     }
@@ -1563,6 +1568,7 @@ impl OrderCore {
         self.trade_ids.push(event.trade_id);
         self.last_trade_id = Some(event.trade_id);
         self.liquidity_side = Some(event.liquidity_side);
+        self.matching_liquidity_side = None;
         self.filled_qty = new_filled_qty;
         self.leaves_qty = new_leaves_qty;
         self.ts_last = event.ts_event;
@@ -3981,6 +3987,42 @@ mod tests {
         assert_eq!(replayed.commissions(), order.commissions());
         assert_eq!(replayed.trade_ids(), order.trade_ids());
         assert_eq!(replayed.last_trade_id(), order.last_trade_id());
+    }
+
+    #[rstest]
+    fn test_matching_liquidity_side_follows_fill_state_changes() {
+        let (filled, fill) = filled_market_order_for_void();
+        let events = filled.events();
+        let history = events[..events.len() - 1]
+            .iter()
+            .copied()
+            .cloned()
+            .collect();
+        let mut order = OrderAny::from_events(history).unwrap();
+        order.set_matching_liquidity_side(LiquiditySide::Maker);
+
+        order.apply(OrderEventAny::Filled(fill.clone())).unwrap();
+        assert_eq!(order.matching_liquidity_side(), Some(LiquiditySide::Taker));
+
+        order.set_matching_liquidity_side(LiquiditySide::Maker);
+        let duplicate = order.apply(OrderEventAny::Filled(fill.clone()));
+        assert!(matches!(duplicate, Err(OrderError::DuplicateFill(id)) if id == fill.trade_id));
+        assert_eq!(order.matching_liquidity_side(), Some(LiquiditySide::Maker));
+
+        let mut restated = fill.clone();
+        restated.last_px = Price::from("1.50");
+        order.apply(OrderEventAny::Filled(restated)).unwrap();
+        assert_eq!(order.matching_liquidity_side(), Some(LiquiditySide::Maker));
+        assert_eq!(order.liquidity_side(), Some(LiquiditySide::Taker));
+
+        let voided = matching_fill_void(&fill, fill.last_qty, fill.commission);
+        order.apply(OrderEventAny::FillVoided(voided)).unwrap();
+
+        assert_eq!(
+            order.matching_liquidity_side(),
+            Some(LiquiditySide::NoLiquiditySide)
+        );
+        assert_eq!(order.liquidity_side(), Some(LiquiditySide::NoLiquiditySide));
     }
 
     fn filled_market_order_for_void() -> (MarketOrder, OrderFilled) {

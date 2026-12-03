@@ -289,9 +289,9 @@ data types can share a single WebSocket channel:
 
 ### Rehedging on Derive
 
-The Derive execution adapter sends market orders as signed orders with a slippage-bound limit price. Before it
-signs the order, the adapter refreshes the ticker snapshot for the hedge instrument. It writes the worst
-acceptable price into the EIP-712 payload. The default `market_order_slippage_bps` is `50`.
+The Derive execution adapter sends market orders as signed orders with a slippage-bound limit price. It derives
+the worst acceptable price from the hedge instrument's cached quote at submission and writes it into the
+EIP-712 payload. The default `market_order_slippage_bps` is `50`.
 
 The strategy submits a hedge when both selected option legs have emitted Greeks and:
 

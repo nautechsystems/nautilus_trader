@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Sandbox example replaying Tardis Machine data through a LiveNode.
+//! Sandbox example replaying Tardis Machine data through a `LiveNode`.
 //!
 //! Edit the constants below to change the replay request and subscribed instrument.
 //!

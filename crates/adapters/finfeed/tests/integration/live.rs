@@ -972,8 +972,10 @@ async fn bounded_activity_publication_and_reconnect(#[case] limit: u32) {
             DataEvent::Data(Data::Trade(tick)) => {
                 assert_eq!(tick.instrument_id, instrument_id);
                 assert_eq!(tick.aggressor_side, AggressorSide::NoAggressor);
-                assert_eq!(tick.ts_event, tick.ts_init);
-                assert_eq!(tick.trade_id.as_str().len(), 36);
+                let now = get_atomic_clock_realtime().get_time_ns();
+                let valid_times = UnixNanos::from(10_u64.pow(16))..=now;
+                assert!(valid_times.contains(&tick.ts_event));
+                assert!(valid_times.contains(&tick.ts_init));
                 trades.push(tick);
             }
             _ => panic!("unexpected live polling event"),

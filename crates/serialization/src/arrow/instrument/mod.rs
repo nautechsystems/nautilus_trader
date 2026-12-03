@@ -1225,6 +1225,7 @@ mod tests {
     #[case::tiered("BINARY_CODEC_TIERED", TickScheme::Tiered(TieredTickScheme::from_ticks(vec![Price::from("0.000000001"), Price::from("0.123456789"), Price::from("0.999999999")], 9).unwrap()))]
     #[case::betfair("BETFAIR", TickScheme::Betfair)]
     #[case::crypto("CRYPTO_0_01", TickScheme::Crypto)]
+    #[case::significant_figures("SIGNIFICANT_FIGURES_5", TickScheme::SignificantFigures)]
     fn test_binary_option_tick_scheme_definition_restores_missing_scheme(
         #[case] name: &str,
         #[case] scheme: TickScheme,

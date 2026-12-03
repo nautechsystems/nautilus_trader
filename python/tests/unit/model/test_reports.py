@@ -44,6 +44,7 @@ from nautilus_trader.model import OrderSide
 from nautilus_trader.model import OrderSnapshot
 from nautilus_trader.model import OrderStatusReport
 from nautilus_trader.model import OrderType
+from nautilus_trader.model import PortfolioSnapshot
 from nautilus_trader.model import Position
 from nautilus_trader.model import PositionAdjusted
 from nautilus_trader.model import PositionAdjustmentType
@@ -180,13 +181,26 @@ def test_order_initialized_to_dict_and_from_dict_roundtrip(audusd_id: Instrument
     assert restored.tags == ["tag-1", "tag-2"]
 
 
-def test_order_snapshot_from_dict_returns_snapshot_instance(audusd_id: InstrumentId) -> None:
+def test_order_snapshot_dict_roundtrip(audusd_id: InstrumentId) -> None:
     """
-    Test order snapshot from dict returns snapshot instance.
+    Test that an order snapshot preserves commissions, timestamps, and optional fields.
     """
-    snapshot = OrderSnapshot.from_dict(make_market_order_snapshot_values(audusd_id))
+    values = make_market_order_snapshot_values(audusd_id)
+    values.update(
+        commissions=["123456789.12345678 USDT"],
+        ts_last=1_700_000_000_000_000_011,
+        causation_id="91762096-b188-49ea-8562-8d8a4cc22ff2",
+    )
 
-    assert type(snapshot).__name__ == "OrderSnapshot"
+    snapshot = OrderSnapshot.from_dict(values)
+    encoded = snapshot.to_dict()
+
+    assert encoded["type"] == "OrderSnapshot"
+    assert encoded["commissions"] == ["123456789.12345678 USDT"]
+    assert encoded["ts_last"] == 1_700_000_000_000_000_011
+    assert encoded["causation_id"] == "91762096-b188-49ea-8562-8d8a4cc22ff2"
+    assert encoded["trigger_price"] is None
+    assert OrderSnapshot.from_dict(encoded) == snapshot
 
 
 def test_position_adjusted_to_dict_and_from_dict_roundtrip(audusd_id: InstrumentId) -> None:
@@ -307,19 +321,77 @@ def test_position_status_report_from_dict_without_liquidation_price(
     assert restored.liquidation_price is None
 
 
-def test_position_snapshot_from_dict_returns_snapshot_instance() -> None:
+def test_position_snapshot_dict_roundtrip() -> None:
     """
-    Test position snapshot from dict returns snapshot instance.
+    Test that a position snapshot preserves PnL, commissions, and replay state.
     """
     instrument = TestInstrumentProvider.audusd_sim()
     fill = make_position_fill(instrument)
     position = Position(instrument=instrument, fill=fill)
     values = position.to_dict()
-    values["unrealized_pnl"] = None
+    replay_state = {"events": [{"trade_id": "T-REPLAY", "ts_event": 1_700_000_000_000_000_003}]}
+    values.update(
+        unrealized_pnl=None,
+        realized_pnl="-123456789.12345678 USDT",
+        commissions=["2.87654321 USDT"],
+        ts_last=1_700_000_000_000_000_019,
+        replay_state=replay_state,
+    )
 
     snapshot = PositionSnapshot.from_dict(values)
+    encoded = snapshot.to_dict()
 
-    assert type(snapshot).__name__ == "PositionSnapshot"
+    assert encoded["type"] == "PositionSnapshot"
+    assert encoded["unrealized_pnl"] is None
+    assert encoded["realized_pnl"] == "-123456789.12345678 USDT"
+    assert encoded["commissions"] == ["2.87654321 USDT"]
+    assert encoded["ts_last"] == 1_700_000_000_000_000_019
+    assert encoded["replay_state"] == replay_state
+    assert PositionSnapshot.from_dict(encoded) == snapshot
+
+
+def test_portfolio_snapshot_dict_roundtrip() -> None:
+    """
+    Test that a portfolio snapshot preserves balances, valuations, and metadata.
+    """
+    values = {
+        "type": "PortfolioSnapshot",
+        "account_id": "SIM-001",
+        "account_type": "MARGIN",
+        "base_currency": "USD",
+        "balances": [
+            {
+                "currency": "USDT",
+                "total": "123456789.12345678 USDT",
+                "locked": "1.24691357 USDT",
+                "free": "123456787.87654321 USDT",
+            },
+        ],
+        "margins": [
+            {
+                "initial": "12.34567891 USDT",
+                "maintenance": "6.78912345 USDT",
+                "currency": "USDT",
+                "instrument_id": "BTCUSDT.SIM",
+            },
+        ],
+        "unrealized_pnls": ["12.34567891 USDT"],
+        "realized_pnls": ["-23.45678912 USDT"],
+        "total_equity": ["123456801.46913569 USDT"],
+        "base_currency_equity": "123456800.40 USD",
+        "is_stale": True,
+        "stale_instruments": ["BTCUSDT.SIM"],
+        "stale_currencies": ["USDT"],
+        "unpriced_instruments": ["ETHUSDT.SIM"],
+        "is_registration": True,
+        "event_id": "91762096-b188-49ea-8562-8d8a4cc22ff2",
+        "ts_event": 1_700_000_000_000_000_007,
+        "ts_init": 1_700_000_000_000_000_019,
+    }
+
+    snapshot = PortfolioSnapshot.from_dict(values)
+
+    assert snapshot.to_dict() == values
 
 
 def test_position_event_classes_expose_create_surface() -> None:

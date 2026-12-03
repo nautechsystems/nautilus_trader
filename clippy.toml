@@ -2,6 +2,8 @@ cognitive-complexity-threshold = 10
 allow-expect-in-tests = true
 allow-unwrap-in-tests = true
 unreadable-literal-lint-fractions = false
+semicolon-inside-block-ignore-singleline = true
+semicolon-outside-block-ignore-multiline = true
 disallowed-methods = [
   { path = "getrandom::fill", reason = "raw OS RNG bypasses DST seed control", replacement = "a cfg-gated DST RNG seam", allow-invalid = true },
   { path = "getrandom::u32", reason = "raw OS RNG bypasses DST seed control", replacement = "a cfg-gated DST RNG seam", allow-invalid = true },
@@ -14,8 +16,12 @@ doc-valid-idents = [
   "BaseSwap",
   "BaseX",
   "BitMEX",
+  "CoinAPI",
   "DataFusion",
   "DeFi",
+  "ECgFp5",
+  "FinFeed",
+  "FinFeedAPI",
   "HyperSync",
   "MessagePack",
   "NautilusTrader",
@@ -23,9 +29,13 @@ doc-valid-idents = [
   "PascalCase",
   "PnL",
   "PnLs",
+  "PolyBolt",
   "PostgreSQL",
   "PyO3",
+  "SCREAMING_SNAKE_CASE",
+  "snake_case",
   "SushiSwap",
   "SQLx",
+  "TradFi",
   "..",
 ]

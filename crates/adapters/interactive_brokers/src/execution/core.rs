@@ -153,7 +153,7 @@ pub struct InteractiveBrokersExecutionClient {
     pub(super) instrument_provider: Arc<InteractiveBrokersInstrumentProvider>,
     /// Connection state.
     pub(super) is_connected: Arc<AtomicBool>,
-    /// IB API client (shared per host/port/client_id when both data and execution connect).
+    /// IB API client (shared per `host/port/client_id` when both data and execution connect).
     pub(super) ib_client: Option<SharedClientHandle>,
     instrument_subscription: Option<InstrumentSubscription>,
     /// Tasks serving execution commands.

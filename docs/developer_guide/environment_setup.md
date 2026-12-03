@@ -282,9 +282,6 @@ Python dependencies are managed by [uv](https://docs.astral.sh/uv). The `[tool.u
   uv 0.11.8+ stores the friendly/ISO form as `exclude-newer-span` inside `python/uv.lock`. It emits a sentinel
   `exclude-newer` timestamp alongside that field for backwards compatibility. `python/uv.lock` uses that
   format.
-- **`exclude-newer-package`**: Ruff uses `ruff = "3 days"` to follow the shared three-day
-  native-tool cooldown. The temporary PyYAML cutoff makes Python 3.15 wheels eligible.
-  See `python/pyproject.toml` for the removal date.
 - **`no-build-package`**: explicit list of all third-party packages locked in `python/uv.lock`. `uv` refuses
   to build any of them from source. In normal operation, uv prefers wheels, so the setting is a no-op. It
   triggers only if a listed package stops publishing wheels for the target platform. In that case, `uv lock`
@@ -579,6 +576,16 @@ To retain more local parallelism, set an explicit bounded worker count, for exam
 
 ```bash
 NEXTEST_TEST_THREADS=8 make cargo-test-extras
+```
+
+The workspace Rust test target defaults to two Nautilus runtime workers per test process. Set
+`NAUTILUS_WORKER_THREADS` to override this limit.
+
+Local Make targets cap Cargo at 32 build jobs and Nextest at 64 test processes, subject to the
+host's logical CPU count. Lower the Cargo job limit when other builds need memory headroom.
+
+```bash
+CARGO_BUILD_JOBS=16 make pre-flight
 ```
 
 ## Nautilus CLI developer guide

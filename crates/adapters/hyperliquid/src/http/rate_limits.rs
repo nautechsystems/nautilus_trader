@@ -213,7 +213,7 @@ pub(crate) const fn exchange_weight_for_batch(batch_size: usize) -> u32 {
     1 + (batch_size as u32 / 40)
 }
 
-/// Exchange: 1 + floor(batch_len / 40)
+/// Exchange: `1 + floor(batch_len / 40)`
 pub fn exchange_weight(action: &ExchangeAction) -> u32 {
     // Extract batch size from typed params
     let batch_size = match &action.params {

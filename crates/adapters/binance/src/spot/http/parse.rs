@@ -113,7 +113,7 @@ impl MessageHeader {
 
 /// Decode a ping response.
 ///
-/// Ping response has no body (block_length = 0), just validates the header.
+/// Ping response has no body (`block_length` = 0), just validates the header.
 ///
 /// # Errors
 ///
@@ -1175,7 +1175,7 @@ const SYMBOL_BLOCK_LENGTH: usize = 19;
 
 /// Decode exchange info response.
 ///
-/// ExchangeInfo response contains rate limits, exchange filters, symbols, and SOR info.
+/// `ExchangeInfo` response contains rate limits, exchange filters, symbols, and SOR info.
 /// We only decode the symbols array which contains instrument definitions.
 ///
 /// # Errors

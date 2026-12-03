@@ -9,6 +9,7 @@ set -euo pipefail
 #   github_changed  - true if a workflow, composite action, or the pin checker
 #                     changed; gates the action pin check, which costs one
 #                     network round trip per pinned reference
+#   rust_nightly_changed - true if a nightly pin, MSRV, or pin checker changed
 #
 # Required env vars:
 #   EVENT_NAME   - github.event_name (push or pull_request)
@@ -44,6 +45,7 @@ run_all() {
     echo "run_tests=true"
     echo "run_rust_tests=true"
     echo "github_changed=true"
+    echo "rust_nightly_changed=true"
   } >> "$GITHUB_OUTPUT"
   echo "$1"
   exit 0
@@ -80,8 +82,15 @@ fi
 code_changed=0
 rust_changed=0
 github_changed=0
+rust_nightly_changed=false
 while IFS= read -r file; do
   [[ -z "$file" ]] && continue
+  case "$file" in
+    tools.toml | .nautilus-engineering/tools.toml | Cargo.toml | rust-toolchain.toml | \
+      scripts/tool-version.sh | scripts/ci/check-nightly-toolchain.bash)
+      rust_nightly_changed=true
+      ;;
+  esac
   # Pinned action references live in every workflow and composite action,
   # including the scheduled ones the out-of-scope rules below skip, so settle
   # this before any of them can drop the file.
@@ -132,3 +141,4 @@ if [[ $github_changed -eq 1 ]]; then
 else
   echo "github_changed=false" >> "$GITHUB_OUTPUT"
 fi
+echo "rust_nightly_changed=$rust_nightly_changed" >> "$GITHUB_OUTPUT"

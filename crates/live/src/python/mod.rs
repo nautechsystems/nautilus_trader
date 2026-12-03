@@ -40,6 +40,8 @@ use nautilus_common::messages::{
 use nautilus_portfolio::config::PortfolioConfig;
 use pyo3::prelude::*;
 
+const INSTRUMENT_HANDLER_NAME: &str = "_on_instrument";
+
 pyo3_stub_gen::reexport_module_members!(
     "nautilus_trader.live",
     "nautilus_trader.portfolio",

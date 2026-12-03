@@ -528,35 +528,21 @@ impl DeriveHttpClient {
             .await
     }
 
-    /// Fetches the current ticker snapshot for one instrument.
+    /// Fetches the current ticker snapshot for one instrument via `public/get_ticker`.
     ///
-    /// This is a single-instrument convenience wrapper over
-    /// `public/get_tickers`, which replaced Derive's deprecated
-    /// `public/get_ticker` RPC.
+    /// The venue response omits the instrument name, so the returned snapshot carries
+    /// `instrument_name` from the request.
     ///
     /// # Errors
     ///
-    /// Returns an error if transport, HTTP, or JSON-RPC processing fails, or the response omits the
-    /// requested instrument.
+    /// Returns an error if transport, HTTP, or JSON-RPC processing fails, or the venue has no
+    /// ticker for the instrument.
     pub async fn get_ticker(&self, instrument_name: &str) -> Result<DeriveTickerSnapshot> {
-        let request = ticker_request(instrument_name)?;
-        let result = self
-            .get_tickers(
-                request.instrument_type,
-                Some(request.currency),
-                request.expiry_date,
-            )
-            .await?;
-
-        let mut ticker = result
-            .tickers
-            .get(instrument_name)
-            .cloned()
-            .ok_or_else(|| {
-                DeriveHttpError::decode(format!(
-                    "missing ticker `{instrument_name}` in public/get_tickers response"
-                ))
-            })?;
+        let params = serde_json::json!({
+            "instrument_name": instrument_name,
+        });
+        let mut ticker: DeriveTickerSnapshot =
+            self.send_public("public/get_ticker", &params).await?;
 
         ticker.instrument_name = instrument_name.into();
         Ok(ticker)
@@ -599,7 +585,7 @@ impl DeriveHttpClient {
         self.send_private_once("private/cancel_all", params).await
     }
 
-    /// Cancels every open order for the given user label on the subaccount.
+    /// Cancels open orders with the given label, optionally scoped to an instrument.
     ///
     /// # Errors
     ///
@@ -783,14 +769,14 @@ impl DeriveHttpClient {
         let mut body_value = serde_json::to_value(params).map_err(DeriveHttpError::from)?;
         let body = serde_json::to_string(&body_value).map_err(DeriveHttpError::from);
 
-        let rate_class = rate_limit::rate_class_for_method(method);
-
         let instrument_name = instrument_name.or_else(|| {
             body_value
                 .get("instrument_name")
                 .and_then(Value::as_str)
                 .map(Ustr::from)
         });
+
+        let rate_class = rate_limit::rate_class_for_method(method, instrument_name.is_some());
 
         zeroize_json_value(&mut body_value);
         let body = SecretString::from(body?);
@@ -866,55 +852,6 @@ impl DeriveHttpClient {
         let auth = build_rest_auth_headers(&credentials.wallet_address, &credentials.signer)?;
         Ok(auth)
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct TickerRequest<'a> {
-    instrument_type: DeriveInstrumentType,
-    currency: &'a str,
-    expiry_date: Option<&'a str>,
-}
-
-fn ticker_request(instrument_name: &str) -> Result<TickerRequest<'_>> {
-    let Some((currency, suffix)) = instrument_name.split_once('-') else {
-        return Err(DeriveHttpError::decode(format!(
-            "invalid Derive instrument name `{instrument_name}`"
-        )));
-    };
-
-    if suffix == "PERP" {
-        return Ok(TickerRequest {
-            instrument_type: DeriveInstrumentType::Perp,
-            currency,
-            expiry_date: None,
-        });
-    }
-
-    let mut parts = suffix.split('-');
-
-    let Some(expiry_date) = parts.next() else {
-        return Ok(TickerRequest {
-            instrument_type: DeriveInstrumentType::Erc20,
-            currency,
-            expiry_date: None,
-        });
-    };
-
-    let has_option_tail = parts.clone().count() == 2;
-    if expiry_date.len() == 8 && expiry_date.chars().all(|c| c.is_ascii_digit()) && has_option_tail
-    {
-        return Ok(TickerRequest {
-            instrument_type: DeriveInstrumentType::Option,
-            currency,
-            expiry_date: Some(expiry_date),
-        });
-    }
-
-    Ok(TickerRequest {
-        instrument_type: DeriveInstrumentType::Erc20,
-        currency,
-        expiry_date: None,
-    })
 }
 
 fn build_client(

@@ -2235,7 +2235,7 @@ fn test_process_limit_order_without_immediate_match_cancels(
 }
 
 #[rstest]
-fn test_process_limit_order_passive_caches_maker_liquidity_side(
+fn test_process_limit_order_passive_caches_no_liquidity_side(
     instrument_eth_usdt: InstrumentAny,
     account_id: AccountId,
 ) {
@@ -2273,7 +2273,10 @@ fn test_process_limit_order_passive_caches_maker_liquidity_side(
 
     let cache = cache.borrow();
     let cached = cache.order(&client_order_id).unwrap();
-    assert_eq!(cached.liquidity_side(), Some(LiquiditySide::Maker));
+    assert_eq!(
+        cached.liquidity_side(),
+        Some(LiquiditySide::NoLiquiditySide)
+    );
     assert!(engine_l2.order_exists(client_order_id));
 }
 
@@ -10294,7 +10297,7 @@ fn test_rejected_modify_does_not_change_book_priority(
 }
 
 /// Regression test for netting mode position ID.
-/// In netting mode, fills should not have a venue_position_id.
+/// In netting mode, fills should not have a `venue_position_id`.
 #[rstest]
 fn test_netting_mode_fills_have_no_position_id(
     instrument_eth_usdt: InstrumentAny,
@@ -10354,7 +10357,7 @@ fn test_netting_mode_fills_have_no_position_id(
 // implemented (marked TBD in engine.rs). The trade consumption tracking code in
 // determine_limit_price_and_volume is ready but can't be exercised until handlers are wired up.
 
-/// Tests MarketIfTouched orders fill at trigger price during simulated bar processing.
+/// Tests `MarketIfTouched` orders fill at trigger price during simulated bar processing.
 ///
 /// Manually triggers the stop order because the handler mechanism is TBD. Liquidity consumption
 /// must not discard fills at trigger prices where no book liquidity exists (gap scenario).
@@ -22141,10 +22144,13 @@ fn test_deferred_marketable_modify_partial_fills(
     );
     engine.process_modify(&command, account_id);
     assert_eq!(pending.borrow().len(), 2);
-    assert_eq!(
-        cache.borrow().order(&id).unwrap().quantity(),
-        Quantity::from("1.000")
-    );
+
+    {
+        let cache = cache.borrow();
+        let order = cache.order(&id).unwrap();
+        assert_eq!(order.quantity(), Quantity::from("1.000"));
+        assert_eq!(order.liquidity_side(), Some(LiquiditySide::NoLiquiditySide));
+    }
 
     if apply_update_before_refresh {
         let event = pending.borrow()[0].clone();
@@ -22217,7 +22223,7 @@ fn test_deferred_stop_limit_modify_preserves_prices_when_triggered(
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         cache.clone(),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
 
     let mut engine = CachingEngine {
@@ -23378,6 +23384,18 @@ fn test_deferred_market_to_limit_remainder_keeps_fill_price(
     assert_eq!(fill.client_order_id, id);
     assert_eq!(fill.last_qty, Quantity::from("0.600"));
     assert_eq!(fill.last_px, remainder_price);
+    let cache = cache.borrow();
+    let order = cache.order(&id).unwrap();
+    let replayed = OrderAny::from_events(order.events_ref().to_vec()).unwrap();
+
+    let expected_side = if acknowledge_initial_fill {
+        LiquiditySide::Taker
+    } else {
+        LiquiditySide::NoLiquiditySide
+    };
+
+    assert_eq!(order.liquidity_side(), Some(expected_side));
+    assert_eq!(order.liquidity_side(), replayed.liquidity_side());
     assert_eq!(
         fill.liquidity_side,
         if modify_remainder {
@@ -24279,7 +24297,7 @@ mod cash_sells {
             AccountType::Cash,
             Rc::new(RefCell::new(VirtualClock::new())),
             cache.clone(),
-            Default::default(),
+            OrderMatchingEngineConfig::default(),
         );
         let pending = Rc::new(RefCell::new(Vec::new()));
         let events = pending.clone();
@@ -26277,12 +26295,26 @@ fn modify_bracket_entry(
     quantity: Option<&str>,
     price: Option<&str>,
 ) -> ModifyOrder {
+    modify_order(
+        instrument,
+        ClientOrderId::from(BRACKET_ENTRY_ID),
+        quantity,
+        price,
+    )
+}
+
+fn modify_order(
+    instrument: &InstrumentAny,
+    client_order_id: ClientOrderId,
+    quantity: Option<&str>,
+    price: Option<&str>,
+) -> ModifyOrder {
     ModifyOrder::new(
         TraderId::test_default(),
         Some(ClientId::from("CLIENT-001")),
         StrategyId::test_default(),
         instrument.id(),
-        ClientOrderId::from(BRACKET_ENTRY_ID),
+        client_order_id,
         Some(VenueOrderId::from("V1")),
         quantity.map(Quantity::from),
         price.map(Price::from),
@@ -28667,4 +28699,318 @@ fn test_mark_price_stop_uses_mark_and_fills_from_book(
     assert!(!engine.order_exists(id));
     assert_eq!(engine.best_bid_price(), Some(Price::from("1499.00")));
     assert_eq!(engine.best_ask_price(), Some(Price::from("1501.00")));
+}
+
+#[rstest]
+fn test_matching_engine_ouo_partial_fill_preserves_sibling_filled_qty(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[values(false, true)] decrease_size_precision: bool,
+) {
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let _order_event_handler = order_event_handler_with_cache(cache.clone());
+
+    let engine_config = OrderMatchingEngineConfig {
+        support_contingent_orders: true,
+        ..Default::default()
+    };
+
+    let mut engine = get_order_matching_engine_l2(
+        instrument_eth_usdt.clone(),
+        None,
+        Some(cache.clone()),
+        None,
+        Some(engine_config),
+    );
+
+    let add_level = |side: OrderSide, price: &str, size: &str, order_id: u64| {
+        OrderBookDeltaTestBuilder::new(instrument_eth_usdt.id())
+            .book_action(BookAction::Add)
+            .book_order(BookOrder::new(
+                side,
+                Price::from(price),
+                Quantity::from(size),
+                order_id,
+            ))
+            .build()
+    };
+
+    let tp1_id = ClientOrderId::from("O-OUO-1");
+    let tp2_id = ClientOrderId::from("O-OUO-2");
+
+    let mut order1 = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument_eth_usdt.id())
+        .client_order_id(tp1_id)
+        .side(OrderSide::Buy)
+        .price(Price::from("1500.00"))
+        .quantity(Quantity::from("1.000"))
+        .contingency_type(ContingencyType::Ouo)
+        .linked_order_ids(vec![tp2_id])
+        .submit(true)
+        .build();
+    let mut order2 = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument_eth_usdt.id())
+        .client_order_id(tp2_id)
+        .side(OrderSide::Sell)
+        .price(Price::from("1600.00"))
+        .quantity(Quantity::from("1.000"))
+        .contingency_type(ContingencyType::Ouo)
+        .linked_order_ids(vec![tp1_id])
+        .submit(true)
+        .build();
+
+    cache
+        .borrow_mut()
+        .add_order(order1.clone(), None, None, false)
+        .unwrap();
+    cache
+        .borrow_mut()
+        .add_order(order2.clone(), None, None, false)
+        .unwrap();
+    engine.process_order(&mut order1, account_id);
+    engine.process_order(&mut order2, account_id);
+
+    // 0.3 fills order2 (@ 1600.00) -> remaining leaves target = 0.700, so order1 total updates to 0.700
+    engine
+        .process_order_book_delta(&add_level(OrderSide::Buy, "1600.00", "0.300", 1))
+        .unwrap();
+    assert_eq!(
+        cache.borrow().order(&tp2_id).unwrap().filled_qty(),
+        Quantity::from("0.300")
+    );
+    assert_eq!(
+        cache.borrow().order(&tp1_id).unwrap().quantity(),
+        Quantity::from("0.700")
+    );
+
+    let (fill, precision) = if decrease_size_precision {
+        engine
+            .update_instrument(crypto_perpetual_with_size_precision(
+                instrument_eth_usdt.clone(),
+                2,
+                "0.01",
+            ))
+            .unwrap();
+        ("0.20", 2)
+    } else {
+        let delete_bid = OrderBookDeltaTestBuilder::new(instrument_eth_usdt.id())
+            .book_action(BookAction::Delete)
+            .book_order(BookOrder::new(
+                OrderSide::Buy,
+                Price::from("1600.00"),
+                Quantity::from("0.300"),
+                1,
+            ))
+            .build();
+        engine.process_order_book_delta(&delete_bid).unwrap();
+        ("0.200", 3)
+    };
+
+    // 0.2 fills order1 (@ 1500.00) -> order1 leaves = 0.500; order2 already filled 0.300,
+    // so order2 total quantity must be 0.300 + 0.500 = 0.800 (leaves = 0.500)
+    engine
+        .process_order_book_delta(&add_level(OrderSide::Sell, "1500.00", fill, 2))
+        .unwrap();
+    let updated_order2 = cache.borrow().order(&tp2_id).unwrap().clone();
+    assert_eq!(updated_order2.filled_qty(), Quantity::from("0.300"));
+    assert_eq!(updated_order2.quantity(), Quantity::from("0.800"));
+    assert_eq!(updated_order2.quantity().precision, precision);
+    assert_eq!(updated_order2.leaves_qty(), Quantity::from("0.500"));
+}
+
+#[rstest]
+#[case::rounded_cancellation((0, "1"), "1.000", "1.400", "3", OrderStatus::Canceled)]
+#[case::representable_total((2, "0.01"), "0.305", "0.495", "0.80", OrderStatus::PartiallyFilled)]
+fn test_ouo_modify_normalizes_sibling_quantity(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    account_id: AccountId,
+    #[case] grid: (u8, &str),
+    #[case] prior_fill: &str,
+    #[case] new_quantity: &str,
+    #[case] expected_sibling_total: &str,
+    #[case] expected_status: OrderStatus,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt.clone());
+    let other = other_instrument(crypto_perpetual_ethusdt);
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let _handler = order_event_handler_with_cache(cache.clone());
+    cache.borrow_mut().add_instrument(other.clone()).unwrap();
+
+    let config = OrderMatchingEngineConfig {
+        support_contingent_orders: true,
+        ..Default::default()
+    };
+
+    let mut engine = get_order_matching_engine_l2(
+        instrument.clone(),
+        None,
+        Some(cache.clone()),
+        None,
+        Some(config.clone()),
+    );
+    let mut other_engine =
+        get_order_matching_engine_l2(other.clone(), None, Some(cache.clone()), None, Some(config));
+    let sibling_id = ClientOrderId::from("O-SIBLING");
+    let source_id = ClientOrderId::from("O-SOURCE");
+    let mut sibling = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(other.id())
+        .client_order_id(sibling_id)
+        .side(OrderSide::Sell)
+        .price(Price::from("1600.00"))
+        .quantity(Quantity::from("3.000"))
+        .submit(true)
+        .build();
+    let mut source = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .client_order_id(source_id)
+        .side(OrderSide::Buy)
+        .price(Price::from("1500.00"))
+        .quantity(Quantity::from("3.000"))
+        .contingency_type(ContingencyType::Ouo)
+        .linked_order_ids(vec![sibling_id])
+        .submit(true)
+        .build();
+    other_engine.process_order(&mut sibling, account_id);
+    engine.process_order(&mut source, account_id);
+    add_then_remove_liquidity(
+        &mut other_engine,
+        &other,
+        OrderSide::Buy,
+        "1600.00",
+        prior_fill,
+        1,
+    );
+    let other = crypto_perpetual_with_size_precision(other, grid.0, grid.1);
+    other_engine.update_instrument(other.clone()).unwrap();
+    cache.borrow_mut().add_instrument(other).unwrap();
+
+    engine.process_modify(
+        &modify_order(&instrument, source_id, Some(new_quantity), None),
+        account_id,
+    );
+
+    let cache = cache.borrow();
+    let sibling = cache.order(&sibling_id).unwrap();
+    assert_eq!(sibling.filled_qty(), Quantity::from(prior_fill));
+    assert_eq!(sibling.quantity(), Quantity::from(expected_sibling_total));
+    assert_eq!(sibling.status(), expected_status);
+    assert_eq!(
+        cache.order(&source_id).unwrap().quantity(),
+        Quantity::from(new_quantity)
+    );
+}
+
+#[rstest]
+fn test_ouo_resize_preserves_same_price_fill_priority(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+) {
+    let instrument = &instrument_eth_usdt;
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let handler = order_event_handler_with_cache(cache.clone());
+
+    let mut engine = get_order_matching_engine_l2(
+        instrument.clone(),
+        None,
+        Some(cache.clone()),
+        None,
+        Some(OrderMatchingEngineConfig {
+            support_contingent_orders: true,
+            liquidity_consumption: true,
+            ..Default::default()
+        }),
+    );
+
+    let source_id = ClientOrderId::from("O-SOURCE");
+    let sibling_id = ClientOrderId::from("O-SIBLING");
+    let earlier_id = ClientOrderId::from("O-EARLIER");
+
+    let limit = |id, side, price: &str, size: &str| {
+        let mut order = OrderTestBuilder::new(OrderType::Limit);
+        order
+            .instrument_id(instrument.id())
+            .client_order_id(id)
+            .side(side)
+            .price(Price::from(price))
+            .quantity(Quantity::from(size))
+            .submit(true);
+        order
+    };
+
+    let source = limit(source_id, OrderSide::Buy, "1501.00", "1.000")
+        .contingency_type(ContingencyType::Ouo)
+        .linked_order_ids(vec![sibling_id])
+        .build();
+    let sibling = limit(sibling_id, OrderSide::Sell, "1498.00", "1.000")
+        .contingency_type(ContingencyType::Ouo)
+        .linked_order_ids(vec![source_id])
+        .build();
+    let earlier = limit(earlier_id, OrderSide::Sell, "1499.00", "0.400").build();
+    submit_orders(&mut engine, account_id, vec![source, earlier, sibling]);
+    add_then_remove_liquidity(
+        &mut engine,
+        instrument,
+        OrderSide::Buy,
+        "1498.00",
+        "0.300",
+        1,
+    );
+    engine.process_modify(
+        &modify_order(instrument, sibling_id, None, Some("1499.00")),
+        account_id,
+    );
+    clear_order_event_handler_messages(&handler);
+
+    let deltas = vec![
+        book_delta(
+            instrument,
+            BookAction::Add,
+            OrderSide::Buy,
+            "1500.00",
+            "0.300",
+            2,
+        ),
+        book_delta(
+            instrument,
+            BookAction::Add,
+            OrderSide::Buy,
+            "1499.00",
+            "0.200",
+            3,
+        ),
+        book_delta(
+            instrument,
+            BookAction::Add,
+            OrderSide::Sell,
+            "1501.00",
+            "0.200",
+            4,
+        ),
+    ];
+    engine
+        .process_order_book_deltas(&OrderBookDeltas::new(instrument.id(), deltas))
+        .unwrap();
+
+    let fills: Vec<_> = get_order_event_handler_messages(&handler)
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some((fill.client_order_id, fill.last_qty)),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        fills,
+        [
+            (source_id, Quantity::from("0.200")),
+            (earlier_id, Quantity::from("0.300")),
+            (earlier_id, Quantity::from("0.100")),
+            (sibling_id, Quantity::from("0.100")),
+        ]
+    );
+    let cache = cache.borrow();
+    let sibling = cache.order(&sibling_id).unwrap();
+    assert_eq!(sibling.quantity(), Quantity::from("0.800"));
+    assert_eq!(sibling.filled_qty(), Quantity::from("0.400"));
+    assert_eq!(sibling.leaves_qty(), Quantity::from("0.400"));
 }

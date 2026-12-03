@@ -172,7 +172,7 @@ impl BinanceFuturesDataClient {
     /// # Errors
     ///
     /// Returns an error if the client fails to initialize or if the product type
-    /// is not a futures type (UsdM or CoinM).
+    /// is not a futures type (`UsdM` or `CoinM`).
     pub fn new(
         client_id: ClientId,
         config: BinanceDataClientConfig,

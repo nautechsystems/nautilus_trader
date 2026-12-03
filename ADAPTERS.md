@@ -85,6 +85,7 @@ The following adapters are maintained in the core repository:
 
 | Adapter             | Type           |
 | ------------------- | -------------- |
+| Aperiodic           | Data           |
 | Architect (AX)      | Data/Execution |
 | Betfair             | Data/Execution |
 | Binance             | Data/Execution |
@@ -153,4 +154,4 @@ Community adapters are externally maintained and are not supported by NautilusTr
 This document may be updated from time to time. Changes are tracked through the
 repository's version control history.
 
-Last updated: 2026-11-11
+Last updated: 2026-12-04

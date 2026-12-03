@@ -33,7 +33,7 @@ use nautilus_network::{
 };
 use rstest::rstest;
 use rust_decimal::Decimal;
-use serde_json::{Value, value::RawValue};
+use serde_json::{Map, Value, value::RawValue};
 
 use super::dst::{assert_request, new_client, start_peer};
 
@@ -173,7 +173,7 @@ async fn missing_fields_fail_without_retry(#[case] field: &str) {
 
 #[rstest]
 #[case(Value::Null)]
-#[case(Value::Object(Default::default()))]
+#[case(Value::Object(Map::new()))]
 #[case(Value::from("invalid"))]
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
 #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
@@ -183,7 +183,7 @@ async fn invalid_envelopes_fail_without_retry(#[case] body: Value) {
 
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
 #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
-async fn bounds_validate_before_transmission_and_reject_overfull_arrays() {
+async fn bounds_validate_before_transmission_and_accept_whole_hour_overage() {
     let client = new_client(FinFeedHttpConfig {
         base_url: "http://127.0.0.1:9/v1/".into(),
         ..Default::default()
@@ -235,64 +235,70 @@ async fn bounds_validate_before_transmission_and_reject_overfull_arrays() {
 
     assert_eq!(client.attempts_remaining(), 100);
 
-    let (peer, config) = start_peer(vec![(200, "", EXACT)]).await;
+    let (peer, config) = start_peer(vec![(
+        200,
+        "X-Next-Time-Start: 2026-10-17T01:00:00Z\r\n",
+        EXACT,
+    )])
+    .await;
     let client = new_client(config);
-    assert!(matches!(
-        client
-            .get_book_history("POLYMARKET", "id", &history(1))
-            .await,
-        Err(Error::Response("response exceeds requested record limit"))
-    ));
+    let records = client
+        .get_book_history("POLYMARKET", "id", &history(1))
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 2);
+    assert_raw_records(&records, EXACT);
     assert_eq!(client.attempts_remaining(), 99);
     assert_eq!(peer.await.unwrap().len(), 1);
 }
 
 #[rstest]
-#[case("trades")]
-#[case("quotes")]
-#[case("book")]
+#[case("trades", "activity/KALSHI/id/history/trades")]
+#[case("quotes", "activity/POLYMARKET/id/history/quotes")]
+#[case("book", "orderbook/POLYMARKET/id/history")]
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
 #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
-async fn subhour_history_is_rejected_before_admission(#[case] endpoint: &str) {
-    let client = new_client(FinFeedHttpConfig {
-        base_url: "http://127.0.0.1:9/v1/".into(),
-        ..Default::default()
-    });
+async fn subhour_history_transmits_partial_bounds(#[case] endpoint: &str, #[case] path: &str) {
+    let (peer, config) = start_peer(vec![(200, "", EMPTY)]).await;
+    let client = new_client(config.clone());
 
-    for (start, end) in [
-        ("2026-10-11T00:00:00Z", "2026-10-11T00:59:59.9999999Z"),
-        ("2026-10-11T00:15:00Z", "2026-10-11T00:45:00Z"),
-        ("2026-10-11T01:15:00+01:00", "2026-10-11T00:45:00Z"),
-    ] {
-        let query = HistoryQuery {
-            date: None,
-            time_start: Some(start.parse().unwrap()),
-            time_end: Some(end.parse().unwrap()),
-            limit: 100,
-        };
+    let query = HistoryQuery {
+        date: None,
+        time_start: Some("2026-10-11T01:15:00+01:00".parse().unwrap()),
+        time_end: Some("2026-10-11T00:45:00Z".parse().unwrap()),
+        limit: 100,
+    };
 
-        let error = match endpoint {
-            "trades" => client
-                .get_trades_history("KALSHI", "id", &query)
-                .await
-                .unwrap_err(),
-            "quotes" => client
-                .get_quotes_history("POLYMARKET", "id", &query)
-                .await
-                .unwrap_err(),
-            "book" => client
-                .get_book_history("POLYMARKET", "id", &query)
-                .await
-                .unwrap_err(),
-            _ => unreachable!(),
-        };
+    let count = match endpoint {
+        "trades" => client
+            .get_trades_history("KALSHI", "id", &query)
+            .await
+            .unwrap()
+            .len(),
+        "quotes" => client
+            .get_quotes_history("POLYMARKET", "id", &query)
+            .await
+            .unwrap()
+            .len(),
+        "book" => client
+            .get_book_history("POLYMARKET", "id", &query)
+            .await
+            .unwrap()
+            .len(),
+        _ => unreachable!(),
+    };
 
-        assert_eq!(
-            error.to_string(),
-            "Invalid FinFeed request: history time bounds must cross a UTC hour boundary; FinFeed can return empty data for ranges within one hour; use date or covering UTC-hour bounds and filter locally"
-        );
-        assert_eq!(client.attempts_remaining(), 100);
-    }
+    let requests = peer.await.unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(client.attempts_remaining(), 99);
+    assert_eq!(requests.len(), 1);
+    assert_request(
+        &requests[0],
+        &format!(
+            "/v1/{path}?time_start=2026-10-11T00%3A15%3A00.0000000Z&time_end=2026-10-11T00%3A45%3A00.0000000Z&limit=100"
+        ),
+        &config,
+    );
 }
 
 #[rstest]
@@ -451,19 +457,21 @@ async fn bounded_live_history_matches_raw_sample() {
     let market = "2-FREE-APP-IN-THE-US-APPLE-APP-STORE-ON-OCTOBER-9-20261002T180000000Z-WILL-VINTED-PRE-LOVED-MARKETPL_NO";
 
     let query = HistoryQuery {
-        date: Some("2026-10-08".parse().unwrap()),
-        ..history(100)
+        date: None,
+        time_start: Some("2026-10-08T00:00:00Z".parse().unwrap()),
+        time_end: Some("2026-10-08T01:00:00Z".parse().unwrap()),
+        limit: 100,
     };
 
     let records = client
         .get_book_history("POLYMARKET", market, &query)
         .await
         .unwrap();
-    assert_eq!(records.len(), 100);
+    assert_eq!(records.len(), 696);
     assert_eq!(client.attempts_remaining(), 0);
     assert_raw_records(&records, &sample);
     println!(
-        "Live FinFeed POLYMARKET history: 100 nonempty records match every modeled field in response order with exact decimals; one managed GET, no retries"
+        "Live FinFeed POLYMARKET history: 696 records match every modeled field in response order with exact decimals; one managed GET, no retries"
     );
 }
 

@@ -22,6 +22,7 @@ use nautilus_common::{
     clients::{DataClient, ExecutionClient},
     clock::Clock,
     factories::{ClientConfig, DataClientFactory, ExecutionClientFactory},
+    live::runner::try_get_exec_event_sender,
 };
 use nautilus_live::ExecutionClientCore;
 use nautilus_model::{
@@ -167,7 +168,11 @@ impl ExecutionClientFactory for DeribitExecutionClientFactory {
             cache,
         );
 
-        let client = DeribitExecutionClient::new(core, deribit_config)?;
+        let mut client = DeribitExecutionClient::new(core, deribit_config)?;
+        if let Some(sender) = try_get_exec_event_sender() {
+            client.set_event_sender(sender);
+        }
+
         Ok(Box::new(client))
     }
 
@@ -188,9 +193,10 @@ mod tests {
         cache::Cache,
         clock::VirtualClock,
         factories::{ClientConfig, DataClientFactory},
-        live::runner::set_data_event_sender,
-        messages::DataEvent,
+        live::runner::{replace_exec_event_sender, set_data_event_sender},
+        messages::{DataEvent, ExecutionEvent},
     };
+    use nautilus_core::UnixNanos;
     use rstest::rstest;
 
     use super::*;
@@ -249,5 +255,52 @@ mod tests {
 
         let client = result.unwrap();
         assert_eq!(client.client_id(), ClientId::from("DERIBIT-TEST"));
+    }
+
+    #[rstest]
+    fn test_execution_factory_installs_sender_and_start_rebinds_it() {
+        let (factory_sender, mut factory_receiver) = tokio::sync::mpsc::unbounded_channel();
+        replace_exec_event_sender(factory_sender);
+        let factory = DeribitExecutionClientFactory::new();
+        let config = DeribitExecutionClientConfig::default();
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut client = factory
+            .create(
+                TraderId::from("TESTER-001"),
+                "DERIBIT",
+                &config,
+                cache.into(),
+                clock,
+            )
+            .unwrap();
+
+        let before_start = UnixNanos::from(11);
+        client
+            .generate_account_state(vec![], vec![], true, before_start, None)
+            .unwrap();
+
+        let (start_sender, mut start_receiver) = tokio::sync::mpsc::unbounded_channel();
+        replace_exec_event_sender(start_sender);
+        client.start().unwrap();
+        let after_start = UnixNanos::from(22);
+        client
+            .generate_account_state(vec![], vec![], true, after_start, None)
+            .unwrap();
+
+        for (event, timestamp) in [
+            (factory_receiver.try_recv(), before_start),
+            (start_receiver.try_recv(), after_start),
+        ] {
+            let ExecutionEvent::Account(state) = event.unwrap() else {
+                panic!("expected an account event");
+            };
+
+            assert_eq!(state.account_id, config.account_id);
+            assert_eq!(state.ts_event, timestamp);
+        }
+
+        assert!(factory_receiver.try_recv().is_err());
+        assert!(start_receiver.try_recv().is_err());
     }
 }

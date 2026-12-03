@@ -23,6 +23,7 @@ crate-type = ["rlib", "cdylib"]
 [features]
 default = ["adapters"]
 adapters = [
+  "dep:nautilus-aperiodic",
   "dep:nautilus-architect-ax",
   "dep:nautilus-betfair",
   "dep:nautilus-binance",
@@ -61,6 +62,7 @@ defi = [
 ]
 extension-module = [
   "nautilus-analysis/extension-module",
+  "nautilus-aperiodic?/extension-module",
   "nautilus-architect-ax?/extension-module",
   "nautilus-backtest/extension-module",
   "nautilus-betfair?/extension-module",
@@ -103,6 +105,7 @@ high-precision = [
   "nautilus-model/high-precision",
   "nautilus-serialization/high-precision",
   "nautilus-testkit/high-precision",
+  "nautilus-aperiodic?/high-precision",
   "nautilus-betfair?/high-precision",
   "nautilus-binance?/high-precision",
   "nautilus-coinbase?/high-precision",
@@ -161,6 +164,9 @@ nautilus-testkit = { workspace = true, default-features = false, features = [
 nautilus-trading = { workspace = true, features = ["python"] }
 
 # Adapters
+nautilus-aperiodic = { workspace = true, optional = true, features = [
+  "python",
+] }
 nautilus-architect-ax = { workspace = true, optional = true, features = [
   "python",
 ] }

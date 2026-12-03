@@ -73,11 +73,13 @@ use nautilus_model::{
     types::{
         AccountBalance, Currency, MarginBalance, Money, Price, Quantity,
         fixed::{FIXED_PRECISION, MAX_FLOAT_PRECISION},
+        money::{MONEY_RAW_MAX, MoneyRaw},
         price::PriceRaw,
     },
 };
 use parking_lot::Mutex;
 use rstest::{fixture, rstest};
+use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::json;
 use ustr::Ustr;
@@ -97,8 +99,8 @@ use crate::{
     },
     component::ComponentAccessError,
     logging::{
-        arm_shutdown_on_error, disarm_shutdown_on_error, init_logging,
-        take_shutdown_on_error_trigger,
+        arm_shutdown_on_error, disarm_shutdown_on_error, init_logging, logger::LoggerConfig,
+        take_shutdown_on_error_trigger, writer::FileWriterConfig,
     },
     signal::Signal,
 };
@@ -3591,6 +3593,10 @@ fn test_reset_clears_option_greeks_even_when_instruments_retained(audusd_sim: Cu
     };
     cache.add_option_greeks(option_greeks);
     assert_eq!(cache.option_greeks(&audusd_sim.id), Some(&option_greeks));
+    assert_eq!(
+        cache.market_data_instrument_ids(),
+        AHashSet::from([audusd_sim.id])
+    );
 
     cache.reset();
 
@@ -3896,7 +3902,12 @@ fn test_greeks_and_yield_curves_remain_memory_only(#[case] with_database: bool) 
     cache.add_yield_curve(curve.clone()).unwrap();
 
     assert_eq!(cache.greeks(&greeks.instrument_id), Some(greeks));
-    assert_eq!(cache.yield_curves.get("GBP"), Some(&curve));
+    assert_eq!(cache.yield_curve_ref("GBP"), Some(&curve));
+    assert_eq!(cache.yield_curves().collect::<Vec<_>>(), vec![&curve]);
+    assert_eq!(
+        cache.market_data_instrument_ids(),
+        AHashSet::from([InstrumentId::from("SPY240315C00500000.OPRA")])
+    );
 }
 
 #[rstest]
@@ -6221,6 +6232,7 @@ fn test_add_and_get_general_when_key_is_non_ascii(mut cache: Cache) {
     cache.add(key, value.clone()).unwrap();
     let result = cache.get(key).unwrap();
     assert_eq!(result, Some(&value));
+    assert_eq!(cache.general_keys().collect::<Vec<_>>(), vec![key]);
 }
 
 #[rstest]
@@ -6737,8 +6749,8 @@ fn test_cache_persistence_error_obeys_shutdown_on_error(#[values(false, true)] s
     let _guard = init_logging(
         TraderId::from("TRADER-001"),
         UUID4::new(),
-        Default::default(),
-        Default::default(),
+        LoggerConfig::default(),
+        FileWriterConfig::default(),
     )
     .unwrap();
     arm_shutdown_on_error(shutdown);
@@ -7586,13 +7598,27 @@ fn test_update_position_from_fill_duplicate_leaves_canonical_state_unchanged(
         .build();
     let position = Position::new(&instrument, fill.clone());
     cache.add_position(&position, OmsType::Netting).unwrap();
+    let (database, calls) = SnapshotBlobTestDatabase::database_recorder();
+    cache.set_database(Box::new(database));
 
-    cache.update_position_from_fill(position_id, &fill).unwrap();
+    let summary = cache.update_position_from_fill(position_id, &fill).unwrap();
+    assert_eq!(
+        serde_json::to_value(summary).unwrap(),
+        serde_json::to_value(position.clone_without_events()).unwrap(),
+    );
+    assert!(
+        cache
+            .update_position_from_fill_if_applied(position_id, &fill)
+            .unwrap()
+            .is_none()
+    );
+
     let cached = cache.position(&position_id).unwrap();
     assert_eq!(
         serde_json::to_value(&*cached).unwrap(),
         serde_json::to_value(&position).unwrap(),
     );
+    assert_eq!(calls.lock().position_updates, 0);
     assert!(cache.is_position_open(&position_id));
     assert!(!cache.is_position_closed(&position_id));
 }
@@ -7740,6 +7766,7 @@ fn test_currency_when_some(mut cache: Cache) {
 
     let result = cache.currency(&currency.code);
     assert_eq!(result, Some(&currency));
+    assert_eq!(cache.currencies().collect::<Vec<_>>(), vec![&currency]);
 }
 
 #[rstest]
@@ -9267,23 +9294,111 @@ fn test_price_updates_at_index_most_recent_first(mut cache: Cache) {
 fn test_add_instrument_statuses_enforces_data_capacity() {
     let mut cache = cache_with_data_capacity(3, 10);
     let instrument_id = InstrumentId::from("AUDUSD.SIM");
-
-    for ts_event in 0..5 {
-        cache
-            .add_instrument_status(instrument_status_with_ts(instrument_id, ts_event))
-            .unwrap();
+    let statuses = [20, 5, 12, 30, 7].map(|ts| instrument_status_with_ts(instrument_id, ts));
+    for status in statuses {
+        cache.add_instrument_status(status).unwrap();
     }
 
-    let cached = cache.instrument_statuses(&instrument_id).unwrap();
-    let ts_events = cached
-        .iter()
-        .map(|status| status.ts_event.as_u64())
-        .collect::<Vec<_>>();
-
-    assert_eq!(cached.len(), 3);
+    let expected = [statuses[4], statuses[3], statuses[2]];
+    assert_eq!(cache.config().data_capacity, 3);
+    assert_eq!(cache.config().bar_capacity, 10);
+    assert_eq!(
+        cache.instrument_statuses(&instrument_id),
+        Some(expected.to_vec())
+    );
     assert_eq!(cache.instrument_status_count(&instrument_id), 3);
     assert!(cache.has_instrument_statuses(&instrument_id));
-    assert_eq!(ts_events, vec![4, 3, 2]);
+    assert_eq!(cache.instrument_status(&instrument_id), Some(&expected[0]));
+
+    for (index, status) in expected.iter().enumerate() {
+        assert_eq!(
+            cache.instrument_status_at_index(&instrument_id, index),
+            Some(status)
+        );
+    }
+
+    assert_eq!(cache.instrument_status_at_index(&instrument_id, 3), None);
+    assert_eq!(
+        cache.instrument_status_at_index(&InstrumentId::from("MISSING.SIM"), 0),
+        None
+    );
+}
+
+#[rstest]
+fn test_market_data_instrument_ids_include_undefined_instruments(
+    mut cache: Cache,
+    audusd_sim: CurrencyPair,
+) {
+    let status_id = InstrumentId::from("STATUS.SIM");
+    let book_id = InstrumentId::from("BOOK.SIM");
+    let own_book_id = InstrumentId::from("OWN-BOOK.SIM");
+    let quote_id = InstrumentId::from("QUOTE.SIM");
+    let trade_id = InstrumentId::from("TRADE.SIM");
+    let mark_id = InstrumentId::from("MARK.SIM");
+    let index_id = InstrumentId::from("INDEX.SIM");
+    let funding_id = InstrumentId::from("FUNDING.SIM");
+    let close_id = InstrumentId::from("CLOSE.SIM");
+    let status = instrument_status_with_ts(status_id, 10);
+    let book = OrderBook::new(book_id, BookType::L2_MBP);
+    let own_book = OwnOrderBook::new(own_book_id);
+    let close = instrument_close_with_ts(close_id, 11);
+
+    let quote = QuoteTick {
+        instrument_id: quote_id,
+        ..quote_tick_with_ts(13)
+    };
+
+    let trade = TradeTick {
+        instrument_id: trade_id,
+        ..trade_tick_with_ts(14)
+    };
+
+    let mark = mark_price_with_ts(mark_id, 15);
+    let index = index_price_with_ts(index_id, 16);
+    let funding = funding_rate_with_ts(funding_id, 17);
+
+    let bar = Bar {
+        bar_type: BarType::from("BAR.SIM-1-MINUTE-LAST-EXTERNAL"),
+        ..bar_with_ts(12)
+    };
+
+    let bar_id = bar.bar_type.instrument_id();
+
+    cache
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+    cache.add_instrument_status(status).unwrap();
+    cache.add_order_book(book).unwrap();
+    cache.add_own_order_book(own_book).unwrap();
+    cache.add_instrument_close(close).unwrap();
+    cache.add_bar(bar).unwrap();
+    cache.add_quote(quote).unwrap();
+    cache.add_trade(trade).unwrap();
+    cache.add_mark_price(mark).unwrap();
+    cache.add_index_price(index).unwrap();
+    cache.add_funding_rate(funding).unwrap();
+
+    let populated = cache.market_data_instrument_ids();
+    cache.clear_own_order_books();
+    let without_own_books = cache.market_data_instrument_ids();
+    cache.reset();
+
+    let mut expected = AHashSet::from([
+        status_id,
+        book_id,
+        own_book_id,
+        bar_id,
+        quote_id,
+        trade_id,
+        mark_id,
+        index_id,
+        funding_id,
+        close_id,
+    ]);
+    assert_eq!(populated, expected);
+    expected.remove(&own_book_id);
+    assert_eq!(without_own_books, expected);
+    assert!(cache.market_data_instrument_ids().is_empty());
 }
 
 #[rstest]
@@ -9968,6 +10083,52 @@ fn test_cache_external_clients_are_independent_and_survive_reset(mut cache: Cach
     ];
 
     assert_eq!([registered, rebuilt, reset], [expected; 3]);
+    assert_eq!(
+        cache
+            .external_data_client_ids()
+            .copied()
+            .collect::<AHashSet<_>>(),
+        AHashSet::from(data_ids)
+    );
+    assert_eq!(
+        cache
+            .external_exec_client_ids()
+            .copied()
+            .collect::<AHashSet<_>>(),
+        AHashSet::from(exec_ids)
+    );
+}
+
+#[rstest]
+fn test_cache_execution_registrations_are_discoverable(mut cache: Cache) {
+    let route = ClientId::from("ROUTE");
+    let fallback = ClientId::from("FALLBACK");
+    let account = AccountId::from("SIM-007");
+    let venue = Venue::from("SIM");
+    let strategy = StrategyId::from("STRATEGY-003");
+    cache.add_client_account(route, account);
+    cache.add_client_execution_settings(route, venue, OmsType::Hedging);
+    cache.add_client_route(route, venue);
+    cache.set_default_client(fallback);
+    cache.set_strategy_oms_type(strategy, OmsType::Netting);
+
+    assert_eq!(
+        cache.client_accounts().collect::<Vec<_>>(),
+        vec![(&route, &account)]
+    );
+    assert_eq!(
+        cache.client_execution_settings().collect::<Vec<_>>(),
+        vec![(route, venue, OmsType::Hedging)]
+    );
+    assert_eq!(
+        cache.client_routes().collect::<Vec<_>>(),
+        vec![(&venue, &route)]
+    );
+    assert_eq!(cache.default_client_id(), Some(fallback));
+    assert_eq!(
+        cache.strategy_oms_types().collect::<Vec<_>>(),
+        vec![(&strategy, &OmsType::Netting)]
+    );
 }
 
 #[rstest]
@@ -10233,6 +10394,10 @@ fn test_clear_mark_xrate(mut cache: Cache) {
             .is_some()
     );
     cache.clear_mark_xrate(Currency::USD(), Currency::EUR());
+    assert_eq!(
+        cache.mark_xrates().collect::<Vec<_>>(),
+        vec![(Currency::EUR(), Currency::USD(), 0.8)]
+    );
     assert!(
         cache
             .get_mark_xrate(Currency::USD(), Currency::EUR())
@@ -15020,6 +15185,7 @@ struct CacheDatabaseCallLog {
     actor_updates: Vec<(ActorId, AHashMap<String, Bytes>)>,
     strategy_updates: Vec<(StrategyId, AHashMap<String, Bytes>)>,
     order_snapshots: Vec<OrderAny>,
+    position_updates: usize,
     position_snapshots: Vec<(Position, UnixNanos, Option<Money>)>,
     currencies: Vec<Currency>,
 }
@@ -15642,6 +15808,8 @@ impl CacheDatabaseAdapter for SnapshotBlobTestDatabase {
     }
 
     fn update_position(&self, _position: &Position) -> anyhow::Result<()> {
+        self.database_calls.lock().position_updates += 1;
+
         if self.fail_update_position {
             anyhow::bail!("update position failed");
         }
@@ -16529,6 +16697,15 @@ fn test_restore_position_snapshot_blob(mut cache: Cache) {
         restored.position_snapshots(Some(&position.id), None),
         cache.position_snapshots(Some(&position.id), None),
     );
+    assert!(restored.position(&position.id).is_none());
+    assert_eq!(
+        restored.position_snapshot_parent_ids().collect::<Vec<_>>(),
+        vec![&position.id]
+    );
+    assert_eq!(
+        restored.position_snapshot_at_index(&position.id, 0),
+        cache.position_snapshot_at_index(&position.id, 0),
+    );
 }
 
 #[rstest]
@@ -16674,6 +16851,7 @@ fn test_restore_position_snapshot_blob_rejects_skipped_frame() {
         err.to_string().contains("skips missing frame 0"),
         "err was: {err}",
     );
+    assert_eq!(cache.position_snapshot_parent_ids().next(), None);
 }
 
 #[rstest]
@@ -16710,6 +16888,186 @@ fn test_restore_position_snapshot_blob_rejects_invalid_json() {
         .expect_err("invalid json");
 
     assert!(err.to_string().contains("expected"), "err was: {err}");
+}
+
+#[rstest]
+#[case::native(Money::from("-10.00 USD"), None, true)]
+#[case::fractional_native(Money::from_str_exact("0.015 USD").unwrap(), None, true)]
+#[case::fractional_same_currency(Money::from_str_exact("0.015 USD").unwrap(), Some(Currency::USD()), true)]
+#[case::conversion(Money::from("10.00 USD"), Some(Currency::EUR()), false)]
+#[case::overflow(Money::from_raw(MONEY_RAW_MAX, Currency::USD()), None, false)]
+fn test_position_realized_pnl_bound(
+    mut cache: Cache,
+    #[case] pnl: Money,
+    #[case] currency: Option<Currency>,
+    #[case] expected: bool,
+) {
+    let mut position = snapshot_test_position();
+    let instrument_id = position.instrument_id;
+    position.realized_pnl = Some(pnl);
+    cache.add_position(&position, OmsType::Hedging).unwrap();
+    position.id = PositionId::new("P-SECOND");
+    cache.add_position(&position, OmsType::Hedging).unwrap();
+
+    assert_eq!(
+        cache.position_realized_pnl_is_bounded(&instrument_id, currency),
+        expected,
+    );
+}
+
+#[rstest]
+fn test_position_realized_pnl_bound_rejects_possible_rounding_overflow(mut cache: Cache) {
+    let mut position = snapshot_test_position();
+    let currency = position.settlement_currency;
+    #[allow(
+        clippy::useless_conversion,
+        reason = "Money raw width depends on precision mode"
+    )]
+    let raw_limit = MoneyRaw::try_from(Decimal::MAX.mantissa())
+        .map_or(MONEY_RAW_MAX, |limit| MONEY_RAW_MAX.min(limit));
+    position.realized_pnl = Some(Money::from_raw(raw_limit / 3, currency));
+    for id in ["P-1", "P-2", "P-3"] {
+        position.id = PositionId::new(id);
+        cache
+            .add_position_without_order(&position, OmsType::Hedging)
+            .unwrap();
+    }
+
+    assert!(!cache.position_realized_pnl_is_bounded(&position.instrument_id, Some(currency)));
+}
+
+#[rstest]
+#[case::append(|cache: &mut Cache, position: &Position| {
+    cache.snapshot_position(position).unwrap();
+})]
+#[case::settle(|cache: &mut Cache, position: &Position| {
+    cache.settle_position_snapshots(position, Some(Money::from("7.00 USD")));
+})]
+#[case::restore(|cache: &mut Cache, position: &Position| {
+    let mut source = Cache::default();
+    let snapshot = source.snapshot_position_encoded(position).unwrap();
+    cache.restore_snapshot_blob(&snapshot.blob_ref, snapshot.blob).unwrap();
+})]
+fn test_position_realized_pnl_bound_is_invalidated_by_snapshots(
+    mut cache: Cache,
+    #[case] write_snapshot: fn(&mut Cache, &Position),
+) {
+    let position = snapshot_test_position();
+    let instrument_id = position.instrument_id;
+    cache.add_position(&position, OmsType::Hedging).unwrap();
+    assert!(cache.position_realized_pnl_is_bounded(&instrument_id, None));
+
+    write_snapshot(&mut cache, &position);
+
+    assert!(!cache.position_realized_pnl_is_bounded(&instrument_id, None));
+    cache.build_index();
+    cache.update_position(&position).unwrap();
+    assert!(!cache.position_realized_pnl_is_bounded(&instrument_id, None));
+}
+
+#[rstest]
+#[case::native(Money::from("7.50 USD"), true)]
+#[case::foreign(Money::from("7.50 EUR"), false)]
+fn test_position_realized_pnl_bound_rebuilds_after_unrestricted_mutation(
+    mut cache: Cache,
+    #[case] edited_pnl: Money,
+    #[case] expected: bool,
+) {
+    let prior = snapshot_test_position();
+    let instrument_id = prior.instrument_id;
+    cache.add_position(&prior, OmsType::Hedging).unwrap();
+    let mut fresh = prior.clone();
+    fresh.id = PositionId::new("P-FRESH");
+    cache.add_position(&fresh, OmsType::Hedging).unwrap();
+
+    cache.position_mut(&prior.id).unwrap().realized_pnl = Some(edited_pnl);
+    assert!(!cache.position_realized_pnl_is_bounded(&instrument_id, None));
+
+    cache.update_position(&fresh).unwrap();
+    assert_eq!(
+        cache.position_realized_pnl_is_bounded(&instrument_id, None),
+        expected,
+    );
+
+    cache.reset();
+    cache.add_position(&fresh, OmsType::Hedging).unwrap();
+    assert!(cache.position_realized_pnl_is_bounded(&instrument_id, None));
+}
+
+#[rstest]
+fn test_position_realized_pnl_bound_is_invalidated_when_snapshot_parent_is_added(mut cache: Cache) {
+    let mut position = snapshot_test_position();
+    let instrument_id = position.instrument_id;
+    cache.add_position(&position, OmsType::Hedging).unwrap();
+    position.id = PositionId::new("P-SNAPSHOT-PARENT");
+    cache.snapshot_position(&position).unwrap();
+    assert!(cache.position_realized_pnl_is_bounded(&instrument_id, None));
+
+    cache.add_position(&position, OmsType::Hedging).unwrap();
+
+    assert!(!cache.position_realized_pnl_is_bounded(&instrument_id, None));
+}
+
+#[rstest]
+#[case::purge(true)]
+#[case::settlement(false)]
+fn test_position_realized_pnl_bound_rebuilds_after_snapshot_removal(
+    mut cache: Cache,
+    #[case] purge: bool,
+) {
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let closed_id = closed_position_in_cache(&mut cache, &instrument, "P-ARCHIVED");
+    let closed = cache.position_owned(&closed_id).unwrap();
+    let position = snapshot_test_position();
+    cache.add_position(&position, OmsType::Hedging).unwrap();
+    cache.snapshot_position(&closed).unwrap();
+    assert!(!cache.position_realized_pnl_is_bounded(&position.instrument_id, None));
+
+    if purge {
+        cache.purge_position(closed_id, false).unwrap();
+    } else {
+        cache.settle_position_snapshots(&closed, None);
+    }
+
+    cache.update_position(&position).unwrap();
+
+    assert!(cache.position_realized_pnl_is_bounded(&position.instrument_id, None));
+}
+
+#[rstest]
+#[case::overflow_with_two_positions(1)]
+#[case::overflow_with_three_positions(2)]
+fn test_position_realized_pnl_bound_refreshes_after_purging_largest_position(
+    mut cache: Cache,
+    #[case] divisor: MoneyRaw,
+) {
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let closed_id = closed_position_in_cache(&mut cache, &instrument, "P-LARGEST");
+    let mut closed = cache.position_owned(&closed_id).unwrap();
+    let currency = closed.settlement_currency;
+    let unit = (10 as MoneyRaw).pow(u32::from(FIXED_PRECISION - currency.precision));
+    #[allow(
+        clippy::useless_conversion,
+        reason = "Money raw width depends on precision mode"
+    )]
+    let raw_limit = MoneyRaw::try_from(Decimal::MAX.mantissa())
+        .map_or(MONEY_RAW_MAX, |limit| MONEY_RAW_MAX.min(limit));
+    let outlier = (raw_limit / divisor / unit) * unit;
+    closed.realized_pnl = Some(Money::from_raw(outlier, currency));
+    cache.update_position(&closed).unwrap();
+    let mut position = snapshot_test_position();
+    position.realized_pnl = Some(Money::from("1.00 USD"));
+    let instrument_id = position.instrument_id;
+    cache.add_position(&position, OmsType::Hedging).unwrap();
+    position.id = PositionId::new("P-SECOND");
+    cache.add_position(&position, OmsType::Hedging).unwrap();
+    assert!(!cache.position_realized_pnl_is_bounded(&instrument_id, None));
+
+    cache.purge_position(closed_id, false).unwrap();
+    position.id = PositionId::new("P-THIRD");
+    cache.add_position(&position, OmsType::Hedging).unwrap();
+
+    assert!(cache.position_realized_pnl_is_bounded(&instrument_id, None));
 }
 
 #[rstest]
@@ -16806,6 +17164,18 @@ fn test_position_snapshots_from_preserves_order_and_skip(mut cache: Cache) {
     let all_from_zero = cache.position_snapshots_from(&position_id, 0);
     assert_eq!(all_from_zero.len(), 3);
     let all_ids: Vec<_> = all_from_zero.iter().map(|p| p.id).collect();
+
+    let indexed_ids = (0..3)
+        .map(|index| {
+            cache
+                .position_snapshot_at_index(&position_id, index)
+                .unwrap()
+                .id
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(indexed_ids, all_ids);
+    assert!(cache.position_snapshot_at_index(&position_id, 3).is_none());
 
     // skip=1 returns the last two, matching the tail of the full list
     let from_one = cache.position_snapshots_from(&position_id, 1);
@@ -19179,6 +19549,8 @@ fn test_custom_data_history_is_bounded_in_reverse_insertion_order(#[case] capaci
     let data_type = &data[0].data_type;
     assert_eq!(cache.custom_data(data_type), None);
     assert_eq!(cache.custom_data_at_index(data_type, 0), None);
+    assert_eq!(cache.custom_data_count(data_type), 0);
+    assert_eq!(cache.custom_data_types().len(), 0);
     assert_eq!(
         cache.custom_data_history(data_type),
         Vec::<CustomData>::new()
@@ -19191,6 +19563,11 @@ fn test_custom_data_history_is_bounded_in_reverse_insertion_order(#[case] capaci
     let expected: Vec<_> = data.iter().rev().take(capacity).cloned().collect();
     assert_eq!(cache.custom_data_history(data_type), expected);
     assert_eq!(cache.custom_data(data_type), Some(&data[3]));
+    assert_eq!(cache.custom_data_count(data_type), capacity);
+    assert_eq!(
+        cache.custom_data_types().collect::<Vec<_>>(),
+        vec![data_type]
+    );
 
     for (index, item) in expected.iter().enumerate() {
         assert_eq!(cache.custom_data_at_index(data_type, index), Some(item));

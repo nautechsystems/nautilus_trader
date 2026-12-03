@@ -547,7 +547,12 @@ async fn test_market_subscription_lifecycle_degrades_and_recovers() {
     .unwrap();
     wait_for_authentication_state(&client, StreamLifecycleState::Active).await;
     client
-        .subscribe_markets(Default::default(), Default::default(), None, None)
+        .subscribe_markets(
+            StreamMarketFilter::default(),
+            MarketDataFilter::default(),
+            None,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -657,7 +662,12 @@ async fn test_stale_subscription_change_is_not_forwarded() {
     .unwrap();
     wait_for_authentication_state(&client, StreamLifecycleState::Active).await;
     client
-        .subscribe_markets(Default::default(), Default::default(), None, None)
+        .subscribe_markets(
+            StreamMarketFilter::default(),
+            MarketDataFilter::default(),
+            None,
+            None,
+        )
         .await
         .unwrap();
     wait_for_market_state(&client, StreamLifecycleState::Active).await;
@@ -1022,7 +1032,12 @@ async fn test_subscribe_markets_sends_subscription() {
             .unwrap();
 
     client
-        .subscribe_markets(Default::default(), Default::default(), None, None)
+        .subscribe_markets(
+            StreamMarketFilter::default(),
+            MarketDataFilter::default(),
+            None,
+            None,
+        )
         .await
         .unwrap();
 
@@ -1599,7 +1614,12 @@ async fn test_reconnect_resends_auth_and_subscription_with_clk() {
 
     // Subscribe to markets before the disconnect
     client
-        .subscribe_markets(Default::default(), Default::default(), None, None)
+        .subscribe_markets(
+            StreamMarketFilter::default(),
+            MarketDataFilter::default(),
+            None,
+            None,
+        )
         .await
         .unwrap();
 
@@ -1702,7 +1722,12 @@ async fn test_subscribe_after_close_returns_error() {
     client.close().await.expect("close stream");
 
     let market_err = client
-        .subscribe_markets(Default::default(), Default::default(), None, None)
+        .subscribe_markets(
+            StreamMarketFilter::default(),
+            MarketDataFilter::default(),
+            None,
+            None,
+        )
         .await;
     let order_err = client.subscribe_orders(None, None).await;
 
@@ -1785,7 +1810,12 @@ async fn test_reconnect_replays_both_subscriptions() {
         .unwrap();
 
     client
-        .subscribe_markets(Default::default(), Default::default(), None, None)
+        .subscribe_markets(
+            StreamMarketFilter::default(),
+            MarketDataFilter::default(),
+            None,
+            None,
+        )
         .await
         .unwrap();
     client.subscribe_orders(None, None).await.unwrap();
@@ -1868,7 +1898,12 @@ async fn test_request_reconnect_uses_updated_auth_and_clk() {
         .unwrap();
 
     client
-        .subscribe_markets(Default::default(), Default::default(), None, None)
+        .subscribe_markets(
+            StreamMarketFilter::default(),
+            MarketDataFilter::default(),
+            None,
+            None,
+        )
         .await
         .unwrap();
 

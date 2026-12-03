@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! End-to-end seam tests: ExecTester -> RiskEngine -> ExecutionEngine ->
+//! End-to-end seam tests: `ExecTester` -> `RiskEngine` -> `ExecutionEngine` ->
 //! `BetfairExecutionClient` -> mock venue -> `AsyncRunner` routing fork -> `Cache`.
 
 use std::{

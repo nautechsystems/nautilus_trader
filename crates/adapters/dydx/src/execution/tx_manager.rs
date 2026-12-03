@@ -122,7 +122,7 @@ impl TransactionManager {
 
     /// Proactively initializes the sequence number from chain.
     ///
-    /// Call this during connect() to ensure orders can be submitted immediately
+    /// Call this during `connect()` to ensure orders can be submitted immediately
     /// without first-transaction latency penalty. Also catches auth errors early.
     ///
     /// Returns the initialized sequence number.
@@ -150,7 +150,7 @@ impl TransactionManager {
     /// If they differ, fetches authenticators from chain and finds the one
     /// matching this wallet's public key.
     ///
-    /// Call this during connect() after creating the TransactionManager.
+    /// Call this during `connect()` after creating the `TransactionManager`.
     ///
     /// # Errors
     ///
@@ -252,7 +252,7 @@ impl TransactionManager {
         Ok(())
     }
 
-    /// Checks if an authenticator contains a SignatureVerification matching the public key.
+    /// Checks if an authenticator contains a `SignatureVerification` matching the public key.
     ///
     /// Expected authenticator config format (JSON array of sub-authenticators):
     /// ```json
@@ -460,7 +460,7 @@ impl TransactionManager {
 
     /// Builds and signs a transaction with the given messages and sequence.
     ///
-    /// Uses cached account_number (fetched once from chain) to avoid repeated queries.
+    /// Uses cached `account_number` (fetched once from chain) to avoid repeated queries.
     ///
     /// # Arguments
     ///

@@ -17,7 +17,7 @@ Reusing or predicting that nonce can expose your API private key and put your fu
 :::
 
 For L2 signing benchmarks and the official Go SDK comparison, see
-[`crates/adapters/lighter/benches/BENCHMARKS.md`](../../crates/adapters/lighter/benches/BENCHMARKS.md).
+[`crates/adapters/lighter/benches/BENCHMARKS.md`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/lighter/benches/BENCHMARKS.md).
 Compare benchmark deltas only on the same machine; absolute timings vary.
 
 ## Overview
@@ -516,14 +516,17 @@ and Nautilus numeric codes differ.
 - OCO siblings use `reduce_only` and share the same side and quantity. The pair contains one stop-loss
   (`STOP_MARKET` or `STOP_LIMIT`) and one take-profit (`MARKET_IF_TOUCHED` or `LIMIT_IF_TOUCHED`).
 
-Venue expiries depend on the leg:
+| Group leg                             | Venue expiry                                       |
+| ------------------------------------- | -------------------------------------------------- |
+| `MARKET` parent or `IOC` limit parent | `0`                                                |
+| Other `LIMIT` parent                  | Same expiry as the children                        |
+| Conditional child or OCO sibling      | Shared nonzero expiry for all children or siblings |
 
-- Children share a nonzero expiry.
-- Market and IOC limit parents use zero expiry.
-- Other limit parents share the child expiry.
+Default 28-day expiries share one timestamp. `DAY` and native `GTD` legs keep their own deadlines.
+The adapter denies groups with different nonzero expiries, such as a `DAY` limit entry with
+`GTC` bracket exits.
 
-Default expiries use one timestamp. Explicit GTD expiries must match all other nonzero group expiries
-before dispatch.
+A `DAY` bracket's untriggered exits expire at UTC midnight, even if its position remains open.
 
 The wire shapes follow the [Go SDK validation](https://github.com/elliottech/lighter-go/blob/9d38261d1a4cc5c7211b383ba07a4d6e41604708/types/txtypes/create_grouped_orders.go).
 The adapter also requires reduce-only OTO children and matching requested quantities to preserve Nautilus exit semantics.
@@ -613,8 +616,9 @@ submission. Non-default modes require zero integrator fees, which the adapter us
 
 Robinhood Mainnet can still reject non-default modes with `21159` (nonzero fees), even with zero integrator
 fees. Use the default modes unless the venue permits the requested settings for the account.
-Rejections without a transaction hash can leave concurrent or batched submissions unresolved. Restart
-and reconcile venue state before managing affected orders again.
+A rejection that echoes the request ID rejects that request's orders. Rejections with neither a request
+ID nor a transaction hash can leave concurrent or batched submissions unresolved. Restart and reconcile
+venue state before managing affected orders again.
 
 **Reduction**: `reduce` nets overlapping quantities without a fill. Working-order quantities and
 reports show the remainder plus actual fills; price-only amendments preserve this quantity.
@@ -632,7 +636,7 @@ a resting order from the same account, price-only and combined price/quantity ch
 | Time in force  | Perpetuals | Spot | Notes                                                                         |
 | -------------- | ---------- | ---- | ----------------------------------------------------------------------------- |
 | `GTC`          | ✓          | ✓    | Limit-style uses `GoodTillTime`; market-style uses `IOC`.                     |
-| `DAY`          | ✓          | ✓    | Limit and conditional orders only; uses the 28-day fallback expiry.           |
+| `DAY`          | ✓          | ✓    | Limit and conditional orders only. Expiry is the next UTC midnight.           |
 | `GTD`          | ✓          | ✓    | Limit and conditional orders only; see [GTD policy](#gtd-policy).             |
 | `IOC`          | ✓          | ✓    | Plain `MARKET`/`LIMIT` use expiry `0`; conditional limit uses trigger expiry. |
 | `FOK`          | -          | -    | *Not supported by Lighter*.                                                   |
@@ -648,8 +652,14 @@ market-style `GoodTillTime`. Nautilus time-in-force support and expiry depend on
 - Conditional limit orders accept Nautilus `IOC`: the trigger rests with positive expiry, then
   the child executes as `ImmediateOrCancel`.
 
-Without explicit GTD expiry, limit-style `GTC`, `DAY`, and `GTD`, and conditional `GTC`, `DAY`, and
+Without an explicit GTD expiry, limit-style `GTC` and `GTD`, conditional `GTC`, and conditional
 limit-style `IOC` use now plus 28 days. Lighter rejected `-1` in these paths with `21711 invalid expiry`.
+
+The adapter sets the native `DAY` expiry even when `use_gtd = false`. It denies an order when less
+than five minutes and one second remain to its deadline at preparation or signing.
+Reports map `DAY` orders with venue `GoodTillTime` or `PostOnly` to `GTD` with `expire_time`.
+Reports with venue `ImmediateOrCancel` show `IOC` and omit `expire_time`, including for
+conditional market orders with a trigger expiry.
 
 #### GTD policy
 
@@ -845,7 +855,9 @@ The local window permits 16 unconfirmed allocations per key, never out-of-order 
 Unsigned children wait for capacity or nonce recovery without being discarded. Shutdown stops dispatch
 and drops queued work.
 
-Batch responses correlate by request ID and signed transaction hash.
+Batch responses correlate by request ID and signed transaction hash. A single `sendTx` request ID
+carries its signed transaction hash, which correlates rejections: the venue echoes the request ID in
+them, but not the hash.
 
 Acknowledgement confirms transaction admission, not order acceptance, modification, or cancellation:
 
@@ -1318,6 +1330,9 @@ for bursts and other clients sharing the L1 address.
 For bounded Standard testing, 15 transaction requests and 5 REST calls/minute leave room for
 independent account checks.
 
+A `23000` response that echoes a `sendTx` or `sendTxBatch` request ID rejects the named request.
+A rejected submission rejects the new order. A rejected amendment or cancellation leaves the working
+order live and able to fill.
 Uncorrelated WebSocket `23000` responses log without rejecting an order or batch because they can concern
 non-transaction traffic. Reconcile pending outcomes; do not resend blindly.
 

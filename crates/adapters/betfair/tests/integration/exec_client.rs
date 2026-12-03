@@ -5638,7 +5638,7 @@ fn make_submit_order_list_cmd(
 }
 
 /// `submit_order_list` with the batch-success fixture must emit
-/// OrderSubmitted + OrderAccepted for every leg, with each leg's
+/// `OrderSubmitted` + `OrderAccepted` for every leg, with each leg's
 /// venue order id taken from the matching instruction report.
 #[rstest]
 #[tokio::test]
@@ -5743,7 +5743,7 @@ async fn test_submit_order_list_success_emits_accepted_for_each_leg() {
 }
 
 /// `submit_order_list` with a partial-failure fixture must emit
-/// OrderAccepted for the success leg and OrderRejected for the failure leg.
+/// `OrderAccepted` for the success leg and `OrderRejected` for the failure leg.
 #[rstest]
 #[tokio::test]
 async fn test_submit_order_list_partial_failure_emits_mixed_events() {
@@ -5867,7 +5867,7 @@ fn make_batch_cancel_cmd(
 }
 
 /// A batch-cancel that succeeds for every leg must not emit any
-/// CancelRejected events; the venue acknowledges via the OCM stream.
+/// `CancelRejected` events; the venue acknowledges via the OCM stream.
 #[rstest]
 #[tokio::test]
 async fn test_batch_cancel_orders_success_no_rejected_events() {
@@ -6009,7 +6009,7 @@ async fn test_batch_cancel_orders_splits_more_than_sixty_instructions() {
     server.await.unwrap();
 }
 
-/// A mixed per-item batch result must emit CancelRejected for the explicit
+/// A mixed per-item batch result must emit `CancelRejected` for the explicit
 /// failing leg only, leaving the successful leg alone.
 #[rstest]
 #[tokio::test]
@@ -6320,7 +6320,7 @@ async fn test_batch_cancel_orders_missing_venue_id_emits_no_rejected_locally() {
 }
 
 /// A modify with quantity reduction (no price change) must succeed without
-/// emitting a ModifyRejected; the venue acknowledges via the OCM stream.
+/// emitting a `ModifyRejected`; the venue acknowledges via the OCM stream.
 #[rstest]
 #[tokio::test]
 async fn test_modify_order_quantity_reduction_does_not_reject() {
@@ -7030,7 +7030,7 @@ async fn test_modify_order_quantity_increase_denied() {
 
 /// A handicap-bearing instrument id (e.g. `1.M-S-1.5.BETFAIR`) must round-trip
 /// the handicap into the place instruction so Betfair routes to the correct
-/// runner (handicap markets are keyed by selection_id + handicap).
+/// runner (handicap markets are keyed by `selection_id` + handicap).
 #[rstest]
 #[tokio::test]
 async fn test_submit_order_with_handicap_includes_handicap_in_instruction() {
@@ -8585,7 +8585,7 @@ async fn test_generate_order_status_reports_recovers_from_no_session(
     client.disconnect().await.unwrap();
 }
 
-/// `generate_fill_reports` has its own copy of the NO_SESSION recovery
+/// `generate_fill_reports` has its own copy of the `NO_SESSION` recovery
 /// branch (`execution.rs:1311`). The duplicated logic means a regression in
 /// only the fill-reports path could pass while the order-status-reports test
 /// still goes green; cover it with the same one-shot setup.
@@ -8659,7 +8659,7 @@ async fn test_generate_fill_reports_recovers_from_no_session(#[values(false, tru
 }
 
 /// `query_order` runs through `list_current_orders_with_retry`
-/// (`execution.rs:2522`), which is the third copy of the NO_SESSION recovery
+/// (`execution.rs:2522`), which is the third copy of the `NO_SESSION` recovery
 /// branch. Verify that path also recovers transparently.
 #[rstest]
 #[tokio::test]
@@ -8762,7 +8762,7 @@ async fn test_query_order_recovers_from_no_session() {
 /// Replace-flow reconciliation: after a successful `replaceOrders`, the OCM
 /// will publish a cancel for the *old* bet id (Betfair models a price modify
 /// as cancel-old + place-new). The handler must recognize that cancel as part
-/// of the replace and suppress it; emitting a CancelRejected or Canceled
+/// of the replace and suppress it; emitting a `CancelRejected` or Canceled
 /// here would make the strategy think its order was killed even though a
 /// fresh bet has just been placed.
 #[rstest]
@@ -11008,7 +11008,7 @@ async fn test_submit_limit_at_the_close_sends_limit_on_close_payload() {
     server.await.unwrap();
 }
 
-/// A Market AtTheClose order must serialize as a `marketOnCloseOrder` (BSP)
+/// A Market `AtTheClose` order must serialize as a `marketOnCloseOrder` (BSP)
 /// with the order quantity used as `liability`, not as a regular limit.
 #[rstest]
 #[tokio::test]
@@ -11071,7 +11071,7 @@ async fn test_submit_order_market_on_close_sends_bsp_instruction() {
 }
 
 /// A submit failure that is "ambiguous" (5xx, network error, timeout) leaves
-/// the order in SUBMITTED rather than emitting OrderRejected, because the
+/// the order in SUBMITTED rather than emitting `OrderRejected`, because the
 /// venue may have processed the order and OCM will reconcile it.
 #[rstest]
 #[tokio::test]

@@ -19,15 +19,15 @@
 //! [`LighterTradesQuery`] that `generate_fill_reports` builds during
 //! mass-status reconciliation, then prints the response or the full error
 //! chain. Used to diagnose the `failed to fetch Lighter fills` failure
-//! without spinning up the whole LiveNode.
+//! without spinning up the whole `LiveNode`.
 //!
 //! Run with `cargo run -p nautilus-lighter --bin lighter-trades-probe --features examples`.
 //!
 //! Read-only: no orders are placed.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
-use nautilus_common::logging::{init_logging, logger::LoggerConfig};
+use nautilus_common::logging::{init_logging, logger::LoggerConfig, writer::FileWriterConfig};
 use nautilus_core::{UUID4, string::secret::REDACTED};
 use nautilus_lighter::{
     common::{credential::Credential, enums::LighterEnvironment},
@@ -61,7 +61,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             stdout_level: log::LevelFilter::Info,
             ..Default::default()
         },
-        Default::default(),
+        FileWriterConfig::default(),
     )?;
 
     let environment = LighterEnvironment::Mainnet;
@@ -75,7 +75,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let raw = LighterRawHttpClient::new(environment, None, 30, None)?;
-    let client = LighterHttpClient::from_raw_with_registry(raw, Default::default());
+    let client = LighterHttpClient::from_raw_with_registry(raw, Arc::default());
 
     let auth = build_auth_token_for(&credential)?;
     println!("Auth token minted ({} chars)", auth.expose_secret().len());

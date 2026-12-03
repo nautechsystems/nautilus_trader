@@ -312,7 +312,7 @@ pub struct InteractiveBrokersInstrumentProviderConfig {
     ///
     /// Configuring this without the Python feature enabled is an error.
     pub filter_callable: Option<String>,
-    /// Path to cache file for persistent instrument caching (equivalent to pickle_path in Python).
+    /// Path to cache file for persistent instrument caching (equivalent to `pickle_path` in Python).
     /// If provided, instruments will be cached to disk and loaded from cache if still valid.
     pub cache_path: Option<String>,
     /// Year digits in futures IDs: 2 by default, or 1 for existing catalogs and caches.
@@ -747,8 +747,13 @@ mod tests {
                 "load_contracts": [{"conId": 265_598}, {"conId": 265_598}]
             }))
             .unwrap();
-        let provider =
-            Arc::new(InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap());
+
+        let provider = Arc::new(
+            InteractiveBrokersInstrumentProvider::new(
+                InteractiveBrokersInstrumentProviderConfig::default(),
+            )
+            .unwrap(),
+        );
 
         let error = if execution {
             let core = ExecutionClientCore::new(

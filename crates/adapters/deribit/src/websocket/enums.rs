@@ -201,7 +201,7 @@ impl DeribitWsChannel {
     ///
     /// # Arguments
     ///
-    /// * `kind` - Instrument kind: "future", "option", "spot", "future_combo", "option_combo", or "any"
+    /// * `kind` - Instrument kind: `"future"`, `"option"`, `"spot"`, `"future_combo"`, `"option_combo"`, or `"any"`
     /// * `currency` - Currency: "BTC", "ETH", "USDC", "USDT", "EURR", or "any"
     #[must_use]
     pub fn format_instrument_state_channel(kind: &str, currency: &str) -> String {

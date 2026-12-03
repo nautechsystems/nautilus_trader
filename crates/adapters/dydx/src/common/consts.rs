@@ -51,7 +51,7 @@ pub const USDC_GAS_DENOM: &str =
 pub const USDC_DENOM: &str = "uusdc";
 
 /// HD wallet derivation path for dYdX accounts (Cosmos SLIP-0044).
-/// Format: m/44'/118'/0'/0/{account_index}
+/// Format: `m/44'/118'/0'/0/{account_index}`
 pub const DYDX_DERIVATION_PATH_PREFIX: &str = "m/44'/118'/0'/0";
 
 /// Coin type for Cosmos ecosystem (SLIP-0044).

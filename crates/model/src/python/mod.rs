@@ -278,6 +278,7 @@ pub fn model(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Instruments
     m.add_class::<instruments::tick_scheme::PyFixedTickScheme>()?;
     m.add_class::<instruments::tick_scheme::PyTieredTickScheme>()?;
+    m.add_class::<instruments::tick_scheme::PySignificantFiguresTickScheme>()?;
     m.add_function(wrap_pyfunction!(
         instruments::tick_scheme::py_register_tick_scheme,
         m

@@ -107,7 +107,7 @@ use nautilus_model::{
         own::{OwnOrderBook, should_handle_own_book_order},
     },
     orders::{Order, OrderAny, OrderError, OrderList},
-    position::{Position, PositionReplayEvent},
+    position::{Position, PositionFillOutcome, PositionReplayEvent},
     types::{
         Currency, ERROR_PRICE, Money, Price, Quantity,
         fixed::{FIXED_PRECISION, MAX_FLOAT_PRECISION, check_fixed_precision},
@@ -413,6 +413,25 @@ impl Cache {
         self.client_accounts.get(client_id)
     }
 
+    /// Iterates over registered execution clients and their account IDs in arbitrary order.
+    pub fn client_accounts(&self) -> impl ExactSizeIterator<Item = (&ClientId, &AccountId)> {
+        self.client_accounts.iter()
+    }
+
+    /// Iterates over registered execution clients, their venues, and OMS types in arbitrary order.
+    pub fn client_execution_settings(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (ClientId, Venue, OmsType)> + '_ {
+        self.client_execution_settings
+            .iter()
+            .map(|(&client_id, &(venue, oms_type))| (client_id, venue, oms_type))
+    }
+
+    /// Iterates over strategy OMS overrides in arbitrary order.
+    pub fn strategy_oms_types(&self) -> impl ExactSizeIterator<Item = (&StrategyId, &OmsType)> {
+        self.strategy_oms_types.iter()
+    }
+
     /// Returns the sole registered execution client for the account and optional venue.
     #[must_use]
     pub fn unique_client_id_for_account(
@@ -502,6 +521,17 @@ impl Cache {
         self.client_routes.get(venue)
     }
 
+    /// Iterates over explicit venue routes in arbitrary order.
+    pub fn client_routes(&self) -> impl ExactSizeIterator<Item = (&Venue, &ClientId)> {
+        self.client_routes.iter()
+    }
+
+    /// Returns the fallback execution client for venues without an explicit route.
+    #[must_use]
+    pub const fn default_client_id(&self) -> Option<ClientId> {
+        self.default_client_id
+    }
+
     /// Registers the execution client `client_id` as the route for commands on `venue`, replacing
     /// any previous route for the venue.
     ///
@@ -538,6 +568,11 @@ impl Cache {
         !self.external_data_clients.is_empty()
     }
 
+    /// Iterates over external data client IDs in arbitrary order.
+    pub fn external_data_client_ids(&self) -> impl ExactSizeIterator<Item = &ClientId> {
+        self.external_data_clients.iter()
+    }
+
     /// Registers `client_id` as an external data client.
     ///
     /// Registrations survive [`Self::clear_index`] and [`Self::reset`].
@@ -550,6 +585,11 @@ impl Cache {
     #[must_use]
     pub fn is_external_exec_client(&self, client_id: &ClientId) -> bool {
         self.external_exec_clients.contains(client_id)
+    }
+
+    /// Iterates over external execution client IDs in arbitrary order.
+    pub fn external_exec_client_ids(&self) -> impl ExactSizeIterator<Item = &ClientId> {
+        self.external_exec_clients.iter()
     }
 
     /// Registers `client_id` as an external execution client.
@@ -813,6 +853,7 @@ impl Cache {
     }
 
     fn restore_positions(&mut self, positions: AHashMap<PositionId, Position>) {
+        self.index.position_pnl_bounds.clear();
         self.positions = positions
             .into_iter()
             .map(|(id, position)| (id, SharedCell::new(position)))
@@ -1094,6 +1135,12 @@ impl Cache {
     #[must_use]
     pub const fn has_backing(&self) -> bool {
         self.database.is_some()
+    }
+
+    /// Returns the effective cache configuration.
+    #[must_use]
+    pub const fn config(&self) -> &CacheConfig {
+        &self.config
     }
 
     /// Loads an instrument from memory, falling back to the database and caching the result.
@@ -2370,6 +2417,7 @@ impl Cache {
             self.index
                 .instrument_positions
                 .remove(&position.instrument_id);
+
             let instrument_orders_empty = self
                 .index
                 .instrument_orders
@@ -2381,6 +2429,9 @@ impl Cache {
             }
         }
 
+        self.index
+            .position_pnl_bounds
+            .remove(&position.instrument_id);
         if Self::remove_from_bucket(
             &mut self.index.strategy_positions,
             &position.strategy_id,
@@ -3248,8 +3299,15 @@ impl Cache {
         self.yield_curve_ref(&instrument_id.to_string())
     }
 
-    pub(crate) fn yield_curve_ref(&self, key: &str) -> Option<&YieldCurve> {
+    /// Returns the stored yield curve for `key`, or `None` if absent.
+    #[must_use]
+    pub fn yield_curve_ref(&self, key: &str) -> Option<&YieldCurve> {
         self.yield_curves.get(key)
+    }
+
+    /// Iterates over stored yield curves in arbitrary order.
+    pub fn yield_curves(&self) -> impl ExactSizeIterator<Item = &YieldCurve> {
+        self.yield_curves.values()
     }
 
     /// Adds the `currency` to the cache.
@@ -4243,6 +4301,10 @@ impl Cache {
         // transfer and the swap share one borrow, so a failure above cannot strip the prior.
         let position_cell = if let Some(position_cell) = self.positions.get(&position_id).cloned() {
             let mut prior = position_cell.borrow_mut();
+            if prior.instrument_id != instrument_id {
+                self.index.position_pnl_bounds.clear();
+            }
+
             if prior.account_id != account_id
                 && Self::remove_from_bucket(
                     &mut self.index.account_positions,
@@ -4267,7 +4329,6 @@ impl Cache {
 
         self.index.position_oms.insert(position_id, oms_type);
         self.index.positions.insert(position_id);
-        self.refresh_position_indexes(&position_cell.borrow());
         self.index.strategies.insert(strategy_id);
         self.index.strategy_orders.entry(strategy_id).or_default();
 
@@ -4300,6 +4361,7 @@ impl Cache {
             .entry(account_id)
             .or_default()
             .insert(position_id);
+        self.refresh_position_indexes(&position_cell.borrow());
 
         log::debug!("Adding general {key}");
         self.general.insert(key, value);
@@ -4796,9 +4858,12 @@ impl Cache {
             anyhow::bail!("Cannot update position {}: not found in cache", position.id);
         };
 
-        self.refresh_position_indexes(position);
+        if position_cell.borrow().instrument_id != position.instrument_id {
+            self.index.position_pnl_bounds.clear();
+        }
 
         *position_cell.borrow_mut() = position.clone();
+        self.refresh_position_indexes(position);
 
         if let Some(database) = &mut self.database {
             handle_persistence_result(
@@ -4816,10 +4881,11 @@ impl Cache {
 
     /// Updates a cached position by applying an order fill in place.
     ///
-    /// Returns a transient copy of the updated state without stored history. The canonical cached
-    /// position retains its complete history. A fill without a position ID uses `position_id`.
+    /// Returns a history-free copy of the current state. An ignored fill leaves the canonical
+    /// position and its history unchanged, without updating indexes or persistence. A fill without
+    /// a position ID uses `position_id`.
     ///
-    /// Persistence failures are logged without failing the operation.
+    /// Ordinary persistence failures are logged; backing DeFi currency integrity errors propagate.
     ///
     /// # Errors
     ///
@@ -4830,6 +4896,30 @@ impl Cache {
         position_id: PositionId,
         fill: &OrderFilled,
     ) -> anyhow::Result<Position> {
+        match self.update_position_from_fill_if_applied(position_id, fill)? {
+            Some(position) => Ok(position),
+            None => self
+                .position(&position_id)
+                .map(|position| position.clone_without_events())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Position {position_id} missing after ignored fill")
+                }),
+        }
+    }
+
+    /// Applies a fill, updating persistence and indexes only if the position changed.
+    ///
+    /// Returns a history-free copy on application or `None` for an ignored fill.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the position is missing, the fill fails validation, or the backing
+    /// reports a DeFi currency integrity error.
+    pub fn update_position_from_fill_if_applied(
+        &mut self,
+        position_id: PositionId,
+        fill: &OrderFilled,
+    ) -> anyhow::Result<Option<Position>> {
         let Some(position_cell) = self.positions.get(&position_id).cloned() else {
             anyhow::bail!("Cannot update position {position_id}: not found in cache");
         };
@@ -4845,7 +4935,9 @@ impl Cache {
 
         let position = {
             let mut position = position_cell.borrow_mut();
-            position.try_apply(fill)?;
+            if position.try_apply_with_outcome(fill)? == PositionFillOutcome::Ignored {
+                return Ok(None);
+            }
             position.clone_without_events()
         };
 
@@ -4858,7 +4950,7 @@ impl Cache {
             )?;
         }
 
-        Ok(position)
+        Ok(Some(position))
     }
 
     /// Updates a cached position by applying an adjustment in place.
@@ -4963,6 +5055,7 @@ impl Cache {
     }
 
     fn refresh_position_indexes(&mut self, position: &Position) {
+        self.refresh_position_pnl_bound(position);
         if position.is_open() {
             self.index.positions_open.insert(position.id);
             self.index.positions_closed.remove(&position.id);
@@ -6803,9 +6896,9 @@ impl Cache {
     /// that may re-enter the same position.
     #[must_use]
     pub fn position_mut(&mut self, position_id: &PositionId) -> Option<PositionRefMut<'_>> {
-        self.positions
-            .get(position_id)
-            .map(|position_cell| PositionRefMut::new(position_cell.borrow_mut()))
+        let position_cell = self.positions.get(position_id)?;
+        self.index.position_pnl_bounds.clear();
+        Some(PositionRefMut::new(position_cell.borrow_mut()))
     }
 
     /// Gets an owned copy of the position with the `position_id` (if found).
@@ -7583,6 +7676,13 @@ impl Cache {
         Ok(self.general.get(key))
     }
 
+    /// Iterates over in-memory general cache keys in arbitrary order.
+    ///
+    /// Includes cache-owned keys, such as position snapshot blobs and position OMS entries.
+    pub fn general_keys(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.general.keys().map(String::as_str)
+    }
+
     // -- DATA QUERIES ----------------------------------------------------------------------------
 
     /// Returns the price for the `instrument_id` and `price_type` (if found).
@@ -7734,6 +7834,11 @@ impl Cache {
         self.custom_data
             .get(data_type)
             .map_or_default(|history| history.iter().cloned().collect())
+    }
+
+    /// Iterates over the data types with retained custom data in arbitrary order.
+    pub fn custom_data_types(&self) -> impl ExactSizeIterator<Item = &DataType> {
+        self.custom_data.keys()
     }
 
     /// Returns the current order book for the `instrument_id`, or `None` if absent.
@@ -7906,9 +8011,22 @@ impl Cache {
     /// Returns the most recently added instrument status for the `instrument_id`, or `None` if absent.
     #[must_use]
     pub fn instrument_status(&self, instrument_id: &InstrumentId) -> Option<&InstrumentStatus> {
+        self.instrument_status_at_index(instrument_id, 0)
+    }
+
+    /// Returns the instrument status at `index` for the `instrument_id`.
+    ///
+    /// Index 0 is the most recently added status. Entries are not sorted by timestamp.
+    /// Returns `None` when no status exists at the index.
+    #[must_use]
+    pub fn instrument_status_at_index(
+        &self,
+        instrument_id: &InstrumentId,
+        index: usize,
+    ) -> Option<&InstrumentStatus> {
         self.instrument_statuses
             .get(instrument_id)
-            .and_then(|statuses| statuses.front())
+            .and_then(|statuses| statuses.get(index))
     }
 
     /// Returns the close cached for `instrument_id`, if present.
@@ -8027,6 +8145,14 @@ impl Cache {
     #[must_use]
     pub fn bar_count(&self, bar_type: &BarType) -> usize {
         self.bars.get(bar_type).map_or(0, BoundedVecDeque::len)
+    }
+
+    /// Returns the number of retained custom data records for `data_type`.
+    #[must_use]
+    pub fn custom_data_count(&self, data_type: &DataType) -> usize {
+        self.custom_data
+            .get(data_type)
+            .map_or(0, BoundedVecDeque::len)
     }
 
     /// Returns whether the cache contains an order book for the `instrument_id`.
@@ -8264,6 +8390,15 @@ impl Cache {
         self.mark_xrates.get(&(from_currency, to_currency)).copied()
     }
 
+    /// Iterates over stored mark exchange rates as `(from, to, rate)` in arbitrary order.
+    ///
+    /// Each stored direction has its own entry. Either direction can be cleared independently.
+    pub fn mark_xrates(&self) -> impl ExactSizeIterator<Item = (Currency, Currency, f64)> + '_ {
+        self.mark_xrates
+            .iter()
+            .map(|(&(from, to), &rate)| (from, to, rate))
+    }
+
     /// Sets the mark exchange rate for the given currency pair and automatically sets the inverse rate.
     ///
     /// # Panics
@@ -8305,6 +8440,11 @@ impl Cache {
         self.currencies
             .get(code)
             .ok_or_else(|| CurrencyLookupError::not_found(*code))
+    }
+
+    /// Iterates over currency definitions held in the cache in arbitrary order.
+    pub fn currencies(&self) -> impl ExactSizeIterator<Item = &Currency> {
+        self.currencies.values()
     }
 
     // -- INSTRUMENT QUERIES ----------------------------------------------------------------------
@@ -8366,6 +8506,30 @@ impl Cache {
             .filter(|i| &i.id().venue == venue)
             .filter(|i| i.underlying() == Some(*root))
             .filter(|i| i.instrument_class() == class)
+            .collect()
+    }
+
+    /// Returns instrument IDs for cached order books, own order books, ticks, bars,
+    /// mark and index prices, funding rates, statuses, closes, and Greeks.
+    ///
+    /// Includes IDs without an instrument definition. Custom data is keyed separately by
+    /// [`DataType`] and is discoverable through [`Self::custom_data_types`].
+    #[must_use]
+    pub fn market_data_instrument_ids(&self) -> AHashSet<InstrumentId> {
+        self.books
+            .keys()
+            .chain(self.own_books.keys())
+            .chain(self.quotes.keys())
+            .chain(self.trades.keys())
+            .chain(self.mark_prices.keys())
+            .chain(self.index_prices.keys())
+            .chain(self.funding_rates.keys())
+            .chain(self.instrument_statuses.keys())
+            .chain(self.instrument_closes.keys())
+            .chain(self.greeks.keys())
+            .chain(self.option_greeks.keys())
+            .copied()
+            .chain(self.bars.keys().map(BarType::instrument_id))
             .collect()
     }
 

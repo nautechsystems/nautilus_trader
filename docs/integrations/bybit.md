@@ -113,9 +113,9 @@ Bybit uses the execution client's `load_ids` for this scope.
   [24-hour retention](https://bybit-exchange.github.io/docs/v5/order/order-list).
   The default venue order-history query covers seven days. With a lookback longer than seven days,
   the fill query returns only the first seven days after the cutoff, so recent fills can be absent.
-- Bulk option fill queries use Bybit's
-  [BTC default](https://bybit-exchange.github.io/docs/v5/order/execution).
-  Bounded mass status marks history incomplete whenever `OPTION` is configured.
+- With a non-empty `load_ids`, bulk option fill queries request each base coin in the scope.
+  Unscoped queries use Bybit's [BTC default](https://bybit-exchange.github.io/docs/v5/order/execution),
+  so bounded mass status marks the entire report incomplete when `OPTION` is configured.
 - Order parse and commission construction errors fail the request.
 
 See [Reconciliation reports](#reconciliation-reports) for report collection and order status mapping.
@@ -447,6 +447,22 @@ reconciliation handles the unknown price.
 
 Set `margin_mode` on the execution client config to apply a `BybitMarginMode` to the account when
 the client connects.
+
+#### Portfolio margin account state
+
+In portfolio margin mode, Bybit reports margin only at account level. The adapter detects the mode when every
+coin in the wallet data has an empty `totalPositionMM`, whether or not `margin_mode` is set.
+
+- **Margins**: One account-wide USD `MarginBalance` carries `totalInitialMargin` and `totalMaintenanceMargin`
+  without rounding to cents. The adapter omits it when both values are zero.
+- **Balances**: `AccountBalance.locked` comes from Bybit's per-coin `locked` field, the amount reserved for
+  Spot open orders.
+- **Metadata**: `AccountState.info` carries the USD available balance (`total_available_balance`) and the
+  account initial and maintenance margin rates (`account_im_rate`, `account_mm_rate`) as decimal strings.
+- **Freshness**: Unrealized PnL changes alone do not trigger a Bybit wallet update, so margin can lag price
+  moves. Send `query_account` without an `action` to emit a fresh `AccountState` from REST.
+
+In other margin modes, the adapter reports margin per coin, in that coin's currency.
 
 #### Hedge mode (BothSides)
 

@@ -341,7 +341,7 @@ and prioritize ongoing maintenance.
 | Order book snapshot (REST)     | -         | *Not supported.* The venue has no book snapshot endpoint.               |
 | Historical book deltas (REST)  | -         | *Not supported.* The venue has no historical book endpoint.             |
 | Quotes (`ticker_slim`)         | ✓         | Channel: `ticker_slim.{instrument}.{interval}`.                         |
-| Quote snapshot (REST)          | ✓         | `public/get_tickers`, up to one `QuoteTick` per instrument request.     |
+| Quote snapshot (REST)          | ✓         | `public/get_ticker`, up to one `QuoteTick` per instrument request.      |
 | Historical quotes (REST)       | -         | *Not supported.* The venue exposes ticker snapshots only.               |
 | Trades                         | ✓         | Channel: `trades.{instrument_type}.{currency}`.                         |
 | Historical trades (REST)       | ✓         | Chronological and deduplicated; `limit` retains the newest trades.      |
@@ -354,7 +354,7 @@ and prioritize ongoing maintenance.
 | Instrument status              | -         | *Not supported.* The instrument definition carries `is_active`.         |
 | Instrument close               | -         | *Not supported.* The venue publishes option settlement over REST only.  |
 | Option greeks                  | ✓         | Derived from `option_pricing` on option tickers.                        |
-| Option chain                   | ✓         | Aggregated from quotes and greeks; `public/get_tickers` bootstraps ATM. |
+| Option chain                   | ✓         | Aggregated from quotes and greeks; `public/get_ticker` locates the ATM. |
 
 ### Quotes
 
@@ -527,9 +527,15 @@ types are denied locally with `OrderDenied` before submission, so they cannot fi
 `OrderDenied` and never signs.
 :::
 
-Before signing a market order, the adapter refreshes the ticker snapshot. It applies
-`market_order_slippage_bps` above the ask for a buy or below the bid for a sell, then rounds
-the limit price up for a buy or down for a sell to the instrument's price increment.
+The adapter prices a market order from the cached quote at submission; pricing makes no venue
+request. It applies `market_order_slippage_bps` above the ask for a buy or below the bid for a
+sell, then rounds the limit price up for a buy or down for a sell to the instrument's price
+increment. An order that waits for matching quota signs this bound from submission. If the bound
+is not positive, the adapter emits `OrderRejected` and sends nothing.
+
+A ticker with an empty side does not remove the last published quote from the cache (see
+[Quotes](#quotes)). A market order on that side still signs its bound from that quote. While the
+side stays empty at the venue, the order does not fill.
 
 ### Replacing regular orders
 
@@ -872,6 +878,9 @@ binding is proved, normal rate limits and the full venue response timeout apply.
   individual or batch cancel for the same nonterminal order with `OrderCancelDenied`. Batch cancels
   must first pass the [bulk cancellation checks](#bulk-cancellation).
 
+When a regular order has no venue order ID and can use the fallback, the adapter cancels by label
+on the instrument in the command. The same label on another instrument is outside that request.
+
 See [Order rejection semantics](#order-rejection-semantics) for responses after enqueue.
 
 ### Bulk cancellation
@@ -1013,12 +1022,13 @@ failures. Only `OrderRejected` terminates the order; modify and cancel rejection
   as `OrderRejected` with `due_post_only=true`.
 - Rate-limit responses (`-32000 Rate limit exceeded`), where the gateway rejects the request
   before the matching engine sees it.
-- A successful `private/cancel_by_label` response with `cancelled_orders == 0`, which means
-  no open order matched the client order ID label.
+- A scoped `private/cancel_by_label` response with `cancelled_orders == 0`, which means
+  no open order matched the client order ID label on the requested instrument.
 
 An unscoped `private/cancel_by_label` response with `cancelled_orders == -1` acknowledges the request.
-Positive counts also wait for private order updates. Neither response produces an `OrderCanceled` event
-without confirmed order state. `query_order` uses the shared order-status lookup for reconciliation.
+A positive count confirms how many orders the venue canceled. The adapter waits for a private order update
+or reconciliation to confirm the state of each order. An unexpected `-1` on a scoped request also leaves
+the outcome unresolved. `query_order` uses the shared order-status lookup for reconciliation.
 
 #### Post-only classification
 
@@ -1108,17 +1118,14 @@ The adapter charges the following local budgets.
 | Operation                                                         | Budgets charged         |
 | ----------------------------------------------------------------- | ----------------------- |
 | Order, replace, cancel, cancel-by-nonce, and cancel-by-instrument | Matching and instrument |
-| Unscoped `cancel_by_label`                                        | Matching and endpoint   |
+| Scoped `cancel_by_label`                                          | Matching and instrument |
+| Unscoped `cancel_by_label`                                        | Endpoint only           |
 | `cancel_all`                                                      | Endpoint only           |
 | `cancel_trigger_order` and trigger-order reads                    | Non-matching            |
 
 Per-instrument configuration applies to perpetuals, spot, and options independently of the wallet matching
 allowance. Raw HTTP requests with `instrument_name` in the body also consume instrument credit. Trigger
 creation uses `private/order` and reserves matching quota before signing.
-
-The adapter's typed `cancel_by_label` request has no instrument scope. Derive charges its matching budget
-for label cancellations scoped to an instrument and its per-method budget for unscoped cancellations.
-[Derive rate limit classes](https://docs.derive.xyz/rate-limits)
 
 The first explicit wallet and instrument settings apply to the shared limiter. A later constructor
 with unset options preserves them. The limiter ignores conflicting explicit settings and logs a
@@ -1328,10 +1335,10 @@ shape. Derive rejects subscriptions to the legacy `ticker` channel.
 
 Null or empty required mark/index prices reject the whole WebSocket ticker frame, including its
 quote, funding rate, and greeks. Missing required fields also reject the frame. The adapter logs a
-warning. On REST, one malformed ticker causes the adapter to discard the entire `public/get_tickers`
-response. Quote requests emit no response, option-chain reference prices are unavailable, and market-order
-quote refreshes fail. Subsequent valid updates and requests continue normally. Zero (`0` or `"0"`) remains
-valid, and null optional fields produce no corresponding event.
+warning. On REST, a malformed `public/get_ticker` response fails the request. Quote requests emit no
+response, and option-chain reference prices are unavailable. Subsequent valid updates and requests
+continue normally. Zero (`0` or `"0"`) remains valid, and null optional fields produce no
+corresponding event.
 
 #### Instrument class restrictions
 

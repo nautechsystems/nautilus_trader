@@ -1141,6 +1141,16 @@ External orders that predate the lookback window cause position drift. Increase 
 retained state, or let an authoritative position report reconcile the current quantity. Flatten the
 account only as a deliberate operational recovery step.
 
+:::warning[Missing opening fills can block startup]
+If startup reconstructs a net position in a linear instrument from fills that omit the opening and
+include both an increase and a partial reduction, reconciliation can match the reported quantity
+while leaving the average entry price outside tolerance. If the report requires an entry-price
+match, [startup validation](#startup-position-validation) stops the node before actors and strategies start.
+
+Restore retained execution state that includes the opening fills if available. If you are rebuilding
+without a cached position and the venue can return the missing fills, increase `reconciliation_lookback_mins`.
+:::
+
 ### Split NETTING ownership
 
 Multiple strategies can hold cached positions for the same account and instrument, but venues

@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Python bindings for dYdX ClientOrderId encoder.
+//! Python bindings for dYdX `ClientOrderId` encoder.
 
 use std::sync::Arc;
 
@@ -23,10 +23,10 @@ use pyo3::prelude::*;
 
 use crate::execution::encoder::ClientOrderIdEncoder;
 
-/// Python wrapper for the ClientOrderIdEncoder.
+/// Python wrapper for the `ClientOrderIdEncoder`.
 ///
-/// Provides bidirectional encoding of Nautilus ClientOrderId strings to
-/// dYdX's (client_id, client_metadata) u32 pair.
+/// Provides bidirectional encoding of Nautilus `ClientOrderId` strings to
+/// dYdX's (`client_id`, `client_metadata`) u32 pair.
 #[pyclass(name = "DydxClientOrderIdEncoder")]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.dydx")]
 #[derive(Debug)]
@@ -44,7 +44,7 @@ impl PyDydxClientOrderIdEncoder {
 #[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 impl PyDydxClientOrderIdEncoder {
-    /// Create a new ClientOrderIdEncoder.
+    /// Create a new `ClientOrderIdEncoder`.
     #[new]
     fn py_new() -> Self {
         Self {
@@ -52,7 +52,7 @@ impl PyDydxClientOrderIdEncoder {
         }
     }
 
-    /// Encode a ClientOrderId string to (client_id, client_metadata) tuple.
+    /// Encode a `ClientOrderId` string to (`client_id`, `client_metadata`) tuple.
     ///
     /// # Encoding Rules
     ///
@@ -70,7 +70,7 @@ impl PyDydxClientOrderIdEncoder {
         Ok((encoded.client_id, encoded.client_metadata))
     }
 
-    /// Decode (client_id, client_metadata) back to the original ClientOrderId string.
+    /// Decode (`client_id`, `client_metadata`) back to the original `ClientOrderId` string.
     ///
     /// # Decoding Rules
     ///
@@ -86,7 +86,7 @@ impl PyDydxClientOrderIdEncoder {
             .map(|id| id.to_string())
     }
 
-    /// Get the encoded pair for a ClientOrderId without allocating a new mapping.
+    /// Get the encoded pair for a `ClientOrderId` without allocating a new mapping.
     ///
     /// Returns `None` if the ID is not in the cache and is not a deterministic format
     /// (numeric or O-format).
@@ -100,7 +100,7 @@ impl PyDydxClientOrderIdEncoder {
 
     /// Remove the mapping for a given encoded pair.
     ///
-    /// Returns the original ClientOrderId string if it was mapped.
+    /// Returns the original `ClientOrderId` string if it was mapped.
     /// For deterministic formats, this returns the decoded value but doesn't
     /// actually remove anything (since they don't use in-memory mappings).
     #[pyo3(name = "remove")]
@@ -110,7 +110,7 @@ impl PyDydxClientOrderIdEncoder {
             .map(|id| id.to_string())
     }
 
-    /// Update the mapping for a ClientOrderId after order modification.
+    /// Update the mapping for a `ClientOrderId` after order modification.
     ///
     /// Returns the current sequential counter value (for debugging/monitoring).
     #[pyo3(name = "current_counter")]
