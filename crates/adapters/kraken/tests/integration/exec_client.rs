@@ -4345,6 +4345,75 @@ async fn test_spot_restored_order_reconciles_offline_fill_before_final_trade(
     assert_eq!(routed, expected_routes);
 }
 
+/// A restored order whose fill no trade read holds, such as one older than the lookback, takes that
+/// fill when Kraken cancels or expires it: the frame states a cumulative quantity beyond the fills
+/// the stream delivered, so the engine infers them as it closes the order.
+#[rstest]
+#[case::canceled("canceled", OrderStatus::Canceled)]
+#[case::expired("expired", OrderStatus::Expired)]
+#[tokio::test]
+async fn test_spot_restored_order_closed_by_kraken_takes_the_fill_its_frame_counts(
+    #[case] closed: &str,
+    #[case] expected: OrderStatus,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let client_order_id = ClientOrderId::from(RESTORED_CLIENT_ORDER_ID);
+    add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        CachedSpotOrder::Accepted,
+        client_order_id,
+    );
+    let cached_fill = restored_order_cached_fill(harness.cache(), &instrument, client_order_id);
+    harness
+        .cache()
+        .borrow_mut()
+        .update_order(&cached_fill)
+        .unwrap();
+    connect_restarted_spot_client(&harness, addr, false).await;
+    *state.spot_open_orders_json.lock().await = Some(restored_order_rows_json(
+        "1.00000000",
+        "0.70000000",
+        false,
+        now_secs(),
+    ));
+    let mut manager = claiming_manager(&harness, false, true, Some(60));
+    let mass_status = spot_mass_status(&harness, Some(60)).await;
+    manager.reconcile_execution_mass_status(&mass_status, harness.exec_engine());
+    assert_filled_qty(&harness.cache().borrow(), &client_order_id, dec!(0.4));
+
+    let frame = captured_restored_order_frame(4, |exec| {
+        exec["exec_type"] = json!(closed);
+        exec["order_status"] = json!(closed);
+        exec["cum_qty"] = json!(0.7);
+        exec["cum_cost"] = json!(18619.93);
+        exec["avg_price"] = json!(26599.9);
+    });
+    state.ws_message_tx.send(frame).unwrap();
+    let settled = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.is_closed())
+        })
+        .await;
+    harness.pump_for(Duration::from_millis(300)).await;
+
+    let cache = harness.cache().borrow();
+    let order = cache.order(&client_order_id).unwrap();
+    assert!(settled, "order not closed: {:?}", harness.routed());
+    assert_eq!(
+        (order.status(), order.filled_qty().as_decimal()),
+        (expected, dec!(0.7)),
+    );
+    let trade_ids = order.trade_ids();
+    assert_eq!(trade_ids.len(), 2, "{trade_ids:?}");
+    assert!(trade_ids.contains(&&TradeId::from(RESTORED_CACHED_TRADE_ID)));
+    assert!(!trade_ids.contains(&&TradeId::from(RESTORED_OFFLINE_TRADE_ID)));
+}
+
 /// How startup reconciliation skips a restored order that filled further while the node was down.
 #[derive(Clone, Copy, Debug)]
 enum SkippedReconciliation {
@@ -4892,17 +4961,30 @@ async fn test_spot_restored_order_resized_offline_takes_its_snapshot_after_the_s
     );
 }
 
-/// A restored order's fill whose frame reaches dispatch while the client's startup read of the open
-/// orders is in flight applies once under its venue trade ID: startup reconciliation applies it
-/// when the read's row counts it and no trade read holds it, and its queued frame applies it when
-/// the row was read before the trade or startup reconciliation filters the order out.
+/// When the frame of a restored order's trade reaches dispatch, relative to the client's startup
+/// read of the open orders.
+#[derive(Clone, Copy, Debug)]
+enum RowCountedTrade {
+    /// While the read is in flight, which reads the order's row after the trade.
+    DuringReadAfterTrade,
+    /// While the read is in flight, which reads the order's row before the trade.
+    DuringReadBeforeTrade,
+    /// After the startup mass status returns, whose row counts the trade.
+    AfterMassStatus,
+}
+
+/// A restored order's fill that no trade read holds applies once under its venue trade ID,
+/// whenever its frame reaches dispatch: startup reconciliation applies it when the frame arrives
+/// during the client's startup read and the read's row counts it, and the frame applies it
+/// otherwise, since startup reconciliation infers no fill from an open row.
 #[rstest]
-#[case::read_after_trade(true, false)]
-#[case::read_before_trade(false, false)]
-#[case::filtered_read_after_trade(true, true)]
+#[case::during_read_after_trade(RowCountedTrade::DuringReadAfterTrade, false)]
+#[case::during_read_before_trade(RowCountedTrade::DuringReadBeforeTrade, false)]
+#[case::filtered_during_read_after_trade(RowCountedTrade::DuringReadAfterTrade, true)]
+#[case::after_mass_status(RowCountedTrade::AfterMassStatus, false)]
 #[tokio::test]
-async fn test_spot_restored_order_fill_during_the_startup_read_applies_once_under_its_trade_id(
-    #[case] read_after_trade: bool,
+async fn test_spot_restored_order_fill_missing_from_trade_history_applies_once_under_its_trade_id(
+    #[case] timing: RowCountedTrade,
     #[case] filtered: bool,
 ) {
     let (addr, state) = start_test_server().await.unwrap();
@@ -4919,15 +5001,16 @@ async fn test_spot_restored_order_fill_during_the_startup_read_applies_once_unde
     let now = now_secs();
     let mut frame: Value =
         serde_json::from_str(&restored_order_trade_frame(&instrument, None)).unwrap();
-    let vol_exec = if read_after_trade {
-        "0.40000000"
-    } else {
-        // A row without the trade was read before it
-        frame["data"][0]["timestamp"] =
-            json!(UnixNanos::from((now + 60) * 1_000_000_000).to_rfc3339());
-        "0.00000000"
+    let vol_exec = match timing {
+        RowCountedTrade::DuringReadAfterTrade | RowCountedTrade::AfterMassStatus => "0.40000000",
+        RowCountedTrade::DuringReadBeforeTrade => {
+            // A row without the trade was read before it
+            frame["data"][0]["timestamp"] =
+                json!(UnixNanos::from((now + 60) * 1_000_000_000).to_rfc3339());
+            "0.00000000"
+        }
     };
-    let reconciled = if read_after_trade && !filtered {
+    let reconciled = if matches!(timing, RowCountedTrade::DuringReadAfterTrade) && !filtered {
         FillState::new(
             OrderStatus::PartiallyFilled,
             dec!(1.0),
@@ -4939,13 +5022,16 @@ async fn test_spot_restored_order_fill_during_the_startup_read_applies_once_unde
     };
     *state.spot_open_orders_json.lock().await =
         Some(restored_order_rows_json("1.00000000", vol_exec, false, now));
-    hold_response_for_message(
-        &state,
-        SPOT_OPEN_ORDERS_PATH,
-        frame.to_string(),
-        tap.once_filled(),
-    )
-    .await;
+
+    if !matches!(timing, RowCountedTrade::AfterMassStatus) {
+        hold_response_for_message(
+            &state,
+            SPOT_OPEN_ORDERS_PATH,
+            frame.to_string(),
+            tap.once_filled(),
+        )
+        .await;
+    }
     let mut manager = spot_manager(
         &harness,
         ExecutionManagerConfig {
@@ -4960,6 +5046,9 @@ async fn test_spot_restored_order_fill_during_the_startup_read_applies_once_unde
         reconciled,
     );
 
+    if matches!(timing, RowCountedTrade::AfterMassStatus) {
+        state.ws_message_tx.send(frame.to_string()).unwrap();
+    }
     let trade_id = TradeId::from(RESTORED_TRADE_ID);
     let traded = harness
         .pump_until(Duration::from_secs(5), |cache| {
@@ -5422,6 +5511,65 @@ async fn test_spot_restored_in_flight_order_fill_during_startup_read_accepts_it_
     assert_eq!(
         applied_fills(&cached),
         [(TradeId::from(RESTORED_TRADE_ID), true)],
+    );
+}
+
+/// A restored order that Kraken grows from 1.0 to 2.0 while the client connects, and then fills for
+/// 1.0, takes the resize before the fill and leaves 1.0 working. During the startup read both reach
+/// the engine as reports, which a node connecting the client applies in stream order ahead of the
+/// order events it holds back.
+#[rstest]
+#[tokio::test]
+async fn test_spot_restored_order_resized_while_connecting_takes_the_resize_before_its_fill() {
+    const TRADE_ID: &str = "TRSZCN-AAAAA-000001";
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    let client_order_id = ClientOrderId::from(RESTORED_CLIENT_ORDER_ID);
+    add_cached_spot_order(
+        harness.cache(),
+        &instrument,
+        CachedSpotOrder::Accepted,
+        client_order_id,
+    );
+    connect_restarted_spot_client(&harness, addr, false).await;
+    let resize = captured_restored_order_frame(2, |exec| {
+        assert_eq!(exec["exec_type"], json!("amended"));
+        exec["order_qty"] = json!(2.0);
+        exec["limit_price"] = json!(26599.9);
+        exec["cum_qty"] = json!(0.0);
+    });
+
+    for frame in [
+        resize,
+        restored_order_trade(&instrument, TRADE_ID, dec!(1.0), dec!(1.0)),
+    ] {
+        state.ws_message_tx.send(frame).unwrap();
+    }
+    let traded = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.filled_qty().is_positive())
+        })
+        .await;
+    harness.pump_for(Duration::from_millis(300)).await;
+
+    let filled = fill_state(&harness.cache().borrow(), &client_order_id);
+    assert!(traded, "trade not applied: {filled:?}");
+    assert_eq!(
+        filled,
+        FillState::new(
+            OrderStatus::PartiallyFilled,
+            dec!(2.0),
+            dec!(1.0),
+            &[TRADE_ID],
+        ),
+    );
+    assert!(
+        !harness.routed().contains(&RoutedKind::Order),
+        "routed {:?}",
+        harness.routed(),
     );
 }
 

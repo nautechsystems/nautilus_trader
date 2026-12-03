@@ -1756,6 +1756,139 @@ mod tests {
         assert!(state.emitted_accepted.contains(&cid));
     }
 
+    /// A status change the stream reports for a tracked order before its next trade.
+    #[derive(Clone, Copy, Debug)]
+    enum StatusChange {
+        /// An `amended` frame that states a larger `order_qty`.
+        Resize,
+        /// An `amended` frame that states a new limit price and no `order_qty`.
+        Reprice,
+        /// A stop-limit's `new` frame that states it triggered.
+        Trigger,
+    }
+
+    /// What dispatch sent the engine for a tracked order around a status change.
+    #[derive(Debug, PartialEq)]
+    enum Emitted {
+        /// A report without fills, with its status, quantity, price and filled quantity.
+        Report(OrderStatus, Quantity, Option<Price>, Quantity),
+        FillReport(TradeId),
+        Updated(Quantity, Option<Price>),
+        Triggered,
+        Filled(TradeId),
+    }
+
+    fn emitted(event: &ExecutionEvent) -> Emitted {
+        match event {
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills))
+                if fills.is_empty() =>
+            {
+                Emitted::Report(
+                    report.order_status,
+                    report.quantity,
+                    report.price,
+                    report.filled_qty,
+                )
+            }
+            ExecutionEvent::Report(ExecutionReport::Fill(fill)) => {
+                Emitted::FillReport(fill.trade_id)
+            }
+            ExecutionEvent::Order(OrderEventAny::Updated(updated)) => {
+                Emitted::Updated(updated.quantity, updated.price)
+            }
+            ExecutionEvent::Order(OrderEventAny::Triggered(_)) => Emitted::Triggered,
+            ExecutionEvent::Order(OrderEventAny::Filled(filled)) => {
+                Emitted::Filled(filled.trade_id)
+            }
+            event => panic!("unexpected event {event:?}"),
+        }
+    }
+
+    /// A tracked order's resize, reprice or trigger that the stream reports during the startup read
+    /// goes as a report ahead of the fill report of a later trade, so the node, which applies the
+    /// reports it holds back while connecting before its order events, applies the change before
+    /// the fill. After the read it goes as an order event.
+    #[rstest]
+    #[case::resize(StatusChange::Resize, true)]
+    #[case::resize_after_the_startup_read(StatusChange::Resize, false)]
+    #[case::reprice(StatusChange::Reprice, true)]
+    #[case::reprice_after_the_startup_read(StatusChange::Reprice, false)]
+    #[case::trigger(StatusChange::Trigger, true)]
+    #[case::trigger_after_the_startup_read(StatusChange::Trigger, false)]
+    fn test_status_change_during_the_startup_read_reports_ahead_of_a_later_fill(
+        #[case] change: StatusChange,
+        #[case] startup_read: bool,
+    ) {
+        let (state, _) = match change {
+            StatusChange::Resize | StatusChange::Reprice => restored_state(),
+            StatusChange::Trigger => tracked_state(
+                OrderType::StopLimit,
+                Some((Some("26500.0"), Some("26550.0"))),
+            ),
+        };
+
+        if startup_read {
+            state.begin_startup_read();
+        }
+        let (emitter, mut rx) = emitter(true);
+        let mut frame = json!({
+            "order_id": VENUE_ORDER_ID,
+            "symbol": "BTC/USDT",
+            "exec_type": "amended",
+            "order_status": "new",
+            "timestamp": "2026-01-01T00:00:02.000000Z",
+        });
+
+        match change {
+            StatusChange::Resize => frame["order_qty"] = json!(2.0),
+            StatusChange::Reprice => {
+                frame["limit_price_type"] = json!("static");
+                frame["limit_price"] = json!(26700.0);
+            }
+            StatusChange::Trigger => {
+                frame["exec_type"] = json!("new");
+                frame["order_status"] = json!("triggered");
+            }
+        }
+
+        dispatch(&serde_json::from_value(frame).unwrap(), &state, &emitter);
+        dispatch(&trade_execution(), &state, &emitter);
+
+        let trade_id = TradeId::new("TGBB7L-HT5LX-J3BZ4A");
+        let unfilled = Quantity::from("0.0");
+        let change = match (change, startup_read) {
+            (StatusChange::Resize, true) => {
+                Emitted::Report(OrderStatus::Accepted, Quantity::from("2.0"), None, unfilled)
+            }
+            (StatusChange::Reprice, true) => Emitted::Report(
+                OrderStatus::Accepted,
+                Quantity::from("1.0"),
+                Some(Price::from("26700.0")),
+                unfilled,
+            ),
+            (StatusChange::Trigger, true) => Emitted::Report(
+                OrderStatus::Triggered,
+                Quantity::from("1.0"),
+                None,
+                unfilled,
+            ),
+            (StatusChange::Resize, false) => Emitted::Updated(Quantity::from("2.0"), None),
+            (StatusChange::Reprice, false) => {
+                Emitted::Updated(Quantity::from("1.0"), Some(Price::from("26700.0")))
+            }
+            (StatusChange::Trigger, false) => Emitted::Triggered,
+        };
+        let fill = if startup_read {
+            Emitted::FillReport(trade_id)
+        } else {
+            Emitted::Filled(trade_id)
+        };
+        assert_eq!(
+            drain(&mut rx).iter().map(emitted).collect::<Vec<_>>(),
+            [change, fill],
+        );
+    }
+
     /// What dispatch sent the engine for a tracked order's restatement after the startup read.
     #[derive(Debug, PartialEq)]
     enum Sent {
