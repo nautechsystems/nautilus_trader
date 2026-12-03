@@ -586,7 +586,19 @@ class StrategyConfig:
 
 @pytest.mark.parametrize("default", ["", " = ...", " = None", " = {}"])
 @pytest.mark.parametrize("scope", ["method", "function"])
-def test_signature_defaults_preserve_multiline_annotations(default: str, scope: str) -> None:
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        "typing.Mapping[\n        str, typing.Sequence[tuple[str, int]]\n    ]",
+        "tuple[\n        str, ...\n    ]",
+    ],
+    ids=["mapping", "variadic_tuple"],
+)
+def test_signature_defaults_preserve_multiline_annotations(
+    default: str,
+    scope: str,
+    annotation: str,
+) -> None:
     """
     Preserve wrapped generic annotations when adding or replacing defaults.
     """
@@ -595,9 +607,7 @@ def test_signature_defaults_preserve_multiline_annotations(default: str, scope: 
     signature = (
         f"def {method_name}(\n"
         f"{receiver}"
-        "    policies: typing.Mapping[\n"
-        "        str, typing.Sequence[tuple[str, int]]\n"
-        "    ]\n"
+        f"    policies: {annotation}\n"
         f"    | None{default},\n"
         "    enabled: bool = True,\n"
         ") -> None: ...\n"
@@ -630,6 +640,29 @@ def test_signature_defaults_preserve_multiline_annotations(default: str, scope: 
     )
     assert [ast.literal_eval(value) for value in after.args.defaults] == [None, False]
     assert generate_stubs.apply_signature_defaults(updated, fixups) == updated
+
+
+def test_signature_defaults_preserve_definition_after_type_ignore() -> None:
+    """
+    Apply both defaults when the first signature has a trailing comment.
+    """
+    content = (
+        "def first(value: int = ...) -> None: ...  # type: ignore[override]\n"
+        "def second(value: int = ...) -> None: ...\n"
+    )
+
+    fixups = {
+        generate_stubs._FREE_FUNCTIONS_KEY: generate_stubs.ClassMethodFixup(
+            signature_defaults={"first": {"value": "1"}, "second": {"value": "2"}},
+        ),
+    }
+
+    updated = generate_stubs.apply_signature_defaults(content, fixups)
+
+    assert updated == (
+        "def first(value: int = 1) -> None: ...  # type: ignore[override]\n"
+        "def second(value: int = 2) -> None: ...\n"
+    )
 
 
 @pytest.mark.parametrize("default", ["", " = ...", " = True", " = None"])

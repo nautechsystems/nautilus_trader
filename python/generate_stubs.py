@@ -27,6 +27,7 @@ import re
 import subprocess
 import sys
 import sysconfig
+import tokenize
 import tomllib
 from dataclasses import dataclass
 from dataclasses import field
@@ -1868,18 +1869,13 @@ def consume_stub_signature(lines: list[str], start: int) -> tuple[list[str], int
     """
     Consume a stub method signature, including multi-line forms.
     """
-    signature_lines = [lines[start]]
-    i = start + 1
+    remaining_lines = (lines[i] + "\n" for i in range(start, len(lines)))
+    for token in tokenize.generate_tokens(lambda: next(remaining_lines, "")):
+        if token.type == tokenize.NEWLINE:
+            end = start + token.end[0]
+            return lines[start:end], end
 
-    while i < len(lines):
-        if signature_lines[-1].rstrip().endswith(":") or signature_lines[-1].rstrip().endswith(
-            "...",
-        ):
-            break
-        signature_lines.append(lines[i])
-        i += 1
-
-    return signature_lines, i
+    return lines[start:], len(lines)
 
 
 def find_stub_method_end(
@@ -1920,17 +1916,7 @@ def split_method_block(
         decorators.append(method_block[body_start])
         body_start += 1
 
-    signature_lines: list[str] = []
-    signature_end = body_start
-    while signature_end < len(method_block):
-        signature_lines.append(method_block[signature_end])
-        if signature_lines[-1].rstrip().endswith(":") or signature_lines[-1].rstrip().endswith(
-            "...",
-        ):
-            signature_end += 1
-            break
-        signature_end += 1
-
+    signature_lines, signature_end = consume_stub_signature(method_block, body_start)
     return decorators, "\n".join(signature_lines), method_block[signature_end:]
 
 
