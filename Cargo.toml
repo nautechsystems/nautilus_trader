@@ -635,6 +635,8 @@ bool_to_int_with_if = "warn"
 explicit_iter_loop = "warn"
 uninlined_format_args = "warn"
 unseparated_literal_suffix = "warn"
+semicolon_inside_block = "warn" # Multi-line blocks only, see clippy.toml
+semicolon_outside_block = "warn" # Single-line blocks only, see clippy.toml
 
 # Pedantic (explicitness and clarity)
 borrow_as_ptr = "warn"
@@ -666,6 +668,7 @@ items_after_statements = "warn"
 ignored_unit_patterns = "warn"
 if_not_else = "warn"
 unreadable_literal = "warn"
+large_digit_groups = "warn"
 
 # Security and robustness
 disallowed_methods = "warn"
