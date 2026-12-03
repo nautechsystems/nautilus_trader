@@ -25,7 +25,10 @@
 
 #![allow(unused_assignments)] // Fields are used in methods; false positive on some toolchains
 
-use std::fmt::{Debug, Display};
+use std::{
+    collections::BTreeMap,
+    fmt::{Debug, Display, Write},
+};
 
 use aws_lc_rs::hmac;
 use ed25519_dalek::{
@@ -36,6 +39,7 @@ use nautilus_core::{
     hex,
     string::secret::{REDACTED, SecretString},
 };
+use serde_json::Value;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::enums::{BinanceEnvironment, BinanceProductType};
@@ -400,36 +404,39 @@ impl Clone for Ed25519Credential {
     }
 }
 
-/// Builds the canonical query string that Binance's WebSocket API signs.
+/// Builds the signature payload for Binance WebSocket request parameters.
 ///
-/// The WS API verifies a request's signature over its parameters **sorted by
-/// key**, so the signed query string must be key-sorted regardless of the order
-/// the parameters happen to iterate in. `serde_json`'s object backend is a
-/// sorted `BTreeMap` by default, but it silently becomes an insertion-ordered
-/// `IndexMap` if *any* crate anywhere in the build graph enables
-/// `serde_json/preserve_order` - a global Cargo feature-unification effect the
-/// adapter cannot control (e.g. a transitive `mongodb`/`bson` dependency).
-/// Signing the object in its raw iteration order therefore breaks intermittently
-/// with `-1022 Signature for this request is not valid` depending on unrelated
-/// dependencies. Sorting the keys here makes WS signing independent of that
-/// ambient feature.
+/// Joins key-sorted `key=value` pairs with `&` without percent-encoding values, so non-ASCII
+/// values are signed as raw UTF-8. Sorts explicitly because `serde_json/preserve_order` makes
+/// `serde_json::Map` iterate in insertion order (#4410).
 ///
-/// This is not needed for the REST/HTTP path, which signs the exact query string
-/// it sends (Binance verifies REST signatures over the received order); only the
-/// WS API re-sorts before verifying.
+/// # Errors
 ///
-/// See <https://github.com/nautechsystems/nautilus_trader/issues/4410>.
-pub(crate) fn canonical_ws_query_string<'a, I>(
-    params: I,
-) -> Result<String, serde_urlencoded::ser::Error>
+/// Returns an error if a parameter is null, an array, or an object.
+pub(crate) fn ws_signature_payload<'a, I>(params: I) -> anyhow::Result<String>
 where
-    I: IntoIterator<Item = (&'a str, &'a serde_json::Value)>,
+    I: IntoIterator<Item = (&'a str, &'a Value)>,
 {
-    // Collecting into a `BTreeMap` sorts by key regardless of the source order,
-    // and `serde_urlencoded` percent-encodes each value exactly as it would the
-    // original `serde_json::Value`.
-    let sorted: std::collections::BTreeMap<&str, &serde_json::Value> = params.into_iter().collect();
-    serde_urlencoded::to_string(sorted)
+    let sorted: BTreeMap<_, _> = params.into_iter().collect();
+    let mut payload = String::new();
+    for (key, value) in sorted {
+        if !payload.is_empty() {
+            payload.push('&');
+        }
+
+        payload.push_str(key);
+        payload.push('=');
+        match value {
+            Value::String(value) => payload.push_str(value),
+            Value::Number(value) => write!(payload, "{value}")?,
+            Value::Bool(value) => write!(payload, "{value}")?,
+            _ => {
+                anyhow::bail!("Expected a string, number, or boolean for WebSocket parameter {key}")
+            }
+        }
+    }
+
+    Ok(payload)
 }
 
 #[cfg(test)]
@@ -464,7 +471,7 @@ mod tests {
     }
 
     #[rstest]
-    fn test_canonical_ws_query_string_is_key_sorted_regardless_of_input_order() {
+    fn test_ws_signature_payload_sorts_keys() {
         // Parameters in a deliberately non-alphabetical order - exactly what a
         // `serde_json/preserve_order` (IndexMap) build yields, and what broke WS
         // signing with -1022 (issue #4410). Binance verifies the WS signature
@@ -483,26 +490,45 @@ mod tests {
             ("apiKey", &api_key),
         ];
 
-        let query = canonical_ws_query_string(unsorted).unwrap();
+        let payload = ws_signature_payload(unsorted).unwrap();
 
         assert_eq!(
-            query,
+            payload,
             "apiKey=mykey&quantity=1&side=BUY&symbol=LTCBTC&timestamp=1499827319559"
         );
     }
 
     #[rstest]
-    fn test_canonical_ws_query_string_preserves_urlencoding() {
-        let symbol = serde_json::json!("LTCBTC");
-        let new_client_order_id = serde_json::json!("desk alpha");
-        let unsorted = [
+    fn test_ws_signature_payload_preserves_values() {
+        let symbol = serde_json::json!("\u{9f99}\u{867e}USDT");
+        let client_order_id = serde_json::json!("desk/alpha:42");
+        let reduce_only = serde_json::json!(true);
+
+        let params = [
             ("symbol", &symbol),
-            ("newClientOrderId", &new_client_order_id),
+            ("newClientOrderId", &client_order_id),
+            ("reduceOnly", &reduce_only),
         ];
 
-        let query = canonical_ws_query_string(unsorted).unwrap();
+        let payload = ws_signature_payload(params).unwrap();
 
-        assert_eq!(query, "newClientOrderId=desk+alpha&symbol=LTCBTC");
+        assert_eq!(
+            payload,
+            "newClientOrderId=desk/alpha:42&reduceOnly=true&symbol=\u{9f99}\u{867e}USDT"
+        );
+    }
+
+    #[rstest]
+    #[case::null(serde_json::json!(null))]
+    #[case::array(serde_json::json!([1]))]
+    #[case::object(serde_json::json!({"value": 1}))]
+    fn test_ws_signature_payload_rejects_non_scalar_params(#[case] value: Value) {
+        let err = ws_signature_payload([("param", &value)]).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "Expected a string, number, or boolean for WebSocket parameter param"
+        );
     }
 
     #[rstest]

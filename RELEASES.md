@@ -31,6 +31,7 @@ Released on TBD (UTC).
 - Fixed replay when the snapshot covers a legacy flip fill and Redis already holds the replacement
 - Fixed duplicate Redis position writes when replaying legacy flip openings and ignored fills
 - Fixed Architect AX loading delisted instruments into the instrument catalog
+- Fixed Binance WebSocket signatures for non-ASCII symbols (#5796), thanks for reporting @vhuichen
 - Fixed blockchain restart recovery leaving partially filled BUY swap orders open
 - Fixed blockchain reconnect keeping a stale in-flight slot that blocked new transactions
 - Fixed Bybit duplicate `OrderAccepted` for reconciled orders that are later canceled or filled
