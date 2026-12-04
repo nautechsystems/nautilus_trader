@@ -69,6 +69,7 @@ use ustr::Ustr;
 
 use super::websocket::trading::{
     client::BinanceSpotWsTradingClient,
+    error::BinanceWsApiError,
     messages::BinanceSpotWsTradingMessage,
     parse::{
         parse_spot_account_position, parse_spot_exec_report_to_fill,
@@ -1059,6 +1060,7 @@ impl ExecutionClient for BinanceSpotExecutionClient {
                 .http_client
                 .request_instruments_with_config(&self.config.instrument_provider, self.config.us)
                 .await
+                .inspect_err(|e| log_connect_failure("instruments", &http_error_detail(e)))
                 .context("failed to request Binance Spot instruments")?;
 
             if instruments.is_empty() {
@@ -1076,6 +1078,7 @@ impl ExecutionClient for BinanceSpotExecutionClient {
         let account_state = self
             .refresh_account_state()
             .await
+            .inspect_err(|e| log_connect_failure("account_state", &error_detail(e)))
             .context("failed to request Binance account state")?;
 
         if !account_state.balances.is_empty() {
@@ -1089,7 +1092,8 @@ impl ExecutionClient for BinanceSpotExecutionClient {
 
         // Wait for account to be registered in cache before completing connect
         crate::common::execution::await_account_registered(&self.core, self.core.account_id, 30.0)
-            .await?;
+            .await
+            .inspect_err(|e| log_connect_failure("account_registration", &error_detail(e)))?;
 
         let session_result = async {
         if self.config.us {
@@ -1222,6 +1226,7 @@ impl ExecutionClient for BinanceSpotExecutionClient {
                     self.ws_trading_dispatch = Some(dispatch);
 
                     if let Err(e) = ws_trading.session_logon().await {
+                        log_connect_failure("ws_session_logon", &ws_api_error_detail(&e));
                         let reason = format!("WS session logon failed: {e}");
                         return Err(self.ws_setup_failure(ws_trading, reason).await);
                     } else {
@@ -1234,8 +1239,10 @@ impl ExecutionClient for BinanceSpotExecutionClient {
                         .await;
 
                         if let Err(e) = auth_result {
+                            log_connect_failure("ws_session_auth", WS_SETUP_WAIT_DETAIL);
                             return Err(self.ws_setup_failure(ws_trading, e.to_string()).await);
                         } else if let Err(e) = ws_trading.subscribe_user_data().await {
+                            log_connect_failure("ws_user_data_subscribe", &ws_api_error_detail(&e));
                             let reason = format!("WS user data subscribe failed: {e}");
                             return Err(self.ws_setup_failure(ws_trading, reason).await);
                         } else {
@@ -1248,6 +1255,7 @@ impl ExecutionClient for BinanceSpotExecutionClient {
                             .await;
 
                             if let Err(e) = subscribe_result {
+                                log_connect_failure("ws_user_data_subscription", WS_SETUP_WAIT_DETAIL);
                                 return Err(self.ws_setup_failure(ws_trading, e.to_string()).await);
                             } else {
                                 self.ws_trading_client = Some(ws_trading);
@@ -1256,6 +1264,7 @@ impl ExecutionClient for BinanceSpotExecutionClient {
                     }
                 }
                 Err(e) => {
+                    log_connect_failure("ws_connect", &ws_api_error_detail(&e));
                     let reason = format!("Failed to connect WS trading API: {e}");
                     return Err(self.ws_setup_failure(ws_trading, reason).await);
                 }
@@ -2616,6 +2625,62 @@ fn normalize_spot_order_status_reports(
     for report in reports {
         normalize_spot_order_status_report(report, treat_expired_as_canceled);
     }
+}
+
+// A failed setup wait is a timeout or a rejection the dispatch loop has already logged at error level.
+const WS_SETUP_WAIT_DETAIL: &str = "kind=timeout_or_rejected";
+
+/// Logs which connect step failed, with typed fields only: provider text and URLs can carry secrets.
+fn log_connect_failure(step: &str, detail: &str) {
+    log::error!("Binance Spot execution connect failed: step={step}, {detail}");
+}
+
+fn http_error_detail(error: &BinanceSpotHttpError) -> String {
+    match error {
+        BinanceSpotHttpError::BinanceError { code, status, .. } => {
+            format!("binance_code={code}, http_status={status}")
+        }
+        BinanceSpotHttpError::UnexpectedStatus { status, .. } => format!("http_status={status}"),
+        BinanceSpotHttpError::MissingCredentials => "kind=missing_credentials".to_string(),
+        BinanceSpotHttpError::SbeDecodeError(_) => "kind=sbe_decode".to_string(),
+        BinanceSpotHttpError::JsonError(_) => "kind=json".to_string(),
+        BinanceSpotHttpError::ResponseParseError(_) => "kind=response_parse".to_string(),
+        BinanceSpotHttpError::ValidationError(_) => "kind=validation".to_string(),
+        BinanceSpotHttpError::NetworkError(_) => "kind=network".to_string(),
+        BinanceSpotHttpError::Timeout(_) => "kind=timeout".to_string(),
+        BinanceSpotHttpError::Canceled(_) => "kind=canceled".to_string(),
+        BinanceSpotHttpError::RateLimitBlocked => "kind=rate_limit_blocked".to_string(),
+        BinanceSpotHttpError::RetryBudgetExceeded(_) => "kind=retry_budget_exceeded".to_string(),
+    }
+}
+
+fn ws_api_error_detail(error: &BinanceWsApiError) -> String {
+    match error {
+        BinanceWsApiError::RequestRejected { code, .. } => format!("binance_code={code}"),
+        BinanceWsApiError::ClientError(_) => "kind=client".to_string(),
+        BinanceWsApiError::HandlerUnavailable(_) => "kind=handler_unavailable".to_string(),
+        BinanceWsApiError::ConnectionError(_) => "kind=connection".to_string(),
+        BinanceWsApiError::AuthenticationError(_) => "kind=authentication".to_string(),
+        BinanceWsApiError::DecodeError(_) => "kind=decode".to_string(),
+        BinanceWsApiError::Timeout(_) => "kind=timeout".to_string(),
+        BinanceWsApiError::UnknownRequestId(_) => "kind=unknown_request_id".to_string(),
+    }
+}
+
+fn error_detail(error: &anyhow::Error) -> String {
+    error
+        .chain()
+        .find_map(|cause| {
+            cause
+                .downcast_ref::<BinanceSpotHttpError>()
+                .map(http_error_detail)
+                .or_else(|| {
+                    cause
+                        .downcast_ref::<BinanceWsApiError>()
+                        .map(ws_api_error_detail)
+                })
+        })
+        .unwrap_or_else(|| "kind=other".to_string())
 }
 
 async fn wait_for_ws_setup_response(
@@ -7903,5 +7968,41 @@ mod tests {
         assert_eq!(hits.cancel_all.load(Ordering::Relaxed), 0);
         assert!(rx.try_recv().is_err());
         assert!(client.dispatch_state.pending_requests.is_empty());
+    }
+
+    #[rstest]
+    fn test_connect_failure_detail_keeps_codes_and_drops_provider_text() {
+        let secret = "signature=abc123 apiKey=XYZ https://demo-api.binance.com/api/v3/account?signature=abc123";
+        let http = BinanceSpotHttpError::BinanceError {
+            code: -2015,
+            message: secret.to_string(),
+            status: 401,
+            retry_after: None,
+        };
+        let ws = BinanceWsApiError::RequestRejected {
+            code: -1022,
+            msg: secret.to_string(),
+        };
+        let wrapped = anyhow::Error::new(BinanceSpotHttpError::NetworkError(secret.to_string()))
+            .context("failed to request Binance account state");
+
+        let details = [
+            http_error_detail(&http),
+            ws_api_error_detail(&ws),
+            ws_api_error_detail(&BinanceWsApiError::ConnectionError(secret.to_string())),
+            error_detail(&wrapped),
+            error_detail(&anyhow::anyhow!(secret)),
+        ];
+
+        assert_eq!(
+            details,
+            [
+                "binance_code=-2015, http_status=401",
+                "binance_code=-1022",
+                "kind=connection",
+                "kind=network",
+                "kind=other",
+            ]
+        );
     }
 }
