@@ -730,6 +730,18 @@ ID for it, or includes an error for it. The executions stream or reconciliation
 resolves those orders. When the response reports a batch failure without a result
 array or any per-order results, each order is rejected with Kraken's error.
 
+Over REST, a successful `AddOrder` response accepts the order with the `txid` it
+returns, as a WebSocket `add_order` response does with its `order_id`.
+`AddOrderBatch` returns one result per order in request order and echoes no
+client order ID, so the adapter matches its results by position only when the
+response holds exactly one result per order. An order whose result carries a
+valid `txid` is accepted, one whose result carries only an error is rejected,
+and any other result leaves the order in flight. Unless the order has a quote
+quantity, no acceptance is sent once the executions stream has accepted or
+closed it. For a quote-quantity order, whose frames reach the engine as reports,
+none is sent once a frame has reported it open, and one sent after a frame
+closed it does not apply to the closed order.
+
 The per-call `params={"use_ws_trade": False}` override forces a single
 command through REST regardless of the configured default. Set it on
 `SubmitOrder`, `ModifyOrder`, `CancelOrder`, `SubmitOrderList`, or
@@ -813,10 +825,13 @@ a later real fill to the inferred fill, so it can apply as a second fill and ove
 mass status at the next startup corrects it.
 
 A successful submit or edit response naming the order only by such an ID leaves the outcome ambiguous: the command is
-not rejected, and the streams or reconciliation resolve the order. The in-flight check's `query_order` needs a venue
-order ID, so if a submitted order's stream frames are lost too and no open check (`open_check_interval_secs`) reads it
-before the in-flight retries run out, `SubmissionRecoveryPolicy::ResolveLocally` closes it locally, even while the venue
-holds it. The default `SubmissionRecoveryPolicy::RetainUnresolved` instead leaves it unresolved for later venue evidence.
+not rejected, and the streams or reconciliation resolve the order. A REST submit that timed out is likewise ambiguous.
+The in-flight check's `query_order` needs a venue order ID, so if a submitted order's stream frames are lost too and no
+open check (`open_check_interval_secs`) links it before the in-flight retries run out,
+`SubmissionRecoveryPolicy::ResolveLocally` closes it locally, even while the venue holds it. The default
+`SubmissionRecoveryPolicy::RetainUnresolved` instead leaves it unresolved for later venue evidence. Spot order reports
+read over REST carry no client order ID, so for Spot neither an open check nor a single-order lookup links such an
+order, and startup reconciliation imports its venue row as an external order.
 
 A trade or fill ID that is empty, blank, not ASCII, or longer than 36 characters is handled like an unrepresentable
 venue order ID: a report row carrying one counts as unparsable, and a stream fill or public trade carrying one is
@@ -851,6 +866,9 @@ the order:
   and acceptance times. Futures history pages are newest first, so a page that hands
   back a continuation token reaches back to its oldest event. A spot closed-order read
   stopped at its page cap rules out none.
+- A Spot read finds an order only by its venue order ID, since the order reports
+  it reads over REST carry no client order ID. For a Spot order without a venue
+  order ID, a complete read answers that the venue has no such order.
 
 In full-history mode, an order a read cannot rule out is deferred again on every open-order check. In open-only
 mode, another targeted attempt requires a fresh missing-check budget. On Futures each such lookup draws one
