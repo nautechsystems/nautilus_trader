@@ -8030,46 +8030,70 @@ async fn native_closed_order_changes_are_denied_before_dispatch(
     .unwrap();
 }
 
+#[rstest]
+#[case::buy_first([("stop-buy", OrderSide::Buy), ("stop-sell", OrderSide::Sell)])]
+#[case::sell_first([("stop-sell", OrderSide::Sell), ("stop-buy", OrderSide::Buy)])]
 #[tokio::test]
-async fn native_individual_cancels_drain_both_orders_across_readiness_invalidation() {
+async fn native_individual_cancels_drain_both_orders_across_readiness_invalidation(
+    #[case] submissions: [(&str, OrderSide); 2],
+) {
     tokio::time::timeout(Duration::from_secs(25), async {
         let peer = Peer::with_timeout(None, 10).await;
         peer.balance.lock().unwrap()["balance_dollars"] = "3.0001".into();
         peer.submissions.ack_gate.add_permits(2);
-        peer.changes.ack_gate.add_permits(2);
         let (harness, mut output, _data) = native_consumer(&peer).await;
         let mut orders = Vec::new();
 
-        for (name, side) in [("stop-buy", OrderSide::Buy), ("stop-sell", OrderSide::Sell)] {
+        let connected = || {
+            harness
+                .exec_engine()
+                .borrow()
+                .get_client(&harness.client_id())
+                .unwrap()
+                .is_connected()
+        };
+
+        for (name, side) in submissions {
             let order = native_order(&harness, name, side, false);
             let id = order.client_order_id();
             native_submit(&harness, &order, None);
             native_wait(&mut output, || {
-                let connected = harness
-                    .exec_engine()
-                    .borrow()
-                    .get_client(&harness.client_id())
-                    .unwrap()
-                    .is_connected();
-                native_status(&harness, id) == OrderStatus::Accepted && connected
+                native_status(&harness, id) == OrderStatus::Accepted && connected()
             })
             .await;
 
             orders.push(harness.cache().borrow().order(&id).unwrap().clone());
         }
 
-        for order in &orders {
-            native_cancel(&harness, order);
+        let recovery = peer.cutoff_read.notified();
+        peer.cutoff_gate
+            .forget_permits(peer.cutoff_gate.available_permits());
+        recovery.await;
+        assert!(connected());
+
+        let first_write = peer.changes.written.notified();
+        native_cancel(&harness, &orders[0]);
+        first_write.await;
+        assert!(!connected());
+
+        let second_write = peer.changes.written.notified();
+        native_cancel(&harness, &orders[1]);
+        second_write.await;
+
+        {
+            let writes = peer.changes.writes.lock().unwrap();
+            assert_eq!(writes.len(), orders.len());
+
+            for (wire, order) in writes.iter().zip(&orders) {
+                assert_change_wire(wire, "cancel", order, 0);
+            }
         }
 
-        let events = native_wait(&mut output, || {
-            let connected = harness
-                .exec_engine()
-                .borrow()
-                .get_client(&harness.client_id())
-                .unwrap()
-                .is_connected();
+        peer.changes.ack_gate.add_permits(2);
+        peer.cutoff_gate
+            .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
 
+        let events = native_wait(&mut output, || {
             for order in &orders {
                 let cached = harness
                     .cache()
@@ -8085,12 +8109,11 @@ async fn native_individual_cancels_drain_both_orders_across_readiness_invalidati
 
             orders.iter().all(|order| {
                 native_status(&harness, order.client_order_id()) == OrderStatus::Canceled
-            }) && connected
+            }) && connected()
         })
         .await;
 
-        let writes = peer.changes.writes.lock().unwrap().clone();
-        assert_eq!(writes.len(), 2);
+        assert_eq!(peer.changes.writes.lock().unwrap().len(), 2);
         assert_eq!(events.len(), 2);
 
         for order in &orders {
@@ -8099,13 +8122,6 @@ async fn native_individual_cancels_drain_both_orders_across_readiness_invalidati
                 events
                     .iter()
                     .filter(|event| matches!(event, OrderEventAny::Canceled(event) if event.client_order_id == id))
-                    .count(),
-                1
-            );
-            assert_eq!(
-                writes
-                    .iter()
-                    .filter(|(target, _)| target.contains(&order.venue_order_id().unwrap().to_string()))
                     .count(),
                 1
             );
@@ -8325,7 +8341,7 @@ async fn native_change_wire_and_final_state(
         let writes = peer.changes.writes.lock().unwrap().clone();
         assert_eq!(writes.len(), 1);
 
-        assert_change_wire(&writes[0], mode, &order, subaccount);
+        assert_change_wire(&writes[0], mode, &cached, subaccount);
         assert_eq!(
             peer.submissions.writes.lock().unwrap()[0]["subaccount"],
             subaccount
@@ -8375,13 +8391,13 @@ async fn native_change_wire_and_final_state(
 
 fn assert_change_wire(wire: &(String, String), mode: &str, order: &OrderAny, subaccount: u32) {
     let side = order.order_side();
-
     if mode == "cancel" {
+        let venue_order_id = order.venue_order_id().unwrap();
         assert_eq!(
             *wire,
             (
                 format!(
-                    "DELETE /portfolio/events/orders/native-1?subaccount={subaccount}&exchange_index=3&market_ticker={} HTTP/1.1",
+                    "DELETE /portfolio/events/orders/{venue_order_id}?subaccount={subaccount}&exchange_index=3&market_ticker={} HTTP/1.1",
                     order.instrument_id().symbol
                 ),
                 String::new()
