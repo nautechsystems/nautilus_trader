@@ -76,6 +76,123 @@ async fn test_reconcile_mass_status_creates_external_order_accepted() {
     );
 }
 
+#[rstest]
+#[case::unclaimed(None)]
+#[case::claimed(Some(StrategyId::from("CLAIM-001")))]
+fn test_external_pending_cancel_binds_order_before_later_reports(
+    #[case] claim: Option<StrategyId>,
+) {
+    let mut ctx = TestContext::new();
+    let instrument_id = test_instrument_id();
+    ctx.add_instrument(test_instrument());
+    if let Some(strategy_id) = claim {
+        ctx.manager
+            .claim_external_orders(instrument_id, strategy_id)
+            .unwrap();
+    }
+
+    let venue_order_id = VenueOrderId::from("V-PENDING");
+    let client_order_id = ClientOrderId::from(venue_order_id.as_str());
+    let strategy_id = claim.unwrap_or_else(|| StrategyId::from("EXTERNAL"));
+    let mut report = create_order_report(
+        None,
+        venue_order_id,
+        instrument_id,
+        OrderStatus::PendingCancel,
+        Quantity::from("10.0"),
+        Quantity::zero(0),
+    );
+
+    let result = ctx.manager.reconcile_execution_mass_status(
+        &create_mass_status(vec![report.clone()], vec![]),
+        &ctx.exec_engine,
+    );
+    assert!(matches!(
+        result.events.as_slice(),
+        [OrderEventAny::Accepted(_)]
+    ));
+    assert_eq!(result.external_orders.len(), 1);
+    let metadata = &result.external_orders[0];
+    assert_eq!(metadata.client_order_id, client_order_id);
+    assert_eq!(metadata.venue_order_id, venue_order_id);
+    assert_eq!(metadata.strategy_id, strategy_id);
+    let order = ctx.get_order(&client_order_id).unwrap();
+    assert_eq!(order.status(), OrderStatus::Accepted);
+    assert_eq!(order.venue_order_id(), Some(venue_order_id));
+    assert_eq!(order.account_id(), Some(test_account_id()));
+    assert_eq!(order.strategy_id(), strategy_id);
+
+    for status in [
+        OrderStatus::PendingCancel,
+        OrderStatus::Accepted,
+        OrderStatus::Canceled,
+    ] {
+        report.order_status = status;
+        let result = ctx.manager.reconcile_execution_mass_status(
+            &create_mass_status(vec![report.clone()], vec![]),
+            &ctx.exec_engine,
+        );
+        assert!(result.external_orders.is_empty());
+        if status == OrderStatus::Canceled {
+            assert!(matches!(
+                result.events.as_slice(),
+                [OrderEventAny::Canceled(_)]
+            ));
+        } else {
+            assert!(result.events.is_empty());
+        }
+    }
+
+    let order = ctx.get_order(&client_order_id).unwrap();
+    assert_eq!(order.status(), OrderStatus::Canceled);
+    assert_eq!(order.strategy_id(), strategy_id);
+    assert_eq!(
+        ctx.cache
+            .borrow()
+            .orders_total_count(None, None, None, None, None),
+        1
+    );
+}
+
+#[rstest]
+fn test_external_pending_cancel_recovers_confirmed_fills_only() {
+    let mut ctx = TestContext::new();
+    let instrument_id = test_instrument_id();
+    ctx.add_instrument(test_instrument());
+    let client_order_id = ClientOrderId::from("O-PENDING-FILL");
+    let venue_order_id = VenueOrderId::from("V-PENDING-FILL");
+    let trade_id = TradeId::from("T-PENDING-FILL");
+    // Only one of the three reported units has a confirmed execution.
+    let report = create_order_report(
+        Some(client_order_id),
+        venue_order_id,
+        instrument_id,
+        OrderStatus::PendingCancel,
+        Quantity::from("10.0"),
+        Quantity::from("3.0"),
+    )
+    .with_avg_px(dec!(3000));
+    let fill = create_fill_report(
+        client_order_id,
+        venue_order_id,
+        instrument_id,
+        trade_id,
+        "1.0",
+    );
+    let status = create_mass_status(vec![report], vec![fill]);
+
+    let result = ctx
+        .manager
+        .reconcile_execution_mass_status(&status, &ctx.exec_engine);
+    assert!(matches!(
+        result.events.as_slice(),
+        [OrderEventAny::Accepted(_), OrderEventAny::Filled(fill)] if fill.trade_id == trade_id
+    ));
+    let order = ctx.get_order(&client_order_id).unwrap();
+    assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+    assert_eq!(order.filled_qty(), Quantity::from("1.0"));
+}
+
 #[tokio::test]
 async fn test_reconcile_mass_status_materializes_restored_close_position_order() {
     let mut ctx = TestContext::new();
