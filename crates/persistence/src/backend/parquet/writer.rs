@@ -117,6 +117,14 @@ impl ParquetWriter {
 
         super::open_catalog(&catalog)?;
 
+        // Only interval promotion seals files that later rows can still share a `ts_init` with,
+        // and with `use_ts_event_for_ts_init` the catalog orders rows by `ts_event`, which rows
+        // staged under different `ts_init` values can share, so holding them back would split them.
+        let hold_newest = config
+            .promotion_interval_ms
+            .is_some_and(|interval_ms| interval_ms > 0)
+            && !config.use_ts_event_for_ts_init;
+
         let mut core = StagedFeatherWriter::new(
             storage.clone(),
             &source,
@@ -125,6 +133,7 @@ impl ParquetWriter {
             None,
             config.flush_interval_ms,
             config.record_filter.clone(),
+            hold_newest,
         )?;
 
         let refused = list_session_files(
@@ -1420,10 +1429,18 @@ mod tests {
     // Adapters stamp every row decoded from one venue message with one `ts_init` and stage each
     // row on its own, so a promotion can fall between two rows sharing it.
     fn interval_writer(root: &Path) -> (ParquetWriter, Arc<AtomicU64>) {
+        interval_writer_with(root, |_| {})
+    }
+
+    fn interval_writer_with(
+        root: &Path,
+        configure: impl FnOnce(&mut WriterConnectConfig),
+    ) -> (ParquetWriter, Arc<AtomicU64>) {
         let staging = root.join("live").join("run-shared");
         let catalog = CatalogConnectConfig::new(root.to_string_lossy(), None);
         let mut config = WriterConnectConfig::new(staging.to_string_lossy(), Some(catalog));
         config.promotion_interval_ms = Some(1);
+        configure(&mut config);
         let clock = Arc::new(AtomicU64::new(0));
         let writer = ParquetWriter::new(&config, WriterClock::Test(Arc::clone(&clock))).unwrap();
         (writer, clock)
@@ -1446,11 +1463,6 @@ mod tests {
         };
 
         rows.to_vec()
-    }
-
-    // Seals every staged row, the newest included, so the next promotion covers them all
-    fn seal_staged(writer: &mut ParquetWriter) {
-        writer.core.close().unwrap();
     }
 
     fn quote_at(ts_init: u64) -> QuoteTick {
@@ -1516,7 +1528,79 @@ mod tests {
         assert_eq!(promoted_after_a_later_row, [newest]);
     }
 
+    // With `use_ts_event_for_ts_init` the catalog orders rows by `ts_event`, which rows staged
+    // under different `ts_init` values can share.
+    #[rstest]
+    fn ts_event_promotion_keeps_rows_sharing_a_ts_event_together() {
+        let directory = TempDir::new().unwrap();
+
+        let (mut writer, clock) = interval_writer_with(directory.path(), |config| {
+            config.use_ts_event_for_ts_init = true;
+        });
+
+        let first = quote_at(23);
+
+        let second = QuoteTick {
+            bid_price: Price::from("0.66"),
+            ts_init: UnixNanos::from(24),
+            ..first
+        };
+
+        writer.write_data(Data::Quote(first)).unwrap();
+        writer.write_data(Data::Quote(second)).unwrap();
+        promotion_tick(&mut writer, &clock);
+        let promoted_at_the_tick = promoted_quotes(directory.path());
+        let closed = writer.close().map_err(|e| e.to_string());
+
+        let at_ts_event = |quote: QuoteTick| QuoteTick {
+            ts_init: quote.ts_event,
+            ..quote
+        };
+
+        assert_eq!(
+            promoted_at_the_tick,
+            [at_ts_event(first), at_ts_event(second)]
+        );
+        assert_eq!(closed, Ok(()));
+    }
+
+    // Without interval promotion only close seals files, so no rows are held back before it
+    #[rstest]
+    #[case::unset(None)]
+    #[case::zero(Some(0))]
+    fn promotion_without_an_interval_seals_nothing_before_close(
+        #[case] promotion_interval_ms: Option<u64>,
+    ) {
+        let cap = crate::catalog::session::DEFAULT_DATA_BATCH_CHUNK_SIZE;
+        let directory = TempDir::new().unwrap();
+
+        let (mut writer, _) = interval_writer_with(directory.path(), |config| {
+            config.promotion_interval_ms = promotion_interval_ms;
+        });
+
+        let staged_quotes = directory
+            .path()
+            .join("live")
+            .join("run-shared")
+            .join("quotes");
+
+        writer.write_data(Data::Quote(quote_at(11))).unwrap();
+        writer
+            .write_batch(vec![Data::Quote(quote_at(23)); cap])
+            .unwrap();
+        let sealed_before_close = fs::read_dir(&staged_quotes)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".feather"))
+            .collect::<Vec<_>>();
+        writer.close().unwrap();
+
+        assert_eq!(sealed_before_close, Vec::<String>::new());
+        assert_eq!(promoted_quotes(directory.path()).len(), cap + 1);
+    }
+
     // Copies the staging and catalog files as a crash leaves them, with open files unsealed
+    #[cfg(unix)]
     fn copy_directory(from: &Path, to: &Path) {
         fs::create_dir_all(to).unwrap();
 
@@ -1534,9 +1618,13 @@ mod tests {
     // Windows locks block reads of the open files, so only Unix copies them
     #[rstest]
     #[cfg(unix)]
-    #[case::after_promotion(false)]
-    #[case::during_promotion(true)]
-    fn crash_with_the_newest_ts_init_staged_keeps_every_row_once(#[case] promotion_fails: bool) {
+    #[case::after_promotion(None)]
+    #[case::during_promotion(Some(
+        "Unknown Parquet catalog param 'compression': this catalog takes no params"
+    ))]
+    fn crash_with_the_newest_ts_init_staged_keeps_every_row_once(
+        #[case] promotion_error: Option<&str>,
+    ) {
         let directory = TempDir::new().unwrap();
         let snapshot = TempDir::new().unwrap();
         let (mut writer, clock) = interval_writer(directory.path());
@@ -1547,7 +1635,7 @@ mod tests {
         writer.write_data(Data::Quote(newest)).unwrap();
 
         // Any catalog open fails from here, after the promotion sealed its files
-        if promotion_fails {
+        if promotion_error.is_some() {
             writer.catalog.params = Some(Params::new(
                 [("compression".to_string(), serde_json::json!(0))].into(),
             ));
@@ -1564,7 +1652,10 @@ mod tests {
         let (mut restarted, _) = interval_writer(directory.path());
         restarted.close().unwrap();
 
-        assert_eq!(promotion.is_err(), promotion_fails);
+        assert_eq!(
+            promotion.err().map(|e| e.to_string()).as_deref(),
+            promotion_error
+        );
         assert_eq!(promoted_quotes(directory.path()), [earlier, newest]);
     }
 
@@ -2869,7 +2960,6 @@ mod tests {
         };
 
         writer.core.write_data(Data::Bar(first)).unwrap();
-        seal_staged(&mut writer);
         assert_eq!(writer.promote_now().unwrap().len(), 1);
 
         if restart {
@@ -2899,7 +2989,6 @@ mod tests {
             writer.core.write_data(Data::Bar(next)).unwrap();
         }
 
-        seal_staged(&mut writer);
         let promoted = writer.promote_now().unwrap();
         let mut catalog = ParquetDataCatalog::builder()
             .uri(directory.path())
@@ -2973,7 +3062,6 @@ mod tests {
         let mut writer = ParquetWriter::new(&config, WriterClock::Test(clock.clone())).unwrap();
         let first = sample_bar();
         writer.core.write_data(Data::Bar(first)).unwrap();
-        seal_staged(&mut writer);
         writer.promote_now().unwrap();
         clock.store(2, Ordering::Relaxed);
         let mut correction = first;
@@ -3003,7 +3091,6 @@ mod tests {
 
         writer.core.write_data(Data::Bar(correction)).unwrap();
         writer.core.write_data(Data::Bar(next)).unwrap();
-        seal_staged(&mut writer);
         let work = writer.prepare_promotion().unwrap().unwrap();
         let files = work.files().to_vec();
         let error = writer.core.finalize_promotion(work.execute()).unwrap_err();
@@ -3065,11 +3152,9 @@ mod tests {
 
         writer.core.write_data(Data::Quote(quote_at(10))).unwrap();
         writer.core.write_data(Data::Quote(quote_at(30))).unwrap();
-        seal_staged(&mut writer);
         writer.promote_now().unwrap();
 
         writer.core.write_data(Data::Quote(quote_at(20))).unwrap();
-        seal_staged(&mut writer);
         let work = writer.prepare_promotion().unwrap().unwrap();
         let files = work.files().to_vec();
         let error = writer.core.finalize_promotion(work.execute()).unwrap_err();
@@ -3182,7 +3267,6 @@ mod tests {
 
         let mut writer = ParquetWriter::new(&config, clock).unwrap();
         writer.core.write_data(Data::Quote(quote_at(20))).unwrap();
-        seal_staged(&mut writer);
         let work = writer.prepare_promotion().unwrap().unwrap();
 
         if first_write_before_promotion {
@@ -3250,10 +3334,8 @@ mod tests {
             ParquetWriter::new(&config, WriterClock::Test(Arc::new(AtomicU64::new(1)))).unwrap();
         let quote = sample_quote();
         StreamingSink::write_data(&mut writer, Data::Quote(quote)).unwrap();
-        seal_staged(&mut writer);
         writer.promote_now().unwrap();
         StreamingSink::write_data(&mut writer, Data::Quote(quote)).unwrap();
-        seal_staged(&mut writer);
         let work = writer.prepare_promotion().unwrap().unwrap();
 
         let path = run.join(RUN_MANIFEST_FILENAME);
@@ -3370,7 +3452,6 @@ mod tests {
 
         writer.core.write_data(Data::Quote(quote_at(10))).unwrap();
         writer.core.write_data(Data::Quote(quote_at(30))).unwrap();
-        seal_staged(&mut writer);
         writer.promote_now().unwrap();
 
         let quotes = directory.path().join("data/quotes/AUDUSD.SIM");
@@ -3384,7 +3465,6 @@ mod tests {
         fs::copy(promoted, quotes.join(overlapping)).unwrap();
 
         writer.core.write_data(Data::Quote(quote_at(40))).unwrap();
-        seal_staged(&mut writer);
         let work = writer.prepare_promotion().unwrap().unwrap();
         let files = work.files().to_vec();
         let error = writer.core.finalize_promotion(work.execute()).unwrap_err();
@@ -3642,10 +3722,7 @@ mod tests {
         );
         let mut writer = ParquetWriter::new(&config, WriterClock::Live).unwrap();
 
-        // Each promotion seals the previous quote, the newest staying staged
-        writer.core.write_data(Data::Quote(sample_quote())).unwrap();
-
-        for timestamp in 24..=55 {
+        for timestamp in 1..=32 {
             writer
                 .core
                 .write_data(Data::Quote(QuoteTick {
@@ -3685,6 +3762,8 @@ mod tests {
             Some(local_catalog(&directory)),
         );
         config.rotation_config = rotation;
+        // Only interval promotion holds the newest rows back, and the hour never elapses here
+        config.promotion_interval_ms = Some(3_600_000);
         let mut writer = ParquetWriter::new(&config, WriterClock::Live).unwrap();
         let first = sample_quote();
         let second = QuoteTick {
@@ -3755,7 +3834,6 @@ mod tests {
         let quote = sample_quote();
         let mut writer = ParquetWriter::new(&config, clock.clone()).unwrap();
         writer.core.write_data(Data::Quote(quote)).unwrap();
-        seal_staged(&mut writer);
         let work = writer.prepare_promotion().unwrap().unwrap();
         assert_eq!(work.files(), &["live/run-root/quotes/quotes_0.feather"]);
         let promoted = writer.core.finalize_promotion(work.execute()).unwrap();
@@ -3800,7 +3878,6 @@ mod tests {
         let quote = sample_quote();
         let mut writer = ParquetWriter::new(&config, clock.clone()).unwrap();
         writer.core.write_data(Data::Quote(quote)).unwrap();
-        seal_staged(&mut writer);
         let work = writer.prepare_promotion().unwrap().unwrap();
         assert_eq!(work.files(), &["live/run-relative/quotes/quotes_0.feather"]);
         let promoted = writer.core.finalize_promotion(work.execute()).unwrap();

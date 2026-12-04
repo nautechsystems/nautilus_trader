@@ -348,6 +348,10 @@ impl<B> StagedFeatherWriter<B>
 where
     B: StagedPromotionBackend,
 {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the arguments configure one run's staging writer"
+    )]
     pub(crate) fn new(
         storage: StorageBackend,
         source: &FeatherSessionSource,
@@ -356,6 +360,7 @@ where
         included_types: Option<HashSet<CatalogDataType>>,
         flush_interval_ms: Option<u64>,
         record_filter: Option<WriterRecordFilter>,
+        hold_newest: bool,
     ) -> anyhow::Result<Self> {
         let directory = local_writer_directory(&storage.original_uri)?;
         recover_partial_feather_files(&directory);
@@ -369,7 +374,8 @@ where
             included_types,
             flush_interval_ms,
         )
-        .with_record_filter(record_filter);
+        .with_record_filter(record_filter)
+        .with_hold_newest(hold_newest);
         let last_promotion_ns = clock.timestamp_ns();
 
         let (error_tx, pending_errors) = mpsc::channel();
@@ -786,6 +792,7 @@ mod tests {
             None,
             Some(0),
             None,
+            true,
         )
         .unwrap();
         let listing_source = source.clone();
@@ -926,6 +933,7 @@ mod tests {
             None,
             Some(0),
             None,
+            true,
         )
         .unwrap();
         let (files_tx, files_rx) = mpsc::channel();
@@ -1004,6 +1012,7 @@ mod tests {
             None,
             None,
             None,
+            true,
         )
         .unwrap();
 
@@ -1042,6 +1051,7 @@ mod tests {
             None,
             Some(0),
             None,
+            true,
         )
         .unwrap();
         writer.write_data(Data::Quote(quote_at(1))).unwrap();

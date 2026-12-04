@@ -80,9 +80,13 @@ Rotation compares a row with the open file alone, so a late row at or before a s
 Interval-based promotion follows `ts_init` as well. It seals each open file except the rows at the
 file's latest `ts_init`, which a later row can still share: they move to the next file and stay
 staged until a row with a later `ts_init` arrives or the writer closes, so rows sharing a `ts_init`
-reach the catalog together. A file holding only such rows stays open. This also holds only while
+reach the catalog together. A file holding only such rows stays open. The writer keeps these rows in
+memory so promotion can move them, and once 10,000 of them follow earlier rows in a file, they move
+to the next file at once and the file of earlier rows is sealed. This also holds only while
 each staged type's `ts_init` does not decrease: after a late row, promotion seals the whole file until
-a row with a later `ts_init` arrives.
+a row with a later `ts_init` arrives. With `use_ts_event_for_ts_init=True`, the catalog orders rows
+by `ts_event`, which rows staged under different `ts_init` values can share, so promotion seals
+every open file whole.
 
 Close and explicit seals, such as the Rust `FeatherWriter::seal`, seal every open file, so a row
 written afterward with the same `ts_init` as a sealed file's last row starts the next file. Unless
@@ -111,10 +115,10 @@ per instrument class. Rows of every identifier share their type's file and carry
 column, which promotion uses to write each identifier's catalog directory. Promotion then drops the
 column, so promoted files have the same schema as files written directly to the catalog.
 
-A flush appends the records buffered since the previous flush to the open file, as one Arrow record
-batch and the records at the file's latest `ts_init` as another, without starting a new file.
-Promotion first seals the open files, so each promotion takes the records written so far except those
-at each file's latest `ts_init`; it does not promise immediate catalog visibility. With no promotion interval,
+A flush appends the records buffered since the previous flush to the open file without starting a new
+file. Promotion first seals the open files, so each promotion takes the
+records written so far, apart from those interval promotion holds back; it does not promise immediate
+catalog visibility. With no promotion interval,
 records remain staged until close-time promotion or manual conversion. Queries see the records after
 promotion succeeds.
 
@@ -156,9 +160,12 @@ the complete record batches, drops any bytes after them with a warning, and rena
 place. A read error other than a write cut short leaves the file for a later recovery pass.
 
 To move a file's latest rows to the next file, promotion first copies them to a `.feather.held` file
-named after it, then cuts them off the file and seals it. A crash in between leaves the copy:
-recovery removes it while its file still ends at the copied rows' `ts_init`, and otherwise recovers
-it as a `-held.feather` file of its own, so the rows reach the catalog once.
+named after it, then cuts them off the file and makes the copy the next file before sealing the
+file. A crash in between leaves the copy, which recovery resolves together with its file: it removes
+the copy while the file still ends at the copied rows' `ts_init`, and otherwise recovers it as a
+`-held.feather` file of its own, so the rows reach the catalog once. A copy left empty, before any
+row reached it, stays in place and its file is sealed. While another process holds
+the copy, recovery leaves the file unsealed, so it is not promoted before the copy is resolved.
 
 Recovery runs when a streaming writer starts on the run folder, and when
 `ParquetDataCatalog.read_backtest()`, `read_live_run()`, or `convert_stream_to_data()` reads the
