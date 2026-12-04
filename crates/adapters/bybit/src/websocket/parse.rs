@@ -55,9 +55,10 @@ use crate::{
             BybitOrderSide, BybitOrderStatus, BybitPositionSide, BybitProductType, BybitTimeInForce,
         },
         parse::{
-            bybit_rejection_due_post_only, get_currency, make_hedge_venue_position_id,
-            parse_book_level, parse_bybit_order_type, parse_millis_timestamp,
-            parse_order_report_quantity, parse_price_with_precision, parse_quantity_with_precision,
+            bybit_rejection_due_post_only, get_currency, is_portfolio_margin,
+            make_hedge_venue_position_id, parse_book_level, parse_bybit_order_type,
+            parse_millis_timestamp, parse_order_report_quantity, parse_portfolio_margin,
+            parse_price_with_precision, parse_quantity_with_precision,
         },
     },
     data_types::BybitLiquidation,
@@ -1235,15 +1236,32 @@ pub fn parse_ws_account_state(
 ) -> anyhow::Result<AccountState> {
     let mut balances = Vec::new();
     let mut margins = Vec::new();
+    let portfolio_margin = is_portfolio_margin(
+        wallet
+            .coin
+            .iter()
+            .map(|coin| coin.total_position_mm.as_deref()),
+    );
 
     for coin_data in &wallet.coin {
         let currency = get_currency(coin_data.coin.as_str());
         let total_dec = coin_data.wallet_balance - coin_data.spot_borrow;
-        let locked_dec = coin_data.total_order_im + coin_data.total_position_im;
+
+        // Portfolio margin has no per-coin initial margin, so only spot orders lock coin balance
+        let locked_dec = if portfolio_margin {
+            coin_data.locked
+        } else {
+            coin_data.total_order_im + coin_data.total_position_im
+        };
 
         balances.push(AccountBalance::from_total_and_locked(
             total_dec, locked_dec, currency,
         )?);
+
+        // Portfolio margin reports margin only through the account totals
+        if portfolio_margin {
+            continue;
+        }
 
         // Sum position IM (reserved by open positions) and order IM (reserved by
         // pending orders) so the reported initial margin reflects either source.
@@ -1262,6 +1280,20 @@ pub fn parse_ws_account_state(
         }
     }
 
+    let mut info = None;
+
+    if portfolio_margin {
+        let (margin, portfolio_info) = parse_portfolio_margin(
+            &wallet.total_initial_margin,
+            &wallet.total_maintenance_margin,
+            &wallet.total_available_balance,
+            &wallet.account_im_rate,
+            &wallet.account_mm_rate,
+        )?;
+        margins.extend(margin);
+        info = portfolio_info;
+    }
+
     Ok(AccountState::new(
         account_id,
         AccountType::Margin, // Bybit unified account
@@ -1272,7 +1304,8 @@ pub fn parse_ws_account_state(
         ts_event,
         ts_init,
         None, // base_currency
-    ))
+    )
+    .with_info(info))
 }
 
 #[cfg(test)]
@@ -2379,6 +2412,78 @@ mod tests {
 
         assert_eq!(state.ts_event, ts_event);
         assert_eq!(state.ts_init, TS);
+    }
+
+    #[rstest]
+    fn parse_ws_wallet_portfolio_margin_into_account_state() {
+        let json = load_test_json("ws_account_wallet_portfolio_margin.json");
+        let mut msg: crate::websocket::messages::BybitWsAccountWalletMsg =
+            serde_json::from_str(&json).unwrap();
+        let wallet = &mut msg.data[0];
+        wallet.account_im_rate = "0.0123".to_string();
+        wallet.account_mm_rate = "0.0045".to_string();
+        // Per-coin initial margin must not add entries beside the account totals
+        wallet.coin[0].total_position_im = dec!(1.5);
+        wallet.coin[0].total_order_im = dec!(0.25);
+        let account_id = AccountId::new("BYBIT-001");
+        let ts_event = UnixNanos::new(1_796_208_271_100_000_000);
+
+        let state = parse_ws_account_state(wallet, account_id, ts_event, TS).unwrap();
+
+        let expected_balance = AccountBalance::new(
+            Money::from("49908.37595981 USDT"),
+            Money::from("5.5 USDT"),
+            Money::from("49902.87595981 USDT"),
+        );
+
+        let expected_margin = MarginBalance::new(
+            Money::from_decimal_exact(dec!(4.37964126), Currency::USD()).unwrap(),
+            Money::from_decimal_exact(dec!(3.64970105), Currency::USD()).unwrap(),
+            None,
+        );
+
+        let expected_info = nautilus_core::Params::new(indexmap::IndexMap::from([
+            (
+                "total_available_balance".to_string(),
+                serde_json::json!("99829.92183174"),
+            ),
+            ("account_im_rate".to_string(), serde_json::json!("0.0123")),
+            ("account_mm_rate".to_string(), serde_json::json!("0.0045")),
+        ]));
+
+        assert_eq!(state.account_id, account_id);
+        assert_eq!(state.account_type, AccountType::Margin);
+        assert_eq!(state.balances, vec![expected_balance]);
+        assert_eq!(state.margins, vec![expected_margin]);
+        assert_eq!(state.info, Some(expected_info));
+        assert!(state.is_reported);
+        assert_eq!(state.base_currency, None);
+        assert_eq!(state.ts_event, ts_event);
+        assert_eq!(state.ts_init, TS);
+    }
+
+    #[rstest]
+    fn parse_ws_wallet_regular_margin_ignores_coin_locked_and_account_totals() {
+        let json = load_test_json("ws_account_wallet.json");
+        let mut msg: crate::websocket::messages::BybitWsAccountWalletMsg =
+            serde_json::from_str(&json).unwrap();
+        let wallet = &mut msg.data[0];
+        wallet.coin[0].locked = dec!(0.0005);
+        let account_id = AccountId::new("BYBIT-001");
+
+        let state = parse_ws_account_state(wallet, account_id, TS, TS).unwrap();
+
+        let expected_margins = vec![
+            MarginBalance::new(Money::from("0.0001 BTC"), Money::from("0 BTC"), None),
+            MarginBalance::new(
+                Money::from("127.8573161 USDT"),
+                Money::from("12.78573161 USDT"),
+                None,
+            ),
+        ];
+        assert_eq!(state.balances[0].locked, Money::from("0.0001 BTC"));
+        assert_eq!(state.margins, expected_margins);
+        assert_eq!(state.info, None);
     }
 
     #[rstest]

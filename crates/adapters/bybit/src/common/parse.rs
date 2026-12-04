@@ -1343,46 +1343,68 @@ pub fn parse_account_state(
     }
 
     let mut margins = Vec::new();
+    let mut info = None;
 
-    for coin in &wallet_balance.coin {
-        // Position IM is reserved against open positions; order IM is reserved against
-        // pending orders. Sum both so an account that only has open orders still
-        // reports a non-zero initial margin.
-        let position_im_dec = match &coin.total_position_im {
-            Some(im) if !im.is_empty() => decimal::parse(im).context("invalid totalPositionIM")?,
-            _ => Decimal::ZERO,
-        };
+    if is_portfolio_margin(
+        wallet_balance
+            .coin
+            .iter()
+            .map(|coin| coin.total_position_mm.as_deref()),
+    ) {
+        let (margin, portfolio_info) = parse_portfolio_margin(
+            &wallet_balance.total_initial_margin,
+            &wallet_balance.total_maintenance_margin,
+            &wallet_balance.total_available_balance,
+            &wallet_balance.account_im_rate,
+            &wallet_balance.account_mm_rate,
+        )?;
+        margins.extend(margin);
+        info = portfolio_info;
+    } else {
+        for coin in &wallet_balance.coin {
+            // Position IM is reserved against open positions; order IM is reserved against
+            // pending orders. Sum both so an account that only has open orders still
+            // reports a non-zero initial margin.
+            let position_im_dec = match &coin.total_position_im {
+                Some(im) if !im.is_empty() => {
+                    decimal::parse(im).context("invalid totalPositionIM")?
+                }
+                _ => Decimal::ZERO,
+            };
 
-        let order_im_dec = match &coin.total_order_im {
-            Some(im) if !im.is_empty() => decimal::parse(im).context("invalid totalOrderIM")?,
-            _ => Decimal::ZERO,
-        };
+            let order_im_dec = match &coin.total_order_im {
+                Some(im) if !im.is_empty() => decimal::parse(im).context("invalid totalOrderIM")?,
+                _ => Decimal::ZERO,
+            };
 
-        let initial_margin_dec = position_im_dec
-            .checked_add(order_im_dec)
-            .context("initial margin overflowed")?;
+            let initial_margin_dec = position_im_dec
+                .checked_add(order_im_dec)
+                .context("initial margin overflowed")?;
 
-        let maintenance_margin_dec = match &coin.total_position_mm {
-            Some(mm) if !mm.is_empty() => decimal::parse(mm).context("invalid totalPositionMM")?,
-            _ => Decimal::ZERO,
-        };
+            let maintenance_margin_dec = match &coin.total_position_mm {
+                Some(mm) if !mm.is_empty() => {
+                    decimal::parse(mm).context("invalid totalPositionMM")?
+                }
+                _ => Decimal::ZERO,
+            };
 
-        anyhow::ensure!(
-            position_im_dec >= Decimal::ZERO
-                && order_im_dec >= Decimal::ZERO
-                && maintenance_margin_dec >= Decimal::ZERO,
-            "margin must be non-negative"
-        );
+            anyhow::ensure!(
+                position_im_dec >= Decimal::ZERO
+                    && order_im_dec >= Decimal::ZERO
+                    && maintenance_margin_dec >= Decimal::ZERO,
+                "margin must be non-negative"
+            );
 
-        if initial_margin_dec.is_zero() && maintenance_margin_dec.is_zero() {
-            continue;
+            if initial_margin_dec.is_zero() && maintenance_margin_dec.is_zero() {
+                continue;
+            }
+
+            let currency = get_currency(&coin.coin);
+            let initial_margin = Money::from_decimal(initial_margin_dec, currency)?;
+            let maintenance_margin = Money::from_decimal(maintenance_margin_dec, currency)?;
+
+            margins.push(MarginBalance::new(initial_margin, maintenance_margin, None));
         }
-
-        let currency = get_currency(&coin.coin);
-        let initial_margin = Money::from_decimal(initial_margin_dec, currency)?;
-        let maintenance_margin = Money::from_decimal(maintenance_margin_dec, currency)?;
-
-        margins.push(MarginBalance::new(initial_margin, maintenance_margin, None));
     }
 
     let account_type = AccountType::Margin;
@@ -1402,7 +1424,74 @@ pub fn parse_account_state(
         ts_event,
         ts_init,
         None,
-    ))
+    )
+    .with_info(info))
+}
+
+/// Returns whether Bybit reports the wallet coins under portfolio margin.
+///
+/// In portfolio margin mode Bybit returns `""` for every coin's `totalPositionMM` and reports
+/// margin only through the account-level USD totals.
+pub(crate) fn is_portfolio_margin<'a>(
+    coins_position_mm: impl IntoIterator<Item = Option<&'a str>>,
+) -> bool {
+    let mut coins_position_mm = coins_position_mm.into_iter().peekable();
+    coins_position_mm.peek().is_some() && coins_position_mm.all(|mm| mm == Some(""))
+}
+
+/// Parses Bybit's account-level portfolio margin values, which are in USD.
+///
+/// Returns the account-wide margin, or `None` when both requirements are zero, and the remaining
+/// account-level risk values for [`AccountState::info`].
+pub(crate) fn parse_portfolio_margin(
+    total_initial_margin: &str,
+    total_maintenance_margin: &str,
+    total_available_balance: &str,
+    account_im_rate: &str,
+    account_mm_rate: &str,
+) -> anyhow::Result<(Option<MarginBalance>, Option<Params>)> {
+    let parse_value = |raw: &str, field: &str| -> anyhow::Result<Decimal> {
+        decimal::parse(raw).with_context(|| format!("invalid {field}"))
+    };
+
+    let initial_margin_dec = parse_value(total_initial_margin, "totalInitialMargin")?;
+    let maintenance_margin_dec = parse_value(total_maintenance_margin, "totalMaintenanceMargin")?;
+
+    anyhow::ensure!(
+        initial_margin_dec >= Decimal::ZERO && maintenance_margin_dec >= Decimal::ZERO,
+        "margin must be non-negative"
+    );
+
+    let margin = if initial_margin_dec.is_zero() && maintenance_margin_dec.is_zero() {
+        None
+    } else {
+        Some(MarginBalance::new(
+            Money::from_decimal_native(initial_margin_dec, Currency::USD())?,
+            Money::from_decimal_native(maintenance_margin_dec, Currency::USD())?,
+            None,
+        ))
+    };
+
+    let mut info = IndexMap::new();
+
+    for (key, raw, field) in [
+        (
+            "total_available_balance",
+            total_available_balance,
+            "totalAvailableBalance",
+        ),
+        ("account_im_rate", account_im_rate, "accountIMRate"),
+        ("account_mm_rate", account_mm_rate, "accountMMRate"),
+    ] {
+        if !raw.is_empty() {
+            let value = parse_value(raw, field)?;
+            info.insert(key.to_string(), serde_json::Value::from(value.to_string()));
+        }
+    }
+
+    let info = (!info.is_empty()).then(|| Params::new(info));
+
+    Ok((margin, info))
 }
 
 pub(crate) fn parse_price_with_precision(
@@ -2352,6 +2441,165 @@ mod tests {
         let result = parse_account_state(wallet, AccountId::from("BYBIT-001"), TS);
 
         assert!(result.is_err());
+    }
+
+    #[rstest]
+    fn test_parse_account_state_portfolio_margin() {
+        let json = load_test_json("http_get_wallet_balance_portfolio_margin.json");
+        let mut response: BybitWalletBalanceResponse = serde_json::from_str(&json).unwrap();
+        let wallet = &mut response.result.list[0];
+        wallet.account_im_rate = "0.0123".to_string();
+        wallet.account_mm_rate = "0.0045".to_string();
+        // Per-coin initial margin must not add entries beside the account totals
+        wallet.coin[0].total_position_im = Some("1.5".to_string());
+        wallet.coin[0].total_order_im = Some("0.25".to_string());
+        let account_id = AccountId::from("BYBIT-001");
+
+        let account = parse_account_state(wallet, account_id, TS).unwrap();
+
+        let balance = |total: &str, locked: &str, free: &str| {
+            AccountBalance::new(Money::from(total), Money::from(locked), Money::from(free))
+        };
+
+        let expected_margin = MarginBalance::new(
+            Money::from_decimal_exact(dec!(4.37941891), Currency::USD()).unwrap(),
+            Money::from_decimal_exact(dec!(3.64951576), Currency::USD()).unwrap(),
+            None,
+        );
+
+        let expected_info = Params::new(IndexMap::from([
+            (
+                "total_available_balance".to_string(),
+                json!("99830.32245542"),
+            ),
+            ("account_im_rate".to_string(), json!("0.0123")),
+            ("account_mm_rate".to_string(), json!("0.0045")),
+        ]));
+
+        assert_eq!(account.account_id, account_id);
+        assert_eq!(account.account_type, AccountType::Margin);
+        assert_eq!(
+            account.balances,
+            vec![
+                balance("50000 USDC", "0 USDC", "50000 USDC"),
+                balance("1 BTC", "0 BTC", "1 BTC"),
+                balance("1 ETH", "0 ETH", "1 ETH"),
+                balance("49908.37595981 USDT", "5.5 USDT", "49902.87595981 USDT"),
+            ]
+        );
+        assert_eq!(account.margins, vec![expected_margin]);
+        assert_eq!(account.info, Some(expected_info));
+        assert!(account.is_reported);
+        assert_eq!(account.base_currency, None);
+        assert_eq!(account.ts_event, TS);
+        assert_eq!(account.ts_init, TS);
+    }
+
+    #[rstest]
+    fn test_parse_account_state_regular_margin_ignores_account_totals() {
+        let json = load_test_json("http_get_wallet_balance.json");
+        let mut response: BybitWalletBalanceResponse = serde_json::from_str(&json).unwrap();
+        let wallet = &mut response.result.list[0];
+        wallet.total_initial_margin = "12.5".to_string();
+        wallet.total_maintenance_margin = "3.25".to_string();
+        wallet.total_available_balance = "990.5".to_string();
+        wallet.account_im_rate = "0.0125".to_string();
+        wallet.account_mm_rate = "0.0033".to_string();
+
+        let account = parse_account_state(wallet, AccountId::from("BYBIT-001"), TS).unwrap();
+
+        assert_eq!(account.margins, Vec::<MarginBalance>::new());
+        assert_eq!(account.info, None);
+    }
+
+    #[rstest]
+    #[case::empty(vec![], false)]
+    #[case::single(vec![Some("")], true)]
+    #[case::all(vec![Some(""), Some("")], true)]
+    #[case::zero(vec![Some("0")], false)]
+    #[case::absent(vec![None], false)]
+    #[case::mixed_zero(vec![Some(""), Some("0")], false)]
+    #[case::mixed_absent(vec![Some(""), None], false)]
+    fn test_is_portfolio_margin(
+        #[case] coins_position_mm: Vec<Option<&str>>,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(is_portfolio_margin(coins_position_mm), expected);
+    }
+
+    #[rstest]
+    fn test_parse_portfolio_margin_maps_each_field() {
+        let (margin, info) =
+            parse_portfolio_margin("12.34567891", "5.4321", "990.5", "0.0125", "0.0033").unwrap();
+
+        let expected_margin = MarginBalance::new(
+            Money::from_decimal_exact(dec!(12.34567891), Currency::USD()).unwrap(),
+            Money::from_decimal_exact(dec!(5.4321), Currency::USD()).unwrap(),
+            None,
+        );
+
+        let expected_info = Params::new(IndexMap::from([
+            ("total_available_balance".to_string(), json!("990.5")),
+            ("account_im_rate".to_string(), json!("0.0125")),
+            ("account_mm_rate".to_string(), json!("0.0033")),
+        ]));
+
+        assert_eq!(margin, Some(expected_margin));
+        assert_eq!(info, Some(expected_info));
+    }
+
+    #[rstest]
+    fn test_parse_portfolio_margin_rounds_beyond_native_scale() {
+        let (margin, _) =
+            parse_portfolio_margin("1.0000000009999999999", "0.5", "", "", "").unwrap();
+
+        let expected_margin = MarginBalance::new(
+            Money::from_decimal_exact(dec!(1.000000001), Currency::USD()).unwrap(),
+            Money::from_decimal_exact(dec!(0.5), Currency::USD()).unwrap(),
+            None,
+        );
+
+        assert_eq!(margin, Some(expected_margin));
+    }
+
+    #[rstest]
+    #[case::zero("0", "0", "0")]
+    #[case::empty_rate("0", "0", "")]
+    fn test_parse_portfolio_margin_without_requirement(
+        #[case] margin: &str,
+        #[case] maintenance: &str,
+        #[case] rate: &str,
+    ) {
+        let (margin, info) = parse_portfolio_margin(margin, maintenance, "", rate, "").unwrap();
+
+        let expected_info = (!rate.is_empty()).then(|| {
+            Params::new(IndexMap::from([(
+                "account_im_rate".to_string(),
+                json!(rate),
+            )]))
+        });
+
+        assert_eq!(margin, None);
+        assert_eq!(info, expected_info);
+    }
+
+    #[rstest]
+    #[case::negative_initial("-1", "0", "0", "margin must be non-negative")]
+    #[case::negative_maintenance("0", "-1", "0", "margin must be non-negative")]
+    #[case::invalid_initial("NaN", "0", "0", "invalid totalInitialMargin")]
+    #[case::invalid_maintenance("0", "inf", "0", "invalid totalMaintenanceMargin")]
+    #[case::empty_initial("", "0", "0", "invalid totalInitialMargin")]
+    #[case::empty_maintenance("0", "", "0", "invalid totalMaintenanceMargin")]
+    #[case::invalid_rate("0", "0", "invalid", "invalid accountIMRate")]
+    fn test_parse_portfolio_margin_rejects_invalid(
+        #[case] initial: &str,
+        #[case] maintenance: &str,
+        #[case] rate: &str,
+        #[case] expected: &str,
+    ) {
+        let result = parse_portfolio_margin(initial, maintenance, "0", rate, "0");
+
+        assert_eq!(result.unwrap_err().to_string(), expected);
     }
 
     #[rstest]
