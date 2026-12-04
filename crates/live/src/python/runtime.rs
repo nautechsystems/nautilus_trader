@@ -36,6 +36,8 @@ use pyo3::{
     types::{PyCFunction, PyDict, PyTuple},
 };
 
+use super::INSTRUMENT_HANDLER_NAME;
+
 const COMMAND_CAPACITY: usize = 1024;
 
 /// Supervises a Python client's operations until their terminal results are retrieved.
@@ -61,13 +63,21 @@ pub struct ClientRuntime {
 struct RuntimeState {
     event_loop: Option<Py<PyAny>>,
     capacity: usize,
-    queue: VecDeque<(String, Py<PyTuple>)>,
+    queue: VecDeque<QueuedCommand>,
+    occupied_slots: usize,
     tasks: AHashMap<usize, TaskEntry>,
     worker: Option<Py<PyAny>>,
     client_active: Option<Py<PyAny>>,
     accepting: bool,
     connected: bool,
     disposed: bool,
+}
+
+#[derive(Debug)]
+struct QueuedCommand {
+    operation: String,
+    args: Py<PyTuple>,
+    slots: usize,
 }
 
 #[derive(Debug)]
@@ -179,6 +189,8 @@ impl ClientRuntime {
         let py = slf.py();
         slf.get().check_bound(py)?;
         let args = args.unwrap_or_else(|| PyTuple::empty(py).unbind());
+        // Startup can publish a complete instrument list before the dispatcher gets to run
+        let slots = usize::from(operation != INSTRUMENT_HANDLER_NAME);
 
         let needs_worker = {
             let mut state = slf.get().state.lock();
@@ -186,14 +198,21 @@ impl ClientRuntime {
                 return Err(slf.get().shutting_down());
             }
 
-            if state.queue.len() >= state.capacity {
+            let occupied_slots = state.occupied_slots + slots;
+            if occupied_slots > state.capacity {
                 return Err(to_pyruntime_err(format!(
                     "Client {} command queue is full",
                     slf.get().name
                 )));
             }
 
-            state.queue.push_back((operation, args));
+            state.occupied_slots = occupied_slots;
+            state.queue.push_back(QueuedCommand {
+                operation,
+                args,
+                slots,
+            });
+
             state.worker.is_none()
         };
 
@@ -201,7 +220,16 @@ impl ClientRuntime {
             match Self::schedule(slf, OperationKind::Dispatch, "commands".into(), false) {
                 Ok(task) => slf.get().state.lock().worker = Some(task),
                 Err(e) => {
-                    let rejected = slf.get().state.lock().queue.pop_back();
+                    let rejected = {
+                        let mut state = slf.get().state.lock();
+                        let rejected = state.queue.pop_back();
+                        if let Some(command) = &rejected {
+                            state.occupied_slots -= command.slots;
+                        }
+
+                        rejected
+                    };
+
                     drop(rejected);
                     return Err(e);
                 }
@@ -540,8 +568,13 @@ impl ClientRuntime {
     }
 
     fn discard_commands(&self, py: Python<'_>) -> PyResult<()> {
-        let queue = std::mem::take(&mut self.state.lock().queue);
-        for (operation, _) in queue {
+        let queue = {
+            let mut state = self.state.lock();
+            state.occupied_slots = 0;
+            std::mem::take(&mut state.queue)
+        };
+
+        for QueuedCommand { operation, .. } in queue {
             self.log(
                 py,
                 &format!(
@@ -848,11 +881,16 @@ impl RuntimeOperation {
                 entry.cancellation_requested = false;
             }
 
-            let entry = self.runtime.get().state.lock().queue.pop_front();
+            let (name, args) = {
+                let mut state = self.runtime.get().state.lock();
 
-            let Some((name, args)) = entry else {
-                self.phase = Phase::Done;
-                return Ok((true, py.None()));
+                let Some(command) = state.queue.pop_front() else {
+                    self.phase = Phase::Done;
+                    return Ok((true, py.None()));
+                };
+
+                state.occupied_slots -= command.slots;
+                (command.operation, command.args)
             };
 
             self.command = Some(name.clone());
