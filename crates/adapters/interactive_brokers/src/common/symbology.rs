@@ -549,6 +549,19 @@ pub fn possible_exchanges_for_venue(venue: &str) -> Vec<String> {
     vec![venue.to_string()]
 }
 
+/// Returns the IB exchanges to request an instrument's contract details on.
+///
+/// An OCC option is requested on SMART, as an OPRA option is, since its venue can map to an IB
+/// exchange code that carries no options (XNAS to NASDAQ). Other instruments go by their venue.
+#[must_use]
+pub(crate) fn possible_exchanges_for_instrument(instrument_id: &InstrumentId) -> Vec<String> {
+    if is_canonical_occ_option_symbol(instrument_id.symbol.as_str()) {
+        return vec!["SMART".to_string()];
+    }
+
+    possible_exchanges_for_venue(instrument_id.venue.as_str())
+}
+
 /// Venue lists for different asset classes
 const VENUES_CASH: &[&str] = &["IDEALPRO"];
 // IB routes crypto to both PAXOS and ZEROHASH (which one applies depends on the
@@ -614,7 +627,7 @@ fn is_option_venue(venue: &str) -> bool {
     venue == "OPRA" || venue_matches(venue, VENUES_OPT)
 }
 
-fn is_canonical_occ_option_symbol(symbol: &str) -> bool {
+pub(crate) fn is_canonical_occ_option_symbol(symbol: &str) -> bool {
     let bytes = symbol.as_bytes();
     if bytes.len() != 21 || !symbol.is_ascii() {
         return false;
@@ -818,18 +831,23 @@ fn instrument_id_to_contract(
         };
     }
 
+    // IB resolves an OCC option by its local symbol alone on SMART, so a symbol in OCC form is
+    // requested there whatever its venue unless an exchange is passed. Its venue can map to an
+    // exchange that also lists futures (CBOE) or carries no options (NASDAQ). Its root is the
+    // trading class and its date the expiration, which IB does not match when the last trade
+    // date differs (an AM-settled index option), so nothing is derived.
+    if venue_str == "OPRA" || is_canonical_occ_option_symbol(symbol_str) {
+        return Contract {
+            security_type: SecurityType::Option,
+            exchange: Exchange::from(exchange.unwrap_or("SMART")),
+            currency: Currency::from("USD"),
+            local_symbol: symbol_str.to_string(),
+            ..Default::default()
+        };
+    }
+
     // Handle Options (OPT)
     if is_option_venue(venue_str.as_str()) {
-        if venue_str == "OPRA" {
-            return Contract {
-                security_type: SecurityType::Option,
-                exchange: Exchange::from(exchange_str),
-                currency: Currency::from("USD"),
-                local_symbol: symbol_str.to_string(),
-                ..Default::default()
-            };
-        }
-
         if let Some(opt) = parse_option_symbol(symbol_str) {
             return Contract {
                 symbol: Symbol::from(&opt.symbol),
@@ -1383,7 +1401,8 @@ mod tests {
     use rstest::rstest;
 
     use super::{
-        Symbology, exchange_to_mic_venue, instrument_id_to_contract, possible_exchanges_for_venue,
+        Symbology, exchange_to_mic_venue, instrument_id_to_contract,
+        possible_exchanges_for_instrument, possible_exchanges_for_venue,
     };
     use crate::config::SymbologyMethod;
 
@@ -1605,23 +1624,50 @@ mod tests {
     }
 
     #[rstest]
-    fn test_instrument_id_to_ib_contract_preserves_occ_local_symbol() {
-        let instrument_id = InstrumentId::from("AAPL  230217P00155000.SMART");
+    #[case::smart("AAPL  230217P00155000", "SMART")]
+    #[case::cboe("SPX   261218C07000000", "CBOE")]
+    #[case::cboe_mic("SPXW  261216C07100000", "XCBO")]
+    #[case::nasdaq_mic("IBIT  261209C00023000", "XNAS")]
+    fn test_instrument_id_to_ib_contract_requests_occ_option_by_local_symbol(
+        #[case] symbol: &str,
+        #[case] venue: &str,
+    ) {
+        let instrument_id = InstrumentId::new(NautilusSymbol::from(symbol), Venue::from(venue));
 
         let contract = Symbology::new(SymbologyMethod::Simplified)
             .contract(instrument_id, None)
             .unwrap();
 
-        assert_eq!(contract.security_type, SecurityType::Option);
-        assert_eq!(contract.exchange.as_str(), "SMART");
-        assert_eq!(contract.symbol.as_str(), "AAPL");
-        assert_eq!(contract.local_symbol.as_str(), "AAPL  230217P00155000");
         assert_eq!(
-            contract.last_trade_date_or_contract_month.as_str(),
-            "230217"
+            contract,
+            Contract {
+                security_type: SecurityType::Option,
+                exchange: Exchange::from("SMART"),
+                currency: Currency::from("USD"),
+                local_symbol: symbol.to_string(),
+                ..Default::default()
+            }
         );
-        assert_eq!(contract.right.map(|right| right.as_str()), Some("P"));
-        assert_eq!(contract.strike, 155.0);
+        assert_eq!(
+            possible_exchanges_for_instrument(&instrument_id),
+            vec!["SMART".to_string()]
+        );
+    }
+
+    #[rstest]
+    #[case::futures_option("VY1Z26 C1180", "XCBT", "CBOT")]
+    #[case::stock("AAPL", "XNAS", "NASDAQ")]
+    fn test_possible_exchanges_for_instrument_follow_the_venue_when_not_occ(
+        #[case] symbol: &str,
+        #[case] venue: &str,
+        #[case] exchange: &str,
+    ) {
+        let instrument_id = InstrumentId::new(NautilusSymbol::from(symbol), Venue::from(venue));
+
+        assert_eq!(
+            possible_exchanges_for_instrument(&instrument_id),
+            vec![exchange.to_string()]
+        );
     }
 
     #[rstest]
@@ -1682,6 +1728,18 @@ mod tests {
         assert_eq!(contract.security_type, SecurityType::Option);
         assert_eq!(contract.exchange.as_str(), "SMART");
         assert_eq!(contract.local_symbol.as_str(), "SPY   240319P00511000");
+    }
+
+    #[rstest]
+    #[case::cboe_mic("SPXW  261216C07100000.XCBO")]
+    #[case::nasdaq_mic("IBIT  261209C00023000.XNAS")]
+    fn test_occ_option_respects_exchange_override(#[case] value: &str) {
+        let contract = Symbology::new(SymbologyMethod::Simplified)
+            .contract(InstrumentId::from(value), Some("CBOE"))
+            .unwrap();
+
+        assert_eq!(contract.security_type, SecurityType::Option);
+        assert_eq!(contract.exchange.as_str(), "CBOE");
     }
 
     #[rstest]

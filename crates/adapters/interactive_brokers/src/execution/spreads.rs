@@ -14,7 +14,7 @@ use nautilus_common::live::sender::EventSender;
 use super::core::*;
 use crate::{
     common::{enums::IbAction, spreads::parse_spread_instrument_id_to_legs},
-    execution::{parse, transform::from_ib_price},
+    execution::transform::from_ib_price,
 };
 
 const SPREAD_LEG_FILLS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -35,10 +35,10 @@ impl InteractiveBrokersExecutionClient {
         {
             let mut state = orders.lock()?;
 
-            let Some(order) = state.order_mut(exec_data.execution.order_id) else {
+            let Some(order) = state.order_mut(fill.order_id) else {
                 anyhow::bail!(
                     "Tracked state not found for Interactive Brokers order {}",
-                    exec_data.execution.order_id,
+                    fill.order_id,
                 );
             };
 
@@ -54,16 +54,22 @@ impl InteractiveBrokersExecutionClient {
             order.spread_fill_ids.insert(fill_id);
         }
 
-        // A leg execution carries the leg contract itself, so its instrument resolves as for a
-        // plain fill and must be one of the spread's legs
-        let leg_id = match instrument_provider
-            .get_instrument_id_by_contract_id(exec_data.contract.contract_id)
-        {
+        // A leg execution carries the leg contract itself, so it resolves against the spread's own
+        // legs before the contract-ID map, which can name another instrument for the same contract
+        // (one loaded later under another venue), and must be one of the spread's legs.
+        let spread_legs = parse_spread_instrument_id_to_legs(&fill.spread_instrument_id)?;
+        let tracked_leg = spread_legs.iter().map(|(leg, _)| *leg).find(|leg| {
+            instrument_provider
+                .instrument_id_to_ib_contract(leg)
+                .is_some_and(|contract| contract.contract_id == exec_data.contract.contract_id)
+        });
+        let leg_id = match tracked_leg.or_else(|| {
+            instrument_provider.get_instrument_id_by_contract_id(exec_data.contract.contract_id)
+        }) {
             Some(leg_id) => leg_id,
             None => Self::resolve_contract_instrument_id(instrument_provider, &exec_data.contract)?,
         };
 
-        let spread_legs = parse_spread_instrument_id_to_legs(&fill.spread_instrument_id)?;
         anyhow::ensure!(
             spread_legs.iter().any(|(id, _)| *id == leg_id),
             "Execution instrument {leg_id} is not a leg of spread {}",
@@ -262,10 +268,11 @@ impl InteractiveBrokersExecutionClient {
             "{}-{}",
             exec_data.execution.execution_id, leg_position
         ));
-        let venue_order_id =
-            parse::ib_venue_order_id(exec_data.execution.order_id, exec_data.execution.perm_id);
-        let leg_venue_order_id =
-            VenueOrderId::new(format!("{}-LEG-{}", venue_order_id.as_str(), leg_position));
+        let leg_venue_order_id = VenueOrderId::new(format!(
+            "{}-LEG-{}",
+            fill.venue_order_id.as_str(),
+            leg_position
+        ));
 
         let ts_event = parse_execution_time(&exec_data.execution.time)?;
 

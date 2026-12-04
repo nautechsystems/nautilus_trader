@@ -12,7 +12,10 @@
 use nautilus_common::live::sender::EventSender;
 
 use super::{core::*, incarnations::duplicate_client_order_id};
-use crate::common::spreads::parse_spread_instrument_id_to_legs;
+use crate::{
+    common::spreads::{is_spread_instrument_id, parse_spread_instrument_id_to_legs},
+    providers::instruments::HELD_LEG_DETAILS_TIMEOUT,
+};
 
 impl TrackedOrder {
     pub(super) fn new(
@@ -256,12 +259,33 @@ impl InteractiveBrokersExecutionClient {
             )
         };
 
+        // Spreads whose legs are restored from the cache wait for the legs' contract details,
+        // which IB can leave unanswered, so their builds share one deadline.
+        let held_leg_deadline = tokio::time::Instant::now() + HELD_LEG_DETAILS_TIMEOUT;
+
         for instrument_id in instrument_ids {
-            match self
-                .instrument_provider
-                .load_with_return_async(client, instrument_id, None)
-                .await
-            {
+            let loaded = if is_spread_instrument_id(&instrument_id) {
+                self.instrument_provider
+                    .fetch_spread_instrument_within(
+                        client,
+                        instrument_id,
+                        false,
+                        None,
+                        held_leg_deadline,
+                    )
+                    .await
+                    .map(|_| {
+                        self.instrument_provider
+                            .find(&instrument_id)
+                            .map(|_| instrument_id)
+                    })
+            } else {
+                self.instrument_provider
+                    .load_with_return_async(client, instrument_id, None)
+                    .await
+            };
+
+            match loaded {
                 Ok(Some(loaded)) if loaded == instrument_id => {
                     tracing::debug!("Preloaded cached IB instrument {instrument_id}");
                 }
@@ -308,6 +332,7 @@ impl InteractiveBrokersExecutionClient {
             Err(_) => tracing::warn!("Timed out reading IB orders for combo instruments"),
         }
 
+        let held_leg_deadline = tokio::time::Instant::now() + HELD_LEG_DETAILS_TIMEOUT;
         let mut loaded = AHashSet::new();
         for contract in contracts
             .iter()
@@ -317,7 +342,10 @@ impl InteractiveBrokersExecutionClient {
                 continue;
             }
 
-            if let Err(e) = self.publish_combo_instruments(client, contract).await {
+            if let Err(e) = self
+                .publish_combo_instruments(client, contract, held_leg_deadline)
+                .await
+            {
                 tracing::warn!(
                     "Failed to load IB combo contract ID {}, its orders cannot be reconciled: {e:#}",
                     contract.contract_id
@@ -330,6 +358,7 @@ impl InteractiveBrokersExecutionClient {
         &self,
         client: &Client,
         contract: &Contract,
+        held_leg_deadline: tokio::time::Instant,
     ) -> anyhow::Result<()> {
         // IB serves contract details for the legs but not for a BAG itself
         for combo_leg in &contract.combo_legs {
@@ -360,7 +389,7 @@ impl InteractiveBrokersExecutionClient {
             .instrument_provider
             .spread_instrument_id_for_contract(contract)?;
         self.instrument_provider
-            .fetch_spread_instrument(client, spread_id, false, None)
+            .fetch_spread_instrument_within(client, spread_id, false, None, held_leg_deadline)
             .await?;
         let spread = self
             .instrument_provider
