@@ -95,7 +95,7 @@ modeled field and response position using exact decimals:
 
 | Test                                                               | Raw capture and sample variable                                                                                                                         | Required result             |
 | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- |
-| `book_history::bounded_live_history_matches_raw_sample`            | Closed outcome/date selected by [the live check](integration/book_history.rs), `limit=100`; `FINFEED_BOOK_HISTORY_SAMPLE`                               | 100 matching records        |
+| `book_history::bounded_live_history_matches_raw_sample`            | Outcome in [the live check](integration/book_history.rs), 8 October 2026 [00:00, 01:00) UTC, `limit=100`; `FINFEED_BOOK_HISTORY_SAMPLE`                 | 696 matching records        |
 | `exchange_ohlcv::bounded_live_exchange_history_matches_raw_sample` | `/v1/ohlcv/POLYMARKET/history`, `period_id=1HRS`, `time_start=2026-10-11T00:00:00Z`, `time_end=2026-10-12T00:00:00Z`, `limit=5`; `FINFEED_OHLCV_SAMPLE` | Five distinct matching rows |
 
 Set the sample variable to the saved JSON path. These comparisons do not prove completeness,
@@ -104,9 +104,10 @@ action semantics, or query-bound inclusion.
 ### Delivery checks
 
 Native [delivery checks](integration/delivery.rs) compare callbacks with raw responses forwarded
-through a recording peer. Supply a key containing only ASCII letters, digits, hyphens, and underscores,
-followed by `\nSOPS_OK\n` on stdin, then close the pipe. Emit the marker only after credential extraction
-succeeds. Keep the key out of arguments, environment variables, files, and logs. Use `cargo test` so
+through a recording peer using curl 7.83 or newer. Supply a key containing only ASCII letters, digits,
+hyphens, and underscores, followed by `\nSOPS_OK\n` on stdin, then close the pipe. Emit the marker
+only after credential extraction succeeds. Keep the key out of arguments, environment variables,
+files, and logs. Use `cargo test` so
 the test inherits stdin; run one check per process:
 
 ```bash
@@ -126,8 +127,9 @@ The first resumed bar must end before reconnect starts, exposing an incorrect re
 reset. Overlapping-response duplicate suppression has a separate local test in `bar_polling`.
 Both delivery checks use at least ten-second GET spacing, no retries, and stop forwarding after any
 non-200 response or transport failure. A captured status of `None` means no provider HTTP status is established;
-the peer supplies a synthetic 504. Empty or saturated data, deadlines, and quota failures leave delivery
-unverified. The quote check's covering-hour control does not prove native delivery or complete history.
+the peer supplies a synthetic 504. Empty data, deadlines, and quota failures leave delivery unverified.
+The quote check expects the single-hour response to omit `X-Next-Time-Start`. Its covering-hour
+control alone does not prove native delivery or complete history.
 
 ### Observed historical samples
 
@@ -233,7 +235,7 @@ explicit proxies and disabled ambient proxies.
 | OHLCV periods/latest/history | Exact route/model tests                                        | Catalog matching, closed-bar polling, and historical bars                                 |
 | Exchange-wide OHLCV          | [Exchange OHLCV tests](integration/exchange_ohlcv.rs)          | Raw market rows; no native mapping or metadata traversal                                  |
 | Flat-file OHLCV              | [Flat-file tests](integration/flat_file_ohlcv.rs)              | Explicit raw source; native bars stay DB-backed                                           |
-| Trade/quote history          | Exact route/model tests                                        | Covering-hour retrieval, checked continuation, filtering, ordering, ties, and limits      |
+| Trade/quote history          | Exact route/model tests                                        | Covering-hour retrieval, whole-hour cursors, filtering, ordering, ties, and limits        |
 
 `all_endpoint_paths_queries_and_models` supplies the shared route/model checks.
 [Model](../src/http/models.rs), [symbol](../src/common/symbol.rs), [parser](../src/http/parse.rs),
@@ -276,8 +278,8 @@ Additional test-to-case mappings:
   and `book_polling::depth_above_inline_capacity_keeps_sorted_available_levels`.
 - **TC-D31**: `data::empty_daily_page_advances_and_point_window_retains_shared_timestamps`.
 - **TC-D21/TC-D31**: `data::multi_day_history_crosses_empty_hours_and_keeps_earliest_records`.
-- **TC-D21**: `data::oversized_history_preserves_allowance_for_a_smaller_request` rejects oversized
-  windows before spending allowance.
+- **TC-D21**: `data::exhausted_history_budget_discards_a_successful_first_page` checks atomic failure
+  when a continuation exceeds the remaining attempt allowance.
 - **TC-D41**: `data::periods_closing_after_now_never_become_historical_bars`,
   `data::complete_calendar_bars_use_the_full_window`, and Python
   `test_public_bar_requests_return_complete_calendar_periods`.

@@ -1703,8 +1703,6 @@ async fn malformed_overflow_and_overfull_pages_fail_at_transport_boundary() {
 
 #[rstest]
 #[case("active")]
-#[case("trades")]
-#[case("quotes")]
 #[case("ohlcv_history")]
 #[case("ohlcv_latest")]
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
@@ -1712,8 +1710,6 @@ async fn malformed_overflow_and_overfull_pages_fail_at_transport_boundary() {
 async fn overfull_typed_responses_fail_after_admission(#[case] endpoint: &str) {
     let body = match endpoint {
         "active" => r#"["first_NO","second_NO"]"#.to_owned(),
-        "trades" => TRADES.to_owned(),
-        "quotes" => QUOTES.to_owned(),
         "ohlcv_history" | "ohlcv_latest" => {
             let mut rows: Vec<serde_json::Value> = serde_json::from_str(BARS).unwrap();
             rows.push(rows[0].clone());
@@ -1723,22 +1719,9 @@ async fn overfull_typed_responses_fail_after_admission(#[case] endpoint: &str) {
     };
     let (peer, config) = start_peer(vec![(200, "", body)]).await;
     let client = new_client(config);
-    let history = HistoryQuery {
-        limit: 2,
-        ..history()
-    };
-
     let result = match endpoint {
         "active" => client
             .get_active("POLYMARKET", &ActiveQuery { limit: 1, page: 1 })
-            .await
-            .map(|_| ()),
-        "trades" => client
-            .get_trades_history("KALSHI", "id", &history)
-            .await
-            .map(|_| ()),
-        "quotes" => client
-            .get_quotes_history("POLYMARKET", "id", &history)
             .await
             .map(|_| ()),
         "ohlcv_history" => client
@@ -1764,6 +1747,50 @@ async fn overfull_typed_responses_fail_after_admission(#[case] endpoint: &str) {
         result,
         Err(Error::Response("response exceeds requested record limit"))
     ));
+    assert_eq!(client.attempts_remaining(), 99);
+    assert_eq!(peer.await.unwrap().len(), 1);
+}
+
+#[rstest]
+#[case("trades", TRADES)]
+#[case("quotes", QUOTES)]
+#[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+#[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+async fn raw_whole_hour_history_accepts_rows_above_threshold(
+    #[case] endpoint: &str,
+    #[case] body: &'static str,
+) {
+    let (peer, config) = start_peer(vec![(
+        200,
+        "X-Next-Time-Start: 2026-10-11T01:00:00Z\r\n",
+        body,
+    )])
+    .await;
+    let client = new_client(config);
+
+    let query = HistoryQuery {
+        limit: 2,
+        ..history()
+    };
+
+    match endpoint {
+        "trades" => {
+            let records = client
+                .get_trades_history("KALSHI", "id", &query)
+                .await
+                .unwrap();
+            assert_eq!(records, serde_json::from_str::<Vec<Trade>>(body).unwrap());
+        }
+        "quotes" => {
+            let records = client
+                .get_quotes_history("POLYMARKET", "id", &query)
+                .await
+                .unwrap();
+            assert_eq!(records, serde_json::from_str::<Vec<Quote>>(body).unwrap());
+        }
+        _ => unreachable!(),
+    }
+
     assert_eq!(client.attempts_remaining(), 99);
     assert_eq!(peer.await.unwrap().len(), 1);
 }

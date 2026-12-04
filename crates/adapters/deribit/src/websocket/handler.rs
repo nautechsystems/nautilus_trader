@@ -3970,12 +3970,12 @@ fn book_instrument_id(channel: &str) -> Option<InstrumentId> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{task::Poll, time::Duration};
 
     use futures_util::{SinkExt, StreamExt};
     use nautilus_live::book::BookSyncSignalKind;
     use nautilus_model::{
-        enums::{BookType, LiquiditySide},
+        enums::{BookAction, BookType, LiquiditySide},
         events::OrderEventAny,
         instruments::Instrument,
         orderbook::OrderBook,
@@ -6431,6 +6431,92 @@ mod tests {
             recovered,
             Some(NautilusWsMessage::Deltas(deltas)) if deltas.sequence == 200
         ));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn non_grouped_book_gap_before_second_channel_snapshot() {
+        let (mut handler, mut cmd_rx) = book_test_handler().await;
+        let raw_channel = "book.BTC-PERPETUAL.raw";
+        subscribe_channel(&mut handler, raw_channel).await;
+
+        let snapshot = handler
+            .process_raw_message(&book_message("snapshot", 100, None, 42500.0))
+            .await;
+        assert!(matches!(
+            snapshot,
+            Some(NautilusWsMessage::Deltas(deltas)) if deltas.sequence == 100
+        ));
+
+        let gap = handler
+            .process_raw_message(&book_message("change", 103, Some(102), 42501.0))
+            .await;
+        assert!(gap.is_none());
+        assert_eq!(handler.book_sync.work.len(), 1);
+
+        let command = tokio::time::timeout(
+            Duration::from_secs(5),
+            next_recover_command(&mut handler, &mut cmd_rx),
+        )
+        .await
+        .expect("recovery sends a replacement command");
+        handler.process_command(command).await;
+
+        let raw_snapshot =
+            book_message("snapshot", 300, None, 42502.0).replacen(BOOK_CHANNEL, raw_channel, 1);
+        assert!(handler.process_raw_message(&raw_snapshot).await.is_none());
+
+        for subscribe in [false, true] {
+            assert_eq!(handler.pending_requests.len(), 1);
+            let (&id, request) = handler.pending_requests.iter().next().unwrap();
+            let channels = match request {
+                PendingRequestType::Subscribe { channels } if subscribe => channels,
+                PendingRequestType::Unsubscribe { channels } if !subscribe => channels,
+                _ => panic!("unexpected replacement request: {request:?}"),
+            };
+
+            let mut channels = channels.clone();
+            channels.sort_unstable();
+            assert_eq!(channels, [BOOK_CHANNEL, raw_channel]);
+
+            let ack = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": channels});
+            handler.process_raw_message(&ack.to_string()).await;
+        }
+
+        let snapshot = handler
+            .process_raw_message(&book_message("snapshot", 200, None, 42503.0))
+            .await;
+        let change = handler
+            .process_raw_message(&book_message("change", 201, Some(200), 42504.0))
+            .await;
+        assert!(matches!(
+            snapshot,
+            Some(NautilusWsMessage::Deltas(deltas)) if deltas.sequence == 200
+        ));
+        assert!(matches!(
+            change,
+            Some(NautilusWsMessage::Deltas(deltas)) if deltas.sequence == 201
+        ));
+        let work = handler.book_sync.work.next();
+        assert!(matches!(
+            futures_util::poll!(Box::pin(work)),
+            Poll::Ready(Some(_))
+        ));
+
+        let raw_snapshot = handler.process_raw_message(&raw_snapshot).await;
+        assert!(matches!(
+            raw_snapshot,
+            Some(NautilusWsMessage::Deltas(deltas))
+                if deltas.instrument_id == InstrumentId::from("BTC-PERPETUAL.DERIBIT")
+                    && deltas.sequence == 300
+                    && deltas.deltas[0].action == BookAction::Clear
+        ));
+
+        let change = handler
+            .process_raw_message(&book_message("change", 302, Some(201), 42505.0))
+            .await;
+        assert!(change.is_none());
+        assert_eq!(handler.book_sync.work.len(), 1);
     }
 
     #[rstest]

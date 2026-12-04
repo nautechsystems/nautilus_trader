@@ -15,7 +15,7 @@
 
 //! Bounded historical pagination without a source-completeness guarantee.
 
-use std::{collections::HashSet, future::Future, num::NonZeroUsize, ops::RangeInclusive};
+use std::{collections::HashSet, future::Future, num::NonZeroUsize};
 
 use anyhow::Context;
 use jiff::Timestamp;
@@ -27,9 +27,9 @@ use nautilus_model::{
 
 use super::{book, parse};
 use crate::http::{
-    client::FinFeedHttpClient,
+    client::{FinFeedHttpClient, HistoryPage},
     error::Error,
-    models::{BookEvent, Ohlcv, OhlcvPeriod, Quote, Trade},
+    models::{Ohlcv, OhlcvPeriod},
     query::{HOUR_SECONDS, HistoryQuery, OHLCV_LIMIT_MAX, OhlcvQuery, PAGE_LIMIT_MAX},
 };
 
@@ -57,24 +57,6 @@ impl Window {
         Ok(Self { start, end, limit })
     }
 
-    fn partitions(&self, seconds: i64) -> RangeInclusive<i64> {
-        self.start.as_second().div_euclid(seconds)..=self.end.as_second().div_euclid(seconds)
-    }
-
-    fn check_budget(&self, http: &FinFeedHttpClient, seconds: i64) -> anyhow::Result<()> {
-        let partitions = self.partitions(seconds);
-        let required = partitions.end() - partitions.start() + 1;
-        let remaining = http.attempts_remaining();
-        anyhow::ensure!(
-            required as u64 <= remaining,
-            "FinFeed history window [{}, {}] requires at least {required} requests, but the local attempt allowance has {remaining} remaining; shorten the window or configure a larger attempt_budget; retries and polling share this allowance",
-            self.start,
-            self.end
-        );
-
-        Ok(())
-    }
-
     fn finish<T: HasTsInit>(&self, mut records: Vec<T>) -> anyhow::Result<Vec<T>> {
         let start = parse::timestamp(self.start)?;
         let end = parse::timestamp(self.end)?;
@@ -93,12 +75,12 @@ pub(crate) async fn books(
     instrument: &BinaryOption,
     window: &Window,
 ) -> anyhow::Result<Vec<OrderBookDeltas>> {
-    window.check_budget(http, HOUR_SECONDS)?;
     let (exchange, id) = crate::common::symbol::from_instrument_id(instrument.id)?;
-    let records = collect_books(window, |query| {
+
+    let records = collect_hours(window, |query| {
         let exchange = &exchange;
         let id = &id;
-        async move { http.get_book_history(exchange, id, &query).await }
+        async move { http.get_book_history_page(exchange, id, &query).await }
     })
     .await?;
 
@@ -121,19 +103,13 @@ pub(crate) async fn quotes(
     instrument: &BinaryOption,
     window: &Window,
 ) -> anyhow::Result<Vec<QuoteTick>> {
-    window.check_budget(http, HOUR_SECONDS)?;
     let (exchange, id) = crate::common::symbol::from_instrument_id(instrument.id)?;
 
-    let records = collect_hours(
-        window,
-        |row: &Quote| row.recv_time,
-        |_| false,
-        |query| {
-            let exchange = &exchange;
-            let id = &id;
-            async move { http.get_quotes_history(exchange, id, &query).await }
-        },
-    )
+    let records = collect_hours(window, |query| {
+        let exchange = &exchange;
+        let id = &id;
+        async move { http.get_quotes_history_page(exchange, id, &query).await }
+    })
     .await?;
 
     let parsed = records
@@ -148,19 +124,13 @@ pub(crate) async fn trades(
     instrument: &BinaryOption,
     window: &Window,
 ) -> anyhow::Result<Vec<TradeTick>> {
-    window.check_budget(http, HOUR_SECONDS)?;
     let (exchange, id) = crate::common::symbol::from_instrument_id(instrument.id)?;
 
-    let records = collect_hours(
-        window,
-        |row: &Trade| row.timestamp,
-        |_| false,
-        |query| {
-            let exchange = &exchange;
-            let id = &id;
-            async move { http.get_trades_history(exchange, id, &query).await }
-        },
-    )
+    let records = collect_hours(window, |query| {
+        let exchange = &exchange;
+        let id = &id;
+        async move { http.get_trades_history_page(exchange, id, &query).await }
+    })
     .await?;
 
     let parsed = records
@@ -258,95 +228,40 @@ pub(crate) fn period(
         .context("FinFeed has no matching OHLCV period")
 }
 
-async fn collect_books<F, Fut>(window: &Window, fetch: F) -> anyhow::Result<Vec<BookEvent>>
+async fn collect_hours<T, F, Fut>(window: &Window, mut fetch: F) -> anyhow::Result<Vec<T>>
 where
     F: FnMut(HistoryQuery) -> Fut,
-    Fut: Future<Output = Result<Vec<BookEvent>, Error>>,
+    Fut: Future<Output = Result<HistoryPage<T>, Error>>,
 {
-    collect_hours(
-        window,
-        |row| row.time_exchange,
-        |rows| rows.iter().any(|row| book::time_ordering(row) > window.end),
-        fetch,
-    )
-    .await
-}
-
-async fn collect_hours<T, F, Fut>(
-    window: &Window,
-    clock: impl Fn(&T) -> Timestamp,
-    stop: impl Fn(&[T]) -> bool,
-    mut fetch: F,
-) -> anyhow::Result<Vec<T>>
-where
-    T: Clone + PartialEq,
-    F: FnMut(HistoryQuery) -> Fut,
-    Fut: Future<Output = Result<Vec<T>, Error>>,
-{
-    let hours = window.partitions(HOUR_SECONDS);
-    let mut start = Timestamp::from_second(hours.start() * HOUR_SECONDS)?;
-    let mut overlap = Vec::new();
+    let mut start =
+        Timestamp::from_second(window.start.as_second().div_euclid(HOUR_SECONDS) * HOUR_SECONDS)?;
+    // Include the last touched file so the public end remains inclusive
+    let end = Timestamp::from_second(
+        (window.end.as_second().div_euclid(HOUR_SECONDS) + 1) * HOUR_SECONDS,
+    )?;
     let mut records = Vec::new();
 
-    for hour in hours {
-        let end = Timestamp::from_second((hour + 1) * HOUR_SECONDS)?;
+    loop {
+        let query = HistoryQuery {
+            date: None,
+            time_start: Some(start),
+            time_end: Some(end),
+            limit: PAGE_LIMIT_MAX,
+        };
 
-        loop {
-            let query = HistoryQuery {
-                date: None,
-                time_start: Some(start),
-                time_end: Some(end),
-                limit: PAGE_LIMIT_MAX,
-            };
+        let page = fetch(query).await?;
+        records.extend(page.records);
 
-            let page = fetch(query).await?;
-            anyhow::ensure!(
-                page.starts_with(&overlap),
-                "FinFeed history overlap changed in [{start}, {end}]; no result is published"
-            );
-            let full = page.len() == PAGE_LIMIT_MAX as usize;
-            let matched = overlap.len();
-            let added = page.len() - matched;
-            if stop(&page) {
-                records.extend(page.into_iter().skip(matched));
-                return Ok(records);
-            }
+        let Some(next) = page.next else {
+            return Ok(records);
+        };
 
-            let continuing = full || hour < *window.partitions(HOUR_SECONDS).end();
-            let mut next = start;
-            overlap.clear();
-
-            if continuing && let Some(maximum) = page.iter().map(&clock).max() {
-                next = start.max(Timestamp::from_second(maximum.as_second() - 1)?);
-                anyhow::ensure!(
-                    next < end,
-                    "FinFeed history continuation clock exceeds its hourly selector; no result is published"
-                );
-                let offset = page
-                    .iter()
-                    .position(|row| clock(row) >= next)
-                    .context("FinFeed history has no continuation overlap")?;
-                anyhow::ensure!(
-                    page[offset..].iter().all(|row| clock(row) >= next),
-                    "FinFeed history overlap is not a contiguous suffix; no result is published"
-                );
-                overlap.extend_from_slice(&page[offset..]);
-            }
-
-            anyhow::ensure!(
-                !full || (added > 0 && next > start),
-                "FinFeed history cannot advance within the {PAGE_LIMIT_MAX}-record cap in [{start}, {end}]; no result is published"
-            );
-            records.extend(page.into_iter().skip(matched));
-            start = next;
-
-            if !full {
-                break;
-            }
-        }
+        anyhow::ensure!(
+            next > start && next < end,
+            "FinFeed X-Next-Time-Start must advance within [{start}, {end}), was {next}"
+        );
+        start = next;
     }
-
-    Ok(records)
 }
 
 async fn collect_bars<F, Fut>(
@@ -419,447 +334,46 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn book_pages_preserve_overlap_multiplicity_and_late_rows() {
-        let source: Vec<BookEvent> =
-            serde_json::from_str(include_str!("../test_data/book-replay.json")).unwrap();
-        let mut first = vec![source[0].clone(); PAGE_LIMIT_MAX as usize];
-        for row in &mut first[9997..] {
-            row.time_exchange = "2026-10-11T00:00:10.9502711Z".parse().unwrap();
-        }
+    async fn history_appends_whole_pages_and_keeps_the_exclusive_wire_end() {
+        let start = "2026-10-11T00:10:00Z".parse().unwrap();
+        let first_hour = "2026-10-11T00:00:00Z".parse().unwrap();
+        let second_hour = "2026-10-11T01:00:00Z".parse().unwrap();
+        let last_hour = "2026-10-11T03:00:00Z".parse().unwrap();
+        let end = "2026-10-11T04:00:00Z".parse().unwrap();
+        let window = Window::new(Some(start), Some(last_hour), None, last_hour).unwrap();
 
-        let mut late = source[4].clone();
-        late.time_exchange = "2026-10-11T00:00:10.9500713Z".parse().unwrap();
-        let mut second = first[9997..].to_vec();
-        second.extend(vec![late.clone(); 3]);
-        second.push(source[11].clone());
-        second.last_mut().unwrap().time_exchange = "2026-10-11T00:00:11Z".parse().unwrap();
-        let mut expected = first.clone();
-        expected.extend_from_slice(&second[3..]);
-        let mut pages = vec![first, second].into_iter();
-        let start = "2026-10-11T00:00:00Z".parse().unwrap();
-        let end = "2026-10-11T00:00:30Z".parse().unwrap();
-        let window = Window::new(Some(start), Some(end), None, end).unwrap();
-        let mut queries = Vec::new();
-        let actual = collect_books(&window, |query| {
-            queries.push(query);
-            std::future::ready(Ok(pages.next().unwrap()))
-        })
-        .await
-        .unwrap();
-
-        assert_eq!(actual, expected);
-        assert_eq!(actual.iter().filter(|row| **row == late).count(), 3);
-        assert_eq!(queries.len(), 2);
-
-        for query in &queries {
-            assert_eq!(query.date, None);
-            assert_eq!(
-                query.time_end,
-                Some("2026-10-11T01:00:00Z".parse().unwrap())
-            );
-            assert_eq!(query.limit, PAGE_LIMIT_MAX);
-        }
-
-        assert_eq!(queries[0].time_start, Some(start));
-        assert_eq!(
-            queries[1].time_start,
-            Some("2026-10-11T00:00:09Z".parse().unwrap())
-        );
-    }
-
-    #[tokio::test]
-    async fn book_pages_finish_a_split_snapshot_at_the_inclusive_end() {
-        let source: Vec<BookEvent> =
-            serde_json::from_str(include_str!("../test_data/book-replay.json")).unwrap();
-        let mut first = source[..4].to_vec();
-        first.extend(vec![source[4].clone(); 9995]);
-        first.push(source[8].clone());
-        let mut bid = source[10].clone();
-        bid.time_exchange = source[8].time_exchange;
-        let mut second = first[4..].to_vec();
-        second.push(bid);
-        let mut pages = vec![first, second].into_iter();
-        let start = source[0].time_exchange;
-        let end = source[8].time_exchange;
-        let window = Window::new(Some(start), Some(end), None, end).unwrap();
-        let mut calls = 0;
-        let rows = collect_books(&window, |_| {
-            calls += 1;
-            std::future::ready(Ok(pages.next().unwrap()))
-        })
-        .await
-        .unwrap();
-
-        let market =
-            serde_json::from_str(include_str!("../test_data/polymarket-market.json")).unwrap();
-        let instrument = parse_instrument(&market, 0.into()).unwrap();
-        let batches = book::replay(
-            &rows,
-            &instrument,
-            parse::timestamp(start).unwrap(),
-            parse::timestamp(end).unwrap(),
-        )
-        .unwrap();
-        let result = book::snapshot(&batches, &instrument, None).unwrap();
-
-        assert_eq!(calls, 2);
-        assert_eq!(rows.len(), 10001);
-        assert_eq!(batches.len(), 3);
-        assert_eq!(
-            result.bids_as_map(None).into_iter().collect::<Vec<_>>(),
-            vec![("0.2".parse::<rust_decimal::Decimal>().unwrap(), 6.into())]
-        );
-        assert_eq!(
-            result.asks_as_map(None).into_iter().collect::<Vec<_>>(),
-            vec![("0.8".parse::<rust_decimal::Decimal>().unwrap(), 9.into())]
-        );
-        assert_eq!(batches[2].deltas.len(), 3);
-
-        for delta in &batches[2].deltas {
-            assert_eq!(delta.ts_event, parse::timestamp(end).unwrap());
-            assert_eq!(delta.ts_init, parse::timestamp(end).unwrap());
-        }
-    }
-
-    #[tokio::test]
-    async fn book_short_hour_rejects_a_noncontiguous_overlap() {
-        let mut source: Vec<BookEvent> =
-            serde_json::from_str(include_str!("../test_data/book-replay.json")).unwrap();
-        source.truncate(3);
-        source[0].time_exchange = "2026-10-11T00:59:58.0000077Z".parse().unwrap();
-        source[1].time_exchange = "2026-10-11T00:59:57.9866770Z".parse().unwrap();
-        source[2].time_exchange = "2026-10-11T00:59:59.0182848Z".parse().unwrap();
-        let start = "2026-10-11T00:00:00Z".parse().unwrap();
-        let end = "2026-10-11T01:30:00Z".parse().unwrap();
-        let window = Window::new(Some(start), Some(end), None, end).unwrap();
-        let mut calls = 0;
-        let error = collect_books(&window, |_| {
-            calls += 1;
-            std::future::ready(Ok(source.clone()))
-        })
-        .await
-        .unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            "FinFeed history overlap is not a contiguous suffix; no result is published"
-        );
-        assert_eq!(calls, 1);
-    }
-
-    #[tokio::test]
-    async fn final_short_hour_retains_unordered_rows_without_a_continuation_cursor() {
-        let mut source: Vec<BookEvent> =
-            serde_json::from_str(include_str!("../test_data/book-replay.json")).unwrap();
-        source.truncate(2);
-        source[0].time_exchange = "2026-10-11T00:59:59.500Z".parse().unwrap();
-        source[1].time_exchange = "2026-10-11T00:59:57Z".parse().unwrap();
-        let start = "2026-10-11T00:30:00Z".parse().unwrap();
-        let end = "2026-10-11T00:59:59.900Z".parse().unwrap();
-        let window = Window::new(Some(start), Some(end), None, end).unwrap();
-        let mut queries = Vec::new();
-
-        let rows = collect_hours(
-            &window,
-            |row: &BookEvent| row.time_exchange,
-            |_| false,
-            |query| {
-                queries.push(query);
-                std::future::ready(Ok(source.clone()))
+        let mut pages = [
+            HistoryPage {
+                records: vec![3, 1, 1],
+                next: Some(second_hour),
             },
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(rows, source);
-        assert_eq!(queries.len(), 1);
-        assert_eq!(queries[0].date, None);
-        assert_eq!(queries[0].limit, PAGE_LIMIT_MAX);
-        assert_eq!(
-            queries[0].time_start,
-            Some("2026-10-11T00:00:00Z".parse().unwrap())
-        );
-        assert_eq!(
-            queries[0].time_end,
-            Some("2026-10-11T01:00:00Z".parse().unwrap())
-        );
-    }
-
-    #[tokio::test]
-    async fn continuation_rejects_a_lower_selector_equal_to_the_hourly_upper_bound() {
-        let mut source: Vec<BookEvent> =
-            serde_json::from_str(include_str!("../test_data/book-replay.json")).unwrap();
-        source.truncate(1);
-        source[0].time_exchange = "2026-10-11T01:00:01Z".parse().unwrap();
-        let start = "2026-10-11T00:00:00Z".parse().unwrap();
-        let end = "2026-10-11T01:30:00Z".parse().unwrap();
-        let window = Window::new(Some(start), Some(end), None, end).unwrap();
-        let mut calls = 0;
-
-        let error = collect_hours(
-            &window,
-            |row: &BookEvent| row.time_exchange,
-            |_| false,
-            |_| {
-                calls += 1;
-                std::future::ready(if calls == 1 {
-                    Ok(source.clone())
-                } else {
-                    Err(Error::AttemptBudget)
-                })
+            HistoryPage {
+                records: vec![],
+                next: Some(last_hour),
             },
-        )
-        .await
-        .unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            "FinFeed history continuation clock exceeds its hourly selector; no result is published"
-        );
-        assert_eq!(calls, 1);
-    }
-
-    #[rstest]
-    #[case(false)]
-    #[case(true)]
-    #[tokio::test]
-    async fn book_pages_stop_after_the_ordering_clock_passes_end(#[case] received: bool) {
-        let source: Vec<BookEvent> =
-            serde_json::from_str(include_str!("../test_data/book-replay.json")).unwrap();
-        let mut page = vec![source[0].clone(); PAGE_LIMIT_MAX as usize];
-        let after = "2026-10-11T00:00:03Z".parse().unwrap();
-        if received {
-            page[9999].time_coinapi = Some(after);
-        } else {
-            page[9999].time_exchange = after;
-        }
-
-        let start = "2026-10-11T00:00:00Z".parse().unwrap();
-        let end = "2026-10-11T00:00:02Z".parse().unwrap();
-        let window = Window::new(Some(start), Some(end), None, end).unwrap();
-        let mut calls = 0;
-        let actual = collect_books(&window, |_| {
-            calls += 1;
-            std::future::ready(Ok(page.clone()))
-        })
-        .await
-        .unwrap();
-
-        assert_eq!(actual, page);
-        assert_eq!(calls, 1);
-    }
-
-    #[tokio::test]
-    async fn full_book_page_with_a_cut_post_end_group_replays_the_requested_prefix() {
-        let source: Vec<BookEvent> =
-            serde_json::from_str(include_str!("../test_data/book-replay.json")).unwrap();
-        let mut page = source[..8].to_vec();
-        page.resize(PAGE_LIMIT_MAX as usize - 1, source[7].clone());
-        let mut tail = source[4].clone();
-        tail.time_exchange = source[8].time_exchange;
-        tail.price = "0.7".parse().unwrap();
-        page.push(tail);
-        let start = source[0].time_exchange;
-        let end = source[4].time_exchange;
-        let window = Window::new(Some(start), Some(end), None, end).unwrap();
-        let mut calls = 0;
-        let rows = collect_books(&window, |_| {
-            calls += 1;
-            std::future::ready(if calls == 1 {
-                Ok(page.clone())
-            } else {
-                Err(Error::AttemptBudget)
-            })
-        })
-        .await
-        .unwrap();
-
-        let market =
-            serde_json::from_str(include_str!("../test_data/polymarket-market.json")).unwrap();
-        let instrument = parse_instrument(&market, 0.into()).unwrap();
-        let batches = book::replay(
-            &rows,
-            &instrument,
-            parse::timestamp(start).unwrap(),
-            parse::timestamp(end).unwrap(),
-        )
-        .unwrap();
-        let result = book::snapshot(&batches, &instrument, None).unwrap();
-
-        assert_eq!(calls, 1);
-        assert_eq!(rows, page);
-        assert_eq!(batches.len(), 2);
-        assert_eq!(batches[1].ts_init, parse::timestamp(end).unwrap());
-        assert_eq!(batches[1].deltas.len(), PAGE_LIMIT_MAX as usize - 5);
-        assert_eq!(
-            result.bids_as_map(None).into_iter().collect::<Vec<_>>(),
-            vec![
-                (
-                    "0.4".parse::<rust_decimal::Decimal>().unwrap(),
-                    "5.25".parse().unwrap()
-                ),
-                ("0.3".parse::<rust_decimal::Decimal>().unwrap(), 5.into()),
-            ]
-        );
-        assert_eq!(
-            result.asks_as_map(None).into_iter().collect::<Vec<_>>(),
-            vec![
-                ("0.65".parse::<rust_decimal::Decimal>().unwrap(), 8.into()),
-                ("0.7".parse::<rust_decimal::Decimal>().unwrap(), 7.into()),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn empty_book_hours_do_not_infer_a_cursor() {
-        let start = "2026-10-11T00:30:00Z".parse().unwrap();
-        let end = "2026-10-11T02:30:00Z".parse().unwrap();
-        let window = Window::new(Some(start), Some(end), None, end).unwrap();
-        let mut queries = Vec::new();
-        let actual = collect_books(&window, |query| {
-            queries.push(query);
-            std::future::ready(Ok(Vec::new()))
-        })
-        .await
-        .unwrap();
-
-        assert!(actual.is_empty());
-        assert_eq!(queries.len(), 3);
-
-        for query in &queries {
-            assert_eq!(
-                query.time_start,
-                Some("2026-10-11T00:00:00Z".parse().unwrap())
-            );
-        }
-
-        assert_eq!(
-            queries[0].time_end,
-            Some("2026-10-11T01:00:00Z".parse().unwrap())
-        );
-        assert_eq!(
-            queries[1].time_end,
-            Some("2026-10-11T02:00:00Z".parse().unwrap())
-        );
-        assert_eq!(
-            queries[2].time_end,
-            Some("2026-10-11T03:00:00Z".parse().unwrap())
-        );
-    }
-
-    #[rstest]
-    #[case("changed", 2, "overlap changed")]
-    #[case("missing", 2, "overlap changed")]
-    #[case("stalled", 2, "cannot advance")]
-    #[case("budget", 2, "local attempt budget exhausted")]
-    #[case("suffix", 1, "not a contiguous suffix")]
-    #[case("dense", 1, "cannot advance")]
-    #[tokio::test]
-    async fn book_continuation_fails_without_returning_a_prefix(
-        #[case] failure: &str,
-        #[case] expected_calls: usize,
-        #[case] expected_error: &str,
-    ) {
-        let source: Vec<BookEvent> =
-            serde_json::from_str(include_str!("../test_data/book-replay.json")).unwrap();
-        let mut first = vec![source[0].clone(); PAGE_LIMIT_MAX as usize];
-        first[9999].time_exchange = "2026-10-11T00:00:10.0502711Z".parse().unwrap();
-        if failure == "suffix" {
-            first.swap(9998, 9999);
-        } else if failure == "dense" {
-            first[9999] = source[0].clone();
-        }
-
-        let mut second = vec![first[9999].clone()];
-        match failure {
-            "changed" => second[0].size += rust_decimal::Decimal::ONE,
-            "missing" => second.clear(),
-            "stalled" => second.resize(PAGE_LIMIT_MAX as usize, second[0].clone()),
-            _ => {}
-        }
-
-        let mut pages = vec![
-            Ok(first),
-            if failure == "budget" {
-                Err(Error::AttemptBudget)
-            } else {
-                Ok(second)
+            HistoryPage {
+                records: vec![1, 2],
+                next: None,
             },
         ]
         .into_iter();
-        let start = "2026-10-11T00:00:00Z".parse().unwrap();
-        let end = "2026-10-11T00:00:30Z".parse().unwrap();
-        let window = Window::new(Some(start), Some(end), None, end).unwrap();
-        let mut calls = 0;
-        let error = collect_books(&window, |_| {
-            calls += 1;
-            std::future::ready(pages.next().unwrap())
-        })
-        .await
-        .unwrap_err();
 
-        assert!(error.to_string().contains(expected_error), "{error:#}");
-        assert_eq!(calls, expected_calls);
-    }
-
-    #[rstest]
-    #[case(false)]
-    #[case(true)]
-    #[tokio::test]
-    async fn book_hour_expansion_checks_overlap_before_appending(#[case] changed: bool) {
-        let source: Vec<BookEvent> =
-            serde_json::from_str(include_str!("../test_data/book-replay.json")).unwrap();
-        let mut before = source[0].clone();
-        before.time_exchange = "2026-10-11T00:59:59.900Z".parse().unwrap();
-        let mut after = source[4].clone();
-        after.time_exchange = "2026-10-11T01:00:00.100Z".parse().unwrap();
-        let mut late = source[5].clone();
-        late.time_exchange = "2026-10-11T00:59:59.800Z".parse().unwrap();
-
-        let first = if changed {
-            vec![before.clone(), late.clone()]
-        } else {
-            vec![before.clone()]
-        };
-
-        let second = vec![before, after, late];
-        let expected = second.clone();
-        let mut pages = vec![first, second].into_iter();
-        let start = "2026-10-11T00:30:00Z".parse().unwrap();
-        let end = "2026-10-11T01:30:00Z".parse().unwrap();
-        let window = Window::new(Some(start), Some(end), None, end).unwrap();
-        let mut queries = Vec::new();
-        let actual = collect_books(&window, |query| {
-            queries.push(query);
+        let mut selectors = Vec::new();
+        let records = collect_hours(&window, |query| {
+            selectors.push((query.time_start, query.time_end));
             std::future::ready(Ok(pages.next().unwrap()))
         })
-        .await;
+        .await
+        .unwrap();
 
-        if changed {
-            assert_eq!(
-                actual.unwrap_err().to_string(),
-                "FinFeed history overlap changed in [2026-10-11T00:59:58Z, 2026-10-11T02:00:00Z]; no result is published"
-            );
-        } else {
-            assert_eq!(actual.unwrap(), expected);
-        }
-
-        assert_eq!(queries.len(), 2);
+        assert_eq!(records, [3, 1, 1, 1, 2]);
         assert_eq!(
-            queries[0].time_start,
-            Some("2026-10-11T00:00:00Z".parse().unwrap())
-        );
-        assert_eq!(
-            queries[0].time_end,
-            Some("2026-10-11T01:00:00Z".parse().unwrap())
-        );
-        assert_eq!(
-            queries[1].time_start,
-            Some("2026-10-11T00:59:58Z".parse().unwrap())
-        );
-        assert_eq!(
-            queries[1].time_end,
-            Some("2026-10-11T02:00:00Z".parse().unwrap())
+            selectors,
+            [
+                (Some(first_hour), Some(end)),
+                (Some(second_hour), Some(end)),
+                (Some(last_hour), Some(end)),
+            ]
         );
     }
 
@@ -1037,110 +551,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case("quotes", 49)]
-    #[case("trades", 49)]
-    #[case("books", 49)]
-    #[tokio::test]
-    async fn history_exceeding_budget_fails_without_spending(
-        #[case] endpoint: &str,
-        #[case] required: u64,
-    ) {
-        let http = FinFeedHttpClient::new(
-            Some("test-api-key".into()),
-            FinFeedHttpConfig {
-                base_url: "http://127.0.0.1:9/v1/".into(),
-                attempt_budget: 2,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-        let market =
-            serde_json::from_str(include_str!("../test_data/polymarket-market.json")).unwrap();
-        let instrument = parse_instrument(&market, 0.into()).unwrap();
-        let start = "2026-10-11T00:00:00Z".parse().unwrap();
-        let end = "2026-10-13T00:00:00Z".parse().unwrap();
-        let window = Window::new(Some(start), Some(end), NonZeroUsize::new(1), end).unwrap();
-        let error = match endpoint {
-            "quotes" => quotes(&http, &instrument, &window).await.unwrap_err(),
-            "trades" => trades(&http, &instrument, &window).await.unwrap_err(),
-            "books" => books(&http, &instrument, &window).await.unwrap_err(),
-            _ => unreachable!(),
-        };
-
-        assert_eq!(
-            error.to_string(),
-            format!(
-                "FinFeed history window [2026-10-11T00:00:00Z, 2026-10-13T00:00:00Z] requires at least {required} requests, but the local attempt allowance has 2 remaining; shorten the window or configure a larger attempt_budget; retries and polling share this allowance"
-            )
-        );
-        assert_eq!(http.attempts_remaining(), 2);
-    }
-
-    #[rstest]
-    #[case(HOUR_SECONDS, "2026-10-11T01:00:00Z")]
-    #[case(DAY_SECONDS, "2026-10-12T00:00:00Z")]
-    fn history_budget_includes_end_partition_and_accepts_exact_allowance(
-        #[case] seconds: i64,
-        #[case] end: Timestamp,
-    ) {
-        let http = FinFeedHttpClient::new(
-            Some("test-api-key".into()),
-            FinFeedHttpConfig {
-                attempt_budget: 2,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-        let start = "2026-10-11T00:30:00Z".parse().unwrap();
-        let window = Window::new(Some(start), Some(end), None, end).unwrap();
-
-        window.check_budget(&http, seconds).unwrap();
-        assert_eq!(http.attempts_remaining(), 2);
-
-        let http = FinFeedHttpClient::new(
-            Some("test-api-key".into()),
-            FinFeedHttpConfig {
-                attempt_budget: 1,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-        let error = window.check_budget(&http, seconds).unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            format!(
-                "FinFeed history window [{start}, {end}] requires at least 2 requests, but the local attempt allowance has 1 remaining; shorten the window or configure a larger attempt_budget; retries and polling share this allowance"
-            )
-        );
-        assert_eq!(http.attempts_remaining(), 1);
-    }
-
-    #[tokio::test]
-    async fn history_cap_rejects_nonprogress_before_applying_a_local_limit() {
-        let start = "2026-10-11T00:00:00Z".parse().unwrap();
-        let window = Window::new(Some(start), Some(start), NonZeroUsize::new(1), start).unwrap();
-
-        let error = collect_hours(
-            &window,
-            |row| *row,
-            |_| false,
-            |_| std::future::ready(Ok(vec![start; PAGE_LIMIT_MAX as usize])),
-        )
-        .await
-        .unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            "FinFeed history cannot advance within the 10000-record cap in [2026-10-11T00:00:00Z, 2026-10-11T01:00:00Z]; no result is published"
-        );
-    }
-
-    #[rstest]
-    #[case("book-cap")]
     #[case("book-seed")]
     #[case("bar-cap")]
     #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
@@ -1158,21 +568,10 @@ mod tests {
 
         let body = match failure {
             "book-seed" => include_str!("../test_data/empty.json").to_owned(),
-            "book-cap" | "bar-cap" => {
-                let (fixture, count) = if failure == "book-cap" {
-                    (
-                        include_str!("../test_data/book-replay.json"),
-                        PAGE_LIMIT_MAX,
-                    )
-                } else {
-                    (
-                        include_str!("../test_data/client-bars.json"),
-                        OHLCV_LIMIT_MAX,
-                    )
-                };
-
-                let rows: serde_json::Value = serde_json::from_str(fixture).unwrap();
-                serde_json::to_string(&vec![rows[0].clone(); count as usize]).unwrap()
+            "bar-cap" => {
+                let rows: serde_json::Value =
+                    serde_json::from_str(include_str!("../test_data/client-bars.json")).unwrap();
+                serde_json::to_string(&vec![rows[0].clone(); OHLCV_LIMIT_MAX as usize]).unwrap()
             }
             _ => unreachable!(),
         };
@@ -1226,7 +625,6 @@ mod tests {
         peer.await.unwrap();
 
         let expected = match failure {
-            "book-cap" => "FinFeed history cannot advance within the 10000-record cap in [2026-10-11T00:00:00Z, 2026-10-11T01:00:00Z]; no result is published".to_owned(),
             "bar-cap" => "FinFeed OHLCV history contains repeated or overlapping periods; no result is published".to_owned(),
             "book-seed" => format!("FinFeed book replay failed for {} in [2026-10-11T00:00:00Z, 2026-10-11T00:30:00Z]; retrieval starts at the containing UTC hour and does not look back for an earlier snapshot: FinFeed book has no snapshot seed at or before start", instrument.id),
             _ => unreachable!(),
@@ -1236,60 +634,6 @@ mod tests {
         assert_eq!(
             http.attempts_remaining(),
             if failure == "bar-cap" { 98 } else { 99 }
-        );
-    }
-
-    #[rstest]
-    #[case("2023-02-01T00:00:00Z", "2023-03-01T00:00:00Z", 29)]
-    #[case("2024-02-01T00:00:00Z", "2024-03-01T00:00:00Z", 30)]
-    #[case("2024-04-01T00:00:00Z", "2024-05-01T00:00:00Z", 31)]
-    #[case("2024-01-01T00:00:00Z", "2024-02-01T00:00:00Z", 32)]
-    #[case("2023-01-01T00:00:00Z", "2025-01-01T00:00:00Z", 732)]
-    fn hourly_partitions_cover_the_entire_inclusive_window(
-        #[case] start: Timestamp,
-        #[case] end: Timestamp,
-        #[case] count: usize,
-    ) {
-        let window = Window::new(Some(start), Some(end), None, end).unwrap();
-        let hours = window.partitions(HOUR_SECONDS).collect::<Vec<_>>();
-        let count = (count - 1) * 24 + 1;
-
-        assert_eq!(hours.len(), count);
-        assert_eq!(hours[0], start.as_second().div_euclid(HOUR_SECONDS));
-        assert_eq!(hours[count - 1], end.as_second().div_euclid(HOUR_SECONDS));
-        assert!(hours.windows(2).all(|pair| pair[0] + 1 == pair[1]));
-    }
-
-    #[tokio::test]
-    async fn hourly_partitions_stop_at_budget_exhaustion_without_returning_a_prefix() {
-        let window = Window::new(
-            Some("2024-01-01T00:00:00Z".parse().unwrap()),
-            Some("2025-01-01T00:00:00Z".parse().unwrap()),
-            NonZeroUsize::new(1),
-            Timestamp::UNIX_EPOCH,
-        )
-        .unwrap();
-        let mut calls = 0;
-
-        let result = collect_hours(
-            &window,
-            |row: &Timestamp| *row,
-            |_| false,
-            |_| {
-                calls += 1;
-                std::future::ready(if calls == 4 {
-                    Err(Error::AttemptBudget)
-                } else {
-                    Ok(Vec::new())
-                })
-            },
-        )
-        .await;
-
-        assert_eq!(calls, 4);
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "FinFeed local attempt budget exhausted"
         );
     }
 

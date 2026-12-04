@@ -133,7 +133,7 @@ pub struct Trade {
     /// Trade quantity, decoded without floating-point conversion.
     #[serde(deserialize_with = "decimal::deserialize_json")]
     pub quantity: Decimal,
-    /// Sole provider timestamp, used for both native event and initialization times.
+    /// Exchange timestamp, used for both native event and initialization times.
     pub timestamp: Timestamp,
 }
 
@@ -207,9 +207,9 @@ pub struct Book {
 
 /// A raw historical book event, retaining provider identity and numeric action codes.
 ///
-/// Numeric action meanings and absolute versus delta sizes are unverified. Response order is
-/// retained by the client; these events do not establish a complete snapshot or replay boundary.
-/// The processing clock stays absent when the provider omits it.
+/// The client retains storage order. Native L2 replay interprets `0` as relative ADD, `1` as
+/// absolute SET, `2` as relative SUB, and `3` as a replacement snapshot. Replay requires a snapshot
+/// seed. The returned events do not establish snapshot completeness or venue coverage.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct BookEvent {
     /// Provider symbol identifier, retained verbatim.

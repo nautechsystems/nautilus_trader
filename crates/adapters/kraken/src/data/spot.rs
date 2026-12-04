@@ -828,7 +828,7 @@ impl KrakenSpotDataClient {
                     }
                 }
             }
-            KrakenSpotWsMessage::Execution(_) => {}
+            KrakenSpotWsMessage::Execution { .. } => {}
             KrakenSpotWsMessage::OrderResponse(_) => {}
             KrakenSpotWsMessage::L3Snapshot(_) => {}
             KrakenSpotWsMessage::L3Update(_) => {}

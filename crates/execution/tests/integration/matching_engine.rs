@@ -2235,7 +2235,7 @@ fn test_process_limit_order_without_immediate_match_cancels(
 }
 
 #[rstest]
-fn test_process_limit_order_passive_caches_maker_liquidity_side(
+fn test_process_limit_order_passive_caches_no_liquidity_side(
     instrument_eth_usdt: InstrumentAny,
     account_id: AccountId,
 ) {
@@ -2273,7 +2273,10 @@ fn test_process_limit_order_passive_caches_maker_liquidity_side(
 
     let cache = cache.borrow();
     let cached = cache.order(&client_order_id).unwrap();
-    assert_eq!(cached.liquidity_side(), Some(LiquiditySide::Maker));
+    assert_eq!(
+        cached.liquidity_side(),
+        Some(LiquiditySide::NoLiquiditySide)
+    );
     assert!(engine_l2.order_exists(client_order_id));
 }
 
@@ -22141,10 +22144,13 @@ fn test_deferred_marketable_modify_partial_fills(
     );
     engine.process_modify(&command, account_id);
     assert_eq!(pending.borrow().len(), 2);
-    assert_eq!(
-        cache.borrow().order(&id).unwrap().quantity(),
-        Quantity::from("1.000")
-    );
+
+    {
+        let cache = cache.borrow();
+        let order = cache.order(&id).unwrap();
+        assert_eq!(order.quantity(), Quantity::from("1.000"));
+        assert_eq!(order.liquidity_side(), Some(LiquiditySide::NoLiquiditySide));
+    }
 
     if apply_update_before_refresh {
         let event = pending.borrow()[0].clone();
@@ -23378,6 +23384,18 @@ fn test_deferred_market_to_limit_remainder_keeps_fill_price(
     assert_eq!(fill.client_order_id, id);
     assert_eq!(fill.last_qty, Quantity::from("0.600"));
     assert_eq!(fill.last_px, remainder_price);
+    let cache = cache.borrow();
+    let order = cache.order(&id).unwrap();
+    let replayed = OrderAny::from_events(order.events_ref().to_vec()).unwrap();
+
+    let expected_side = if acknowledge_initial_fill {
+        LiquiditySide::Taker
+    } else {
+        LiquiditySide::NoLiquiditySide
+    };
+
+    assert_eq!(order.liquidity_side(), Some(expected_side));
+    assert_eq!(order.liquidity_side(), replayed.liquidity_side());
     assert_eq!(
         fill.liquidity_side,
         if modify_remainder {

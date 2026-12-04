@@ -454,6 +454,61 @@ async def test_full_command_queue_rejects_without_displacing_admitted_commands()
 
 
 @pytest.mark.asyncio
+async def test_deferred_instruments_preserve_order_with_full_command_queue() -> None:
+    """
+    Preserve FIFO order for instruments at ordinary command capacity.
+    """
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    class QueuedClient(Client):
+        async def command(self, value):
+            calls.append(("command", value))
+            if value == 17:
+                entered.set()
+                await release.wait()
+
+        async def _on_instrument(self, value):
+            calls.append(("instrument", value))
+
+    client = QueuedClient()
+    runtime = ClientRuntime(client, capacity=2)
+    runtime.bind(asyncio.get_running_loop())
+    runtime.admit("command", (17,))
+    worker = command_task()
+
+    try:
+        async with asyncio.timeout(5):
+            await entered.wait()
+
+        runtime.admit("command", (29,))
+        runtime.admit("_on_instrument", (31,))
+        runtime.admit("command", (43,))
+        runtime.admit("_on_instrument", (47,))
+        runtime.admit("_on_instrument", (53,))
+        with pytest.raises(RuntimeError, match="command queue is full"):
+            runtime.admit("command", (59,))
+    finally:
+        release.set()
+        await worker
+
+    runtime.admit("command", (61,))
+    await command_task()
+
+    assert calls == [
+        ("command", 17),
+        ("command", 29),
+        ("instrument", 31),
+        ("command", 43),
+        ("instrument", 47),
+        ("instrument", 53),
+        ("command", 61),
+    ]
+    assert runtime.complete is True
+
+
+@pytest.mark.asyncio
 async def test_failed_command_is_reported_and_next_command_runs(native_log) -> None:
     """
     Failed command is reported and next command runs.
@@ -691,7 +746,7 @@ async def test_task_factory_failure_rolls_back_admission(queued) -> None:
         calls.append(value)
 
     client.receive = receive
-    runtime = ClientRuntime(client)
+    runtime = ClientRuntime(client, capacity=1)
     loop = asyncio.get_running_loop()
     runtime.bind(loop)
     coroutine = receive(17)

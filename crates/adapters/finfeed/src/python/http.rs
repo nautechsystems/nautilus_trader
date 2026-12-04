@@ -295,14 +295,17 @@ impl PyFinFeedHttpClient {
         })
     }
 
-    /// Retrieves one raw trade-history response without completeness or short-window guarantees.
+    /// Retrieves one page of raw trade history in storage order.
+    ///
+    /// The final UTC hour in the page can take the row count above the query threshold.
+    /// The data loader follows continuation headers. The raw result contains only rows.
     ///
     /// # Errors
     ///
     /// Returns an error if:
-    /// - Request validation, transport, HTTP status, or decoding fails.
+    /// - Validation, transport, HTTP status, or decoding fails.
     /// - The local allowance is exhausted, a deadline expires, or the request is canceled.
-    /// - A response exceeds the requested record limit.
+    /// - The response has an invalid continuation header.
     #[gen_stub(
         override_return_type(
             type_repr = "typing.Awaitable[list[FinFeedTrade]]",
@@ -331,14 +334,17 @@ impl PyFinFeedHttpClient {
         })
     }
 
-    /// Retrieves one raw quote-history response without completeness or short-window guarantees.
+    /// Retrieves one page of raw quote history in storage order.
+    ///
+    /// The final UTC hour in the page can take the row count above the query threshold.
+    /// The data loader follows continuation headers. The raw result contains only rows.
     ///
     /// # Errors
     ///
     /// Returns an error if:
-    /// - Request validation, transport, HTTP status, or decoding fails.
+    /// - Validation, transport, HTTP status, or decoding fails.
     /// - The local allowance is exhausted, a deadline expires, or the request is canceled.
-    /// - A response exceeds the requested record limit.
+    /// - The response has an invalid continuation header.
     #[gen_stub(
         override_return_type(
             type_repr = "typing.Awaitable[list[FinFeedQuote]]",
@@ -396,18 +402,18 @@ impl PyFinFeedHttpClient {
         })
     }
 
-    /// Retrieves one bounded array of raw historical book events in response order.
+    /// Retrieves one page of raw book history in storage order.
     ///
-    /// Date/time selectors use provider processing time, which may be absent from the events.
-    /// Numeric actions remain uninterpreted. A saturated response may be truncated; a short or
-    /// empty response does not establish coverage. No snapshot or continuation is inferred.
+    /// The final UTC hour in the page can take the row count above the query threshold.
+    /// The raw result preserves numeric actions and contains only rows. The data loader follows
+    /// continuation headers and replays events.
     ///
     /// # Errors
     ///
     /// Returns an error if:
-    /// - Request validation, transport, HTTP status, or decoding fails.
+    /// - Validation, transport, HTTP status, or decoding fails.
     /// - The local allowance is exhausted, a deadline expires, or the request is canceled.
-    /// - A response exceeds the requested record limit.
+    /// - The response has an invalid continuation header.
     #[gen_stub(
         override_return_type(
             type_repr = "typing.Awaitable[list[FinFeedBookEvent]]",

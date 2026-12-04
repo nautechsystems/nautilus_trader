@@ -3126,7 +3126,7 @@ impl OrderMatchingEngine {
         for (trader_id, strategy_id, account_id, position_id, closing_side, quantity) in positions {
             let client_order_id =
                 ClientOrderId::from(format!("EXPIRATION-{}-{}", self.venue, UUID4::new()).as_str());
-            let mut order = OrderAny::Market(MarketOrder::new(
+            let order = OrderAny::Market(MarketOrder::new(
                 trader_id,
                 strategy_id,
                 instrument_id,
@@ -3150,8 +3150,6 @@ impl OrderMatchingEngine {
                     self.venue
                 ))]),
             ));
-            order.set_liquidity_side(LiquiditySide::Taker);
-
             let add_result =
                 self.cache
                     .borrow_mut()
@@ -4002,11 +4000,8 @@ impl OrderMatchingEngine {
     ///
     /// Intended for repopulating the engine from a durable cache after a restart,
     /// where the order is already alive on the venue and its status (for example
-    /// `Accepted`, `PartiallyFilled`, or `Triggered`) must be preserved. Ensures
-    /// the cached order carries `LiquiditySide::Maker` when it would otherwise be
-    /// unset so the fee model has a liquidity side to key on, and seeds
-    /// `cached_filled_qty` with the existing filled quantity so subsequent fills
-    /// stop at the remaining leaves.
+    /// `Accepted`, `PartiallyFilled`, or `Triggered`) must be preserved.
+    /// Preserves the recorded liquidity side. Subsequent fills stop at the remaining quantity.
     ///
     /// Skips closed orders, orders with no remaining leaves, and OTO children whose
     /// rejection, cancellation, or expiry is not yet applied to the cache.
@@ -4032,16 +4027,13 @@ impl OrderMatchingEngine {
             return;
         }
 
-        // Persist Maker on the cached copy so the fill path (which reads via
-        // order_snapshot) sees the liquidity side. Skip when persisted fills
-        // already recorded Maker or Taker.
         if let Some(mut cached) = self.cache.borrow_mut().order_mut(&order.client_order_id())
             && !matches!(
-                cached.liquidity_side(),
+                cached.matching_liquidity_side(),
                 Some(LiquiditySide::Maker | LiquiditySide::Taker)
             )
         {
-            cached.set_liquidity_side(LiquiditySide::Maker);
+            cached.set_matching_liquidity_side(LiquiditySide::Maker);
         }
 
         let filled_qty = order.filled_qty();
@@ -4510,32 +4502,27 @@ impl OrderMatchingEngine {
 
         // Check for immediate fill
         if self.core.is_limit_matched(order.order_side(), limit_px) {
-            // Filling as liquidity taker
-            order.set_liquidity_side(LiquiditySide::Taker);
-            self.fill_limit_order_with_snapshot(order.clone());
+            let mut snapshot = order.clone();
+            snapshot.set_liquidity_side(LiquiditySide::Taker);
+            self.fill_limit_order_with_snapshot(snapshot);
 
-            // If fill didn't execute (e.g. all liquidity consumed), revert to
-            // maker so the fill model check applies on subsequent iterations
+            // A remainder from the initial taker attempt rests as maker
             if self.core.order_exists(order.client_order_id())
                 && let Some(mut order) = self.cache.borrow_mut().order_mut(&order.client_order_id())
             {
-                order.set_liquidity_side(LiquiditySide::Maker);
+                order.set_matching_liquidity_side(LiquiditySide::Maker);
             }
         } else if matches!(order.time_in_force(), TimeInForce::Fok | TimeInForce::Ioc) {
             self.cancel_order(order, None);
         } else {
-            if let Some(price) = order.price() {
-                self.snapshot_queue_position(order, price);
-            }
-
-            // `order` is the caller's copy, so record Maker on the cached order
+            self.snapshot_queue_position(order, limit_px);
             if let Some(mut order) = self.cache.borrow_mut().order_mut(&order.client_order_id())
                 && !matches!(
-                    order.liquidity_side(),
+                    order.matching_liquidity_side(),
                     Some(LiquiditySide::Maker | LiquiditySide::Taker)
                 )
             {
-                order.set_liquidity_side(LiquiditySide::Maker);
+                order.set_matching_liquidity_side(LiquiditySide::Maker);
             }
         }
     }
@@ -4752,11 +4739,6 @@ impl OrderMatchingEngine {
             );
             return;
         }
-
-        // Set Maker before `accept_order` so trail-on-accept's cache write
-        // captures it (a later `set_liquidity_side` would be dropped by the
-        // `add_order` no-op below).
-        order.set_liquidity_side(LiquiditySide::Maker);
 
         self.accept_order(order);
     }
@@ -5023,7 +5005,7 @@ impl OrderMatchingEngine {
             .is_some_and(|order| order.order_type == OrderType::MarketToLimit)
             && let Some(mut order) = self.cache.borrow_mut().order_mut(&client_order_id)
         {
-            order.set_liquidity_side(LiquiditySide::Maker);
+            order.set_matching_liquidity_side(LiquiditySide::Maker);
         }
 
         self.fill_limit_order(client_order_id);
@@ -5656,13 +5638,17 @@ impl OrderMatchingEngine {
     ///
     /// Panics if the order has no price (design error).
     pub fn fill_limit_order(&mut self, client_order_id: ClientOrderId) {
-        let order = match self.order_snapshot(client_order_id) {
+        let mut order = match self.order_snapshot(client_order_id) {
             Some(order) => order,
             None => {
                 log::error!("Cannot fill limit order: order {client_order_id} not found in cache");
                 return;
             }
         };
+
+        if let Some(liquidity_side) = order.matching_liquidity_side() {
+            order.set_liquidity_side(liquidity_side);
+        }
 
         self.fill_limit_order_with_snapshot(order);
     }
@@ -7297,7 +7283,7 @@ impl OrderMatchingEngine {
             // Re-read from cache to get the order with events applied
             let client_order_id = order.client_order_id();
             if let Some(mut order) = self.cache.borrow_mut().order_mut(&client_order_id) {
-                order.set_liquidity_side(LiquiditySide::Taker);
+                order.set_matching_liquidity_side(LiquiditySide::Taker);
             }
 
             self.fill_limit_order(client_order_id);
@@ -8012,11 +7998,11 @@ impl OrderMatchingEngine {
 
             if let Some(mut cached_order) = self.cache.borrow_mut().order_mut(&client_order_id)
                 && !matches!(
-                    cached_order.liquidity_side(),
+                    cached_order.matching_liquidity_side(),
                     Some(LiquiditySide::Maker | LiquiditySide::Taker)
                 )
             {
-                cached_order.set_liquidity_side(liquidity_side);
+                cached_order.set_matching_liquidity_side(liquidity_side);
             }
 
             self.fill_limit_order(client_order_id);
@@ -8066,7 +8052,7 @@ impl OrderMatchingEngine {
 
         if maker_inside {
             if let Some(mut cached_order) = self.cache.borrow_mut().order_mut(&client_order_id) {
-                cached_order.set_liquidity_side(LiquiditySide::Maker);
+                cached_order.set_matching_liquidity_side(LiquiditySide::Maker);
             }
 
             self.resync_core_entry(client_order_id);
@@ -8110,7 +8096,7 @@ impl OrderMatchingEngine {
             }
 
             if let Some(mut cached_order) = self.cache.borrow_mut().order_mut(&client_order_id) {
-                cached_order.set_liquidity_side(LiquiditySide::Taker);
+                cached_order.set_matching_liquidity_side(LiquiditySide::Taker);
             }
 
             self.resync_core_entry(client_order_id);
@@ -8119,7 +8105,7 @@ impl OrderMatchingEngine {
         }
 
         if let Some(mut cached_order) = self.cache.borrow_mut().order_mut(&client_order_id) {
-            cached_order.set_liquidity_side(liquidity_side);
+            cached_order.set_matching_liquidity_side(liquidity_side);
         }
 
         if matches!(order.time_in_force(), TimeInForce::Fok | TimeInForce::Ioc) {

@@ -58,7 +58,6 @@ impl ArrowSchemaProvider for DatabentoImbalance {
 }
 
 impl EncodeToRecordBatch for DatabentoImbalance {
-    #[expect(clippy::unnecessary_cast)] // c_char is u8 on some targets
     fn encode_batch<T>(
         metadata: &HashMap<String, String>,
         data: &[T],
@@ -68,8 +67,10 @@ impl EncodeToRecordBatch for DatabentoImbalance {
     {
         let mut significant_imbalance_builder = Int8Array::builder(data.len());
 
+        // Preserve the wire bits regardless of the target's c_char signedness
         for item in data.iter().map(std::borrow::Borrow::borrow) {
-            significant_imbalance_builder.append_value(item.significant_imbalance as i8);
+            significant_imbalance_builder
+                .append_value(i8::from_ne_bytes(item.significant_imbalance.to_ne_bytes()));
         }
 
         RecordBatch::try_new(
@@ -352,6 +353,27 @@ mod tests {
         assert_eq!(decoded[0].ts_event, original[0].ts_event);
         assert_eq!(decoded[0].ts_recv, original[0].ts_recv);
         assert_eq!(decoded[0].ts_init, original[0].ts_init);
+    }
+
+    #[rstest]
+    #[case(0x80, i8::MIN)]
+    #[case(0xff, -1)]
+    fn test_significant_imbalance_preserves_high_bit(#[case] byte: u8, #[case] signed: i8) {
+        let metadata = test_metadata();
+        let mut original = test_imbalance(InstrumentId::from("AAPL.XNAS"));
+        original.significant_imbalance = std::ffi::c_char::from_ne_bytes([byte]);
+        let batch =
+            DatabentoImbalance::encode_batch(&metadata, std::slice::from_ref(&original)).unwrap();
+        let encoded = batch
+            .column_by_name("significant_imbalance")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int8Array>()
+            .unwrap();
+        let decoded = decode_imbalance_batch(&metadata, &batch).unwrap();
+
+        assert_eq!(encoded.value(0), signed);
+        assert_eq!(decoded[0].significant_imbalance.to_ne_bytes(), [byte]);
     }
 
     #[rstest]

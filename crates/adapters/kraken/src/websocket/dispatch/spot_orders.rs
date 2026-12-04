@@ -654,6 +654,11 @@ impl OrderRequestState {
             self.dispatch_state
                 .update_identity_quantity(&client_order_id, quantity);
         }
+        self.dispatch_state.record_sent_prices(
+            client_order_id,
+            pending.new_price,
+            pending.new_trigger_price,
+        );
 
         let event = OrderUpdated::new(
             self.trader_id,
