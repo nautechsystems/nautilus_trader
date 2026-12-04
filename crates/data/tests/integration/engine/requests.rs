@@ -3401,7 +3401,7 @@ fn test_update_subscriptions_request_aggregator_skips_copy_replayed_after_resubs
 }
 
 #[rstest]
-fn test_update_subscriptions_request_quote_aggregator_skips_live_copy_of_history(
+fn test_update_subscriptions_request_quote_aggregator_replays_held_quotes(
     audusd_sim: CurrencyPair,
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
@@ -3471,7 +3471,8 @@ fn test_update_subscriptions_request_quote_aggregator_skips_live_copy_of_history
         )
     };
 
-    // A live copy of the history's last quote, then a new quote, arrive while the request is pending
+    // A live quote with the fields of the history's last quote, then a new quote, arrive while
+    // the request is pending. Quotes carry no venue identity, so neither is dropped
     data_engine.process_data(Data::Quote(make_quote("0.65001", 2_000, 2_500)));
     data_engine.process_data(Data::Quote(make_quote("0.65002", 3_000, 3_000)));
     data_engine.response(DataResponse::Quotes(QuotesResponse::new(
@@ -3496,7 +3497,7 @@ fn test_update_subscriptions_request_quote_aggregator_skips_live_copy_of_history
         .map(|bar| bar.ts_event.as_u64())
         .collect();
     bar_times.reverse();
-    assert_eq!(bar_times, [1_000, 2_000, 3_000]);
+    assert_eq!(bar_times, [1_000, 2_000, 2_500, 3_000]);
 }
 
 #[rstest]

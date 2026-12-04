@@ -333,10 +333,11 @@ impl DataEngine {
                 continue;
             }
 
+            // No history is recorded: a quote carries no venue identity to confirm a live copy,
+            // so the warm-up replays every held quote
             self.update_request_bar_aggregator(*bar_type, aggregator_request_id, |aggregator| {
                 aggregator.handle_quote(quote);
             });
-            self.record_request_history(*bar_type, aggregator_request_id, &quote);
         }
     }
 
