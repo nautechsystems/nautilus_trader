@@ -116,12 +116,12 @@ pub struct MarketsPage {
     pub next_cursor: Option<String>,
 }
 
-/// A provider trade with an optional opaque identifier.
+/// A provider trade with exchange and processing timestamps and optional identifiers.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Trade {
     /// Provider outcome identifier.
     pub market_id: Option<Ustr>,
-    /// Opaque provider trade ID; native conversion requires a nonempty ID.
+    /// Provider trade ID, used when both exchange ID fields are absent.
     pub id: Option<String>,
     /// Provider outcome label, when supplied.
     pub outcome: Option<String>,
@@ -133,8 +133,14 @@ pub struct Trade {
     /// Trade quantity, decoded without floating-point conversion.
     #[serde(deserialize_with = "decimal::deserialize_json")]
     pub quantity: Decimal,
-    /// Exchange timestamp, used for both native event and initialization times.
+    /// Exchange timestamp, used as native `ts_event` and as `ts_init` if `time_coinapi` is absent.
     pub timestamp: Timestamp,
+    /// Provider processing timestamp, used as native `ts_init` when supplied.
+    pub time_coinapi: Option<Timestamp>,
+    /// Stable exchange trade GUID, which may be derived from an exchange string ID.
+    pub trade_id_exch_guid: Option<String>,
+    /// Exchange trade ID when the exchange uses integer identifiers.
+    pub trade_id_exch_int_inc: Option<i64>,
 }
 
 /// Quote prices, sizes, and both provider timestamps.
@@ -370,6 +376,9 @@ mod tests {
                 price: "0.1234567890123456789012345678".parse().unwrap(),
                 quantity: "9007199254740993.125".parse().unwrap(),
                 timestamp: "2026-10-11T00:00:00.0000001Z".parse().unwrap(),
+                time_coinapi: Some("2026-10-11T00:00:00.0000007Z".parse().unwrap()),
+                trade_id_exch_guid: None,
+                trade_id_exch_int_inc: Some(9_007_199_254_740_993),
             }
         );
         assert_eq!(

@@ -93,7 +93,8 @@ const TASK_FORCE: Duration = Duration::from_secs(2);
 /// - Trades and quotes follow whole-hour cursors, then filter and order records by exposed
 ///   timestamps. File availability and timing can leave gaps.
 /// - Quotes use entry time for `ts_event` and receive time for `ts_init`.
-/// - Trades use the exchange timestamp for both fields and infer no aggressor side.
+/// - Trades use the exchange timestamp for `ts_event` and the provider processing timestamp for
+///   `ts_init`, falling back to the exchange timestamp. Trades infer no aggressor side.
 /// - Bars continue from validated period ends, including short nonempty pages, and emit only complete
 ///   external OHLCV periods contained in the requested window.
 ///

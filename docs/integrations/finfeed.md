@@ -454,9 +454,13 @@ Load a definition before history or current-book requests.
 
 | Data   | Retrieval                                    | Selection / timestamps                                                                  |
 | ------ | -------------------------------------------- | --------------------------------------------------------------------------------------- |
-| Quotes | Covering UTC hours; threshold of 10000 rows. | Order/filter by `recv_time` (`ts_init`); `entry_time` supplies `ts_event`.              |
-| Trades | Covering UTC hours; threshold of 10000 rows. | Exchange `timestamp` for ordering and both clocks; `NO_AGGRESSOR`.                      |
+| Quotes | Covering UTC hours; threshold of 10000 rows. | `recv_time` supplies `ts_init`. `entry_time` supplies `ts_event`.                       |
+| Trades | Covering UTC hours; threshold of 10000 rows. | `time_coinapi` supplies `ts_init`. `timestamp` supplies `ts_event`.                     |
 | Bars   | Period lookup; 100000 rows per page.         | Complete periods inside the window, closed by request time; both clocks use period end. |
+
+Quote and trade history filter and sort by `ts_init`. Trades without `time_coinapi` use
+`timestamp` for both clocks. A trade can fall inside the window even if its exchange time
+is earlier than the start. Trade ticks report `NO_AGGRESSOR`.
 
 Native quote history fails with `crossed FinFeed quote` if a retrieved bid exceeds its ask.
 Raw REST access preserves the provider's values.
@@ -474,9 +478,9 @@ Pass the exact inclusive window to `FinFeedDataLoader` or the native data client
   storage order.
 
 :::warning
-**File coverage can vary.** Missing or delayed files can leave gaps. File boundaries follow storage
-order, so a late exchange timestamp or a receive timestamp that crosses an hour boundary can
-reside outside the selected files. See the [Prediction Markets OpenAPI][history-openapi].
+**File coverage can vary.** Missing or delayed files can leave gaps. Storage order can place a
+quote or trade in a different file from the hour of its selection timestamp, so an in-window
+record can reside outside the selected files. See the [Prediction Markets OpenAPI][history-openapi].
 :::
 
 [history-openapi]: https://api.prediction-markets.finfeedapi.com/swagger/v1/swagger.json
@@ -577,14 +581,18 @@ responses to deduplicate records, so saturation alone cannot establish a gap or 
 
 ### Timestamps and deduplication
 
-Quotes use entry/receive times for `ts_event`/`ts_init`; trades use the exchange timestamp for both.
-**Provider timestamps do not measure local arrival or polling latency.** Unseen older activity can publish.
+Quotes and trades use the [same clocks as history](#time-windows-and-limits). Each poll sorts its
+quote and trade lists separately by `ts_init` and preserves response order for ties. Later polls
+can publish unseen ticks with earlier `ts_init`.
+**Provider timestamps do not measure local arrival or polling latency.**
 
 - **Retention**: FIFO caches hold 2048 identities for `poll_limit` in `[1, 1024]`, or 20000 for `[1025, 10000]`.
   Each subscribed quote/trade list allocates its full tier independently, so memory jumps above 1024.
   Unsubscribing releases that list's cache.
 - **Duplicates**: Duplicate records do not refresh retention; eviction can allow old events to publish again.
-- **Corrections**: Trades require IDs. The first valid record for a retained ID wins; later corrections are omitted.
+- **Trade identity**: The adapter uses the first present of `trade_id_exch_guid`,
+  `trade_id_exch_int_inc`, and `id`. It omits trades without a valid ID and keeps the first
+  valid record for each retained ID, omitting later corrections.
 
 ### Polling errors
 

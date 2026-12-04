@@ -35,15 +35,17 @@ instrument = await loader.request_instrument(INSTRUMENT_ID)
 trades = await loader.request_trades(INSTRUMENT_ID, start=START, end=END)
 ```
 
-The loader retrieves the covering UTC hour and filters the returned records to the requested window.
-FinFeed supplies one trade timestamp, which the loader uses for both `ts_event` and `ts_init`.
-See [FinFeed historical data](../integrations/finfeed.md#historical-data).
+The loader retrieves the covering UTC hour and filters records by `ts_init` within the requested
+window. See [FinFeed historical data](../integrations/finfeed.md#historical-data) for the timestamp
+mapping.
 
 `ParquetDataCatalog` stores the instrument and `TradeTick` records at
 `~/Downloads/Data/FinFeed/kalshi-dallas-green-bay-20261019-q1` by default. Set `NAUTILUS_DATA_DIR`
 to put the `FinFeed` subdirectory under a different base path. Run the same command again to replay
 the catalog offline without a key. If the program reports a missing instrument or trades, use a
 new base path to download a fresh catalog.
+
+Keep fresh downloads separate from legacy catalogs. Overlapping trades can carry different IDs.
 
 ## 3. Replay the cached trades
 
@@ -88,9 +90,11 @@ its last value between trades.
 
 ## 4. Inspect the first crossover
 
-The reference replay contains 111 trades in 29 distinct UTC minutes and produces six crossovers.
-The program prints a SHA-256 digest of the ordered trade ticks as JSON. A different digest means
-the serialized replay input differs from the reference:
+The cached reference replay contains 111 trades in 29 distinct UTC minutes and produces six
+crossovers. It uses the legacy trade IDs and exchange timestamps for both clocks. The program
+prints a SHA-256 digest of the full ordered trade ticks, including IDs and timestamps. A fresh
+download can produce a different digest when it preserves exchange IDs or processing timestamps.
+The cached reference digest is:
 
 ```text
 53b426167ab00db770c5583c37a92c93654bdc10a201d609f38d52ccc315d22f
@@ -104,7 +108,7 @@ microseconds later moves the fast EMA back above the slow EMA and returns the si
 
 **Panel B.** The signed labels give the fast EMA minus the slow EMA in cents per contract.
 
-| Trade            | Timestamp (UTC)               | FinFeed trade ID                     | Price (USD) | Contracts |
+| Trade            | Timestamp (UTC)               | Legacy trade ID                      | Price (USD) | Contracts |
 | ---------------- | ----------------------------- | ------------------------------------ | ----------: | --------: |
 | 49 (flat signal) | 2026-10-19 00:46:30.758915900 | 2775a731-eb90-4330-bae3-ccc195523805 |        0.37 |     64.00 |
 | 50 (long signal) | 2026-10-19 00:46:30.758929000 | b0b93ff0-3eaa-42e0-bd72-bfbb8197fd0a |        0.41 |     43.00 |
@@ -115,10 +119,9 @@ require bid and ask prices, available size, and an execution model.
 
 ## Regenerate the panels
 
-Replay the reference game and window. Verify the printed digest matches step 4 before rendering the
-reference panels. Use the same `NAUTILUS_DATA_DIR` setting for both commands so they read the same
-catalog. The renderer writes both PNGs next to the script. Panel A uses labels for the reference game
-and quarter.
+Run the replay before rendering panels from your local catalog. Use the same `NAUTILUS_DATA_DIR`
+setting for both commands. The renderer writes both PNGs next to the script. Panel A uses labels
+for the reference game and quarter.
 
 With Plotly, Kaleido, and Chrome installed, run from the repository root:
 

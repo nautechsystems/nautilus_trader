@@ -251,7 +251,7 @@ impl PyFinFeedTrade {
         self.inner.market_id.map(|value| value.to_string())
     }
 
-    /// Opaque provider trade ID; native conversion requires a nonempty ID.
+    /// Provider trade ID, used when both exchange ID fields are absent.
     #[getter(id)]
     fn py_id(&self) -> Option<String> {
         self.inner.id.clone()
@@ -281,10 +281,28 @@ impl PyFinFeedTrade {
         self.inner.quantity
     }
 
-    /// Exchange timestamp, used for both native event and initialization times.
+    /// Exchange timestamp, used as native `ts_event` and as `ts_init` if `time_coinapi` is absent.
     #[getter(timestamp)]
     fn py_timestamp(&self) -> String {
         self.inner.timestamp.to_string()
+    }
+
+    /// Provider processing timestamp, used as native `ts_init` when supplied.
+    #[getter(time_coinapi)]
+    fn py_time_coinapi(&self) -> Option<String> {
+        self.inner.time_coinapi.map(|time| time.to_string())
+    }
+
+    /// Stable exchange trade GUID, which may be derived from an exchange string ID.
+    #[getter(trade_id_exch_guid)]
+    fn py_trade_id_exch_guid(&self) -> Option<String> {
+        self.inner.trade_id_exch_guid.clone()
+    }
+
+    /// Exchange trade ID when the exchange uses integer identifiers.
+    #[getter(trade_id_exch_int_inc)]
+    fn py_trade_id_exch_int_inc(&self) -> Option<i64> {
+        self.inner.trade_id_exch_int_inc
     }
 }
 

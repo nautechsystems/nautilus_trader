@@ -344,8 +344,14 @@ fn assert_quote(source: &Quote, actual: &QuoteTick, instrument: &BinaryOption) {
 }
 
 fn assert_trade(source: &Trade, actual: &TradeTick, instrument: &BinaryOption) {
+    let expected_id = source
+        .trade_id_exch_guid
+        .clone()
+        .or_else(|| source.trade_id_exch_int_inc.map(|id| id.to_string()))
+        .or_else(|| source.id.clone());
+
     assert_eq!(actual.instrument_id, instrument.id);
-    assert_eq!(Some(actual.trade_id.as_str()), source.id.as_deref());
+    assert_eq!(Some(actual.trade_id.as_str()), expected_id.as_deref());
     assert_eq!(actual.price.as_decimal(), source.price);
     assert_eq!(actual.size.as_decimal(), source.quantity);
     assert_eq!(actual.price.precision, instrument.price_precision);
@@ -355,7 +361,13 @@ fn assert_trade(source: &Trade, actual: &TradeTick, instrument: &BinaryOption) {
         i128::from(actual.ts_event.as_u64()),
         source.timestamp.as_nanosecond()
     );
-    assert_eq!(actual.ts_init, actual.ts_event);
+    assert_eq!(
+        i128::from(actual.ts_init.as_u64()),
+        source
+            .time_coinapi
+            .unwrap_or(source.timestamp)
+            .as_nanosecond()
+    );
 }
 
 fn assert_book(source: &Book, actual: &OrderBook, instrument: &BinaryOption, depth: Option<usize>) {

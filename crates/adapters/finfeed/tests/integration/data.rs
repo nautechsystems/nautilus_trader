@@ -1012,6 +1012,7 @@ fn invalid_configuration_is_rejected() {
 #[case("quote-rounding")]
 #[case("quote-crossed-after-limit")]
 #[case("trade-id")]
+#[case("trade-exchange-id")]
 #[case("trade-identity")]
 #[case("trade-zero")]
 #[case("history-cursor")]
@@ -1045,6 +1046,7 @@ async fn failed_requests_emit_no_partial_response(#[case] scenario: &str) {
         "quote-rounding" => body[0]["bid"] = json!("0.12345"),
         "quote-crossed-after-limit" => body[5]["bid"] = json!("0.7"),
         "trade-id" => body[0]["id"] = serde_json::Value::Null,
+        "trade-exchange-id" => body[0]["trade_id_exch_guid"] = json!(""),
         "trade-identity" => body[0]["market_id"] = json!("wrong-market"),
         "trade-zero" => body[0]["quantity"] = json!("0"),
         "book-last-level" => body["bids"][35]["size"] = json!("1.0000001"),
@@ -2574,17 +2576,15 @@ async fn failed_history_continuation_discards_preceding_rows(
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
 #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
 async fn captured_subhour_quote_and_trade_rows_preserve_inclusive_native_bounds() {
+    let trade_rows = include_str!("../../test_data/trade-history-subhour.json");
     let (peer, http) = start_peer(vec![
         (
             200,
             "",
             include_str!("../../test_data/quote-history-subhour.json"),
         ),
-        (
-            200,
-            "",
-            include_str!("../../test_data/trade-history-subhour.json"),
-        ),
+        (200, "", trade_rows),
+        (200, "", trade_rows),
     ])
     .await;
     let loader = FinFeedDataLoader::with_http_config(Some("test-api-key".into()), http);
@@ -2600,9 +2600,14 @@ async fn captured_subhour_quote_and_trade_rows_preserve_inclusive_native_bounds(
         .await
         .unwrap();
     let trade_start = "2026-10-11T00:06:58.5175898Z".parse().unwrap();
-    let trade_end = "2026-10-11T00:34:17.1503643Z".parse().unwrap();
+    let trade_end = "2026-10-11T00:34:17.1503644Z".parse().unwrap();
+    let trade_event = "2026-10-11T00:34:17.1503643Z".parse().unwrap();
     let trades = loader
         .request_trades(instrument_id(), trade_start, trade_end, None)
+        .await
+        .unwrap();
+    let before_processing = loader
+        .request_trades(instrument_id(), trade_start, trade_event, None)
         .await
         .unwrap();
 
@@ -2639,7 +2644,7 @@ async fn captured_subhour_quote_and_trade_rows_preserve_inclusive_native_bounds(
                 Price::from("0.1000"),
                 Quantity::from("28.260000"),
                 AggressorSide::NoAggressor,
-                TradeId::from("captured-trade-2"),
+                TradeId::from("00000000-0000-4000-8000-000000000002"),
                 trade_start,
                 trade_start
             )
@@ -2649,20 +2654,21 @@ async fn captured_subhour_quote_and_trade_rows_preserve_inclusive_native_bounds(
                 Price::from("0.1000"),
                 Quantity::from("67.720000"),
                 AggressorSide::NoAggressor,
-                TradeId::from("captured-trade-3"),
-                trade_end,
+                TradeId::from("00000000-0000-4000-8000-000000000003"),
+                trade_event,
                 trade_end
             )
             .unwrap(),
         ]
     );
+    assert_eq!(before_processing, trades[..1]);
 
     let requests = peer.await.unwrap();
-    for (request, family) in requests.iter().zip(["quotes", "trades"]) {
+    for (request, family) in requests.iter().zip(["quotes", "trades", "trades"]) {
         assert!(request.contains(&format!("/history/{family}?time_start=2026-10-11T00%3A00%3A00.0000000Z&time_end=2026-10-11T01%3A00%3A00.0000000Z&limit=10000")));
     }
 
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3);
 }
 
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]

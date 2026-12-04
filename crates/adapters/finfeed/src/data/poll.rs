@@ -794,7 +794,7 @@ fn publish(
 
     if let Some(ids) = &mut scope.trade_ids {
         let records = batch.trades.get_or_insert_with(Vec::new);
-        records.sort_by_key(|trade| trade.timestamp);
+        records.sort_by_key(parse::trade_processing_time);
         for record in records {
             match parse::trade(record, instrument) {
                 Ok(tick) if !ids.contains(&tick.trade_id) => {
