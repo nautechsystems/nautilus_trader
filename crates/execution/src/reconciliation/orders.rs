@@ -555,7 +555,11 @@ pub fn generate_external_order_status_events_with_commission(
     ));
 
     match report.order_status {
-        OrderStatus::Accepted | OrderStatus::Triggered => vec![accepted],
+        // A venue-side cancel in progress confirms this external order was accepted.
+        // No local cancel command was submitted during reconciliation.
+        OrderStatus::Accepted | OrderStatus::Triggered | OrderStatus::PendingCancel => {
+            vec![accepted]
+        }
         OrderStatus::PartiallyFilled | OrderStatus::Filled => {
             let mut events = vec![accepted];
 

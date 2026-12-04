@@ -5011,6 +5011,7 @@ impl ExecutionManager {
                     | OrderStatus::Expired
                     | OrderStatus::Filled
                     | OrderStatus::PartiallyFilled
+                    | OrderStatus::PendingCancel
                     | OrderStatus::Triggered
             );
 
@@ -5251,7 +5252,7 @@ impl ExecutionManager {
         if report_filled.is_zero()
             || matches!(
                 report.order_status,
-                OrderStatus::Accepted | OrderStatus::Triggered
+                OrderStatus::Accepted | OrderStatus::Triggered | OrderStatus::PendingCancel
             )
         {
             return Ok(None);
