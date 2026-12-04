@@ -408,63 +408,36 @@ For continuous futures, IB rejects an explicit bar end time. The adapter omits i
 duration segment anchored to the request time, so the result can fall outside the requested start
 and end range.
 
-### Catalog write-back
+### Historical and instrument responses
 
-Historical and instrument requests on the data client report whether IB returned everything requested. The data
-client turns this coverage into one of three events:
+The IB data client returns historical data and instrument definitions without writing them back to the catalog.
+When a request fails, `DataRequestFailed` carries the usable rows received.
 
-| Coverage   | Condition                                                                       | Event                                      |
-| ---------- | ------------------------------------------------------------------------------- | ------------------------------------------ |
-| Complete   | Quote and trade paging reached `start`, or bar requests covered `[start, end]`. | Completed `DataResponseEnvelope`.          |
-| Failed     | A request, a download, a stream item, or a row conversion failed.               | `DataRequestFailed` with the rows fetched. |
-| Unverified | Any other result.                                                               | Plain `DataResponse`.                      |
+Trades without size, trades with zero size, and ticks that exceed the instrument's size precision are skipped.
+If ibapi reports a subscription buffer overflow (`SUBSCRIPTION_LAG_CODE`), the data client stops paging
+and returns the ticks it received before the notice in `DataRequestFailed`.
 
-A window that did not fail is unverified when the request has no `start` or sets `limit`, when tick paging found no
-older ticks before `start` or could not move its end back, and for bar requests by IB duration, including continuous
-futures. Bars of a price type IB does not serve itself, such as `MARK`, are unverified too: IB returns trade prices
-for them, which a catalog would store under the requested price type. A window is also unverified unless it is final:
-
-- **Regular trading hours**: with `use_regular_trading_hours=True`, the default, IB returns only regular-hours data,
-  and a catalog does not record that filter. Set it to `False` on clients that write back to a catalog.
-- **Recent data**: the window must end at least one minute before the request starts, and for bars longer than a
-  minute at least one bar before it. IB still adds ticks to the current second and builds the current bar, and its
-  historical data can lag the market. The data engine sets a missing `end` to the current time, so set `end` at
-  least that far in the past to write back.
-
-Ticks dropped by design do not fail a request: trades without a size or with a zero size, and ticks whose size the
-instrument's size precision cannot hold. If ibapi reports that its subscription buffer dropped messages
-(`SUBSCRIPTION_LAG_CODE`), the data client stops paging and returns `DataRequestFailed` with the quote or
-trade ticks it received before the notice.
-
-The data client expects `HistoricalDataEnd` on every bar page. For a bounded request, the reported start and end
-must cover the whole page. If the marker is missing or its bounds fall short, paging stops and `DataRequestFailed`
-includes usable bars from the current and earlier pages. When IB reports `HMDS query returned no data` (code 162),
-the data client continues to the next page. It returns a plain response for that window because IB did not confirm
-the page bounds. Other HMDS errors, including pacing and permission failures, still stop the request.
-
-Only a complete window is written back to a catalog when the request sets `params={"update_catalog": True}`. The data
-engine rejects a request that sets both `update_catalog` and `limit`. See
-[catalog write-back](../concepts/data/catalog.md#reading-data).
+A bar page with no `HistoricalDataEnd` stops paging and returns its usable bars and earlier pages in
+`DataRequestFailed`. A page with an end marker that reports shorter bounds preserves its usable bars and
+allows paging to continue. An explicit HMDS no-data reply also allows paging to continue. Other HMDS errors,
+including pacing and permission failures, stop the request and retain bars from earlier successful pages.
 
 Use `params={"force_instrument_update": True}` to route an instrument refresh past the catalog and to IB.
 The adapter also accepts a string flag on requests it receives. A forced `request_instrument` completes only
 when TWS supplies the requested definition. If the lookup fails after receiving it, `DataRequestFailed`
-includes that definition. The adapter rebuilds generic spreads from freshly loaded legs and returns
-them without catalog write-back.
+includes that definition. The adapter rebuilds generic spreads from freshly loaded legs.
 
 A forced `request_instruments` refresh returns the definitions received for the requested contracts.
 Without an explicit contract list, it refreshes the instruments already known to the live provider for
-the requested venue. When IB has qualified a contract, the refresh uses its IB contract ID, currency and exchange,
-including on a bounded lookup. A forced batch skips catalog write-back. For a request with `start` or `end`,
-the adapter keeps current IB definitions available to the caller. It only permits catalog write-back
-if every returned definition's `ts_init` falls within the requested bounds, inclusive.
-A bounded lookup uses a temporary provider and leaves the live provider's disk cache untouched.
+the requested venue. When IB has qualified a contract, the refresh uses its IB contract ID, currency, and exchange,
+including on a bounded lookup. A bounded lookup uses a temporary provider and leaves the live provider's disk
+cache untouched.
 
 An invalid `ib_contracts` value or a contract specification that fails to parse, fails to load, or produces no
-instruments fails the request. A `conId` must be a JSON integer in the range 0 to 2147483647. Zero means
-unspecified and requires another contract selector (for example, a symbol). If a spec fails, the response
-includes instruments loaded from the other specs and any usable rows from the failed spec. A row with an
-invalid price increment fails individually, and later valid definitions still appear in the response.
+instruments fails the request. A `conId` must be a JSON integer in the range [0, 2147483647]. Zero means
+unspecified and requires another contract selector, such as a symbol. If a spec fails, the response includes
+instruments loaded from the other specs and any usable rows from the failed spec. A row with invalid venue
+data or an invalid price increment fails individually, and later valid definitions still appear in the response.
 When the request specifies a venue, only instruments with that Nautilus venue appear in the response.
 
 ## Execution capabilities

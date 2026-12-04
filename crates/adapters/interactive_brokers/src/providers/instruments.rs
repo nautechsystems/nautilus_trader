@@ -388,21 +388,26 @@ impl InteractiveBrokersInstrumentProvider {
         contract: &Contract,
         contract_details: Option<&ibapi::contracts::ContractDetails>,
     ) -> Venue {
+        Venue::from(self.venue_name(contract, contract_details))
+    }
+
+    fn venue_name(
+        &self,
+        contract: &Contract,
+        contract_details: Option<&ibapi::contracts::ContractDetails>,
+    ) -> String {
         if matches!(contract.security_type, SecurityType::Stock) {
-            if let Some(venue) = symbol_mic_venue(contract, &self.config.symbol_to_mic_venue) {
-                return Venue::from(venue.as_str());
-            }
-            return Venue::from(self.resolve_stock_exchange_from_contract(contract).as_str());
+            return symbol_mic_venue(contract, &self.config.symbol_to_mic_venue)
+                .unwrap_or_else(|| self.resolve_stock_exchange_from_contract(contract));
         }
 
         let valid_exchanges = contract_details.map(|details| details.valid_exchanges.join(","));
-        let venue_str = determine_venue_from_contract(
+        determine_venue_from_contract(
             contract,
             &self.config.symbol_to_mic_venue,
             self.config.convert_exchange_to_mic_venue,
             valid_exchanges.as_deref(),
-        );
-        Venue::from(venue_str.as_str())
+        )
     }
 
     fn resolve_stock_exchange_from_contract(&self, contract: &Contract) -> String {
@@ -1912,10 +1917,14 @@ impl InteractiveBrokersInstrumentProvider {
             return Ok(None);
         }
 
-        let resolved_venue =
-            venue.unwrap_or_else(|| self.determine_venue(&details.contract, Some(details)));
+        let venue = match venue {
+            Some(venue) => venue,
+            None => Venue::new_checked(self.venue_name(&details.contract, Some(details)))
+                .context("Invalid IB contract venue")?,
+        };
+
         let instrument_id = self
-            .instrument_id_from_contract(&details.contract, resolved_venue)
+            .instrument_id_from_contract(&details.contract, venue)
             .context("Failed to convert IB contract to instrument ID")?;
 
         let instrument = self
@@ -3677,11 +3686,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case::zero_price_increment("IBM", 0.0, "USD", "price_increment")]
-    #[case::unknown_currency("IBM", 0.01, "UNKNOWN", "UNKNOWN")]
-    #[case::missing_stock_symbol("", 0.01, "USD", "symbol")]
+    #[case::zero_price_increment("IBM", "NASDAQ", 0.0, "USD", "price_increment")]
+    #[case::unknown_currency("IBM", "NASDAQ", 0.01, "UNKNOWN", "UNKNOWN")]
+    #[case::missing_stock_symbol("", "NASDAQ", 0.01, "USD", "symbol")]
+    #[case::missing_exchange("IBM", "", 0.01, "USD", "Invalid IB contract venue")]
     fn test_contract_rows_keep_equities_around_an_invalid_definition(
         #[case] symbol: &str,
+        #[case] exchange: &str,
         #[case] min_tick: f64,
         #[case] currency: &str,
         #[case] reason: &str,
@@ -3691,17 +3702,20 @@ mod tests {
         )
         .unwrap();
         let mut load = ContractSpecLoad::default();
+
         let rows = [
-            ("AAPL", 101, 0.01, "USD"),
-            (symbol, 102, min_tick, currency),
-            ("MSFT", 103, 0.01, "USD"),
+            ("AAPL", "NASDAQ", 101, 0.01, "USD"),
+            (symbol, exchange, 102, min_tick, currency),
+            ("MSFT", "NASDAQ", 103, 0.01, "USD"),
         ]
-        .map(|(symbol, contract_id, min_tick, currency)| {
+        .map(|(symbol, exchange, contract_id, min_tick, currency)| {
             ibapi::contracts::ContractDetails {
                 contract: Contract {
                     contract_id,
                     currency: ibapi::contracts::Currency::from(currency),
                     local_symbol: symbol.to_string(),
+                    exchange: Exchange::from(exchange),
+                    primary_exchange: Exchange::from(""),
                     ..Contract::stock(symbol).build()
                 },
                 min_tick,
@@ -3709,12 +3723,7 @@ mod tests {
             }
         });
 
-        provider.process_contract_details(
-            rows.into(),
-            Some(Venue::from("NASDAQ")),
-            false,
-            &mut load,
-        );
+        provider.process_contract_details(rows.into(), None, false, &mut load);
 
         assert_eq!(
             load.instrument_ids,

@@ -620,11 +620,16 @@ pub(crate) fn retain_historical_ticks_in_range<T>(
     end_nanos: Option<UnixNanos>,
     ts_event: impl Fn(&T) -> UnixNanos,
 ) {
-    ticks.retain(|tick| {
-        let ts_event = ts_event(tick);
-        start_nanos.is_none_or(|start| ts_event >= start)
-            && end_nanos.is_none_or(|end| ts_event <= end)
-    });
+    ticks.retain(|tick| historical_tick_in_range(ts_event(tick), start_nanos, end_nanos));
+}
+
+/// Returns whether a historical tick is inside the inclusive requested range.
+pub(crate) fn historical_tick_in_range(
+    ts_event: UnixNanos,
+    start: Option<UnixNanos>,
+    end: Option<UnixNanos>,
+) -> bool {
+    start.is_none_or(|start| ts_event >= start) && end.is_none_or(|end| ts_event <= end)
 }
 
 /// The time range of an IB historical bars request.

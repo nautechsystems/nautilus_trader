@@ -40,11 +40,11 @@ use nautilus_common::{
     messages::{
         DataEvent, DataResponse,
         data::{
-            BarsResponse, DataRequestFailed, DataResponseEnvelope, InstrumentResponse,
-            InstrumentsResponse, QuotesResponse, RequestBars, RequestInstrument,
-            RequestInstruments, RequestQuotes, RequestTrades, SubscribeBars, SubscribeBookDeltas,
-            SubscribeIndexPrices, SubscribeOptionGreeks, SubscribeQuotes, SubscribeTrades,
-            TradesResponse, UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeIndexPrices,
+            BarsResponse, DataRequestFailed, InstrumentResponse, InstrumentsResponse,
+            QuotesResponse, RequestBars, RequestInstrument, RequestInstruments, RequestQuotes,
+            RequestTrades, SubscribeBars, SubscribeBookDeltas, SubscribeIndexPrices,
+            SubscribeOptionGreeks, SubscribeQuotes, SubscribeTrades, TradesResponse,
+            UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeIndexPrices,
             UnsubscribeOptionGreeks, UnsubscribeQuotes, UnsubscribeTrades,
         },
     },
@@ -67,8 +67,8 @@ use super::{
     cache::{OptionGreeksCache, QuoteCache},
     convert::{
         BarRequest, BarRequestRange, IbPriceConverter, TickPageOutcome, bar_request_range,
-        bar_type_to_ib_bar_size, extend_historical_tick_batch, historical_tick_request_end,
-        historical_timestamp_to_unix_nanos, ib_bar_to_nautilus_bar,
+        bar_type_to_ib_bar_size, extend_historical_tick_batch, historical_tick_in_range,
+        historical_tick_request_end, historical_timestamp_to_unix_nanos, ib_bar_to_nautilus_bar,
         ib_serves_historical_price_type, jiff_to_ib_datetime,
         price_type_to_ib_realtime_what_to_show_for_security,
         price_type_to_ib_what_to_show_for_security, retain_historical_ticks_in_range,
@@ -1859,7 +1859,13 @@ impl DataClient for InteractiveBrokersDataClient {
                                     Ok(quote_tick) => batch_quotes.push(quote_tick),
                                     Err(e) => {
                                         tracing::warn!("Failed to parse quote tick: {:?}", e);
-                                        failures.extend(tick_parse_failure("quote", instrument_id, &e));
+                                        failures.extend(tick_parse_failure(
+                                            "quote",
+                                            instrument_id,
+                                            &e,
+                                            ts_event,
+                                            (start_nanos_clone, end_nanos_clone),
+                                        ));
                                     }
                                 }
                             },
@@ -2100,7 +2106,13 @@ impl DataClient for InteractiveBrokersDataClient {
                                     Ok(trade_tick) => batch_trades.push(trade_tick),
                                     Err(e) => {
                                         log_tick_parse_error("trade", instrument_id, &e);
-                                        failures.extend(tick_parse_failure("trade", instrument_id, &e));
+                                        failures.extend(tick_parse_failure(
+                                            "trade",
+                                            instrument_id,
+                                            &e,
+                                            ts_event,
+                                            (start_nanos_clone, end_nanos_clone),
+                                        ));
                                     }
                                 }
                             },
@@ -2602,9 +2614,6 @@ async fn load_requested_instrument(
 }
 
 /// Whether an IB historical or instrument request returned everything it asked for.
-///
-/// [`history_event`] reports a [`Complete`](Self::Complete) request as a completed response
-/// envelope, which lets the data engine write it back to a catalog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum HistoryCoverage {
     /// The response holds the whole requested window, or every requested instrument.
@@ -2719,8 +2728,8 @@ fn is_empty_bar_page(notice: &ibapi::Notice) -> bool {
 /// `fetch` runs one request; each request keeps the bars IB stamps within its own bounds (see
 /// [`BarRequest::keeps`]), and `convert` turns an IB bar into a Nautilus bar, or `None` when the
 /// bar falls outside the window. An explicit no-data notice allows paging to continue but leaves
-/// the bounds unverified. A failed fetch or an incomplete page stops pagination. Bars
-/// from earlier fetches stay in the response, along with usable rows on any returned page.
+/// the bounds unverified, as does an end marker reporting shorter bounds. A failed fetch or
+/// missing end marker stops pagination. Usable rows from all returned pages stay in the response.
 async fn fetch_bar_window<F, Fut>(
     bar_type: BarType,
     requests: Vec<BarRequest>,
@@ -2772,59 +2781,44 @@ where
             }
         }
 
-        if let Some(failure) = bar_page_failure(bar_type, bar_request, &historical_data) {
+        let (start, end) = (historical_data.start, historical_data.end);
+        // ibapi leaves both bounds at the epoch if the end marker never arrives
+        if start == time::OffsetDateTime::UNIX_EPOCH && end == time::OffsetDateTime::UNIX_EPOCH {
+            let failure = format!(
+                "Historical data download for {bar_type} over {bar_request:?} ended before IB sent HistoricalDataEnd"
+            );
             tracing::warn!("{failure}");
             failures.push(failure);
             break;
+        }
+
+        if let BarRequest::Between(from, to) = bar_request
+            && (start.unix_timestamp_nanos() > from.as_nanosecond()
+                || end.unix_timestamp_nanos() < to.as_nanosecond())
+        {
+            tracing::debug!(
+                "HistoricalDataEnd for {bar_type} covered {start} to {end}, requested {from} to {to}"
+            );
+            coverage = HistoryCoverage::Unverified;
         }
     }
 
     (bars, HistoryCoverage::unless_failed(&failures, coverage))
 }
 
-/// The pinned ibapi leaves both bounds at the Unix epoch if the stream closes before
-/// `HistoricalDataEnd`. [`BarRequest::apply`] preserves the bounds from that message.
-fn bar_page_failure(
-    bar_type: BarType,
-    request: BarRequest,
-    data: &ibapi::market_data::historical::HistoricalData,
-) -> Option<String> {
-    let (start, end) = (data.start, data.end);
-    if start == time::OffsetDateTime::UNIX_EPOCH && end == time::OffsetDateTime::UNIX_EPOCH {
-        return Some(format!(
-            "Historical data download for {bar_type} over {request:?} ended before IB sent HistoricalDataEnd"
-        ));
-    }
-
-    if let BarRequest::Between(from, to) = request
-        && (start.unix_timestamp_nanos() > from.as_nanosecond()
-            || end.unix_timestamp_nanos() < to.as_nanosecond())
-    {
-        return Some(format!(
-            "HistoricalDataEnd for {bar_type} covered {start} to {end}, requested {from} to {to}"
-        ));
-    }
-    None
-}
-
-/// The event for a response, by its coverage: a complete response completes the response
-/// envelope, so the data engine can write it back to a catalog; a failed request returns the
-/// rows fetched with the failure; otherwise a plain response.
+// Successful IB replies do not certify coverage for catalog write-back
 fn history_event(
     request_id: UUID4,
     response: DataResponse,
     coverage: HistoryCoverage,
 ) -> DataEvent {
     match coverage {
-        HistoryCoverage::Complete => {
-            DataEvent::ResponseEnvelope(DataResponseEnvelope::new(response, true, None))
-        }
         HistoryCoverage::Failed(reason) => DataEvent::RequestFailed(DataRequestFailed {
             request_id,
             reason,
             response: Some(response),
         }),
-        HistoryCoverage::Unverified => DataEvent::Response(response),
+        HistoryCoverage::Complete | HistoryCoverage::Unverified => DataEvent::Response(response),
     }
 }
 
@@ -2866,14 +2860,14 @@ fn bar_settle_delay(bar_type: &BarType) -> u64 {
         .max(HISTORY_SETTLE_DELAY_NS)
 }
 
-/// Returns the failure a historical tick that failed to parse leaves in its window, or `None`
-/// when the adapter drops such a tick by design.
 fn tick_parse_failure(
     kind: &str,
     instrument_id: InstrumentId,
     e: &anyhow::Error,
+    ts_event: UnixNanos,
+    (start, end): (Option<UnixNanos>, Option<UnixNanos>),
 ) -> Option<String> {
-    (!is_expected_tick_drop(e))
+    (historical_tick_in_range(ts_event, start, end) && !is_expected_tick_drop(e))
         .then(|| format!("Failed to parse IB {kind} tick for {instrument_id}: {e}"))
 }
 
@@ -3263,19 +3257,16 @@ mod tests {
     fn test_history_event_follows_coverage(#[case] coverage: HistoryCoverage) {
         let request_id = UUID4::new();
         let event = history_event(request_id, quotes_response(request_id), coverage.clone());
-
         match (coverage, event) {
-            (HistoryCoverage::Complete, DataEvent::ResponseEnvelope(envelope)) => {
-                assert!(envelope.completed());
-                assert!(envelope.failure_reason().is_none());
-                assert!(envelope.response().is_some());
-            }
             (HistoryCoverage::Failed(reason), DataEvent::RequestFailed(failure)) => {
                 assert_eq!(failure.request_id, request_id);
                 assert_eq!(failure.reason, reason);
                 assert!(failure.response.is_some());
             }
-            (HistoryCoverage::Unverified, DataEvent::Response(_)) => {}
+            (
+                HistoryCoverage::Complete | HistoryCoverage::Unverified,
+                DataEvent::Response(DataResponse::Quotes(response)),
+            ) => assert_eq!(response.correlation_id, request_id),
             (coverage, event) => panic!("{coverage:?} gave {event:?}"),
         }
     }
@@ -3547,16 +3538,54 @@ mod tests {
         let invalid_size = anyhow::anyhow!("invalid quantity size=-1");
 
         assert_eq!(
-            tick_parse_failure("trade", instrument_id, &precision_drop),
+            tick_parse_failure(
+                "trade",
+                instrument_id,
+                &precision_drop,
+                UnixNanos::new(1000),
+                (None, None)
+            ),
             None
         );
         assert_eq!(
-            tick_parse_failure("trade", instrument_id, &invalid_size),
+            tick_parse_failure(
+                "trade",
+                instrument_id,
+                &invalid_size,
+                UnixNanos::new(1000),
+                (None, None)
+            ),
             Some(
                 "Failed to parse IB trade tick for AAPL.NASDAQ: invalid quantity size=-1"
                     .to_string()
             )
         );
+    }
+
+    #[rstest]
+    #[case::before_start(99, None)]
+    #[case::at_start(
+        100,
+        Some("Failed to parse IB trade tick for AAPL.NASDAQ: invalid size")
+    )]
+    #[case::at_end(
+        200,
+        Some("Failed to parse IB trade tick for AAPL.NASDAQ: invalid size")
+    )]
+    #[case::after_end(201, None)]
+    fn test_tick_parse_failure_respects_window(
+        #[case] ts_event: u64,
+        #[case] expected: Option<&str>,
+    ) {
+        let failure = tick_parse_failure(
+            "trade",
+            InstrumentId::from("AAPL.NASDAQ"),
+            &anyhow::anyhow!("invalid size"),
+            UnixNanos::new(ts_event),
+            (Some(UnixNanos::new(100)), Some(UnixNanos::new(200))),
+        );
+
+        assert_eq!(failure.as_deref(), expected);
     }
 
     async fn instrument_replay_connection(
@@ -3772,13 +3801,10 @@ mod tests {
         client.ib_client.as_ref().unwrap().disconnect().await;
         let _ = done.send(());
         server.await.unwrap();
+
         let row = match &event {
-            DataEvent::ResponseEnvelope(envelope) if single && matching_row => {
-                assert!(envelope.completed());
-                assert_eq!(*envelope.correlation_id(), request_id);
-                let Some(DataResponse::Instrument(row)) = envelope.response() else {
-                    panic!("expected instrument");
-                };
+            DataEvent::Response(DataResponse::Instrument(row)) if single && matching_row => {
+                assert_eq!(row.correlation_id, request_id);
                 Some(&row.data)
             }
             DataEvent::Response(DataResponse::Instruments(batch)) if !single && matching_row => {
@@ -3837,14 +3863,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case::before_start(Some(101), None, false)]
-    #[case::after_end(None, Some(99), false)]
-    #[case::inclusive_bounds(Some(100), Some(100), true)]
+    #[case::before_start(Some(101), None)]
+    #[case::after_end(None, Some(99))]
+    #[case::inclusive_bounds(Some(100), Some(100))]
     #[tokio::test]
-    async fn test_cached_instrument_write_back_respects_definition_timestamp(
+    async fn test_cached_instrument_is_returned_without_catalog_write_back(
         #[case] start: Option<i128>,
         #[case] end: Option<i128>,
-        #[case] complete: bool,
     ) {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         nautilus_common::live::runner::replace_data_event_sender(sender);
@@ -3871,8 +3896,7 @@ mod tests {
             .unwrap();
         let event = receiver.try_recv().unwrap();
         match event {
-            DataEvent::ResponseEnvelope(envelope) if complete => assert!(envelope.completed()),
-            DataEvent::Response(DataResponse::Instrument(response)) if !complete => {
+            DataEvent::Response(DataResponse::Instrument(response)) => {
                 assert_eq!(response.data.id(), id);
             }
             other => panic!("unexpected instrument event: {other:?}"),
@@ -3946,11 +3970,7 @@ mod tests {
         server.await.unwrap();
 
         let response = match &event {
-            DataEvent::ResponseEnvelope(envelope)
-                if invalid_key.is_none() && envelope.completed() =>
-            {
-                envelope.response()
-            }
+            DataEvent::Response(response) if invalid_key.is_none() => Some(response),
             DataEvent::RequestFailed(failure) if invalid_key.is_some() => {
                 assert!(
                     failure.reason.contains(invalid_key.unwrap()),
@@ -4226,12 +4246,16 @@ mod tests {
 
     #[rstest]
     #[case::starts_late("2026-09-24T12:20:00Z", &["2026-09-24T12:35:01Z"])]
+    #[case::first_page_starts_late(
+        "2026-09-24T11:59:59Z",
+        &["2026-09-24T12:35:01Z", "2026-09-24T12:05:01Z", "2026-09-24T12:15:01Z"],
+    )]
     #[case::second_page_ends_early(
         "2026-09-24T12:00:03Z",
         &["2026-09-24T12:35:01Z", "2026-09-24T12:05:01Z", "2026-09-24T12:15:01Z"],
     )]
     #[tokio::test]
-    async fn test_short_bar_page_fails_with_received_bars(
+    async fn test_short_bar_page_keeps_paging_with_unverified_coverage(
         #[case] start: &str,
         #[case] expected_closes: &[&str],
     ) {
@@ -4269,10 +4293,7 @@ mod tests {
             .collect();
         assert_eq!(closes, expected);
         let coverage = bar_coverage(Some(range), None, true, true, coverage);
-        assert!(
-            matches!(&coverage, HistoryCoverage::Failed(reason) if reason.contains("HistoricalDataEnd")),
-            "{coverage:?}"
-        );
+        assert_eq!(coverage, HistoryCoverage::Unverified);
     }
 
     #[rstest]
