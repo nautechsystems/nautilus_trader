@@ -6885,13 +6885,13 @@ impl OrderMatchingEngine {
             return;
         }
 
-        let leaves_qty = self.quantity_for_order(child, leaves_qty);
+        let normalized_leaves = self.quantity_for_order(child, leaves_qty);
         let child_filled_qty = self.engine_filled_qty(child);
-        if leaves_qty.is_zero() && !child.is_closed() {
+        if normalized_leaves.is_zero() && !child.is_closed() {
             self.cancel_order_excluding(child, None, excluded);
-        } else if child_filled_qty >= leaves_qty {
+        } else if child_filled_qty >= normalized_leaves {
             self.cancel_order(child, Some(false));
-        } else if leaves_qty.non_zero() {
+        } else {
             self.update_contingent_quantity(child, leaves_qty, false);
         }
     }
@@ -8192,8 +8192,9 @@ impl OrderMatchingEngine {
             return;
         }
 
-        let quantity = self.quantity_for_order(order, quantity);
-        if quantity <= self.engine_filled_qty(order) {
+        let target_leaves_qty = self.quantity_for_order(order, quantity);
+        let filled_qty = self.engine_filled_qty(order);
+        if target_leaves_qty <= filled_qty {
             self.cancel_order(order, Some(false));
             return;
         }
@@ -8209,7 +8210,25 @@ impl OrderMatchingEngine {
                     .is_some_and(|instrument| !instrument.is_inverse())
             };
 
-        if quantity == order.leaves_qty() && !clear_quote {
+        let total = if raw_scales_match(filled_qty.precision, quantity.precision) {
+            filled_qty.checked_add(quantity)
+        } else {
+            let precision = filled_qty.precision.max(quantity.precision);
+            filled_qty
+                .checked_rescale(precision)
+                .and_then(|filled| filled.checked_add(quantity.checked_rescale(precision)?))
+        };
+
+        let Some(quantity) = total else {
+            log::error!(
+                "OUO quantity overflow for order {}",
+                order.client_order_id()
+            );
+            return;
+        };
+
+        let quantity = self.quantity_for_order(order, quantity);
+        if quantity == order.quantity() && !clear_quote {
             return;
         }
 
@@ -8222,20 +8241,15 @@ impl OrderMatchingEngine {
             order
         };
 
-        let price = order.price();
-        let trigger_price = order.trigger_price();
-        if order.instrument_id() == self.instrument.id() {
-            self.update_order(
-                order,
-                Some(quantity),
-                price,
-                trigger_price,
-                Some(false),
-                None,
-            );
-        } else {
-            self.generate_order_updated(order, quantity, price, trigger_price, None, None);
-        }
+        // Matching must follow book priority when a sibling resizes inside the match loop
+        self.generate_order_updated(
+            order,
+            quantity,
+            order.price(),
+            order.trigger_price(),
+            None,
+            None,
+        );
     }
 
     // The core holds orders this engine accepted; `pending_oto_order_ids` holds the venue's
