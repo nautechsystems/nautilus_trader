@@ -157,6 +157,8 @@ enum BatchSubmitResponse {
     WholeFailure,
     Mixed,
     UnknownStatus,
+    /// Answers with this JSON body.
+    Body(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -240,6 +242,7 @@ type HeldMessage = (String, tokio::sync::oneshot::Receiver<()>);
 const SPOT_OPEN_ORDERS_PATH: &str = "/0/private/OpenOrders";
 const SPOT_BALANCE_PATH: &str = "/0/private/Balance";
 const SPOT_CANCEL_ORDER_PATH: &str = "/0/private/CancelOrder";
+const SPOT_ADD_ORDER_PATH: &str = "/0/private/AddOrder";
 
 /// Holds the next response to `path` until `released` fires, and pushes `message` to each
 /// connected WebSocket when the request arrives.
@@ -699,6 +702,7 @@ async fn handle_http_request(State(state): State<TestServerState>, req: Request)
                         r#"{"result":"success","batchStatus":[{"order_tag":"0","status":"processing"},{"order_tag":"1","status":"processing"}]}"#
                             .to_string(),
                     ),
+                    BatchSubmitResponse::Body(body) => json_response(body.to_string()),
                 };
             }
 
@@ -903,6 +907,7 @@ async fn handle_http_request(State(state): State<TestServerState>, req: Request)
                 BatchSubmitResponse::UnknownStatus => json_response(
                     r#"{"error":[],"result":{"orders":[{},{}]}}"#.to_string(),
                 ),
+                BatchSubmitResponse::Body(body) => json_response(body.to_string()),
             }
         }
         "/0/private/CancelOrder" => {
@@ -6195,6 +6200,9 @@ async fn test_spot_order_takes_its_reconnect_restatement_before_its_fills(
         connect_restarted_spot_client(&harness, addr, false).await;
         order
     } else {
+        // `AddOrder` names the order as its frames below do
+        state.command_responses.lock().await.submit =
+            OrderCommandResponse::Body(r#"{"error":[],"result":{"txid":["ORESTO-AAAAA-AAAAAA"]}}"#);
         connect_restarted_spot_client(&harness, addr, false).await;
         let order = OrderTestBuilder::new(OrderType::Limit)
             .trader_id(test_trader_id())
@@ -11234,6 +11242,853 @@ async fn test_spot_structured_submit_rejection_emits_rejected() {
     assert_eq!(state.submit_request_count.load(Ordering::Relaxed), 1);
 }
 
+/// Kraken's documented `AddOrder` transaction ID, which the mock answers a REST submit with in the
+/// tests of the order's acceptance.
+const SPOT_REST_TXID: &str = "OU22CG-KLAF2-FWUDD7";
+
+/// Kraken's documented `AddOrder` response, naming the order `SPOT_REST_TXID`.
+const SPOT_REST_ADD_ORDER_BODY: &str = r#"{"error":[],"result":{"descr":{"order":"buy 1.45 XBTUSD @ limit 27500.0"},"txid":["OU22CG-KLAF2-FWUDD7"]}}"#;
+
+/// The responses of a mock that answers a REST submit with `SPOT_REST_ADD_ORDER_BODY`.
+fn rest_txid_responses() -> CommandResponses {
+    CommandResponses {
+        submit: OrderCommandResponse::Body(SPOT_REST_ADD_ORDER_BODY),
+        ..Default::default()
+    }
+}
+
+/// The next order event the client sends.
+async fn next_order_event(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+) -> OrderEventAny {
+    let event = recv_until(rx, |event| matches!(event, ExecutionEvent::Order(_))).await;
+    let ExecutionEvent::Order(event) = event else {
+        panic!("expected an order event, received {event:?}");
+    };
+    event
+}
+
+/// `frame`, a frame or row built for `RESTORED_VENUE_ORDER_ID`, naming `SPOT_REST_TXID` instead.
+fn naming_rest_txid(frame: &str) -> String {
+    frame.replace(RESTORED_VENUE_ORDER_ID, SPOT_REST_TXID)
+}
+
+/// `client_order_id`, a SELL of 1.0 limited at 26599.9 on `instrument`, the terms the restored
+/// order's frames and rows state, of `order_type`, triggering at 26600.0 as a stop-limit, and for a
+/// quote quantity when `quote_quantity`.
+fn rest_sell_order(
+    instrument: &InstrumentAny,
+    client_order_id: &str,
+    order_type: OrderType,
+    quote_quantity: bool,
+) -> OrderAny {
+    let mut builder = OrderTestBuilder::new(order_type);
+    builder
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(instrument.id())
+        .client_order_id(ClientOrderId::from(client_order_id))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from_decimal_dp(dec!(1.0), instrument.size_precision()).unwrap())
+        .price(Price::from_decimal_dp(dec!(26599.9), instrument.price_precision()).unwrap())
+        .time_in_force(TimeInForce::Gtc)
+        .quote_quantity(quote_quantity);
+
+    if order_type == OrderType::StopLimit {
+        builder.trigger_price(
+            Price::from_decimal_dp(dec!(26600.0), instrument.price_precision()).unwrap(),
+        );
+    }
+    builder.build()
+}
+
+/// A successful REST `AddOrder` accepts the order once, after its submission, with the `txid` the
+/// response returns.
+#[rstest]
+#[tokio::test]
+async fn test_spot_rest_submit_accepts_the_order_with_its_txid() {
+    let (client, mut rx, cache, _state) =
+        connected_spot_client_with_command_responses(rest_txid_responses()).await;
+    let client_order_id = ClientOrderId::new("spot-rest-accept-001");
+    let order = add_spot_limit_order_to_cache(&cache, client_order_id);
+
+    client.submit_order(submit_order_command(&order)).unwrap();
+    let submitted = next_order_event(&mut rx).await;
+    let accepted = next_order_event(&mut rx).await;
+
+    assert!(
+        matches!(submitted, OrderEventAny::Submitted(ref event) if event.client_order_id == client_order_id),
+        "expected the submission first, received {submitted:?}"
+    );
+    let OrderEventAny::Accepted(accepted) = accepted else {
+        panic!("expected the acceptance, received {accepted:?}");
+    };
+    assert_eq!(
+        (
+            accepted.client_order_id,
+            accepted.venue_order_id,
+            accepted.reconciliation
+        ),
+        (client_order_id, VenueOrderId::from(SPOT_REST_TXID), false),
+    );
+    assert_no_order_event_matching(&mut rx, |_| true).await;
+}
+
+/// The executions frames of an order a REST submit accepted send no second acceptance: its
+/// placement frames and first trade reach the engine as the trade's fill alone.
+#[rstest]
+#[tokio::test]
+async fn test_spot_rest_acceptance_is_not_repeated_by_the_orders_frames() {
+    let (client, mut rx, cache, state) =
+        connected_spot_client_with_command_responses(rest_txid_responses()).await;
+    let instrument = btcusdt_spot_instrument();
+    let order = rest_sell_order(&instrument, "O-REST", OrderType::Limit, false);
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+
+    client.submit_order(submit_order_command(&order)).unwrap();
+    recv_until(&mut rx, |event| {
+        matches!(event, ExecutionEvent::Order(OrderEventAny::Accepted(_)))
+    })
+    .await;
+    let trade = restored_order_trade(&instrument, RESTORED_TRADE_ID, dec!(0.4), dec!(0.4));
+
+    for frame in restored_order_placement_frames(&instrument, order.client_order_id().as_str())
+        .iter()
+        .chain([&trade])
+    {
+        state.ws_message_tx.send(naming_rest_txid(frame)).unwrap();
+    }
+    let mut events = Vec::new();
+
+    loop {
+        let event = next_order_event(&mut rx).await;
+        let filled = matches!(event, OrderEventAny::Filled(_));
+        events.push(event.event_type());
+
+        if filled {
+            break;
+        }
+    }
+
+    assert_eq!(events, [OrderEventType::Filled]);
+}
+
+/// What the executions stream reports of an order before the response to its REST submit arrives.
+#[derive(Clone, Copy, Debug)]
+enum StreamedFirst {
+    /// Its `pending_new` frame, which echoes its `cl_ord_id`.
+    PendingNew,
+    /// Its `pending_new` and `new` frames.
+    Placement,
+    /// Its `pending_new` frame and a trade of 0.4 of its 1.0.
+    PartialTrade,
+    /// Its `pending_new` frame and its trigger, for a stop-limit.
+    Trigger,
+    /// Its `pending_new` frame, a trade of all of it and its `filled` frame.
+    Fill,
+    /// Its `pending_new` frame and its `canceled` frame.
+    Cancel,
+    /// Its `pending_new` frame and its `expired` frame.
+    Expiry,
+}
+
+/// The frames `first` names for the order `rest_sell_order` builds as `client_order_id`, naming it
+/// `SPOT_REST_TXID`.
+fn streamed_first_frames(
+    first: StreamedFirst,
+    instrument: &InstrumentAny,
+    client_order_id: ClientOrderId,
+) -> Vec<String> {
+    let [mut pending_new, new] =
+        restored_order_placement_frames(instrument, client_order_id.as_str());
+
+    if matches!(first, StreamedFirst::Trigger) {
+        let mut frame: Value = serde_json::from_str(&pending_new).unwrap();
+        let exec = &mut frame["data"][0];
+        exec["order_type"] = json!("stop-loss-limit");
+        exec["triggers"] = json!({"reference": "last", "price": 26600.0, "price_type": "static"});
+        pending_new = frame.to_string();
+    }
+    let closing = |exec_type: &str| {
+        captured_restored_order_frame(4, |exec| {
+            exec["exec_type"] = json!(exec_type);
+            exec["order_status"] = json!(exec_type);
+        })
+    };
+    let next = match first {
+        StreamedFirst::PendingNew => vec![],
+        StreamedFirst::Placement => vec![new],
+        StreamedFirst::PartialTrade => vec![restored_order_trade(
+            instrument,
+            RESTORED_TRADE_ID,
+            dec!(0.4),
+            dec!(0.4),
+        )],
+        StreamedFirst::Trigger => vec![
+            json!({"channel": "executions", "type": "update", "data": [{
+                "order_id": RESTORED_VENUE_ORDER_ID,
+                "exec_type": "status",
+                "order_status": "triggered",
+                "timestamp": "2023-09-22T10:33:05.709990Z",
+            }]})
+            .to_string(),
+        ],
+        StreamedFirst::Fill => vec![
+            restored_order_trade(instrument, RESTORED_TRADE_ID, dec!(1.0), dec!(1.0)),
+            restored_order_filled_frame(dec!(1.0)),
+        ],
+        StreamedFirst::Cancel => vec![closing("canceled")],
+        StreamedFirst::Expiry => vec![closing("expired")],
+    };
+    [pending_new]
+        .into_iter()
+        .chain(next)
+        .map(|frame| naming_rest_txid(&frame))
+        .collect()
+}
+
+/// One executions update carrying the executions of `frames` in order, so the client dispatches
+/// all of them before a response held for the message.
+fn executions_update(frames: &[String]) -> String {
+    let data: Vec<Value> = frames
+        .iter()
+        .flat_map(|frame| {
+            let frame: Value = serde_json::from_str(frame).unwrap();
+            frame["data"].as_array().unwrap().clone()
+        })
+        .collect();
+    json!({"channel": "executions", "type": "update", "data": data}).to_string()
+}
+
+/// A harness trading `BTC/USDT` whose client is connected to a mock that answers a REST submit
+/// with `SPOT_REST_ADD_ORDER_BODY`.
+async fn rest_txid_node() -> (ExecutionHarness, TestServerState, SocketAddr, InstrumentAny) {
+    let (addr, state) = start_test_server().await.unwrap();
+    *state.command_responses.lock().await = rest_txid_responses();
+    let instrument = btcusdt_spot_instrument();
+    let harness = spot_harness(&instrument);
+    connect_restarted_spot_client(&harness, addr, false).await;
+    (harness, state, addr, instrument)
+}
+
+/// Submits `order` through the engine with its `AddOrder` response held until `frames`, sent as one
+/// executions update when the request arrives, leave the order in `status`, then releases the
+/// response and routes what follows. Returns the routing kinds of the events routed after the
+/// release.
+async fn submit_with_frames_ahead_of_the_response(
+    harness: &mut ExecutionHarness,
+    state: &TestServerState,
+    order: &OrderAny,
+    frames: &[String],
+    status: OrderStatus,
+) -> Vec<RoutedKind> {
+    let client_order_id = order.client_order_id();
+    let (release, released) = tokio::sync::oneshot::channel();
+    hold_response_for_message(
+        state,
+        SPOT_ADD_ORDER_PATH,
+        executions_update(frames),
+        released,
+    )
+    .await;
+
+    harness.submit_via_risk(order);
+    let reached = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.status() == status)
+        })
+        .await;
+    let reached_status = harness
+        .cache()
+        .borrow()
+        .order(&client_order_id)
+        .map(|order| order.status());
+    assert!(
+        reached,
+        "frames left the order at {reached_status:?}: {:?}",
+        harness.routed()
+    );
+    let routed = harness.routed().len();
+    release.send(()).expect("the response was not held");
+    wait_for_count(&state.submit_request_count, 1).await;
+    harness.pump_for(Duration::from_millis(500)).await;
+    harness.routed()[routed..].to_vec()
+}
+
+/// The venue order ID of each acceptance `order` took.
+fn acceptances(order: &OrderAny) -> Vec<VenueOrderId> {
+    order
+        .events()
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Accepted(accepted) => Some(accepted.venue_order_id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The response to a REST submit sends no acceptance once the stream has accepted the order, by
+/// its `new` frame or ahead of a partial fill or a trigger, so the order keeps the status the
+/// stream left it in.
+#[rstest]
+#[case::placement(StreamedFirst::Placement, OrderType::Limit, OrderStatus::Accepted)]
+#[case::partial_trade(
+    StreamedFirst::PartialTrade,
+    OrderType::Limit,
+    OrderStatus::PartiallyFilled
+)]
+#[case::trigger(StreamedFirst::Trigger, OrderType::StopLimit, OrderStatus::Triggered)]
+#[tokio::test]
+async fn test_spot_rest_submit_response_after_the_stream_accepted_sends_nothing(
+    #[case] first: StreamedFirst,
+    #[case] order_type: OrderType,
+    #[case] status: OrderStatus,
+) {
+    let (mut harness, state, _addr, instrument) = rest_txid_node().await;
+    let order = rest_sell_order(&instrument, "O-REST", order_type, false);
+    let frames = streamed_first_frames(first, &instrument, order.client_order_id());
+
+    let after_response =
+        submit_with_frames_ahead_of_the_response(&mut harness, &state, &order, &frames, status)
+            .await;
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&order.client_order_id()).unwrap();
+    assert_eq!(
+        (
+            cached.status(),
+            acceptances(&cached),
+            after_response.contains(&RoutedKind::Order)
+        ),
+        (status, vec![VenueOrderId::from(SPOT_REST_TXID)], false),
+    );
+}
+
+/// The response to a REST submit sends no acceptance for an order the stream has already filled,
+/// canceled or expired, which the engine would drop unseen.
+#[rstest]
+#[case::filled(StreamedFirst::Fill, OrderStatus::Filled)]
+#[case::canceled(StreamedFirst::Cancel, OrderStatus::Canceled)]
+#[case::expired(StreamedFirst::Expiry, OrderStatus::Expired)]
+#[tokio::test]
+async fn test_spot_rest_submit_response_after_the_order_closed_sends_nothing(
+    #[case] first: StreamedFirst,
+    #[case] status: OrderStatus,
+) {
+    let (mut harness, state, _addr, instrument) = rest_txid_node().await;
+    let order = rest_sell_order(&instrument, "O-REST", OrderType::Limit, false);
+    let frames = streamed_first_frames(first, &instrument, order.client_order_id());
+
+    let after_response =
+        submit_with_frames_ahead_of_the_response(&mut harness, &state, &order, &frames, status)
+            .await;
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&order.client_order_id()).unwrap();
+    assert_eq!(
+        (
+            cached.status(),
+            acceptances(&cached),
+            after_response.contains(&RoutedKind::Order)
+        ),
+        (status, vec![VenueOrderId::from(SPOT_REST_TXID)], false),
+    );
+}
+
+/// Submits `order` through the engine with its `AddOrder` response held, streaming the first of
+/// `frames` when the request arrives, and runs `command` on the submitted order meanwhile. The
+/// command's request waits behind the held one. Then releases the response, routes events until
+/// the order is accepted and, once `command_requests` counts the command's request, streams the
+/// rest of `frames` as one executions update and routes events until the order's last event is a
+/// `last_event`. Returns whether the response accepted the order ahead of those frames.
+async fn submit_with_a_command_ahead_of_the_response(
+    harness: &mut ExecutionHarness,
+    state: &TestServerState,
+    order: &OrderAny,
+    command: impl FnOnce(&ExecutionHarness),
+    command_requests: &AtomicUsize,
+    frames: &[String],
+    last_event: OrderEventType,
+) -> bool {
+    let client_order_id = order.client_order_id();
+    let (release, released) = tokio::sync::oneshot::channel();
+    hold_response_for_message(state, SPOT_ADD_ORDER_PATH, frames[0].clone(), released).await;
+
+    harness.submit_via_risk(order);
+    let submitted = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.status() == OrderStatus::Submitted)
+        })
+        .await;
+    assert!(submitted, "order not submitted: {:?}", harness.routed());
+    wait_until_async(
+        || async {
+            !state
+                .ws_message_before_response
+                .lock()
+                .await
+                .contains_key(SPOT_ADD_ORDER_PATH)
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+    command(harness);
+    release.send(()).expect("the response was not held");
+    let accepted = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.status() == OrderStatus::Accepted)
+        })
+        .await;
+    wait_for_count(command_requests, 1).await;
+    state
+        .ws_message_tx
+        .send(executions_update(&frames[1..]))
+        .unwrap();
+    let settled = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.last_event().event_type() == last_event)
+        })
+        .await;
+    assert!(
+        settled,
+        "frames left no {last_event:?}: {:?}",
+        harness.routed()
+    );
+    harness.pump_for(Duration::from_millis(300)).await;
+    accepted
+}
+
+/// An order canceled while the response to its REST submit is pending takes the response's
+/// acceptance, and its `canceled` frame then closes it.
+#[rstest]
+#[tokio::test]
+async fn test_spot_rest_order_canceled_before_its_submit_response_closes_on_its_frame() {
+    let (mut harness, state, _addr, instrument) = rest_txid_node().await;
+    let order = rest_sell_order(&instrument, "O-REST", OrderType::Limit, false);
+    let mut frames = streamed_first_frames(
+        StreamedFirst::PendingNew,
+        &instrument,
+        order.client_order_id(),
+    );
+    frames.push(naming_rest_txid(&captured_restored_order_frame(4, |_| {})));
+
+    let accepted_by_response = submit_with_a_command_ahead_of_the_response(
+        &mut harness,
+        &state,
+        &order,
+        |harness| harness.cancel_via_execution(&order),
+        &state.cancel_request_count,
+        &frames,
+        OrderEventType::Canceled,
+    )
+    .await;
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&order.client_order_id()).unwrap();
+    assert_eq!(
+        (
+            accepted_by_response,
+            cached.status(),
+            acceptances(&cached),
+            event_types(&cached),
+        ),
+        (
+            true,
+            OrderStatus::Canceled,
+            vec![VenueOrderId::from(SPOT_REST_TXID)],
+            vec![
+                OrderEventType::Initialized,
+                OrderEventType::Submitted,
+                OrderEventType::PendingCancel,
+                OrderEventType::Accepted,
+                OrderEventType::Canceled,
+            ],
+        ),
+    );
+}
+
+/// An order modified while the response to its REST submit is pending takes the response's
+/// acceptance, then the terms its `amended` frame states.
+#[rstest]
+#[tokio::test]
+async fn test_spot_rest_order_modified_before_its_submit_response_takes_its_amended_terms() {
+    let (mut harness, state, _addr, instrument) = rest_txid_node().await;
+    let order = rest_sell_order(&instrument, "O-REST", OrderType::Limit, false);
+    let quantity = Quantity::from_decimal_dp(dec!(0.8), instrument.size_precision()).unwrap();
+    let price = Price::from_decimal_dp(dec!(26700.0), instrument.price_precision()).unwrap();
+    let mut frames = streamed_first_frames(
+        StreamedFirst::PendingNew,
+        &instrument,
+        order.client_order_id(),
+    );
+    frames.push(naming_rest_txid(&captured_restored_order_frame(
+        2,
+        |exec| {
+            exec["order_qty"] = json!(0.8);
+            exec["limit_price"] = json!(26700.0);
+        },
+    )));
+
+    let accepted_by_response = submit_with_a_command_ahead_of_the_response(
+        &mut harness,
+        &state,
+        &order,
+        |harness| harness.modify_via_risk(&order, Some(price), Some(quantity)),
+        &state.modify_request_count,
+        &frames,
+        OrderEventType::Updated,
+    )
+    .await;
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&order.client_order_id()).unwrap();
+    assert_eq!(
+        (
+            accepted_by_response,
+            cached.status(),
+            cached.quantity(),
+            cached.price(),
+            acceptances(&cached),
+            event_types(&cached),
+        ),
+        (
+            true,
+            OrderStatus::Accepted,
+            quantity,
+            Some(price),
+            vec![VenueOrderId::from(SPOT_REST_TXID)],
+            vec![
+                OrderEventType::Initialized,
+                OrderEventType::Submitted,
+                OrderEventType::PendingUpdate,
+                OrderEventType::Accepted,
+                OrderEventType::Updated,
+            ],
+        ),
+    );
+}
+
+/// A REST submit whose outcome the response leaves ambiguous, a failed request or a success
+/// without a valid `txid`, neither accepts nor rejects the order.
+#[rstest]
+#[case::server_error(OrderCommandResponse::AmbiguousFailure)]
+#[case::no_txid(OrderCommandResponse::UnknownStatus)]
+#[case::empty_txid(OrderCommandResponse::Body(r#"{"error":[],"result":{"txid":[""]}}"#))]
+#[case::non_ascii_txid(OrderCommandResponse::Body(
+    r#"{"error":[],"result":{"txid":["OU22CG-KLAF2-FWUDDÉ"]}}"#
+))]
+#[tokio::test]
+async fn test_spot_rest_submit_without_a_valid_txid_stays_in_flight(
+    #[case] response: OrderCommandResponse,
+) {
+    let (client, mut rx, cache, state) =
+        connected_spot_client_with_command_responses(CommandResponses {
+            submit: response,
+            ..Default::default()
+        })
+        .await;
+    let client_order_id = ClientOrderId::new("spot-rest-ambiguous-001");
+    let order = add_spot_limit_order_to_cache(&cache, client_order_id);
+
+    client.submit_order(submit_order_command(&order)).unwrap();
+    wait_for_count(&state.submit_request_count, 1).await;
+
+    assert_no_order_event_matching(&mut rx, |event| {
+        matches!(
+            event,
+            OrderEventAny::Accepted(_) | OrderEventAny::Rejected(_)
+        )
+    })
+    .await;
+}
+
+/// Routes the client's events until `client_order_id` is accepted, or for up to three seconds.
+async fn pump_until_accepted(harness: &mut ExecutionHarness, client_order_id: ClientOrderId) {
+    harness
+        .pump_until(Duration::from_secs(3), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.status() == OrderStatus::Accepted)
+        })
+        .await;
+}
+
+/// An order a REST submit accepted leaves the in-flight check, which neither queries the venue for
+/// it nor resolves it.
+#[rstest]
+#[tokio::test]
+async fn test_spot_rest_accepted_order_leaves_the_inflight_check() {
+    let (mut harness, _state, _addr, instrument) = rest_txid_node().await;
+    let mut manager = spot_manager(
+        &harness,
+        ExecutionManagerConfig {
+            inflight_threshold_ms: 0,
+            ..Default::default()
+        },
+    );
+    let order = rest_sell_order(&instrument, "O-REST", OrderType::Limit, false);
+    let client_order_id = order.client_order_id();
+
+    // As the node registers a submit command
+    manager.register_submission(order.init_event(), Some(*KRAKEN_CLIENT_ID));
+    harness.submit_via_risk(&order);
+    pump_until_accepted(&mut harness, client_order_id).await;
+    let inflight = manager.check_inflight_orders();
+
+    let status = harness
+        .cache()
+        .borrow()
+        .order(&client_order_id)
+        .unwrap()
+        .status();
+    assert_eq!(
+        (status, inflight.queries.len(), inflight.events.len()),
+        (OrderStatus::Accepted, 0, 0),
+        "{inflight:?}"
+    );
+}
+
+/// Generates a single-order status report through the registered client.
+#[allow(
+    clippy::await_holding_refcell_ref,
+    reason = "single-threaded test only runs mock venue tasks during the await"
+)]
+async fn spot_order_status_report(
+    harness: &ExecutionHarness,
+    cmd: &GenerateOrderStatusReport,
+) -> anyhow::Result<Option<OrderStatusReport>> {
+    let engine = harness.exec_engine().borrow();
+    let client = engine.get_client(&KRAKEN_CLIENT_ID).unwrap();
+    client.generate_order_status_report(cmd).await
+}
+
+/// The single-order lookup the engine builds for an order a REST submit accepted finds the order's
+/// row by its `txid`.
+#[rstest]
+#[tokio::test]
+async fn test_spot_rest_accepted_order_is_found_by_a_single_order_lookup() {
+    let (mut harness, state, _addr, instrument) = rest_txid_node().await;
+    let order = rest_sell_order(&instrument, "O-REST", OrderType::Limit, false);
+    let client_order_id = order.client_order_id();
+    harness.submit_via_risk(&order);
+    pump_until_accepted(&mut harness, client_order_id).await;
+    *state.spot_open_orders_json.lock().await = Some(EMPTY_SPOT_OPEN_ORDERS.to_string());
+    *state.closed_orders_json.lock().await = Some(naming_rest_txid(&restored_order_rows_json(
+        "1.00000000",
+        "1.00000000",
+        true,
+        now_secs(),
+    )));
+
+    // As the engine's targeted query builds it from the cached order
+    let cached = harness
+        .cache()
+        .borrow()
+        .order_owned(&client_order_id)
+        .unwrap();
+    let cmd = GenerateOrderStatusReport::new(
+        UUID4::new(),
+        UnixNanos::default(),
+        Some(cached.instrument_id()),
+        Some(client_order_id),
+        cached.venue_order_id(),
+        None,
+        None,
+    );
+    let report = spot_order_status_report(&harness, &cmd).await.unwrap();
+
+    assert_eq!(
+        report.map(|report| (report.venue_order_id, report.order_status)),
+        Some((VenueOrderId::from(SPOT_REST_TXID), OrderStatus::Filled)),
+    );
+}
+
+/// An order a REST submit accepted reconciles at a restart onto the venue rows of its `txid`: the
+/// restarted node fills it with the venue trade and imports no external order for the row.
+#[rstest]
+#[tokio::test]
+async fn test_spot_rest_accepted_order_reconciles_at_restart_without_an_external_twin() {
+    let (mut harness, state, addr, instrument) = rest_txid_node().await;
+    let order = rest_sell_order(&instrument, "O-REST", OrderType::Limit, false);
+    let client_order_id = order.client_order_id();
+    harness.submit_via_risk(&order);
+    pump_until_accepted(&mut harness, client_order_id).await;
+
+    let restarted = spot_harness(&instrument);
+    restore_execution_state(
+        harness.cache(),
+        restarted.cache(),
+        PersistedPosition::Closed,
+    );
+    let now = now_secs();
+    *state.spot_open_orders_json.lock().await = Some(EMPTY_SPOT_OPEN_ORDERS.to_string());
+    *state.closed_orders_json.lock().await = Some(naming_rest_txid(&restored_order_rows_json(
+        "1.00000000",
+        "1.00000000",
+        true,
+        now,
+    )));
+    *state.trades_history_json.lock().await = Some(naming_rest_txid(&restored_order_trades_json(
+        &[(RESTORED_TRADE_ID, "1.00000000", 120)],
+        now,
+    )));
+    connect_restarted_spot_client(&restarted, addr, false).await;
+    let mut manager = claiming_manager(&restarted, false, true, Some(60));
+    let mass_status = spot_mass_status(&restarted, Some(60)).await;
+    let reconciled = manager.reconcile_execution_mass_status(&mass_status, restarted.exec_engine());
+
+    let cache = restarted.cache().borrow();
+    let cached = cache.order(&client_order_id).unwrap();
+    assert_eq!(
+        (
+            reconciled.external_orders.len(),
+            cached.status(),
+            cached.trade_ids().into_iter().copied().collect::<Vec<_>>(),
+        ),
+        (
+            0,
+            OrderStatus::Filled,
+            vec![TradeId::from(RESTORED_TRADE_ID)]
+        ),
+    );
+}
+
+/// A successful REST `AddOrder` accepts a quote-quantity order with the `txid` the response
+/// returns.
+#[rstest]
+#[tokio::test]
+async fn test_spot_rest_quote_quantity_submit_accepts_the_order_with_its_txid() {
+    let (client, mut rx, cache, _state) =
+        connected_spot_client_with_command_responses(rest_txid_responses()).await;
+    let instrument = btcusdt_spot_instrument();
+    let order = rest_sell_order(&instrument, "O-REST-QUOTE", OrderType::Limit, true);
+    let client_order_id = order.client_order_id();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+
+    client.submit_order(submit_order_command(&order)).unwrap();
+    let submitted = next_order_event(&mut rx).await;
+    let accepted = next_order_event(&mut rx).await;
+
+    assert!(
+        matches!(submitted, OrderEventAny::Submitted(ref event) if event.client_order_id == client_order_id),
+        "expected the submission first, received {submitted:?}"
+    );
+    let OrderEventAny::Accepted(accepted) = accepted else {
+        panic!("expected the acceptance, received {accepted:?}");
+    };
+    assert_eq!(
+        (
+            accepted.client_order_id,
+            accepted.venue_order_id,
+            accepted.reconciliation
+        ),
+        (client_order_id, VenueOrderId::from(SPOT_REST_TXID), false),
+    );
+}
+
+/// The response to a REST submit of a quote-quantity order sends no acceptance once the stream has
+/// reported the order, by its `pending_new` frame or a trade after it, so the order keeps the
+/// status its reports left it in.
+#[rstest]
+#[case::pending_new(StreamedFirst::PendingNew, OrderStatus::Accepted)]
+#[case::partial_trade(StreamedFirst::PartialTrade, OrderStatus::PartiallyFilled)]
+#[tokio::test]
+async fn test_spot_rest_quote_quantity_response_after_its_frame_sends_nothing(
+    #[case] first: StreamedFirst,
+    #[case] status: OrderStatus,
+) {
+    let (mut harness, state, _addr, instrument) = rest_txid_node().await;
+    let order = rest_sell_order(&instrument, "O-REST-QUOTE", OrderType::Limit, true);
+    let frames = streamed_first_frames(first, &instrument, order.client_order_id());
+
+    let after_response =
+        submit_with_frames_ahead_of_the_response(&mut harness, &state, &order, &frames, status)
+            .await;
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&order.client_order_id()).unwrap();
+    assert_eq!(
+        (
+            cached.status(),
+            acceptance(&cached),
+            after_response.contains(&RoutedKind::Order)
+        ),
+        (
+            status,
+            Some((VenueOrderId::from(SPOT_REST_TXID), true)),
+            false
+        ),
+    );
+}
+
+/// The response to a REST submit of a quote-quantity order its frames closed first leaves the
+/// order closed, with the fills and terms its reports gave it, whatever acceptance it sends.
+#[rstest]
+#[case::canceled(
+    StreamedFirst::Cancel,
+    OrderStatus::Canceled,
+    OrderEventType::Canceled,
+    dec!(0),
+    &[]
+)]
+#[case::filled(
+    StreamedFirst::Fill,
+    OrderStatus::Filled,
+    OrderEventType::Filled,
+    dec!(1.0),
+    &[RESTORED_TRADE_ID]
+)]
+#[tokio::test]
+async fn test_spot_rest_quote_quantity_response_after_its_close_leaves_it_closed(
+    #[case] first: StreamedFirst,
+    #[case] status: OrderStatus,
+    #[case] close: OrderEventType,
+    #[case] filled: Decimal,
+    #[case] trade_ids: &[&str],
+) {
+    let (mut harness, state, _addr, instrument) = rest_txid_node().await;
+    let order = rest_sell_order(&instrument, "O-REST-QUOTE", OrderType::Limit, true);
+    let frames = streamed_first_frames(first, &instrument, order.client_order_id());
+
+    submit_with_frames_ahead_of_the_response(&mut harness, &state, &order, &frames, status).await;
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&order.client_order_id()).unwrap();
+    assert_eq!(
+        (
+            fill_state(&cache, &order.client_order_id()),
+            cached.price(),
+            acceptance(&cached),
+            event_types(&cached),
+        ),
+        (
+            FillState::new(status, dec!(1.0), filled, trade_ids),
+            order.price(),
+            Some((VenueOrderId::from(SPOT_REST_TXID), true)),
+            vec![
+                OrderEventType::Initialized,
+                OrderEventType::Submitted,
+                OrderEventType::Accepted,
+                close,
+            ],
+        ),
+    );
+}
+
 #[rstest]
 #[case::first_connect(0)]
 #[case::after_reconnect(1)]
@@ -14560,6 +15415,204 @@ async fn test_spot_mixed_batch_submit_rejects_only_affected_child() {
     }
     assert_no_order_event_matching(&mut rx, |event| {
         matches!(event, OrderEventAny::Rejected(event) if event.client_order_id == placed_id)
+    })
+    .await;
+}
+
+/// Kraken's documented `AddOrderBatch` response, one result per order in request order.
+const SPOT_REST_BATCH_BODY: &str = r#"{"error":[],"result":{"orders":[{"txid":"65LRD3-AHGRA-YAH8E5","descr":{"order":"buy 1.02010000 XBTUSD @ limit 29000.0"}},{"txid":"OK8HFF-5J2PL-XLR17S","descr":{"order":"sell 0.14000000 XBTUSD @ limit 40000.0"}}]}}"#;
+
+/// A REST `AddOrderBatch` accepts each order with the `txid` of the result at its position.
+#[rstest]
+#[tokio::test]
+async fn test_spot_rest_batch_accepts_each_order_by_position() {
+    let (client, mut rx, cache, _state) =
+        connected_spot_client_with_command_responses(CommandResponses {
+            batch_submit: BatchSubmitResponse::Body(SPOT_REST_BATCH_BODY),
+            ..Default::default()
+        })
+        .await;
+    let ids = [
+        ClientOrderId::new("spot-batch-accept-001"),
+        ClientOrderId::new("spot-batch-accept-002"),
+    ];
+    let orders: Vec<OrderAny> = ids
+        .iter()
+        .map(|id| add_spot_limit_order_to_cache(&cache, *id))
+        .collect();
+
+    client
+        .submit_order_list(submit_order_list_command(
+            "SPOT-BATCH-ACCEPT",
+            test_spot_instrument_id(),
+            &orders,
+        ))
+        .unwrap();
+    let mut accepted = Vec::new();
+
+    while accepted.len() < ids.len() {
+        if let OrderEventAny::Accepted(event) = next_order_event(&mut rx).await {
+            accepted.push((event.client_order_id, event.venue_order_id));
+        }
+    }
+
+    assert_eq!(
+        accepted,
+        [
+            (ids[0], VenueOrderId::from("65LRD3-AHGRA-YAH8E5")),
+            (ids[1], VenueOrderId::from("OK8HFF-5J2PL-XLR17S")),
+        ],
+    );
+}
+
+/// A REST `AddOrderBatch` accepts a quote-quantity order with the `txid` of the result at its
+/// position, as it does an order for a base quantity.
+#[rstest]
+#[tokio::test]
+async fn test_spot_rest_batch_accepts_a_quote_quantity_order_by_position() {
+    let (client, mut rx, cache, _state) =
+        connected_spot_client_with_command_responses(CommandResponses {
+            batch_submit: BatchSubmitResponse::Body(SPOT_REST_BATCH_BODY),
+            ..Default::default()
+        })
+        .await;
+    let instrument = btcusdt_spot_instrument();
+    let quote = rest_sell_order(&instrument, "spot-batch-quote-001", OrderType::Limit, true);
+    cache
+        .borrow_mut()
+        .add_order(quote.clone(), None, None, false)
+        .unwrap();
+    let orders = vec![
+        add_spot_limit_order_to_cache(&cache, ClientOrderId::new("spot-batch-base-001")),
+        quote,
+    ];
+
+    client
+        .submit_order_list(submit_order_list_command(
+            "SPOT-BATCH-QUOTE",
+            test_spot_instrument_id(),
+            &orders,
+        ))
+        .unwrap();
+    let mut accepted = Vec::new();
+
+    while accepted.len() < orders.len() {
+        if let OrderEventAny::Accepted(event) = next_order_event(&mut rx).await {
+            accepted.push((event.client_order_id, event.venue_order_id));
+        }
+    }
+
+    assert_eq!(
+        accepted,
+        [
+            (
+                orders[0].client_order_id(),
+                VenueOrderId::from("65LRD3-AHGRA-YAH8E5")
+            ),
+            (
+                orders[1].client_order_id(),
+                VenueOrderId::from("OK8HFF-5J2PL-XLR17S")
+            ),
+        ],
+    );
+}
+
+/// A REST `AddOrderBatch` that places one order and refuses the other accepts the placed order
+/// with its `txid` and rejects only the refused one.
+#[rstest]
+#[tokio::test]
+async fn test_spot_rest_mixed_batch_accepts_the_placed_order() {
+    let (client, mut rx, cache, _state) =
+        connected_spot_client_with_command_responses(CommandResponses {
+            batch_submit: BatchSubmitResponse::Mixed,
+            ..Default::default()
+        })
+        .await;
+    let placed_id = ClientOrderId::new("spot-batch-placed-001");
+    let rejected_id = ClientOrderId::new("spot-batch-rejected-001");
+    let orders = vec![
+        add_spot_limit_order_to_cache(&cache, placed_id),
+        add_spot_limit_order_to_cache(&cache, rejected_id),
+    ];
+
+    client
+        .submit_order_list(submit_order_list_command(
+            "SPOT-BATCH-MIXED",
+            test_spot_instrument_id(),
+            &orders,
+        ))
+        .unwrap();
+    let mut outcomes = Vec::new();
+
+    while outcomes.len() < 2 {
+        match next_order_event(&mut rx).await {
+            OrderEventAny::Accepted(event) => {
+                outcomes.push((event.client_order_id, Some(event.venue_order_id)));
+            }
+            OrderEventAny::Rejected(event) => outcomes.push((event.client_order_id, None)),
+            _ => {}
+        }
+    }
+
+    assert_eq!(
+        outcomes,
+        [
+            (placed_id, Some(VenueOrderId::from("S-BATCH-0"))),
+            (rejected_id, None),
+        ],
+    );
+    assert_no_order_event_matching(&mut rx, |event| {
+        matches!(
+            event,
+            OrderEventAny::Accepted(_) | OrderEventAny::Rejected(_)
+        )
+    })
+    .await;
+}
+
+/// A REST `AddOrderBatch` result without exactly one valid `txid` or one error, or a response
+/// whose result count differs from the order count, leaves each affected order in flight, neither
+/// accepted nor rejected.
+#[rstest]
+#[case::empty_results(BatchSubmitResponse::UnknownStatus)]
+#[case::txid_and_error(BatchSubmitResponse::Body(
+    r#"{"error":[],"result":{"orders":[{"txid":"65LRD3-AHGRA-YAH8E5","error":"EOrder:Insufficient funds"},{"txid":"OK8HFF-5J2PL-XLR17S","error":"EOrder:Insufficient funds"}]}}"#
+))]
+#[case::empty_txid(BatchSubmitResponse::Body(
+    r#"{"error":[],"result":{"orders":[{"txid":""},{"txid":""}]}}"#
+))]
+#[case::result_count_mismatch(BatchSubmitResponse::Body(
+    r#"{"error":[],"result":{"orders":[{"txid":"65LRD3-AHGRA-YAH8E5"}]}}"#
+))]
+#[tokio::test]
+async fn test_spot_rest_batch_result_without_a_valid_txid_stays_in_flight(
+    #[case] response: BatchSubmitResponse,
+) {
+    let (client, mut rx, cache, state) =
+        connected_spot_client_with_command_responses(CommandResponses {
+            batch_submit: response,
+            ..Default::default()
+        })
+        .await;
+    let orders = vec![
+        add_spot_limit_order_to_cache(&cache, ClientOrderId::new("spot-batch-unsettled-001")),
+        add_spot_limit_order_to_cache(&cache, ClientOrderId::new("spot-batch-unsettled-002")),
+    ];
+
+    client
+        .submit_order_list(submit_order_list_command(
+            "SPOT-BATCH-UNSETTLED",
+            test_spot_instrument_id(),
+            &orders,
+        ))
+        .unwrap();
+    wait_for_count(&state.batch_submit_request_count, 1).await;
+
+    assert_no_order_event_matching(&mut rx, |event| {
+        matches!(
+            event,
+            OrderEventAny::Accepted(_) | OrderEventAny::Rejected(_)
+        )
     })
     .await;
 }
