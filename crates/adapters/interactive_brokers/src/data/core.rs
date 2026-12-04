@@ -1416,6 +1416,7 @@ impl DataClient for InteractiveBrokersDataClient {
                 .context("IB client not connected. Call connect() first")?;
             let bounded = cmd.start.is_some() || cmd.end.is_some();
             let instrument_provider = self.instrument_request_provider(bounded)?;
+            let refresh_from = force_update.then(|| Arc::clone(&self.instrument_provider));
             let data_sender = self.data_sender.clone();
             let clock = self.clock;
             let request_id = cmd.request_id;
@@ -1433,7 +1434,7 @@ impl DataClient for InteractiveBrokersDataClient {
                     &instrument_provider,
                     &client_clone,
                     instrument_id,
-                    force_update,
+                    refresh_from.as_deref(),
                     filters,
                     (!bounded).then_some(&data_sender),
                 )
@@ -2573,12 +2574,12 @@ async fn load_requested_instrument(
     instrument_provider: &InteractiveBrokersInstrumentProvider,
     client: &ibapi::Client,
     instrument_id: InstrumentId,
-    force_update: bool,
+    refresh_from: Option<&InteractiveBrokersInstrumentProvider>,
     filters: Option<HashMap<String, String>>,
     data_sender: Option<&EventSender<DataEvent>>,
 ) -> anyhow::Result<ContractSpecLoad> {
     let loaded = instrument_provider
-        .load_instrument_with_failures(client, instrument_id, force_update, filters)
+        .load_instrument_with_failures(client, instrument_id, refresh_from, filters)
         .await?;
 
     if is_spread_instrument_id(&instrument_id)
@@ -3692,7 +3693,8 @@ mod tests {
     #[case::bounded(true, true)]
     #[case::different_con_id(false, false)]
     #[tokio::test]
-    async fn test_batch_refresh_uses_qualified_eurex_option(
+    async fn test_refresh_uses_qualified_eurex_option(
+        #[values(false, true)] single: bool,
         #[case] bounded: bool,
         #[case] matching_row: bool,
     ) {
@@ -3733,19 +3735,36 @@ mod tests {
         let (ib, done, server) = instrument_replay_connection(exchanges).await;
         client.ib_client = Some(ib);
         let request_id = UUID4::new();
-        client
-            .request_instruments(RequestInstruments::new(
-                bounded.then_some(jiff::Timestamp::UNIX_EPOCH),
-                None,
-                Some(*IB_CLIENT_ID),
-                Some(id.venue),
-                request_id,
-                UnixNanos::default(),
-                Some(Params::new(
-                    [("force_instrument_update".into(), serde_json::json!(true))].into(),
-                )),
-            ))
-            .unwrap();
+        let start = bounded.then_some(jiff::Timestamp::UNIX_EPOCH);
+        let params = Some(Params::new(
+            [("force_instrument_update".into(), serde_json::json!(true))].into(),
+        ));
+
+        if single {
+            client
+                .request_instrument(RequestInstrument::new(
+                    id,
+                    start,
+                    None,
+                    Some(*IB_CLIENT_ID),
+                    request_id,
+                    UnixNanos::default(),
+                    params,
+                ))
+                .unwrap();
+        } else {
+            client
+                .request_instruments(RequestInstruments::new(
+                    start,
+                    None,
+                    Some(*IB_CLIENT_ID),
+                    Some(id.venue),
+                    request_id,
+                    UnixNanos::default(),
+                    params,
+                ))
+                .unwrap();
+        }
         let event = tokio::time::timeout(Duration::from_secs(8), receiver.recv())
             .await
             .unwrap()
@@ -3753,27 +3772,40 @@ mod tests {
         client.ib_client.as_ref().unwrap().disconnect().await;
         let _ = done.send(());
         server.await.unwrap();
-        let response = match event {
-            DataEvent::Response(response) if matching_row => response,
+        let row = match &event {
+            DataEvent::ResponseEnvelope(envelope) if single && matching_row => {
+                assert!(envelope.completed());
+                assert_eq!(*envelope.correlation_id(), request_id);
+                let Some(DataResponse::Instrument(row)) = envelope.response() else {
+                    panic!("expected instrument");
+                };
+                Some(&row.data)
+            }
+            DataEvent::Response(DataResponse::Instruments(batch)) if !single && matching_row => {
+                let [row] = batch.data.as_slice() else {
+                    panic!("expected the qualified option");
+                };
+                Some(row)
+            }
             DataEvent::RequestFailed(failed) if !matching_row => {
                 assert_eq!(failed.request_id, request_id);
-                failed.response.unwrap()
+                if single {
+                    assert!(failed.response.is_none());
+                } else {
+                    let Some(DataResponse::Instruments(batch)) = &failed.response else {
+                        panic!("expected instrument batch");
+                    };
+                    assert!(batch.data.is_empty());
+                }
+                None
             }
             other => panic!("unexpected refresh event: {other:?}"),
         };
-        let DataResponse::Instruments(batch) = response else {
-            panic!("expected instrument batch");
-        };
 
-        if matching_row {
-            let [option] = batch.data.as_slice() else {
-                panic!("expected the qualified option");
-            };
+        if let Some(option) = row {
             assert_eq!(option.id(), id);
             assert_eq!(option.quote_currency().code.as_str(), "EUR");
             assert_eq!(option.price_increment(), Price::from("0.5"));
-        } else {
-            assert!(batch.data.is_empty());
         }
         let live_tick = if matching_row && !bounded { "0.5" } else { "1" };
         assert_eq!(

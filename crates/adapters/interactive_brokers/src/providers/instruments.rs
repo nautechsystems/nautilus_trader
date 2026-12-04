@@ -1770,21 +1770,38 @@ impl InteractiveBrokersInstrumentProvider {
     }
 
     /// Returns the requested definitions and any failures observed during the same lookup.
+    /// A forced refresh takes qualified contract selectors from the live provider, even when
+    /// the received definitions belong in a temporary provider for a bounded request.
     pub(crate) async fn load_instrument_with_failures(
         &self,
         client: &ibapi::Client,
         instrument_id: InstrumentId,
-        force_update: bool,
+        refresh_from: Option<&Self>,
         filters: Option<HashMap<String, String>>,
     ) -> anyhow::Result<ContractSpecLoad> {
         let options = LoadOptions {
-            force_update,
+            force_update: refresh_from.is_some(),
             allow_partial: true,
         };
         let mut load = ContractSpecLoad::default();
         if is_spread_instrument_id(&instrument_id) {
             self.fetch_spread_into(client, instrument_id, options, filters.as_ref(), &mut load)
                 .await?;
+        } else if let Some(mut contract) = refresh_from
+            .and_then(|provider| provider.instrument_id_to_ib_contract(&instrument_id))
+            .filter(|contract| contract.contract_id != 0)
+        {
+            if let Some(exchange) = filters.as_ref().and_then(|filters| filters.get("exchange")) {
+                contract.exchange = Exchange::from(exchange.as_str());
+            }
+            self.fetch_contract_rows_into(
+                client,
+                &contract,
+                Some(instrument_id.venue),
+                options,
+                &mut load,
+            )
+            .await?;
         } else {
             self.fetch_instrument_details_into(
                 client,
@@ -2034,23 +2051,9 @@ impl InteractiveBrokersInstrumentProvider {
         let mut batch = ContractSpecLoad::default();
 
         for id in instrument_ids {
-            let result = if !is_spread_instrument_id(&id)
-                && let Some(contract) = live_provider
-                    .instrument_id_to_ib_contract(&id)
-                    .filter(|contract| contract.contract_id != 0)
-            {
-                let mut load = ContractSpecLoad::default();
-                let options = LoadOptions {
-                    force_update: true,
-                    allow_partial: true,
-                };
-                self.fetch_contract_rows_into(client, &contract, Some(id.venue), options, &mut load)
-                    .await
-                    .map(|()| load)
-            } else {
-                self.load_instrument_with_failures(client, id, true, None)
-                    .await
-            };
+            let result = self
+                .load_instrument_with_failures(client, id, Some(live_provider), None)
+                .await;
 
             match result {
                 Ok(load) => {
@@ -3261,7 +3264,7 @@ mod tests {
             let load = if by_id {
                 let filters = HashMap::from([("exchange".into(), "SMART".into())]);
                 provider
-                    .load_instrument_with_failures(&client, id, true, Some(filters))
+                    .load_instrument_with_failures(&client, id, Some(&provider), Some(filters))
                     .await
             } else {
                 provider
@@ -3674,9 +3677,11 @@ mod tests {
     }
 
     #[rstest]
-    #[case::zero_price_increment(0.0, "USD", "price_increment")]
-    #[case::unknown_currency(0.01, "UNKNOWN", "UNKNOWN")]
+    #[case::zero_price_increment("IBM", 0.0, "USD", "price_increment")]
+    #[case::unknown_currency("IBM", 0.01, "UNKNOWN", "UNKNOWN")]
+    #[case::missing_stock_symbol("", 0.01, "USD", "symbol")]
     fn test_contract_rows_keep_equities_around_an_invalid_definition(
+        #[case] symbol: &str,
         #[case] min_tick: f64,
         #[case] currency: &str,
         #[case] reason: &str,
@@ -3688,7 +3693,7 @@ mod tests {
         let mut load = ContractSpecLoad::default();
         let rows = [
             ("AAPL", 101, 0.01, "USD"),
-            ("IBM", 102, min_tick, currency),
+            (symbol, 102, min_tick, currency),
             ("MSFT", 103, 0.01, "USD"),
         ]
         .map(|(symbol, contract_id, min_tick, currency)| {
