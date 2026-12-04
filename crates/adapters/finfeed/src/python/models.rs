@@ -281,7 +281,7 @@ impl PyFinFeedTrade {
         self.inner.quantity
     }
 
-    /// Sole provider timestamp, used for both native event and initialization times.
+    /// Exchange timestamp, used for both native event and initialization times.
     #[getter(timestamp)]
     fn py_timestamp(&self) -> String {
         self.inner.timestamp.to_string()

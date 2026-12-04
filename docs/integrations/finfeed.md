@@ -32,7 +32,7 @@ Start with [Python configuration](#python-configuration) or the [examples](#exam
 | L2 deltas                  | Polling              | Full replacement of supplied levels.                        |
 | L2 depth                   | Polling              | Snapshots, locally limited depth.                           |
 | Current book               | REST                 | L2 market-by-price (MBP).                                   |
-| Historical quotes / trades | REST                 | Covering UTC hours; checked overlapping continuation.       |
+| Historical quotes / trades | REST                 | Covering UTC hours; whole-hour cursor pagination.           |
 | Historical bars            | REST                 | Per-market external `LAST` OHLCV.                           |
 | Flat-file OHLCV            | Raw Rust/Python REST | Explicit source; no native conversion.                      |
 | Exchange-wide OHLCV        | Raw Rust/Python REST | Up to 24 hours; no definition loading or native conversion. |
@@ -325,11 +325,11 @@ credentials without sending requests; the client keeps no instrument metadata ca
   sub-microsecond precision. A start must precede its end.
 - History: Supply `date` or `time_start` (optional `time_end`), never a date with time bounds.
   `get_ohlcv_latest` rejects bounds.
-- For raw trade, quote, and book history, request the covering UTC hours and filter locally. For example,
-  to read from `00:15` to `00:45` UTC, send `00:00` and `01:00` as the bounds. Requests within a
-  single UTC hour can return empty arrays even when the covering hour contains data.
-  `FinFeedHttpClient` rejects these bounds before sending a request or spending an attempt.
-  It also accepts a date or a start-only selector.
+- Raw trade, quote, and book history accepts sub-hour selectors. A start or end on a UTC hour
+  boundary selects by file. Partial-hour bounds use the provider's receive clock, with an inclusive
+  start and exclusive end. See the [Prediction Markets OpenAPI][history-openapi].
+- For raw books, set `time_start` to a UTC hour boundary to include a file's snapshot when available.
+  The native data loader selects the containing hour automatically.
 
 Constructors parse dates/times; awaiting the call checks remaining query rules before admission.
 Query objects and result properties have no setters.
@@ -345,9 +345,9 @@ Query objects and result properties have no setters.
 | `FinFeedPagination`         | `max_pages, max_records`                                   | Both positive; exceeded bounds raise an error.                                                             |
 
 All methods return awaitables. Collection methods use `bounds: FinFeedPagination` and return a complete
-bounded traversal or raise without partial results. Raw history methods return **one response**;
-[automatic historical pagination](#coverage-and-truncation) is available through `FinFeedDataLoader`
-and the native data client.
+bounded traversal or raise without partial results. Raw history methods return the rows from one
+response in storage order and omit the continuation header. `FinFeedDataLoader` and the native data
+client follow [history cursors](#coverage-and-truncation).
 
 | Method                                                       | Query type                  | Awaited result             |
 | ------------------------------------------------------------ | --------------------------- | -------------------------- |
@@ -446,50 +446,40 @@ Load a definition before history or current-book requests.
 #### Time windows and limits
 
 - **Bounds**: Start is required; an omitted end uses request time. Windows are inclusive `[start, end]`.
-- **Allowance**: Bootstrap, history, polling, and retries share `attempt_budget`. Trade/quote/book history
-  rejects windows whose touched UTC hours exceed the remaining allowance, reporting both counts.
-  This reserves nothing: continuation, retries, or concurrent polling can still exhaust it without partial delivery.
+- **Allowance**: Each page consumes an attempt. Bootstrap, history, polling, and retries share
+  `attempt_budget`. Exhaustion fails the request without delivering partial data and
+  [suspends polling](#exhaustion-and-deliberate-resume).
 - **Output limit**: Selects the earliest records after local filtering and stable ordering; retrieval cost is unchanged.
 - **Cancellation**: Disconnect cancels retrieval.
 
-| Data   | Retrieval                                | Selection / timestamps                                                                  |
-| ------ | ---------------------------------------- | --------------------------------------------------------------------------------------- |
-| Quotes | Covering UTC hours; 10000 rows per page. | Order/filter by `recv_time` (`ts_init`); `entry_time` supplies `ts_event`.              |
-| Trades | Covering UTC hours; 10000 rows per page. | Sole `timestamp` for ordering and both clocks; `NO_AGGRESSOR`.                          |
-| Bars   | Period lookup; 100000 rows per page.     | Complete periods inside the window, closed by request time; both clocks use period end. |
+| Data   | Retrieval                                    | Selection / timestamps                                                                  |
+| ------ | -------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Quotes | Covering UTC hours; threshold of 10000 rows. | Order/filter by `recv_time` (`ts_init`); `entry_time` supplies `ts_event`.              |
+| Trades | Covering UTC hours; threshold of 10000 rows. | Exchange `timestamp` for ordering and both clocks; `NO_AGGRESSOR`.                      |
+| Bars   | Period lookup; 100000 rows per page.         | Complete periods inside the window, closed by request time; both clocks use period end. |
 
 Native quote history fails with `crossed FinFeed quote` if a retrieved bid exceeds its ask.
 Raw REST access preserves the provider's values.
 
 #### Coverage and truncation
 
-**Pass the exact window to `FinFeedDataLoader` or the native data client.** For trades, quotes,
-and books, they fetch the covering UTC hours, paginate, and apply your window locally. This works
-for windows within a single hour. [Raw REST history](#python-rest-access) returns one response.
+Pass the exact inclusive window to `FinFeedDataLoader` or the native data client.
 
-Trades/quotes/books need at least one attempt per touched UTC hour, including the end hour. For 31 days:
-745 attempts midnight-to-midnight, or 744 ending before the final midnight. Default 10-second pacing alone
-exceeds two hours in either case; local attempts are not billing units.
-
-- **Full pages**: Keep the upper selector fixed. Rewind the lower selector to one second before the largest
-  returned clock rounded down to whole seconds, never moving it backward or reaching the upper selector.
-  Continuation clocks are trade `timestamp`, quote `recv_time`, and book `time_exchange`.
-- **Overlap**: Retained rows must form a contiguous suffix repeated as the next page's exact ordered prefix,
-  comparing every decoded field. Skip only that prefix; identical new events keep their multiplicity.
-  Full pages must add records and advance the lower selector.
-- **Short/empty pages**: Extend the upper selector by an hour, carrying and checking overlap. Empty hours do
-  not end traversal; a short page in the final touched hour does. Caller limits do not reduce this work.
+- The initial selector covers the files containing `start` through `end`. A continuation changes
+  only the lower bound, to the UTC hour in `X-Next-Time-Start`.
+- The provider finishes the current hourly file even when the page exceeds the row threshold.
+  An absent header ends traversal. An invalid cursor or failed page rejects the whole request.
+  The HTTP transport caps each response body at 100 MiB before and after decompression.
+- Quotes and trades preserve the order of equal-time records when sorting. Books replay rows in
+  storage order.
 
 :::warning
-**Pagination does not guarantee complete source coverage.** The rewind is empirical, not a provider cursor.
-FinFeed [selects trades by processing time](https://www.finfeedapi.com/products/prediction-markets-api/docs/rest-api/market-activity/activity/exchange_id/market_id/history/trades/get?ref=nautilus)
-but exposes one trade clock, can omit processing clocks on other records, and specifies no maximum delay.
-Processing outside selected hours can omit in-window events; overlap checks cannot detect excluded rows.
-Missing files, delayed data, and short/empty pages can leave gaps.
-
-Dense/nonprogressing intervals and noncontiguous overlap fail without partial delivery. A reversal smaller
-than the rewind can still straddle its selector and force rejection. Restarting from the last event clock can skip ties/delays.
+**File coverage can vary.** Missing or delayed files can leave gaps. File boundaries follow storage
+order, so a late exchange timestamp or a receive timestamp that crosses an hour boundary can
+reside outside the selected files. See the [Prediction Markets OpenAPI][history-openapi].
 :::
+
+[history-openapi]: https://api.prediction-markets.finfeedapi.com/swagger/v1/swagger.json
 
 #### Historical bars
 
@@ -517,14 +507,15 @@ For a historical point, use an offset-bearing RFC 3339 timestamp in
 
 **Seed and groups**:
 
-- Retrieval starts at the containing UTC hour, with the next hour as the initial upper selector and no
-  earlier lookback. A returned snapshot must seed state at or before `start` on the ordering clock below.
-  Leading updates are validated, then discarded until that seed.
+- Retrieval begins at the UTC hour containing `start`. A snapshot from the selected files must
+  seed state at or before `start` on the ordering clock below. The adapter validates leading updates before
+  discarding them and performs no earlier lookback.
 - Each exchange-timestamp change or same-time transition between snapshot and incremental records ends
   an `F_LAST` group. Snapshot groups contain `Clear` then zero or more `Add` records, all `F_SNAPSHOT`.
   Every applied group must leave a valid book; a later same-time group cannot repair it.
-- Actions `0`, `1`, and `3` mean relative ADD, absolute SET (zero deletes), and complete replacement.
-  Source symbols match case-insensitively. Replay reconstructs supplied records, not guaranteed venue state.
+- Replay supports relative ADD (`0`), absolute SET (`1`), relative SUB (`2`), and snapshot replacement
+  (`3`). SET with zero size deletes the level. SUB requires a positive amount at or below the resting
+  size and deletes the level when the remainder is zero. Source symbols match case-insensitively.
 
 **Ordering and bounds**:
 
@@ -536,10 +527,9 @@ For a historical point, use an offset-bearing RFC 3339 timestamp in
 - Groups at or before `start` build the seed; groups in `(start, end]` publish. Bounds use this derived clock,
   so an in-window exchange timestamp can be excluded and an earlier one emitted. The generated seed uses
   `start` for both clocks; point snapshots use the requested time as `ts_last`.
-- Retrieval uses [checked continuation](#coverage-and-truncation) and stops once any source clock exceeds
-  `end`: later ordering cannot return to the window. Skip action/integrity validation of the first post-end
-  group, even if the page cuts it. Snapshot-boundary checks still reject replacements spanning timestamps
-  across `end`.
+- After [cursor pagination](#coverage-and-truncation), replay stops before applying the first group
+  whose derived time exceeds `end`. Snapshot-boundary validation still rejects a replacement that
+  spans timestamps across `end`.
 
 **Depth, limits, and errors**:
 
@@ -587,7 +577,7 @@ responses to deduplicate records, so saturation alone cannot establish a gap or 
 
 ### Timestamps and deduplication
 
-Quotes use entry/receive times for `ts_event`/`ts_init`; trades use their sole timestamp for both.
+Quotes use entry/receive times for `ts_event`/`ts_init`; trades use the exchange timestamp for both.
 **Provider timestamps do not measure local arrival or polling latency.** Unseen older activity can publish.
 
 - **Retention**: FIFO caches hold 2048 identities for `poll_limit` in `[1, 1024]`, or 20000 for `[1025, 10000]`.
@@ -721,13 +711,13 @@ An [exhausted allowance](#exhaustion-and-deliberate-resume) requires a new conne
 
 ## Limitations
 
-| Area       | Limit                                                                                                              |
-| ---------- | ------------------------------------------------------------------------------------------------------------------ |
-| Polling    | Samples can miss events; no stream or automatic gap recovery.                                                      |
-| History    | Outcome/date/retention dependent; [checked continuation](#coverage-and-truncation) cannot prove complete coverage. |
-| Books      | Returned records and a seed only; no guaranteed full venue state.                                                  |
-| Bars       | No trade-only/final-price guarantee; late revisions behind the watermark are omitted.                              |
-| Resolution | Metadata controls polling; no authoritative settlement or payout.                                                  |
+| Area       | Limit                                                                                                           |
+| ---------- | --------------------------------------------------------------------------------------------------------------- |
+| Polling    | Samples can miss events; no stream or automatic gap recovery.                                                   |
+| History    | Outcome/date/retention dependent; [cursor pagination](#coverage-and-truncation) cannot prove complete coverage. |
+| Books      | Returned records and a seed only; no guaranteed full venue state.                                               |
+| Bars       | No trade-only/final-price guarantee; late revisions behind the watermark are omitted.                           |
+| Resolution | Metadata controls polling; no authoritative settlement or payout.                                               |
 
 ## Configuration
 
@@ -863,7 +853,7 @@ excluding retries. Refreshes, history, period lookups, and polling share the all
 
 | Operation                | Minimum cost                                                            |
 | ------------------------ | ----------------------------------------------------------------------- |
-| Quote/trade/book history | One attempt per touched UTC hour, plus continuation.                    |
+| Quote/trade/book history | One attempt per page, up to one per touched UTC hour before retries.    |
 | Historical bars          | Period lookup and OHLCV pages, possibly a final empty page.             |
 | Bar subscription         | Period lookup before first OHLCV poll per generation or resubscription. |
 
@@ -985,22 +975,20 @@ and usage before raising the allowance or reducing pacing.
 
 ## Troubleshooting
 
-| Symptom / log                                                               | Action                                                                                                                       |
-| --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `set api_key or FINFEED_API_KEY`, HTTP 401/403                              | Set `FINFEED_API_KEY` in the launched process; check Prediction Markets entitlement.                                         |
-| `FinFeed bootstrap timed out` / bootstrap failure                           | Check exact binary outcome IDs, metadata, availability, budget, pacing, and both connection deadlines.                       |
-| No fresh data                                                               | Check activity/timestamps, pacing, suspension, and refreshed status; inactive markets may yield no ticks.                    |
-| Local attempt budget exhausted                                              | [Size the allowance](#sizing-a-bounded-collection), then [restart deliberately](#exhaustion-and-deliberate-resume).          |
-| HTTP 429                                                                    | Stop; follow provider retry/reset guidance.                                                                                  |
-| Request error, no response                                                  | Inspect the log; set a caller timeout for asynchronous failures.                                                             |
-| Inexact data / invalid book                                                 | Preserve the error; check metadata. Do not round data or substitute native definitions.                                      |
-| Empty history / bars                                                        | Check UTC bounds, complete periods, caps, availability. Empty does not establish resolution.                                 |
-| `is inactive or resolved`                                                   | Choose a supported active outcome; terminal metadata blocks subscriptions.                                                   |
-| `overlap changed`, `not a contiguous suffix`, `exceeds its hourly selector` | Check [continuation limits](#coverage-and-truncation); inconsistent clocks/pages reject the whole result.                    |
-| `cannot advance`                                                            | Check [continuation](#coverage-and-truncation) and [bar rules](#historical-bars): dense/repeated/overlapping pages can fail. |
-| `history time bounds must cross a UTC hour boundary`                        | Use a date or covering hours for raw history; filter locally.                                                                |
-| `requires at least ... requests`                                            | Shorten the window or increase allowance; compare required/remaining attempts.                                               |
-| `FinFeed has no matching OHLCV period`                                      | Select a catalog duration; see [historical bars](#historical-bars).                                                          |
+| Symptom / log                                                         | Action                                                                                                              |
+| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `set api_key or FINFEED_API_KEY`, HTTP 401/403                        | Set `FINFEED_API_KEY` in the launched process; check Prediction Markets entitlement.                                |
+| `FinFeed bootstrap timed out` / bootstrap failure                     | Check exact binary outcome IDs, metadata, availability, budget, pacing, and both connection deadlines.              |
+| No fresh data                                                         | Check activity/timestamps, pacing, suspension, and refreshed status; inactive markets may yield no ticks.           |
+| Local attempt budget exhausted                                        | [Size the allowance](#sizing-a-bounded-collection), then [restart deliberately](#exhaustion-and-deliberate-resume). |
+| HTTP 429                                                              | Stop; follow provider retry/reset guidance.                                                                         |
+| Request error, no response                                            | Inspect the log; set a caller timeout for asynchronous failures.                                                    |
+| Inexact data / invalid book                                           | Preserve the error; check metadata. Do not round data or substitute native definitions.                             |
+| Empty history / bars                                                  | Check UTC bounds, complete periods, caps, availability. Empty does not establish resolution.                        |
+| `is inactive or resolved`                                             | Choose a supported active outcome; terminal metadata blocks subscriptions.                                          |
+| `invalid X-Next-Time-Start header` / `X-Next-Time-Start must advance` | The cursor must be a later UTC hour boundary before the wire end. See [pagination](#coverage-and-truncation).       |
+| OHLCV history `cannot advance`                                        | Check the [historical bar rules](#historical-bars) for repeated or overlapping periods.                             |
+| `FinFeed has no matching OHLCV period`                                | Select a catalog duration; see [historical bars](#historical-bars).                                                 |
 
 ## Contributing
 

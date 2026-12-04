@@ -192,7 +192,7 @@ fn apply(
     let mut prices = HashSet::new();
 
     for row in rows {
-        let mut delta = parse_delta(row, instrument, book)?;
+        let mut delta = parse_delta(row, instrument, seeded.then_some(&*book))?;
         delta.ts_init = ts_init;
 
         if !*seeded && row.update_type != UpdateType::Snapshot as i64 {
@@ -231,7 +231,7 @@ fn apply(
 fn parse_delta(
     row: &BookEvent,
     instrument: &BinaryOption,
-    book: &OrderBook,
+    book: Option<&OrderBook>,
 ) -> anyhow::Result<OrderBookDelta> {
     anyhow::ensure!(
         row.symbol_id
@@ -255,16 +255,35 @@ fn parse_delta(
         OrderSide::Buy
     };
 
-    if update_type == UpdateType::Add {
+    anyhow::ensure!(
+        update_type != UpdateType::Sub || row.size > Decimal::ZERO,
+        "FinFeed book SUB size must be positive"
+    );
+
+    if let Some(book) = book
+        && matches!(update_type, UpdateType::Add | UpdateType::Sub)
+    {
         let prior = book
             .bids(None)
             .chain(book.asks(None))
             .find(|level| level.side() == side && level.price.value == price)
             .and_then(|level| level.first())
             .map_or(Decimal::ZERO, |order| order.size.as_decimal());
-        let total = prior
-            .checked_add(row.size)
-            .context("FinFeed book size overflow")?;
+
+        let total = if update_type == UpdateType::Add {
+            prior
+                .checked_add(row.size)
+                .context("FinFeed book size overflow")?
+        } else {
+            anyhow::ensure!(
+                row.size <= prior,
+                "FinFeed book SUB size exceeds the resting size"
+            );
+            prior
+                .checked_sub(row.size)
+                .context("FinFeed book size underflow")?
+        };
+
         size = parse::qty(total, instrument)?;
     }
 
@@ -301,6 +320,7 @@ pub(crate) fn time_ordering(row: &BookEvent) -> Timestamp {
 enum UpdateType {
     Add = 0,
     Set = 1,
+    Sub = 2,
     Snapshot = 3,
 }
 
@@ -631,8 +651,55 @@ mod tests {
     }
 
     #[rstest]
+    #[case("4.09", Some("6"), None)]
+    #[case("10.09", Some("0"), None)]
+    #[case("10.10", None, Some("FinFeed book SUB size exceeds the resting size"))]
+    #[case("0", None, Some("FinFeed book SUB size must be positive"))]
+    fn sub_replays_exact_sizes_or_rejects_invalid_amounts(
+        #[case] amount: &str,
+        #[case] remaining: Option<&str>,
+        #[case] error: Option<&str>,
+    ) {
+        let mut source: Vec<BookEvent> =
+            serde_json::from_str(include_str!("../test_data/book-history-hour-cursor.json"))
+                .unwrap();
+        source.last_mut().unwrap().size = amount.parse().unwrap();
+        let start = "2026-10-08T01:01:58.5508962Z".parse::<UnixNanos>().unwrap();
+        let end = "2026-10-08T01:49:38.6796145Z".parse::<UnixNanos>().unwrap();
+        let instrument = instrument();
+
+        let result = replay(&source[3..], &instrument, start, end);
+        if let Some(remaining) = remaining {
+            let batches = result.unwrap();
+            let final_delta = batches.last().unwrap().deltas.last().unwrap();
+            let after = snapshot(&batches, &instrument, None).unwrap();
+            let remaining: Decimal = remaining.parse().unwrap();
+            assert_eq!(final_delta.order.side, Some(OrderSide::Buy));
+            assert_eq!(final_delta.order.price.as_decimal(), Decimal::new(6, 2));
+            assert_eq!(final_delta.order.size.as_decimal(), remaining);
+
+            if remaining.is_zero() {
+                assert_eq!(final_delta.action, BookAction::Delete);
+                assert!(after.bids_as_map(None).is_empty());
+            } else {
+                assert_eq!(final_delta.action, BookAction::Update);
+                assert_eq!(
+                    after.bids_as_map(None).into_iter().collect::<Vec<_>>(),
+                    [(Decimal::new(6, 2), remaining)]
+                );
+            }
+
+            assert_eq!(
+                after.asks_as_map(None).into_iter().collect::<Vec<_>>(),
+                [(Decimal::new(72, 2), Decimal::from(6))]
+            );
+        } else {
+            assert_eq!(result.unwrap_err().to_string(), error.unwrap());
+        }
+    }
+
+    #[rstest]
     #[case(-1)]
-    #[case(2)]
     #[case(4)]
     #[case(5)]
     #[case(99)]
@@ -776,7 +843,7 @@ mod tests {
             "identity" => "FinFeed book event identity mismatch",
             "order-id" => "FinFeed historical replay requires L2 events without order IDs",
             "unknown-action" => "unsupported FinFeed book action 99",
-            "sub" => "unsupported FinFeed book action 2",
+            "sub" => "FinFeed book SUB size exceeds the resting size",
             "delete" => "unsupported FinFeed book action 4",
             "match" => "unsupported FinFeed book action 5",
             "round-price" => "FinFeed price requires rounding",
@@ -897,8 +964,11 @@ mod tests {
     }
 
     #[rstest]
-    fn leading_updates_are_validated_before_a_seed_at_start() {
+    #[case(UpdateType::Set)]
+    #[case(UpdateType::Sub)]
+    fn leading_updates_are_validated_before_a_seed_at_start(#[case] update_type: UpdateType) {
         let mut source = events()[4..].to_vec();
+        source[0].update_type = update_type as i64;
         let instrument = instrument();
         let start = parse::timestamp(source[4].time_exchange).unwrap();
         let end = parse::timestamp(source[7].time_exchange).unwrap();

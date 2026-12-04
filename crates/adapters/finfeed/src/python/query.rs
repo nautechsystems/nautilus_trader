@@ -90,10 +90,7 @@ impl ActivityQuery {
 impl HistoryQuery {
     /// One historical response, selected by a date or a start and optional end time.
     ///
-    /// Date and time bounds are mutually exclusive. No filtering, bound inclusion, or completeness
-    /// guarantee is inferred from the provider's response.
-    /// Trade, quote, and book history reject bounded selectors within one UTC hour. Use covering
-    /// UTC-hour bounds and filter the raw records locally. Date and start-only selectors are accepted.
+    /// Date and time bounds are mutually exclusive. Endpoints define their own bound semantics.
     #[new]
     #[pyo3(signature = (limit, date=None, time_start=None, time_end=None))]
     fn py_new(
@@ -115,7 +112,7 @@ impl HistoryQuery {
         })
     }
 
-    /// Maximum response records, in `[1, 10000]`.
+    /// Request limit in `[1, 10000]`. The endpoint defines how it applies the limit.
     #[getter(limit)]
     fn py_limit(&self) -> u32 {
         self.limit
@@ -170,7 +167,7 @@ impl FlatFileOhlcvQuery {
         self.period.to_string()
     }
 
-    /// Maximum response records, in `[1, 10000]`.
+    /// Request limit in `[1, 10000]`. The endpoint defines how it applies the limit.
     #[getter(limit)]
     fn py_limit(&self) -> u32 {
         self.history.limit

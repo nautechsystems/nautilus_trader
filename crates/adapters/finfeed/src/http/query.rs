@@ -127,10 +127,7 @@ impl ActivityQuery {
 
 /// One historical response, selected by a date or a start and optional end time.
 ///
-/// Date and time bounds are mutually exclusive. No filtering, bound inclusion, or completeness
-/// guarantee is inferred from the provider's response.
-/// Trade, quote, and book history reject bounded selectors within one UTC hour. Use covering
-/// UTC-hour bounds and filter the raw records locally. Date and start-only selectors are accepted.
+/// Date and time bounds are mutually exclusive. Endpoints define their own bound semantics.
 #[derive(Clone, Debug, Serialize)]
 #[cfg_attr(
     feature = "python",
@@ -161,7 +158,7 @@ pub struct HistoryQuery {
         serialize_with = "serialize_time"
     )]
     pub time_end: Option<Timestamp>,
-    /// Maximum response records, in `[1, 10000]`.
+    /// Request limit in `[1, 10000]`. The endpoint defines how it applies the limit.
     pub limit: u32,
 }
 
@@ -180,25 +177,6 @@ impl HistoryQuery {
         }
 
         validate_times(self.time_start, self.time_end)
-    }
-
-    pub(super) fn validate_hourly(&self) -> Result<(), Error> {
-        self.validate()?;
-
-        if self
-            .time_start
-            .zip(self.time_end)
-            .is_some_and(|(start, end)| {
-                start.as_second().div_euclid(HOUR_SECONDS)
-                    == end.as_second().div_euclid(HOUR_SECONDS)
-            })
-        {
-            return Err(Error::Validation(
-                "history time bounds must cross a UTC hour boundary; FinFeed can return empty data for ranges within one hour; use date or covering UTC-hour bounds and filter locally".into(),
-            ));
-        }
-
-        Ok(())
     }
 }
 
