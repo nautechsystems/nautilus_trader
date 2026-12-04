@@ -73,36 +73,36 @@ fn quantity_from_str(value: &str) -> Quantity {
 }
 
 #[rstest]
-#[case('Y' as c_char, Some(true))]
-#[case('N' as c_char, Some(false))]
-#[case('X' as c_char, None)]
+#[case(b'Y' as c_char, Some(true))]
+#[case(b'N' as c_char, Some(false))]
+#[case(b'X' as c_char, None)]
 fn test_parse_optional_bool(#[case] input: c_char, #[case] expected: Option<bool>) {
     assert_eq!(parse_optional_bool(input), expected);
 }
 
 #[rstest]
-#[case('A' as c_char, Some(OrderSide::Sell))]
-#[case('B' as c_char, Some(OrderSide::Buy))]
-#[case('X' as c_char, None)]
+#[case(b'A' as c_char, Some(OrderSide::Sell))]
+#[case(b'B' as c_char, Some(OrderSide::Buy))]
+#[case(b'X' as c_char, None)]
 fn test_parse_order_side(#[case] input: c_char, #[case] expected: Option<OrderSide>) {
     assert_eq!(parse_order_side(input), expected);
 }
 
 #[rstest]
-#[case('A' as c_char, AggressorSide::Sell)]
-#[case('B' as c_char, AggressorSide::Buy)]
-#[case('X' as c_char, AggressorSide::NoAggressor)]
+#[case(b'A' as c_char, AggressorSide::Sell)]
+#[case(b'B' as c_char, AggressorSide::Buy)]
+#[case(b'X' as c_char, AggressorSide::NoAggressor)]
 fn test_parse_aggressor_side(#[case] input: c_char, #[case] expected: AggressorSide) {
     assert_eq!(parse_aggressor_side(input), expected);
 }
 
 #[rstest]
-#[case('T' as c_char, true)]
-#[case('A' as c_char, false)]
-#[case('C' as c_char, false)]
-#[case('F' as c_char, false)]
-#[case('M' as c_char, false)]
-#[case('R' as c_char, false)]
+#[case(b'T' as c_char, true)]
+#[case(b'A' as c_char, false)]
+#[case(b'C' as c_char, false)]
+#[case(b'F' as c_char, false)]
+#[case(b'M' as c_char, false)]
+#[case(b'R' as c_char, false)]
 fn test_is_trade_msg(#[case] action: c_char, #[case] expected: bool) {
     assert_eq!(is_trade_msg(action), expected);
 }
@@ -110,15 +110,15 @@ fn test_is_trade_msg(#[case] action: c_char, #[case] expected: bool) {
 #[rstest]
 fn test_derive_cmbp_trade_id_is_deterministic() {
     let instrument_id = InstrumentId::from("ES.c.0.GLBX");
-    let first = derive_cmbp_trade_id(instrument_id, 1, 2, 100, 5, 'B' as c_char);
-    let second = derive_cmbp_trade_id(instrument_id, 1, 2, 100, 5, 'B' as c_char);
+    let first = derive_cmbp_trade_id(instrument_id, 1, 2, 100, 5, b'B' as c_char);
+    let second = derive_cmbp_trade_id(instrument_id, 1, 2, 100, 5, b'B' as c_char);
     assert_eq!(first, second);
 }
 
 #[rstest]
 fn test_derive_cmbp_trade_id_format_is_16_hex_chars() {
     let instrument_id = InstrumentId::from("ES.c.0.GLBX");
-    let trade_id = derive_cmbp_trade_id(instrument_id, 0, 0, 0, 0, 'B' as c_char);
+    let trade_id = derive_cmbp_trade_id(instrument_id, 0, 0, 0, 0, b'B' as c_char);
     let value = trade_id.as_str();
     assert_eq!(value.len(), 16);
     assert!(
@@ -131,29 +131,29 @@ fn test_derive_cmbp_trade_id_format_is_16_hex_chars() {
 #[rstest]
 fn test_derive_cmbp_trade_id_value_is_stable() {
     let instrument_id = InstrumentId::from("ES.c.0.GLBX");
-    let trade_id = derive_cmbp_trade_id(instrument_id, 1, 2, 100, 5, 'B' as c_char);
+    let trade_id = derive_cmbp_trade_id(instrument_id, 1, 2, 100, 5, b'B' as c_char);
 
     assert_eq!(trade_id.as_str(), "de34b4ff8c6f2fcb");
 }
 
 #[rstest]
 #[case::ts_event_changed(
-    derive_cmbp_trade_id(InstrumentId::from("ES.c.0.GLBX"), 2, 2, 100, 5, 'B' as c_char),
+    derive_cmbp_trade_id(InstrumentId::from("ES.c.0.GLBX"), 2, 2, 100, 5, b'B' as c_char),
 )]
 #[case::ts_recv_changed(
-    derive_cmbp_trade_id(InstrumentId::from("ES.c.0.GLBX"), 1, 3, 100, 5, 'B' as c_char),
+    derive_cmbp_trade_id(InstrumentId::from("ES.c.0.GLBX"), 1, 3, 100, 5, b'B' as c_char),
 )]
 #[case::price_changed(
-    derive_cmbp_trade_id(InstrumentId::from("ES.c.0.GLBX"), 1, 2, 101, 5, 'B' as c_char),
+    derive_cmbp_trade_id(InstrumentId::from("ES.c.0.GLBX"), 1, 2, 101, 5, b'B' as c_char),
 )]
 #[case::size_changed(
-    derive_cmbp_trade_id(InstrumentId::from("ES.c.0.GLBX"), 1, 2, 100, 6, 'B' as c_char),
+    derive_cmbp_trade_id(InstrumentId::from("ES.c.0.GLBX"), 1, 2, 100, 6, b'B' as c_char),
 )]
 #[case::side_changed(
-    derive_cmbp_trade_id(InstrumentId::from("ES.c.0.GLBX"), 1, 2, 100, 5, 'A' as c_char),
+    derive_cmbp_trade_id(InstrumentId::from("ES.c.0.GLBX"), 1, 2, 100, 5, b'A' as c_char),
 )]
 #[case::instrument_changed(
-    derive_cmbp_trade_id(InstrumentId::from("NQ.c.0.GLBX"), 1, 2, 100, 5, 'B' as c_char),
+    derive_cmbp_trade_id(InstrumentId::from("NQ.c.0.GLBX"), 1, 2, 100, 5, b'B' as c_char),
 )]
 fn test_derive_cmbp_trade_id_each_field_affects_output(#[case] altered: TradeId) {
     let baseline = derive_cmbp_trade_id(
@@ -162,7 +162,7 @@ fn test_derive_cmbp_trade_id_each_field_affects_output(#[case] altered: TradeId)
         2,
         100,
         5,
-        'B' as c_char,
+        b'B' as c_char,
     );
     assert_ne!(baseline, altered);
 }
@@ -172,8 +172,8 @@ fn test_derive_cmbp_trade_id_field_delimiter_prevents_collision() {
     let instrument_id = InstrumentId::from("ES.c.0.GLBX");
     // If fields were concatenated without delimiters, these two triples
     // would produce the same input stream.
-    let a = derive_cmbp_trade_id(instrument_id, 0x100, 0, 0, 0, 'B' as c_char);
-    let b = derive_cmbp_trade_id(instrument_id, 0, 0x100, 0, 0, 'B' as c_char);
+    let a = derive_cmbp_trade_id(instrument_id, 0x100, 0, 0, 0, b'B' as c_char);
+    let b = derive_cmbp_trade_id(instrument_id, 0, 0x100, 0, 0, b'B' as c_char);
     assert_ne!(a, b);
 }
 
@@ -225,12 +225,12 @@ mod cmbp_trade_id_property_tests {
 }
 
 #[rstest]
-#[case('A' as c_char, Ok(BookAction::Add))]
-#[case('C' as c_char, Ok(BookAction::Delete))]
-#[case('F' as c_char, Err("Invalid `BookAction`, was 'F'"))]
-#[case('M' as c_char, Ok(BookAction::Update))]
-#[case('R' as c_char, Ok(BookAction::Clear))]
-#[case('X' as c_char, Err("Invalid `BookAction`, was 'X'"))]
+#[case(b'A' as c_char, Ok(BookAction::Add))]
+#[case(b'C' as c_char, Ok(BookAction::Delete))]
+#[case(b'F' as c_char, Err("Invalid `BookAction`, was 'F'"))]
+#[case(b'M' as c_char, Ok(BookAction::Update))]
+#[case(b'R' as c_char, Ok(BookAction::Clear))]
+#[case(b'X' as c_char, Err("Invalid `BookAction`, was 'X'"))]
 fn test_parse_book_action(#[case] input: c_char, #[case] expected: Result<BookAction, &str>) {
     match parse_book_action(input) {
         Ok(action) => assert_eq!(Ok(action), expected),
@@ -239,9 +239,9 @@ fn test_parse_book_action(#[case] input: c_char, #[case] expected: Result<BookAc
 }
 
 #[rstest]
-#[case('C' as c_char, Ok(OptionKind::Call))]
-#[case('P' as c_char, Ok(OptionKind::Put))]
-#[case('X' as c_char, Err("Invalid `OptionKind`, was 'X'"))]
+#[case(b'C' as c_char, Ok(OptionKind::Call))]
+#[case(b'P' as c_char, Ok(OptionKind::Put))]
+#[case(b'X' as c_char, Err("Invalid `OptionKind`, was 'X'"))]
 fn test_parse_option_kind(#[case] input: c_char, #[case] expected: Result<OptionKind, &str>) {
     match parse_option_kind(input) {
         Ok(kind) => assert_eq!(Ok(kind), expected),
@@ -675,8 +675,8 @@ fn test_decode_mbo_msg_clear_action() {
         size: 0,
         flags: dbn::FlagSet::empty(),
         channel_id: 0,
-        action: 'R' as c_char,
-        side: 'N' as c_char, // NoOrderSide for Clear
+        action: b'R' as c_char,
+        side: b'N' as c_char, // NoOrderSide for Clear
         ts_recv,
         ts_in_delta: 0,
         sequence: 1_000_000,
@@ -712,8 +712,8 @@ fn test_decode_mbo_msg_price_undef_with_precision() {
         size: 0,
         flags: dbn::FlagSet::empty(),
         channel_id: 0,
-        action: 'R' as c_char, // Clear
-        side: 'N' as c_char,   // NoOrderSide
+        action: b'R' as c_char, // Clear
+        side: b'N' as c_char,   // NoOrderSide
         ts_recv,
         ts_in_delta: 0,
         sequence: 0,
@@ -738,7 +738,7 @@ fn mbo_msg_with_action(action: c_char, flags: dbn::FlagSet) -> dbn::MboMsg {
         flags,
         channel_id: 1,
         action,
-        side: 'A' as c_char,
+        side: b'A' as c_char,
         ts_recv,
         ts_in_delta: 0,
         sequence: 1_000_000,
@@ -763,14 +763,14 @@ fn push_mbo_record(
 fn test_mbo_delta_buffer_preserves_interleaved_record_order() {
     let instrument_a = InstrumentId::from("A.GLBX");
     let instrument_b = InstrumentId::from("B.GLBX");
-    let mut a1 = mbo_msg_with_action('A' as c_char, dbn::FlagSet::empty());
+    let mut a1 = mbo_msg_with_action(b'A' as c_char, dbn::FlagSet::empty());
     a1.order_id = 1;
-    let mut b1 = mbo_msg_with_action('A' as c_char, dbn::FlagSet::empty());
+    let mut b1 = mbo_msg_with_action(b'A' as c_char, dbn::FlagSet::empty());
     b1.order_id = 2;
-    let mut a2 = mbo_msg_with_action('C' as c_char, dbn::FlagSet::empty());
+    let mut a2 = mbo_msg_with_action(b'C' as c_char, dbn::FlagSet::empty());
     a2.order_id = 3;
-    let boundary_a = mbo_msg_with_action('N' as c_char, dbn::FlagSet::empty().set_last());
-    let boundary_b = mbo_msg_with_action('N' as c_char, dbn::FlagSet::empty().set_last());
+    let boundary_a = mbo_msg_with_action(b'N' as c_char, dbn::FlagSet::empty().set_last());
+    let boundary_b = mbo_msg_with_action(b'N' as c_char, dbn::FlagSet::empty().set_last());
     let mut buffer = MboDeltaBuffer::default();
     let mut output = Vec::new();
 
@@ -799,9 +799,9 @@ fn test_mbo_delta_buffer_preserves_interleaved_record_order() {
 #[rstest]
 fn test_mbo_delta_buffer_preserves_snapshot_flag_at_standalone_boundary() {
     let instrument_id = InstrumentId::from("A.GLBX");
-    let mut snapshot = mbo_msg_with_action('A' as c_char, dbn::FlagSet::empty().set_snapshot());
+    let mut snapshot = mbo_msg_with_action(b'A' as c_char, dbn::FlagSet::empty().set_snapshot());
     snapshot.hd.ts_event = 10;
-    let mut boundary = mbo_msg_with_action('N' as c_char, dbn::FlagSet::empty().set_last());
+    let mut boundary = mbo_msg_with_action(b'N' as c_char, dbn::FlagSet::empty().set_last());
     boundary.hd.ts_event = 10;
     let mut buffer = MboDeltaBuffer::default();
     let mut output = Vec::new();
@@ -817,9 +817,9 @@ fn test_mbo_delta_buffer_preserves_snapshot_flag_at_standalone_boundary() {
 #[rstest]
 fn test_mbo_delta_buffer_applies_boundary_with_distinct_record_timestamp() {
     let instrument_id = InstrumentId::from("A.GLBX");
-    let mut delta_msg = mbo_msg_with_action('A' as c_char, dbn::FlagSet::empty());
+    let mut delta_msg = mbo_msg_with_action(b'A' as c_char, dbn::FlagSet::empty());
     delta_msg.ts_recv = 10;
-    let mut boundary = mbo_msg_with_action('N' as c_char, dbn::FlagSet::empty().set_last());
+    let mut boundary = mbo_msg_with_action(b'N' as c_char, dbn::FlagSet::empty().set_last());
     boundary.ts_recv = 11;
     let mut buffer = MboDeltaBuffer::default();
     let mut output = Vec::new();
@@ -834,7 +834,7 @@ fn test_mbo_delta_buffer_applies_boundary_with_distinct_record_timestamp() {
 #[rstest]
 fn test_mbo_delta_buffer_ignores_empty_event_boundary() {
     let instrument_id = InstrumentId::from("A.GLBX");
-    let boundary = mbo_msg_with_action('N' as c_char, dbn::FlagSet::empty().set_last());
+    let boundary = mbo_msg_with_action(b'N' as c_char, dbn::FlagSet::empty().set_last());
     let mut buffer = MboDeltaBuffer::default();
     let mut output = Vec::new();
 
@@ -847,7 +847,7 @@ fn test_mbo_delta_buffer_ignores_empty_event_boundary() {
 #[rstest]
 fn test_mbo_delta_buffer_releases_incomplete_event_at_end() {
     let instrument_id = InstrumentId::from("A.GLBX");
-    let mut msg = mbo_msg_with_action('A' as c_char, dbn::FlagSet::empty());
+    let mut msg = mbo_msg_with_action(b'A' as c_char, dbn::FlagSet::empty());
     msg.hd.ts_event = 10;
     let (delta, trade) = decode_mbo_msg(&msg, instrument_id, 2, Some(0.into()), false).unwrap();
     let mut buffer = MboDeltaBuffer::default();
@@ -871,7 +871,7 @@ fn test_decode_mbo_msg_snapshot_does_not_advance_sequence(
     #[case] flags: dbn::FlagSet,
     #[case] expected_sequence: u64,
 ) {
-    let msg = mbo_msg_with_action('A' as c_char, flags);
+    let msg = mbo_msg_with_action(b'A' as c_char, flags);
     let instrument_id = InstrumentId::from("ESM4.GLBX");
     let (delta, trade) = decode_mbo_msg(&msg, instrument_id, 2, Some(0.into()), false).unwrap();
     let delta = delta.unwrap();
@@ -882,10 +882,10 @@ fn test_decode_mbo_msg_snapshot_does_not_advance_sequence(
 }
 
 #[rstest]
-#[case('F' as c_char, true)] // Fill: attribution only - book impact arrives as explicit C/M
-#[case('F' as c_char, false)]
-#[case('N' as c_char, true)] // None: status record, no book impact
-#[case('N' as c_char, false)]
+#[case(b'F' as c_char, true)] // Fill: attribution only - book impact arrives as explicit C/M
+#[case(b'F' as c_char, false)]
+#[case(b'N' as c_char, true)] // None: status record, no book impact
+#[case(b'N' as c_char, false)]
 fn test_decode_mbo_msg_fill_and_none_produce_nothing(
     #[case] action: c_char,
     #[case] include_trades: bool,
@@ -906,8 +906,8 @@ fn test_decode_mbo_msg_fill_and_none_produce_nothing(
 }
 
 #[rstest]
-#[case('F' as c_char)]
-#[case('N' as c_char)]
+#[case(b'F' as c_char)]
+#[case(b'N' as c_char)]
 fn test_decode_mbo_msg_fill_and_none_with_last_flag_still_produce_nothing(#[case] action: c_char) {
     // A pure-fill match event (e.g. [T, F]) carries F_LAST on its final
     // record; flags do not promote 'F'/'N' into book actions.
@@ -927,10 +927,10 @@ fn test_decode_mbo_msg_trade_event_sequence_book_records_only() {
     // attribution and produces nothing.
     let instrument_id = InstrumentId::from("ESM4.GLBX");
     let seq = [
-        ('A' as c_char, 'A' as c_char),
-        ('T' as c_char, 'B' as c_char), // aggressor buy
-        ('F' as c_char, 'A' as c_char), // fill attribution on the resting ask
-        ('C' as c_char, 'A' as c_char), // explicit removal of the eaten order
+        (b'A' as c_char, b'A' as c_char),
+        (b'T' as c_char, b'B' as c_char), // aggressor buy
+        (b'F' as c_char, b'A' as c_char), // fill attribution on the resting ask
+        (b'C' as c_char, b'A' as c_char), // explicit removal of the eaten order
     ];
     let mut deltas = Vec::new();
     let mut trades = Vec::new();
@@ -960,8 +960,8 @@ fn test_decode_mbo_msg_no_order_side_update() {
         size: 1,
         flags: dbn::FlagSet::empty(),
         channel_id: 1,
-        action: 'M' as c_char, // Modify/Update action
-        side: 'N' as c_char,   // NoOrderSide
+        action: b'M' as c_char, // Modify/Update action
+        side: b'N' as c_char,   // NoOrderSide
         ts_recv,
         ts_in_delta: 0,
         sequence: 1_000_000,
@@ -1008,8 +1008,8 @@ fn test_decode_mbp1_msg_undefined_ask_skips_quote() {
         hd: dbn::RecordHeader::new::<dbn::Mbp1Msg>(1, 1, ts_recv as u32, 0),
         price: 3_720_250_000_000, // Valid trade price
         size: 5,
-        action: 'A' as c_char,
-        side: 'B' as c_char,
+        action: b'A' as c_char,
+        side: b'B' as c_char,
         flags: dbn::FlagSet::empty(),
         depth: 0,
         ts_recv,
@@ -1039,8 +1039,8 @@ fn test_decode_mbp1_msg_undefined_bid_skips_quote() {
         hd: dbn::RecordHeader::new::<dbn::Mbp1Msg>(1, 1, ts_recv as u32, 0),
         price: 3_720_500_000_000, // Valid trade price
         size: 5,
-        action: 'A' as c_char,
-        side: 'A' as c_char,
+        action: b'A' as c_char,
+        side: b'A' as c_char,
         flags: dbn::FlagSet::empty(),
         depth: 0,
         ts_recv,
@@ -1070,8 +1070,8 @@ fn test_decode_mbp1_msg_trade_still_returned_with_undefined_prices() {
         hd: dbn::RecordHeader::new::<dbn::Mbp1Msg>(1, 1, ts_recv as u32, 0),
         price: 3_720_250_000_000, // Valid trade price
         size: 5,
-        action: 'T' as c_char, // Trade action
-        side: 'A' as c_char,
+        action: b'T' as c_char, // Trade action
+        side: b'A' as c_char,
         flags: dbn::FlagSet::empty(),
         depth: 0,
         ts_recv,
@@ -1715,7 +1715,7 @@ fn option_definition_msg(
             1_000_000_000,
         ),
         ts_recv: 1_000_000_000,
-        instrument_class: 'C' as c_char,
+        instrument_class: b'C' as c_char,
         raw_symbol: cstr::<{ dbn::SYMBOL_CSTR_LEN }>("RAW_OPTION"),
         exchange: cstr::<5>(exchange),
         cfi: cstr::<7>("OCXXXX"),
@@ -1744,7 +1744,7 @@ fn test_decode_option_contract_corrects_opra_midnight_expiration() {
             1_000_000_000,
         ),
         ts_recv: 1_000_000_000,
-        instrument_class: 'C' as c_char,
+        instrument_class: b'C' as c_char,
         raw_symbol: cstr::<{ dbn::SYMBOL_CSTR_LEN }>("SPX"),
         exchange: cstr::<5>("XCBO"),
         currency: cstr::<4>("USD"),
@@ -1819,9 +1819,9 @@ fn test_decode_imbalance_msg() {
 }
 
 #[rstest]
-#[case::index('I' as c_char)]
-#[case::bond('B' as c_char)]
-#[case::unknown('Z' as c_char)]
+#[case::index(b'I' as c_char)]
+#[case::bond(b'B' as c_char)]
+#[case::unknown(b'Z' as c_char)]
 fn test_decode_instrument_def_msg_unsupported_class_returns_none(#[case] instrument_class: c_char) {
     // Regression: dbn 0.58 publishers (e.g. CGIF.TITANIUM = 110) emit class 'I'
     let msg = dbn::InstrumentDefMsg {
@@ -1852,7 +1852,7 @@ fn test_decode_instrument_def_msg_fx_spot_returns_currency_pair() {
             1_000_000_000,
         ),
         ts_recv: 1_000_000_000,
-        instrument_class: 'X' as c_char,
+        instrument_class: b'X' as c_char,
         raw_symbol: cstr::<{ dbn::SYMBOL_CSTR_LEN }>("EUR/USD"),
         asset: cstr::<{ dbn::ASSET_CSTR_LEN }>("EURUSD"),
         currency: cstr::<4>("USD"),
@@ -1887,7 +1887,7 @@ fn test_decode_instrument_def_msg_unparsable_fx_spot_returns_none() {
             1_000_000_000,
         ),
         ts_recv: 1_000_000_000,
-        instrument_class: 'X' as c_char,
+        instrument_class: b'X' as c_char,
         raw_symbol: cstr::<{ dbn::SYMBOL_CSTR_LEN }>("INVALID"),
         asset: cstr::<{ dbn::ASSET_CSTR_LEN }>("INVALID"),
         currency: cstr::<4>("ZZZ"),
@@ -2195,8 +2195,8 @@ fn test_decode_tcbbo_msg() {
     tcbbo_msg.hd.ts_event = 1_000_000_000;
     tcbbo_msg.price = 3_702_500_000_000;
     tcbbo_msg.size = 10;
-    tcbbo_msg.action = 'T' as c_char;
-    tcbbo_msg.side = 'A' as c_char;
+    tcbbo_msg.action = b'T' as c_char;
+    tcbbo_msg.side = b'A' as c_char;
     tcbbo_msg.ts_recv = 1_000_000_000;
     tcbbo_msg.levels[0].bid_px = 3_702_000_000_000;
     tcbbo_msg.levels[0].ask_px = 3_703_000_000_000;
@@ -2230,8 +2230,8 @@ fn test_decode_record_routes_tcbbo_rtype_to_trade_decode() {
     msg.hd.ts_event = 1_000_000_000;
     msg.price = 3_702_500_000_000;
     msg.size = 10;
-    msg.action = 'T' as c_char;
-    msg.side = 'A' as c_char;
+    msg.action = b'T' as c_char;
+    msg.side = b'A' as c_char;
     msg.ts_recv = 1_000_000_000;
     msg.levels[0].bid_px = 3_702_000_000_000;
     msg.levels[0].ask_px = 3_703_000_000_000;

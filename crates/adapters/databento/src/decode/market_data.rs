@@ -104,7 +104,7 @@ pub(super) fn derive_cmbp_trade_id(
     fnv1a_mix(&mut hash, &ts_recv.to_le_bytes());
     fnv1a_mix(&mut hash, &price.to_le_bytes());
     fnv1a_mix(&mut hash, &size.to_le_bytes());
-    fnv1a_mix(&mut hash, &[side as u8]);
+    fnv1a_mix(&mut hash, &side.to_ne_bytes());
     trade_id_from_hash(hash)
 }
 
@@ -124,7 +124,7 @@ fn trade_id_from_hash(hash: u64) -> TradeId {
 #[inline(always)]
 #[must_use]
 pub(super) fn is_trade_msg(action: c_char) -> bool {
-    action as u8 as char == 'T'
+    action.to_ne_bytes()[0] == b'T'
 }
 
 /// Returns `true` if both bid and ask prices are defined (not `i64::MAX`).
@@ -643,7 +643,7 @@ pub fn decode_tcbbo_msg(
     let trade = maybe_trade.ok_or_else(|| {
         anyhow::anyhow!(
             "Invalid `TcbboMsg`: expected trade action, was {}",
-            msg.action as u8 as char
+            char::from(msg.action.to_ne_bytes()[0])
         )
     })?;
 
