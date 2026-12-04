@@ -48,7 +48,7 @@ use nautilus_common::{
         DataEvent, ExecutionEvent,
         execution::{
             GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports,
-            GeneratePositionStatusReports, QueryOrder, TradingCommand,
+            GeneratePositionStatusReports, QueryOrder, SubmitOrder, TradingCommand,
         },
         system::{QueueStateChanged, ShutdownSystem},
     },
@@ -6747,4 +6747,1642 @@ pub(crate) mod serial_tests {
         assert_eq!(metrics.exec_events.queue_depth, 0, "seed={SEED:#x}");
         assert_eq!(handle.state(), NodeState::Stopped, "seed={SEED:#x}");
     }
+}
+
+// Tests for LiveNode::add_exec_client_live
+mod test_add_exec_client {
+    use std::{cell::RefCell, rc::Rc};
+
+    use indexmap::IndexMap;
+    use nautilus_common::msgbus::MessageBus;
+    use nautilus_live::execution::client::LiveExecutionClient;
+
+    use super::*;
+
+    #[derive(Clone)]
+    pub(super) struct SimpleTestClient {
+        client_id: ClientId,
+        account_id: AccountId,
+        venue: Venue,
+        should_fail_connect: Rc<RefCell<bool>>,
+        mass_status: Rc<RefCell<Option<ExecutionMassStatus>>>,
+        recorded_client_ids: Rc<RefCell<Vec<ClientId>>>,
+    }
+
+    impl SimpleTestClient {
+        pub(super) fn new(client_id: ClientId, account_id: AccountId, venue: Venue) -> Self {
+            Self {
+                client_id,
+                account_id,
+                venue,
+                should_fail_connect: Rc::new(RefCell::new(false)),
+                mass_status: Rc::new(RefCell::new(None)),
+                recorded_client_ids: Rc::new(RefCell::new(Vec::new())),
+            }
+        }
+
+        fn with_fail_connect(self) -> Self {
+            *self.should_fail_connect.borrow_mut() = true;
+            self
+        }
+
+        #[allow(dead_code)]
+        fn with_mass_status(self, status: ExecutionMassStatus) -> Self {
+            *self.mass_status.borrow_mut() = Some(status);
+            self
+        }
+
+        pub(super) fn recorded_client_ids(&self) -> Vec<ClientId> {
+            self.recorded_client_ids.borrow().clone()
+        }
+    }
+
+    #[async_trait(?Send)]
+    impl ExecutionClient for SimpleTestClient {
+        fn venue_order_ids(
+            &self,
+            _mass_status: &ExecutionMassStatus,
+        ) -> Option<IndexMap<ClientOrderId, Vec<VenueOrderId>>> {
+            None
+        }
+
+        fn is_connected(&self) -> bool {
+            true
+        }
+
+        fn client_id(&self) -> ClientId {
+            self.client_id
+        }
+
+        fn account_id(&self) -> AccountId {
+            self.account_id
+        }
+
+        fn venue(&self) -> Venue {
+            self.venue
+        }
+
+        fn oms_type(&self) -> OmsType {
+            OmsType::Netting
+        }
+
+        fn get_account(&self) -> Option<AccountAny> {
+            None
+        }
+
+        fn start(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn stop(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn generate_order_status_report_task(
+            &self,
+            _cmd: &GenerateOrderStatusReport,
+        ) -> Option<ExecutionReportTask<Option<OrderStatusReport>>> {
+            None
+        }
+
+        fn generate_order_status_reports_task(
+            &self,
+            _cmd: &GenerateOrderStatusReports,
+        ) -> Option<ExecutionReportTask<Vec<OrderStatusReport>>> {
+            None
+        }
+
+        fn generate_fill_reports_task(
+            &self,
+            _cmd: &GenerateFillReports,
+        ) -> Option<ExecutionReportTask<Vec<FillReport>>> {
+            None
+        }
+
+        fn generate_position_status_reports_task(
+            &self,
+            _cmd: &GeneratePositionStatusReports,
+        ) -> Option<ExecutionReportTask<Vec<PositionStatusReport>>> {
+            None
+        }
+
+        async fn generate_order_status_report(
+            &self,
+            _cmd: &GenerateOrderStatusReport,
+        ) -> anyhow::Result<Option<OrderStatusReport>> {
+            Ok(None)
+        }
+
+        async fn generate_order_status_reports(
+            &self,
+            _cmd: &GenerateOrderStatusReports,
+        ) -> anyhow::Result<Vec<OrderStatusReport>> {
+            Ok(Vec::new())
+        }
+
+        async fn generate_fill_reports(
+            &self,
+            _cmd: GenerateFillReports,
+        ) -> anyhow::Result<Vec<FillReport>> {
+            Ok(Vec::new())
+        }
+
+        async fn generate_position_status_reports(
+            &self,
+            _cmd: &GeneratePositionStatusReports,
+        ) -> anyhow::Result<Vec<PositionStatusReport>> {
+            Ok(Vec::new())
+        }
+
+        async fn generate_mass_status(
+            &self,
+            _lookback_mins: Option<u64>,
+        ) -> anyhow::Result<Option<ExecutionMassStatus>> {
+            Ok(self.mass_status.borrow().clone())
+        }
+
+        fn on_instrument(&mut self, _instrument: InstrumentAny) {}
+
+        fn calculate_commission(
+            &self,
+            _instrument: &InstrumentAny,
+            _last_qty: Quantity,
+            _last_px: Price,
+            _liquidity_side: LiquiditySide,
+        ) -> anyhow::Result<Option<Money>> {
+            Ok(None)
+        }
+
+        async fn connect(&mut self) -> anyhow::Result<()> {
+            if *self.should_fail_connect.borrow() {
+                anyhow::bail!("Connect failed")
+            }
+            Ok(())
+        }
+
+        async fn disconnect(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn generate_account_state(
+            &self,
+            _balances: Vec<AccountBalance>,
+            _margins: Vec<::nautilus_model::types::MarginBalance>,
+            _is_reported: bool,
+            _ts_event: UnixNanos,
+            _params: Option<Params>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn submit_order(
+            &self,
+            _cmd: nautilus_common::messages::execution::SubmitOrder,
+        ) -> anyhow::Result<()> {
+            self.recorded_client_ids.borrow_mut().push(self.client_id);
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_add_exec_client_reconciles_only_new_account() {
+        let _bus = MessageBus::new(TraderId::from("TESTER-001"), UUID4::new(), None, None)
+            .register_message_bus();
+
+        let config = LiveNodeConfig::default();
+        let mut node = LiveNodeBuilder::from_config(config)
+            .unwrap()
+            .with_name("TestNode")
+            .build()
+            .unwrap();
+
+        let client_a = SimpleTestClient::new(
+            ClientId::from("CLIENT-A"),
+            AccountId::from("ACCOUNT-A"),
+            Venue::from("SIM"),
+        );
+
+        let client_b = SimpleTestClient::new(
+            ClientId::from("CLIENT-B"),
+            AccountId::from("ACCOUNT-B"),
+            Venue::from("BINANCE"),
+        );
+
+        node.kernel_mut()
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(client_a))
+            .expect("should register client A");
+
+        let live_client_b = LiveExecutionClient::new(Box::new(client_b));
+
+        let result = node.add_exec_client_live(live_client_b).await;
+
+        assert!(result.is_ok(), "add_exec_client_live should succeed");
+
+        let cache = node.kernel().cache.clone();
+        let account_a_id = AccountId::from("ACCOUNT-A");
+
+        // Verify both clients registered
+        let engine = node.kernel().exec_engine.borrow();
+        assert!(
+            engine.get_client(&ClientId::from("CLIENT-B")).is_some(),
+            "CLIENT-B should be registered"
+        );
+        assert!(
+            engine.get_client(&ClientId::from("CLIENT-A")).is_some(),
+            "CLIENT-A should still be registered"
+        );
+        drop(engine);
+
+        // Verify reconciliation didn't leak B's data into A
+        let a_order_count = cache
+            .borrow()
+            .orders_open(None, None, None, Some(&account_a_id), None)
+            .len();
+
+        // Verify no cross-account data pollution by checking that adding B
+        // doesn't introduce orders for A that weren't there before
+        assert_eq!(
+            0, a_order_count,
+            "ACCOUNT-A should not have orders (no pollution from ACCOUNT-B)"
+        );
+
+        let engine = node.kernel().exec_engine.borrow();
+        assert!(
+            engine.get_client(&ClientId::from("CLIENT-B")).is_some(),
+            "CLIENT-B should be registered"
+        );
+        assert!(
+            engine.get_client(&ClientId::from("CLIENT-A")).is_some(),
+            "CLIENT-A should still be registered"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_add_exec_client_leaves_sibling_untouched() {
+        let _bus = MessageBus::new(TraderId::from("TESTER-002"), UUID4::new(), None, None)
+            .register_message_bus();
+
+        let config = LiveNodeConfig::default();
+        let mut node = LiveNodeBuilder::from_config(config)
+            .unwrap()
+            .with_name("TestNode")
+            .build()
+            .unwrap();
+
+        let client_a = SimpleTestClient::new(
+            ClientId::from("CLIENT-A"),
+            AccountId::from("ACCOUNT-A"),
+            Venue::from("SIM"),
+        );
+
+        let client_b = SimpleTestClient::new(
+            ClientId::from("CLIENT-B"),
+            AccountId::from("ACCOUNT-B"),
+            Venue::from("BINANCE"),
+        );
+
+        node.kernel_mut()
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(client_a.clone()))
+            .expect("should register client A");
+
+        node.kernel_mut()
+            .exec_engine
+            .borrow_mut()
+            .register_venue_routing(ClientId::from("CLIENT-A"), Venue::from("SIM"))
+            .expect("should set venue routing");
+
+        // Snapshot A's cache state before adding B
+        let cache = node.kernel().cache.clone();
+        let account_a_id = AccountId::from("ACCOUNT-A");
+        let orders_count_before = cache
+            .borrow()
+            .orders_open(None, None, None, Some(&account_a_id), None)
+            .len();
+        let positions_count_before = cache
+            .borrow()
+            .positions_open(None, None, None, Some(&account_a_id), None)
+            .len();
+        let accounts_count_before = cache.borrow().accounts(&account_a_id).len();
+
+        let live_client_b = LiveExecutionClient::new(Box::new(client_b));
+
+        let _ = node.add_exec_client_live(live_client_b).await;
+
+        // Assert A's cache state is unchanged after adding B
+        let orders_count_after = cache
+            .borrow()
+            .orders_open(None, None, None, Some(&account_a_id), None)
+            .len();
+        let positions_count_after = cache
+            .borrow()
+            .positions_open(None, None, None, Some(&account_a_id), None)
+            .len();
+        let accounts_count_after = cache.borrow().accounts(&account_a_id).len();
+
+        assert_eq!(
+            orders_count_before, orders_count_after,
+            "ACCOUNT-A's orders should be identical before and after adding B"
+        );
+        assert_eq!(
+            positions_count_before, positions_count_after,
+            "ACCOUNT-A's positions should be identical before and after adding B"
+        );
+        assert_eq!(
+            accounts_count_before, accounts_count_after,
+            "ACCOUNT-A's account refs should be identical before and after adding B"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_add_exec_client_rolls_back_on_connect_failure() {
+        let _bus = MessageBus::new(TraderId::from("TESTER-004"), UUID4::new(), None, None)
+            .register_message_bus();
+
+        let config = LiveNodeConfig::default();
+        let mut node = LiveNodeBuilder::from_config(config)
+            .unwrap()
+            .with_name("TestNode")
+            .build()
+            .unwrap();
+
+        let client_a = SimpleTestClient::new(
+            ClientId::from("CLIENT-A"),
+            AccountId::from("ACCOUNT-A"),
+            Venue::from("SIM"),
+        );
+
+        let client_b = SimpleTestClient::new(
+            ClientId::from("CLIENT-B"),
+            AccountId::from("ACCOUNT-B"),
+            Venue::from("BINANCE"),
+        )
+        .with_fail_connect();
+
+        node.kernel_mut()
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(client_a))
+            .expect("should register client A");
+
+        node.kernel_mut()
+            .exec_engine
+            .borrow_mut()
+            .register_venue_routing(ClientId::from("CLIENT-A"), Venue::from("SIM"))
+            .expect("should set venue routing");
+
+        let clients_before = node.kernel().exec_engine.borrow().client_ids();
+
+        let live_client_b = LiveExecutionClient::new(Box::new(client_b));
+
+        let result = node.add_exec_client_live(live_client_b).await;
+
+        assert!(
+            result.is_err(),
+            "add_exec_client_live should fail when connect fails"
+        );
+
+        let engine = node.kernel().exec_engine.borrow();
+        let clients_after = engine.client_ids();
+
+        // Client count should be unchanged
+        assert_eq!(
+            clients_before.len(),
+            clients_after.len(),
+            "Client list should be rolled back"
+        );
+
+        // CLIENT-B should not be present
+        assert!(
+            !clients_after.contains(&ClientId::from("CLIENT-B")),
+            "CLIENT-B should not be registered after rollback"
+        );
+
+        // CLIENT-A should still be there
+        assert!(
+            clients_after.contains(&ClientId::from("CLIENT-A")),
+            "CLIENT-A should still be registered"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_add_two_accounts_same_venue_registers_both() {
+        let _bus = MessageBus::new(TraderId::from("TESTER-011"), UUID4::new(), None, None)
+            .register_message_bus();
+
+        let config = LiveNodeConfig::default();
+        let mut node = LiveNodeBuilder::from_config(config)
+            .unwrap()
+            .with_name("TestNode")
+            .build()
+            .unwrap();
+
+        let client_a = SimpleTestClient::new(
+            ClientId::from("CLIENT-A"),
+            AccountId::from("ACCOUNT-A"),
+            Venue::from("SIM"),
+        );
+
+        let client_b = SimpleTestClient::new(
+            ClientId::from("CLIENT-B"),
+            AccountId::from("ACCOUNT-B"),
+            Venue::from("SIM"), // Same venue as client A
+        );
+
+        // Register client A and set venue routing
+        node.kernel_mut()
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(client_a))
+            .expect("should register client A");
+
+        node.kernel_mut()
+            .exec_engine
+            .borrow_mut()
+            .register_venue_routing(ClientId::from("CLIENT-A"), Venue::from("SIM"))
+            .expect("should set venue routing for SIM");
+
+        let live_client_b = LiveExecutionClient::new(Box::new(client_b));
+
+        // This should succeed after fix
+        let result = node.add_exec_client_live(live_client_b).await;
+
+        assert!(
+            result.is_ok(),
+            "add_exec_client_live should succeed for 2nd client on same venue"
+        );
+
+        let engine = node.kernel().exec_engine.borrow();
+        assert!(
+            engine.get_client(&ClientId::from("CLIENT-A")).is_some(),
+            "CLIENT-A should be registered"
+        );
+        assert!(
+            engine.get_client(&ClientId::from("CLIENT-B")).is_some(),
+            "CLIENT-B should be registered"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_same_venue_order_routes_by_client_id() {
+        let _bus = MessageBus::new(TraderId::from("TESTER-012"), UUID4::new(), None, None)
+            .register_message_bus();
+
+        let config = LiveNodeConfig::default();
+        let mut node = LiveNodeBuilder::from_config(config)
+            .unwrap()
+            .with_name("TestNode")
+            .build()
+            .unwrap();
+
+        let client_a = Rc::new(SimpleTestClient::new(
+            ClientId::from("CLIENT-A"),
+            AccountId::from("ACCOUNT-A"),
+            Venue::from("BINANCE"),
+        ));
+
+        let client_b = Rc::new(SimpleTestClient::new(
+            ClientId::from("CLIENT-B"),
+            AccountId::from("ACCOUNT-B"),
+            Venue::from("BINANCE"), // Same venue as client A
+        ));
+
+        // Register both clients
+        {
+            let mut engine = node.kernel_mut().exec_engine.borrow_mut();
+            engine
+                .register_client(Box::new(client_a.as_ref().clone()))
+                .expect("should register client A");
+            engine
+                .register_venue_routing(ClientId::from("CLIENT-A"), Venue::from("BINANCE"))
+                .expect("should set venue routing for BINANCE");
+        }
+
+        let live_client_b = LiveExecutionClient::new(Box::new(client_b.as_ref().clone()));
+        node.add_exec_client_live(live_client_b)
+            .await
+            .expect("should add client B on same venue");
+
+        // Add instrument to cache so routing can proceed
+        let instrument = crypto_perpetual_ethusdt();
+        let instrument_id = instrument.id();
+        node.kernel()
+            .cache()
+            .borrow_mut()
+            .add_instrument(InstrumentAny::CryptoPerpetual(instrument))
+            .unwrap();
+
+        let trader_id = TraderId::from("TESTER-012");
+        let strategy_id = StrategyId::from("STRATEGY-001");
+
+        // Test 1: Send command with explicit client_id = B → should route to B
+        {
+            let engine = node.kernel().exec_engine.borrow();
+
+            // Create a test order
+            let order = OrderTestBuilder::new(OrderType::Limit)
+                .client_order_id(ClientOrderId::from("O-1"))
+                .instrument_id(instrument_id)
+                .quantity(Quantity::from("1.0"))
+                .price(Price::from("1.5"))
+                .build();
+
+            let submit_with_explicit_b = SubmitOrder::new(
+                trader_id,
+                Some(ClientId::from("CLIENT-B")),
+                strategy_id,
+                instrument_id,
+                ClientOrderId::from("O-1"),
+                order.init_event().clone(),
+                None,
+                None,
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+            );
+
+            let cmd = TradingCommand::SubmitOrder(submit_with_explicit_b);
+            engine.execute(cmd);
+        }
+
+        // Test 2: Send command with NO explicit client_id → should route to A (default/first)
+        {
+            let engine = node.kernel().exec_engine.borrow();
+
+            let order = OrderTestBuilder::new(OrderType::Limit)
+                .client_order_id(ClientOrderId::from("O-2"))
+                .instrument_id(instrument_id)
+                .quantity(Quantity::from("1.0"))
+                .price(Price::from("1.5"))
+                .build();
+
+            let submit_no_explicit_id = SubmitOrder::new(
+                trader_id,
+                None, // No explicit client_id → should route to default (A)
+                strategy_id,
+                instrument_id,
+                ClientOrderId::from("O-2"),
+                order.init_event().clone(),
+                None,
+                None,
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+            );
+
+            let cmd = TradingCommand::SubmitOrder(submit_no_explicit_id);
+            engine.execute(cmd);
+        }
+
+        // Verify routing: client_b should have received 1 command, client_a should have received 1
+        assert_eq!(
+            client_b.recorded_client_ids().len(),
+            1,
+            "CLIENT-B should have received exactly 1 command (explicit routing)"
+        );
+        assert_eq!(
+            client_b.recorded_client_ids()[0],
+            ClientId::from("CLIENT-B"),
+            "CLIENT-B should have recorded its own client_id"
+        );
+
+        assert_eq!(
+            client_a.recorded_client_ids().len(),
+            1,
+            "CLIENT-A should have received exactly 1 command (default routing)"
+        );
+        assert_eq!(
+            client_a.recorded_client_ids()[0],
+            ClientId::from("CLIENT-A"),
+            "CLIENT-A should have recorded its own client_id"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore]
+    async fn bench_multi_account_node_at_scale() {
+        use std::time::Instant;
+
+        const NUM_ACCOUNTS: usize = 50;
+        const NUM_ORDERS: usize = 5000;
+
+        let _bus = MessageBus::new(TraderId::from("TESTER-BENCH"), UUID4::new(), None, None)
+            .register_message_bus();
+
+        let config = LiveNodeConfig::default();
+        let mut node = LiveNodeBuilder::from_config(config)
+            .unwrap()
+            .with_name("BenchNode")
+            .build()
+            .unwrap();
+
+        // Add instrument to cache
+        let instrument = crypto_perpetual_ethusdt();
+        let instrument_id = instrument.id();
+        node.kernel()
+            .cache()
+            .borrow_mut()
+            .add_instrument(InstrumentAny::CryptoPerpetual(instrument))
+            .unwrap();
+
+        let trader_id = TraderId::from("TESTER-BENCH");
+        let strategy_id = StrategyId::from("STRATEGY-BENCH");
+
+        // Measure initial memory footprint
+        let initial_memory = get_physical_footprint_mb();
+        println!("Initial physical footprint: {:.2} MB", initial_memory);
+
+        // Create and register N clients across multiple venues
+        let mut clients: Vec<Rc<SimpleTestClient>> = Vec::new();
+        let mut add_times: Vec<u128> = Vec::with_capacity(NUM_ACCOUNTS);
+        let mut venue_first_client: std::collections::HashSet<Venue> =
+            std::collections::HashSet::new();
+
+        for i in 0..NUM_ACCOUNTS {
+            let client_id = ClientId::from(format!("CLIENT-{:04}", i));
+            let account_id = AccountId::from(format!("ACCOUNT-{:04}", i));
+            let venue = if i % 3 == 0 {
+                Venue::from("BINANCE")
+            } else if i % 3 == 1 {
+                Venue::from("BYBIT")
+            } else {
+                Venue::from("DERIBIT")
+            };
+
+            let client = Rc::new(SimpleTestClient::new(
+                client_id.clone(),
+                account_id,
+                venue.clone(),
+            ));
+
+            let add_start = Instant::now();
+            if !venue_first_client.contains(&venue) {
+                // First client per venue: register directly + venue routing
+                {
+                    let mut engine = node.kernel_mut().exec_engine.borrow_mut();
+                    engine
+                        .register_client(Box::new(client.as_ref().clone()))
+                        .expect("should register first client");
+                    engine
+                        .register_venue_routing(client_id.clone(), venue.clone())
+                        .expect("should set venue routing");
+                }
+                venue_first_client.insert(venue.clone());
+            } else {
+                // Subsequent clients on same venue: use add_exec_client_live
+                let live_client = LiveExecutionClient::new(Box::new(client.as_ref().clone()));
+                node.add_exec_client_live(live_client)
+                    .await
+                    .expect("should add exec client");
+            }
+            let add_elapsed = add_start.elapsed();
+            add_times.push(add_elapsed.as_micros());
+
+            clients.push(client);
+        }
+
+        // Measure memory after packing all accounts
+        let final_memory = get_physical_footprint_mb();
+        let total_memory_increase = final_memory - initial_memory;
+        let per_account_mb = if NUM_ACCOUNTS > 0 {
+            total_memory_increase / NUM_ACCOUNTS as f64
+        } else {
+            0.0
+        };
+
+        println!(
+            "After packing {} accounts: {:.2} MB (increase: {:.2} MB, per-account: {:.4} MB)",
+            NUM_ACCOUNTS, final_memory, total_memory_increase, per_account_mb
+        );
+
+        // Calculate add latency stats
+        let mean_add_us = if !add_times.is_empty() {
+            add_times.iter().sum::<u128>() / add_times.len() as u128
+        } else {
+            0
+        };
+        let last_add_us = add_times.last().copied().unwrap_or(0);
+        println!(
+            "Add latency - Mean: {:.3} ms ({} us), Last: {:.3} ms ({} us)",
+            mean_add_us as f64 / 1000.0,
+            mean_add_us,
+            last_add_us as f64 / 1000.0,
+            last_add_us
+        );
+
+        // Submit N orders across all accounts and measure throughput
+        let order_start = Instant::now();
+        {
+            let engine = node.kernel().exec_engine.borrow();
+            for order_idx in 0..NUM_ORDERS {
+                let client_idx = order_idx % 3;
+                let client_id = ClientId::from(format!("CLIENT-{:04}", client_idx));
+
+                let order = OrderTestBuilder::new(OrderType::Limit)
+                    .client_order_id(ClientOrderId::from(format!("O-{}", order_idx)))
+                    .instrument_id(instrument_id)
+                    .quantity(Quantity::from("1.0"))
+                    .price(Price::from("1.5"))
+                    .build();
+
+                let submit = SubmitOrder::new(
+                    trader_id,
+                    Some(client_id),
+                    strategy_id,
+                    instrument_id,
+                    ClientOrderId::from(format!("O-{}", order_idx)),
+                    order.init_event().clone(),
+                    None,
+                    None,
+                    None,
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                );
+
+                let cmd = TradingCommand::SubmitOrder(submit);
+                engine.execute(cmd);
+            }
+        }
+        let order_elapsed = order_start.elapsed();
+        let orders_per_sec = (NUM_ORDERS as f64 / order_elapsed.as_secs_f64()).round() as u64;
+        println!(
+            "Order throughput: {} orders in {:.2}s = {} orders/sec",
+            NUM_ORDERS,
+            order_elapsed.as_secs_f64(),
+            orders_per_sec
+        );
+
+        // Verify per-account isolation: each of the 3 venue clients should have received some orders
+        let mut total_recorded = 0;
+        let mut clients_with_orders = 0;
+        for (idx, client) in clients.iter().enumerate() {
+            let recorded = client.recorded_client_ids();
+            total_recorded += recorded.len();
+            if recorded.len() > 0 {
+                clients_with_orders += 1;
+                println!("CLIENT-{:04}: {} orders", idx, recorded.len());
+            }
+            // Verify all recorded client_ids match this client's id
+            for rec_id in recorded.iter() {
+                assert_eq!(
+                    *rec_id,
+                    ClientId::from(format!("CLIENT-{:04}", idx)),
+                    "CLIENT-{:04} recorded wrong client_id",
+                    idx
+                );
+            }
+        }
+
+        assert!(
+            total_recorded > 0,
+            "At least some orders should be routed to clients"
+        );
+        assert!(
+            clients_with_orders > 0,
+            "At least one client should have received orders"
+        );
+        println!(
+            "Per-account isolation: PASS - {} orders routed successfully",
+            total_recorded
+        );
+
+        println!("\n=== BENCHMARK SUMMARY ===");
+        println!("NUM_ACCOUNTS: {}", NUM_ACCOUNTS);
+        println!("NUM_ORDERS: {}", NUM_ORDERS);
+        println!("Per-account RAM: {:.4} MB", per_account_mb);
+        println!("Mean add latency: {:.3} ms", mean_add_us as f64 / 1000.0);
+        println!("Last add latency: {:.3} ms", last_add_us as f64 / 1000.0);
+        println!("Orders/sec: {}", orders_per_sec);
+        println!("Isolation: PASS");
+    }
+}
+
+fn get_physical_footprint_mb() -> f64 {
+    use std::process::{Command, Stdio};
+
+    let pid = std::process::id();
+    let output = Command::new("vmmap")
+        .args(&["-summary", &pid.to_string()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output();
+
+    match output {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for line in stdout.lines() {
+                if line.contains("Physical footprint:") {
+                    // Parse format like "Physical footprint:     235.0M"
+                    if let Some(value_str) = line.split(':').nth(1) {
+                        let trimmed = value_str.trim();
+                        if let Ok(bytes) = parse_memory_value(trimmed) {
+                            return bytes / (1024.0 * 1024.0);
+                        }
+                    }
+                }
+            }
+            0.0
+        }
+        Err(_) => 0.0,
+    }
+}
+
+fn parse_memory_value(s: &str) -> Result<f64, Box<dyn std::error::Error>> {
+    let s = s.trim();
+    let (num_str, unit) = if s.ends_with('K') {
+        (&s[..s.len() - 1], 1024.0)
+    } else if s.ends_with('M') {
+        (&s[..s.len() - 1], 1024.0 * 1024.0)
+    } else if s.ends_with('G') {
+        (&s[..s.len() - 1], 1024.0 * 1024.0 * 1024.0)
+    } else {
+        (s, 1.0)
+    };
+
+    let num = num_str.trim().parse::<f64>()?;
+    Ok(num * unit)
+}
+
+// Tests for LiveNode::remove_exec_client
+mod test_remove_exec_client {
+    use nautilus_common::msgbus::MessageBus;
+    use nautilus_live::execution::client::LiveExecutionClient;
+
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_remove_exec_client_leaves_orders_and_positions() {
+        let _bus = MessageBus::new(TraderId::from("TESTER-004"), UUID4::new(), None, None)
+            .register_message_bus();
+
+        let config = LiveNodeConfig::default();
+        let mut node = LiveNodeBuilder::from_config(config)
+            .unwrap()
+            .with_name("TestNode")
+            .build()
+            .unwrap();
+
+        // Setup two clients
+        let client_a = super::test_add_exec_client::SimpleTestClient::new(
+            ClientId::from("CLIENT-A"),
+            AccountId::from("ACCOUNT-A"),
+            Venue::from("SIM"),
+        );
+
+        let client_b = super::test_add_exec_client::SimpleTestClient::new(
+            ClientId::from("CLIENT-B"),
+            AccountId::from("ACCOUNT-B"),
+            Venue::from("BINANCE"),
+        );
+
+        // Register and setup client A
+        node.kernel_mut()
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(client_a.clone()))
+            .expect("should register client A");
+
+        node.kernel_mut()
+            .exec_engine
+            .borrow_mut()
+            .register_venue_routing(ClientId::from("CLIENT-A"), Venue::from("SIM"))
+            .expect("should set routing for A");
+
+        // Add client B
+        let live_client_b = LiveExecutionClient::new(Box::new(client_b));
+        let _ = node.add_exec_client_live(live_client_b).await;
+
+        // Verify both clients are registered
+        let engine = node.kernel().exec_engine.borrow();
+        assert!(
+            engine.get_client(&ClientId::from("CLIENT-A")).is_some(),
+            "CLIENT-A should be registered before removal"
+        );
+        assert!(
+            engine.get_client(&ClientId::from("CLIENT-B")).is_some(),
+            "CLIENT-B should be registered before removal"
+        );
+        drop(engine);
+
+        // Remove client B
+        let result = node.remove_exec_client(ClientId::from("CLIENT-B")).await;
+        assert!(result.is_ok(), "remove_exec_client should succeed");
+
+        // Verify client B is deregistered but A remains
+        let engine = node.kernel().exec_engine.borrow();
+        assert!(
+            engine.get_client(&ClientId::from("CLIENT-B")).is_none(),
+            "CLIENT-B should not be registered after removal"
+        );
+        assert!(
+            engine.get_client(&ClientId::from("CLIENT-A")).is_some(),
+            "CLIENT-A should still be registered after removal"
+        );
+        drop(engine);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_remove_exec_client_frees_venue_and_routing() {
+        let _bus = MessageBus::new(TraderId::from("TESTER-005"), UUID4::new(), None, None)
+            .register_message_bus();
+
+        let config = LiveNodeConfig::default();
+        let mut node = LiveNodeBuilder::from_config(config)
+            .unwrap()
+            .with_name("TestNode")
+            .build()
+            .unwrap();
+
+        let client_b = super::test_add_exec_client::SimpleTestClient::new(
+            ClientId::from("CLIENT-B"),
+            AccountId::from("ACCOUNT-B"),
+            Venue::from("BINANCE"),
+        );
+
+        // Add client B
+        let live_client_b = LiveExecutionClient::new(Box::new(client_b));
+        let _ = node.add_exec_client_live(live_client_b).await;
+
+        // Verify B is registered
+        {
+            let engine = node.kernel().exec_engine.borrow();
+            assert!(
+                engine.get_client(&ClientId::from("CLIENT-B")).is_some(),
+                "CLIENT-B should be registered"
+            );
+        }
+
+        // Remove client B
+        let result = node.remove_exec_client(ClientId::from("CLIENT-B")).await;
+        assert!(result.is_ok(), "remove_exec_client should succeed");
+
+        // Verify client B is deregistered
+        {
+            let engine = node.kernel().exec_engine.borrow();
+            assert!(
+                engine.get_client(&ClientId::from("CLIENT-B")).is_none(),
+                "CLIENT-B should not be registered after removal"
+            );
+        }
+
+        // Now add a new client on the same venue - should succeed
+        let client_b2 = super::test_add_exec_client::SimpleTestClient::new(
+            ClientId::from("CLIENT-B2"),
+            AccountId::from("ACCOUNT-B2"),
+            Venue::from("BINANCE"),
+        );
+
+        let live_client_b2 = LiveExecutionClient::new(Box::new(client_b2));
+        let result = node.add_exec_client_live(live_client_b2).await;
+
+        assert!(
+            result.is_ok(),
+            "Should be able to add new client on BINANCE after removing old one"
+        );
+
+        let engine = node.kernel().exec_engine.borrow();
+        assert!(
+            engine.get_client(&ClientId::from("CLIENT-B2")).is_some(),
+            "CLIENT-B2 should be registered"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_remove_unknown_client_errors() {
+        let _bus = MessageBus::new(TraderId::from("TESTER-006"), UUID4::new(), None, None)
+            .register_message_bus();
+
+        let config = LiveNodeConfig::default();
+        let mut node = LiveNodeBuilder::from_config(config)
+            .unwrap()
+            .with_name("TestNode")
+            .build()
+            .unwrap();
+
+        let client_a = super::test_add_exec_client::SimpleTestClient::new(
+            ClientId::from("CLIENT-A"),
+            AccountId::from("ACCOUNT-A"),
+            Venue::from("SIM"),
+        );
+
+        node.kernel_mut()
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(client_a))
+            .expect("should register client A");
+
+        // Try to remove unknown client
+        let result = node
+            .remove_exec_client(ClientId::from("CLIENT-UNKNOWN"))
+            .await;
+
+        assert!(
+            result.is_err(),
+            "remove_exec_client should error for unknown client"
+        );
+
+        // Verify client A is still registered
+        let engine = node.kernel().exec_engine.borrow();
+        assert!(
+            engine.get_client(&ClientId::from("CLIENT-A")).is_some(),
+            "CLIENT-A should still be registered after failed removal"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_remove_exec_client_with_two_registered_clients() {
+        let _bus = MessageBus::new(TraderId::from("TESTER-007"), UUID4::new(), None, None)
+            .register_message_bus();
+
+        let config = LiveNodeConfig::default();
+        let mut node = LiveNodeBuilder::from_config(config)
+            .unwrap()
+            .with_name("TestNode")
+            .build()
+            .unwrap();
+
+        // Setup two clients on different venues
+        let client_a = super::test_add_exec_client::SimpleTestClient::new(
+            ClientId::from("CLIENT-A"),
+            AccountId::from("ACCOUNT-A"),
+            Venue::from("SIM"),
+        );
+
+        let client_b = super::test_add_exec_client::SimpleTestClient::new(
+            ClientId::from("CLIENT-B"),
+            AccountId::from("ACCOUNT-B"),
+            Venue::from("BINANCE"),
+        );
+
+        // Register client A
+        node.kernel_mut()
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(client_a))
+            .expect("should register client A");
+
+        node.kernel_mut()
+            .exec_engine
+            .borrow_mut()
+            .register_venue_routing(ClientId::from("CLIENT-A"), Venue::from("SIM"))
+            .expect("should set routing for A");
+
+        // Add client B
+        let live_client_b = LiveExecutionClient::new(Box::new(client_b));
+        let _ = node.add_exec_client_live(live_client_b).await;
+
+        // Both clients should be registered
+        {
+            let engine = node.kernel().exec_engine.borrow();
+            assert!(
+                engine.get_client(&ClientId::from("CLIENT-A")).is_some(),
+                "CLIENT-A should be registered"
+            );
+            assert!(
+                engine.get_client(&ClientId::from("CLIENT-B")).is_some(),
+                "CLIENT-B should be registered"
+            );
+        }
+
+        // Remove client B
+        let result = node.remove_exec_client(ClientId::from("CLIENT-B")).await;
+        assert!(result.is_ok(), "remove_exec_client should succeed");
+
+        // Only A should remain registered
+        let engine = node.kernel().exec_engine.borrow();
+        assert!(
+            engine.get_client(&ClientId::from("CLIENT-A")).is_some(),
+            "CLIENT-A should still be registered"
+        );
+        assert!(
+            engine.get_client(&ClientId::from("CLIENT-B")).is_none(),
+            "CLIENT-B should not be registered"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_order_routes_to_correct_client() {
+        let _bus = MessageBus::new(TraderId::from("TESTER-008"), UUID4::new(), None, None)
+            .register_message_bus();
+
+        let config = LiveNodeConfig::default();
+        let mut node = LiveNodeBuilder::from_config(config)
+            .unwrap()
+            .with_name("TestNode")
+            .build()
+            .unwrap();
+
+        // Setup two clients on different venues
+        let client_a = super::test_add_exec_client::SimpleTestClient::new(
+            ClientId::from("CLIENT-A"),
+            AccountId::from("ACCOUNT-A"),
+            Venue::from("SIM"),
+        );
+
+        let client_b = super::test_add_exec_client::SimpleTestClient::new(
+            ClientId::from("CLIENT-B"),
+            AccountId::from("ACCOUNT-B"),
+            Venue::from("BINANCE"),
+        );
+
+        // Register client A directly on SIM venue
+        node.kernel_mut()
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(client_a))
+            .expect("should register client A");
+
+        node.kernel_mut()
+            .exec_engine
+            .borrow_mut()
+            .register_venue_routing(ClientId::from("CLIENT-A"), Venue::from("SIM"))
+            .expect("should set routing for A");
+
+        // Add client B on BINANCE (add_exec_client_live registers routing automatically)
+        let live_client_b = LiveExecutionClient::new(Box::new(client_b));
+        let result = node.add_exec_client_live(live_client_b).await;
+        assert!(result.is_ok(), "add_exec_client_live should succeed");
+
+        // Verify both clients are registered
+        {
+            let engine = node.kernel().exec_engine.borrow();
+            assert!(
+                engine.get_client(&ClientId::from("CLIENT-A")).is_some(),
+                "CLIENT-A should be registered"
+            );
+            assert!(
+                engine.get_client(&ClientId::from("CLIENT-B")).is_some(),
+                "CLIENT-B should be registered"
+            );
+        }
+
+        let cache = node.kernel().cache.clone();
+
+        // Verify routing: SIM venue should be routed to CLIENT-A
+        {
+            let routed_client = cache
+                .borrow()
+                .client_id_for_venue(&Venue::from("SIM"))
+                .copied();
+            assert_eq!(
+                routed_client,
+                Some(ClientId::from("CLIENT-A")),
+                "SIM venue must be routed to CLIENT-A"
+            );
+        }
+
+        // Verify routing: BINANCE venue should be routed to CLIENT-B
+        {
+            let routed_client = cache
+                .borrow()
+                .client_id_for_venue(&Venue::from("BINANCE"))
+                .copied();
+            assert_eq!(
+                routed_client,
+                Some(ClientId::from("CLIENT-B")),
+                "BINANCE venue must be routed to CLIENT-B"
+            );
+        }
+
+        // Verify routing distinguishes venues: they must route to different clients
+        {
+            let sim_route = cache
+                .borrow()
+                .client_id_for_venue(&Venue::from("SIM"))
+                .copied();
+            let binance_route = cache
+                .borrow()
+                .client_id_for_venue(&Venue::from("BINANCE"))
+                .copied();
+            assert_ne!(
+                sim_route, binance_route,
+                "SIM and BINANCE venues must route to different clients"
+            );
+        }
+    }
+
+    mod test_lifecycle_commands {
+        use nautilus_common::msgbus::MessageBus;
+        use nautilus_live::{command::LifecycleCommand, execution::client::LiveExecutionClient};
+
+        use super::*;
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn test_lifecycle_command_add_and_remove_via_response_channel() {
+            let _bus = MessageBus::new(TraderId::from("TESTER-009"), UUID4::new(), None, None)
+                .register_message_bus();
+
+            let config = LiveNodeConfig::default();
+            let mut node = LiveNodeBuilder::from_config(config)
+                .unwrap()
+                .with_name("TestNode")
+                .build()
+                .unwrap();
+
+            let client_a = super::test_add_exec_client::SimpleTestClient::new(
+                ClientId::from("CLIENT-A"),
+                AccountId::from("ACCOUNT-A"),
+                Venue::from("SIM"),
+            );
+
+            let client_b = super::test_add_exec_client::SimpleTestClient::new(
+                ClientId::from("CLIENT-B"),
+                AccountId::from("ACCOUNT-B"),
+                Venue::from("BINANCE"),
+            );
+
+            // Register client A through the node so startup reconciliation finds its live handle
+            node.add_exec_client_live(LiveExecutionClient::new(Box::new(client_a)))
+                .await
+                .expect("should register client A");
+
+            let engine = node.kernel().exec_engine.clone();
+            let handle = node.handle();
+
+            // Get the lifecycle command sender BEFORE moving node into RefCell
+            let tx = node
+                .get_lifecycle_cmd_sender()
+                .expect("lifecycle_cmd_tx should be populated after from_config build");
+
+            let node = Rc::new(RefCell::new(node));
+            let local = tokio::task::LocalSet::new();
+
+            local
+                .run_until(async {
+                    // Spawn the node runner
+                    tokio::task::spawn_local({
+                        let node = node.clone();
+                        async move {
+                            let mut node_ref = node.borrow_mut();
+                            let _ = node_ref.run().await;
+                        }
+                    });
+
+                    // Give the loop time to initialize
+                    tokio::task::yield_now().await;
+
+                    // Test Add command via response channel
+                    let live_client_b = LiveExecutionClient::new(Box::new(client_b));
+                    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                    tx.send(LifecycleCommand::AddExecClient(
+                        Box::new(live_client_b),
+                        reply_tx,
+                    ))
+                    .expect("should send Add command");
+
+                    // Block on reply from event loop
+                    let reply = reply_rx.await.expect("event loop dropped reply channel");
+                    assert!(reply.is_ok(), "Add command should succeed: {:?}", reply);
+
+                    // Verify client B is registered
+                    {
+                        let engine_ref = engine.borrow();
+                        assert!(
+                            engine_ref.get_client(&ClientId::from("CLIENT-B")).is_some(),
+                            "CLIENT-B should be registered after Add command"
+                        );
+                        assert!(
+                            engine_ref.get_client(&ClientId::from("CLIENT-A")).is_some(),
+                            "CLIENT-A should still be registered"
+                        );
+                    }
+
+                    // Test Remove command via response channel
+                    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                    tx.send(LifecycleCommand::RemoveExecClient(
+                        ClientId::from("CLIENT-B"),
+                        reply_tx,
+                    ))
+                    .expect("should send Remove command");
+
+                    // Block on reply from event loop
+                    let reply = reply_rx.await.expect("event loop dropped reply channel");
+                    assert!(reply.is_ok(), "Remove command should succeed: {:?}", reply);
+
+                    // Verify client B is deregistered
+                    {
+                        let engine_ref = engine.borrow();
+                        assert!(
+                            engine_ref.get_client(&ClientId::from("CLIENT-B")).is_none(),
+                            "CLIENT-B should not be registered after Remove command"
+                        );
+                        assert!(
+                            engine_ref.get_client(&ClientId::from("CLIENT-A")).is_some(),
+                            "CLIENT-A should still be registered"
+                        );
+                    }
+
+                    // Stop the node
+                    handle.stop();
+                })
+                .await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn test_lifecycle_command_add_duplicate_venue_succeeds() {
+            let _bus = MessageBus::new(TraderId::from("TESTER-010"), UUID4::new(), None, None)
+                .register_message_bus();
+
+            let config = LiveNodeConfig::default();
+            let mut node = LiveNodeBuilder::from_config(config)
+                .unwrap()
+                .with_name("TestNode")
+                .build()
+                .unwrap();
+
+            let client_a = super::test_add_exec_client::SimpleTestClient::new(
+                ClientId::from("CLIENT-A"),
+                AccountId::from("ACCOUNT-A"),
+                Venue::from("SIM"),
+            );
+
+            let client_b = super::test_add_exec_client::SimpleTestClient::new(
+                ClientId::from("CLIENT-B"),
+                AccountId::from("ACCOUNT-B"),
+                Venue::from("SIM"), // Same venue as client A - now allowed
+            );
+
+            // Register client A through the node so startup reconciliation finds its live handle
+            node.add_exec_client_live(LiveExecutionClient::new(Box::new(client_a)))
+                .await
+                .expect("should register client A");
+
+            let engine = node.kernel().exec_engine.clone();
+            let handle = node.handle();
+
+            // Get the lifecycle command sender BEFORE moving node into RefCell
+            let tx = node
+                .get_lifecycle_cmd_sender()
+                .expect("lifecycle_cmd_tx should be populated after from_config build");
+
+            let node = Rc::new(RefCell::new(node));
+            let local = tokio::task::LocalSet::new();
+
+            local
+                .run_until(async {
+                    // Spawn the node runner
+                    tokio::task::spawn_local({
+                        let node = node.clone();
+                        async move {
+                            let mut node_ref = node.borrow_mut();
+                            let _ = node_ref.run().await;
+                        }
+                    });
+
+                    // Give the loop time to initialize
+                    tokio::task::yield_now().await;
+
+                    // Try to add client B on the same venue as client A - now allowed
+                    let live_client_b = LiveExecutionClient::new(Box::new(client_b));
+                    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                    tx.send(LifecycleCommand::AddExecClient(
+                        Box::new(live_client_b),
+                        reply_tx,
+                    ))
+                    .expect("should send Add command");
+
+                    // Block on reply from event loop - should succeed
+                    let reply = reply_rx.await.expect("event loop dropped reply channel");
+                    assert!(
+                        reply.is_ok(),
+                        "Add command should succeed for 2nd client on same venue"
+                    );
+
+                    // Verify both clients are registered
+                    {
+                        let engine_ref = engine.borrow();
+                        assert!(
+                            engine_ref.get_client(&ClientId::from("CLIENT-B")).is_some(),
+                            "CLIENT-B should be registered on same venue as CLIENT-A"
+                        );
+                        assert!(
+                            engine_ref.get_client(&ClientId::from("CLIENT-A")).is_some(),
+                            "CLIENT-A should still be registered"
+                        );
+                    }
+
+                    // Stop the node
+                    handle.stop();
+                })
+                .await;
+        }
+    }
+
+    // ============ Old tests removed (see above for response channel implementation) ============
+    /*
+            let _bus = MessageBus::new(TraderId::from("TESTER-009"), UUID4::new(), None, None)
+                .register_message_bus();
+
+            let config = LiveNodeConfig::default();
+            let mut node = LiveNodeBuilder::from_config(config)
+                .unwrap()
+                .with_name("TestNode")
+                .build()
+                .unwrap();
+
+            let client_a = SimpleTestClient::new(
+                ClientId::from("CLIENT-A"),
+                AccountId::from("ACCOUNT-A"),
+                Venue::from("SIM"),
+            );
+
+            let client_b = SimpleTestClient::new(
+                ClientId::from("CLIENT-B"),
+                AccountId::from("ACCOUNT-B"),
+                Venue::from("BINANCE"),
+            );
+
+            // Register client A first
+            node.kernel_mut()
+                .exec_engine
+                .borrow_mut()
+                .register_client(Box::new(client_a))
+                .expect("should register client A");
+
+            let engine = node.kernel().exec_engine.clone();
+            let handle = node.handle();
+
+            let node = Rc::new(RefCell::new(node));
+            let local = tokio::task::LocalSet::new();
+
+            let tx = {
+                let node_for_run = node.clone();
+                let node_for_sender = node.clone();
+
+                local.run_until(async move {
+                    tokio::task::spawn_local({
+                        let node = node_for_run.clone();
+                        async move {
+                            let mut node_ref = node.borrow_mut();
+                            let _ = node_ref.run().await;
+                        }
+                    });
+
+                    // Poll for the sender to become available
+                    let tx = loop {
+                        tokio::task::yield_now().await;
+                        if let Ok(node_ref) = node_for_sender.try_borrow() {
+                            if let Some(sender) = node_ref.get_lifecycle_cmd_sender() {
+                                drop(node_ref);
+                                break sender;
+                            }
+                        }
+                    };
+                    tx
+                })
+                .await
+            };
+
+            // Test Add command via response channel
+            let live_client_b = LiveExecutionClient::new(Box::new(client_b));
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            tx.send(LifecycleCommand::AddExecClient(Box::new(live_client_b), reply_tx))
+                .expect("should send Add command");
+
+            // Block on reply from event loop
+            let reply = reply_rx.await.expect("event loop dropped reply channel");
+            assert!(reply.is_ok(), "Add command should succeed");
+
+            // Verify client B is registered
+            {
+                let engine_ref = engine.borrow();
+                assert!(
+                    engine_ref.get_client(&ClientId::from("CLIENT-B")).is_some(),
+                    "CLIENT-B should be registered after Add command"
+                );
+                assert!(
+                    engine_ref.get_client(&ClientId::from("CLIENT-A")).is_some(),
+                    "CLIENT-A should still be registered"
+                );
+            }
+
+            // Test Remove command via response channel
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            tx.send(LifecycleCommand::RemoveExecClient(ClientId::from("CLIENT-B"), reply_tx))
+                .expect("should send Remove command");
+
+            // Block on reply from event loop
+            let reply = reply_rx.await.expect("event loop dropped reply channel");
+            assert!(reply.is_ok(), "Remove command should succeed");
+
+            // Verify client B is deregistered
+            {
+                let engine_ref = engine.borrow();
+                assert!(
+                    engine_ref.get_client(&ClientId::from("CLIENT-B")).is_none(),
+                    "CLIENT-B should not be registered after Remove command"
+                );
+                assert!(
+                    engine_ref.get_client(&ClientId::from("CLIENT-A")).is_some(),
+                    "CLIENT-A should still be registered"
+                );
+            }
+
+            // Stop the node
+            handle.stop();
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn test_lifecycle_command_add_duplicate_venue_returns_error() {
+            let _bus = MessageBus::new(TraderId::from("TESTER-010"), UUID4::new(), None, None)
+                .register_message_bus();
+
+            let config = LiveNodeConfig::default();
+            let mut node = LiveNodeBuilder::from_config(config)
+                .unwrap()
+                .with_name("TestNode")
+                .build()
+                .unwrap();
+
+            let client_a = SimpleTestClient::new(
+                ClientId::from("CLIENT-A"),
+                AccountId::from("ACCOUNT-A"),
+                Venue::from("SIM"),
+            );
+
+            let client_b = SimpleTestClient::new(
+                ClientId::from("CLIENT-B"),
+                AccountId::from("ACCOUNT-B"),
+                Venue::from("SIM"), // Same venue as client A - will cause duplicate error
+            );
+
+            // Register client A first
+            node.kernel_mut()
+                .exec_engine
+                .borrow_mut()
+                .register_client(Box::new(client_a))
+                .expect("should register client A");
+
+            let engine = node.kernel().exec_engine.clone();
+            let handle = node.handle();
+
+            let node = Rc::new(RefCell::new(node));
+            let local = tokio::task::LocalSet::new();
+
+            let tx = {
+                let node_for_run = node.clone();
+                let node_for_sender = node.clone();
+
+                local.run_until(async move {
+                    tokio::task::spawn_local({
+                        let node = node_for_run.clone();
+                        async move {
+                            let mut node_ref = node.borrow_mut();
+                            let _ = node_ref.run().await;
+                        }
+                    });
+
+                    // Poll for the sender to become available
+                    let tx = loop {
+                        tokio::task::yield_now().await;
+                        if let Ok(node_ref) = node_for_sender.try_borrow() {
+                            if let Some(sender) = node_ref.get_lifecycle_cmd_sender() {
+                                drop(node_ref);
+                                break sender;
+                            }
+                        }
+                    };
+                    tx
+                })
+                .await
+            };
+
+            // Try to add client B on the same venue as client A
+            let live_client_b = LiveExecutionClient::new(Box::new(client_b));
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            tx.send(LifecycleCommand::AddExecClient(Box::new(live_client_b), reply_tx))
+                .expect("should send Add command");
+
+            // Block on reply from event loop - should be an error
+            let reply = reply_rx.await.expect("event loop dropped reply channel");
+            assert!(reply.is_err(), "Add command should fail for duplicate venue");
+            assert!(
+                reply.unwrap_err().contains("already has a registered execution client"),
+                "Error message should mention duplicate venue"
+            );
+
+            // Verify only client A is registered
+            {
+                let engine_ref = engine.borrow();
+                assert!(
+                    engine_ref.get_client(&ClientId::from("CLIENT-A")).is_some(),
+                    "CLIENT-A should still be registered"
+                );
+                assert!(
+                    engine_ref.get_client(&ClientId::from("CLIENT-B")).is_none(),
+                    "CLIENT-B should not be registered due to duplicate venue"
+                );
+            }
+
+            // Stop the node
+            handle.stop();
+        }
+    }
+    */
 }

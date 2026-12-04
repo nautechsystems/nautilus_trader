@@ -2158,6 +2158,10 @@ impl ExecutionManager {
         }
     }
 
+    pub(crate) fn deregister_submission_retention(&mut self, client_id: ClientId) {
+        self.submission_retention.shift_remove(&client_id);
+    }
+
     fn submission_retention_enabled(
         &self,
         client_order_id: ClientOrderId,
@@ -9651,6 +9655,27 @@ mod tests {
                     client_id
                 ])))
             );
+        }
+
+        #[rstest]
+        fn test_deregister_submission_retention_removes_client() {
+            let mut manager = ExecutionManager::new(
+                Rc::new(RefCell::new(VirtualClock::new())),
+                Rc::new(RefCell::new(Cache::default())),
+                ExecutionManagerConfig::default(),
+            )
+            .expect("failed to create ExecutionManager");
+
+            let client_id = ClientId::from("TEST-CLIENT");
+            let account_id = AccountId::from("TEST-001");
+
+            manager.submission_retention.insert(client_id, account_id);
+
+            assert!(manager.submission_retention.contains_key(&client_id));
+
+            manager.deregister_submission_retention(client_id);
+
+            assert!(!manager.submission_retention.contains_key(&client_id));
         }
     }
 }

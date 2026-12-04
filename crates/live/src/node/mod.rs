@@ -118,6 +118,8 @@ use nautilus_core::{
     datetime::{mins_to_secs, secs_to_nanos_unchecked},
 };
 use nautilus_execution::client::ExecutionClientAdapter;
+#[cfg(feature = "python")]
+use nautilus_model::enums::OmsType;
 #[cfg(test)]
 use nautilus_model::reports::OrderStatusReport;
 use nautilus_model::{
@@ -130,12 +132,18 @@ use nautilus_network::mode::ReconnectRequestOutcome;
 #[cfg(feature = "python")]
 use nautilus_system::trader::Trader;
 use nautilus_system::{config::NautilusKernelConfig, kernel::NautilusKernel};
+#[cfg(feature = "python")]
+use nautilus_trading::python::strategy::PyStrategy;
 use nautilus_trading::{
     ExecutionAlgorithm, ExecutionAlgorithmNative,
     strategy::{Strategy, StrategyNative},
 };
+#[cfg(feature = "python")]
+use pyo3::{Py, PyAny, PyErr, PyRefMut, Python, prelude::PyAnyMethods};
 use tabled::{builder::Builder, settings::Style};
 
+#[cfg(feature = "python")]
+use crate::python::node::extract_external_order_instrument_ids_config_attr;
 use crate::{
     dispatch::drain_callbacks,
     execution::{
@@ -214,6 +222,7 @@ pub struct LiveNode {
     external_msgbus: Option<ExternalMessageBusIngress>,
     stream_processors: Vec<StreamProcessor>,
     shutdown_deadline: Option<dst::time::Instant>,
+    lifecycle_cmd_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::command::LifecycleCommand>>,
     #[cfg(feature = "plugin")]
     plugins: plugin::NodePlugins,
 
@@ -243,6 +252,8 @@ impl LiveNode {
             exec_manager.register_submission_retention(client);
         }
 
+        let lifecycle_cmd_tx = Some(runner.get_lifecycle_cmd_sender());
+
         Self {
             kernel,
             runner: Some(runner),
@@ -256,6 +267,7 @@ impl LiveNode {
             external_msgbus,
             stream_processors: Vec::new(),
             shutdown_deadline: None,
+            lifecycle_cmd_tx,
             #[cfg(feature = "plugin")]
             plugins: plugin::NodePlugins,
             _process_owner: process_owner,
@@ -324,6 +336,8 @@ impl LiveNode {
             exec_manager_config,
         )?;
 
+        let lifecycle_cmd_tx = Some(runner.get_lifecycle_cmd_sender());
+
         let node = Self {
             kernel,
             runner: Some(runner),
@@ -337,6 +351,7 @@ impl LiveNode {
             external_msgbus: None,
             stream_processors: Vec::new(),
             shutdown_deadline: None,
+            lifecycle_cmd_tx,
             #[cfg(feature = "plugin")]
             plugins: plugin::NodePlugins,
             _process_owner: process_owner,
@@ -398,6 +413,16 @@ impl LiveNode {
     #[must_use]
     pub fn handle(&self) -> LiveNodeHandle {
         self.handle.clone()
+    }
+
+    /// Returns a sender for lifecycle commands (execution client add/remove).
+    ///
+    /// This sender is populated during node startup. Returns `None` if the node has not been run yet.
+    #[must_use]
+    pub fn get_lifecycle_cmd_sender(
+        &self,
+    ) -> Option<tokio::sync::mpsc::UnboundedSender<crate::command::LifecycleCommand>> {
+        self.lifecycle_cmd_tx.clone()
     }
 
     /// Adds a callback for supported typed external messages.
@@ -626,6 +651,217 @@ impl LiveNode {
         if let Err(e) = actor::clear_callbacks() {
             log::error!("Failed to clear callback dispatch during disposal: {e}");
         }
+    }
+
+    /// Registers a new execution client at runtime with full reconciliation.
+    ///
+    /// Performs venue guard check (one account per venue), registration, routing setup,
+    /// report task startup, connection, mass status generation, and reconciliation.
+    /// On any failure after registration, fully rolls back the client.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if venue is already registered, registration fails, connection fails,
+    /// or reconciliation fails.
+    fn rollback_added_exec_client(&mut self, client_id: ClientId) {
+        {
+            let mut engine = self.kernel.exec_engine.borrow_mut();
+            let _ = engine.deregister_client(client_id);
+        }
+        self.exec_manager.deregister_submission_retention(client_id);
+        self.exec_clients.retain(|c| c.client_id() != client_id);
+    }
+
+    pub async fn add_exec_client_live(
+        &mut self,
+        client: LiveExecutionClient,
+    ) -> anyhow::Result<()> {
+        let client_id = client.client_id();
+        let venue = client.venue();
+
+        // Register the client with the engine
+        {
+            let mut engine = self.kernel.exec_engine.borrow_mut();
+            engine.register_client(Box::new(client.clone()))?;
+        }
+
+        // Set venue routing only if this is the first client for this venue
+        {
+            let mut engine = self.kernel.exec_engine.borrow_mut();
+            let existing_client_count = engine
+                .get_all_clients()
+                .iter()
+                .filter(|c| c.venue() == venue)
+                .count();
+
+            // Only register venue routing if this is the first client on this venue
+            if existing_client_count == 1 {
+                if let Err(e) = engine.register_venue_routing(client_id, venue) {
+                    // Rollback on routing failure
+                    drop(engine);
+                    self.rollback_added_exec_client(client_id);
+                    return Err(e);
+                }
+            }
+        }
+
+        // Add to exec_clients and start report tasks (mirror build pattern)
+        self.exec_clients.push(client.clone());
+        self.exec_manager.register_submission_retention(&client);
+
+        // Connect the client
+        {
+            let mut engine = self.kernel.exec_engine.borrow_mut();
+            if let Err(e) = engine.connect_client(client_id).await {
+                // Rollback on connect failure
+                drop(engine);
+                self.rollback_added_exec_client(client_id);
+                return Err(e);
+            }
+        }
+
+        // Generate mass status and reconcile (only for this client)
+        let lookback_mins = self
+            .config
+            .exec_engine
+            .reconciliation_lookback_mins
+            .map(u64::from);
+        let remaining = self.config.timeout_connection;
+
+        let mass_status_result = dst::time::timeout(remaining, async {
+            self.kernel
+                .exec_engine
+                .borrow_mut()
+                .generate_mass_status(&client_id, lookback_mins)
+                .await
+        })
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("Timeout reached while requesting mass status from {client_id}")
+        })?;
+
+        match mass_status_result {
+            Ok(Some(mass_status)) => {
+                log_info!(
+                    "Reconciling ExecutionMassStatus for {}",
+                    client_id,
+                    color = LogColor::Blue
+                );
+
+                let result = self
+                    .exec_manager
+                    .reconcile_execution_mass_status(&mass_status, &self.kernel.exec_engine);
+
+                anyhow::ensure!(
+                    self.kernel
+                        .exec_engine
+                        .borrow()
+                        .get_client(&client_id)
+                        .is_some(),
+                    "Execution client {client_id} disappeared during reconciliation",
+                );
+
+                if result.events.is_empty() {
+                    log_info!(
+                        "Reconciliation for {} succeeded",
+                        client_id,
+                        color = LogColor::Blue
+                    );
+                } else {
+                    log::info!(
+                        color = LogColor::Blue as u8;
+                        "Reconciliation for {} processed {} events",
+                        client_id,
+                        result.events.len()
+                    );
+                }
+
+                // Register external orders with execution clients for tracking
+                if !result.external_orders.is_empty() {
+                    let exec_engine = self.kernel.exec_engine.borrow();
+
+                    let source_client = exec_engine.get_client(&client_id).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Execution client {client_id} disappeared during reconciliation"
+                        )
+                    })?;
+
+                    for external in result.external_orders {
+                        source_client.register_external_order(
+                            external.client_order_id,
+                            external.venue_order_id,
+                            external.instrument_id,
+                            external.strategy_id,
+                            external.ts_init,
+                        );
+                    }
+                }
+            }
+            Ok(None) => {
+                log::warn!(
+                    "No mass status available from {client_id} \
+                     (likely adapter error when generating reports)"
+                );
+            }
+            Err(e) => {
+                // Rollback on reconciliation error
+                self.rollback_added_exec_client(client_id);
+                return Err(e).context(format!("Failed to get mass status from {client_id}"));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Remove an execution client from the running node.
+    ///
+    /// Disconnects the client, stops its report tasks, deregisters it from the engine,
+    /// and removes it from the node's client list. The client's cached orders and positions
+    /// are left intact (not cancelled or flattened).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the client_id is not registered.
+    pub async fn remove_exec_client(&mut self, client_id: ClientId) -> anyhow::Result<()> {
+        // Check if client exists
+        {
+            let engine = self.kernel.exec_engine.borrow();
+            if engine.get_client(&client_id).is_none() {
+                anyhow::bail!("No execution client registered with ID {client_id}");
+            }
+        }
+
+        // Find and disconnect the LiveExecutionClient
+        if let Some(pos) = self
+            .exec_clients
+            .iter()
+            .position(|c| c.client_id() == client_id)
+        {
+            let client = &mut self.exec_clients[pos];
+            if let Err(e) = client.disconnect().await {
+                log::warn!("Error disconnecting client {client_id}: {e}");
+            }
+        }
+
+        // Stop report tasks
+        self.exec_manager.deregister_submission_retention(client_id);
+
+        // Deregister from engine
+        {
+            let mut engine = self.kernel.exec_engine.borrow_mut();
+            engine.deregister_client(client_id)?;
+        }
+
+        // Remove from exec_clients list
+        if let Some(pos) = self
+            .exec_clients
+            .iter()
+            .position(|c| c.client_id() == client_id)
+        {
+            self.exec_clients.remove(pos);
+        }
+
+        Ok(())
     }
 
     async fn process_runner_until(&mut self, deadline: dst::time::Instant) -> usize {
@@ -1163,6 +1399,9 @@ impl LiveNode {
         runner.bind_senders_for_node(self.handle.clone());
         let deferred_exec_events = std::mem::take(&mut self.deferred_exec_events);
 
+        // Capture the lifecycle command sender before consuming the runner
+        self.lifecycle_cmd_tx = Some(runner.get_lifecycle_cmd_sender());
+
         let AsyncRunnerChannels {
             mut time_evt_rx,
             mut system_evt_rx,
@@ -1171,6 +1410,7 @@ impl LiveNode {
             mut exec_cmd_rx,
             mut data_evt_rx,
             mut data_cmd_rx,
+            mut lifecycle_cmd_rx,
         } = runner.take_channels();
 
         let metrics = self.handle.metrics.clone();
@@ -1829,6 +2069,49 @@ impl LiveNode {
                     }
 
                     self.process_exec_command(cmd);
+                    record_runner_dispatch(
+                        &metrics,
+                        SystemChannel::ExecCommands,
+                        dispatch_start,
+                        metrics_start,
+                    );
+                }
+                Some(cmd) = lifecycle_cmd_rx.recv() => {
+                    skip_time = false;
+                    let dispatch_start = dst::time::Instant::now();
+
+                    if is_shutting_down {
+                        log::debug!("Residual lifecycle command: {cmd:?}");
+                        residual_events += 1;
+                    }
+
+                    // Process command and send result back through reply channel
+                    use crate::command::LifecycleCommand;
+                    match cmd {
+                        LifecycleCommand::AddExecClient(client, reply_tx) => {
+                            let result = self.add_exec_client_live(*client).await
+                                .map_err(|e| e.to_string());
+                            let _ = reply_tx.send(result);
+                        }
+                        LifecycleCommand::RemoveExecClient(client_id, reply_tx) => {
+                            let result = self.remove_exec_client(client_id).await
+                                .map_err(|e| e.to_string());
+                            let _ = reply_tx.send(result);
+                        }
+                        #[cfg(feature = "python")]
+                        LifecycleCommand::AddStrategy(strategy, reply_tx) => {
+                            let result = self.add_strategy_python(strategy)
+                                .map_err(|e| e.to_string());
+                            let _ = reply_tx.send(result);
+                        }
+                        #[cfg(feature = "python")]
+                        LifecycleCommand::RemoveStrategy(strategy_id, reply_tx) => {
+                            let result = self.remove_strategy(strategy_id)
+                                .map_err(|e| e.to_string());
+                            let _ = reply_tx.send(result);
+                        }
+                    }
+
                     record_runner_dispatch(
                         &metrics,
                         SystemChannel::ExecCommands,
@@ -3063,6 +3346,109 @@ impl LiveNode {
         }
 
         Ok(())
+    }
+
+    /// Registers a Python strategy instance on the trader.
+    ///
+    /// Unlike [`add_strategy`](Self::add_strategy), this does not reject a running node, so it can
+    /// be driven from the event loop to add a strategy to a live node. It mirrors the native path:
+    /// prepare the instance, register any external order claims, commit, and register an OMS type
+    /// override. A failed commit rolls back the external order claims.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the strategy ID is already registered, the configured external order
+    /// claims conflict, or the commit fails.
+    #[cfg(feature = "python")]
+    pub fn add_strategy_python(&mut self, strategy: Py<PyAny>) -> anyhow::Result<()> {
+        let strategy_id = self
+            .kernel
+            .trader
+            .borrow_mut()
+            .prepare_python_strategy_instance(&strategy)?;
+
+        let (external_order_instrument_ids, oms_type) = Python::attach(
+            |py| -> anyhow::Result<(Option<Vec<InstrumentId>>, Option<OmsType>)> {
+                let bound = strategy.bind(py);
+                let config_obj = bound
+                    .getattr("config")
+                    .ok()
+                    .filter(|config| !config.is_none());
+
+                let mut py_strategy_ref = bound
+                    .extract::<PyRefMut<PyStrategy>>()
+                    .map_err(Into::<PyErr>::into)
+                    .map_err(|e| anyhow::anyhow!("Failed to extract PyStrategy: {e}"))?;
+
+                if let Some(config_obj) = config_obj.as_ref()
+                    && let Some(claims) =
+                        extract_external_order_instrument_ids_config_attr(config_obj)?
+                {
+                    py_strategy_ref.set_external_order_instrument_ids(Some(claims));
+                }
+
+                let claims = py_strategy_ref.external_order_instrument_ids();
+                let oms_type = config_obj
+                    .as_ref()
+                    .and_then(|cfg| cfg.getattr("oms_type").ok())
+                    .filter(|value| !value.is_none())
+                    .and_then(|value| value.extract::<OmsType>().ok());
+
+                Ok((claims, oms_type))
+            },
+        )?;
+
+        let external_order_instrument_ids =
+            external_order_instrument_ids.filter(|claims| !claims.is_empty());
+        if let Some(claims) = &external_order_instrument_ids {
+            self.register_external_order_claims(strategy_id, claims)?;
+        }
+
+        if let Err(commit_error) = self
+            .kernel
+            .trader
+            .borrow_mut()
+            .commit_python_strategy_instance(&strategy)
+        {
+            if let Some(instrument_ids) = external_order_instrument_ids.as_deref()
+                && let Err(rollback_error) =
+                    self.rollback_external_order_claims(strategy_id, instrument_ids)
+            {
+                anyhow::bail!(
+                    "Failed to add strategy {strategy_id}: {commit_error}; failed to roll back external order claims: {rollback_error}"
+                );
+            }
+
+            return Err(commit_error);
+        }
+
+        if let Some(oms_type) = oms_type {
+            self.kernel
+                .exec_engine
+                .borrow_mut()
+                .register_oms_type(strategy_id, oms_type);
+        }
+
+        log::info!("Registered Python strategy {strategy_id}");
+        Ok(())
+    }
+
+    /// Removes the strategy with the given `strategy_id` from the trader.
+    ///
+    /// Stops and disposes the strategy and clears its external order claims and subscriptions.
+    /// Open orders and positions are left in the cache as-is, mirroring
+    /// [`remove_exec_client`](Self::remove_exec_client). Can be driven from the event loop to
+    /// remove a strategy from a live node.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the strategy is not registered or disposal fails.
+    #[cfg(feature = "python")]
+    pub fn remove_strategy(&mut self, strategy_id: StrategyId) -> anyhow::Result<()> {
+        self.kernel
+            .trader
+            .borrow_mut()
+            .remove_strategy(&strategy_id)
     }
 
     /// Registers external order claims in the shared cache.

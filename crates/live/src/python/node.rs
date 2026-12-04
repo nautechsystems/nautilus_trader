@@ -54,9 +54,8 @@ use nautilus_core::{
     UUID4,
     python::{to_pyruntime_err, to_pyvalue_err},
 };
-use nautilus_model::{
-    enums::OmsType,
-    identifiers::{ActorId, ExecAlgorithmId, InstrumentId, StrategyId, TraderId},
+use nautilus_model::identifiers::{
+    ActorId, ClientId, ExecAlgorithmId, InstrumentId, StrategyId, TraderId,
 };
 use nautilus_portfolio::{config::PortfolioConfig, python::PyPortfolio};
 use nautilus_system::get_global_pyo3_registry;
@@ -88,10 +87,12 @@ use super::client::{PythonClientConfig, PythonClients, PythonDataFactory, Python
 pub use crate::node::NodeState;
 use crate::{
     builder::LiveNodeBuilder,
+    command::LifecycleCommand,
     config::{
         LiveDataEngineConfig, LiveExecutionEngineConfig, LiveNodeConfig, LiveRiskEngineConfig,
         PluginConfig,
     },
+    execution::client::LiveExecutionClient,
     node::{LiveNode, LiveNodeHandle, NodeRunMode, ProcessOwner, config::RoutingConfig},
     python::config::{coerce_json_config, json_value_to_py},
 };
@@ -102,6 +103,24 @@ use crate::{
 /// remainder of a hosted run. Every method then fails with a clear error rather than aliasing the
 /// node the run future is driving. Capture `cache`, `portfolio`, and `handle` before starting a
 /// hosted run; each is an independent handle that stays usable while the node runs.
+/// State captured before `run_async` takes the node, so runtime exec-client add/remove
+/// can still build a client and enqueue lifecycle commands while the node is running.
+/// All fields are single-thread (`Rc`); `PyLiveNode` is `unsendable`, so this never crosses threads.
+struct CapturedRunState {
+    lifecycle_tx: tokio::sync::mpsc::UnboundedSender<LifecycleCommand>,
+    trader_id: TraderId,
+    cache: Rc<RefCell<nautilus_common::cache::Cache>>,
+    clock: Rc<RefCell<dyn nautilus_common::clock::Clock>>,
+}
+
+impl std::fmt::Debug for CapturedRunState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CapturedRunState")
+            .field("trader_id", &self.trader_id)
+            .finish_non_exhaustive()
+    }
+}
+
 #[pyo3::pyclass(module = "nautilus_trader.live", name = "LiveNode", unsendable)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
 #[derive(Debug)]
@@ -110,6 +129,7 @@ pub struct PyLiveNode {
     clients: PythonClients,
     inner: Rc<RefCell<Option<LiveNode>>>,
     handle: LiveNodeHandle,
+    run_state: RefCell<Option<CapturedRunState>>,
 }
 
 impl PyLiveNode {
@@ -122,7 +142,58 @@ impl PyLiveNode {
             clients: PythonClients::default(),
             inner: Rc::new(RefCell::new(Some(node))),
             handle,
+            run_state: RefCell::new(None),
         }
+    }
+
+    /// Captures the lifecycle sender + kernel refs before a hosted run takes the node, so
+    /// `add_exec_client_live_async` / `remove_exec_client_async` keep working during the run.
+    fn capture_run_state(&self) -> PyResult<()> {
+        let node = self.node()?;
+        let lifecycle_tx = node.get_lifecycle_cmd_sender().ok_or_else(|| {
+            to_pyruntime_err("Failed to get lifecycle sender: node has not been run yet")
+        })?;
+        *self.run_state.borrow_mut() = Some(CapturedRunState {
+            lifecycle_tx,
+            trader_id: node.trader_id(),
+            cache: node.kernel().cache(),
+            clock: node.kernel().clock(),
+        });
+        Ok(())
+    }
+
+    /// Resolves the lifecycle context from the live node if present, else from the state
+    /// captured before the run took the node.
+    fn lifecycle_ctx(
+        &self,
+    ) -> PyResult<(
+        tokio::sync::mpsc::UnboundedSender<LifecycleCommand>,
+        TraderId,
+        Rc<RefCell<nautilus_common::cache::Cache>>,
+        Rc<RefCell<dyn nautilus_common::clock::Clock>>,
+    )> {
+        if let Ok(node) = self.node() {
+            let lifecycle_tx = node.get_lifecycle_cmd_sender().ok_or_else(|| {
+                to_pyruntime_err("Failed to get lifecycle sender: node has not been run yet")
+            })?;
+            return Ok((
+                lifecycle_tx,
+                node.trader_id(),
+                node.kernel().cache(),
+                node.kernel().clock(),
+            ));
+        }
+        if let Some(rs) = self.run_state.borrow().as_ref() {
+            return Ok((
+                rs.lifecycle_tx.clone(),
+                rs.trader_id,
+                rs.cache.clone(),
+                rs.clock.clone(),
+            ));
+        }
+        Err(to_pyruntime_err(
+            "Node not available; run the node before adding or removing execution clients",
+        ))
     }
 
     fn node(&self) -> PyResult<Ref<'_, LiveNode>> {
@@ -1029,6 +1100,10 @@ impl PyLiveNode {
             ));
         }
 
+        // Capture lifecycle sender + kernel refs before the run takes the node, so runtime
+        // exec-client add/remove keep working while the node is owned by the hosted run.
+        self.capture_run_state()?;
+
         // Everything fallible happens before the node is taken, so a failure here cannot strand
         // it. `PyNodeRun` restores the node on drop, covering the paths after this point.
         let driver = node_run_driver(py)?.clone_ref(py);
@@ -1291,87 +1366,9 @@ impl PyLiveNode {
 
         log::debug!("`add_strategy` with a constructed instance");
 
-        let strategy = strategy.clone().unbind();
-
-        let strategy_id = self
-            .node_mut()?
-            .kernel_mut()
-            .trader
-            .borrow_mut()
-            .prepare_python_strategy_instance(&strategy)
-            .map_err(to_pyruntime_err)?;
-
-        let (external_order_instrument_ids, oms_type) = Python::attach(
-            |py| -> anyhow::Result<(Option<Vec<InstrumentId>>, Option<OmsType>)> {
-                let bound = strategy.bind(py);
-                let config_obj = bound
-                    .getattr("config")
-                    .ok()
-                    .filter(|config| !config.is_none());
-
-                let mut py_strategy_ref = bound
-                    .extract::<PyRefMut<PyStrategy>>()
-                    .map_err(Into::<PyErr>::into)
-                    .map_err(|e| anyhow::anyhow!("Failed to extract PyStrategy: {e}"))?;
-
-                if let Some(config_obj) = config_obj.as_ref()
-                    && let Some(claims) =
-                        extract_external_order_instrument_ids_config_attr(config_obj)?
-                {
-                    py_strategy_ref.set_external_order_instrument_ids(Some(claims));
-                }
-
-                let claims = py_strategy_ref.external_order_instrument_ids();
-                let oms_type = config_obj
-                    .as_ref()
-                    .and_then(|cfg| cfg.getattr("oms_type").ok())
-                    .filter(|value| !value.is_none())
-                    .and_then(|value| value.extract::<OmsType>().ok());
-
-                Ok((claims, oms_type))
-            },
-        )
-        .map_err(to_pyruntime_err)?;
-
-        let external_order_instrument_ids =
-            external_order_instrument_ids.filter(|claims| !claims.is_empty());
-        if let Some(claims) = &external_order_instrument_ids {
-            self.node_mut()?
-                .register_external_order_claims(strategy_id, claims)
-                .map_err(to_pyruntime_err)?;
-        }
-
-        let commit_result = self
-            .node_mut()?
-            .kernel_mut()
-            .trader
-            .borrow_mut()
-            .commit_python_strategy_instance(&strategy);
-
-        if let Err(commit_error) = commit_result {
-            if let Some(instrument_ids) = external_order_instrument_ids.as_deref()
-                && let Err(rollback_error) = self
-                    .node_mut()?
-                    .rollback_external_order_claims(strategy_id, instrument_ids)
-            {
-                return Err(to_pyruntime_err(format!(
-                    "Failed to add strategy {strategy_id}: {commit_error}; failed to roll back external order claims: {rollback_error}"
-                )));
-            }
-
-            return Err(to_pyruntime_err(commit_error));
-        }
-
-        if let Some(oms_type) = oms_type {
-            self.node_mut()?
-                .kernel()
-                .exec_engine
-                .borrow_mut()
-                .register_oms_type(strategy_id, oms_type);
-        }
-
-        log::info!("Registered Python strategy {strategy_id}");
-        Ok(())
+        self.node_mut()?
+            .add_strategy_python(strategy.clone().unbind())
+            .map_err(to_pyruntime_err)
     }
 
     #[pyo3(name = "add_strategy_from_config")]
@@ -1524,6 +1521,239 @@ impl PyLiveNode {
             ),
             self.py_is_running()
         )
+    }
+
+    /// Adds an execution client to a running node via the lifecycle command channel.
+    ///
+    /// Builds a client from the factory and config using the same pattern as the builder,
+    /// then enqueues it for registration through the running node's event loop.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The node is not running.
+    /// - The factory extraction or client creation fails.
+    /// - A client for the same venue is already registered.
+    /// - Sending the lifecycle command fails.
+    #[pyo3(name = "py_add_exec_client_live", signature = (factory, config))]
+    fn py_add_exec_client_live(&self, factory: Py<PyAny>, config: Py<PyAny>) -> PyResult<()> {
+        if !self.handle.is_running() {
+            return Err(to_pyruntime_err(
+                "Node is not running; add clients to a running node",
+            ));
+        }
+
+        Python::attach(|py| -> PyResult<()> {
+            let registry = get_global_pyo3_registry();
+            let node = self.node()?;
+
+            // Extract factory and config using the same pattern as the builder
+            let boxed_factory = registry.extract_exec_factory(py, factory.clone_ref(py))?;
+            let boxed_config = registry.extract_config(py, config.clone_ref(py))?;
+
+            // Get the factory name for the client ID
+            let factory_name = factory
+                .getattr(py, "name")?
+                .call0(py)?
+                .extract::<String>(py)?;
+            let client_id = ClientId::new(factory_name);
+
+            // Extract trader_id, cache, and clock from the running node's kernel
+            let trader_id = node.trader_id();
+            let clock = node.kernel().clock();
+
+            // Create the client using the factory, mirroring the builder pattern
+            let boxed_client = boxed_factory
+                .create(
+                    trader_id,
+                    &client_id.to_string(),
+                    &*boxed_config,
+                    node.kernel().cache().clone().into(),
+                    clock,
+                )
+                .map_err(|e| to_pyruntime_err(format!("Failed to create execution client: {e}")))?;
+
+            let client = LiveExecutionClient::new(boxed_client);
+
+            // Get the lifecycle sender
+            let lifecycle_tx = node.get_lifecycle_cmd_sender().ok_or_else(|| {
+                to_pyruntime_err("Failed to get lifecycle sender: node has not been run yet")
+            })?;
+
+            // Enqueue Add command and await reply
+            Self::send_lifecycle_command_and_await(py, &lifecycle_tx, |reply_tx| {
+                LifecycleCommand::AddExecClient(Box::new(client), reply_tx)
+            })
+        })
+    }
+
+    /// Removes an execution client from a running node via the lifecycle command channel.
+    ///
+    /// Enqueues a removal command for the specified client ID, which the running node's
+    /// event loop will process to unregister the client.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The node is not running.
+    /// - The client ID is invalid.
+    /// - Sending the lifecycle command fails.
+    #[pyo3(name = "py_remove_exec_client")]
+    fn py_remove_exec_client(&self, client_id: &str) -> PyResult<()> {
+        if !self.handle.is_running() {
+            return Err(to_pyruntime_err(
+                "Node is not running; remove clients from a running node",
+            ));
+        }
+
+        Python::attach(|py| -> PyResult<()> {
+            let node = self.node()?;
+            let client_id = ClientId::new(client_id);
+
+            let lifecycle_tx = node.get_lifecycle_cmd_sender().ok_or_else(|| {
+                to_pyruntime_err("Failed to get lifecycle sender: node has not been run yet")
+            })?;
+
+            Self::send_lifecycle_command_and_await(py, &lifecycle_tx, |reply_tx| {
+                LifecycleCommand::RemoveExecClient(client_id, reply_tx)
+            })
+        })
+    }
+
+    /// Async variant of `py_add_exec_client_live` for use on a host asyncio loop
+    /// (`run_async`). Returns an awaitable that resolves once the running node's event
+    /// loop has processed the add and reconciled, or raises with the real failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node is not running, the client cannot be built, or the
+    /// add fails on the event loop (duplicate venue, connect, or reconcile).
+    #[pyo3(name = "add_exec_client_live_async")]
+    fn py_add_exec_client_live_async<'py>(
+        &self,
+        py: Python<'py>,
+        factory: Py<PyAny>,
+        config: Py<PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if !self.handle.is_running() {
+            return Err(to_pyruntime_err(
+                "Node is not running; add clients to a running node",
+            ));
+        }
+
+        let (lifecycle_tx, trader_id, cache, clock) = self.lifecycle_ctx()?;
+        let (_client_id, client) =
+            Self::build_live_exec_client(py, &factory, &config, trader_id, &cache, clock)?;
+        let reply_rx = Self::enqueue_lifecycle_command(&lifecycle_tx, |reply_tx| {
+            LifecycleCommand::AddExecClient(Box::new(client), reply_tx)
+        })?;
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            reply_rx
+                .await
+                .map_err(|_| to_pyruntime_err("Event loop dropped reply channel"))?
+                .map_err(to_pyruntime_err)?;
+            Ok(())
+        })
+    }
+
+    /// Async variant of `py_remove_exec_client` for use on a host asyncio loop.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node is not running or the removal fails on the event loop.
+    #[pyo3(name = "remove_exec_client_async")]
+    fn py_remove_exec_client_async<'py>(
+        &self,
+        py: Python<'py>,
+        client_id: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if !self.handle.is_running() {
+            return Err(to_pyruntime_err(
+                "Node is not running; remove clients from a running node",
+            ));
+        }
+
+        let client_id = ClientId::new(client_id);
+        let (lifecycle_tx, _trader_id, _cache, _clock) = self.lifecycle_ctx()?;
+        let reply_rx = Self::enqueue_lifecycle_command(&lifecycle_tx, |reply_tx| {
+            LifecycleCommand::RemoveExecClient(client_id, reply_tx)
+        })?;
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            reply_rx
+                .await
+                .map_err(|_| to_pyruntime_err("Event loop dropped reply channel"))?
+                .map_err(to_pyruntime_err)?;
+            Ok(())
+        })
+    }
+
+    /// Adds a strategy to a running node on a host asyncio loop (`run_async`).
+    ///
+    /// Returns an awaitable that resolves once the running node's event loop has registered the
+    /// strategy, or raises with the real failure (duplicate ID, claim conflict, or commit error).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node is not running or the registration fails on the event loop.
+    #[pyo3(name = "add_strategy_live_async")]
+    fn py_add_strategy_live_async<'py>(
+        &self,
+        py: Python<'py>,
+        strategy: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if !self.handle.is_running() {
+            return Err(to_pyruntime_err(
+                "Node is not running; add strategies to a running node",
+            ));
+        }
+
+        let strategy = strategy.clone().unbind();
+        let (lifecycle_tx, _trader_id, _cache, _clock) = self.lifecycle_ctx()?;
+        let reply_rx = Self::enqueue_lifecycle_command(&lifecycle_tx, |reply_tx| {
+            LifecycleCommand::AddStrategy(strategy, reply_tx)
+        })?;
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            reply_rx
+                .await
+                .map_err(|_| to_pyruntime_err("Event loop dropped reply channel"))?
+                .map_err(to_pyruntime_err)?;
+            Ok(())
+        })
+    }
+
+    /// Removes a strategy from a running node on a host asyncio loop.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node is not running or the removal fails on the event loop.
+    #[pyo3(name = "remove_strategy_async")]
+    fn py_remove_strategy_async<'py>(
+        &self,
+        py: Python<'py>,
+        strategy_id: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if !self.handle.is_running() {
+            return Err(to_pyruntime_err(
+                "Node is not running; remove strategies from a running node",
+            ));
+        }
+
+        let strategy_id = StrategyId::new(strategy_id);
+        let (lifecycle_tx, _trader_id, _cache, _clock) = self.lifecycle_ctx()?;
+        let reply_rx = Self::enqueue_lifecycle_command(&lifecycle_tx, |reply_tx| {
+            LifecycleCommand::RemoveStrategy(strategy_id, reply_tx)
+        })?;
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            reply_rx
+                .await
+                .map_err(|_| to_pyruntime_err("Event loop dropped reply channel"))?
+                .map_err(to_pyruntime_err)?;
+            Ok(())
+        })
     }
 }
 
@@ -1727,6 +1957,91 @@ impl LiveNode {
 }
 
 impl PyLiveNode {
+    /// Builds a live execution client from a Python factory + config, trying the regular
+    /// execution-factory registry first and falling back to the simulated-factory registry
+    /// (so no-creds simulated adapters like Sandbox also work for runtime add).
+    fn build_live_exec_client(
+        py: Python<'_>,
+        factory: &Py<PyAny>,
+        config: &Py<PyAny>,
+        trader_id: TraderId,
+        cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
+        clock: Rc<RefCell<dyn nautilus_common::clock::Clock>>,
+    ) -> PyResult<(ClientId, LiveExecutionClient)> {
+        let registry = get_global_pyo3_registry();
+        let boxed_config = registry.extract_config(py, config.clone_ref(py))?;
+        let factory_name = factory
+            .getattr(py, "name")?
+            .call0(py)?
+            .extract::<String>(py)?;
+        let client_id = ClientId::new(factory_name);
+
+        let boxed_client = match registry.extract_exec_factory(py, factory.clone_ref(py)) {
+            Ok(f) => f
+                .create(
+                    trader_id,
+                    &client_id.to_string(),
+                    &*boxed_config,
+                    cache.clone().into(),
+                    clock,
+                )
+                .map_err(|e| to_pyruntime_err(format!("Failed to create execution client: {e}")))?,
+            Err(_) => {
+                let f = registry.extract_sim_exec_factory(py, factory.clone_ref(py))?;
+                f.create(
+                    trader_id,
+                    &client_id.to_string(),
+                    &*boxed_config,
+                    cache.clone(),
+                )
+                .map_err(|e| {
+                    to_pyruntime_err(format!("Failed to create simulated execution client: {e}"))
+                })?
+            }
+        };
+
+        Ok((client_id, LiveExecutionClient::new(boxed_client)))
+    }
+
+    fn enqueue_lifecycle_command<F>(
+        sender: &tokio::sync::mpsc::UnboundedSender<LifecycleCommand>,
+        make_cmd: F,
+    ) -> PyResult<tokio::sync::oneshot::Receiver<crate::command::LifecycleCommandResponse>>
+    where
+        F: FnOnce(
+            tokio::sync::oneshot::Sender<crate::command::LifecycleCommandResponse>,
+        ) -> LifecycleCommand,
+    {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        sender
+            .send(make_cmd(reply_tx))
+            .map_err(|e| to_pyruntime_err(format!("Failed to enqueue exec client command: {e}")))?;
+        Ok(reply_rx)
+    }
+
+    fn send_lifecycle_command_and_await<F>(
+        py: Python<'_>,
+        sender: &tokio::sync::mpsc::UnboundedSender<LifecycleCommand>,
+        make_cmd: F,
+    ) -> PyResult<()>
+    where
+        F: FnOnce(
+            tokio::sync::oneshot::Sender<crate::command::LifecycleCommandResponse>,
+        ) -> LifecycleCommand,
+    {
+        let reply_rx = Self::enqueue_lifecycle_command(sender, make_cmd)?;
+
+        let result = py.detach(|| {
+            reply_rx
+                .blocking_recv()
+                .map_err(|_| "Event loop dropped reply channel".to_string())
+                .and_then(|r| r)
+        });
+
+        result.map_err(|e| to_pyruntime_err(e))?;
+        Ok(())
+    }
+
     fn register_python_actor(&self, actor: &Py<PyAny>, actor_id: ActorId) -> PyResult<()> {
         if self
             .node()?
@@ -2091,7 +2406,7 @@ fn extract_bool_config_attr(config_obj: &Bound<'_, PyAny>, attr: &str) -> Option
         .and_then(|val| val.extract::<bool>().ok())
 }
 
-fn extract_external_order_instrument_ids_config_attr(
+pub(crate) fn extract_external_order_instrument_ids_config_attr(
     config_obj: &Bound<'_, PyAny>,
 ) -> anyhow::Result<Option<Vec<InstrumentId>>> {
     let Ok(claims) = config_obj.getattr("external_order_instrument_ids") else {
@@ -5584,6 +5899,97 @@ class NoConfigActorAlgorithm(ActorAlgorithm):
                 Some(strategy_id)
             );
         }
+    }
+
+    #[rstest]
+    fn test_remove_strategy_deregisters_and_clears_claims() {
+        Python::initialize();
+
+        let module_name = "test_live_node_remove_strategy_instance";
+        Python::attach(|py| install_claim_strategy_module(py, module_name));
+
+        let node = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Sandbox)
+            .unwrap()
+            .with_reconciliation(false)
+            .with_delay_post_stop_secs(0)
+            .with_timeout_connection_secs(1)
+            .build()
+            .map(PyLiveNode::new)
+            .unwrap();
+
+        let instrument_id = InstrumentId::from("AUDUSD.SIM");
+        let strategy_id = StrategyId::from("CLAIMS-002");
+
+        Python::attach(|py| {
+            let module = py.import(module_name).expect("test module should import");
+            let kwargs = PyDict::new(py);
+            kwargs
+                .set_item("strategy_id", strategy_id.to_string())
+                .unwrap();
+            kwargs
+                .set_item(
+                    "external_order_instrument_ids",
+                    vec![instrument_id.to_string()],
+                )
+                .unwrap();
+            let config = module
+                .getattr("ClaimsConfig")
+                .unwrap()
+                .call((), Some(&kwargs))
+                .unwrap();
+            let strategy = module
+                .getattr("ClaimsStrategy")
+                .unwrap()
+                .call1((config,))
+                .unwrap();
+
+            node.py_add_strategy(&strategy)
+                .expect("strategy should register");
+        });
+
+        node.node_mut()
+            .unwrap()
+            .remove_strategy(strategy_id)
+            .expect("strategy should be removed");
+
+        let guard = node.node_mut().unwrap();
+        assert!(
+            !guard
+                .kernel()
+                .trader
+                .borrow()
+                .strategy_ids()
+                .contains(&strategy_id),
+            "strategy should be deregistered from the trader"
+        );
+        assert_eq!(
+            guard
+                .kernel()
+                .exec_engine
+                .borrow()
+                .get_external_order_claim(&instrument_id),
+            None,
+            "external order claim should be cleared on removal"
+        );
+    }
+
+    #[rstest]
+    fn test_remove_strategy_unknown_id_errors() {
+        Python::initialize();
+
+        let mut node = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Sandbox)
+            .unwrap()
+            .with_reconciliation(false)
+            .with_delay_post_stop_secs(0)
+            .with_timeout_connection_secs(1)
+            .build()
+            .unwrap();
+
+        let result = node.remove_strategy(StrategyId::from("NOPE-000"));
+        assert!(
+            result.is_err(),
+            "removing an unregistered strategy should error"
+        );
     }
 
     #[rstest]

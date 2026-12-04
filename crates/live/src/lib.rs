@@ -127,6 +127,7 @@
 use nautilus_testkit as _;
 
 pub mod book;
+pub mod command;
 pub mod execution;
 pub mod runner;
 pub mod socket;

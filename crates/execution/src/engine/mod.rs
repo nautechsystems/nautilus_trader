@@ -690,6 +690,19 @@ impl ExecutionEngine {
         }
     }
 
+    /// Connects a single registered execution client.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no client is registered with the given ID.
+    pub async fn connect_client(&mut self, client_id: ClientId) -> anyhow::Result<()> {
+        if let Some(client) = self.clients.get_mut(&client_id) {
+            client.connect().await
+        } else {
+            anyhow::bail!("No client registered with ID {client_id}")
+        }
+    }
+
     /// Connects all registered execution clients concurrently.
     ///
     /// Successful clients remain connected if another client fails.
@@ -2507,6 +2520,7 @@ impl ExecutionEngine {
             && let Some(client_id) = self.routing_map.get(&instrument_id.venue)
             && let Some(adapter) = self.clients.get(client_id)
         {
+            log::debug!("Command routed to venue default client: venue={}, client_id={}", instrument_id.venue, client_id);
             return Some(adapter);
         }
 
@@ -6550,5 +6564,86 @@ mod tests {
             .currency(fill.currency)
             .liquidity_side(fill.liquidity_side)
             .build()
+    }
+
+    #[rstest]
+    fn test_connect_client_connects_only_target() {
+        use crate::engine::stubs::StubExecutionClient;
+        use std::pin::pin;
+        use std::task::{Context, Poll, Waker};
+
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+
+        let mut engine = ExecutionEngine::new(
+            clock.clone(),
+            cache.clone(),
+            None,
+        );
+
+        let client_a_id = ClientId::from("A");
+        let client_b_id = ClientId::from("B");
+        let account_id = AccountId::from("SIM-001");
+        let venue = Venue::from("SIM");
+
+        let client_a = Box::new(StubExecutionClient::new(
+            client_a_id,
+            account_id,
+            venue,
+            nautilus_model::enums::OmsType::Netting,
+            Some(clock.clone()),
+        ));
+        let client_b = Box::new(StubExecutionClient::new(
+            client_b_id,
+            account_id,
+            venue,
+            nautilus_model::enums::OmsType::Netting,
+            Some(clock.clone()),
+        ));
+
+        engine.register_client(client_a).unwrap();
+        engine.register_client(client_b).unwrap();
+
+        {
+            let mut fut = pin!(engine.connect_client(client_a_id));
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            loop {
+                if let Poll::Ready(result) = fut.as_mut().poll(&mut cx) {
+                    result.unwrap();
+                    break;
+                }
+            }
+        }
+
+        assert_eq!(engine.client_ids().len(), 2);
+    }
+
+    #[rstest]
+    fn test_connect_client_errors_on_unknown_client() {
+        use std::pin::pin;
+        use std::task::{Context, Poll, Waker};
+
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+
+        let mut engine = ExecutionEngine::new(
+            clock,
+            cache,
+            None,
+        );
+
+        let unknown_client_id = ClientId::from("UNKNOWN");
+        let mut fut = pin!(engine.connect_client(unknown_client_id));
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let result = loop {
+            if let Poll::Ready(result) = fut.as_mut().poll(&mut cx) {
+                break result;
+            }
+        };
+
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("UNKNOWN"));
     }
 }

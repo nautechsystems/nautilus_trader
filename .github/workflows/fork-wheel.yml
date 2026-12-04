@@ -1,0 +1,96 @@
+name: fork-wheel
+
+# Builds the Linux x86_64 wheel of this fork for Python 3.13 (the bot-runner of vddhub/sinbadgo installs it).
+#
+# Run it by pushing a tag: git tag wheel-2.0.0rc9-1 && git push origin wheel-2.0.0rc9-1
+# The wheel is attached to a GitHub release of that tag, and kept as a run artifact for 14 days.
+# The "Run workflow" button only appears once this file is on the default branch.
+
+on:
+  push:
+    tags: ["wheel-*"]
+  workflow_dispatch:
+    inputs:
+      lto:
+        description: Link-time optimization of the release profile (fat is upstream's, far slower and needs more memory)
+        type: choice
+        options: [thin, fat]
+        default: thin
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-wheel-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  wheel:
+    name: wheel - python 3.13 (linux x86_64)
+    # ubuntu-22.04 as upstream: the wheel is tagged manylinux_2_35 and installs on Ubuntu 22.04 and newer.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    permissions:
+      contents: write # the release of a wheel-* tag
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHON_VERSION: "3.13"
+      RUST_BACKTRACE: 1
+      CARGO_BUILD_JOBS: 2
+      CARGO_PROFILE_RELEASE_LTO: ${{ inputs.lto || 'thin' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ inputs.lto == 'fat' && '1' || '16' }}
+    steps:
+      - name: Checkout repository
+        # https://github.com/actions/checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set Cargo target directory
+        run: echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
+
+      - name: Common setup
+        uses: ./.github/actions/common-setup
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          free-disk-space: "true"
+          free-disk-space-max-build: "true"
+          rust-cache-enabled: "false"
+
+      - name: Add swap space
+        run: bash scripts/ci/configure-linux-swap.bash
+
+      - name: Build wheel
+        working-directory: python
+        run: |
+          MATURIN_VERSION="$(bash ../scripts/maturin-version.bash)"
+          uv run --no-project --no-build --with "maturin==${MATURIN_VERSION}" -- \
+            maturin build --locked --profile release --out ../dist
+          ls -lh ../dist
+
+      - name: Check the wheel is the fork
+        run: |
+          uv venv --python "$PYTHON_VERSION" /tmp/wheel-check
+          uv pip install --python /tmp/wheel-check/bin/python dist/nautilus_trader-*.whl
+          /tmp/wheel-check/bin/python -c 'from nautilus_trader.live import LiveNode; assert hasattr(LiveNode, "add_strategy_live_async"), "not the patched fork"; print("fork wheel ok")'
+
+      - name: Upload wheel artifact
+        # https://github.com/actions/upload-artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nautilus_trader-linux-x86_64-cp313
+          path: dist/nautilus_trader-*.whl
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release view "$TAG" > /dev/null 2>&1 \
+            || gh release create "$TAG" --title "$TAG" --notes "Fork wheel, Linux x86_64, Python 3.13." --prerelease
+          gh release upload "$TAG" dist/nautilus_trader-*.whl --clobber
