@@ -153,6 +153,25 @@ pub(crate) fn usdc_eur_pair() -> InstrumentAny {
     )
 }
 
+/// The BTC/USD spot pair of Kraken's documented order and trade examples.
+pub(crate) fn btc_usd_pair() -> InstrumentAny {
+    InstrumentAny::CurrencyPair(
+        CurrencyPair::builder()
+            .instrument_id(InstrumentId::from("BTC/USD.KRAKEN"))
+            .raw_symbol(Symbol::from("XXBTZUSD"))
+            .base_currency(Currency::BTC())
+            .quote_currency(Currency::USD())
+            .price_precision(1)
+            .size_precision(8)
+            .price_increment(Price::from("0.1"))
+            .size_increment(Quantity::from("0.00000001"))
+            .ts_event(UnixNanos::default())
+            .ts_init(UnixNanos::default())
+            .build()
+            .unwrap(),
+    )
+}
+
 /// Dispatches each frame through the spot execution dispatch and returns the events each emits.
 pub(crate) fn dispatch_spot_frames(
     frames: &[KrakenWsExecutionData],
