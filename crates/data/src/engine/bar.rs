@@ -357,10 +357,12 @@ impl DataEngine {
                 continue;
             }
 
-            self.update_request_bar_aggregator(*bar_type, aggregator_request_id, |aggregator| {
-                aggregator.handle_trade(trade);
-            });
-            self.record_request_history(*bar_type, aggregator_request_id, &trade);
+            self.update_request_bar_aggregator_with_history(
+                *bar_type,
+                aggregator_request_id,
+                &trade,
+                |aggregator| aggregator.handle_trade(trade),
+            );
         }
     }
 
@@ -379,19 +381,39 @@ impl DataEngine {
                 continue;
             }
 
-            self.update_request_bar_aggregator(*bar_type, aggregator_request_id, |aggregator| {
-                aggregator.handle_bar(bar);
-            });
-            self.record_request_history(*bar_type, aggregator_request_id, &bar);
+            self.update_request_bar_aggregator_with_history(
+                *bar_type,
+                aggregator_request_id,
+                &bar,
+                |aggregator| aggregator.handle_bar(bar),
+            );
         }
     }
 
-    fn record_request_history<T: WarmupData>(
+    /// Updates the request aggregator for `bar_type` with historical `item`, and records `item`
+    /// for its warm-up when the aggregator counted it, so only a live copy of a counted input
+    /// is dropped.
+    fn update_request_bar_aggregator_with_history<T, F>(
         &self,
         bar_type: BarType,
         request_id: Option<UUID4>,
         item: &T,
-    ) {
+        update: F,
+    ) where
+        T: WarmupData,
+        F: FnOnce(&mut dyn BarAggregator),
+    {
+        let mut counted = false;
+        self.update_request_bar_aggregator(bar_type, request_id, |aggregator| {
+            let applied = aggregator.updates_applied();
+            update(aggregator);
+            counted = aggregator.updates_applied() != applied;
+        });
+
+        if !counted {
+            return;
+        }
+
         let key = bar_aggregator_key(bar_type, request_id);
 
         if let Some(warmup) = self
