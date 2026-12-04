@@ -318,9 +318,9 @@ impl LiveNode {
         let exec_manager_config =
             ExecutionManagerConfig::from(&config.exec_engine).with_trader_id(config.trader_id);
 
-        let exec_manager = ExecutionManager::new(
+        let exec_manager = ExecutionManager::new_with_engine(
             kernel.clock.clone(),
-            kernel.cache.clone(),
+            kernel.exec_engine.clone(),
             exec_manager_config,
         )?;
 
@@ -3961,6 +3961,10 @@ mod tests {
 
     #[async_trait::async_trait(?Send)]
     impl ExecutionClient for OrderReportClient {
+        fn supports_order_status_query(&self, instrument_id: InstrumentId) -> bool {
+            instrument_id == self.report.instrument_id
+        }
+
         fn is_connected(&self) -> bool {
             true
         }
@@ -4018,8 +4022,13 @@ mod tests {
 
         async fn generate_order_status_report(
             &self,
-            _command: &GenerateOrderStatusReport,
+            command: &GenerateOrderStatusReport,
         ) -> anyhow::Result<Option<OrderStatusReport>> {
+            if command.instrument_id != Some(self.report.instrument_id) {
+                self.queries.borrow_mut().push("targeted-excluded");
+                anyhow::bail!("Instrument outside order query scope");
+            }
+
             self.queries.borrow_mut().push("targeted");
             Ok(Some(self.report.clone()))
         }
@@ -4854,6 +4863,7 @@ mod tests {
         let client_id = ClientId::from("TEST");
         let instrument = crypto_perpetual_ethusdt();
         let instrument_id = instrument.id();
+        register_query_client(&node, client_id, account_id, instrument_id.venue);
         let account = AccountAny::Margin(MarginAccount::new(
             AccountState::new(
                 account_id,
@@ -6623,6 +6633,7 @@ mod tests {
         let client_id = ClientId::from("TEST-ACCEPTED-BATCH");
         let instrument = crypto_perpetual_ethusdt();
         let instrument_id = instrument.id();
+        register_query_client(&node, client_id, account_id, instrument_id.venue);
         let client_order_id = ClientOrderId::from("O-ACCEPTED-BATCH");
         let venue_order_id = VenueOrderId::from("V-ACCEPTED-BATCH");
 
@@ -7119,6 +7130,16 @@ mod tests {
             assert_eq!(cached.event_count(), events_before + 1);
         }
 
+        node.kernel
+            .exec_engine
+            .borrow_mut()
+            .register_default_client(Box::new(StubExecutionClient::new(
+                ClientId::from("SIM"),
+                account_id,
+                order.instrument_id().venue,
+                OmsType::Netting,
+                None,
+            )));
         advance_clock(Duration::from_millis(101)).await;
         let result = node.exec_manager.check_inflight_orders();
         assert_eq!(result.queries.len(), usize::from(old_pending));
@@ -7168,6 +7189,16 @@ mod tests {
         );
         let instrument = crypto_perpetual_ethusdt();
         let instrument_id = instrument.id();
+        node.kernel
+            .exec_engine
+            .borrow_mut()
+            .register_default_client(Box::new(StubExecutionClient::new(
+                ClientId::from("SIM"),
+                AccountId::from("SIM-001"),
+                instrument_id.venue,
+                OmsType::Netting,
+                None,
+            )));
         let order = OrderTestBuilder::new(OrderType::Limit)
             .trader_id(node.trader_id())
             .strategy_id(StrategyId::from("S-RISK-APPROVED"))
@@ -7832,6 +7863,7 @@ mod tests {
         let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
         let client_id = ClientId::from("TEST-SUBMISSION");
         let account_id = AccountId::from("TEST-001");
+        register_query_client(&node, client_id, account_id, instrument.id().venue);
         let strategy_id = StrategyId::from("SUBMISSION-001");
         let account = AccountAny::Margin(MarginAccount::new(
             AccountState::new(
@@ -8669,6 +8701,25 @@ mod tests {
         assert!(open_task.is_none());
         assert!(targeted_task.is_none());
         assert!(position_task.is_none());
+    }
+
+    fn register_query_client(
+        node: &LiveNode,
+        client_id: ClientId,
+        account_id: AccountId,
+        venue: Venue,
+    ) {
+        node.kernel
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(StubExecutionClient::new(
+                client_id,
+                account_id,
+                venue,
+                OmsType::Netting,
+                None,
+            )))
+            .unwrap();
     }
 
     fn insert_accepted_limit_order_in_node(
@@ -10766,7 +10817,8 @@ mod tests {
         #[values(false, true)] report_confirmation: bool,
         #[values(false, true)] exhausted: bool,
     ) {
-        let (mut node, order, _) = venue_evidence_node(SubmissionRecoveryPolicy::RetainUnresolved);
+        let (mut node, order, _) =
+            venue_evidence_node_with_query_client(SubmissionRecoveryPolicy::RetainUnresolved);
         let client_order_id = order.client_order_id();
         let account_id = AccountId::from("TEST-001");
         let venue_order_id = VenueOrderId::from("V-VENUE-EVIDENCE");
@@ -10879,7 +10931,7 @@ mod tests {
         )]
         policy: SubmissionRecoveryPolicy,
     ) {
-        let (mut node, order, instrument) = venue_evidence_node(policy);
+        let (mut node, order, instrument) = venue_evidence_node_with_query_client(policy);
         let client_order_id = order.client_order_id();
         let account_id = AccountId::from("TEST-001");
         let venue_order_id = VenueOrderId::from("V-VENUE-EVIDENCE");
@@ -12141,7 +12193,8 @@ mod tests {
     )]
     #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
     async fn test_submission_confirmation_requires_matching_venue_evidence(#[case] invalid: &str) {
-        let (mut node, order, _) = venue_evidence_node(SubmissionRecoveryPolicy::RetainUnresolved);
+        let (mut node, order, _) =
+            venue_evidence_node_with_query_client(SubmissionRecoveryPolicy::RetainUnresolved);
         let client_order_id = order.client_order_id();
         let account_id = AccountId::from("TEST-001");
         let venue_order_id = VenueOrderId::from("V-VENUE-EVIDENCE");
@@ -12321,6 +12374,19 @@ mod tests {
         venue_evidence_node_with_order_type(policy, OrderType::Limit)
     }
 
+    fn venue_evidence_node_with_query_client(
+        policy: crate::execution::submission::SubmissionRecoveryPolicy,
+    ) -> (LiveNode, OrderAny, InstrumentAny) {
+        let (node, order, instrument) = venue_evidence_node(policy);
+        register_query_client(
+            &node,
+            ClientId::from("TEST-EVIDENCE"),
+            AccountId::from("TEST-001"),
+            instrument.id().venue,
+        );
+        (node, order, instrument)
+    }
+
     fn venue_evidence_node_with_order_type(
         policy: crate::execution::submission::SubmissionRecoveryPolicy,
         order_type: OrderType,
@@ -12424,7 +12490,7 @@ mod tests {
         #[case] expected_status: OrderStatus,
     ) {
         let (mut node, order, instrument) =
-            venue_evidence_node(SubmissionRecoveryPolicy::RetainUnresolved);
+            venue_evidence_node_with_query_client(SubmissionRecoveryPolicy::RetainUnresolved);
         let client_order_id = order.client_order_id();
 
         for _ in 0..2 {
@@ -12490,7 +12556,7 @@ mod tests {
         )]
         policy: crate::execution::submission::SubmissionRecoveryPolicy,
     ) {
-        let (mut node, order, _) = venue_evidence_node(policy);
+        let (mut node, order, _) = venue_evidence_node_with_query_client(policy);
         let client_order_id = order.client_order_id();
         let account_id = AccountId::from("TEST-001");
         let venue_order_id = VenueOrderId::from("V-VENUE-EVIDENCE");
@@ -12622,7 +12688,7 @@ mod tests {
         )]
         policy: crate::execution::submission::SubmissionRecoveryPolicy,
     ) {
-        let (mut node, order, instrument) = venue_evidence_node(policy);
+        let (mut node, order, instrument) = venue_evidence_node_with_query_client(policy);
         let client_order_id = order.client_order_id();
         let account_id = AccountId::from("TEST-001");
         let client_id = ClientId::from("TEST-EVIDENCE");
@@ -13138,6 +13204,167 @@ mod tests {
                 expected
             );
             node.dispose();
+        }
+
+        #[rstest]
+        #[case::covered_only(false)]
+        #[case::mixed_scope(true)]
+        #[cfg_attr(
+            not(all(feature = "simulation", madsim)),
+            tokio::test(start_paused = true)
+        )]
+        #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+        async fn test_scoped_client_missing_orders(
+            #[case] include_excluded: bool,
+            #[values(false, true)] open_only: bool,
+        ) {
+            let config = LiveNodeConfig {
+                exec_engine: LiveExecutionEngineConfig {
+                    open_check_open_only: open_only,
+                    open_check_lookback_mins: None,
+                    open_check_threshold_ms: 0,
+                    open_check_missing_retries: 2,
+                    max_single_order_queries_per_cycle: 1,
+                    single_order_query_delay_ms: 0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut node = LiveNode::build("ScopedOrderQuery".to_string(), Some(config)).unwrap();
+            let owner = ClientId::from("BINANCE");
+            let account = AccountId::from("BINANCE-001");
+            let state = AccountState::new(
+                account,
+                AccountType::Margin,
+                vec![AccountBalance::new(
+                    Money::from("1000000 USDT"),
+                    Money::from("0 USDT"),
+                    Money::from("1000000 USDT"),
+                )],
+                Vec::new(),
+                true,
+                UUID4::new(),
+                UnixNanos::default(),
+                UnixNanos::default(),
+                Some(Currency::USDT()),
+            );
+            node.kernel
+                .cache
+                .borrow_mut()
+                .add_account(AccountAny::Margin(MarginAccount::new(state, true)))
+                .unwrap();
+            let spot = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
+            let perp = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+
+            // The excluded order sorts first when neither order has been queried
+            let excluded = ClientOrderId::from("O-A-PERP");
+            let covered = ClientOrderId::from("O-B-SPOT");
+            let spot_venue_id = VenueOrderId::from("V-SPOT");
+            let queries = Rc::new(RefCell::new(Vec::new()));
+            let client = OrderReportClient {
+                client_id: owner,
+                targeted: true,
+                queries: queries.clone(),
+                report: OrderStatusReport::new(
+                    account,
+                    spot.id(),
+                    Some(covered),
+                    spot_venue_id,
+                    Some(OrderSide::Buy),
+                    OrderType::Limit,
+                    TimeInForce::Gtc,
+                    OrderStatus::Canceled,
+                    Quantity::from("10.0"),
+                    Quantity::from("0.0"),
+                    UnixNanos::from(11),
+                    UnixNanos::from(22),
+                    UnixNanos::from(33),
+                    None,
+                )
+                .with_price(Price::from("100.0")),
+            };
+            let client = LiveExecutionClient::new(Box::new(client));
+            node.kernel
+                .exec_engine
+                .borrow_mut()
+                .register_client(Box::new(client.clone()))
+                .unwrap();
+            node.exec_clients.push(client);
+
+            for (instrument, order_id, venue_id) in [
+                (spot, covered, spot_venue_id),
+                (perp, excluded, VenueOrderId::from("V-PERP")),
+            ] {
+                if order_id == excluded && !include_excluded {
+                    continue;
+                }
+                let id = instrument.id();
+                node.kernel
+                    .cache
+                    .borrow_mut()
+                    .add_instrument(instrument)
+                    .unwrap();
+                insert_accepted_limit_order_in_node(&node, account, owner, id, order_id, venue_id);
+            }
+
+            let mut observed = Vec::new();
+
+            for _ in 0..4 {
+                let (task, _) = start_bulk_report_check(&mut node);
+                let ReportTaskOutcome::Completed(collection) = task.future.await else {
+                    panic!("bulk collection timed out");
+                };
+                let bulk = collection.finish();
+                assert_eq!(bulk.queried_clients, IndexSet::from([owner]));
+                assert!(bulk.failed_clients.is_empty());
+                assert!(bulk.reports.is_empty());
+                let clients = node
+                    .exec_clients
+                    .iter()
+                    .map(|client| client as &dyn ExecutionClient)
+                    .collect::<Vec<_>>();
+                let result = node.exec_manager.reconcile_open_order_reports(
+                    &bulk.check,
+                    bulk.reports,
+                    &bulk.queried_clients,
+                    &bulk.failed_clients,
+                    &clients,
+                );
+                assert!(result.events.is_empty());
+                if !result.targeted_queries.is_empty() {
+                    let mut task = node.start_targeted_order_report_check(result.targeted_queries);
+                    let outcome = task.future.as_mut().await;
+                    assert!(matches!(outcome, ReportTaskOutcome::Completed(())));
+                    node.complete_targeted_order_report_check(task, &outcome);
+                }
+
+                let cache = node.kernel.cache.borrow();
+
+                if include_excluded {
+                    assert_eq!(
+                        cache.order(&excluded).unwrap().status(),
+                        OrderStatus::Accepted
+                    );
+                }
+                observed.push((
+                    std::mem::take(&mut *queries.borrow_mut()),
+                    node.exec_manager.recon_check_retry_count(&excluded),
+                    cache.order(&covered).unwrap().status(),
+                ));
+            }
+            // The remaining excluded order also stays out of fallback command scheduling
+            assert!(node.exec_manager.check_open_order_queries().is_empty());
+            node.dispose();
+
+            assert_eq!(
+                observed,
+                vec![
+                    (vec!["bulk"], 0, OrderStatus::Accepted),
+                    (vec!["bulk", "targeted"], 0, OrderStatus::Canceled),
+                    (vec!["bulk"], 0, OrderStatus::Canceled),
+                    (vec!["bulk"], 0, OrderStatus::Canceled),
+                ]
+            );
         }
 
         fn start_bulk_report_check(

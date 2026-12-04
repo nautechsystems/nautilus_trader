@@ -665,6 +665,9 @@ class ExecutionClient(_Client):
     def _handles_order_venue(self, venue: Venue | None) -> bool:
         return self.venue == venue
 
+    def _supports_order_status_query(self, instrument_id: InstrumentId) -> bool:  # noqa: ARG002 - Keep the adapter hook signature for subclasses.
+        return True
+
     def _provides_bulk_position_coverage(self, instrument_id: InstrumentId) -> bool:  # noqa: ARG002 - Keep the adapter hook signature for subclasses.
         return True
 

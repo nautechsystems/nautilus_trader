@@ -3044,6 +3044,8 @@ async fn test_single_order_probe_rejects_excluded_instrument() {
         .build()
         .unwrap();
 
+    assert!(!client.supports_order_status_query(test_instrument_id()));
+    assert!(client.supports_order_status_query(InstrumentId::from("ETHUSDT.BINANCE")));
     let inline = client.generate_order_status_report(&cmd).await;
     let task = client.generate_order_status_report_task(&cmd).unwrap();
     let worker = run_report_task(task).await;

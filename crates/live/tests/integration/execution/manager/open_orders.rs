@@ -1223,6 +1223,11 @@ async fn test_check_open_orders_terminal_report_applies_fills(
     }
     .with_fill_reports(vec![reported_fill]);
 
+    if !targeted {
+        // A supplied status needs only the companion fill query
+        client.excluded_order_instrument = Some(test_instrument_id());
+    }
+
     client.requires_authoritative_fills = report_status == OrderStatus::Filled;
     client.fail_fill_reports.set(true);
 
@@ -1559,6 +1564,121 @@ async fn test_check_open_orders_caps_targeted_queries_per_cycle(
     assert_eq!(events.len(), usize::from(!open_only));
     assert_eq!(mock_a.order_report_query_count.get(), 1);
     assert_eq!(mock_b.order_report_query_count.get(), 0);
+}
+
+#[rstest]
+#[case::found(true, false, true, Some(OrderStatus::Canceled))]
+#[case::partial_absence(true, false, false, None)]
+#[case::failed(false, true, false, None)]
+#[case::authoritative_absence(false, false, false, Some(OrderStatus::Rejected))]
+#[tokio::test]
+async fn test_order_query_coverage_without_cached_owner(
+    #[case] exclude_first: bool,
+    #[case] fail_first: bool,
+    #[case] found: bool,
+    #[case] expected: Option<OrderStatus>,
+) {
+    let mut ctx = TestContext::with_config(ExecutionManagerConfig {
+        open_check_threshold_ns: DurationNanos::ZERO,
+        open_check_missing_retries: 1,
+        open_check_open_only: false,
+        max_single_order_queries_per_cycle: 1,
+        single_order_query_delay_ms: 0,
+        ..Default::default()
+    });
+    let instrument = test_instrument_id();
+    ctx.add_instrument(test_instrument());
+    let venue_id = VenueOrderId::from("V-MULTI");
+    let order = create_accepted_order(
+        "O-MULTI",
+        instrument,
+        OrderSide::Buy,
+        "10.0",
+        "100.0",
+        venue_id,
+    );
+    let id = order.client_order_id();
+    ctx.cache
+        .borrow_mut()
+        .add_order(order, None, None, false)
+        .unwrap();
+    let mut first = MockExecutionClient::new(Vec::new());
+    first.excluded_order_instrument = exclude_first.then_some(instrument);
+    first.fail_order_report = fail_first;
+    first.fail_order_reports = exclude_first && found;
+    let mut second =
+        MockExecutionClient::for_venue(ClientId::from("SECOND"), test_venue(), Vec::new());
+
+    if found {
+        second = second.with_order_report(
+            create_order_report(
+                Some(id),
+                venue_id,
+                instrument,
+                OrderStatus::Canceled,
+                Quantity::from("10.0"),
+                Quantity::zero(1),
+            )
+            .with_price(Price::from("100.0")),
+        );
+    }
+
+    let events = ctx.manager.check_open_orders(&[&first, &second]).await;
+    assert_eq!(
+        first.order_report_query_count.get(),
+        usize::from(!exclude_first)
+    );
+    assert_eq!(second.order_report_query_count.get(), 1);
+    assert_eq!(events.len(), usize::from(expected.is_some()));
+    for event in events {
+        assert_eq!(event.client_order_id(), id);
+        ctx.exec_engine.borrow_mut().process(&event);
+    }
+    assert_eq!(
+        ctx.get_order(&id).unwrap().status(),
+        expected.unwrap_or(OrderStatus::Accepted)
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_targeted_budget_counts_only_clients_covering_each_order() {
+    let mut ctx = TestContext::with_config(ExecutionManagerConfig {
+        open_check_threshold_ns: DurationNanos::ZERO,
+        open_check_missing_retries: 1,
+        max_single_order_queries_per_cycle: 2,
+        single_order_query_delay_ms: 0,
+        ..Default::default()
+    });
+    let instrument = test_instrument_id();
+    ctx.add_instrument(test_instrument());
+    let first = create_accepted_order(
+        "O-A",
+        instrument,
+        OrderSide::Buy,
+        "1.0",
+        "100.0",
+        VenueOrderId::from("V-A"),
+    );
+    ctx.cache
+        .borrow_mut()
+        .add_order(first, None, None, false)
+        .unwrap();
+    let mut excluded =
+        MockExecutionClient::for_venue(ClientId::from("EXCLUDED"), test_venue(), Vec::new());
+    excluded.excluded_order_instrument = Some(instrument);
+    let covered = MockExecutionClient::new(Vec::new());
+    insert_accepted_limit_order(
+        &ctx,
+        ClientOrderId::from("O-B"),
+        VenueOrderId::from("V-B"),
+        covered.client_id(),
+    );
+
+    let events = ctx.manager.check_open_orders(&[&excluded, &covered]).await;
+    assert!(events.is_empty());
+    assert_eq!(excluded.order_report_query_count.get(), 0);
+    assert_eq!(covered.order_report_query_count.get(), 2);
 }
 
 #[rstest]
@@ -2262,6 +2382,40 @@ async fn test_check_open_orders_open_only_negative_query_keeps_order_open(
             .take_submission_recovery_exhaustions()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn test_uncovered_order_warns_once_until_coverage_returns() {
+    let _guard = MANAGER_LOG_TEST_LOCK.lock().await;
+    install_manager_log_capture();
+    let mut ctx = TestContext::with_config(ExecutionManagerConfig {
+        open_check_missing_retries: 2,
+        open_check_threshold_ns: DurationNanos::ZERO,
+        ..Default::default()
+    });
+    ctx.add_instrument(test_instrument());
+    let id = ClientOrderId::from("O-UNCOVERED-WARN");
+    insert_accepted_limit_order(
+        &ctx,
+        id,
+        VenueOrderId::from("V-UNCOVERED-WARN"),
+        test_client_id(),
+    );
+    let mut client = MockExecutionClient::new(Vec::new());
+    for (excluded, expected_warnings) in [(true, 1), (true, 1), (false, 1), (true, 2)] {
+        client.excluded_order_instrument = excluded.then_some(test_instrument_id());
+        assert!(ctx.manager.check_open_orders(&[&client]).await.is_empty());
+        let warnings = MANAGER_LOG_CAPTURE
+            .messages
+            .lock()
+            .iter()
+            .filter(|msg| {
+                msg.contains(id.as_str())
+                    && msg.contains("no responsible client supports targeted queries")
+            })
+            .count();
+        assert_eq!(warnings, expected_warnings);
+    }
 }
 
 #[rstest]

@@ -171,6 +171,12 @@ pub trait ExecutionClient {
         self.venue() == venue
     }
 
+    /// Returns whether this client supports targeted order status queries for the instrument.
+    /// Bulk polling can have a different scope. A supported query can still fail.
+    fn supports_order_status_query(&self, _instrument_id: InstrumentId) -> bool {
+        true
+    }
+
     /// Returns whether a bulk position status report request provides complete coverage for the
     /// given instrument, so that an absent report is evidence the position is flat.
     fn provides_bulk_position_coverage(&self, _instrument_id: InstrumentId) -> bool {

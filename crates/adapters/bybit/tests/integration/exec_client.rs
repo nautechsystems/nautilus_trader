@@ -327,6 +327,25 @@ async fn test_exec_client_bulk_position_coverage_by_product_type(
 }
 
 #[rstest]
+#[case::unrestricted(None, true)]
+#[case::spot_allowlist(Some(vec![InstrumentId::from("BTCUSDT-SPOT.BYBIT")]), false)]
+#[tokio::test]
+async fn test_targeted_order_scope_is_independent_of_bulk_products(
+    #[case] load_ids: Option<Vec<InstrumentId>>,
+    #[case] can_query_linear: bool,
+) {
+    let (addr, _state) = start_test_server().await.unwrap();
+    let mut config = create_test_exec_config(addr);
+    config.product_types = vec![BybitProductType::Spot];
+    config.load_ids = load_ids;
+    let (client, _rx, _cache) = create_test_execution_client_with_config(config);
+    let linear = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+    assert!(!client.provides_bulk_position_coverage(linear));
+    assert_eq!(client.supports_order_status_query(linear), can_query_linear);
+    assert!(client.supports_order_status_query(InstrumentId::from("BTCUSDT-SPOT.BYBIT")));
+}
+
+#[rstest]
 #[case::excluded(
     true,
     log::Level::Debug,

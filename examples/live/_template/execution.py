@@ -127,6 +127,10 @@ class TemplateExecutionClient(ExecutionClient):
         return super()._handles_order_venue(venue)
 
     @override
+    def _supports_order_status_query(self, instrument_id: model.InstrumentId) -> bool:
+        return super()._supports_order_status_query(instrument_id)
+
+    @override
     def _provides_bulk_position_coverage(self, instrument_id: model.InstrumentId) -> bool:
         return super()._provides_bulk_position_coverage(instrument_id)
 

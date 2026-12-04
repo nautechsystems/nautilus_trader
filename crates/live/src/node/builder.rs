@@ -639,9 +639,9 @@ impl LiveNodeBuilder {
         let exec_manager_config = ExecutionManagerConfig::from(&self.config.exec_engine)
             .with_trader_id(self.config.trader_id);
 
-        let mut exec_manager = ExecutionManager::new(
+        let mut exec_manager = ExecutionManager::new_with_engine(
             kernel.clock.clone(),
-            kernel.cache.clone(),
+            kernel.exec_engine.clone(),
             exec_manager_config,
         )?;
 

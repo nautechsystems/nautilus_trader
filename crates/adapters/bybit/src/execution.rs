@@ -1204,6 +1204,11 @@ impl ExecutionClient for BybitExecutionClient {
         Self::apply_instrument(&self.http_client, &self.product_types(), &instrument);
     }
 
+    fn supports_order_status_query(&self, instrument_id: InstrumentId) -> bool {
+        instrument_id.venue == *BYBIT_VENUE
+            && instrument_in_scope(instrument_id, self.config.load_ids.as_deref())
+    }
+
     fn provides_bulk_position_coverage(&self, instrument_id: InstrumentId) -> bool {
         // Resolve the suffix directly rather than through `get_product_type_for_instrument`, whose
         // Linear fallback would claim coverage for an identifier this adapter cannot classify. A

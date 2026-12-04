@@ -52,7 +52,7 @@ use nautilus_common::{
         execution::{
             BatchCancelOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
             GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
-            ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList, TradingCommand,
+            ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
         },
         system::SocketState,
     },
@@ -15121,7 +15121,6 @@ async fn test_execution_product_scope_does_not_flatten_excluded_position(
 async fn test_execution_product_scope_preserves_cached_perp_order_across_checks() {
     let order = query_recovery_order();
     let client_order_id = order.client_order_id();
-    let instrument_id = order.instrument_id();
     let venue_order_id = order.venue_order_id().unwrap();
     let state = TestServerState::default();
     *state.frontend_open_orders_response.lock().await = Some(json!([frontend_order(
@@ -15141,11 +15140,14 @@ async fn test_execution_product_scope_preserves_cached_perp_order_across_checks(
     cache.borrow_mut().build_index();
 
     let clock = Rc::new(RefCell::new(VirtualClock::new()));
-    let mut engine = ExecutionEngine::new(clock.clone(), cache.clone(), None);
-    engine.register_client(Box::new(client)).unwrap();
-    let mut manager = ExecutionManager::new(
-        clock,
+    let engine = Rc::new(RefCell::new(ExecutionEngine::new(
+        clock.clone(),
         cache.clone(),
+        None,
+    )));
+    let mut manager = ExecutionManager::new_with_engine(
+        clock,
+        engine.clone(),
         ExecutionManagerConfig {
             open_check_open_only: false,
             open_check_lookback_mins: None,
@@ -15158,28 +15160,13 @@ async fn test_execution_product_scope_preserves_cached_perp_order_across_checks(
     .unwrap();
 
     for cycle in 1..=3 {
-        let events = manager.check_open_orders(&engine.get_all_clients()).await;
-        for event in &events {
-            engine.process(event);
-        }
-
+        let events = manager.check_open_orders(&[&client]).await;
         assert!(
             events.is_empty(),
             "targeted check emitted events in cycle {cycle}"
         );
-        assert_eq!(manager.recon_check_retry_count(&client_order_id), cycle);
+        assert_eq!(manager.recon_check_retry_count(&client_order_id), 0);
 
-        let queries = manager.check_open_order_queries();
-        let [TradingCommand::QueryOrder(query)] = queries.as_slice() else {
-            panic!("Expected one fallback order query in cycle {cycle}");
-        };
-        assert_eq!(query.client_order_id, client_order_id);
-        assert_eq!(query.instrument_id, instrument_id);
-        assert_eq!(query.venue_order_id, Some(venue_order_id));
-        let e = engine.get_all_clients()[0]
-            .query_order(query.clone())
-            .unwrap_err();
-        assert!(e.to_string().contains("outside execution product scope"));
         assert!(rx.try_recv().is_err());
 
         let cache = cache.borrow();
@@ -15187,6 +15174,12 @@ async fn test_execution_product_scope_preserves_cached_perp_order_across_checks(
         assert_eq!(cached.status(), OrderStatus::Accepted, "cycle {cycle}");
         assert_eq!(cached.venue_order_id(), Some(venue_order_id));
     }
+
+    engine
+        .borrow_mut()
+        .register_client(Box::new(client))
+        .unwrap();
+    assert!(manager.check_open_order_queries().is_empty());
 
     let requests = state.info_requests.lock().await;
     assert_eq!(requests.len(), 3);

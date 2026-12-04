@@ -871,3 +871,134 @@ fn create_pending_cancel_order(
     order.apply(pending).unwrap();
     order
 }
+
+#[rstest]
+#[case::unavailable_owner(false)]
+#[case::uncovered_owner(true)]
+#[cfg_attr(
+    not(all(feature = "simulation", madsim)),
+    tokio::test(start_paused = true)
+)]
+#[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+async fn test_routed_order_checks_pause_until_owner_covers_instrument(
+    #[case] registered: bool,
+    #[values(
+        OrderStatus::Submitted,
+        OrderStatus::PendingUpdate,
+        OrderStatus::PendingCancel
+    )]
+    status: OrderStatus,
+) {
+    let config = ExecutionManagerConfig {
+        inflight_threshold_ms: 10,
+        inflight_max_retries: 2,
+        open_check_missing_retries: 1,
+        open_check_open_only: false,
+        open_check_threshold_ns: DurationNanos::ZERO,
+        single_order_query_delay_ms: 0,
+        ..Default::default()
+    };
+    let mut ctx = TestContext::with_config(config.clone());
+    ctx.manager =
+        ExecutionManager::new_with_engine(ctx.clock.clone(), ctx.exec_engine.clone(), config)
+            .unwrap();
+    ctx.add_instrument(test_instrument());
+    let instrument = test_instrument_id();
+    let owner = ClientId::from("OWNER");
+    let venue_id = VenueOrderId::from("V-INFLIGHT");
+    let order = match status {
+        OrderStatus::Submitted => {
+            create_submitted_order("O-INFLIGHT", instrument, OrderSide::Buy, "1.0", "100.0")
+        }
+        OrderStatus::PendingUpdate => create_pending_update_order(
+            "O-INFLIGHT",
+            instrument,
+            OrderSide::Buy,
+            "1.0",
+            "100.0",
+            venue_id,
+        ),
+        _ => {
+            let mut order = create_accepted_order(
+                "O-INFLIGHT",
+                instrument,
+                OrderSide::Buy,
+                "1.0",
+                "100.0",
+                venue_id,
+            );
+            let pending = OrderPendingCancelSpec::builder()
+                .trader_id(order.trader_id())
+                .strategy_id(order.strategy_id())
+                .instrument_id(instrument)
+                .client_order_id(order.client_order_id())
+                .account_id(test_account_id())
+                .venue_order_id(venue_id)
+                .build();
+            order.apply(OrderEventAny::PendingCancel(pending)).unwrap();
+            order
+        }
+    };
+    let id = order.client_order_id();
+    ctx.add_order_with_client_id(order, owner);
+    ctx.manager.register_inflight(id, UUID4::new());
+    ctx.exec_engine
+        .borrow_mut()
+        .set_default_client(test_client_id())
+        .unwrap();
+
+    if registered {
+        let mut client = MockExecutionClient::for_venue(owner, test_venue(), Vec::new());
+        client.excluded_order_instrument = Some(instrument);
+        ctx.exec_engine
+            .borrow_mut()
+            .register_client(Box::new(client))
+            .unwrap();
+    }
+
+    let other = MockExecutionClient::new(Vec::new());
+    let mut scoped = MockExecutionClient::for_venue(owner, test_venue(), Vec::new());
+    scoped.excluded_order_instrument = Some(instrument);
+    let mut clients: Vec<&dyn ExecutionClient> = vec![&other];
+    if registered {
+        clients.push(&scoped);
+    }
+
+    for _ in 0..3 {
+        ctx.advance_both(dst::time::Duration::from_millis(11)).await;
+        let result = ctx.manager.check_inflight_orders();
+        assert!(result.queries.is_empty());
+        assert!(result.events.is_empty());
+        assert!(ctx.manager.check_open_order_queries().is_empty());
+        assert!(ctx.manager.check_open_orders(&clients).await.is_empty());
+        assert_eq!(other.order_report_query_count.get(), 0);
+        assert_eq!(scoped.order_report_query_count.get(), 0);
+        assert_eq!(ctx.manager.recon_check_retry_count(&id), 0);
+        assert!(
+            ctx.manager
+                .take_submission_recovery_exhaustions()
+                .is_empty()
+        );
+        assert_eq!(ctx.get_order(&id).unwrap().status(), status);
+    }
+
+    let mut engine = ctx.exec_engine.borrow_mut();
+    if registered {
+        engine.deregister_client(owner).unwrap();
+    }
+    engine
+        .register_client(Box::new(MockExecutionClient::for_venue(
+            owner,
+            test_venue(),
+            Vec::new(),
+        )))
+        .unwrap();
+    drop(engine);
+    let result = ctx.manager.check_inflight_orders();
+    assert!(result.events.is_empty());
+    assert!(
+        matches!(&result.queries[..], [TradingCommand::QueryOrder(query)]
+        if query.client_order_id == id && query.client_id == Some(owner))
+    );
+    assert_eq!(ctx.manager.recon_check_retry_count(&id), 1);
+}

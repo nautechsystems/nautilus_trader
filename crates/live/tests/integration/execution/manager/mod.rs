@@ -708,6 +708,7 @@ struct MockExecutionClient {
     fail_fill_reports: Cell<bool>,
     on_fill_reports_query: RefCell<Option<Box<dyn FnOnce()>>>,
     order_report_query_count: Cell<usize>,
+    excluded_order_instrument: Option<InstrumentId>,
     fail_order_report: bool,
     fail_order_reports: bool,
     commission: Option<Money>,
@@ -736,6 +737,7 @@ impl MockExecutionClient {
             fail_fill_reports: Cell::new(false),
             on_fill_reports_query: RefCell::new(None),
             order_report_query_count: Cell::new(0),
+            excluded_order_instrument: None,
             fail_order_report: false,
             fail_order_reports: false,
             commission: None,
@@ -764,6 +766,7 @@ impl MockExecutionClient {
             fail_fill_reports: Cell::new(false),
             on_fill_reports_query: RefCell::new(None),
             order_report_query_count: Cell::new(0),
+            excluded_order_instrument: None,
             fail_order_report: false,
             fail_order_reports: false,
             commission: None,
@@ -792,6 +795,7 @@ impl MockExecutionClient {
             fail_fill_reports: Cell::new(false),
             on_fill_reports_query: RefCell::new(None),
             order_report_query_count: Cell::new(0),
+            excluded_order_instrument: None,
             fail_order_report: false,
             fail_order_reports: true,
             commission: None,
@@ -855,6 +859,10 @@ impl MockExecutionClient {
 
 #[async_trait(?Send)]
 impl ExecutionClient for MockExecutionClient {
+    fn supports_order_status_query(&self, instrument_id: InstrumentId) -> bool {
+        self.excluded_order_instrument != Some(instrument_id)
+    }
+
     fn requires_authoritative_fills(&self) -> bool {
         self.requires_authoritative_fills
     }

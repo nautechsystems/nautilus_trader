@@ -401,9 +401,11 @@ orders or batch members.
 
 ### Make synchronous decisions and receive notifications
 
-`_handles_order_venue`, `_provides_bulk_position_coverage`, and `_calculate_commission` are synchronous
-decision hooks. They **must return promptly without I/O**. Commission returns `Money` or `None` to use
-the core fallback. `position_reconciliation_tolerance` accepts a nonnegative `Decimal` at construction.
+`_handles_order_venue`, `_supports_order_status_query`, `_provides_bulk_position_coverage`,
+and `_calculate_commission` are synchronous decision hooks. They **must return promptly without I/O**.
+Override `_supports_order_status_query` to exclude instruments from targeted order reconciliation.
+Commission returns `Money` or `None` to use the core fallback.
+`position_reconciliation_tolerance` accepts a nonnegative `Decimal` at construction.
 
 `_on_instrument` and `_register_external_order` are async notifications admitted to the command queue.
 Registration timestamps come from reconciliation metadata, not necessarily the order's initialization event.

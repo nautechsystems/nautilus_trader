@@ -901,6 +901,10 @@ impl HyperliquidExecutionClient {
 
 #[async_trait(?Send)]
 impl ExecutionClient for HyperliquidExecutionClient {
+    fn supports_order_status_query(&self, instrument_id: InstrumentId) -> bool {
+        self.http_client.allows_instrument(instrument_id)
+    }
+
     fn provides_bulk_position_coverage(&self, instrument_id: InstrumentId) -> bool {
         self.http_client.allows_instrument(instrument_id)
     }

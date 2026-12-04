@@ -122,6 +122,8 @@ pub(crate) struct OpenOrderReconciliationResult {
 /// Order snapshot and client coverage for a targeted status query.
 #[derive(Clone, Debug)]
 pub(crate) struct TargetedOrderQuery {
+    /// Whether absence across the planned clients can resolve the order.
+    pub(super) coverage_complete: bool,
     pub(super) client_order_id: ClientOrderId,
     pub(super) responsible_clients: IndexSet<ClientId>,
     pub(super) command: GenerateOrderStatusReport,
@@ -323,7 +325,7 @@ pub(crate) async fn request_targeted_order_reports(
             client_id: None,
             report: None,
             fills: Vec::new(),
-            coverage_complete: true,
+            coverage_complete: query.coverage_complete,
         };
 
         for client_id in &query.responsible_clients {
@@ -472,7 +474,7 @@ async fn collect_targeted_order_status(
     deadline: dst::time::Instant,
     request_count: &mut usize,
 ) -> Option<TargetedOrderReportResult> {
-    let mut coverage_complete = true;
+    let mut coverage_complete = query.coverage_complete;
 
     for client_id in &query.responsible_clients {
         let client_id = *client_id;
@@ -1324,6 +1326,7 @@ pub(super) mod tests {
 
         fn query() -> TargetedOrderQuery {
             TargetedOrderQuery {
+                coverage_complete: true,
                 client_order_id: ClientOrderId::from("O-TARGETED"),
                 responsible_clients: IndexSet::from([ClientId::from("A")]),
                 command: GenerateOrderStatusReport::new(
@@ -1632,6 +1635,7 @@ pub(super) mod tests {
         let client_order_id = ClientOrderId::from("O-MISSING-CLIENT");
 
         let query = TargetedOrderQuery {
+            coverage_complete: true,
             client_order_id,
             responsible_clients: responsible_clients.into_iter().collect(),
             command: GenerateOrderStatusReport::new(

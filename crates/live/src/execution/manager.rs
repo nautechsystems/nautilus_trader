@@ -158,6 +158,7 @@ struct SubmissionRecoveryState {
 pub struct ExecutionManager {
     clock: Rc<RefCell<dyn Clock>>,
     cache: Rc<RefCell<Cache>>,
+    order_query_engine: Option<Rc<RefCell<ExecutionEngine>>>,
     config: ExecutionManagerConfig,
 
     order_activity: RecencyMap<ClientOrderId>,
@@ -188,6 +189,7 @@ impl Debug for ExecutionManager {
         f.debug_struct(stringify!(ExecutionManager))
             .field("clock", &self.clock)
             .field("cache", &self.cache)
+            .field("order_query_engine", &self.order_query_engine.is_some())
             .field("config", &self.config)
             .field("order_activity", &self.order_activity)
             .field("order_inflight_checks", &self.order_inflight_checks)
@@ -212,7 +214,9 @@ impl Debug for ExecutionManager {
 }
 
 impl ExecutionManager {
-    /// Creates a new [`ExecutionManager`] instance.
+    /// Creates a standalone manager for hosts that supply their own command routing.
+    /// Use [`Self::new_with_engine`] to check routed client coverage for in-flight and fallback
+    /// commands. Bulk-to-targeted reconciliation checks the clients supplied on each call.
     ///
     /// # Errors
     ///
@@ -228,6 +232,7 @@ impl ExecutionManager {
             clock,
             cache,
             config,
+            order_query_engine: None,
             order_activity: RecencyMap::default(),
             order_inflight_checks: IndexMap::new(),
             submissions: IndexMap::new(),
@@ -247,6 +252,23 @@ impl ExecutionManager {
             position_recon: IndexMap::new(),
             position_recon_tolerances: IndexMap::new(),
         })
+    }
+
+    /// Creates a manager that checks the registered owner's or routed client's order query
+    /// capability before consuming command retries. Unavailable clients defer recovery.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configuration is invalid.
+    pub fn new_with_engine(
+        clock: Rc<RefCell<dyn Clock>>,
+        engine: Rc<RefCell<ExecutionEngine>>,
+        config: ExecutionManagerConfig,
+    ) -> ConfigResult<Self> {
+        let cache = engine.borrow().cache().clone();
+        let mut manager = Self::new(clock, cache, config)?;
+        manager.order_query_engine = Some(engine);
+        Ok(manager)
     }
 
     /// Returns the execution manager configuration.
@@ -2075,6 +2097,29 @@ impl ExecutionManager {
                 continue;
             }
 
+            let identity = {
+                let cache = self.cache.borrow();
+                cache
+                    .order(&client_order_id)
+                    .map(|order| {
+                        (
+                            cache.client_id(&client_order_id).copied(),
+                            order.instrument_id(),
+                        )
+                    })
+                    .or_else(|| {
+                        self.submissions
+                            .get(&client_order_id)
+                            .map(|submission| (submission.client_id, submission.instrument_id))
+                    })
+            };
+
+            if let Some((client_id, instrument_id)) = identity
+                && !self.supports_routed_order_query(client_id, instrument_id)
+            {
+                continue;
+            }
+
             let Some(check) = self.order_inflight_checks.get_mut(&client_order_id) else {
                 continue;
             };
@@ -2417,14 +2462,45 @@ impl ExecutionManager {
                 continue;
             }
 
-            self.order_query_recency.mark(client_order_id);
             let client_id = self.cache.borrow().client_id(&client_order_id).copied();
+            if !self.supports_routed_order_query(client_id, order.instrument_id()) {
+                continue;
+            }
+
+            self.order_query_recency.mark(client_order_id);
             let ts_now = self.clock.borrow().timestamp_ns();
             let query = Self::create_order_query(&order, client_id, ts_now);
             queries.push(query);
         }
 
         queries
+    }
+
+    fn supports_routed_order_query(
+        &self,
+        owner: Option<ClientId>,
+        instrument_id: InstrumentId,
+    ) -> bool {
+        let Some(engine) = &self.order_query_engine else {
+            return true;
+        };
+
+        if owner.is_some_and(|id| self.cache.borrow().is_external_exec_client(&id)) {
+            // Explicit external owners receive query commands on their message bus topic
+            return true;
+        }
+        let Ok(engine) = engine.try_borrow() else {
+            return false;
+        };
+        owner
+            .or_else(|| {
+                self.cache
+                    .borrow()
+                    .client_id_for_venue(&instrument_id.venue)
+                    .copied()
+            })
+            .and_then(|id| engine.get_client(&id))
+            .is_some_and(|client| client.supports_order_status_query(instrument_id))
     }
 
     fn order_query_priority(
@@ -2542,6 +2618,7 @@ impl ExecutionManager {
                 targeted_candidates.push(TargetedOrderCandidate {
                     order,
                     responsible_clients,
+                    coverage_complete: true,
                     report: Some(report),
                 });
 
@@ -2621,7 +2698,26 @@ impl ExecutionManager {
                 continue;
             }
 
-            let failed_responsible_clients = responsible_clients
+            let query_clients: IndexSet<_> = clients
+                .iter()
+                .filter(|client| {
+                    responsible_clients.contains(&client.client_id())
+                        && client.supports_order_status_query(order.instrument_id())
+                })
+                .map(|client| client.client_id())
+                .collect();
+
+            if query_clients.is_empty() {
+                if self.order_coverage_warnings.insert(client_order_id) {
+                    log::warn!(
+                        "Skipping order reconciliation for {client_order_id}: no responsible client supports targeted queries for {} (clients: {responsible_clients:?})",
+                        order.instrument_id()
+                    );
+                }
+                continue;
+            }
+
+            let failed_responsible_clients = query_clients
                 .intersection(failed_clients)
                 .copied()
                 .collect::<IndexSet<_>>();
@@ -2642,7 +2738,8 @@ impl ExecutionManager {
             if let Some(order) = self.prepare_missing_order_query(client_order_id) {
                 targeted_candidates.push(TargetedOrderCandidate {
                     order,
-                    responsible_clients: responsible_clients.clone(),
+                    coverage_complete: query_clients.len() == responsible_clients.len(),
+                    responsible_clients: query_clients,
                     report: None,
                 });
             }
@@ -2670,6 +2767,7 @@ impl ExecutionManager {
         for TargetedOrderCandidate {
             order,
             responsible_clients,
+            coverage_complete,
             report,
         } in candidates
         {
@@ -2713,6 +2811,7 @@ impl ExecutionManager {
             targeted_queries.push(TargetedOrderQuery {
                 client_order_id,
                 responsible_clients,
+                coverage_complete,
                 report,
                 filled_qty: order.filled_qty(),
                 command,
@@ -5505,6 +5604,7 @@ impl ExecutionManager {
 }
 
 struct TargetedOrderCandidate {
+    coverage_complete: bool,
     order: OrderAny,
     responsible_clients: IndexSet<ClientId>,
     report: Option<OrderStatusReport>,

@@ -1004,6 +1004,10 @@ impl ExecutionClient for BinanceSpotExecutionClient {
         self.core.oms_type
     }
 
+    fn supports_order_status_query(&self, instrument_id: InstrumentId) -> bool {
+        !self.config.instrument_provider.excludes(instrument_id)
+    }
+
     // Spot position reports are empty, so an absent report is not evidence of a flat position
     fn provides_bulk_position_coverage(&self, _instrument_id: InstrumentId) -> bool {
         false

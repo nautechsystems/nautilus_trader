@@ -95,6 +95,7 @@ def test_template_declares_all_client_hooks(client_type) -> None:
         or name
         in {
             "_handles_order_venue",
+            "_supports_order_status_query",
             "_provides_bulk_position_coverage",
             "_calculate_commission",
         }

@@ -2049,6 +2049,22 @@ impl ExecutionClient for PythonExecutionClient {
         Self::handles_venue(&self.client.instance, self.client.client_id, venue)
     }
 
+    fn supports_order_status_query(&self, instrument_id: InstrumentId) -> bool {
+        Python::attach(|py| {
+            self.client
+                .instance
+                .call_method1(py, "_supports_order_status_query", (instrument_id,))?
+                .extract::<bool>(py)
+        })
+        .unwrap_or_else(|e| {
+            log::error!(
+                "Client {} order query coverage failed: {e}",
+                self.client.client_id
+            );
+            false
+        })
+    }
+
     fn provides_bulk_position_coverage(&self, instrument_id: InstrumentId) -> bool {
         Python::attach(|py| {
             self.client
@@ -2517,6 +2533,11 @@ class Runtime:
         self.calls.append((operation, args))
     def _handles_order_venue(self, venue):
         self.calls.append(('venue', venue))
+        if self.failure is not None:
+            raise self.failure
+        return self.result
+    def _supports_order_status_query(self, instrument_id):
+        self.calls.append(('orders', instrument_id))
         if self.failure is not None:
             raise self.failure
         return self.result
@@ -3489,9 +3510,13 @@ class Runtime:
             client.provides_bulk_position_coverage(instrument_id),
             mode == "true"
         );
+        assert_eq!(
+            client.supports_order_status_query(instrument_id),
+            mode == "true"
+        );
         Python::attach(|py| {
             let calls = client.client.runtime.getattr(py, "calls").unwrap();
-            assert_eq!(calls.bind(py).len().unwrap(), 2);
+            assert_eq!(calls.bind(py).len().unwrap(), 3);
             let first = calls.bind(py).get_item(0).unwrap();
             assert_eq!(
                 first.get_item(0).unwrap().extract::<String>().unwrap(),
@@ -3501,19 +3526,15 @@ class Runtime:
                 first.get_item(1).unwrap().extract::<Venue>().unwrap(),
                 venue
             );
-            let second = calls.bind(py).get_item(1).unwrap();
-            assert_eq!(
-                second.get_item(0).unwrap().extract::<String>().unwrap(),
-                "positions"
-            );
-            assert_eq!(
-                second
-                    .get_item(1)
-                    .unwrap()
-                    .extract::<InstrumentId>()
-                    .unwrap(),
-                instrument_id
-            );
+
+            for (index, hook) in [(1, "positions"), (2, "orders")] {
+                let call = calls.bind(py).get_item(index).unwrap();
+                assert_eq!(call.get_item(0).unwrap().extract::<String>().unwrap(), hook);
+                assert_eq!(
+                    call.get_item(1).unwrap().extract::<InstrumentId>().unwrap(),
+                    instrument_id
+                );
+            }
         });
     }
 

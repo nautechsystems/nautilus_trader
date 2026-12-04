@@ -959,11 +959,21 @@ in-flight recovery, but leaves a "not found" result unresolved. In full-history 
 | `PARTIALLY_FILLED` | `CANCELED`   | `CANCELED`   | Order canceled at venue with fills preserved.                            |
 | `PARTIALLY_FILLED` | *Not found*  | `CANCELED`   | Order does not exist but had fills (reconciles fill history).            |
 
+A cached order's owner keeps responsibility for targeted queries when the client changes product
+scope. For locally managed clients, the live node skips missing-order queries and pauses in-flight
+retries while the owner is absent from the registry or excludes the instrument. Explicitly external
+owners continue to receive routed query commands on their message bus topic.
+For orders without a cached owner, the bulk check can accept a matching report from a responsible
+client that supports the query. Full-history absence requires complete coverage across the
+responsible clients. Only eligible clients count toward the single-order query budget.
+
 #### Open-only mode
 
 Venue "open orders" endpoints exclude recently filled or canceled orders, so bulk absence alone cannot
 distinguish missing orders from recently closed ones. After `open_check_missing_retries` eligible missing
-checks with complete client coverage, the engine issues a targeted `GenerateOrderStatusReport` query.
+checks, the engine issues a targeted `GenerateOrderStatusReport` query to eligible clients.
+Every responsible client must have been included in the bulk poll. A bulk request failure from
+a client eligible for the targeted query defers that check.
 In-flight statuses and orders registered for in-flight recovery are excluded from missing-order queries.
 The in-flight checker handles registered commands. After a timeout restores an order's prior status, it
 becomes eligible for missing-order queries. Persisted in-flight orders without a registered command are also
