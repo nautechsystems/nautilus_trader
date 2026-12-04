@@ -86,6 +86,7 @@ pub(super) struct TestServerState {
     pub(super) switch_mode_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
     pub(super) set_leverage_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
     pub(super) set_margin_mode_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    pub(super) set_margin_mode_response: Arc<tokio::sync::Mutex<Option<(StatusCode, Value)>>>,
 }
 
 impl Default for TestServerState {
@@ -134,6 +135,7 @@ impl Default for TestServerState {
             switch_mode_requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             set_leverage_requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             set_margin_mode_requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            set_margin_mode_response: Arc::default(),
         }
     }
 }
@@ -620,6 +622,10 @@ async fn handle_set_margin_mode(
 
     if let Ok(value) = serde_json::from_slice::<Value>(&body) {
         state.set_margin_mode_requests.lock().await.push(value);
+    }
+
+    if let Some((status, response)) = state.set_margin_mode_response.lock().await.as_ref() {
+        return (*status, Json(response.clone())).into_response();
     }
 
     Json(json!({

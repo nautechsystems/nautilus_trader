@@ -27,6 +27,7 @@ use std::{
     time::Duration,
 };
 
+use axum::http::StatusCode;
 use nautilus_common::{
     cache::Cache,
     clients::ExecutionClient,
@@ -1160,6 +1161,7 @@ async fn test_exec_client_connect_applies_position_mode_for_derivative_symbols()
 #[rstest]
 #[tokio::test]
 async fn test_exec_client_connect_applies_leverage_and_margin_mode() {
+    let _capture = client_logging::capture_logs().await;
     let (addr, state) = start_test_server().await.unwrap();
     let trader_id = TraderId::from("TESTER-001");
     let account_id = AccountId::from("BYBIT-001");
@@ -1221,6 +1223,124 @@ async fn test_exec_client_connect_applies_leverage_and_margin_mode() {
         Some("REGULAR_MARGIN"),
     );
     drop(margin_reqs);
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::switched(
+    BybitMarginMode::IsolatedMargin,
+    StatusCode::OK,
+    json!({"retCode": 0, "retMsg": "Request accepted", "result": {"reasons": []}}),
+    None,
+    Some((log::Level::Info, "Set account margin mode to IsolatedMargin")),
+)]
+#[case::unchanged(
+    BybitMarginMode::RegularMargin,
+    StatusCode::OK,
+    json!({"retCode": 0, "retMsg": "Request accepted", "result": {"reasons": []}}),
+    None,
+    Some((log::Level::Info, "Set account margin mode to RegularMargin")),
+)]
+#[case::low_equity(
+    BybitMarginMode::PortfolioMargin,
+    StatusCode::OK,
+    json!({
+        "retCode": 3_400_045,
+        "retMsg": "Set margin mode failed",
+        "result": {"reasons": [{
+            "reasonCode": "3400000",
+            "reasonMsg": "Equity needs to be equal to or greater than 1000 USDC",
+        }]},
+    }),
+    Some("Bybit error 3400045: Set margin mode failed; 3400000: Equity needs to be equal to or greater than 1000 USDC"),
+    Some((log::Level::Error, "Bybit rejected the account margin mode request with code 3400045; 3400000: Equity needs to be equal to or greater than 1000 USDC")),
+)]
+#[case::open_option_order(
+    BybitMarginMode::IsolatedMargin,
+    StatusCode::OK,
+    json!({
+        "retCode": 110_073,
+        "retMsg": "Set margin mode failed",
+        "result": {"reasons": [
+            {"reasonCode": "3400111", "reasonMsg": "Your account currently has negative equity."},
+            {"reasonCode": "3400129", "reasonMsg": "You currently have open Options positions or orders."},
+        ]},
+    }),
+    Some("Bybit error 110073: Set margin mode failed; 3400111: Your account currently has negative equity.; 3400129: You currently have open Options positions or orders."),
+    Some((log::Level::Error, "Bybit rejected the account margin mode request with code 110073; 3400111: Your account currently has negative equity.; 3400129: You currently have open Options positions or orders.")),
+)]
+#[case::unrelated_error(
+    BybitMarginMode::RegularMargin,
+    StatusCode::OK,
+    json!({"retCode": 110_025, "retMsg": "Position mode has not been modified", "result": null}),
+    Some("Bybit error 110025: Position mode has not been modified"),
+    Some((log::Level::Error, "Bybit rejected the account margin mode request with code 110025")),
+)]
+#[case::unauthorized(
+    BybitMarginMode::RegularMargin,
+    StatusCode::UNAUTHORIZED,
+    json!({"retCode": 10_003, "retMsg": "Invalid API key", "result": {}}),
+    Some("Bybit error 10003: Invalid API key"),
+    Some((log::Level::Error, "Bybit rejected the account margin mode request with code 10003")),
+)]
+#[case::bad_gateway(
+    BybitMarginMode::RegularMargin,
+    StatusCode::BAD_GATEWAY,
+    json!({"retCode": 0, "retMsg": "OK", "result": {}}),
+    Some("failed to set margin mode"),
+    None,
+)]
+#[tokio::test]
+async fn test_exec_client_connect_margin_mode_response(
+    #[case] mode: BybitMarginMode,
+    #[case] status: StatusCode,
+    #[case] response: Value,
+    #[case] expected_error: Option<&str>,
+    #[case] expected_log: Option<(log::Level, &str)>,
+) {
+    let _capture = client_logging::capture_logs().await;
+    let (addr, state) = start_test_server().await.unwrap();
+    *state.set_margin_mode_response.lock().await = Some((status, response));
+
+    let mut config = create_test_exec_config(addr);
+    config.margin_mode = Some(mode);
+
+    let (mut client, _rx, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+
+    let connect = client.connect().await;
+
+    assert_eq!(
+        connect.err().map(|e| e.to_string()).as_deref(),
+        expected_error,
+    );
+    assert_eq!(client.is_connected(), expected_error.is_none());
+    assert_eq!(
+        *state.set_margin_mode_requests.lock().await,
+        vec![json!({"setMarginMode": mode})],
+    );
+
+    let margin_logs: Vec<_> = client_logging::messages()
+        .into_iter()
+        .filter(|(_, message)| {
+            message.starts_with("Set account margin mode")
+                || message.starts_with("Bybit rejected the account margin mode request")
+        })
+        .collect();
+
+    assert_eq!(
+        margin_logs,
+        expected_log
+            .map(|(level, message)| (level, message.to_owned()))
+            .as_slice(),
+    );
+
+    if expected_error.is_some() {
+        assert!(!client.ws_private.is_active());
+        assert!(!client.ws_trade.is_active());
+        assert_eq!(state.wallet_balance_requests.load(Ordering::Relaxed), 0);
+    }
 
     client.disconnect().await.unwrap();
 }

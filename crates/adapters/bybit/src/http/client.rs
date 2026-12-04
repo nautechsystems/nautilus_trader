@@ -20,7 +20,7 @@
 use std::{
     cmp::Reverse,
     collections::{BTreeSet, HashMap},
-    fmt::{Debug, Display},
+    fmt::{Debug, Display, Write as _},
     num::NonZeroU32,
     sync::{
         Arc, LazyLock,
@@ -140,6 +140,7 @@ const BYBIT_ORDER_REALTIME: &str = "/v5/order/realtime";
 const BYBIT_ORDER_HISTORY: &str = "/v5/order/history";
 const BYBIT_EXECUTION_LIST: &str = "/v5/execution/list";
 const BYBIT_POSITION_LIST: &str = "/v5/position/list";
+const BYBIT_SET_MARGIN_MODE: &str = "/v5/account/set-margin-mode";
 
 /// Tracks the cursors one paginated walk has already followed.
 ///
@@ -766,15 +767,11 @@ impl BybitRawHttpClient {
 
                 self.observe_rate_limit_headers(&endpoint, category, &response.headers);
                 if !response.status.is_success() {
-                    let body = String::from_utf8_lossy(&response.body).to_string();
-                    if Self::is_rate_limit_403(response.status.as_u16(), &body) {
-                        let generation = self.rate_limiter.reset_http_sessions();
-                        self.refresh_http_session(generation)?;
-                    }
-                    return Err(BybitHttpError::UnexpectedStatus {
-                        status: response.status.as_u16(),
-                        body,
-                    });
+                    return Err(self.http_status_error(
+                        &endpoint,
+                        response.status.as_u16(),
+                        &response.body,
+                    ));
                 }
 
                 // Try to deserialize into the target type
@@ -782,28 +779,17 @@ impl BybitRawHttpClient {
                     Ok(result) => {
                         // Check for API-level errors
                         if result.ret_code() != 0 {
-                            return Err(BybitHttpError::BybitError {
-                                error_code: result.ret_code() as i32,
-                                message: result.ret_msg().to_string(),
-                            });
+                            return Err(Self::api_error(
+                                &endpoint,
+                                result.ret_code(),
+                                result.ret_msg().to_string(),
+                                &response.body,
+                            ));
                         }
                         Ok(result)
                     }
-                    Err(json_err) => {
-                        // Deserialization failed - check if it's a Bybit error response
-                        // (error responses often have result: null which fails typed deserialization)
-                        if let Ok(error_check) =
-                            serde_json::from_slice::<BybitErrorCheck>(&response.body)
-                            && error_check.ret_code != 0
-                        {
-                            return Err(BybitHttpError::BybitError {
-                                error_code: error_check.ret_code as i32,
-                                message: error_check.ret_msg,
-                            });
-                        }
-                        // Not a Bybit error, propagate the JSON parse error
-                        Err(json_err.into())
-                    }
+                    Err(json_err) => Err(Self::api_error_from_body(&endpoint, &response.body)
+                        .unwrap_or_else(|| json_err.into())),
                 }
             }
         };
@@ -829,6 +815,58 @@ impl BybitRawHttpClient {
             .cancellation_token(&token)
             .execute()
             .await
+    }
+
+    fn http_status_error(&self, endpoint: &str, status: u16, body: &[u8]) -> BybitHttpError {
+        let body_text = String::from_utf8_lossy(body);
+        if Self::is_rate_limit_403(status, &body_text) {
+            let generation = self.rate_limiter.reset_http_sessions();
+            if let Err(e) = self.refresh_http_session(generation) {
+                return e;
+            }
+        } else if endpoint == BYBIT_SET_MARGIN_MODE
+            && let Some(error) = Self::api_error_from_body(endpoint, body)
+        {
+            return error;
+        }
+
+        BybitHttpError::UnexpectedStatus {
+            status,
+            body: body_text.into_owned(),
+        }
+    }
+
+    fn api_error_from_body(endpoint: &str, body: &[u8]) -> Option<BybitHttpError> {
+        let error = serde_json::from_slice::<BybitErrorCheck>(body).ok()?;
+        (error.ret_code != 0)
+            .then(|| Self::api_error(endpoint, error.ret_code, error.ret_msg, body))
+    }
+
+    fn api_error(
+        endpoint: &str,
+        error_code: i64,
+        mut message: String,
+        body: &[u8],
+    ) -> BybitHttpError {
+        if endpoint == BYBIT_SET_MARGIN_MODE {
+            let mut details = String::new();
+
+            if let Ok(response) = serde_json::from_slice::<BybitSetMarginModeResponse>(body) {
+                for reason in response.result.reasons {
+                    let _ = write!(details, "; {}: {}", reason.reason_code, reason.reason_msg);
+                }
+            }
+
+            log::error!(
+                "Bybit rejected the account margin mode request with code {error_code}{details}"
+            );
+            message.push_str(&details);
+        }
+
+        BybitHttpError::BybitError {
+            error_code: error_code as i32,
+            message,
+        }
     }
 
     fn method_may_retry(method: &Method) -> bool {
@@ -1527,14 +1565,8 @@ impl BybitRawHttpClient {
             .expect("Failed to build BybitSetMarginModeParams");
 
         let body = serde_json::to_vec(&params)?;
-        self.send_request::<_, ()>(
-            Method::POST,
-            "/v5/account/set-margin-mode",
-            None,
-            Some(body),
-            true,
-        )
-        .await
+        self.send_request::<_, ()>(Method::POST, BYBIT_SET_MARGIN_MODE, None, Some(body), true)
+            .await
     }
 
     /// Sets leverage for a symbol.

@@ -446,7 +446,9 @@ reconciliation handles the unknown price.
 | Margin mode      | -    | ✓      | ✓       | ✓      | `ISOLATED_MARGIN`, `REGULAR_MARGIN`, or `PORTFOLIO_MARGIN`. |
 
 Set `margin_mode` on the execution client config to apply a `BybitMarginMode` to the account when
-the client connects.
+the client connects. Startup fails if the request fails, even when the account already uses the
+configured mode. For a venue rejection, the client logs the error code and each reason code and
+message that Bybit returns. Leave `margin_mode` unset to use the account's current mode.
 
 #### Portfolio margin account state
 
