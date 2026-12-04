@@ -17,7 +17,7 @@
 //!
 //! A single spot execution can carry both a status update (handled via the
 //! order event path) and a fill (when `exec_id` is present, handled via the
-//! fill path). Tracked orders emit typed events; external orders fall through
+//! fill path). Tracked orders emit typed events; untracked orders fall through
 //! to reports.
 
 use std::sync::Arc;
@@ -90,6 +90,7 @@ pub fn execution(
         state.forget_order_symbol(&exec.order_id);
         state.forget_order_client_id(&exec.order_id);
         state.forget_spot_order_shape(&exec.order_id);
+        state.forget_venue_order_type(&exec.order_id);
     }
 }
 
@@ -122,6 +123,10 @@ fn execution_inner(
     account_id: AccountId,
     ts_init: UnixNanos,
 ) {
+    if let Some(order_type) = exec.order_type {
+        state.record_venue_order_type(&exec.order_id, order_type);
+    }
+
     // Resolve the trading symbol. Per Kraken's executions docs, follow-up
     // frames (`new`, `amended`, `restated`, `status`) carry only changed
     // fields and omit `symbol`. We cache the symbol from the first frame for
@@ -910,9 +915,10 @@ fn report_close_fill_gap(
     }
 }
 
-/// Sends a tracked fill to the engine: as a fill report while the startup read is open, or for an
-/// order restored at connect whose instrument's startup wallet read returned at or after the trade,
-/// so a position correction from that balance covers the trade, and as an `OrderFilled` otherwise.
+/// Sends a tracked fill to the engine: as a fill report while the startup read is open, or for a
+/// restored order, including one startup reconciliation imported, whose instrument's startup
+/// wallet read returned at or after the trade, so a position correction from that balance covers
+/// the trade, and as an `OrderFilled` otherwise.
 ///
 /// During the read, a restored order's fill whose frame states its cumulative filled quantity is
 /// recorded once sent, so the startup mass status can count it toward the order's row.

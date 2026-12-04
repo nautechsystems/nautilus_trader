@@ -483,7 +483,7 @@ pub fn parse_ws_order_status_report(
 /// fields from `retained` when given.
 ///
 /// `retained` holds the order's fields with those of `exec` merged in. `submitted_order_type` is
-/// the type the client submitted the order as, which a frame without `order_type` takes.
+/// the type the node holds a tracked order as, which a frame without `order_type` takes.
 ///
 /// # Errors
 ///

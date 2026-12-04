@@ -1409,6 +1409,15 @@ pub(crate) type SpotBatchOrder = (
     Option<u16>,
 );
 
+/// Order status reports from a spot read, with what the read covered.
+pub(crate) struct SpotOrderReports {
+    pub(crate) reports: Vec<OrderStatusReport>,
+    pub(crate) coverage: ReportCoverage,
+    /// The Kraken order type of each open order read. A report's order type cannot tell a
+    /// trailing stop from a fixed one.
+    pub(crate) open_order_types: Vec<(VenueOrderId, KrakenOrderType)>,
+}
+
 /// High-level HTTP client for the Kraken Spot REST API.
 ///
 /// This client wraps the raw client and provides Nautilus domain types.
@@ -2352,10 +2361,11 @@ impl KrakenSpotHttpClient {
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
         self.request_order_status_reports_checked(account_id, instrument_id, start, end, open_only)
             .await
-            .map(|(reports, _)| reports)
+            .map(|read| read.reports)
     }
 
-    /// Requests order status reports, also reporting what the read covered.
+    /// Requests order status reports, also reporting what the read covered and the Kraken order
+    /// type of each open order it read.
     ///
     /// An in-scope open order whose pair cannot be resolved, or that cannot be parsed, fails the
     /// read, except that a read scoped to one instrument skips an order whose pair it cannot
@@ -2372,12 +2382,13 @@ impl KrakenSpotHttpClient {
         start: Option<Timestamp>,
         end: Option<Timestamp>,
         open_only: bool,
-    ) -> anyhow::Result<(Vec<OrderStatusReport>, ReportCoverage)> {
+    ) -> anyhow::Result<SpotOrderReports> {
         const PAGE_SIZE: i32 = 50;
 
         let ts_init = self.generate_ts_init();
         let mut all_reports = Vec::new();
         let mut coverage = ReportCoverage::default();
+        let mut open_order_types = Vec::new();
 
         // A scoped read for an instrument this client does not hold can match nothing, so return
         // before the request rather than falling through and reporting every instrument's rows.
@@ -2391,7 +2402,11 @@ impl KrakenSpotHttpClient {
             if product_type_from_symbol(target_id.symbol.as_str()) == KrakenProductType::Spot {
                 coverage.truncate(None);
             }
-            return Ok((all_reports, coverage));
+            return Ok(SpotOrderReports {
+                reports: all_reports,
+                coverage,
+                open_order_types,
+            });
         }
 
         let open_orders = self.inner.get_open_orders(Some(true), None).await?;
@@ -2426,11 +2441,16 @@ impl KrakenSpotHttpClient {
                     .map_err(|e| {
                         anyhow::anyhow!("OpenOrders: failed to parse order {order_id}: {e}")
                     })?;
+            open_order_types.push((report.venue_order_id, order.descr.ordertype));
             all_reports.push(report);
         }
 
         if open_only {
-            return Ok((all_reports, coverage));
+            return Ok(SpotOrderReports {
+                reports: all_reports,
+                coverage,
+                open_order_types,
+            });
         }
 
         // Kraken API expects Unix timestamps in seconds
@@ -2497,7 +2517,11 @@ impl KrakenSpotHttpClient {
             offset += PAGE_SIZE;
         }
 
-        Ok((all_reports, coverage))
+        Ok(SpotOrderReports {
+            reports: all_reports,
+            coverage,
+            open_order_types,
+        })
     }
 
     /// Requests fill/trade reports from Kraken.
