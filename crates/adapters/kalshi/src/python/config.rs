@@ -111,7 +111,7 @@ impl KalshiDataClientConfig {
 impl KalshiExecutionClientConfig {
     /// Configuration for the Kalshi execution client.
     #[new]
-    #[pyo3(signature = (account_id = None, api_key_id = None, private_key = None, environment = None, base_url_http = None, base_url_ws = None, proxy_url = None, http_timeout_secs = None, ws_timeout_secs = None, exchange_index = None, transport_backend = None, subaccount = None))]
+    #[pyo3(signature = (account_id = None, api_key_id = None, private_key = None, environment = None, base_url_http = None, base_url_ws = None, proxy_url = None, http_timeout_secs = None, ws_timeout_secs = None, exchange_index = None, transport_backend = None, subaccount = None, quota_tier_override = None))]
     #[expect(
         clippy::too_many_arguments,
         reason = "thin projection of the Rust config fields"
@@ -129,12 +129,14 @@ impl KalshiExecutionClientConfig {
         exchange_index: Option<u32>,
         transport_backend: Option<TransportBackend>,
         subaccount: Option<u32>,
+        quota_tier_override: Option<&str>,
     ) -> PyResult<Self> {
         let defaults = Self::default();
 
         let config = Self {
             account_id: account_id.unwrap_or(defaults.account_id),
             subaccount: subaccount.unwrap_or(defaults.subaccount),
+            quota_tier_override: quota_tier_override.map(Into::into),
             api_key_id: api_key_id.map(SecretString::from),
             private_key: private_key.map(SecretString::from),
             environment: environment.unwrap_or(defaults.environment),
@@ -162,6 +164,12 @@ impl KalshiExecutionClientConfig {
         self.proxy_url.is_some()
     }
 
+    /// Returns the explicit Predictions API quota tier, if configured.
+    #[getter]
+    fn quota_tier_override(&self) -> Option<&str> {
+        self.quota_tier_override.as_ref().map(AsRef::as_ref)
+    }
+
     fn __repr__(&self) -> String {
         format!("{self:?}")
     }
@@ -177,6 +185,36 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    fn explicit_python_quota_tier_is_optional_and_validated() {
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::new(py, "kalshi").unwrap();
+            crate::python::kalshi(&module).unwrap();
+            let class = module.getattr("KalshiExecutionClientConfig").unwrap();
+            let kwargs = PyDict::new(py);
+            let default = class.call0().unwrap();
+            assert!(default.getattr("quota_tier_override").unwrap().is_none());
+            kwargs.set_item("quota_tier_override", "advanced").unwrap();
+            let configured = class.call((), Some(&kwargs)).unwrap();
+            assert_eq!(
+                configured
+                    .getattr("quota_tier_override")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "advanced"
+            );
+            kwargs.set_item("quota_tier_override", "expert").unwrap();
+            assert!(
+                class
+                    .call((), Some(&kwargs))
+                    .unwrap_err()
+                    .is_instance_of::<pyo3::exceptions::PyValueError>(py)
+            );
+        });
+    }
 
     #[rstest]
     #[case("KalshiDataClientConfig")]
@@ -272,6 +310,7 @@ mod tests {
                     exchange_index: 3,
                     transport_backend: backend,
                     subaccount: 7,
+                    quota_tier_override: None,
                 };
 
                 assert_eq!(actual, expected);
