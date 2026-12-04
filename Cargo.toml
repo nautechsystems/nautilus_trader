@@ -580,7 +580,6 @@ needless_update = "warn"
 
 # Code simplification
 redundant_closure = "warn"
-# redundant_closure_for_method_calls = "warn" # Pending adapter cleanup; pedantic crates already enable it
 collapsible_if = "warn"
 collapsible_else_if = "warn"
 useless_conversion = "warn"
@@ -672,6 +671,7 @@ if_not_else = "warn"
 unreadable_literal = "warn"
 large_digit_groups = "warn"
 doc_markdown = "warn"
+explicit_deref_methods = "warn"
 
 # Security and robustness
 disallowed_methods = "warn"
@@ -715,6 +715,7 @@ if_let_mutex = "warn"
 # Shared allowances, also generated after source pedantic opt-ins by
 # scripts/update-clippy-allowances.py because attributes override Cargo flags.
 redundant_else = "allow" # Sometimes explicit else blocks improve readability
+redundant_closure_for_method_calls = "allow" # Sometimes a closure is more readable than a method path
 single_match_else = "allow" # Match can be clearer than if-let-else for some patterns
 manual_let_else = "allow" # Match can be clearer than let-else for some patterns
 or_fun_call = "allow" # Used consistently for display with map_or("None".to_string(), ...)
