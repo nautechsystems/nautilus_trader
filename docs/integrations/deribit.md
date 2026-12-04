@@ -465,10 +465,11 @@ first snapshot is dropped. Grouped channels stream standalone snapshots, so each
 tracks its own book; its snapshots need no chain validation.
 
 When a gap is detected (a missed message), or a level in a book message fails conversion to `Price`
-or `Quantity` (for example, a value beyond their range), the adapter starts a bounded recovery that
-automatically:
+or `Quantity` (for example, a value beyond their range), the adapter drops that message and starts
+a bounded recovery. A valid snapshot can reseed the sequence and complete recovery before the first
+subscription replacement starts. When recovery replaces a subscription, the adapter:
 
-1. Drops that message, and every further frame for the affected book.
+1. Suppresses updates for the affected book until it accepts a fresh snapshot.
 2. Unsubscribes from the book's channels.
 3. Resubscribes once the unsubscribe is acknowledged, to obtain a fresh snapshot.
 4. Resumes normal processing once a resubscribed channel delivers a snapshot that converts,
@@ -500,10 +501,14 @@ disable stale recovery when that churn is unwanted; gaps and snapshot timeouts s
 recovery.
 
 :::warning[Subscribe each instrument to one non-grouped book channel]
-`DeribitWebSocketClient::subscribe_book` can open non-grouped channels such as `book.{instrument}.raw`
-and `book.{instrument}.100ms`. These channels share one sequence and recovery state per instrument,
-so subscribing both interleaves their `prev_change_id` chains and keeps triggering gap recovery.
-This warning does not apply to grouped depth subscriptions.
+Use one non-grouped book channel per instrument on each WebSocket connection. Successive calls to
+`DeribitWebSocketClient::subscribe_book` can open different channels for the same instrument, such as
+`book.{instrument}.raw` and `book.{instrument}.100ms`. The adapter emits their deltas for the same book.
+
+A replacement targets every desired non-grouped channel for that instrument, including one waiting
+for its first snapshot. Each accepted snapshot clears the shared book and resets its sequence.
+Updates on the other channel can then trigger repeated gaps and recoveries. Grouped channels
+recover independently.
 :::
 
 The adapter logs a warning and skips a malformed level, including a value that does not parse as a
