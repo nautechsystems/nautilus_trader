@@ -76,6 +76,9 @@ pub fn tick_size_to_precision(tick_size: f64) -> u8 {
 /// bond, and IB refuses it when the contract is sent back in a request (error 10372). IB's own
 /// API client moves only the time; the zone moves with it because the contract's `time_zone_id`
 /// may be empty or differ from it, and the expiration must stay the instant IB stated.
+///
+/// With the API setting "UTC format", IB sends `20261214-15:16:00` instead: the time after the
+/// dash is in UTC, so `last_trade_time` becomes `15:16:00 UTC`.
 pub(crate) fn split_last_trade_date(details: &mut ibapi::contracts::ContractDetails) {
     if let Some(time_and_zone) = trim_last_trade_date(&mut details.contract) {
         details.last_trade_time = time_and_zone;
@@ -91,11 +94,15 @@ pub(crate) fn trim_last_trade_date(contract: &mut ibapi::contracts::Contract) ->
         return None;
     }
 
-    let mut parts = contract
-        .last_trade_date_or_contract_month
-        .split_whitespace();
-    let date = parts.next()?.to_string();
-    let time_and_zone = parts.collect::<Vec<_>>().join(" ");
+    let expiry = &contract.last_trade_date_or_contract_month;
+    let (date, time_and_zone) = if let Some((date, time)) = expiry.split_once('-') {
+        (date.to_string(), format!("{time} UTC"))
+    } else {
+        let mut parts = expiry.split_whitespace();
+        let date = parts.next()?.to_string();
+        (date, parts.collect::<Vec<_>>().join(" "))
+    };
+
     if time_and_zone.is_empty() {
         return None;
     }
@@ -106,7 +113,8 @@ pub(crate) fn trim_last_trade_date(contract: &mut ibapi::contracts::Contract) ->
 
 /// Convert timestamp string to `UnixNanos`.
 ///
-/// Handles formats like "20230101" or "20230101 00:00:00 UTC". A date alone takes its time
+/// Handles formats like "20230101", "20230101 00:00:00 UTC" or "20230101-00:00:00", the last
+/// being IB's "UTC format", always in UTC. A date alone takes its time
 /// from the `last_trade_time` of `details` if it holds one, otherwise from its trading session.
 /// A time without a zone is in the contract's `time_zone_id`, or in UTC if that is empty.
 ///
@@ -164,6 +172,8 @@ pub fn expiry_timestring_to_unix_nanos(
         };
 
         (date, time, contract_timezone)
+    } else if let Some((date, time)) = expiry.split_once('-') {
+        (date, time.to_string(), "UTC")
     } else {
         let mut parts = expiry.split_whitespace();
         let date = parts.next().context("Expiry timestamp is missing a date")?;
@@ -745,6 +755,19 @@ mod tests {
     }
 
     #[rstest]
+    fn test_split_last_trade_date_moves_utc_time_out_of_expiry() {
+        let mut details = es_future_details("20261214-15:16:00");
+
+        split_last_trade_date(&mut details);
+
+        assert_eq!(
+            details.contract.last_trade_date_or_contract_month,
+            "20261214"
+        );
+        assert_eq!(details.last_trade_time, "15:16:00 UTC");
+    }
+
+    #[rstest]
     #[case::date("20261218")]
     #[case::contract_month("202612")]
     #[case::empty("")]
@@ -809,6 +832,36 @@ mod tests {
             info.get("contract")
                 .and_then(|contract| contract.get("lastTradeDateOrContractMonth")),
             Some(&serde_json::Value::from("20261218"))
+        );
+    }
+
+    #[rstest]
+    #[case::no_contract_timezone("")]
+    #[case::same_contract_timezone("UTC")]
+    #[case::other_contract_timezone("US/Central")]
+    fn test_parse_future_reads_utc_expiry_before_and_after_split(#[case] time_zone_id: &str) {
+        let instrument_id = InstrumentId::from("ESZ6.CME");
+        let mut details = es_future_details("20261214-15:16:00");
+        details.time_zone_id = time_zone_id.to_string();
+        let unsplit = parse_ib_contract_to_instrument(&details, instrument_id).unwrap();
+
+        split_last_trade_date(&mut details);
+        let instrument = parse_ib_contract_to_instrument(&details, instrument_id).unwrap();
+
+        let expected = "2026-12-14T15:16:00Z".parse::<jiff::Timestamp>().unwrap();
+        assert_eq!(
+            instrument.expiration_ns().unwrap().as_u64(),
+            u64::try_from(expected.as_nanosecond()).unwrap()
+        );
+        assert_eq!(instrument.expiration_ns(), unsplit.expiration_ns());
+        let InstrumentAny::FuturesContract(future) = instrument else {
+            panic!("expected futures contract");
+        };
+        let info = future.info.unwrap();
+        assert_eq!(
+            info.get("contract")
+                .and_then(|contract| contract.get("lastTradeDateOrContractMonth")),
+            Some(&serde_json::Value::from("20261214"))
         );
     }
 
