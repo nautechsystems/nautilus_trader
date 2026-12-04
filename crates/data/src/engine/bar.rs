@@ -21,8 +21,11 @@ use nautilus_common::{
     messages::data::{SubscribeBars, SubscribeCommand},
     msgbus::{self, MStr, Topic, TypedHandler},
 };
-use nautilus_core::{UUID4, datetime::get_timezone};
-use nautilus_model::data::{Bar, BarType, QuoteTick, TradeTick};
+use nautilus_core::{UUID4, UnixNanos, datetime::get_timezone};
+use nautilus_model::{
+    data::{Bar, BarType, QuoteTick, TradeTick},
+    identifiers::InstrumentId,
+};
 
 use super::{
     AggregationSource, BAR_AGGREGATOR_PRIORITY, BarAggregation, BarAggregator, BarBarHandler,
@@ -38,6 +41,42 @@ use super::{
 };
 
 impl DataEngine {
+    /// Returns snapshots of the active internal bar aggregations for `instrument_id`.
+    ///
+    /// Aggregations busy handling an update or processing historical data are omitted.
+    pub fn bar_aggregation_snapshots(
+        &self,
+        instrument_id: InstrumentId,
+    ) -> impl Iterator<Item = BarAggregationSnapshot> + '_ {
+        self.bar_aggregators
+            .iter()
+            .filter_map(move |(key, aggregator)| {
+                let (bar_type, request_id) = *key;
+                if request_id.is_some()
+                    || bar_type.instrument_id() != instrument_id
+                    || self.bar_aggregators_pending_stop.contains(key)
+                    || self.has_pending_shared_bar_aggregation(bar_type)
+                {
+                    return None;
+                }
+
+                let aggregator = aggregator.try_borrow().ok()?;
+                if !aggregator.is_running() || aggregator.is_historical() {
+                    return None;
+                }
+
+                let next_close = aggregator
+                    .as_any()
+                    .downcast_ref::<TimeBarAggregator>()
+                    .and_then(TimeBarAggregator::next_close);
+                Some(BarAggregationSnapshot {
+                    bar_type,
+                    forming: aggregator.bar_forming(),
+                    next_close,
+                })
+            })
+    }
+
     pub(super) fn prepare_request_bar_aggregators_from_state(
         &mut self,
         request_id: UUID4,
@@ -1063,6 +1102,19 @@ pub(super) struct BarAggregationSubscription {
     pub(super) source: Option<SubscribeCommand>,
 }
 
+/// Read-only view of an active internal bar aggregation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BarAggregationSnapshot {
+    /// The standard bar type used for published bars.
+    pub bar_type: BarType,
+    /// The current OHLCV, if the aggregator has a bar in progress.
+    /// For time bars, `ts_event` follows the configured open or close convention
+    /// and `ts_init` is the scheduled close. Other bars use the last input's `ts_init` for both.
+    pub forming: Option<Bar>,
+    /// The scheduled time-bar close on the engine clock, including any build delay.
+    pub next_close: Option<UnixNanos>,
+}
+
 /// Identifies a bar aggregator instance.
 ///
 /// Live subscriptions key on `(bar_type.standard(), None)`. Request-scoped
@@ -1195,10 +1247,130 @@ mod tests {
     use rstest::rstest;
 
     use super::{
-        bar_aggregator_key, request_bar_aggregation_from_params, sources_before_dependents,
-        time_zone_from_params,
+        BarAggregationSnapshot, RequestBarAggregation, bar_aggregator_key,
+        request_bar_aggregation_from_params, sources_before_dependents, time_zone_from_params,
     };
     use crate::engine::{DataEngine, config::DataEngineConfig};
+
+    #[rstest]
+    fn test_snapshot_omits_non_time_bar_during_shared_history() {
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::CurrencyPair(audusd_sim()))
+            .unwrap();
+        let mut engine = DataEngine::new(clock, cache, None);
+        let bar_type = BarType::from("AUD/USD.SIM-3-TICK-LAST-INTERNAL");
+
+        let request = RequestBarAggregation {
+            bar_types: vec![bar_type],
+            update_subscriptions: true,
+            disable_build_with_no_updates: false,
+            skip_first_non_full_bar: None,
+            time_zone: None,
+        };
+
+        let request_id = UUID4::new();
+        engine
+            .prepare_request_bar_aggregators_from_state(request_id, &request)
+            .unwrap();
+        engine.bar_aggregators[&bar_aggregator_key(bar_type, None)]
+            .borrow_mut()
+            .update(Price::from("0.65000"), Quantity::from(2), 10.into());
+
+        let snapshots = engine
+            .bar_aggregation_snapshots(bar_type.instrument_id())
+            .collect::<Vec<_>>();
+        assert_eq!(snapshots, []);
+    }
+
+    #[rstest]
+    fn test_snapshot_at_epoch_reports_first_valid_close() {
+        let _msgbus = MessageBus::new(TraderId::new("TESTER-001"), UUID4::new(), None, None)
+            .register_message_bus();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::CurrencyPair(audusd_sim()))
+            .unwrap();
+        let mut engine = DataEngine::new(clock, cache, None);
+        let bar_type = BarType::from("AUD/USD.SIM-1-SECOND-LAST-INTERNAL");
+        let instrument_id = bar_type.instrument_id();
+
+        let cmd = SubscribeBars::new(
+            bar_type,
+            None,
+            Some(instrument_id.venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        engine.subscribe_bars(&cmd).unwrap();
+
+        let snapshots = engine
+            .bar_aggregation_snapshots(instrument_id)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            snapshots,
+            [BarAggregationSnapshot {
+                bar_type,
+                forming: None,
+                next_close: Some(1_000_000_000.into())
+            }]
+        );
+    }
+
+    #[rstest]
+    fn test_snapshot_reads_clamped_calendar_close() {
+        let _msgbus = MessageBus::new(TraderId::new("TESTER-001"), UUID4::new(), None, None)
+            .register_message_bus();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let start = UnixNanos::from("2026-01-15T00:00:00Z".parse::<Timestamp>().unwrap());
+        let late = UnixNanos::from("2026-03-15T00:00:00Z".parse::<Timestamp>().unwrap());
+        clock.borrow_mut().set_time(start);
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::CurrencyPair(audusd_sim()))
+            .unwrap();
+        let mut engine = DataEngine::new(Rc::clone(&clock) as Rc<RefCell<dyn Clock>>, cache, None);
+        let bar_type = BarType::from("AUD/USD.SIM-1-MONTH-LAST-INTERNAL");
+        let instrument_id = bar_type.instrument_id();
+
+        let cmd = SubscribeBars::new(
+            bar_type,
+            None,
+            Some(instrument_id.venue),
+            UUID4::new(),
+            start,
+            None,
+            None,
+        );
+
+        engine.subscribe_bars(&cmd).unwrap();
+
+        let events = clock.borrow_mut().advance_time(late, true);
+        let handlers = clock.borrow().match_handlers(events);
+        for handler in handlers {
+            handler.callback.call(handler.event);
+        }
+
+        let snapshots = engine
+            .bar_aggregation_snapshots(instrument_id)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            snapshots,
+            [BarAggregationSnapshot {
+                bar_type,
+                forming: None,
+                next_close: Some(late)
+            }]
+        );
+    }
 
     #[rstest]
     #[case::utc_default(None, None, "2026-11-02T00:00:00Z")]
@@ -1273,37 +1445,57 @@ mod tests {
             e.to_string(),
             format!("Cannot reuse bar aggregator {bar_type} with a different time zone")
         );
+        let close = UnixNanos::from(expected.parse::<Timestamp>().unwrap());
         assert_eq!(
             clock.borrow().next_time_ns(&format!("TIME_BAR_{bar_type}")),
-            Some(UnixNanos::from(expected.parse::<Timestamp>().unwrap()))
+            Some(close)
         );
+        let instrument_id = bar_type.instrument_id();
+        let waiting = engine
+            .bar_aggregation_snapshots(instrument_id)
+            .collect::<Vec<_>>();
         let now = clock.borrow().timestamp_ns();
-        engine
+        let aggregator = engine
             .bar_aggregators
             .get(&bar_aggregator_key(bar_type, None))
-            .unwrap()
-            .borrow_mut()
-            .update(Price::from("0.65000"), Quantity::from(2), now);
-        let close = UnixNanos::from(expected.parse::<Timestamp>().unwrap());
+            .unwrap();
+        let price = Price::from("0.65000");
+        let size = Quantity::from(2);
+        let mut aggregator = aggregator.borrow_mut();
+        aggregator.update(price, size, now);
+        let busy = engine
+            .bar_aggregation_snapshots(instrument_id)
+            .collect::<Vec<_>>();
+        drop(aggregator);
+        let forming = engine
+            .bar_aggregation_snapshots(instrument_id)
+            .collect::<Vec<_>>();
+
         let events = clock.borrow_mut().advance_time(close, true);
         let handlers = clock.borrow().match_handlers(events);
         for handler in handlers {
             handler.callback.call(handler.event);
         }
 
+        let bar = Bar::new(bar_type, price, price, price, price, size, close, close);
         assert_eq!(
-            cache.borrow().bar(&bar_type).copied(),
-            Some(Bar::new(
+            waiting,
+            [BarAggregationSnapshot {
                 bar_type,
-                Price::from("0.65000"),
-                Price::from("0.65000"),
-                Price::from("0.65000"),
-                Price::from("0.65000"),
-                Quantity::from(2),
-                close,
-                close
-            ))
+                forming: None,
+                next_close: Some(close)
+            }]
         );
+        assert_eq!(busy, []);
+        assert_eq!(
+            forming,
+            [BarAggregationSnapshot {
+                bar_type,
+                forming: Some(bar),
+                next_close: Some(close)
+            }]
+        );
+        assert_eq!(cache.borrow().bar(&bar_type).copied(), Some(bar));
     }
 
     #[rstest]

@@ -1,0 +1,43 @@
+{
+  "metrics": [
+    {
+      "id": "impact",
+      "name": "Price Impact",
+      "description": "Price impact measures by interval.",
+      "category": "Trades",
+      "fields": [
+        {
+          "name": "amihud_like",
+          "label": "Amihud-like Illiquidity",
+          "description": "Absolute return relative to traded notional.",
+          "historicalOnly": false
+        },
+        {
+          "name": "kyle_like_lambda",
+          "label": "Kyle-like Lambda",
+          "description": "Price response to signed order flow.",
+          "historicalOnly": false
+        },
+        {
+          "name": "impact_per_notional",
+          "label": "Impact per Notional",
+          "description": "Price impact scaled by traded notional.",
+          "historicalOnly": false
+        },
+        {
+          "name": "large_trade_reversal",
+          "label": "Large Trade Reversal",
+          "description": "Price reversal over the next five trades.",
+          "historicalOnly": true
+        },
+        {
+          "name": "directional_impact_asymmetry",
+          "label": "Directional Impact Asymmetry",
+          "description": "Difference in price impact by trade direction.",
+          "historicalOnly": false
+        }
+      ],
+      "liveIntervals": ["15s", "30s", "1m", "5m", "15m", "30m", "1h", "4h", "1d"]
+    }
+  ]
+}

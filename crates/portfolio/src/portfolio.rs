@@ -63,7 +63,6 @@ struct PortfolioState {
     accounts: AccountsManager,
     analyzer: PortfolioAnalyzer,
     unrealized_pnls: IndexMap<InstrumentId, Money>,
-    realized_pnls: IndexMap<InstrumentId, Money>,
     recorded_closes: IndexMap<ClosedPositionCycle, RecordedClose>,
     processed_fill_voids: AHashMap<PositionId, UUID4>,
     invalidated_trade_snapshots: AHashSet<PositionId>,
@@ -198,7 +197,6 @@ impl PortfolioState {
             accounts: AccountsManager::new(clock, cache),
             analyzer: PortfolioAnalyzer::default(),
             unrealized_pnls: IndexMap::new(),
-            realized_pnls: IndexMap::new(),
             recorded_closes: IndexMap::new(),
             processed_fill_voids: AHashMap::new(),
             invalidated_trade_snapshots: AHashSet::new(),
@@ -234,7 +232,6 @@ impl PortfolioState {
         log::debug!("RESETTING");
         self.net_positions.clear();
         self.unrealized_pnls.clear();
-        self.realized_pnls.clear();
         self.recorded_closes.clear();
         self.processed_fill_voids.clear();
         self.invalidated_trade_snapshots.clear();
@@ -830,18 +827,7 @@ impl Portfolio {
         target_currency: Option<Currency>,
     ) -> Option<Money> {
         self.ensure_snapshot_pnls_cached_for(instrument_id);
-
-        let use_cache = account_id.is_none() && target_currency.is_none();
-        let pnl =
-            self.aggregate_realized_pnl_by_account(instrument_id, account_id, target_currency)?;
-
-        if use_cache {
-            self.inner
-                .borrow_mut()
-                .realized_pnls
-                .insert(*instrument_id, pnl);
-        }
-        Some(pnl)
+        self.aggregate_realized_pnl_by_account(instrument_id, account_id, target_currency)
     }
 
     /// Returns the total PnL for the given instrument ID.
@@ -2171,7 +2157,6 @@ impl Portfolio {
     /// Panics if calculation of PnL or updating the cache with a mutated account fails.
     pub fn initialize_positions(&mut self) {
         self.inner.borrow_mut().unrealized_pnls.clear();
-        self.inner.borrow_mut().realized_pnls.clear();
         let all_positions_open: Vec<Position>;
 
         // Ordered for the same reason as `initialize_orders`
@@ -2219,14 +2204,10 @@ impl Portfolio {
                 initialized = false;
             }
 
-            if let Some(calculated_realized_pnl) =
-                self.calculate_realized_pnl(&instrument_id, None, None)
+            if self
+                .calculate_realized_pnl(&instrument_id, None, None)
+                .is_none()
             {
-                self.inner
-                    .borrow_mut()
-                    .realized_pnls
-                    .insert(instrument_id, calculated_realized_pnl);
-            } else {
                 log::warn!(
                     "Failed to calculate realized PnL for {instrument_id}, marking as pending"
                 );
@@ -2968,12 +2949,7 @@ impl Portfolio {
                     .snapshot_processed_revisions
                     .insert(*position_id, snapshot_revision);
             }
-            self.inner
-                .borrow_mut()
-                .realized_pnls
-                .shift_remove(instrument_id);
         } else {
-            let mut cache_changed = false;
             // Incremental path: only process new snapshots
             for position_id in &snapshot_position_ids {
                 // Compare raw frame counts first so untouched positions skip any
@@ -2991,7 +2967,6 @@ impl Portfolio {
                 if prev_count >= curr_count {
                     continue;
                 }
-                cache_changed = true;
 
                 let mut sum_pnl = self
                     .inner
@@ -3071,13 +3046,6 @@ impl Portfolio {
                 inner
                     .snapshot_processed_revisions
                     .insert(*position_id, curr_revision);
-            }
-
-            if cache_changed {
-                self.inner
-                    .borrow_mut()
-                    .realized_pnls
-                    .shift_remove(instrument_id);
             }
         }
     }
@@ -4025,18 +3993,7 @@ fn update_order(
                 .shift_remove(&fill_voided.instrument_id);
         }
 
-        if let Some(pnl) = portfolio.calculate_realized_pnl(&fill_voided.instrument_id, None, None)
-        {
-            inner
-                .borrow_mut()
-                .realized_pnls
-                .insert(fill_voided.instrument_id, pnl);
-        } else {
-            inner
-                .borrow_mut()
-                .realized_pnls
-                .shift_remove(&fill_voided.instrument_id);
-        }
+        let _ = portfolio.calculate_realized_pnl(&fill_voided.instrument_id, None, None);
 
         if !is_wallet {
             log::debug!("Updated {event}");
@@ -4234,18 +4191,11 @@ fn update_position(
             .insert(event.instrument_id());
     }
 
-    if let Some(calculated_realized_pnl) =
-        portfolio_clone.calculate_realized_pnl(&instrument_id, None, None)
+    if !has_bounded_realized_pnl(&portfolio_clone, &instrument_id)
+        && portfolio_clone
+            .calculate_realized_pnl(&instrument_id, None, None)
+            .is_none()
     {
-        inner
-            .borrow_mut()
-            .realized_pnls
-            .insert(event.instrument_id(), calculated_realized_pnl);
-    } else {
-        inner
-            .borrow_mut()
-            .realized_pnls
-            .shift_remove(&event.instrument_id());
         log::warn!(
             "Failed to calculate realized PnL for {}, marking as pending",
             event.instrument_id()
@@ -4306,6 +4256,17 @@ fn update_position(
             update_account(clock, cache, inner, config, &account_state);
         }
     }
+}
+
+fn has_bounded_realized_pnl(portfolio: &Portfolio, instrument_id: &InstrumentId) -> bool {
+    let cache = portfolio.cache.borrow();
+
+    let Some(account) = cache.account_for_venue(&instrument_id.venue) else {
+        return false;
+    };
+
+    let currency = portfolio.conversion_base_currency(&account);
+    cache.position_realized_pnl_is_bounded(instrument_id, currency)
 }
 
 /// Recalculates the margin account for `instrument_id` from the currently open positions.

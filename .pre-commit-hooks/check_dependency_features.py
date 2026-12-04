@@ -61,6 +61,7 @@ WORKSPACE_DEPENDENCY_POLICIES: dict[str, DependencyPolicy] = {
 }
 
 NETWORK_PACKAGE_FEATURES = {
+    "nautilus-aperiodic": frozenset({"transport-sockudo"}),
     "nautilus-architect-ax": frozenset({"transport-sockudo"}),
     "nautilus-betfair": frozenset(),
     "nautilus-binance": frozenset({"transport-sockudo"}),

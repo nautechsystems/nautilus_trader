@@ -59,6 +59,7 @@ pub(crate) struct MockDataClient {
     pub client_id: ClientId,
     pub venue: Option<Venue>,
     pub recorder: Option<Rc<RefCell<Vec<DataCommand>>>>,
+    pub allow_implicit_default_routing: bool,
     fail_next_custom_subscribe: bool,
     fail_next_custom_unsubscribe: bool,
     fail_next_quotes_unsubscribe: bool,
@@ -101,6 +102,7 @@ impl MockDataClient {
             client_id,
             venue,
             recorder: None,
+            allow_implicit_default_routing: true,
             fail_next_custom_subscribe: false,
             fail_next_custom_unsubscribe: false,
             fail_next_quotes_unsubscribe: false,
@@ -128,6 +130,7 @@ impl MockDataClient {
             client_id,
             venue,
             recorder,
+            allow_implicit_default_routing: true,
             fail_next_custom_subscribe: false,
             fail_next_custom_unsubscribe: false,
             fail_next_quotes_unsubscribe: false,
@@ -208,6 +211,10 @@ impl DataClient for MockDataClient {
 
     fn venue(&self) -> Option<Venue> {
         self.venue
+    }
+
+    fn allows_implicit_default_routing(&self) -> bool {
+        self.allow_implicit_default_routing
     }
 
     fn start(&mut self) -> anyhow::Result<()> {

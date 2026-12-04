@@ -149,12 +149,14 @@ impl HttpClient {
         /// dependency logs can still include the hostname.
         #[builder(default)]
         redact_url: bool,
-        /// Maximum size in bytes of a buffered response body after `Content-Encoding` decoding.
-        /// Defaults to the response body limit (100 MiB). Raise it for endpoints whose compressed
-        /// payloads legitimately decode beyond that limit; the wire body stays bounded by the
-        /// response body limit either way.
+        /// Maximum size in bytes of a buffered response body before content decoding.
+        /// Defaults to 100 MiB.
         #[builder(default = DEFAULT_MAX_RESPONSE_BYTES)]
-        max_decompressed_bytes: usize,
+        max_response_bytes: usize,
+        /// Maximum size in bytes of a buffered response body after `Content-Encoding` decoding.
+        /// Defaults to `max_response_bytes`. Raise it for endpoints whose compressed payloads
+        /// decode beyond that limit.
+        max_decompressed_bytes: Option<usize>,
         /// Directory containing a matching client certificate and private key.
         /// Uses bundled roots plus certificates from this directory instead of system trust.
         certs_dir: Option<String>,
@@ -187,7 +189,8 @@ impl HttpClient {
             redirect_policy,
             use_system_proxy,
             redact_url,
-            max_decompressed_bytes,
+            max_response_bytes,
+            max_decompressed_bytes.unwrap_or(max_response_bytes),
             certs_dir.as_deref(),
         )
     }
@@ -205,6 +208,7 @@ impl HttpClient {
         redirect_policy: HttpRedirectPolicy,
         use_system_proxy: bool,
         redact_url: bool,
+        max_response_bytes: usize,
         max_decompressed_bytes: usize,
         certs_dir: Option<&str>,
     ) -> Result<Self, HttpClientError> {
@@ -271,7 +275,7 @@ impl HttpClient {
             #[cfg(all(feature = "simulation", madsim))]
             simulation,
             response_headers: Arc::from(response_headers),
-            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_response_bytes,
             max_decompressed_bytes,
         };
 

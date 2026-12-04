@@ -312,8 +312,10 @@ if grep -Eq 'args=build( |$)' "$CARGO_LOG"; then
 fi
 [[ "$(grep -Ec '^rustflags=--cfg madsim( |$)' "$CARGO_LOG")" -eq "$(wc -l < "$CARGO_LOG")" ]] ||
   fail "DST smoke tests did not prepend the madsim cfg to inherited RUSTFLAGS"
+expected_sim_packages='-p nautilus-common -p nautilus-core -p nautilus-event-store'
+expected_sim_packages+=' -p nautilus-network -p nautilus-execution -p nautilus-live -p nautilus-aperiodic'
 grep -Fq \
-  'rustflags=--cfg madsim -Dwarnings -C debuginfo=0 args=nextest run --locked -p nautilus-common -p nautilus-core -p nautilus-event-store -p nautilus-network -p nautilus-execution -p nautilus-live --lib --tests --features simulation' \
+  "rustflags=--cfg madsim -Dwarnings -C debuginfo=0 args=nextest run --locked $expected_sim_packages --lib --tests --features simulation" \
   "$CARGO_LOG" || fail "Standard-precision DST tests did not compile the full package scope together"
 grep -Fq \
   'rustflags=--cfg madsim -Dwarnings -C debuginfo=0 args=nextest run --locked -p nautilus-okx -p nautilus-coinapi -p nautilus-derive -p nautilus-finfeed -p nautilus-kalshi --lib --test integration --no-default-features --features simulation' \
@@ -335,7 +337,7 @@ PATH="$MOCK_BIN:$PATH" \
 [[ "$(grep -Ec '^rustflags=--cfg madsim( |$)' "$CARGO_LOG")" -eq "$(wc -l < "$CARGO_LOG")" ]] ||
   fail "DST clippy did not prepend the madsim cfg to inherited RUSTFLAGS"
 grep -Fq \
-  'rustflags=--cfg madsim -Dwarnings -C debuginfo=0 args=clippy --locked -p nautilus-common -p nautilus-core -p nautilus-event-store -p nautilus-network -p nautilus-execution -p nautilus-live --lib --tests --features simulation --profile nextest -- -D warnings' \
+  "rustflags=--cfg madsim -Dwarnings -C debuginfo=0 args=clippy --locked $expected_sim_packages --lib --tests --features simulation --profile nextest -- -D warnings" \
   "$CARGO_LOG" || fail "Standard-precision DST clippy did not lint the full package scope together"
 grep -Fq \
   'rustflags=--cfg madsim -Dwarnings -C debuginfo=0 args=clippy --locked -p nautilus-okx -p nautilus-coinapi -p nautilus-derive -p nautilus-finfeed -p nautilus-kalshi --lib --tests --no-default-features --features simulation --profile nextest -- -D warnings' \

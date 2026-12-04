@@ -34,11 +34,12 @@ use nautilus_common::{
 };
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_event_store::{
-    AppendEntry, EventStore, EventStoreConfig, EventStoreEntry, EventStoreLifecycle, Headers,
-    PAYLOAD_TYPE_ACCOUNT_STATE, PAYLOAD_TYPE_ORDER_FILLED, RedbBackend, RegisteredComponents,
-    RetentionMode, RunIdentity, RunManifest, RunStatus, SnapshotAnchor, Topic,
-    apply_cache_replay_entry, compute_entry_hash, compute_snapshot_content_hash,
-    encode_account_state, encode_order_filled, recover_predecessors,
+    AppendEntry, CacheReplayError, EventStore, EventStoreConfig, EventStoreEntry,
+    EventStoreLifecycle, EventStoreReader, Headers, MemoryBackend, PAYLOAD_TYPE_ACCOUNT_STATE,
+    PAYLOAD_TYPE_ORDER_FILLED, RedbBackend, RegisteredComponents, RetentionMode, RunIdentity,
+    RunManifest, RunStatus, SnapshotAnchor, Topic, apply_cache_replay_entry,
+    capture::builtins::encode_position_event, compute_entry_hash, compute_snapshot_content_hash,
+    encode_account_state, encode_order_filled, recover_predecessors, replay_cache_snapshot_tail,
 };
 use nautilus_execution::engine::{
     ExecutionEngine, config::ExecutionEngineConfig, stubs::StubExecutionClient,
@@ -51,14 +52,17 @@ use nautilus_model::{
     },
     enums::{OmsType, OrderSide, OrderStatus, OrderType},
     events::{
-        AccountState, OrderEventAny, OrderFilled, OrderSnapshot,
-        account::stubs::cash_account_state_million_usd, position::snapshot::PositionSnapshot,
+        AccountState, OrderEventAny, OrderFilled, OrderSnapshot, PositionChanged, PositionEvent,
+        PositionOpened, account::stubs::cash_account_state_million_usd,
+        order::spec::OrderFilledSpec, position::snapshot::PositionSnapshot,
     },
     identifiers::{
         AccountId, ActorId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId,
         TraderId, Venue, VenueOrderId,
     },
-    instruments::{CurrencyPair, InstrumentAny, SyntheticInstrument, stubs::audusd_sim},
+    instruments::{
+        CurrencyPair, Instrument, InstrumentAny, SyntheticInstrument, stubs::audusd_sim,
+    },
     orderbook::OrderBook,
     orders::{Order, OrderAny, builder::OrderTestBuilder, stubs::TestOrderEventStubs},
     position::Position,
@@ -1202,23 +1206,38 @@ fn kernel_start_db_load_error_leaves_run_unopened() {
 }
 
 #[rstest]
-#[case::ignored("T-HISTORICAL-CLOSE", 0)]
-#[case::applied("T-CURRENT", 1)]
-fn replay_persists_only_applied_position_fills(#[case] trade_id: &str, #[case] writes: usize) {
+#[case::ignored("T-HISTORICAL-CLOSE", 1, None, 0)]
+#[case::ignored_with_legacy_change("T-HISTORICAL-CLOSE", 1, Some(true), 0)]
+#[case::ignored_with_mismatched_change("T-HISTORICAL-CLOSE", 1, Some(false), 0)]
+#[case::ignored_reversal("T-HISTORICAL-CLOSE", 2, None, 0)]
+#[case::applied("T-CURRENT", 1, None, 1)]
+fn replay_persists_only_applied_position_fills(
+    #[case] trade_id: &str,
+    #[case] qty: u64,
+    #[case] legacy_change_matches: Option<bool>,
+    #[case] writes: usize,
+) {
     let instrument = audusd_sim();
     let instrument_any = InstrumentAny::CurrencyPair(instrument.clone());
     let position_id = PositionId::from("P-REPLAY-PERSIST");
     let account_id = AccountId::test_default();
+
+    let side = if qty == 1 {
+        OrderSide::Buy
+    } else {
+        OrderSide::Sell
+    };
+
     let mut order = OrderTestBuilder::new(OrderType::Market)
         .instrument_id(instrument.id)
-        .side(OrderSide::Buy)
-        .quantity(Quantity::from(1))
+        .side(side)
+        .quantity(Quantity::from(qty))
         .build();
     let submitted = TestOrderEventStubs::submitted(&order, account_id);
     order.apply(submitted).unwrap();
     let accepted = TestOrderEventStubs::accepted(&order, account_id, VenueOrderId::from("V-FRESH"));
     order.apply(accepted).unwrap();
-    let fill: OrderFilled = TestOrderEventStubs::filled(
+    let mut fill: OrderFilled = TestOrderEventStubs::filled(
         &order,
         &instrument_any,
         Some(TradeId::from(trade_id)),
@@ -1231,20 +1250,26 @@ fn replay_persists_only_applied_position_fills(#[case] trade_id: &str, #[case] w
         Some(account_id),
     )
     .into();
+    fill.ts_event = UnixNanos::from(4);
 
     let mut historical_open = fill.clone();
     historical_open.client_order_id = ClientOrderId::from("O-HISTORICAL-OPEN");
     historical_open.trade_id = TradeId::from("T-HISTORICAL-OPEN");
     historical_open.event_id = UUID4::new();
+    historical_open.order_side = OrderSide::Buy;
+    historical_open.last_qty = Quantity::from(1);
+    historical_open.ts_event = UnixNanos::from(1);
     let mut historical_close = historical_open.clone();
     historical_close.client_order_id = ClientOrderId::from("O-HISTORICAL-CLOSE");
     historical_close.trade_id = TradeId::from("T-HISTORICAL-CLOSE");
     historical_close.order_side = OrderSide::Sell;
     historical_close.event_id = UUID4::new();
+    historical_close.ts_event = UnixNanos::from(2);
     let mut reopened = historical_open.clone();
     reopened.client_order_id = ClientOrderId::from("O-REOPEN");
     reopened.trade_id = TradeId::from("T-REOPEN");
     reopened.event_id = UUID4::new();
+    reopened.ts_event = UnixNanos::from(3);
     let mut position = Position::new(&instrument_any, historical_open);
     position.try_apply(&historical_close).unwrap();
     position.try_apply(&reopened).unwrap();
@@ -1257,28 +1282,17 @@ fn replay_persists_only_applied_position_fills(#[case] trade_id: &str, #[case] w
     cache
         .add_order(order, Some(position_id), None, false)
         .unwrap();
-    let calls = Arc::new(Mutex::new(0));
+    let calls = Arc::new(Mutex::new((0, 0)));
     cache.set_database(Box::new(StubCacheDatabase {
-        position_updates: Arc::clone(&calls),
+        position_writes: Arc::clone(&calls),
         ..StubCacheDatabase::default()
     }));
 
     let encoded = encode_order_filled(&fill).unwrap();
     let topic = Topic::from("events.order.SIM");
-    let headers = Headers::empty();
 
-    let entry = EventStoreEntry::new(
-        compute_entry_hash(
-            1,
-            fill.ts_event,
-            fill.ts_init,
-            topic.as_ref(),
-            PAYLOAD_TYPE_ORDER_FILLED,
-            &encoded.payload,
-            &headers,
-        ),
+    let entry = replay_entry(
         1,
-        headers,
         topic,
         Ustr::from(PAYLOAD_TYPE_ORDER_FILLED),
         encoded.payload,
@@ -1286,29 +1300,289 @@ fn replay_persists_only_applied_position_fills(#[case] trade_id: &str, #[case] w
         fill.ts_init,
     );
 
-    assert!(apply_cache_replay_entry(&mut cache, &entry).unwrap());
+    if let Some(matches) = legacy_change_matches {
+        let mut changed = PositionChanged::create(&position, &fill, UUID4::new(), fill.ts_init);
+        if !matches {
+            changed.last_qty = Quantity::from(3);
+        }
+
+        let encoded = encode_position_event(&PositionEvent::PositionChanged(changed)).unwrap();
+        let changed_entry = replay_entry(
+            2,
+            Topic::from("events.position.SIM"),
+            encoded.payload_type.unwrap(),
+            encoded.payload,
+            fill.ts_event,
+            fill.ts_init,
+        );
+        let config = config_with(PathBuf::new());
+        let mut backend = MemoryBackend::new();
+        backend
+            .open_run(running_manifest(
+                &config,
+                UUID4::new(),
+                "legacy-position-change",
+            ))
+            .unwrap();
+        backend
+            .append_batch(&[
+                AppendEntry::without_indices(entry),
+                AppendEntry::without_indices(changed_entry),
+            ])
+            .unwrap();
+        let result = replay_cache_snapshot_tail(&mut cache, &EventStoreReader::new(backend));
+        if matches {
+            let report = result.unwrap();
+            assert_eq!((report.applied_entries, report.ignored_entries), (2, 0));
+        } else {
+            assert!(matches!(
+                result.unwrap_err(),
+                CacheReplayError::Apply { seq: 2, message, .. }
+                    if message.contains("position change differs from the ignored fill")
+            ));
+        }
+    } else {
+        assert!(apply_cache_replay_entry(&mut cache, &entry).unwrap());
+    }
 
     let order = cache.order_owned(&fill.client_order_id).unwrap();
     assert_eq!(order.status(), OrderStatus::Filled);
     assert_eq!(order.filled_qty(), fill.last_qty);
     assert_eq!(order.last_trade_id(), Some(fill.trade_id));
-    assert_eq!(*calls.lock(), writes);
-    let position = cache.position_owned(&position_id).unwrap();
+    assert_eq!(*calls.lock(), (0, writes));
+    let recovered = cache.position_owned(&position_id).unwrap();
 
-    let expected_events = if writes == 0 {
-        vec![reopened]
-    } else {
-        vec![reopened, fill]
+    if writes != 0 {
+        position.try_apply(&fill).unwrap();
+    }
+
+    assert_eq!(recovered.events, position.events);
+    assert_eq!(recovered.ts_last, position.ts_last);
+}
+
+#[rstest]
+#[case::reconstruct(false, 1, None, None)]
+#[case::already_persisted(true, 0, None, None)]
+#[case::already_persisted_native_fee(true, 0, Some(true), None)]
+#[case::covered_fill_without_position_id(true, 0, Some(false), None)]
+#[case::mismatched_opening_commission(true, 0, None, Some((1, "opening commission differs")))]
+#[case::mismatched_predecessor_notification(true, 0, None, Some((2, "change differs from the ignored fill")))]
+#[case::mismatched_opening_notification(true, 0, None, Some((3, "opening differs from persisted flip")))]
+fn replay_persists_legacy_flip_opening_once(
+    #[case] persisted: bool,
+    #[case] adds: usize,
+    #[case] native_fee_has_position_id: Option<bool>,
+    #[case] invalid_entry: Option<(u64, &str)>,
+) {
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let position_id = PositionId::from("VENUE-NETTING-POSITION");
+    assert!(!position_id.is_virtual());
+
+    let fill = |id: &str, side, qty, ts: u64| {
+        OrderFilledSpec::builder()
+            .instrument_id(instrument.id())
+            .position_id(position_id)
+            .client_order_id(ClientOrderId::from(id))
+            .venue_order_id(VenueOrderId::from(id))
+            .trade_id(TradeId::from(id))
+            .order_side(side)
+            .last_qty(Quantity::from(qty))
+            .ts_event(UnixNanos::from(ts))
+            .build()
     };
 
-    assert_eq!(position.events, expected_events);
+    let historical_close = fill("CLOSE", OrderSide::Sell, 2_u64, 2);
+    let mut prior = Position::new(&instrument, fill("OPEN", OrderSide::Buy, 2_u64, 1));
+    prior.try_apply(&historical_close).unwrap();
+    prior
+        .try_apply(&fill("REOPEN", OrderSide::Buy, 1_u64, 3))
+        .unwrap();
+    let mut reversal = fill("SPREAD-LEG-REVERSAL", OrderSide::Sell, 2_u64, 4);
+    reversal.trade_id = historical_close.trade_id;
+    reversal.commission = Some(Money::from("0.01 USD"));
+    reversal.ts_init = reversal.ts_event;
+    let (closing, mut opening) = reversal
+        .split_for_position_flip(prior.quantity, Some(position_id), UUID4::new())
+        .unwrap();
+
+    if native_fee_has_position_id.is_none() {
+        opening.commission = if invalid_entry.is_some_and(|(seq, _)| seq == 1) {
+            Some(Money::from("0.02 USD"))
+        } else {
+            reversal.commission
+        };
+    }
+
+    let replacement = Position::new(&instrument, opening.clone());
+    let mut changed = PositionChanged::create(&prior, &closing, UUID4::new(), UnixNanos::from(5));
+    if invalid_entry.is_some_and(|(seq, _)| seq == 2) {
+        changed.last_qty = Quantity::from(3);
+    }
+
+    let mut opened =
+        PositionOpened::create(&replacement, &opening, UUID4::new(), UnixNanos::from(6));
+
+    if invalid_entry.is_some_and(|(seq, _)| seq == 3) {
+        opened.last_qty = Quantity::from(3);
+    }
+
+    let mut cache = Cache::default();
+    cache.add_instrument(instrument).unwrap();
+    cache
+        .add_position_without_order(&prior, OmsType::Netting)
+        .unwrap();
+    let snapshot = cache.snapshot_position_encoded(&prior).unwrap();
+    if persisted {
+        cache
+            .replace_position(&replacement, OmsType::Netting, false, false)
+            .unwrap();
+        cache.snapshot_position(&replacement).unwrap();
+    }
+
+    let config = config_with(PathBuf::new());
+    let mut backend = MemoryBackend::new();
+    backend
+        .open_run(running_manifest(
+            &config,
+            UUID4::new(),
+            "legacy-position-flip",
+        ))
+        .unwrap();
+
+    if native_fee_has_position_id == Some(false) {
+        reversal.position_id = None;
+    }
+
+    let encoded = encode_order_filled(&reversal).unwrap();
+    let fill_entry = replay_entry(
+        1,
+        Topic::from("events.order.SIM"),
+        Ustr::from(PAYLOAD_TYPE_ORDER_FILLED),
+        encoded.payload,
+        reversal.ts_event,
+        reversal.ts_init,
+    );
+    backend
+        .append_batch(&[AppendEntry::without_indices(fill_entry)])
+        .unwrap();
+    backend
+        .record_snapshot_anchor(SnapshotAnchor::new(
+            1,
+            snapshot.blob_ref,
+            compute_snapshot_content_hash(&snapshot.blob),
+        ))
+        .unwrap();
+
+    let tail = [
+        (changed.ts_init, PositionEvent::PositionChanged(changed)),
+        (
+            opened.ts_init,
+            PositionEvent::PositionOpened(opened.clone()),
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, event)| {
+        !(native_fee_has_position_id.is_some() || invalid_entry.is_some_and(|(seq, _)| seq == 1))
+            || matches!(event, PositionEvent::PositionOpened(_))
+    })
+    .enumerate()
+    .map(|(index, (ts_init, event))| {
+        let encoded = encode_position_event(&event).unwrap();
+        let entry = replay_entry(
+            index as u64 + 2,
+            Topic::from("events.position.SIM"),
+            encoded.payload_type.unwrap(),
+            encoded.payload,
+            reversal.ts_event,
+            ts_init,
+        );
+        AppendEntry::without_indices(entry)
+    })
+    .collect::<Vec<_>>();
+
+    backend.append_batch(&tail).unwrap();
+    let writes = Arc::new(Mutex::new((0, 0)));
+    cache.set_database(Box::new(StubCacheDatabase {
+        position_writes: Arc::clone(&writes),
+        ..StubCacheDatabase::default()
+    }));
+
+    let result = replay_cache_snapshot_tail(&mut cache, &EventStoreReader::new(backend));
+
+    let recovered = cache.position_owned(&position_id).unwrap();
+
+    if !persisted {
+        opening.event_id = opened.event_id;
+    }
+
+    assert_eq!(*writes.lock(), (adds, 0));
+    assert_eq!(
+        cache.position_snapshot_count(&position_id),
+        1 + usize::from(persisted)
+    );
+    assert_eq!(recovered.events, vec![opening]);
+
+    let replay_count = if persisted {
+        1
+    } else {
+        prior.replay_events.len() + 1
+    };
+
+    assert_eq!(recovered.replay_events.len(), replay_count);
+    assert_eq!(recovered.quantity, replacement.quantity);
+    assert_eq!(recovered.ts_last, replacement.ts_last);
+    assert!(!recovered.requires_replay_state());
+
+    if let Some((expected_seq, expected_error)) = invalid_entry {
+        assert!(matches!(
+            result.unwrap_err(),
+            CacheReplayError::Apply { seq, message, .. }
+                if seq == expected_seq && message.contains(expected_error)
+        ));
+    } else {
+        let report = result.unwrap();
+        assert_eq!(
+            (report.applied_entries, report.ignored_entries),
+            (tail.len(), 0)
+        );
+    }
+}
+
+fn replay_entry(
+    seq: u64,
+    topic: Topic,
+    payload_type: Ustr,
+    payload: Bytes,
+    ts_event: UnixNanos,
+    ts_init: UnixNanos,
+) -> EventStoreEntry {
+    let headers = Headers::empty();
+
+    EventStoreEntry::new(
+        compute_entry_hash(
+            seq,
+            ts_event,
+            ts_init,
+            topic.as_ref(),
+            payload_type.as_str(),
+            &payload,
+            &headers,
+        ),
+        seq,
+        headers,
+        topic,
+        payload_type,
+        payload,
+        ts_event,
+        ts_init,
+    )
 }
 
 #[derive(Default)]
 struct StubCacheDatabase {
     general: AHashMap<String, Bytes>,
     load_error: Option<String>,
-    position_updates: Arc<Mutex<usize>>,
+    position_writes: Arc<Mutex<(usize, usize)>>,
 }
 
 impl StubCacheDatabase {
@@ -1503,6 +1777,7 @@ impl CacheDatabaseAdapter for StubCacheDatabase {
     }
 
     fn add_position(&self, _position: &Position) -> anyhow::Result<()> {
+        self.position_writes.lock().0 += 1;
         Ok(())
     }
 
@@ -1607,7 +1882,7 @@ impl CacheDatabaseAdapter for StubCacheDatabase {
     }
 
     fn update_position(&self, _position: &Position) -> anyhow::Result<()> {
-        *self.position_updates.lock() += 1;
+        self.position_writes.lock().1 += 1;
         Ok(())
     }
 

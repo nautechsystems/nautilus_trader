@@ -448,6 +448,22 @@ reconciliation handles the unknown price.
 Set `margin_mode` on the execution client config to apply a `BybitMarginMode` to the account when
 the client connects.
 
+#### Portfolio margin account state
+
+In portfolio margin mode, Bybit reports margin only at account level. The adapter detects the mode when every
+coin in the wallet data has an empty `totalPositionMM`, whether or not `margin_mode` is set.
+
+- **Margins**: One account-wide USD `MarginBalance` carries `totalInitialMargin` and `totalMaintenanceMargin`
+  without rounding to cents. The adapter omits it when both values are zero.
+- **Balances**: `AccountBalance.locked` comes from Bybit's per-coin `locked` field, the amount reserved for
+  Spot open orders.
+- **Metadata**: `AccountState.info` carries the USD available balance (`total_available_balance`) and the
+  account initial and maintenance margin rates (`account_im_rate`, `account_mm_rate`) as decimal strings.
+- **Freshness**: Unrealized PnL changes alone do not trigger a Bybit wallet update, so margin can lag price
+  moves. Send `query_account` without an `action` to emit a fresh `AccountState` from REST.
+
+In other margin modes, the adapter reports margin per coin, in that coin's currency.
+
 #### Hedge mode (BothSides)
 
 Bybit only accepts Both Sides mode on USDT linear perpetuals. Configure the position mode at Bybit. Then pass

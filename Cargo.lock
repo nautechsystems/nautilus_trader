@@ -5501,6 +5501,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "nautilus-aperiodic"
+version = "0.70.0"
+dependencies = [
+ "anyhow",
+ "arrow",
+ "async-trait",
+ "bon",
+ "bytes",
+ "codspeed-criterion-compat",
+ "futures-util",
+ "jiff 0.2.46",
+ "log",
+ "madsim",
+ "nautilus-common",
+ "nautilus-core",
+ "nautilus-data",
+ "nautilus-live",
+ "nautilus-model",
+ "nautilus-network",
+ "nautilus-system",
+ "parking_lot 0.13.0",
+ "parquet",
+ "pyo3",
+ "pyo3-async-runtimes",
+ "pyo3-stub-gen",
+ "rstest",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "url",
+]
+
+[[package]]
 name = "nautilus-architect-ax"
 version = "0.70.0"
 dependencies = [
@@ -6953,6 +6989,7 @@ version = "0.70.0"
 dependencies = [
  "mimalloc",
  "nautilus-analysis",
+ "nautilus-aperiodic",
  "nautilus-architect-ax",
  "nautilus-backtest",
  "nautilus-betfair",

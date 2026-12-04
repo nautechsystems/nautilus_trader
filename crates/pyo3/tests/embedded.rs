@@ -47,6 +47,7 @@ fn test_embedded_module_shares_host_types_and_selects_adapters() {
         assert_eq!(instrument_id, InstrumentId::from("ETHUSDT.BINANCE"));
 
         for name in [
+            "aperiodic",
             "architect_ax",
             "betfair",
             "binance",

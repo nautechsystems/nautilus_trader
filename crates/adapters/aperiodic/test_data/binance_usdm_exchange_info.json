@@ -1,0 +1,39 @@
+{
+  "symbols": [
+    {
+      "symbol": "BTCUSDT",
+      "pair": "BTCUSDT",
+      "contractType": "PERPETUAL",
+      "status": "TRADING",
+      "underlyingType": "COIN",
+      "baseAsset": "BTC",
+      "quoteAsset": "USDT",
+      "marginAsset": "USDT",
+      "filters": [
+        {
+          "filterType": "PRICE_FILTER",
+          "tickSize": "0.10",
+          "minPrice": "0.10",
+          "maxPrice": "1000000"
+        },
+        {
+          "filterType": "LOT_SIZE",
+          "stepSize": "0.001",
+          "minQty": "0.001",
+          "maxQty": "1000"
+        },
+        {
+          "filterType": "MIN_NOTIONAL",
+          "notional": "5"
+        },
+        {
+          "filterType": "MAX_NUM_ORDERS",
+          "limit": 200
+        }
+      ]
+    },
+    {
+      "symbol": "ETHUSDT"
+    }
+  ]
+}

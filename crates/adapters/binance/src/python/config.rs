@@ -326,6 +326,8 @@ impl BinanceExecutionClientConfig {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::CStr;
+
     use rstest::rstest;
     use rust_decimal::Decimal;
 
@@ -632,7 +634,11 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let symbols = vec!["BTCUSDT", "ETHUSDT"].into_pyobject(py).unwrap();
-            let filters = HashMap::from([("symbols".to_string(), symbols.into_any().unbind())]);
+            let quotes = "None".into_pyobject(py).unwrap();
+            let filters = HashMap::from([
+                ("symbols".to_string(), symbols.into_any().unbind()),
+                ("quotes".to_string(), quotes.into_any().unbind()),
+            ]);
 
             let config = BinanceInstrumentProviderConfig::py_new(
                 false,
@@ -647,11 +653,36 @@ mod tests {
             assert!(!config.load_all);
             assert_eq!(config.load_ids, Some(vec!["BTCUSDT.BINANCE".to_string()]));
             assert_eq!(
-                config.filters["symbols"],
-                serde_json::json!(["BTCUSDT", "ETHUSDT"])
+                serde_json::to_value(&config.filters).unwrap(),
+                serde_json::json!({"symbols": ["BTCUSDT", "ETHUSDT"], "quotes": "None"})
             );
             assert!(!config.log_warnings);
             assert!(config.query_commission_rates);
+        });
+    }
+
+    #[rstest]
+    #[case::value(c"None", r#"filter "symbols" is not a string or array"#)]
+    #[case::array_item(
+        c"['BTCUSDT', None]",
+        r#"filter "symbols" contains a non-string value"#
+    )]
+    fn test_python_provider_rejects_null_filter(#[case] input: &CStr, #[case] message: &str) {
+        Python::initialize();
+        Python::attach(|py| {
+            let value = py.eval(input, None, None).unwrap();
+            let filters = PyDict::new(py);
+            filters.set_item("symbols", value).unwrap();
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("filters", filters).unwrap();
+
+            let error = py
+                .get_type::<BinanceInstrumentProviderConfig>()
+                .call((), Some(&kwargs))
+                .unwrap_err();
+
+            assert!(error.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+            assert_eq!(error.value(py).str().unwrap().to_str().unwrap(), message);
         });
     }
 

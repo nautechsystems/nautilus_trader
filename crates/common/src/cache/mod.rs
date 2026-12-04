@@ -853,6 +853,7 @@ impl Cache {
     }
 
     fn restore_positions(&mut self, positions: AHashMap<PositionId, Position>) {
+        self.index.position_pnl_bounds.clear();
         self.positions = positions
             .into_iter()
             .map(|(id, position)| (id, SharedCell::new(position)))
@@ -2416,6 +2417,7 @@ impl Cache {
             self.index
                 .instrument_positions
                 .remove(&position.instrument_id);
+
             let instrument_orders_empty = self
                 .index
                 .instrument_orders
@@ -2427,6 +2429,9 @@ impl Cache {
             }
         }
 
+        self.index
+            .position_pnl_bounds
+            .remove(&position.instrument_id);
         if Self::remove_from_bucket(
             &mut self.index.strategy_positions,
             &position.strategy_id,
@@ -4296,6 +4301,10 @@ impl Cache {
         // transfer and the swap share one borrow, so a failure above cannot strip the prior.
         let position_cell = if let Some(position_cell) = self.positions.get(&position_id).cloned() {
             let mut prior = position_cell.borrow_mut();
+            if prior.instrument_id != instrument_id {
+                self.index.position_pnl_bounds.clear();
+            }
+
             if prior.account_id != account_id
                 && Self::remove_from_bucket(
                     &mut self.index.account_positions,
@@ -4320,7 +4329,6 @@ impl Cache {
 
         self.index.position_oms.insert(position_id, oms_type);
         self.index.positions.insert(position_id);
-        self.refresh_position_indexes(&position_cell.borrow());
         self.index.strategies.insert(strategy_id);
         self.index.strategy_orders.entry(strategy_id).or_default();
 
@@ -4353,6 +4361,7 @@ impl Cache {
             .entry(account_id)
             .or_default()
             .insert(position_id);
+        self.refresh_position_indexes(&position_cell.borrow());
 
         log::debug!("Adding general {key}");
         self.general.insert(key, value);
@@ -4849,9 +4858,12 @@ impl Cache {
             anyhow::bail!("Cannot update position {}: not found in cache", position.id);
         };
 
-        self.refresh_position_indexes(position);
+        if position_cell.borrow().instrument_id != position.instrument_id {
+            self.index.position_pnl_bounds.clear();
+        }
 
         *position_cell.borrow_mut() = position.clone();
+        self.refresh_position_indexes(position);
 
         if let Some(database) = &mut self.database {
             handle_persistence_result(
@@ -5043,6 +5055,7 @@ impl Cache {
     }
 
     fn refresh_position_indexes(&mut self, position: &Position) {
+        self.refresh_position_pnl_bound(position);
         if position.is_open() {
             self.index.positions_open.insert(position.id);
             self.index.positions_closed.remove(&position.id);
@@ -6883,9 +6896,9 @@ impl Cache {
     /// that may re-enter the same position.
     #[must_use]
     pub fn position_mut(&mut self, position_id: &PositionId) -> Option<PositionRefMut<'_>> {
-        self.positions
-            .get(position_id)
-            .map(|position_cell| PositionRefMut::new(position_cell.borrow_mut()))
+        let position_cell = self.positions.get(position_id)?;
+        self.index.position_pnl_bounds.clear();
+        Some(PositionRefMut::new(position_cell.borrow_mut()))
     }
 
     /// Gets an owned copy of the position with the `position_id` (if found).

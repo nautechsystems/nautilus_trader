@@ -1901,7 +1901,7 @@ impl KalshiExecutionClient {
             }
         };
 
-        // Admission's session check fences this cache snapshot across async preparation
+        // Reduce-only admission's session check fences this cache snapshot across preparation
         let position_qty = match position_qty(
             &self.core.cache(),
             &order,
@@ -1919,7 +1919,7 @@ impl KalshiExecutionClient {
         };
 
         anyhow::ensure!(
-            self.is_connected(),
+            !order.is_reduce_only() || self.is_connected(),
             "Kalshi submission requires current-session readiness"
         );
 
@@ -1942,6 +1942,14 @@ impl KalshiExecutionClient {
             .refresh
             .clone()
             .context("Kalshi private recovery missing")?;
+        let epoch = ws_client
+            .connection_epoch()
+            .context("Kalshi private transport is not active")?;
+
+        anyhow::ensure!(
+            self.core.is_connected() && ws_client.is_active(),
+            "Kalshi submission requires an active execution connection"
+        );
 
         Ok(Some(submit::Submission {
             order,
@@ -1953,6 +1961,7 @@ impl KalshiExecutionClient {
             emitter: self.emitter.clone(),
             ready: Arc::clone(&self.ready),
             ws_client,
+            epoch,
             refresh,
             session,
             cancellation: self.command_tasks.cancellation_token(),
@@ -2166,7 +2175,7 @@ impl KalshiExecutionClient {
             "Kalshi change requires an active execution connection"
         );
 
-        let (order, session) = {
+        let order = {
             let mut state = self
                 .private
                 .lock()
@@ -2200,7 +2209,7 @@ impl KalshiExecutionClient {
                 },
             );
 
-            (order, state.session.clone())
+            order
         };
 
         let mutation = Mutation {
@@ -2217,7 +2226,6 @@ impl KalshiExecutionClient {
             epoch,
             deadline,
             refresh,
-            session,
             cancellation: self.command_tasks.cancellation_token(),
         };
 
@@ -2311,10 +2319,9 @@ mod tests {
             .unwrap();
         {
             let mut state = client.private.lock().unwrap();
-            let ticket = state.ledger.begin_refresh();
             state
                 .ledger
-                .apply_refresh(ticket, Decimal::from(3), HashMap::new())
+                .refresh(Decimal::from(3), HashMap::new())
                 .unwrap();
             state
                 .submit(&mut order, Decimal::new(7845, 4), None, &client.emitter)
@@ -2419,7 +2426,7 @@ mod tests {
             .ready
             .store(dispatched != Some(true), Ordering::Release);
 
-        let (ticket, session) = {
+        let session = {
             let mut state = client.private.lock().unwrap();
             state.restore(order.clone());
             let other_id = other.client_order_id();
@@ -2438,7 +2445,7 @@ mod tests {
                 );
             }
 
-            (state.ledger.begin_refresh(), state.session.clone())
+            state.session.clone()
         };
 
         client
@@ -2458,7 +2465,6 @@ mod tests {
 
         let state = client.private.lock().unwrap();
         let pending = dispatched.is_some();
-        assert_eq!(state.ledger.check_refresh(ticket).is_ok(), pending);
         assert_eq!(state.session == session, pending);
         assert_eq!(state.epoch, pending.then_some((3, 4)));
         assert_eq!(

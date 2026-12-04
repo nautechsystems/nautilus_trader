@@ -16,6 +16,7 @@
 //! Live execution client implementation for the Deribit adapter.
 
 use std::{
+    cell::RefCell,
     future::Future,
     io,
     num::NonZeroU64,
@@ -24,16 +25,20 @@ use std::{
     time::Duration,
 };
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use async_trait::async_trait;
-use futures_util::{StreamExt, pin_mut};
+use futures_util::{StreamExt, TryStreamExt, pin_mut, stream};
 use nautilus_common::{
     cache::InstrumentLookupError,
     clients::{ExecutionClient, ExecutionReportTask},
-    live::{runner::get_exec_event_sender, timer::LiveTimer},
+    live::{
+        runner::{get_exec_event_sender, try_get_data_event_sender},
+        sender::EventSender,
+        timer::LiveTimer,
+    },
     messages::{
-        ExecutionReport,
+        DataEvent, ExecutionEvent, ExecutionReport,
         execution::{
             BatchCancelOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
             GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
@@ -88,6 +93,9 @@ use crate::{
     },
 };
 
+const ACCOUNT_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(10);
+const ACCOUNT_INSTRUMENT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Deribit live execution client.
 ///
 /// A reset keeps the instrument-update subscription and marks a reload, so a failed
@@ -102,6 +110,7 @@ pub struct DeribitExecutionClient {
     ws_client: DeribitWebSocketClient,
     instrument_subscription: Option<InstrumentSubscription>,
     instruments_reload_pending: AtomicBool,
+    account_instrument_ids: RefCell<AHashSet<InstrumentId>>,
     delivery_timer: Option<LiveTimer>,
     session_tasks: TaskGroup,
     pending_tasks: TaskGroup,
@@ -195,10 +204,15 @@ impl DeribitExecutionClient {
             ws_client,
             instrument_subscription: None,
             instruments_reload_pending: AtomicBool::new(false),
+            account_instrument_ids: RefCell::default(),
             delivery_timer: None,
             session_tasks,
             pending_tasks,
         })
+    }
+
+    pub(crate) fn set_event_sender(&mut self, sender: EventSender<ExecutionEvent>) {
+        self.emitter.set_sender(sender);
     }
 
     /// Spawns an async task for execution operations.
@@ -289,21 +303,44 @@ impl DeribitExecutionClient {
                 .context("WebSocket failed to become active")?;
         }
 
-        if self.instrument_subscription.is_none()
-            || self.instruments_reload_pending.load(Ordering::Acquire)
-        {
+        let account_missing = self.core.cache().account(&self.core.account_id).is_none();
+        if account_missing {
+            self.initialize_account().await?;
+        }
+
+        let reload = self.instrument_subscription.is_none()
+            || self.instruments_reload_pending.load(Ordering::Acquire);
+
+        if reload {
             self.load_execution_instruments().await?;
             self.subscribe_instruments();
         }
 
-        if !self.ws_client.is_active() {
-            self.ws_client
-                .await_transport_active()
-                .await
-                .context("WebSocket failed to become active")?;
+        if reload || account_missing || self.has_missing_account_instruments() {
+            self.load_account_instruments(false).await;
         }
 
+        self.ws_client.await_private_session().await?;
+
         Ok(true)
+    }
+
+    async fn initialize_account(&self) -> anyhow::Result<()> {
+        let account_id = self.core.account_id;
+        let account_state = self
+            .http_client
+            .request_account_state(account_id)
+            .await
+            .context("failed to request account state")?;
+        self.emitter.try_send_account_state(account_state)?;
+
+        tokio::time::timeout(ACCOUNT_REGISTRATION_TIMEOUT, async {
+            while self.core.cache().account(&account_id).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("timed out waiting for Deribit account {account_id} in cache"))
     }
 
     // Rejects unsupported order types, time-in-force values, and params without exact JSON numbers
@@ -474,12 +511,13 @@ impl DeribitExecutionClient {
         self.seed_execution_instruments();
 
         // A dropped subscription or a pending reset must reload before the skip
-        if self.core.instruments_initialized()
-            && self.instrument_subscription.is_some()
-            && !self.instruments_reload_pending.load(Ordering::Acquire)
+        let reload = self.instruments_reload_pending.load(Ordering::Acquire);
+        if self.core.instruments_initialized() && self.instrument_subscription.is_some() && !reload
         {
             return Ok(());
         }
+
+        let mut required: AHashSet<_> = self.config.load_ids.iter().flatten().copied().collect();
 
         for product_type in &self.config.product_types {
             let mut instruments = self
@@ -494,17 +532,30 @@ impl DeribitExecutionClient {
             }
 
             log::debug!("Fetched {} {product_type:?} instruments", instruments.len());
+
+            for instrument in &instruments {
+                required.remove(&instrument.id());
+            }
+
             instruments.retain(|instrument| {
                 Self::should_cache_instrument(&self.http_client, &self.config, instrument)
             });
 
-            self.ws_client.cache_instruments(&instruments);
-            self.http_client.cache_instruments(&instruments);
+            self.cache_execution_instruments(&instruments);
         }
 
-        let mut required = self
+        if !reload {
+            required.retain(|id| {
+                self.http_client
+                    .get_instrument(&id.symbol.inner())
+                    .is_none()
+            });
+        }
+
+        let mut required: Vec<_> = self
             .http_client
-            .request_uncached_instruments(self.config.load_ids.as_deref().unwrap_or(&[]))
+            .request_instruments_by_id(stream::iter(required))
+            .try_collect()
             .await
             .context("failed to load reconciliation instruments")?;
         required.retain(|instrument| {
@@ -512,14 +563,144 @@ impl DeribitExecutionClient {
         });
 
         if !required.is_empty() {
-            self.ws_client.cache_instruments(&required);
-            self.http_client.cache_instruments(&required);
+            self.cache_execution_instruments(&required);
         }
 
         self.instruments_reload_pending
             .store(false, Ordering::Release);
         self.core.set_instruments_initialized();
         Ok(())
+    }
+
+    async fn load_account_instruments(&self, refresh_engine_definitions: bool) {
+        if tokio::time::timeout(
+            ACCOUNT_INSTRUMENT_TIMEOUT,
+            self.publish_account_instruments(refresh_engine_definitions),
+        )
+        .await
+        .is_err()
+        {
+            log::warn!("Timed out loading Deribit account instruments during connect");
+        }
+    }
+
+    fn has_missing_account_instruments(&self) -> bool {
+        let instruments = self.http_client.instruments_cache.load();
+        self.account_instrument_ids
+            .borrow()
+            .iter()
+            .any(|id| !instruments.contains_key(&id.symbol.inner()))
+    }
+
+    async fn publish_account_instruments(&self, refresh_engine_definitions: bool) {
+        let sender = try_get_data_event_sender();
+        let retained: Vec<_> = self
+            .account_instrument_ids
+            .borrow()
+            .iter()
+            .copied()
+            .collect();
+        let (missing_tx, missing_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let discover = async {
+            let mut seen = AHashSet::new();
+            let ids = stream::iter(retained).chain(
+                self.http_client
+                    .stream_account_instrument_ids(self.reconciliation_scope()),
+            );
+            pin_mut!(ids);
+
+            while let Some(id) = ids.next().await {
+                if !seen.insert(id) {
+                    continue;
+                }
+
+                if self.account_instrument_needs_lookup(
+                    id,
+                    sender.as_ref(),
+                    refresh_engine_definitions,
+                ) {
+                    let _ = missing_tx.send(id);
+                }
+            }
+
+            drop(missing_tx);
+        };
+
+        let load = self.load_missing_account_instruments(sender.as_ref(), missing_rx);
+        tokio::join!(discover, load);
+    }
+
+    fn account_instrument_needs_lookup(
+        &self,
+        id: InstrumentId,
+        sender: Option<&EventSender<DataEvent>>,
+        refresh_engine_definitions: bool,
+    ) -> bool {
+        self.account_instrument_ids.borrow_mut().insert(id);
+        if let Some(instrument) = self.http_client.get_instrument(&id.symbol.inner()) {
+            self.publish_missing_account_instrument(sender, instrument);
+            return false;
+        }
+
+        if let Some(instrument) = self.core.cache().instrument(&id) {
+            self.cache_execution_instruments(std::slice::from_ref(instrument));
+            return refresh_engine_definitions;
+        }
+
+        true
+    }
+
+    async fn load_missing_account_instruments(
+        &self,
+        sender: Option<&EventSender<DataEvent>>,
+        mut missing_rx: tokio::sync::mpsc::UnboundedReceiver<InstrumentId>,
+    ) {
+        let ids = stream::poll_fn(|ctx| missing_rx.poll_recv(ctx));
+        let definitions = self.http_client.request_instruments_by_id(ids);
+        pin_mut!(definitions);
+
+        while let Some(result) = definitions.next().await {
+            match result {
+                Ok(instrument) => self.install_account_instrument(sender, instrument),
+                Err(e) => log::warn!("Failed to load Deribit account instrument: {e:#}"),
+            }
+        }
+    }
+
+    fn install_account_instrument(
+        &self,
+        sender: Option<&EventSender<DataEvent>>,
+        instrument: InstrumentAny,
+    ) {
+        let id = instrument.id();
+        let cache = self.core.cache();
+        let engine = cache.instrument(&id);
+        let local = self.http_client.get_instrument(&id.symbol.inner());
+        let instrument = local
+            .iter()
+            .chain(engine)
+            .max_by_key(|current| current.ts_init())
+            .filter(|current| current.ts_init() > instrument.ts_init())
+            .cloned()
+            .unwrap_or(instrument);
+        let publish = engine.is_none_or(|cached| execution_instrument_changed(cached, &instrument));
+        drop(cache);
+
+        self.cache_execution_instruments(std::slice::from_ref(&instrument));
+        if publish {
+            publish_account_instrument(sender, instrument);
+        }
+    }
+
+    fn publish_missing_account_instrument(
+        &self,
+        sender: Option<&EventSender<DataEvent>>,
+        instrument: InstrumentAny,
+    ) {
+        if self.core.cache().instrument(&instrument.id()).is_none() {
+            publish_account_instrument(sender, instrument);
+        }
     }
 
     fn seed_execution_instruments(&self) {
@@ -535,9 +716,19 @@ impl DeribitExecutionClient {
             .collect();
 
         if !definitions.is_empty() {
-            self.http_client.cache_instruments(&definitions);
-            self.ws_client.cache_instruments(&definitions);
+            self.cache_execution_instruments(&definitions);
         }
+    }
+
+    fn cache_execution_instruments(&self, instruments: &[InstrumentAny]) {
+        self.ws_client.cache_instruments(instruments);
+        self.http_client.cache_instruments(instruments);
+    }
+
+    fn clear_execution_instruments(&mut self) {
+        self.http_client.clear_cached_instruments();
+        self.ws_client.clear_cached_instruments();
+        self.account_instrument_ids.get_mut().clear();
     }
 
     fn reconciliation_scope(&self) -> ReconciliationScope {
@@ -670,10 +861,10 @@ impl DeribitExecutionClient {
             .as_ref()
             .is_some_and(|ids| ids.contains(&id));
 
-        (explicitly_loaded || config.product_types.contains(&product_type))
-            && http_client
-                .get_instrument(&instrument.raw_symbol().inner())
-                .is_none_or(|cached| execution_instrument_changed(&cached, instrument))
+        let instruments = http_client.instruments_cache.load();
+        let cached = instruments.get(&instrument.raw_symbol().inner());
+        (explicitly_loaded || config.product_types.contains(&product_type) || cached.is_some())
+            && cached.is_none_or(|cached| execution_instrument_changed(cached, instrument))
     }
 }
 
@@ -732,8 +923,7 @@ impl ExecutionClient for DeribitExecutionClient {
             return Ok(());
         }
 
-        let sender = get_exec_event_sender();
-        self.emitter.set_sender(sender);
+        self.set_event_sender(get_exec_event_sender());
         self.core.set_started();
 
         log::info!(
@@ -753,10 +943,6 @@ impl ExecutionClient for DeribitExecutionClient {
             .store(true, Ordering::Release);
         self.stop_delivery_timer();
 
-        if self.core.is_stopped() {
-            return Ok(());
-        }
-
         self.core.set_stopped();
         self.core.set_disconnected();
         self.abort_session_tasks();
@@ -766,6 +952,11 @@ impl ExecutionClient for DeribitExecutionClient {
     }
 
     fn reset(&mut self) -> anyhow::Result<()> {
+        // A live private stream still needs definitions to decode order and fill updates
+        if self.core.is_disconnected() {
+            self.clear_execution_instruments();
+        }
+
         self.instruments_reload_pending
             .store(true, Ordering::Release);
         Ok(())
@@ -808,6 +999,14 @@ impl ExecutionClient for DeribitExecutionClient {
                 .await
                 .context("failed to close stale Deribit WebSocket")?;
         }
+
+        let refresh_account_instruments = self.instrument_subscription.is_none()
+            && self.instruments_reload_pending.load(Ordering::Acquire);
+
+        if refresh_account_instruments {
+            self.clear_execution_instruments();
+        }
+
         let ws_client = self.ws_client.clone();
         let setup_guard =
             TaskGroupGuard::new(&[&self.session_tasks, &self.pending_tasks], move || {
@@ -822,17 +1021,13 @@ impl ExecutionClient for DeribitExecutionClient {
         // Set account ID for order/fill reports
         self.ws_client.set_account_id(self.core.account_id);
 
+        self.initialize_account().await?;
+
         self.load_execution_instruments().await?;
         self.subscribe_instruments();
 
-        // Fetch initial account state
-        let account_state = self
-            .http_client
-            .request_account_state(self.core.account_id)
-            .await
-            .context("failed to request account state")?;
-
-        self.emitter.send_account_state(account_state);
+        self.load_account_instruments(refresh_account_instruments)
+            .await;
 
         let session_result = async {
             self.ws_client
@@ -870,6 +1065,7 @@ impl ExecutionClient for DeribitExecutionClient {
             }
 
             log::debug!("Subscribed to user order, trade, and portfolio updates");
+            self.ws_client.await_private_session().await?;
 
             // Spawn stream handler to dispatch WebSocket messages to the execution engine
             let stream = self.ws_client.stream()?;
@@ -1983,6 +2179,21 @@ fn add_flat_reports_without_position(
     mass_status.add_position_reports(flats);
 }
 
+fn publish_account_instrument(sender: Option<&EventSender<DataEvent>>, instrument: InstrumentAny) {
+    let instrument_id = instrument.id();
+
+    let Some(sender) = sender else {
+        log::warn!(
+            "Cannot emit Deribit account instrument {instrument_id}: data event sender is not installed"
+        );
+        return;
+    };
+
+    if let Err(e) = sender.send(DataEvent::Data(instrument.into())) {
+        log::warn!("Failed to emit Deribit account instrument {instrument_id}: {e}");
+    }
+}
+
 fn execution_instrument_changed(previous: &InstrumentAny, current: &InstrumentAny) -> bool {
     previous.ts_init() < current.ts_init()
         || previous.ts_init() == current.ts_init()
@@ -2361,7 +2572,7 @@ mod tests {
     }
 
     #[rstest]
-    fn test_reset_keeps_instrument_subscription() {
+    fn test_disconnected_reset_clears_instruments_and_keeps_subscription() {
         let InstrumentAny::CurrencyPair(definition) = routed_spot_instrument() else {
             panic!("expected a spot instrument");
         };
@@ -2388,10 +2599,18 @@ mod tests {
         };
 
         let mut client = DeribitExecutionClient::new(core, config).unwrap();
+        let symbol = definition.raw_symbol.inner();
+        let instrument = InstrumentAny::CurrencyPair(definition);
+        client
+            .http_client
+            .cache_instruments(std::slice::from_ref(&instrument));
+        let http_client = client.http_client.clone();
         client.subscribe_instruments();
 
         client.reset().unwrap();
 
+        assert!(http_client.get_instrument(&symbol).is_none());
+        assert!(!client.http_client.is_cache_initialized());
         assert!(client.instrument_subscription.is_some());
         assert!(client.instruments_reload_pending.load(Ordering::Acquire));
     }
