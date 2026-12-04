@@ -33,9 +33,11 @@ Released on TBD (UTC).
 - Fixed Redis message-bus workers staying active after asynchronous close
 - Fixed replay when the snapshot covers a legacy flip fill and Redis already holds the replacement
 - Fixed duplicate Redis position writes when replaying legacy flip openings and ignored fills
+- Fixed Python `None` becoming `"None"` in instrument provider filters and plug-in configuration
 - Fixed Aperiodic WebSocket Slippage row loss when `slippage_mean` cannot be represented exactly as a `Decimal`
 - Fixed Aperiodic WebSocket replay gaps caused by stopping after the first truncated page
 - Fixed Architect AX loading delisted instruments into the instrument catalog
+- Fixed Binance instrument provider config to raise `ValueError` for `None` filter values
 - Fixed Binance WebSocket signatures for non-ASCII symbols (#5796), thanks for reporting @vhuichen
 - Fixed blockchain restart recovery leaving partially filled BUY swap orders open
 - Fixed blockchain reconnect keeping a stale in-flight slot that blocked new transactions
