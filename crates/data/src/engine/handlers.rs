@@ -107,59 +107,27 @@ impl<T: WarmupData> WarmupBuffer<T> {
 
     /// Ends the warm-up and returns the held data the history did not deliver, in arrival order.
     ///
-    /// A held item with an identity drops the historical item it copies at its `ts_event`,
-    /// wherever it arrives. A live stream repeats the history from where it starts, so at each
-    /// `ts_event` the copies of items without one are the longest run of held items that repeats
-    /// the end of the history, in order.
+    /// Each held item that is a confirmed copy of a historical item at its `ts_event` drops it,
+    /// wherever it arrives.
     pub(super) fn release(&self) -> Vec<T> {
         let WarmupState {
             held, mut history, ..
         } = self.0.borrow_mut().take().expect(WARMING_UP);
-        let mut held_by_ts_event: AHashMap<UnixNanos, Vec<usize>> = AHashMap::new();
-
-        for (index, item) in held.iter().enumerate() {
-            held_by_ts_event
-                .entry(item.ts_event())
-                .or_default()
-                .push(index);
-        }
-
-        let mut is_copy = vec![false; held.len()];
-
-        for (ts_event, indices) in &held_by_ts_event {
-            let Some(delivered) = history.get_mut(ts_event) else {
-                continue;
-            };
-
-            if T::HAS_IDENTITY {
-                for &index in indices {
-                    if let Some(position) = delivered.iter().position(|d| held[index].is_copy_of(d))
-                    {
-                        delivered.swap_remove(position);
-                        is_copy[index] = true;
-                    }
-                }
-                continue;
-            }
-
-            let overlap = (1..=indices.len().min(delivered.len()))
-                .rev()
-                .find(|&len| {
-                    indices[..len]
-                        .iter()
-                        .zip(&delivered[delivered.len() - len..])
-                        .all(|(&index, item)| held[index].is_copy_of(item))
-                })
-                .unwrap_or(0);
-
-            for &index in &indices[..overlap] {
-                is_copy[index] = true;
-            }
-        }
 
         held.into_iter()
-            .zip(is_copy)
-            .filter_map(|(item, is_copy)| (!is_copy).then_some(item))
+            .filter(|item| {
+                let Some(delivered) = history.get_mut(&item.ts_event()) else {
+                    return true;
+                };
+
+                match delivered.iter().position(|d| item.is_copy_of(d)) {
+                    Some(position) => {
+                        delivered.swap_remove(position);
+                        false
+                    }
+                    None => true,
+                }
+            })
             .collect()
     }
 }
@@ -178,12 +146,10 @@ struct WarmupState<T> {
 
 /// Data a [`WarmupBuffer`] can match against the history it is replayed with.
 pub(super) trait WarmupData: Copy {
-    /// Whether `is_copy_of` identifies one venue item, so its copy matches wherever it arrives.
-    const HAS_IDENTITY: bool;
-
     fn ts_event(&self) -> UnixNanos;
 
-    /// Returns whether `other`, at the same `ts_event`, is another copy of the same venue item.
+    /// Returns whether `other`, at the same `ts_event`, is confirmed as another copy of the same
+    /// venue item.
     fn is_copy_of(&self, other: &Self) -> bool;
 
     /// Returns the buffer in `warmup` that holds this data type, if any.
@@ -191,18 +157,13 @@ pub(super) trait WarmupData: Copy {
 }
 
 impl WarmupData for QuoteTick {
-    const HAS_IDENTITY: bool = false;
-
     fn ts_event(&self) -> UnixNanos {
         self.ts_event
     }
 
-    fn is_copy_of(&self, other: &Self) -> bool {
-        self.instrument_id == other.instrument_id
-            && self.bid_price == other.bid_price
-            && self.ask_price == other.ask_price
-            && self.bid_size == other.bid_size
-            && self.ask_size == other.ask_size
+    // A quote carries no venue identity, and two distinct quotes can share every field
+    fn is_copy_of(&self, _other: &Self) -> bool {
+        false
     }
 
     fn warmup_buffer(warmup: &BarAggregatorWarmup) -> Option<&WarmupBuffer<Self>> {
@@ -214,8 +175,6 @@ impl WarmupData for QuoteTick {
 }
 
 impl WarmupData for TradeTick {
-    const HAS_IDENTITY: bool = true;
-
     fn ts_event(&self) -> UnixNanos {
         self.ts_event
     }
@@ -233,8 +192,6 @@ impl WarmupData for TradeTick {
 }
 
 impl WarmupData for Bar {
-    const HAS_IDENTITY: bool = true;
-
     fn ts_event(&self) -> UnixNanos {
         self.ts_event
     }
@@ -466,53 +423,34 @@ mod tests {
     }
 
     #[rstest]
-    fn test_warmup_release_drops_one_held_copy_per_historical_quote() {
+    fn test_warmup_release_drops_one_held_copy_per_historical_trade() {
         let warmup = WarmupBuffer::new();
         let held = [
-            quote("1.00000", 1_000, 1_500),
-            quote("1.00000", 2_000, 2_500),
-            quote("1.00000", 2_000, 2_600),
-            quote("1.00001", 2_000, 2_700),
-            quote("1.00002", 3_000, 3_000),
+            trade("trade-1", 1_000, 1_500),
+            trade("trade-2", 2_000, 2_500),
+            trade("trade-2", 2_000, 2_600),
+            trade("trade-3", 2_000, 2_700),
+            trade("trade-4", 3_000, 3_000),
         ];
 
         for item in &held {
             assert!(warmup.hold(item));
         }
-        warmup.record_history(&quote("1.00000", 1_000, 1_000));
-        warmup.record_history(&quote("1.00000", 2_000, 2_000));
+        warmup.record_history(&trade("trade-1", 1_000, 1_000));
+        warmup.record_history(&trade("trade-2", 2_000, 2_000));
 
         assert_eq!(warmup.release(), vec![held[2], held[3], held[4]]);
         assert!(!warmup.hold(&held[0]));
     }
 
     #[rstest]
-    fn test_warmup_release_drops_held_copies_only_in_history_order() {
+    fn test_warmup_release_keeps_held_quote_with_the_fields_of_a_historical_one() {
         let warmup = WarmupBuffer::new();
-        let returned = quote("1.00000", 5_000, 5_600);
+        let held = quote("1.00000", 1_000, 1_500);
+        assert!(warmup.hold(&held));
+        warmup.record_history(&quote("1.00000", 1_000, 1_000));
 
-        for item in [quote("1.00001", 5_000, 5_300), returned] {
-            assert!(warmup.hold(&item));
-        }
-        warmup.record_history(&quote("1.00000", 5_000, 5_000));
-        warmup.record_history(&quote("1.00001", 5_000, 5_100));
-
-        assert_eq!(warmup.release(), vec![returned]);
-    }
-
-    #[rstest]
-    fn test_warmup_release_drops_a_held_run_repeating_the_history_end() {
-        let warmup = WarmupBuffer::new();
-
-        for (bid, ts_init) in [("1.00000", 5_300), ("1.00001", 5_400), ("1.00000", 5_500)] {
-            assert!(warmup.hold(&quote(bid, 5_000, ts_init)));
-        }
-
-        for (bid, ts_init) in [("1.00000", 5_000), ("1.00001", 5_100), ("1.00000", 5_200)] {
-            warmup.record_history(&quote(bid, 5_000, ts_init));
-        }
-
-        assert_eq!(warmup.release(), Vec::<QuoteTick>::new());
+        assert_eq!(warmup.release(), vec![held]);
     }
 
     #[rstest]
@@ -558,11 +496,11 @@ mod tests {
     #[rstest]
     fn test_warmup_drops_copy_of_history_end_held_after_it() {
         let warmup = WarmupBuffer::new();
-        warmup.record_history(&quote("1.00000", 1_000, 1_000));
-        warmup.record_history(&quote("1.00000", 2_000, 2_000));
-        let newer = quote("1.00001", 3_000, 3_000);
+        warmup.record_history(&trade("trade-1", 1_000, 1_000));
+        warmup.record_history(&trade("trade-2", 2_000, 2_000));
+        let newer = trade("trade-3", 3_000, 3_000);
 
-        assert!(warmup.hold(&quote("1.00000", 2_000, 2_500)));
+        assert!(warmup.hold(&trade("trade-2", 2_000, 2_500)));
         assert!(warmup.hold(&newer));
         assert_eq!(warmup.release(), vec![newer]);
     }
