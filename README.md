@@ -198,7 +198,7 @@ or email <security@nautechsystems.io> (PGP key available on request).
 See the following for details:
 
 - [Security Policy](SECURITY.md): scope, coordinated disclosure, and step-by-step release verification.
-- [Security Architecture](docs/developer_guide/security.md): the release supply chain from build to publication.
+- [Security Architecture](docs/developer_guide/security.md): release integrity and runtime security boundaries.
 - [Responsible Disclosure](https://nautilustrader.io/security/responsible-disclosure/): full disclosure policy.
 - [Supply Chain Security](https://nautilustrader.io/security/supply-chain/): full supply chain policy.
 - [CI/CD security](.github/OVERVIEW.md#security): GitHub Actions security controls.
