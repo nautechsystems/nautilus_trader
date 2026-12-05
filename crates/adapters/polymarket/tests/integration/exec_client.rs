@@ -3432,7 +3432,7 @@ async fn test_generate_mass_status_associated_unsettled_trade_does_not_book_wall
 
 #[rstest]
 #[tokio::test]
-async fn test_generate_mass_status_rejects_discarded_open_order_history() {
+async fn test_generate_mass_status_keeps_prior_fills_on_the_open_order() {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -3465,17 +3465,38 @@ async fn test_generate_mass_status_rejects_discarded_open_order_history() {
     let (mut client, _rx, cache) = create_test_execution_client(addr);
     let instrument_id =
         InstrumentId::from(format!("{TEST_CONDITION_ID}-{TEST_TOKEN_ID}.POLYMARKET").as_str());
+    let account_id = AccountId::from("POLYMARKET-001");
+    add_test_account_to_cache(&cache, account_id);
     add_instrument_to_cache_with_size_precision(&cache, instrument_id, 4);
     client.on_instrument(cache.borrow().instrument(&instrument_id).unwrap().clone());
-    let error = client
+    let mass = client
         .generate_mass_status(Some(60))
         .await
-        .expect_err("lifecycle filtering must not erase working order history");
-    assert!(
-        error
-            .to_string()
-            .contains("open order history would be discarded")
-    );
+        .unwrap()
+        .unwrap();
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let mut engine = ExecutionEngine::new(clock.clone(), cache.clone(), None);
+    engine.register_client(Box::new(client)).unwrap();
+    let engine = Rc::new(RefCell::new(engine));
+    let mut manager =
+        ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default()).unwrap();
+    let result = manager.reconcile_execution_mass_status(&mass, &engine);
+    assert!(result.unresolved_positions.is_empty());
+
+    let cache = cache.borrow();
+    let order = cache
+        .order(&ClientOrderId::from(venue_order_id.as_str()))
+        .unwrap();
+    assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+    assert_eq!(order.filled_qty(), Quantity::from("4.0000"));
+    assert_eq!(order.trade_ids(), vec![&TradeId::from("trade-recovery")]);
+    let positions = cache.positions_open(None, Some(&instrument_id), None, Some(&account_id), None);
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].side, PositionSide::Long);
+    assert_eq!(positions[0].quantity, Quantity::from("2.0000"));
+    let trade_ids = positions[0].trade_ids();
+    assert_eq!(trade_ids.len(), 1);
+    assert!(!trade_ids.contains(&TradeId::from("trade-recovery")));
 }
 
 #[rstest]
