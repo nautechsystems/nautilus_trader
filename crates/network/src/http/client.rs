@@ -396,6 +396,47 @@ impl HttpClient {
             .map_err(|e| response_error(e, stream.origin.as_deref()))
     }
 
+    /// Sends a POST and skips reading the body when the final status matches `skip_body_status`.
+    /// Returns the configured response headers and an empty body on a match. Other responses
+    /// use the normal body size limits and content decoding.
+    /// Uses the client timeout and omits rate-limit keys.
+    /// # Errors
+    /// Returns an error if the request fails or times out, or if a buffered body fails to decode.
+    pub async fn post_skipping_body_on_status(
+        &self,
+        url: &str,
+        headers: HashMap<String, String>,
+        body: Option<Vec<u8>>,
+        skip_body_status: StatusCode,
+    ) -> Result<HttpResponse, HttpClientError> {
+        self.await_rate_limits(None).await;
+        let headers = self.client.buffered_request_headers(Some(headers));
+        let stream = self
+            .client
+            .send_stream_internal(
+                Method::POST,
+                url,
+                None::<&()>,
+                Some(headers),
+                body.map(RequestBody::Plain),
+                None,
+            )
+            .await?;
+
+        if stream.status() == skip_body_status {
+            return Ok(HttpResponse {
+                status: HttpStatus::new(stream.status()),
+                headers: self.client.collect_response_headers(stream.headers()),
+                body: Bytes::new(),
+            });
+        }
+
+        self.client
+            .consume_response(stream.response, stream.deadline, false)
+            .await
+            .map_err(|e| response_error(e, stream.origin.as_deref()))
+    }
+
     /// Sends a GET request and returns its response body as a stream.
     ///
     /// Returns raw body chunks without content decoding or adding `Accept-Encoding`.
@@ -832,17 +873,7 @@ impl InnerHttpClient {
         B::Error: std::error::Error + 'static,
     {
         let (parts, mut body) = response.into_parts();
-        let mut headers =
-            HashMap::with_capacity(self.response_headers.len().min(parts.headers.len()));
-        for (key, name) in self.response_headers.iter() {
-            if let Some(value) = parts
-                .headers
-                .get(name)
-                .and_then(|value| value.to_str().ok())
-            {
-                headers.insert(key.clone(), value.to_owned());
-            }
-        }
+        let mut headers = self.collect_response_headers(&parts.headers);
 
         let max = self.max_response_bytes;
 
@@ -900,6 +931,16 @@ impl InnerHttpClient {
             headers,
             body,
         })
+    }
+
+    fn collect_response_headers(&self, source: &HeaderMap) -> HashMap<String, String> {
+        let mut headers = HashMap::with_capacity(self.response_headers.len().min(source.len()));
+        for (key, name) in self.response_headers.iter() {
+            if let Some(value) = source.get(name).and_then(|value| value.to_str().ok()) {
+                headers.insert(key.clone(), value.to_owned());
+            }
+        }
+        headers
     }
 }
 

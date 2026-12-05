@@ -14,7 +14,7 @@
 // -------------------------------------------------------------------------------------------------
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
     future::Future,
     rc::Rc,
@@ -31,6 +31,7 @@ use nautilus_common::{
     cache::Cache,
     clients::{DataClient, ExecutionClient},
     clock::VirtualClock,
+    enums::Environment,
     live::runner::{replace_data_event_sender, replace_exec_event_sender, set_exec_event_sender},
     messages::{
         DataEvent, ExecutionEvent,
@@ -41,7 +42,10 @@ use nautilus_common::{
             QueryOrder, SubmitOrder, TradingCommand,
         },
     },
-    msgbus::{publish_instrument, switchboard::get_instrument_topic},
+    msgbus::{
+        self, TypedIntoHandler, publish_instrument,
+        switchboard::{MessagingSwitchboard, get_instrument_topic},
+    },
     testing::wait_until_async,
 };
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
@@ -54,6 +58,7 @@ use nautilus_kalshi::{
     config::{KalshiDataClientConfig, KalshiExecutionClientConfig},
     data::KalshiDataClient,
     execution::KalshiExecutionClient,
+    factories::KalshiExecutionClientFactory,
     http::{
         client::KalshiHttpClient,
         models::{Event, Field, Market},
@@ -63,7 +68,13 @@ use nautilus_kalshi::{
 use nautilus_live::{
     ExecutionClientCore,
     book::conformance::BookStreamChecker,
-    execution::manager::{ExecutionManager, ExecutionManagerConfig},
+    builder::LiveNodeBuilder,
+    config::{LiveExecutionEngineConfig, LiveNodeConfig},
+    execution::{
+        manager::{ExecutionManager, ExecutionManagerConfig},
+        submission::SubmissionRecoveryPolicy,
+    },
+    node::{NodeRunMode, NodeState},
     runner::AsyncRunner,
     testing::ExecutionHarness,
 };
@@ -3798,6 +3809,13 @@ impl SubmissionPeer {
 
         let (status, body) = match mode.as_str() {
             "unknown" => (503, fixtures["error"].to_string()),
+            "rate-limited-json" => (
+                429,
+                json!({"error": {"code": "too_many_requests"}}).to_string(),
+            ),
+            "rate-limited-empty" => (429, String::new()),
+            "rate-limited-truncated" | "rate-limited-bad-gzip" => (429, "x".to_owned()),
+            "rate-limited-delayed" => (429, "{}".to_owned()),
             "post_only" => (400, fixtures["reject_post_only"].to_string()),
             "reject" => (400, fixtures["reject_balance"].to_string()),
             "duplicate" => (409, fixtures["reject_duplicate"].to_string()),
@@ -3808,10 +3826,28 @@ impl SubmissionPeer {
         tokio::spawn(async move {
             let permit = gate.acquire().await.unwrap();
             permit.forget();
-            let response = format!(
-                "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
+
+            if mode == "disconnect" {
+                return;
+            }
+
+            let (length, encoding) = match mode.as_str() {
+                "rate-limited-truncated" => (5, ""),
+                "rate-limited-bad-gzip" => (body.len(), "Content-Encoding: gzip\r\n"),
+                _ => (body.len(), ""),
+            };
+            let headers = format!(
+                "HTTP/1.1 {status} Response\r\nContent-Length: {length}\r\n{encoding}Connection: close\r\n\r\n"
             );
+
+            if mode == "rate-limited-delayed" {
+                stream.write_all(headers.as_bytes()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(1_250)).await;
+                let _ = stream.write_all(body.as_bytes()).await;
+                return;
+            }
+
+            let response = headers + &body;
             let _ = stream.write_all(response.as_bytes()).await;
         });
     }
@@ -4123,6 +4159,167 @@ async fn native_gtc_reserves_exact_funds_and_reconnects_without_replay(
 
 fn dec(value: &str) -> Decimal {
     value.parse().unwrap()
+}
+
+#[rstest]
+#[case::structured("rate-limited-json")]
+#[case::empty("rate-limited-empty")]
+#[case::truncated("rate-limited-truncated")]
+#[case::bad_gzip("rate-limited-bad-gzip")]
+#[case::delayed("rate-limited-delayed")]
+#[case::lost_response("disconnect")]
+#[tokio::test]
+async fn single_submit_429_and_lost_response_recovery_at_shutdown(#[case] mode: &str) {
+    // A LiveNode owns process-wide runtime state
+    static NODE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _node = NODE.lock().await;
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let peer = Peer::new(None).await;
+        {
+            let mut market = peer.market.lock().unwrap();
+            market["open_time"] = "2020-01-01T00:00:00Z".into();
+            market["close_time"] = "2100-01-01T00:00:00Z".into();
+        }
+        *peer.submissions.outcome.lock().unwrap() = mode.into();
+        let account_id = peer.config.account_id;
+        let trader_id = "TEST-001".into();
+        let config = LiveNodeConfig {
+            environment: Environment::Live,
+            trader_id,
+            exec_engine: LiveExecutionEngineConfig {
+                reconciliation: false,
+                inflight_check_interval_ms: 200,
+                inflight_check_threshold_ms: 500,
+                inflight_check_retries: 5,
+                submission_recovery_policy: SubmissionRecoveryPolicy::RetainUnresolved,
+                ..Default::default()
+            },
+            delay_post_stop: Duration::from_millis(50),
+            ..Default::default()
+        };
+        let mut node = LiveNodeBuilder::from_config(config)
+            .unwrap()
+            .add_exec_client(
+                None,
+                Box::new(KalshiExecutionClientFactory::new()),
+                Box::new(peer.config.clone()),
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        let cache = node.kernel().cache.clone();
+        let engine = Rc::downgrade(&node.kernel().exec_engine);
+        let handle = node.handle();
+        let instrument = bootstrap_instrument();
+        let id = ClientOrderId::from(mode);
+        let client = *KALSHI_CLIENT_ID;
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(trader_id)
+            .strategy_id(StrategyId::from("NATIVE-001"))
+            .instrument_id(instrument.id)
+            .client_order_id(id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.25"))
+            .price(Price::from("0.600000"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        cache.borrow_mut().add_instrument(instrument.into()).unwrap();
+        let queries = Rc::new(Cell::new(0));
+        let status = || cache.borrow().order(&id).unwrap().status();
+        let locked = || {
+            let cache = cache.borrow();
+            let account = cache.account(&account_id).unwrap();
+            account.last_event().unwrap().balances[0].locked.as_decimal()
+        };
+        let driver = async {
+            wait_until_async(|| async { handle.is_running() }, Duration::from_secs(8)).await;
+            msgbus::register_trading_command_endpoint(
+                MessagingSwitchboard::exec_engine_execute(),
+                TypedIntoHandler::from({
+                    let queries = queries.clone();
+                    move |command: TradingCommand| {
+                        if matches!(&command, TradingCommand::QueryOrder(q) if q.client_order_id == id) {
+                            queries.set(queries.get() + 1);
+                        }
+                        engine.upgrade().unwrap().borrow().execute(command);
+                    }
+                }),
+            );
+            msgbus::send_trading_command(
+                MessagingSwitchboard::exec_engine_queue_execute(),
+                TradingCommand::SubmitOrder(SubmitOrder::from_order(
+                    &order,
+                    trader_id,
+                    Some(client),
+                    None,
+                    UUID4::new(),
+                    get_atomic_clock_realtime().get_time_ns(),
+                )),
+            );
+            peer.submissions.written.notified().await;
+            wait_until_async(
+                || async { status() == OrderStatus::Submitted && locked() == dec("0.75") },
+                Duration::from_secs(2),
+            )
+            .await;
+            peer.submissions.ack_gate.add_permits(1);
+
+            if mode == "disconnect" {
+                wait_until_async(|| async { queries.get() > 0 }, Duration::from_secs(3)).await;
+                assert_eq!(status(), OrderStatus::Submitted);
+                let fixtures = serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+                let request = peer.submissions.writes.lock().unwrap()[0].clone();
+                SubmissionPeer::create(&request, &fixtures, &peer.orders, "resting", "late-order");
+                wait_until_async(|| async { status() == OrderStatus::Accepted }, Duration::from_secs(7)).await;
+            } else {
+                // Allow the node to run all five inflight checks and exhaust the original budget
+                tokio::time::sleep(Duration::from_millis(3_500)).await;
+            }
+
+            handle.stop();
+        };
+
+        let (shutdown, ()) = tokio::join!(node.run_with_mode(NodeRunMode::Hosted), driver);
+        assert_eq!(node.state(), NodeState::Stopped);
+        let writes = peer.submissions.writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0]["client_order_id"], id.as_str());
+        let cache = cache.borrow();
+        let order = cache.order(&id).unwrap();
+        let inflight = cache.orders_inflight_count(None, None, None, None, None);
+        eprintln!(
+            "id={id} posts={} status={:?} queries={} inflight={inflight} locked={} shutdown={shutdown:?}",
+            writes.len(),
+            order.status(),
+            queries.get(),
+            locked()
+        );
+        let mut events = order.events().into_iter().skip(1);
+        assert!(matches!(events.next(), Some(OrderEventAny::Submitted(_))));
+        if mode == "disconnect" {
+            assert!(queries.get() > 0);
+            assert_eq!(order.venue_order_id(), Some("late-order".into()));
+            assert!(matches!(events.next(), Some(OrderEventAny::Accepted(_))));
+        } else {
+            assert_eq!(order.status(), OrderStatus::Rejected);
+            assert_eq!(queries.get(), 0);
+            assert_eq!(inflight, 0);
+            assert_eq!(cache.orders_open_count(None, None, None, None, None), 0);
+            assert_eq!(cache.orders_active_local_count(None, None, None, None, None), 0);
+            let Some(OrderEventAny::Rejected(rejection)) = events.next() else {
+                panic!("expected OrderRejected for {id}");
+            };
+            assert_eq!(rejection.client_order_id, id);
+            assert_eq!(rejection.reason.as_str(), "rate limited (HTTP 429)");
+            assert!(!rejection.due_post_only);
+            assert_eq!(locked(), Decimal::ZERO);
+        }
+        assert!(events.next().is_none());
+        shutdown.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[rstest]
