@@ -64,7 +64,7 @@ const QUOTE_MARKET: &str = "100KT-METEOR-STRIKE-IN-2026_NO";
 const QUOTE_DATE: &str = "2026-10-28";
 const CURL_OUTPUT_SEPARATOR: char = '\x1e';
 const BAR_ATTEMPTS: u64 = 9;
-const BAR_MARKET: &str = "2026-BALANCE-OF-POWER-D-SENATE-D-HOUSE-949_NO";
+const LIVE_GET_INTERVAL: Duration = Duration::from_secs(10);
 
 #[tokio::test]
 #[ignore = "requires scoped credential stdin; at most four serial production GETs, no retries"]
@@ -215,7 +215,16 @@ async fn bounded_quote_history_matches_received_provider_rows() {
 #[ignore = "requires scoped credential stdin; at most eighteen serial production GETs, no retries"]
 async fn bounded_closed_bar_publication_and_reconnect() {
     let _logging = logging();
-    let market = BAR_MARKET;
+    let market = std::env::var("FINFEED_BAR_OUTCOME").expect("Polymarket outcome ID required");
+    let market = market.as_str();
+    assert!(
+        (market.ends_with("_YES") || market.ends_with("_NO"))
+            && market
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')),
+        "expected a URL-safe FinFeed Polymarket Yes/No outcome ID"
+    );
+
     let path = format!("/v1/ohlcv/POLYMARKET/{market}/latest?period_id=1SEC&limit=101");
     let (mut http, mut captures, peer) = recording_peer(
         market,
@@ -267,6 +276,8 @@ async fn bounded_closed_bar_publication_and_reconnect() {
         instrument.price_precision(),
         instrument.size_precision(),
     );
+    // Give the source time to close a new period while the client is offline
+    tokio::time::sleep(LIVE_GET_INTERVAL).await;
     let reconnected = get_atomic_clock_realtime().get_time_ns();
     client.connect().await.unwrap();
 
@@ -410,8 +421,9 @@ fn assert_bars(
             assert_eq!(price.precision, price_precision);
         }
 
-        assert!(
-            rows.iter().any(|(started, row)| {
+        let (started, row) = rows
+            .iter()
+            .find(|(started, row)| {
                 let rounded = row.volume_traded.round_dp_with_strategy(
                     u32::from(size_precision),
                     RoundingStrategy::MidpointNearestEven,
@@ -433,8 +445,14 @@ fn assert_bars(
                         || (row.volume_traded < Decimal::from(500_000_000)
                             && (rounded - row.volume_traded).abs()
                                 <= row.volume_traded * Decimal::new(1, 15)))
-            }),
-            "published bar has no matching completed returned provider period: {bar:?}"
+            })
+            .unwrap_or_else(|| {
+                panic!("published bar has no matching completed returned provider period: {bar:?}")
+            });
+
+        println!(
+            "Matched {bar_type} at {} to GET at {started}: {row:?}",
+            bar.ts_event
         );
 
         watermark = bar.ts_event;
@@ -469,7 +487,7 @@ fn bar_comparison_rejects_missing_replayed_or_corrupt_delivery(
     let row = &mut rows.as_array_mut().unwrap()[0];
     row["time_period_start"] = "2020-10-11T00:01:59Z".into();
     let body = serde_json::to_vec(&vec![row]).unwrap();
-    let id = to_instrument_id("POLYMARKET", BAR_MARKET).unwrap();
+    let id = to_instrument_id("POLYMARKET", "TEST-OUTCOME_NO").unwrap();
     let bar_type = BarType::from(format!("{id}-1-SECOND-LAST-EXTERNAL").as_str());
     let timestamp: UnixNanos = "2020-10-11T00:02:00Z".parse().unwrap();
 
@@ -621,7 +639,7 @@ async fn recording_peer(
             );
             tokio::time::sleep_until(next).await;
             let started = get_atomic_clock_realtime().get_time_ns();
-            next = tokio::time::Instant::now() + Duration::from_secs(10);
+            next = tokio::time::Instant::now() + LIVE_GET_INTERVAL;
             println!("Production GET {attempt}/{budget}: {path}, start={started}");
             let url = format!("https://api.prediction-markets.finfeedapi.com{path}");
             let key = key.clone();

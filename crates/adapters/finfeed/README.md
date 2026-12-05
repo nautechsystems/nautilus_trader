@@ -53,7 +53,8 @@ Kalshi applies its own provider quota. See [Kalshi metadata and precision](../..
 for definition rules and shared transport controls.
 
 Historical books, quotes, trades, and bars have bounded Rust and Python checks and live Polymarket
-[samples](tests/README.md#observed-historical-samples). Positive bar delivery after reconnect remains unverified. See the
+[samples](tests/README.md#observed-historical-samples). A separate [live bar sample](tests/README.md#observed-live-bar-delivery)
+shows completed bars resuming after reconnect for one Polymarket outcome. See the
 [capability matrix](../../../docs/integrations/finfeed.md#supported-capabilities) and
 [evidence and limits](../../../docs/integrations/finfeed.md#limitations) before relying on a data surface.
 

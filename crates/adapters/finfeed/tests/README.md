@@ -116,20 +116,35 @@ CARGO_BUILD_JOBS=8 cargo test --locked -p nautilus-finfeed --test integration --
   --nocapture --test-threads=1
 ```
 
-Replace the exact name to select the bar check:
+To select the bar check, replace the exact test name and set `FINFEED_BAR_OUTCOME` to an active
+FinFeed Polymarket outcome ID ending in `_YES` or `_NO`. Choose an outcome with recent `1SEC` bars.
 
-| Test                                                             | GET allowance | Required delivery                                                                                         | Deadlines and cadence                     |
-| ---------------------------------------------------------------- | ------------- | --------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
-| `delivery::bounded_quote_history_matches_received_provider_rows` | 4             | Three quotes from the requested hour, selected from covering-hour history in receive-time order           | 600 s per GET; 640 s for native delivery  |
-| `delivery::bounded_closed_bar_publication_and_reconnect`         | 18 total      | Positive initial and resumed bars; exact returned periods; strict advancement past the retained watermark | 600 s per generation; 100 s poll interval |
+| Test                                                             | Max GETs per run | Required delivery                                                                                         | Deadlines and cadence                     |
+| ---------------------------------------------------------------- | ---------------- | --------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
+| `delivery::bounded_quote_history_matches_received_provider_rows` | 4                | Three quotes from the requested hour, selected from covering-hour history in receive-time order           | 600 s per GET; 640 s for native delivery  |
+| `delivery::bounded_closed_bar_publication_and_reconnect`         | 18               | Positive initial and resumed bars; exact returned periods; strict advancement past the retained watermark | 600 s per generation; 100 s poll interval |
 
-The first resumed bar must end before reconnect starts, exposing an incorrect reconnect-time watermark
-reset. Overlapping-response duplicate suppression has a separate local test in `bar_polling`.
+The client stays disconnected for at least ten seconds to give the source time to close another bar.
+The first resumed bar must end by the time reconnect starts, exposing an incorrect reconnect-time
+watermark reset. Output lists the returned period ends and matching raw rows. The success summary
+includes the retained watermark. A local `bar_polling` test checks duplicate suppression across overlapping responses.
 Both delivery checks use at least ten-second GET spacing, no retries, and stop forwarding after any
 non-200 response or transport failure. A captured status of `None` means no provider HTTP status is established;
 the peer supplies a synthetic 504. Empty data, deadlines, and quota failures leave delivery unverified.
 The quote check expects the single-hour response to omit `X-Next-Time-Start`. Its covering-hour
 control alone does not prove native delivery or complete history.
+
+### Observed live bar delivery
+
+On 2026-12-05 UTC, the native client published three initial and three resumed `1SEC` bars for
+Polymarket outcome `BITCOIN-ABOVE-52K-ON-DECEMBER-5-2026_YES`. Each bar matched the returned FinFeed
+period in OHLCV and used the period end for both timestamps. The test also checked the instrument
+and external bar type. The first resumed bar ended at `00:24:48`, after the retained watermark at
+`00:24:37` and before reconnect began at `00:25:01`.
+The test used 12 GETs, including bootstrap and period lookups. All returned HTTP 200.
+
+The result applies to the sampled outcome and reconnect window. See the integration guide's
+[prices and finality limits](../../../../docs/integrations/finfeed.md#prices-and-finality).
 
 ### Observed historical samples
 

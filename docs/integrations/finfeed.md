@@ -399,13 +399,14 @@ Construct another client to resume.
 Use `get_ohlcv_flat_file_history` with `FinFeedFlatFileOhlcvQuery` for the provider's trade-generated
 activity source at `/v1/activity/{exchange_id}/{market_id}/history/ohlcv`.
 Select `period` (`1SEC`, `1MIN`, or `1HRS`), a date or time bounds, and a limit in `[1, 10000]`, including dates.
-With an existing client:
+With an existing client, set `market_id` to an exact Kalshi outcome ID and `utc_date` to a `YYYY-MM-DD`
+date in the provider's retained history.
 
 ```python
 from nautilus_trader.adapters.finfeed import FinFeedFlatFileOhlcvQuery
 
-query = FinFeedFlatFileOhlcvQuery("1MIN", 3, date="2026-10-11")
-rows = await client.get_ohlcv_flat_file_history("KALSHI", "CONTROLH-2026-D_NO", query)
+query = FinFeedFlatFileOhlcvQuery("1MIN", 3, date=utc_date)
+rows = await client.get_ohlcv_flat_file_history("KALSHI", market_id, query)
 ```
 
 - **Source**: All `/v1/ohlcv` methods and native bars instead use DB-backed OHLCV with `period_id` and
@@ -506,8 +507,8 @@ Bars require `EXTERNAL`, `LAST`, and a matching provider period:
 #### Historical books
 
 L2 market-by-price (MBP) history supports deltas, depth, and point snapshots.
-For a historical point, use an offset-bearing RFC 3339 timestamp in
-`params={"end": "2026-10-08T00:40:00Z"}` with `request_book_snapshot`; omit it for a current snapshot.
+For a historical snapshot, pass an offset-bearing RFC 3339 timestamp in `params["end"]` to
+`request_book_snapshot`. Omit `end` for a current snapshot.
 
 **Seed and groups**:
 
@@ -925,14 +926,9 @@ Coordinate their account-wide load.
 
 Queued work can expire without an attempt. Longer bootstrap deadlines do not override shorter request deadlines.
 
-:::warning
-**Book history can be slow.** Live checks include a 508-record response taking about 105 seconds and a
-native two-hour request timing out with a 180-second HTTP timeout. Neither establishes a reliable upper
-bound; 100 seconds still rejects the observed 105-second response.
-:::
-
-Set a caller response timeout for the full traversal. If you override request deadlines, adjust HTTP,
-per-attempt, and total retry deadlines together. Raising only the HTTP timeout can leave a shorter
+Book history can be slow. Set a caller response timeout for the full traversal, including all pages,
+admission, and retries. If you override request deadlines, adjust the HTTP timeout, per-attempt
+deadline, and total retry deadline together. Raising only the HTTP timeout can leave a shorter
 attempt deadline that still cancels the request.
 
 #### Exhaustion and deliberate resume
