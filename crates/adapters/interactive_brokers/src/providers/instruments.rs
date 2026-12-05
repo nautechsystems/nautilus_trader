@@ -368,12 +368,11 @@ impl InteractiveBrokersInstrumentProvider {
                 continue;
             };
 
-            if self.cache_instrument(
+            if self.cache_received_instrument(
                 instrument_id,
                 instrument,
-                None,
-                Some(contract),
-                Some(price_magnifier),
+                contract,
+                price_magnifier,
                 force_instrument_update,
             ) {
                 added += 1;
@@ -2210,6 +2209,55 @@ impl InteractiveBrokersInstrumentProvider {
         if contract_id != 0 {
             self.contract_id_to_instrument_id
                 .insert(contract_id, instrument_id);
+        }
+
+        updated
+    }
+
+    // Caches an instrument received rather than loaded from IB: published by a data client or
+    // taken from the Nautilus cache. As when it is requested by instrument ID (see
+    // `cache_occ_listing`), an OCC listing outside OPRA never takes a contract ID another cached
+    // instrument holds, so publishing it cannot move the reports of the listing that holds it.
+    // Any other received instrument maps its contract ID as the latest write.
+    fn cache_received_instrument(
+        &self,
+        instrument_id: InstrumentId,
+        instrument: InstrumentAny,
+        contract: Contract,
+        price_magnifier: i32,
+        force_instrument_update: bool,
+    ) -> bool {
+        if !is_occ_listing_outside_opra(&instrument_id) || contract.contract_id == 0 {
+            return self.cache_instrument(
+                instrument_id,
+                instrument,
+                None,
+                Some(contract),
+                Some(price_magnifier),
+                force_instrument_update,
+            );
+        }
+
+        let contract_id = contract.contract_id;
+        let updated = self.store_instrument(
+            instrument_id,
+            instrument,
+            None,
+            Some(contract),
+            Some(price_magnifier),
+            force_instrument_update,
+        );
+
+        match self.contract_id_to_instrument_id.entry(contract_id) {
+            Entry::Occupied(owner) if self.holds_other(owner.get(), instrument_id) => {
+                tracing::debug!(
+                    "Cached {instrument_id} without IB contract ID {contract_id}, which {} holds",
+                    owner.get()
+                );
+            }
+            entry => {
+                entry.insert(instrument_id);
+            }
         }
 
         updated
@@ -4625,6 +4673,83 @@ mod tests {
             assert!(deadline.elapsed() < wait, "the second build waited again");
         })
         .await;
+    }
+
+    // An instrument as a data client publishes it or the Nautilus cache holds it, with its contract
+    fn received_instrument(instrument_id: InstrumentId) -> InstrumentAny {
+        let contract = opra_option_contract_details(Contract::default()).contract;
+        create_test_instrument_with_info(
+            instrument_id,
+            Some(create_contract_info(&contract, Some(1))),
+        )
+    }
+
+    // `owner` is how the OPRA listing came to hold the contract ID, if it does
+    #[rstest]
+    #[case::published_while_loaded(true, Some(true))]
+    #[case::seeded_while_loaded(false, Some(true))]
+    #[case::published_while_seeded(true, Some(false))]
+    #[case::published_unheld(true, None)]
+    fn test_received_occ_listing_takes_only_an_unheld_contract_id(
+        #[case] published: bool,
+        #[case] owner: Option<bool>,
+    ) {
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
+        let details = opra_option_contract_details(Contract::default());
+        let opra_id = InstrumentId::from("AAPL  270115P00155000.OPRA");
+        let alias_id = InstrumentId::from("AAPL  270115P00155000.XCBO");
+
+        match owner {
+            Some(true) => {
+                provider
+                    .process_contract_detail(&details, Some(opra_id.venue), false)
+                    .unwrap();
+            }
+            Some(false) => {
+                provider.add_cached_instruments([received_instrument(opra_id)]);
+            }
+            None => {}
+        }
+
+        let alias = received_instrument(alias_id);
+        if published {
+            provider.update_cached_instrument(alias);
+        } else {
+            provider.add_cached_instruments([alias]);
+        }
+
+        assert!(provider.find(&alias_id).is_some());
+        assert_eq!(
+            provider.get_instrument_id_by_contract_id(12_345),
+            Some(if owner.is_some() { opra_id } else { alias_id })
+        );
+    }
+
+    // Develop's latest write, for a received instrument that is not an OCC listing outside OPRA
+    #[rstest]
+    #[case::stock_listing("AAPL.NASDAQ", "AAPL.XNAS")]
+    #[case::opra_after_occ_listing("AAPL  270115P00155000.XCBO", "AAPL  270115P00155000.OPRA")]
+    fn test_received_instrument_takes_the_contract_id_as_the_latest_write(
+        #[case] earlier: &str,
+        #[case] later: &str,
+    ) {
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
+        let (earlier, later) = (InstrumentId::from(earlier), InstrumentId::from(later));
+        provider.add_cached_instruments([received_instrument(earlier)]);
+
+        provider.update_cached_instrument(received_instrument(later));
+
+        assert!(provider.find(&earlier).is_some());
+        assert_eq!(
+            provider.get_instrument_id_by_contract_id(12_345),
+            Some(later)
+        );
     }
 
     #[tokio::test]

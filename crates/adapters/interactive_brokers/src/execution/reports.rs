@@ -887,7 +887,10 @@ impl<'a> FillReportCollector<'a> {
 #[cfg(test)]
 mod tests {
     use nautilus_common::messages::execution::GenerateOrderStatusReportBuilder;
-    use nautilus_model::{enums::ContingencyType, instruments::stubs::equity_aapl};
+    use nautilus_model::{
+        enums::ContingencyType,
+        instruments::stubs::{equity_aapl, option_contract_appl},
+    };
     use rstest::rstest;
 
     use super::*;
@@ -948,6 +951,84 @@ mod tests {
         assert_eq!(report.position_side, PositionSide::Long);
         assert_eq!(report.signed_decimal_qty, Decimal::from(3));
         assert_eq!(report.avg_px_open, Some(Decimal::new(1235, 1)));
+    }
+
+    // A data client can qualify another listing of a contract the execution provider loaded
+    // and publish it to the execution client
+    #[rstest]
+    #[tokio::test]
+    async fn test_position_stays_with_loaded_option_after_another_listing_is_published() {
+        let mut exchanges: Vec<IbExchange> = serde_json::from_str(include_str!(
+            "../../test_data/position_snapshot_responses.json"
+        ))
+        .unwrap();
+        replace_frame_bytes(&mut exchanges[1].responses[2], b"STK", b"OPT");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(serve_ib_exchanges(listener, exchanges, done_rx));
+
+        let config = InteractiveBrokersInstrumentProviderConfig::default();
+        let provider = Arc::new(InteractiveBrokersInstrumentProvider::new(config).unwrap());
+        let mut loaded = option_contract_appl();
+        loaded.id = InstrumentId::from("AAPL  211217C00150000.OPRA");
+        provider.insert_test_instrument(loaded.clone().into(), 265_598, 1);
+
+        let contract = Contract {
+            contract_id: 265_598,
+            security_type: SecurityType::Option,
+            ..Default::default()
+        };
+        let mut published = option_contract_appl();
+        published.id = InstrumentId::from("AAPL  211217C00150000.XCBO");
+        published.info = Some(Params::new(
+            [
+                (
+                    "contract".to_string(),
+                    crate::common::contract_to_json_value(&contract),
+                ),
+                ("priceMagnifier".to_string(), serde_json::Value::from(1)),
+            ]
+            .into(),
+        ));
+        provider.update_cached_instrument(published.into());
+
+        let mut command = GeneratePositionStatusReportsBuilder::default()
+            .ts_init(UnixNanos::new(1))
+            .build()
+            .unwrap();
+        command.instrument_id = Some(loaded.id);
+
+        let reports = tokio::time::timeout(Duration::from_secs(10), async {
+            let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+            let context = IbReportContext::new(provider, AccountId::from("IB-DU123"));
+
+            let report_client = IbReportClient::new(
+                client.clone(),
+                context,
+                Ustr::from("DU123"),
+                Duration::from_secs(2),
+            );
+
+            let reports = report_client
+                .generate_position_status_reports(&command)
+                .await
+                .unwrap();
+            client.disconnect().await;
+            done_tx.send(()).unwrap();
+            server.await.unwrap();
+            reports
+        })
+        .await
+        .unwrap();
+
+        let [report] = reports.as_slice() else {
+            panic!("expected one IB position report");
+        };
+
+        assert_eq!(report.instrument_id, loaded.id);
+        assert_eq!(report.position_side, PositionSide::Long);
+        assert_eq!(report.signed_decimal_qty, Decimal::from(3));
     }
 
     #[rstest]
