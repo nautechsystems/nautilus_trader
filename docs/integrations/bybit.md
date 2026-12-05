@@ -471,6 +471,14 @@ coin in the wallet data has an empty `totalPositionMM`, whether or not `margin_m
 
 In other margin modes, the adapter reports margin per coin, in that coin's currency.
 
+Configure [spot hedging](https://bybit-exchange.github.io/docs/v5/account/set-spot-hedge) on the Bybit account
+in `PORTFOLIO_MARGIN` mode. When enabled, Bybit includes eligible spot holdings in its portfolio risk
+calculation. The adapter reports the resulting account-wide margin totals.
+
+Use Bybit's [account info endpoint](https://bybit-exchange.github.io/docs/v5/account/account-info) to check
+`spotHedgingStatus` and its [wallet balance endpoint](https://bybit-exchange.github.io/docs/v5/account/wallet-balance)
+to check `spotHedgingQty` for each coin.
+
 #### Hedge mode (BothSides)
 
 Bybit only accepts Both Sides mode on USDT linear perpetuals. Configure the position mode at Bybit. Then pass
