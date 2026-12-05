@@ -67,7 +67,7 @@ use nautilus_execution::{
         create_reconciliation_triggered, fill_precedes_snapshot_reconciled_position,
         generate_external_order_status_events_with_commission,
         generate_reconciliation_order_pre_fill_events,
-        generate_reconciliation_order_snapshot_events_with_commission,
+        generate_reconciliation_order_snapshot_events_with_fills,
         incremental_inferred_fill_price_and_liquidity, inferred_fill_price_and_liquidity,
         initialize_external_order_price, inverse_reconciliation_price_ceiling,
         mark_lifecycle_replacement_fill, position_prices_match, preserve_order_amendment,
@@ -4846,8 +4846,8 @@ impl ExecutionManager {
             None
         };
 
-        for event in generate_reconciliation_order_snapshot_events_with_commission(
-            &working, report, instrument, ts_now, commission,
+        for event in generate_reconciliation_order_snapshot_events_with_fills(
+            &working, report, instrument, ts_now, commission, fills,
         ) {
             if let Err(e) = working.apply(event.clone()) {
                 log::warn!(

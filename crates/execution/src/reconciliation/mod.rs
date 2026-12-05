@@ -69,6 +69,7 @@ pub use orders::{
     generate_external_order_status_events_with_commission, generate_reconciliation_order_events,
     generate_reconciliation_order_pre_fill_events, generate_reconciliation_order_snapshot_events,
     generate_reconciliation_order_snapshot_events_with_commission,
+    generate_reconciliation_order_snapshot_events_with_fills,
     incremental_inferred_fill_price_and_liquidity, inferred_fill_price_and_liquidity,
     initialize_external_order_price, preserve_order_amendment, reconcile_fill_report,
     reconcile_order_report, reconcile_order_report_with_commission, should_reconciliation_update,

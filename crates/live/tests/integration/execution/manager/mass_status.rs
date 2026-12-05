@@ -155,21 +155,22 @@ fn test_external_pending_cancel_binds_order_before_later_reports(
 }
 
 #[rstest]
-fn test_external_pending_cancel_recovers_confirmed_fills_only() {
+#[case::report_ahead("3.0")]
+#[case::report_behind("0.0")]
+fn test_external_pending_cancel_recovers_confirmed_fills_only(#[case] reported_qty: Quantity) {
     let mut ctx = TestContext::new();
     let instrument_id = test_instrument_id();
     ctx.add_instrument(test_instrument());
     let client_order_id = ClientOrderId::from("O-PENDING-FILL");
     let venue_order_id = VenueOrderId::from("V-PENDING-FILL");
     let trade_id = TradeId::from("T-PENDING-FILL");
-    // Only one of the three reported units has a confirmed execution.
     let report = create_order_report(
         Some(client_order_id),
         venue_order_id,
         instrument_id,
         OrderStatus::PendingCancel,
         Quantity::from("10.0"),
-        Quantity::from("3.0"),
+        reported_qty,
     )
     .with_avg_px(dec!(3000));
     let fill = create_fill_report(
@@ -188,9 +189,90 @@ fn test_external_pending_cancel_recovers_confirmed_fills_only() {
         result.events.as_slice(),
         [OrderEventAny::Accepted(_), OrderEventAny::Filled(fill)] if fill.trade_id == trade_id
     ));
+    let replay = ctx
+        .manager
+        .reconcile_execution_mass_status(&status, &ctx.exec_engine);
+    assert!(replay.events.is_empty(), "{:?}", replay.events);
     let order = ctx.get_order(&client_order_id).unwrap();
     assert_eq!(order.status(), OrderStatus::PartiallyFilled);
     assert_eq!(order.filled_qty(), Quantity::from("1.0"));
+    assert_eq!(order.trade_ids(), vec![&trade_id]);
+    let cache = ctx.cache.borrow();
+    let positions = cache.positions_open(None, Some(&instrument_id), None, None, None);
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].quantity, Quantity::from("1.0"));
+    assert_eq!(positions[0].commissions(), vec![Money::from("0.50 USDT")]);
+}
+
+#[rstest]
+#[case::below_confirmed("0.0", "4.0", "1.0")]
+#[case::above_confirmed("3.0", "2.0", "3.0")]
+fn test_pending_cancel_snapshot_only_protects_its_confirmed_trade(
+    #[case] reported_qty: Quantity,
+    #[case] voided_qty: Quantity,
+    #[case] filled_qty: Quantity,
+) {
+    let mut ctx = TestContext::new();
+    let instrument_id = test_instrument_id();
+    ctx.add_instrument(test_instrument());
+    let client_order_id = ClientOrderId::from("O-PENDING");
+    let venue_order_id = VenueOrderId::from("V-PENDING");
+    let report = create_order_report(
+        Some(client_order_id),
+        venue_order_id,
+        instrument_id,
+        OrderStatus::PendingCancel,
+        Quantity::from("10.0"),
+        Quantity::from("5.0"),
+    );
+    let mut older = create_fill_report(
+        client_order_id,
+        venue_order_id,
+        instrument_id,
+        TradeId::from("T-OLDER"),
+        "4.0",
+    );
+    let mut newer = create_fill_report(
+        client_order_id,
+        venue_order_id,
+        instrument_id,
+        TradeId::from("T-NEWER"),
+        "1.0",
+    );
+    newer.ts_event = UnixNanos::from(2_000_000);
+    let initial = create_mass_status(vec![report.clone()], vec![older.clone(), newer.clone()]);
+    ctx.manager
+        .reconcile_execution_mass_status(&initial, &ctx.exec_engine);
+    assert_eq!(
+        ctx.get_order(&client_order_id).unwrap().filled_qty(),
+        Quantity::from("5.0")
+    );
+
+    // The latest trade is confirmed again. A zero-quantity echo cannot confirm the older one.
+    older.last_qty = Quantity::zero(1);
+    let older_id = older.trade_id;
+    let mut report = report;
+    report.filled_qty = reported_qty;
+    let status = create_mass_status(vec![report], vec![older, newer]);
+    let result = ctx
+        .manager
+        .reconcile_execution_mass_status(&status, &ctx.exec_engine);
+    assert!(matches!(
+        result.events.as_slice(),
+        [OrderEventAny::FillVoided(voided)] if voided.trade_id == older_id && voided.voided_qty == voided_qty
+    ));
+    let replay = ctx
+        .manager
+        .reconcile_execution_mass_status(&status, &ctx.exec_engine);
+    assert!(replay.events.is_empty(), "{:?}", replay.events);
+    assert_eq!(
+        ctx.get_order(&client_order_id).unwrap().filled_qty(),
+        filled_qty
+    );
+    let cache = ctx.cache.borrow();
+    let positions = cache.positions_open(None, Some(&instrument_id), None, None, None);
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].quantity, filled_qty);
 }
 
 #[tokio::test]
