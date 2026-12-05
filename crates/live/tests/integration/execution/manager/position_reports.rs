@@ -3464,3 +3464,225 @@ async fn test_zero_quantity_fill_does_not_suppress_hedge_position_report() {
         Quantity::from("5.0")
     );
 }
+
+#[rstest]
+#[case::a_then_b(false)]
+#[case::b_then_a(true)]
+#[tokio::test]
+async fn test_unclaimed_netting_reconciliation_does_not_merge_positions_across_accounts(
+    #[case] reverse_order: bool,
+) {
+    let mut ctx = TestContext::new();
+    let mut instrument = equity_aapl();
+    instrument.id = InstrumentId::from("SYNTH.XNAS");
+    let instrument_id = instrument.id;
+    ctx.add_instrument(InstrumentAny::Equity(instrument));
+
+    let client_a_id = ClientId::from("SIMONE");
+    let account_a_id = AccountId::from("SIMONE-001");
+    let venue_a = Venue::from("SIMONE");
+
+    let client_b_id = ClientId::from("SIMTWO");
+    let account_b_id = AccountId::from("SIMTWO-001");
+    let venue_b = Venue::from("SIMTWO");
+
+    {
+        let mut cache = ctx.cache.borrow_mut();
+        cache.add_account(funded_margin_account(account_a_id)).unwrap();
+        cache.add_account(funded_margin_account(account_b_id)).unwrap();
+    }
+
+    let mut client_a = MockExecutionClient::for_venue(client_a_id, venue_a, Vec::new());
+    client_a.account_id = account_a_id;
+    client_a.oms_type = OmsType::Netting;
+    client_a.handled_venues = Some(IndexSet::from([Venue::from("XNAS")]));
+
+    let mut client_b = MockExecutionClient::for_venue(client_b_id, venue_b, Vec::new());
+    client_b.account_id = account_b_id;
+    client_b.oms_type = OmsType::Netting;
+    client_b.handled_venues = Some(IndexSet::from([Venue::from("XNAS")]));
+
+    {
+        let mut engine = ctx.exec_engine.borrow_mut();
+        engine.deregister_client(test_client_id()).unwrap();
+        engine.register_client(Box::new(client_a)).unwrap();
+        engine.register_client(Box::new(client_b)).unwrap();
+        engine.register_oms_type(StrategyId::external(), OmsType::Unspecified);
+    }
+
+    let mut status_a = ExecutionMassStatus::new(
+        client_a_id,
+        account_a_id,
+        venue_a,
+        UnixNanos::default(),
+        None,
+    );
+    status_a.add_position_reports(vec![PositionStatusReport::new(
+        account_a_id,
+        instrument_id,
+        PositionSide::Long,
+        Quantity::from("2"),
+        UnixNanos::from(1_000_000),
+        UnixNanos::from(1_000_000),
+        None,
+        None,
+        Some(dec!(100)),
+    )]);
+
+    let mut status_b = ExecutionMassStatus::new(
+        client_b_id,
+        account_b_id,
+        venue_b,
+        UnixNanos::default(),
+        None,
+    );
+    status_b.add_position_reports(vec![PositionStatusReport::new(
+        account_b_id,
+        instrument_id,
+        PositionSide::Long,
+        Quantity::from("3"),
+        UnixNanos::from(2_000_000),
+        UnixNanos::from(2_000_000),
+        None,
+        None,
+        Some(dec!(100)),
+    )]);
+
+    let (first_status, second_status, first_acct, first_qty, second_acct, second_qty) =
+        if reverse_order {
+            (&status_b, &status_a, account_b_id, dec!(3), account_a_id, dec!(2))
+        } else {
+            (&status_a, &status_b, account_a_id, dec!(2), account_b_id, dec!(3))
+        };
+
+    let res_first = ctx
+        .manager
+        .reconcile_execution_mass_status(first_status, &ctx.exec_engine);
+    let res_second = ctx
+        .manager
+        .reconcile_execution_mass_status(second_status, &ctx.exec_engine);
+
+    assert!(res_first.unresolved_positions.is_empty());
+    assert_eq!(res_second.events.len(), 0);
+    assert_eq!(
+        res_second.unresolved_positions,
+        vec![format!(
+            "account={second_acct}, instrument={instrument_id}, venue_position_id=None, venue_quantity={second_qty}: position recovery did not restore the reported quantity"
+        )]
+    );
+
+    let cache = ctx.cache.borrow();
+    let pos_first =
+        cache.positions_open(None, Some(&instrument_id), None, Some(&first_acct), None);
+    let pos_second =
+        cache.positions_open(None, Some(&instrument_id), None, Some(&second_acct), None);
+    assert_eq!(pos_first.len(), 1);
+    assert_eq!(pos_first[0].signed_decimal_qty(), first_qty);
+    assert!(pos_second.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_unclaimed_netting_reconciliation_same_account_update_and_closed_handover() {
+    let mut ctx = TestContext::new();
+    let mut instrument = equity_aapl();
+    instrument.id = InstrumentId::from("SYNTH.XNAS");
+    let instrument_id = instrument.id;
+    ctx.add_instrument(InstrumentAny::Equity(instrument));
+
+    let client_a_id = ClientId::from("SIMONE");
+    let account_a_id = AccountId::from("SIMONE-001");
+    let venue_a = Venue::from("SIMONE");
+
+    let client_b_id = ClientId::from("SIMTWO");
+    let account_b_id = AccountId::from("SIMTWO-001");
+    let venue_b = Venue::from("SIMTWO");
+
+    {
+        let mut cache = ctx.cache.borrow_mut();
+        cache.add_account(funded_margin_account(account_a_id)).unwrap();
+        cache.add_account(funded_margin_account(account_b_id)).unwrap();
+    }
+
+    let mut client_a = MockExecutionClient::for_venue(client_a_id, venue_a, Vec::new());
+    client_a.account_id = account_a_id;
+    client_a.oms_type = OmsType::Netting;
+    client_a.handled_venues = Some(IndexSet::from([Venue::from("XNAS")]));
+
+    let mut client_b = MockExecutionClient::for_venue(client_b_id, venue_b, Vec::new());
+    client_b.account_id = account_b_id;
+    client_b.oms_type = OmsType::Netting;
+    client_b.handled_venues = Some(IndexSet::from([Venue::from("XNAS")]));
+
+    {
+        let mut engine = ctx.exec_engine.borrow_mut();
+        engine.deregister_client(test_client_id()).unwrap();
+        engine.register_client(Box::new(client_a)).unwrap();
+        engine.register_client(Box::new(client_b)).unwrap();
+        engine.register_oms_type(StrategyId::external(), OmsType::Unspecified);
+    }
+
+    // 1. Account A opens 2, then updates to 4, then closes to Flat (0)
+    for (ts, side, qty) in [
+        (1_000_000_u64, PositionSide::Long, "2"),
+        (2_000_000_u64, PositionSide::Long, "4"),
+        (3_000_000_u64, PositionSide::Flat, "0"),
+    ] {
+        let mut st = ExecutionMassStatus::new(
+            client_a_id,
+            account_a_id,
+            venue_a,
+            UnixNanos::default(),
+            None,
+        );
+        let avg_px = (side != PositionSide::Flat).then_some(dec!(100));
+        st.add_position_reports(vec![PositionStatusReport::new(
+            account_a_id,
+            instrument_id,
+            side,
+            Quantity::from(qty),
+            UnixNanos::from(ts),
+            UnixNanos::from(ts),
+            None,
+            None,
+            avg_px,
+        )]);
+        let res = ctx
+            .manager
+            .reconcile_execution_mass_status(&st, &ctx.exec_engine);
+        assert!(res.unresolved_positions.is_empty());
+    }
+
+    // 2. Once Account A's EXTERNAL position is closed, Account B can cleanly reconcile its position
+    let mut status_b = ExecutionMassStatus::new(
+        client_b_id,
+        account_b_id,
+        venue_b,
+        UnixNanos::default(),
+        None,
+    );
+    status_b.add_position_reports(vec![PositionStatusReport::new(
+        account_b_id,
+        instrument_id,
+        PositionSide::Long,
+        Quantity::from("3"),
+        UnixNanos::from(4_000_000),
+        UnixNanos::from(4_000_000),
+        None,
+        None,
+        Some(dec!(105)),
+    )]);
+    let res_b = ctx
+        .manager
+        .reconcile_execution_mass_status(&status_b, &ctx.exec_engine);
+    assert!(res_b.unresolved_positions.is_empty());
+
+    let cache = ctx.cache.borrow();
+    let pos_a =
+        cache.positions_open(None, Some(&instrument_id), None, Some(&account_a_id), None);
+    let pos_b =
+        cache.positions_open(None, Some(&instrument_id), None, Some(&account_b_id), None);
+    assert!(pos_a.is_empty());
+    assert_eq!(pos_b.len(), 1);
+    assert_eq!(pos_b[0].signed_decimal_qty(), dec!(3));
+}

@@ -4485,6 +4485,32 @@ impl ExecutionManager {
             return None;
         }
 
+        {
+            let cache = self.cache.borrow();
+            if cache.external_order_claim(&instrument_id).is_none() {
+                let external_strategy = StrategyId::external();
+                let client_id = cache
+                    .unique_client_id_for_account(account_id, Some(instrument_id.venue))
+                    .or_else(|| cache.unique_client_id_for_account(account_id, None));
+                if cache.resolve_oms_type(external_strategy, client_id) != OmsType::Hedging {
+                    let external_position_id =
+                        PositionId::new(format!("{instrument_id}-{external_strategy}"));
+                    if let Some(existing_account_id) = cache
+                        .position(&external_position_id)
+                        .filter(|pos| pos.is_open() && pos.account_id != account_id)
+                        .map(|pos| pos.account_id)
+                    {
+                        log::warn!(
+                            "Cannot reconcile unclaimed NETTING position for {instrument_id} on \
+                             {account_id}: {external_position_id} is already open on account \
+                             {existing_account_id}"
+                        );
+                        return None;
+                    }
+                }
+            }
+        }
+
         if position_crosses_zero(cached_signed_qty, venue_signed_qty) {
             let ts_now = self.clock.borrow().timestamp_ns();
             return self.reconcile_cross_zero_position(
