@@ -2067,6 +2067,86 @@ async fn test_bounded_same_timestamp_orders_reconcile_explicit_flat() {
     assert_eq!(portfolio_events, expected_portfolio_events);
 }
 
+#[rstest]
+fn test_external_pending_cancel_keeps_fills_from_a_previous_position_lifecycle() {
+    let mut ctx = TestContext::new();
+    let instrument_id = test_instrument_id();
+    let strategy_id = StrategyId::external();
+    ctx.add_instrument(test_instrument());
+    ctx.exec_engine
+        .borrow_mut()
+        .register_oms_type(strategy_id, OmsType::Netting);
+
+    let pending_id = VenueOrderId::from("V-PENDING");
+    let old_trade_id = TradeId::from("T-OLD");
+    let current_trade_id = TradeId::from("T-CURRENT");
+    let (mut pending, old_fill) = create_bounded_fill_lifecycle(
+        instrument_id,
+        pending_id,
+        old_trade_id,
+        OrderSide::Buy,
+        "1.000",
+        "3000.00",
+        false,
+        UnixNanos::from(1_000_000),
+    );
+    pending.order_status = OrderStatus::PendingCancel;
+    pending.quantity = Quantity::from("3.000");
+
+    let (close, closing_fill) = create_bounded_fill_lifecycle(
+        instrument_id,
+        VenueOrderId::from("V-CLOSE"),
+        TradeId::from("T-CLOSE"),
+        OrderSide::Sell,
+        "1.000",
+        "3100.00",
+        true,
+        UnixNanos::from(2_000_000),
+    );
+    let ts = UnixNanos::from(3_000_000);
+    let (current, current_fill) = create_bounded_fill_lifecycle(
+        instrument_id,
+        VenueOrderId::from("V-CURRENT"),
+        current_trade_id,
+        OrderSide::Sell,
+        "2.000",
+        "3200.00",
+        false,
+        ts,
+    );
+    let mut snapshot = create_mass_status(
+        vec![pending, close, current],
+        vec![old_fill, closing_fill, current_fill],
+    );
+    snapshot.add_position_reports(vec![PositionStatusReport::new(
+        test_account_id(),
+        instrument_id,
+        PositionSide::Short,
+        Quantity::from("2.000"),
+        ts,
+        ts,
+        None,
+        None,
+        Some(dec!(3200)),
+    )]);
+
+    ctx.manager
+        .reconcile_execution_mass_status(&snapshot, &ctx.exec_engine);
+
+    let cache = ctx.cache.borrow();
+    let order = cache
+        .order(&ClientOrderId::from(pending_id.as_str()))
+        .unwrap();
+    assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+    assert_eq!(order.filled_qty(), Quantity::from("1.000"));
+    assert_eq!(order.trade_ids(), vec![&old_trade_id]);
+    let position_id = PositionId::new(format!("{instrument_id}-{strategy_id}"));
+    let position = cache.position(&position_id).unwrap();
+    assert_eq!(position.side, PositionSide::Short);
+    assert_eq!(position.quantity, Quantity::from("2.000"));
+    assert_eq!(position.trade_ids(), vec![current_trade_id]);
+}
+
 /// An order whose fills span a position lifecycle keeps its pre-boundary fill as order-only.
 ///
 /// A sell that closes a long and opens a short crosses zero inside the order. The closing fill

@@ -214,22 +214,30 @@ fn process_mass_status_for_reconciliation_inner(
             last_zero_crossing_ts,
             current_lifecycle_fills: _,
         } => {
-            // Drop orders filled entirely before the current lifecycle. A spanning order keeps
-            // its earlier fills as order-only: they settle its filled quantity, not the position
-            fill_map.retain(|_, fills| {
-                if !fills
+            // Working orders and orders with current fills keep their earlier trades as
+            // order-only: those trades settle the order without changing the current position.
+            fill_map.retain(|id, fills| {
+                if fills
                     .iter()
-                    .any(|f| f.ts_event.as_u64() > last_zero_crossing_ts)
+                    .all(|f| f.ts_event.as_u64() <= last_zero_crossing_ts)
                 {
-                    return false;
+                    if !order_map.get(id).is_some_and(|order| {
+                        order.account_id == account_id
+                            && (order.order_status.is_open() || order.order_status.is_inflight())
+                    }) {
+                        return false;
+                    }
+
+                    fills.retain(|fill| fill.account_id == account_id);
                 }
+
                 order_only_fill_keys.extend(
                     fills
                         .iter()
                         .filter(|f| f.ts_event.as_u64() <= last_zero_crossing_ts)
                         .map(|f| (f.account_id, f.instrument_id, f.trade_id)),
                 );
-                true
+                !fills.is_empty()
             });
 
             // Keep only orders that have fills or are still working

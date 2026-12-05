@@ -2286,6 +2286,46 @@ fn test_process_mass_status_filters_terminal_orders_by_current_fills(
 }
 
 #[rstest]
+#[case::working_order_in_snapshot_account("TEST-001", true)]
+#[case::working_order_in_other_account("TEST-002", false)]
+fn test_prior_lifecycle_fills_match_working_order_account(
+    instrument: InstrumentAny,
+    #[case] order_account: &str,
+    #[case] retains_fill: bool,
+) {
+    let mut order =
+        create_limit_order_report(&instrument, "ORDER1", OrderStatus::PendingCancel, "0.00");
+    order.account_id = AccountId::from(order_account);
+    let venue_order_id = order.venue_order_id;
+    let mut mass_status = create_two_lifecycle_mass_status(
+        &instrument,
+        vec![order],
+        Quantity::from("0.10"),
+        dec!(4050.00),
+    );
+    let original = mass_status.fill_reports();
+    let mut other_fills = vec![
+        original[&venue_order_id][0].clone(),
+        original[&VenueOrderId::from("ORDER2")][0].clone(),
+    ];
+
+    // Both accounts have a completed lifecycle with the same venue order and trade IDs
+    for fill in &mut other_fills {
+        fill.account_id = AccountId::from("TEST-002");
+    }
+
+    mass_status.add_fill_reports(other_fills);
+
+    let result = process_mass_status_for_reconciliation(&mass_status, &instrument, None).unwrap();
+
+    assert_eq!(
+        result.fills.get(&venue_order_id),
+        retains_fill.then_some(&original[&venue_order_id]),
+    );
+    assert_eq!(result.order_only_fill_keys.len(), usize::from(retains_fill));
+}
+
+#[rstest]
 fn test_process_mass_status_retains_order_spanning_position_lifecycles() {
     let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
     let spanning_id = VenueOrderId::from("ORDER4");
