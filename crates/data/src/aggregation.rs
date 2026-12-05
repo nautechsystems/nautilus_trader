@@ -101,7 +101,7 @@ pub trait BarAggregator: Any + Debug {
     fn update_bar(&mut self, bar: Bar, volume: Quantity, ts_init: UnixNanos);
     /// Returns how many updates the aggregator has applied since it was created.
     ///
-    /// A handled input counted toward the bars exactly when it changes this, as a stale or
+    /// Handling an input counts it toward the bars only if this changes, as a stale or
     /// unsupported input is skipped. The default implementation returns `0`.
     fn updates_applied(&self) -> u64 {
         0
@@ -159,7 +159,6 @@ pub struct BarBuilder {
     initialized: bool,
     ts_last: UnixNanos,
     count: usize,
-    // Unlike `count`, a built bar does not reset it
     updates_applied: u64,
     last_close: Option<Price>,
     open: Option<Price>,

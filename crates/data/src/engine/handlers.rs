@@ -86,6 +86,7 @@ impl<T: WarmupData> WarmupBuffer<T> {
         let warmup = warmup.as_mut().expect(WARMING_UP);
         let ts_event = item.ts_event();
         let held_since = warmup.held_since;
+
         // Live data can repeat the history from the first held `ts_event` on
         let may_repeat = |ts_event| held_since.is_some_and(|since| since <= ts_event);
 
@@ -107,8 +108,8 @@ impl<T: WarmupData> WarmupBuffer<T> {
 
     /// Ends the warm-up and returns the held data the history did not deliver, in arrival order.
     ///
-    /// Each held item that is a confirmed copy of a historical item at its `ts_event` drops it,
-    /// wherever it arrives.
+    /// Drops each held item that is a confirmed copy of a historical item at its `ts_event`,
+    /// wherever it arrives, one per historical item.
     pub(super) fn release(&self) -> Vec<T> {
         let WarmupState {
             held, mut history, ..
