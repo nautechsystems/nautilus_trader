@@ -72,17 +72,42 @@ impl KalshiQuota {
         meter.needs_refresh() || (meter.limits_loaded && meter.costs.is_none())
     }
 
-    pub(super) fn bind_override(&self, tier: &ApiUsageTier) -> anyhow::Result<()> {
+    /// Stores the configured quota tier as a fallback. The tier is NOT applied here.
+    /// It is applied only when `/account/limits` discovery fails with a
+    /// subaccount-restriction 403 (see `apply_fallback`). When discovery succeeds,
+    /// the limits Kalshi reports are used instead.
+    pub(super) fn set_fallback_tier(&self, tier: &ApiUsageTier) -> anyhow::Result<()> {
         let mut meter = self.meter.lock().expect("quota lock is not poisoned");
-        if let Some(limits) = &meter.override_limits {
+        if let Some(existing) = &meter.fallback_tier {
             anyhow::ensure!(
-                &limits.usage_tier == tier,
+                existing == tier,
                 "conflicting Kalshi quota tier overrides"
             );
             return Ok(());
         }
+        // Validate the tier resolves to limits now so a bad config fails fast,
+        // but do not install those limits: discovery runs first.
+        let _ = predictions_limits(tier)?;
+        meter.fallback_tier = Some(tier.clone());
+        Ok(())
+    }
 
-        let limits = predictions_limits(tier)?;
+    /// Applies the configured fallback tier after `/account/limits` discovery failed
+    /// with a subaccount-restriction 403. Installs the fallback tier limits as the
+    /// active limits and marks them as the override in effect.
+    pub(super) fn apply_fallback(&self) -> Result<(), KalshiHttpError> {
+        let tier = {
+            let meter = self.meter.lock().expect("quota lock is not poisoned");
+            meter.fallback_tier.clone()
+        };
+        let Some(tier) = tier else {
+            return Err(KalshiHttpError::Quota(
+                "no Kalshi quota tier fallback configured",
+            ));
+        };
+        let limits = predictions_limits(&tier)
+            .map_err(|_| KalshiHttpError::Quota("invalid Kalshi quota tier fallback"))?;
+        let mut meter = self.meter.lock().expect("quota lock is not poisoned");
         meter.set_limits(&limits, 0)?;
         meter.override_limits = Some(limits);
         meter.limits_loaded = false;
@@ -90,11 +115,11 @@ impl KalshiQuota {
         Ok(())
     }
 
-    pub(super) fn has_override(&self) -> bool {
+    pub(super) fn has_fallback_tier(&self) -> bool {
         self.meter
             .lock()
             .expect("quota lock is not poisoned")
-            .override_limits
+            .fallback_tier
             .is_some()
     }
 
@@ -123,11 +148,12 @@ impl KalshiQuota {
         unix_ms: i64,
     ) -> Result<(), KalshiHttpError> {
         let mut meter = self.meter.lock().expect("quota lock is not poisoned");
-        if meter.override_limits.is_none() {
-            meter.set_limits(limits, unix_ms)
-        } else {
-            limits_ttl(limits, unix_ms).map(|_| ())
-        }
+        // Discovery succeeded: the limits Kalshi reports win. Any previously
+        // active fallback override is cleared; the configured fallback tier (if
+        // any) stays stored for a future 403.
+        meter.set_limits(limits, unix_ms)?;
+        meter.override_limits = None;
+        Ok(())
     }
 
     pub(super) fn set_basic_limits(&self) -> Result<(), KalshiHttpError> {
@@ -279,6 +305,7 @@ struct Meter<C: Clock> {
     balance: BucketLimit,
     buckets: HashMap<Bucket, Balance<C::Instant>>,
     override_limits: Option<AccountLimits>,
+    fallback_tier: Option<ApiUsageTier>,
     costs: Option<EndpointCosts>,
     costs_refreshed: Option<C::Instant>,
     limits_loaded: bool,
@@ -304,6 +331,7 @@ impl<C: Clock> Meter<C> {
             },
             buckets: HashMap::new(),
             override_limits: None,
+            fallback_tier: None,
             costs: None,
             costs_refreshed: None,
             limits_loaded: false,
@@ -721,7 +749,7 @@ mod tests {
     }
 
     #[rstest]
-    fn configured_owner_rejects_competing_tiers_and_ignores_old_discovery() {
+    fn configured_fallback_tier_does_not_override_discovery() {
         let quota = KalshiQuota::new();
         quota.set_basic_limits().unwrap();
         quota
@@ -733,20 +761,38 @@ mod tests {
         let charge = charge(Bucket::Write(3), 1);
         assert_eq!(quota.batch_size(&charge).unwrap(), 10);
 
-        quota.bind_override(&ApiUsageTier::Advanced).unwrap();
-        assert!(quota.batch_size(&charge).is_err());
-        quota.set_basic_limits().unwrap();
-        assert!(quota.batch_size(&charge).is_err());
+        // Storing a fallback tier must NOT change the active limits: discovery
+        // still runs first and its limits win.
+        quota.set_fallback_tier(&ApiUsageTier::Advanced).unwrap();
+        assert_eq!(quota.batch_size(&charge).unwrap(), 10);
+
+        // A conflicting fallback tier is rejected.
+        assert!(quota
+            .set_fallback_tier(&ApiUsageTier::Basic)
+            .is_err());
+        quota.set_fallback_tier(&ApiUsageTier::Advanced).unwrap();
+
+        // Discovery success applies the discovered limits (Advanced: 90).
+        let discovered = predictions_limits(&ApiUsageTier::Advanced).unwrap();
+        quota.set_limits(&discovered, 0).unwrap();
         quota.finish_refresh(Ok(()), Ok(()), false).unwrap();
         assert_eq!(quota.batch_size(&charge).unwrap(), 90);
-        quota.bind_override(&ApiUsageTier::Advanced).unwrap();
-        assert!(quota.bind_override(&ApiUsageTier::Basic).is_err());
-        quota.set_basic_limits().unwrap();
+
+        // A 403 applies the stored fallback tier.
+        quota.apply_fallback().unwrap();
+        quota.finish_refresh(Ok(()), Ok(()), false).unwrap();
         assert_eq!(quota.batch_size(&charge).unwrap(), 90);
+
+        // A later successful discovery clears the active fallback and its
+        // limits win again.
+        let basic = predictions_limits(&ApiUsageTier::Basic).unwrap();
+        quota.set_limits(&basic, 0).unwrap();
+        quota.finish_refresh(Ok(()), Ok(()), false).unwrap();
+        assert_eq!(quota.batch_size(&charge).unwrap(), 10);
     }
 
     #[rstest]
-    fn binding_lower_tier_clamps_shared_reads_before_costs_refresh() {
+    fn fallback_tier_clamps_reads_only_when_applied() {
         let quota = KalshiQuota::new();
         let mut limits = predictions_limits(&ApiUsageTier::Advanced).unwrap();
         limits.usage_tier = ApiUsageTier::Premier;
@@ -763,7 +809,17 @@ mod tests {
             let mut meter = quota.meter.lock().unwrap();
             assert_eq!(meter.reserve(&read).unwrap(), None);
         }
-        quota.bind_override(&ApiUsageTier::Basic).unwrap();
+        // Storing a lower fallback tier must NOT clamp reads: the fallback is
+        // only applied after a 403. A read of 61 must still be admissible
+        // (it may wait for refill, but must not error).
+        quota.set_fallback_tier(&ApiUsageTier::Basic).unwrap();
+        {
+            let mut meter = quota.meter.lock().unwrap();
+            read.items = 61;
+            assert!(meter.reserve(&read).is_ok());
+        }
+        // Applying the fallback (as refresh_quota does on a 403) clamps reads.
+        quota.apply_fallback().unwrap();
         let mut meter = quota.meter.lock().unwrap();
         read.items = 61;
         assert!(meter.reserve(&read).is_err());
