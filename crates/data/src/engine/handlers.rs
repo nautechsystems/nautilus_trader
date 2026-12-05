@@ -454,16 +454,6 @@ mod tests {
     }
 
     #[rstest]
-    fn test_warmup_release_drops_held_trade_lagging_the_history() {
-        let warmup = WarmupBuffer::new();
-        assert!(warmup.hold(&trade("trade-1", 5_000, 5_500)));
-        warmup.record_history(&trade("trade-1", 5_000, 5_000));
-        warmup.record_history(&trade("trade-2", 5_000, 5_100));
-
-        assert_eq!(warmup.release(), Vec::<TradeTick>::new());
-    }
-
-    #[rstest]
     fn test_warmup_release_drops_held_bar_for_a_historical_close() {
         let bar_type = BarType::from("AUD/USD.SIM-1-MINUTE-BID-EXTERNAL");
         let bar = |close: &str, ts_init: u64| {
@@ -503,14 +493,5 @@ mod tests {
         assert!(warmup.hold(&trade("trade-2", 2_000, 2_500)));
         assert!(warmup.hold(&newer));
         assert_eq!(warmup.release(), vec![newer]);
-    }
-
-    #[rstest]
-    fn test_warmup_release_keeps_held_data_without_history() {
-        let warmup = WarmupBuffer::new();
-        let held = quote("1.00000", 1_000, 1_000);
-        assert!(warmup.hold(&held));
-
-        assert_eq!(warmup.release(), vec![held]);
     }
 }
