@@ -84,6 +84,9 @@ fn capture_frames() -> Vec<String> {
 #[derive(Clone, Default)]
 struct Venue {
     skip_sequence_num: Option<u64>,
+    // Pause the replay at `skip_sequence_num` and release the held frames when this product's
+    // unsubscribe reaches the venue.
+    hold_replay_until_unsubscribe: Option<&'static str>,
     // Product whose recovery snapshot is held until an unsubscribe arrives after `release` is set
     hold_product: Option<&'static str>,
     release: Arc<AtomicBool>,
@@ -175,6 +178,7 @@ async fn handle_ws_socket(socket: WebSocket, venue: Venue) {
     let mut sequence_num = REPLAY_LAST as u64 + 1;
     let mut replayed = false;
     let mut subscribed: Vec<String> = PRODUCTS.iter().map(|p| (*p).to_string()).collect();
+    let mut held_replay = Vec::new();
 
     while let Some(Ok(message)) = rx.next().await {
         let Message::Text(text) = message else {
@@ -199,7 +203,17 @@ async fn handle_ws_socket(socket: WebSocket, venue: Venue) {
 
                 for frame in capture_frames() {
                     let envelope: Value = serde_json::from_str(&frame).unwrap();
-                    if envelope["sequence_num"].as_u64() == venue.skip_sequence_num {
+                    let sequence_num = envelope["sequence_num"].as_u64().unwrap();
+                    if Some(sequence_num) == venue.skip_sequence_num {
+                        continue;
+                    }
+
+                    if venue.hold_replay_until_unsubscribe.is_some()
+                        && venue
+                            .skip_sequence_num
+                            .is_some_and(|paused_at| sequence_num >= paused_at)
+                    {
+                        held_replay.push(frame);
                         continue;
                     }
 
@@ -217,6 +231,16 @@ async fn handle_ws_socket(socket: WebSocket, venue: Venue) {
                 subscribed.push(product.clone());
             } else {
                 subscribed.retain(|p| p != &product);
+            }
+
+            if action == "unsubscribe"
+                && venue.hold_replay_until_unsubscribe == Some(product.as_str())
+            {
+                for frame in held_replay.drain(..) {
+                    if tx.send(Message::Text(frame.into())).await.is_err() {
+                        return;
+                    }
+                }
             }
 
             let held = venue.hold_product == Some(product.as_str());
@@ -450,6 +474,75 @@ async fn test_skipped_envelope_recovers_each_book(#[case] skipped: u64) {
             "{product}"
         );
     }
+
+    session.client.disconnect().await.unwrap();
+}
+
+// A connection-wide sequence gap reaches the client after ETH-USD has been removed locally.
+// The gap must recover BTC-USD only: ETH-USD must not be revived by a delayed frame or a recovery
+// subscription.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_sequence_gap_after_unsubscribe_does_not_revive_book() {
+    let skipped = 150;
+    let venue = Venue {
+        skip_sequence_num: Some(skipped),
+        hold_replay_until_unsubscribe: Some("ETH-USD"),
+        ..Venue::default()
+    };
+    let mut session = Session::start(venue.clone()).await;
+
+    let btc_before = captured_events("BTC-USD", "snapshot", skipped)
+        + captured_events("BTC-USD", "update", skipped);
+    let eth_before = captured_events("ETH-USD", "snapshot", skipped)
+        + captured_events("ETH-USD", "update", skipped);
+    session
+        .collect_until(|books| {
+            books
+                .iter()
+                .filter(|deltas| deltas.instrument_id == instrument_id("BTC-USD"))
+                .count()
+                >= btc_before
+                && books
+                    .iter()
+                    .filter(|deltas| deltas.instrument_id == instrument_id("ETH-USD"))
+                    .count()
+                    >= eth_before
+        })
+        .await;
+
+    session
+        .client
+        .unsubscribe_book_deltas(&UnsubscribeBookDeltas::new(
+            instrument_id("ETH-USD"),
+            Some(*COINBASE_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .unwrap();
+
+    session
+        .collect_until(|books| {
+            books
+                .iter()
+                .filter(|deltas| deltas.instrument_id == instrument_id("BTC-USD"))
+                .skip_while(|deltas| !is_recovery_snapshot(deltas))
+                .count()
+                >= 2
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    session.drain();
+
+    assert_eq!(session.emitted("ETH-USD").len(), eth_before);
+    assert_eq!(
+        venue.requests("BTC-USD"),
+        ["subscribe", "unsubscribe", "subscribe"]
+    );
+    assert_eq!(venue.requests("ETH-USD"), ["subscribe", "unsubscribe"]);
 
     session.client.disconnect().await.unwrap();
 }
