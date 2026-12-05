@@ -77,11 +77,22 @@ This holds only while each staged type's `ts_init` does not decrease, across all
 Rotation compares a row with the open file alone, so a late row at or before a sealed file's last
 `ts_init` lands in a later file, which can then overlap the sealed file's interval and fail promotion.
 
-Interval-based promotion and explicit seals, such as the Rust `FeatherWriter::seal`, do not follow
-`ts_init`: they seal every open file when they run, so a row written afterward with the same
-`ts_init` as a sealed file's last row starts the next file. Unless the later rows are exact bar
-replays, promotion rejects the overlapping catalog interval and sets that source aside. Leave
-`promotion_interval_ms` unset when rows sharing a `ts_init` must stay in one file.
+Interval-based promotion follows `ts_init` as well. It seals each open file except the rows at the
+file's latest `ts_init`, which a later row can still share: they move to the next file and stay
+staged until a row with a later `ts_init` arrives or the writer closes, so rows sharing a `ts_init`
+reach the catalog together. If a file holds only the latest group, each promotion tick writes its
+buffered rows to disk and leaves the file open. The writer retains the latest rows that follow
+earlier rows in memory so promotion can move them. Once 10,000 such rows accumulate, they move
+to the next file at once and the file of earlier rows is sealed. This also holds only while
+each staged type's `ts_init` does not decrease: after a late row, promotion seals the whole file until
+a row with a later `ts_init` arrives. With `use_ts_event_for_ts_init=True`, the catalog orders rows
+by `ts_event`, which rows staged under different `ts_init` values can share, so promotion seals
+every open file whole.
+
+Close and explicit seals, such as the Rust `FeatherWriter::seal`, seal every open file, so a row
+written afterward with the same `ts_init` as a sealed file's last row starts the next file. Unless
+the later rows are exact bar replays, promotion rejects the overlapping catalog interval and sets
+that source aside.
 
 ## Understand query visibility
 
@@ -105,9 +116,10 @@ per instrument class. Rows of every identifier share their type's file and carry
 column, which promotion uses to write each identifier's catalog directory. Promotion then drops the
 column, so promoted files have the same schema as files written directly to the catalog.
 
-A flush appends the records buffered since the previous flush to the open file as one Arrow record
-batch, without starting a new file. Promotion first seals the open files, so each promotion takes the
-records written so far; it does not promise immediate catalog visibility. With no promotion interval,
+A flush appends the records buffered since the previous flush to the open file without starting a new
+file. Promotion first seals the open files, so each promotion takes the
+records written so far, apart from those interval promotion holds back; it does not promise immediate
+catalog visibility. With no promotion interval,
 records remain staged until close-time promotion or manual conversion. Queries see the records after
 promotion succeeds.
 
@@ -147,6 +159,14 @@ crashed process leaves its open files unlocked. Recovery seals each unlocked reg
 the complete record batches, drops any bytes after them with a warning, and renames the file to
 `.feather`. It removes a partial file that has no complete record batch and leaves an empty one in
 place. A read error other than a write cut short leaves the file for a later recovery pass.
+
+To move a file's latest rows to the next file, promotion first copies them to a `.feather.held` file
+named after it, then cuts them off the file and makes the copy the next file before sealing the
+file. A crash in between leaves the copy, which recovery resolves together with its file: it removes
+the copy while the file still ends at the copied rows' `ts_init`, and otherwise recovers it as a
+`-held.feather` file of its own, so the rows reach the catalog once. A copy left empty, before any
+row reached it, stays in place and its file is sealed. Recovery leaves both files alone while
+another process holds either file.
 
 Recovery runs when a streaming writer starts on the run folder, and when
 `ParquetDataCatalog.read_backtest()`, `read_live_run()`, or `convert_stream_to_data()` reads the
