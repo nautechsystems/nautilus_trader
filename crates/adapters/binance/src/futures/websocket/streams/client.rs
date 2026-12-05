@@ -47,7 +47,7 @@ use nautilus_network::{
     mode::ConnectionMode,
     websocket::{
         PingHandler, SubscriptionState, TransportBackend, WebSocketClient, WebSocketConfig,
-        channel_message_handler,
+        channel_epoch_message_handler,
     },
 };
 use parking_lot::Mutex;
@@ -78,7 +78,7 @@ const MAX_CONNECTIONS: usize = 20;
 // State for a single WebSocket connection within the pool
 struct ConnectionSlot {
     cmd_tx: tokio::sync::mpsc::UnboundedSender<BinanceFuturesWsStreamsCommand>,
-    streams: Vec<String>,
+    streams: Arc<Mutex<Vec<String>>>,
     subscriptions_state: SubscriptionState,
     handler_task: TaskSlot<()>,
     cancellation_token: CancellationToken,
@@ -367,7 +367,7 @@ impl BinanceFuturesWebSocketClient {
             }
             streams
                 .into_iter()
-                .filter(|s| !slots.iter().any(|slot| slot.streams.contains(s)))
+                .filter(|s| !slots.iter().any(|slot| slot.streams.lock().contains(s)))
                 .collect()
         };
 
@@ -382,7 +382,7 @@ impl BinanceFuturesWebSocketClient {
                 let slots = self.slots.lock();
                 let cap: usize = slots
                     .iter()
-                    .map(|s| MAX_STREAMS_PER_CONNECTION - s.streams.len())
+                    .map(|s| MAX_STREAMS_PER_CONNECTION - s.streams.lock().len())
                     .sum();
                 (cap, slots.len())
             };
@@ -420,7 +420,7 @@ impl BinanceFuturesWebSocketClient {
 
         // Phase 3: assign streams to slots and send commands (brief lock).
         // Stage assignments first so a capacity error leaves slots unchanged.
-        let mut slots = self.slots.lock();
+        let slots = self.slots.lock();
 
         if self.signal.load(Ordering::Acquire) {
             return Err(BinanceWsError::ClientError(
@@ -428,7 +428,7 @@ impl BinanceFuturesWebSocketClient {
             ));
         }
         let mut slot_batches: Vec<(usize, Vec<String>)> = Vec::new();
-        let mut slot_counts: Vec<usize> = slots.iter().map(|s| s.streams.len()).collect();
+        let mut slot_counts: Vec<usize> = slots.iter().map(|s| s.streams.lock().len()).collect();
 
         for stream in &new_streams {
             let slot_idx = slot_counts
@@ -453,8 +453,9 @@ impl BinanceFuturesWebSocketClient {
 
         // Send commands first; only update slot state on success
         for (slot_idx, batch) in &slot_batches {
-            slots[*slot_idx]
-                .cmd_tx
+            let slot = &slots[*slot_idx];
+            let mut assigned = slot.streams.lock();
+            slot.cmd_tx
                 .send(BinanceFuturesWsStreamsCommand::Subscribe {
                     streams: batch.clone(),
                 })
@@ -463,7 +464,7 @@ impl BinanceFuturesWebSocketClient {
                         "Handler not available for pool slot {slot_idx}: {e}"
                     ))
                 })?;
-            slots[*slot_idx].streams.extend(batch.iter().cloned());
+            assigned.extend(batch.iter().cloned());
         }
 
         Ok(())
@@ -496,7 +497,7 @@ impl BinanceFuturesWebSocketClient {
         correlation: Option<u64>,
     ) -> BinanceWsResult<Vec<String>> {
         let _connect_guard = self.connect_lock.lock().await;
-        let mut slots = self.slots.lock();
+        let slots = self.slots.lock();
 
         if self.signal.load(Ordering::Acquire) {
             return Err(BinanceWsError::ClientError(
@@ -506,7 +507,7 @@ impl BinanceFuturesWebSocketClient {
         let mut slot_batches: Vec<(usize, Vec<String>)> = Vec::new();
 
         for stream in &streams {
-            if let Some(slot_idx) = slots.iter().position(|s| s.streams.contains(stream)) {
+            if let Some(slot_idx) = slots.iter().position(|s| s.streams.lock().contains(stream)) {
                 if let Some(batch) = slot_batches.iter_mut().find(|(i, _)| *i == slot_idx) {
                     batch.1.push(stream.clone());
                 } else {
@@ -517,8 +518,9 @@ impl BinanceFuturesWebSocketClient {
 
         // Send commands first; only update slot state on success
         for (slot_idx, batch) in &slot_batches {
-            slots[*slot_idx]
-                .cmd_tx
+            let slot = &slots[*slot_idx];
+            let mut assigned = slot.streams.lock();
+            slot.cmd_tx
                 .send(BinanceFuturesWsStreamsCommand::Unsubscribe {
                     streams: batch.clone(),
                     correlation,
@@ -529,9 +531,7 @@ impl BinanceFuturesWebSocketClient {
                     ))
                 })?;
 
-            for stream in batch {
-                slots[*slot_idx].streams.retain(|s| s != stream);
-            }
+            assigned.retain(|s| !batch.contains(s));
         }
 
         Ok(slot_batches
@@ -592,11 +592,42 @@ impl BinanceFuturesWebSocketClient {
     }
 
     async fn create_connection(&self, slot_index: usize) -> BinanceWsResult<ConnectionSlot> {
+        let (mut slot, feed, transport) = self.prepare_connection(slot_index).await?;
+        if let Err(e) = slot.handler_task.spawn(feed) {
+            slot.cancellation_token.cancel();
+
+            let error = match finish_slot_task(&mut slot.handler_task, "Binance futures WS handler")
+                .await
+            {
+                Some(error) => format!(
+                    "Failed to start futures WS handler task: {e}; startup rollback failed: {error}"
+                ),
+                None => format!("Failed to start futures WS handler task: {e}"),
+            };
+            return Err(BinanceWsError::ClientError(error));
+        }
+
+        if let Some(control) = &slot.socket_control {
+            let reconnect_handle = transport.reconnect_handle();
+            control.register(move || reconnect_handle.request_reconnect());
+        }
+
+        Ok(slot)
+    }
+
+    async fn prepare_connection(
+        &self,
+        slot_index: usize,
+    ) -> BinanceWsResult<(
+        ConnectionSlot,
+        impl Future<Output = ()> + Send + 'static + use<>,
+        Arc<WebSocketClient>,
+    )> {
         let out_tx = self.out_tx.lock().clone().ok_or_else(|| {
             BinanceWsError::ClientError("Output channel not initialized".to_string())
         })?;
 
-        let (raw_handler, raw_rx) = channel_message_handler();
+        let (raw_handler, raw_rx) = channel_epoch_message_handler();
         let ping_handler: PingHandler = Arc::new(move |_| {});
 
         let mut headers = create_standard_nautilus_headers();
@@ -648,9 +679,9 @@ impl BinanceFuturesWebSocketClient {
                 };
                 factory.control(endpoint)
             });
-        let client = WebSocketClient::builder()
+        let client = WebSocketClient::epoch_builder()
             .config(config)
-            .message_handler(raw_handler)
+            .epoch_handler(raw_handler)
             .ping_handler(ping_handler)
             .keyed_quotas(keyed_quotas)
             .default_quota(*BINANCE_WS_CONNECTION_QUOTA)
@@ -660,12 +691,13 @@ impl BinanceFuturesWebSocketClient {
             .map_err(|e| BinanceWsError::NetworkError(e.to_string()))?;
 
         let connection_mode = client.connection_mode_atomic();
-        let reconnect_handle = client.reconnect_handle();
+        let transport = Arc::new(client);
         let subscriptions_state = SubscriptionState::new('@');
         let cancellation_token = CancellationToken::new();
 
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
 
+        let streams = Arc::default();
         let mut handler = BinanceFuturesDataWsFeedHandler::from_frames(
             self.signal.clone(),
             cmd_rx,
@@ -673,19 +705,15 @@ impl BinanceFuturesWebSocketClient {
             out_tx.clone(),
             subscriptions_state.clone(),
             self.request_id_counter.clone(),
-        );
+        )
+        .with_assigned_streams(Arc::clone(&streams));
 
-        cmd_tx
-            .send(BinanceFuturesWsStreamsCommand::SetClient(client))
-            .map_err(|e| BinanceWsError::ClientError(format!("Failed to set client: {e}")))?;
+        handler.set_client(transport.clone());
 
         let signal = self.signal.clone();
         let token = cancellation_token.clone();
-        let subs = subscriptions_state.clone();
-        let resubscribe_tx = cmd_tx.clone();
 
-        let mut handler_task = TaskSlot::new();
-        if let Err(e) = handler_task.spawn(async move {
+        let feed = async move {
             loop {
                 tokio::select! {
                     () = token.cancelled() => {
@@ -694,27 +722,6 @@ impl BinanceFuturesWebSocketClient {
                     }
                     result = handler.next() => {
                         match result {
-                            Some(BinanceFuturesWsStreamsMessage::Reconnected(abandoned)) => {
-                                log::info!("WebSocket reconnected, restoring subscriptions");
-                                let all_topics = subs.all_topics();
-                                for topic in &all_topics {
-                                    subs.mark_failure(topic);
-                                }
-
-                                let streams = subs.all_topics();
-                                if !streams.is_empty()
-                                    && let Err(e) = resubscribe_tx.send(BinanceFuturesWsStreamsCommand::Subscribe { streams }) {
-                                        log::error!("Failed to resubscribe after reconnect: {e}");
-                                    }
-
-                                if out_tx
-                                    .send(BinanceFuturesWsStreamsMessage::Reconnected(abandoned))
-                                    .is_err()
-                                {
-                                    log::debug!("Output channel closed");
-                                    break;
-                                }
-                            }
                             Some(msg) => {
                                 if out_tx.send(msg).is_err() {
                                     log::debug!("Output channel closed");
@@ -733,33 +740,22 @@ impl BinanceFuturesWebSocketClient {
                     }
                 }
             }
-        }) {
-            cancellation_token.cancel();
+        };
 
-            let error = match finish_slot_task(&mut handler_task, "Binance futures WS handler").await {
-                Some(error) => format!(
-                    "Failed to start futures WS handler task: {e}; startup rollback failed: {error}"
-                ),
-                None => format!("Failed to start futures WS handler task: {e}"),
-            };
-
-            return Err(BinanceWsError::ClientError(error));
-        }
-
-        if let Some(control) = &socket_control {
-            control.register(move || reconnect_handle.request_reconnect());
-        }
-
-        Ok(ConnectionSlot {
-            cmd_tx,
-            streams: Vec::new(),
-            subscriptions_state,
-            handler_task,
-            cancellation_token,
-            connection_mode,
-            socket_control,
-            shutdown_errors: Vec::new(),
-        })
+        Ok((
+            ConnectionSlot {
+                cmd_tx,
+                streams,
+                subscriptions_state,
+                handler_task: TaskSlot::new(),
+                cancellation_token,
+                connection_mode,
+                socket_control,
+                shutdown_errors: Vec::new(),
+            },
+            feed,
+            transport,
+        ))
     }
 }
 
@@ -822,6 +818,10 @@ async fn finish_slot_task(slot: &mut TaskSlot<()>, owner: &str) -> Option<String
 }
 
 #[cfg(test)]
+#[path = "../../../../tests/integration/futures/stream_pool.rs"]
+mod stream_pool;
+
+#[cfg(test)]
 mod tests {
     use rstest::rstest;
 
@@ -842,7 +842,7 @@ mod tests {
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         client.slots.lock().push(ConnectionSlot {
             cmd_tx,
-            streams: Vec::new(),
+            streams: Arc::default(),
             subscriptions_state: SubscriptionState::new('@'),
             handler_task: TaskSlot::from_handle(tokio::spawn(std::future::pending())),
             cancellation_token: CancellationToken::new(),
