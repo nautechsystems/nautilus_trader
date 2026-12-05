@@ -65,6 +65,16 @@ The lower-level clients and provider are Rust components.
 
 The Rust and Python testers use `LiveNode` and the public factories. Both select the demo
 environment. Replace the example instrument constants with open demo markets before running them.
+
+The data testers cover these instrument checks:
+
+- For [scoped TC-D01](../developer_guide/spec_data_testing.md#tc-d01-request-instruments), the testers
+  request and log definitions for configured `instrument_ids` that match the
+  [bulk filters](#request-filters). A complete venue inventory can exceed the
+  [page budget](#pagination-and-archived-definitions).
+- For [TC-D03](../developer_guide/spec_data_testing.md#tc-d03-load-specific-instrument), the data
+  client loads each configured market by ID into the node's cache at startup.
+
 The execution testers bypass shared pre-trade risk on a dedicated demo node; see
 [Limit-order submission](#limit-order-submission) for this limitation.
 

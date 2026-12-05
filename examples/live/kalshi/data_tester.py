@@ -16,10 +16,10 @@
 """
 Stream Kalshi demo market data with the built-in DataTester actor.
 
-Running this example connects to the Kalshi demo environment and subscribes to quotes,
-trades, full L2 books, trading status, and final market closes for two markets in one
-event. It also requests a book snapshot and the last hour of trades for each market, and
-the last hour of one-minute candles for the first market. No orders are placed.
+This example requests instrument definitions for two demo markets in one event and
+subscribes to quotes, trades, full L2 books, trading status, and final market closes.
+It also requests a book snapshot and the last hour of trades for each market, and the
+last hour of one-minute candles for the first market. No orders are placed.
 
 Edit the instrument constants to target open demo markets.
 
@@ -80,6 +80,7 @@ def main() -> None:
             subscribe_trades=True,
             subscribe_instrument_status=True,
             subscribe_instrument_close=True,
+            request_instruments=True,
             request_trades=True,
             request_bars=True,
             request_book_snapshot=True,
