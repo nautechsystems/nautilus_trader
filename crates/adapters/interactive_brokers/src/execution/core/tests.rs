@@ -1652,18 +1652,21 @@ fn absent_order_terminal_event_maps_completed_status() {
 }
 
 #[rstest]
-#[case(1.0, None, true)]
-#[case(2.0, Some(101.0), false)]
+#[case::unrelated_refresh(2.0, 1.0, None, true)]
+#[case::different_limit(2.0, 2.0, Some(100.0), true)]
+#[case::acknowledged(2.0, 2.0, Some(101.0), false)]
+#[case::rounded_qty(30_999_999.999_999_996, 31_000_000.0, Some(101.0), false)]
+#[case::different_fractional_lot(8_388_608.0, 8_388_608.000_000_01, Some(101.0), true)]
 #[tokio::test]
 async fn open_order_refresh_clears_pending_modify_only_on_match(
-    #[case] refresh_quantity: f64,
+    #[case] pending_qty: f64,
+    #[case] refresh_qty: f64,
     #[case] refresh_limit: Option<f64>,
     #[case] expect_pending_after: bool,
 ) {
     let order_id = 7501;
     let client_order_id = ClientOrderId::from("O-PENDING-MODIFY");
-    let equity = equity_aapl();
-    let instrument_id = equity.id();
+    let instrument_id = InstrumentId::from("ETH/USD.PAXOS");
     let orders = OrderTracker::new(NATIVE_CLIENT_ID);
     let instrument_provider = create_test_instrument_provider();
     let (exec_sender, mut exec_receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -1671,11 +1674,24 @@ async fn open_order_refresh_clears_pending_modify_only_on_match(
     let pending_execution_cache = Arc::new(Mutex::new(PendingExecutionCache::new()));
     let position_tracker = create_position_tracker();
 
-    instrument_provider.insert_test_instrument(InstrumentAny::from(equity), 12345, 1);
+    let instrument = CurrencyPair::builder()
+        .instrument_id(instrument_id)
+        .raw_symbol(Symbol::from("ETH.USD"))
+        .base_currency(Currency::from("ETH"))
+        .quote_currency(Currency::USD())
+        .price_precision(2)
+        .size_precision(8)
+        .price_increment(Price::from("0.01"))
+        .size_increment(Quantity::from("0.00000001"))
+        .ts_event(UnixNanos::default())
+        .ts_init(UnixNanos::default())
+        .build()
+        .unwrap();
+    instrument_provider.insert_test_instrument(InstrumentAny::from(instrument), 12345, 1);
     let mut tracked = create_tracked_order_context(client_order_id, instrument_id);
     tracked.accepted = true;
     tracked.pending_modify = Some(PendingModifyValues {
-        total_quantity: Some(2.0),
+        total_quantity: Some(pending_qty),
         limit_price: Some(101.0),
         aux_price: None,
         trail_stop_price: None,
@@ -1684,7 +1700,10 @@ async fn open_order_refresh_clears_pending_modify_only_on_match(
     insert_tracked_order(&orders, order_id, tracked);
 
     let mut open_order = create_test_open_order(order_id, "Submitted", client_order_id.as_str());
-    open_order.order.total_quantity = refresh_quantity;
+    open_order.contract.symbol = IBSymbol::from("ETH");
+    open_order.contract.security_type = SecurityType::Crypto;
+    open_order.contract.exchange = Exchange::from("PAXOS");
+    open_order.order.total_quantity = refresh_qty;
     open_order.order.limit_price = refresh_limit;
     open_order.order.order_type = "LMT".to_string();
 
@@ -2105,33 +2124,64 @@ fn pending_modify_checks_trailing_trigger_only_when_requested(
         ..Default::default()
     };
 
-    assert_eq!(pending.matches(&order), expected);
+    let size_increment = Quantity::from(1);
+    assert_eq!(pending.matches(&order, size_increment), expected);
 }
 
-/// A correctly applied amendment must read as applied when IB echoes the size one
-/// representable step away, which is larger than a fixed `1e-9` above 2^23 units.
 #[rstest]
-#[case(8_388_608.0)]
-#[case(10_000_000.0)]
-#[case(123_456_789.0)]
-fn pending_modify_tolerance_scales_with_the_size_of_the_order(#[case] size: f64) {
+#[case::rounded_at_boundary(8_388_608.0, 8_388_608.0_f64.next_up(), "1", true)]
+#[case::rounded_down(15_200_000.000_000_002, 15_200_000.0, "1", true)]
+#[case::rounded_up(30_999_999.999_999_996, 31_000_000.0, "1", true)]
+#[case::rounded_fractional(8_388_608.0, 8_388_608.0_f64.next_up(), "0.00000001", true)]
+#[case::different_whole_lot(30_999_999.999_999_996, 31_000_001.0, "1", false)]
+#[case::different_fractional_lot(8_388_608.0, 8_388_608.000_000_01, "0.00000001", false)]
+fn pending_modify_matches_quantity_within_rounding_tolerance(
+    #[case] requested: f64,
+    #[case] reported: f64,
+    #[case] size_increment: &str,
+    #[case] expected: bool,
+) {
     let pending = PendingModifyValues {
-        total_quantity: Some(size),
-        limit_price: Some(100.0),
+        total_quantity: Some(requested),
+        limit_price: None,
         aux_price: None,
         trail_stop_price: None,
     };
-    let mut order = IBOrder {
-        total_quantity: size + f64::EPSILON * size,
-        limit_price: Some(100.0),
+
+    let order = IBOrder {
+        total_quantity: reported,
         ..Default::default()
     };
 
-    assert!(pending.matches(&order));
+    let size_increment = Quantity::from(size_increment);
+    assert_eq!(pending.matches(&order, size_increment), expected);
+}
 
-    // A real difference at the same scale is still refused.
-    order.total_quantity = size + 1.0;
-    assert!(!pending.matches(&order));
+#[rstest]
+#[case::within_tolerance(100.0, 100.000_000_000_999_9, true)]
+#[case::outside_tolerance(100.0, 100.000_000_001_000_1, false)]
+#[case::infinite(f64::INFINITY, 100.0, false)]
+fn pending_modify_checks_trailing_offset_with_absolute_tolerance(
+    #[case] requested: f64,
+    #[case] reported: f64,
+    #[case] expected: bool,
+) {
+    let pending = PendingModifyValues {
+        total_quantity: None,
+        limit_price: None,
+        aux_price: Some(requested),
+        trail_stop_price: Some(95.0),
+    };
+
+    let order = IBOrder {
+        order_type: "TRAIL".to_string(),
+        aux_price: Some(reported),
+        trail_stop_price: Some(95.0),
+        ..Default::default()
+    };
+
+    let size_increment = Quantity::from(1);
+    assert_eq!(pending.matches(&order, size_increment), expected);
 }
 
 #[rstest]
