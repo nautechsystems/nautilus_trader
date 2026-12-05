@@ -48,6 +48,7 @@ use crate::{
     common::{
         consts::MAX_SUBACCOUNT,
         credential::{KalshiCredential, credential_env_vars},
+        enums::ApiUsageTier,
     },
     config::KalshiDataClientConfig,
 };
@@ -91,7 +92,7 @@ impl KalshiHttpClient {
     ///
     /// Returns an error if config, credentials, key encoding, or transport construction is invalid.
     pub fn new_authenticated(config: &KalshiDataClientConfig) -> anyhow::Result<Self> {
-        Self::authenticated(config, None)
+        Self::authenticated(config, None, None)
     }
 
     /// Creates an authenticated transport using the supplied account quota owner.
@@ -106,7 +107,14 @@ impl KalshiHttpClient {
         config: &KalshiDataClientConfig,
         quota: Arc<KalshiQuota>,
     ) -> anyhow::Result<Self> {
-        Self::authenticated(config, Some(quota))
+        Self::authenticated(config, Some(quota), None)
+    }
+
+    pub(crate) fn new_authenticated_with_tier(
+        config: &KalshiDataClientConfig,
+        tier: Option<&ApiUsageTier>,
+    ) -> anyhow::Result<Self> {
+        Self::authenticated(config, None, tier)
     }
 
     /// Creates a public data transport sharing an authenticated account's quota.
@@ -148,25 +156,30 @@ impl KalshiHttpClient {
             return Ok(());
         }
 
+        // Discovery always runs first. The configured tier is a fallback only:
+        // it applies when `/account/limits` fails with a subaccount-restriction
+        // 403. When discovery succeeds, the limits Kalshi reports are used.
         let limits = match self.get_account_limits().await {
             Ok(_) => Ok(()),
             Err(e) if e.is_subaccount_restricted() => {
-                log::debug!("Kalshi restricted API key uses conservative Basic quota limits");
-                self.quota.set_basic_limits()
+                if self.quota.has_fallback_tier() {
+                    log::debug!(
+                        "Kalshi restricted API key: applying configured quota tier fallback"
+                    );
+                    self.quota.apply_fallback()
+                } else {
+                    log::debug!(
+                        "Kalshi restricted API key uses conservative Basic quota limits"
+                    );
+                    self.quota.set_basic_limits()
+                }
             }
             Err(e) => Err(e),
         };
 
-        let costs = self.get_endpoint_costs().await;
-        if let Err(e) = limits.and(costs.map(|_| ())) {
-            if !self.cancellation.is_cancelled() {
-                self.quota.discovery_failed();
-            }
-
-            return Err(e);
-        }
-
-        Ok(())
+        let costs = self.get_endpoint_costs().await.map(|_| ());
+        self.quota
+            .finish_refresh(limits, costs, self.cancellation.is_cancelled())
     }
 
     pub(crate) async fn batch_size(&self, method: Method) -> Result<usize, KalshiHttpError> {
@@ -1408,6 +1421,7 @@ impl KalshiHttpClient {
     fn authenticated(
         config: &KalshiDataClientConfig,
         quota: Option<Arc<KalshiQuota>>,
+        tier: Option<&ApiUsageTier>,
     ) -> anyhow::Result<Self> {
         config.validate()?;
         let credential = KalshiCredential::resolve(
@@ -1432,6 +1446,7 @@ impl KalshiHttpClient {
         )
         .as_ref()
         .to_vec();
+        let mut client = Self::build(config)?;
         let origin = Url::parse(config.http_url())?
             .origin()
             .ascii_serialization();
@@ -1448,8 +1463,11 @@ impl KalshiHttpClient {
             .entry(key)
             .or_insert_with(|| quota.unwrap_or_else(|| Arc::new(KalshiQuota::new())))
             .clone();
+
+        if let Some(tier) = tier {
+            quota.set_fallback_tier(tier)?;
+        }
         drop(owners);
-        let mut client = Self::build(config)?;
         client.credential = Some(Arc::new(credential));
         client.quota = quota;
         Ok(client)
