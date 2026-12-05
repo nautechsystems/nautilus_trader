@@ -5,8 +5,8 @@ name: security-audit
 # Triggers:
 #   - Nightly cron and manual dispatch: every audit job runs unconditionally.
 #   - Calls from build.yml: audit jobs run for audit-relevant changes, while
-#     test-ci and test-pre-commit force every audit job and nightly skips them.
-#     A valid development or release override skips the audit jobs and leaves the gate green.
+#     test-ci and test-pre-commit force both audits, and nightly uses its own publication gate.
+#     A valid override on develop or master skips both audits and passes the gate.
 #   - Pull requests not targeting develop: GitHub path filters create a workflow
 #     run only when audit-relevant paths change.
 #   - Pushes to test-security: GitHub path filters create a workflow run only
@@ -83,7 +83,7 @@ on:
     branches: [test-security]
     paths: *security_audit_paths
   schedule:
-    - cron: "0 12 * * *" # Daily at 12:00 UTC (2hrs prior to nightly-merge)
+    - cron: "0 12 * * *" # Daily at 12:00 UTC, two hours before nightly-merge
   workflow_dispatch: # Allow manual trigger
 
 jobs:
@@ -98,7 +98,7 @@ jobs:
       override_active: ${{ steps.override.outputs.override_active }}
     steps:
       # https://github.com/step-security/harden-runner
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: ${{ vars.STEP_SECURITY_EGRESS_POLICY || 'block' }}
           allowed-endpoints: >-
@@ -127,7 +127,7 @@ jobs:
       audit_needed: ${{ steps.filter.outputs.audit_needed }}
     steps:
       # https://github.com/step-security/harden-runner
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: ${{ env.EGRESS_POLICY }}
           allowed-endpoints: >-
@@ -172,7 +172,7 @@ jobs:
       security-events: write
     steps:
       # https://github.com/step-security/harden-runner
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: ${{ env.EGRESS_POLICY }}
           allowed-endpoints: >-
@@ -197,7 +197,7 @@ jobs:
 
       - name: Install uv
         # https://github.com/astral-sh/setup-uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ steps.uv-version.outputs.uv_version }}
           enable-cache: true
@@ -218,7 +218,7 @@ jobs:
           (github.event_name != 'pull_request' ||
           !github.event.pull_request.head.repo.fork)
         # https://github.com/github/codeql-action
-        uses: github/codeql-action/upload-sarif@1fc58d04a4d4374f921bdac573c3811c240f9c26 # v4.39.2
+        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
         with:
           sarif_file: zizmor.sarif
           category: zizmor
@@ -232,7 +232,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       # https://github.com/step-security/harden-runner
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: ${{ env.EGRESS_POLICY }}
           allowed-endpoints: >-
@@ -277,7 +277,7 @@ jobs:
 
       - name: Install uv
         # https://github.com/astral-sh/setup-uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ steps.uv-version.outputs.version }}
           prune-cache: true
@@ -306,7 +306,7 @@ jobs:
       SUPPLY_CHAIN_RESULT: ${{ needs.supply-chain.result }}
     steps:
       # https://github.com/step-security/harden-runner
-      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: ${{ env.EGRESS_POLICY }}
           allowed-endpoints: >-
