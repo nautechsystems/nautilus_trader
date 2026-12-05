@@ -115,7 +115,7 @@ if [[ "${1:-}" == "check" && "$*" == "check --locked --manifest-path "* ]]; then
   exit 0
 fi
 
-if [[ "$*" == "package --workspace --locked --no-verify" ]]; then
+if [[ "$*" == "package --locked --no-verify --package "* ]]; then
   if [[ -n "${CARGO_REGISTRY_TOKEN:-}" || -n "${CARGO_REGISTRIES_CRATES_IO_TOKEN:-}" ]]; then
     echo "cargo package inherited a crates.io token" >&2
     exit 2
@@ -124,11 +124,17 @@ if [[ "$*" == "package --workspace --locked --no-verify" ]]; then
   if [[ -n "${MOCK_CARGO_LOG:-}" ]]; then
     printf '%s\n' "$*" >> "$MOCK_CARGO_LOG"
   fi
-  while IFS=$'\t' read -r package_name package_version; do
-    write_mock_package "$package_name" "$package_version"
-  done < <(jq -r \
-    '.packages[] | select(.source == null) | [.name, .version] | @tsv' \
-    "${MOCK_CARGO_METADATA:?}")
+  shift 3
+  while [[ $# -gt 0 ]]; do
+    if [[ "$1" != --package || $# -lt 2 ]]; then
+      echo "unexpected cargo package args: $*" >&2
+      exit 2
+    fi
+    package_version="$(jq -er --arg name "$2" \
+      '.packages[] | select(.name == $name) | .version' "${MOCK_CARGO_METADATA:?}")"
+    write_mock_package "$2" "$package_version"
+    shift 2
+  done
   exit 0
 fi
 
@@ -409,6 +415,13 @@ write_dev_build_metadata() {
       "source": null,
       "publish": null,
       "dependencies": []
+    },
+    {
+      "name": "mock-private",
+      "version": "1.0.0",
+      "source": null,
+      "publish": [],
+      "dependencies": []
     }
   ]
 }
@@ -658,7 +671,7 @@ dry_run_output="${work_dir}/dry-run-output.txt"
 dry_run_curl_log="${work_dir}/dry-run-curl.log"
 dry_run_cargo_log="${work_dir}/dry-run-cargo.log"
 dry_run_expected_cargo_log="${work_dir}/dry-run-expected-cargo.log"
-: > "$dry_run_exists_file"
+printf '%s\n' 'nautilus-cli 0.63.0' > "$dry_run_exists_file"
 : > "$dry_run_curl_log"
 : > "$dry_run_cargo_log"
 run_publish_script "--dry-run" "$dev_build_metadata" "$dry_run_exists_file" \
@@ -666,8 +679,8 @@ run_publish_script "--dry-run" "$dev_build_metadata" "$dry_run_exists_file" \
   > "$dry_run_output" 2>&1
 
 cat > "$dry_run_expected_cargo_log" << 'EXPECTED'
-publish --dry-run --locked --no-verify --package mock-dev --package mock-build --package nautilus-blockchain --package nautilus-cli --package mock-root
-package --workspace --locked --no-verify
+publish --dry-run --locked --no-verify --package mock-dev --package mock-build --package nautilus-blockchain --package mock-root
+package --locked --no-verify --package mock-dev --package mock-build --package nautilus-blockchain --package nautilus-cli --package mock-root
 EXPECTED
 
 if ! cmp -s "$dry_run_expected_cargo_log" "$dry_run_cargo_log"; then

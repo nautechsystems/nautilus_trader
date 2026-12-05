@@ -11,6 +11,8 @@ main() {
   local package_target_dir
   local extracted_dir
   local publish_plan_file
+  local crate_name
+  local package_args=()
   local metadata_file
   local blockchain_path
   local cli_path
@@ -41,11 +43,15 @@ main() {
   consumer_work_dir="$(mktemp -d "${target_dir}/cargo-publish-consumer.XXXXXX")"
   trap cleanup EXIT
 
+  while IFS=$'\t' read -r crate_name _; do
+    package_args+=(--package "$crate_name")
+  done < "$publish_plan_file"
+
   package_target_dir="${consumer_work_dir}/package-target"
   CARGO_TARGET_DIR="$package_target_dir" cargo package \
-    --workspace \
     --locked \
-    --no-verify
+    --no-verify \
+    "${package_args[@]}"
 
   extracted_dir="${consumer_work_dir}/packages"
   extract_packages "$publish_plan_file" "$package_target_dir" "$extracted_dir"
