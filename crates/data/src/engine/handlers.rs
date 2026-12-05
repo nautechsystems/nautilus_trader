@@ -180,7 +180,7 @@ impl WarmupData for TradeTick {
     }
 
     fn is_copy_of(&self, other: &Self) -> bool {
-        self.instrument_id == other.instrument_id && self.trade_id == other.trade_id
+        self.trade_id == other.trade_id
     }
 
     fn warmup_buffer(warmup: &BarAggregatorWarmup) -> Option<&WarmupBuffer<Self>> {
