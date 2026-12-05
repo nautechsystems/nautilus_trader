@@ -1153,7 +1153,7 @@ impl BlockchainCache {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         str::FromStr,
         sync::Arc,
@@ -1183,6 +1183,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        cache::database::tests::{connect_test_database_with_pool_options, test_pool_options},
         config::BlockchainDataClientConfig,
         data::core::{BlockchainDataClientCore, SnapshotValidation},
     };
@@ -2878,6 +2879,13 @@ mod tests {
 
     async fn connect_cache_test_database()
     -> anyhow::Result<Option<(BlockchainCacheDatabase, TestSchema)>> {
+        connect_cache_test_database_with_options(&[], test_pool_options()).await
+    }
+
+    pub(crate) async fn connect_cache_test_database_with_options(
+        options: &[(&str, &str)],
+        pool_options: PgPoolOptions,
+    ) -> anyhow::Result<Option<(BlockchainCacheDatabase, TestSchema)>> {
         let config = get_postgres_connect_options(None, None, None, None, None);
         let mut connect_options: PgConnectOptions = config.clone().into();
         let Some(mut admin_pool) =
@@ -2907,8 +2915,11 @@ mod tests {
             create_cache_test_schema(&admin_pool, &schema_name).await?;
         }
 
-        let database = crate::cache::database::tests::connect_test_database(
-            connect_options.options([("search_path", format!("{schema_name},public"))]),
+        let database = connect_test_database_with_pool_options(
+            connect_options
+                .options([("search_path", format!("{schema_name},public"))])
+                .options(options.iter().copied()),
+            pool_options,
         )
         .await?;
 
@@ -2965,13 +2976,13 @@ mod tests {
         }
     }
 
-    struct TestSchema {
+    pub(crate) struct TestSchema {
         admin_pool: PgPool,
         name: String,
     }
 
     impl TestSchema {
-        async fn cleanup(self) -> anyhow::Result<()> {
+        pub(crate) async fn cleanup(self) -> anyhow::Result<()> {
             drop_cache_test_schema(&self.admin_pool, &self.name).await?;
             self.admin_pool.close().await;
             Ok(())

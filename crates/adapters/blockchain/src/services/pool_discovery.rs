@@ -16,6 +16,7 @@
 use std::{cmp::max, collections::HashSet, sync::Arc};
 
 use alloy::primitives::Address;
+use anyhow::Context;
 use futures_util::StreamExt;
 use nautilus_core::string::formatting::Separable;
 use nautilus_model::defi::{
@@ -105,6 +106,7 @@ impl<'a> PoolDiscoveryService<'a> {
     ///
     /// Returns an error if:
     /// - HyperSync streaming fails.
+    /// - A pool-creation log cannot be decoded or parsed. The DEX's last synced block stays unchanged.
     /// - Token RPC calls fail.
     /// - Database operations fail.
     /// - Sync is cancelled.
@@ -199,7 +201,7 @@ impl<'a> PoolDiscoveryService<'a> {
         let mut total_saved = 0;
 
         let cancellation_token = self.cancellation_token.clone();
-        let sync_result = tokio::select! {
+        tokio::select! {
             () = cancellation_token.cancelled() => {
                 log::debug!("Exchange pool sync cancelled");
                 Err(anyhow::anyhow!("Sync cancelled"))
@@ -207,7 +209,13 @@ impl<'a> PoolDiscoveryService<'a> {
 
             result = async {
                 while let Some(item) = pools_stream.next().await {
-                    let log = match item? {
+                    let event = item.with_context(|| {
+                        format!(
+                            "failed to read HyperSync pool creation stream for {} on {} in range [{effective_from_block}, {to_block}]",
+                            dex.dex.name, self.chain.name
+                        )
+                    })?;
+                    let log = match event {
                         PoolEventStreamItem::Block(block) => {
                             self.cache.cache_block_metadata(&block)?;
                             block_db_buffer.push(block);
@@ -218,11 +226,21 @@ impl<'a> PoolDiscoveryService<'a> {
                         }
                         PoolEventStreamItem::Log(log) => log,
                     };
-                    let block_number = extract_block_number(&log)?;
+                    let block_number = extract_block_number(&log).with_context(|| {
+                        format!(
+                            "failed to read block number for {} pool creation log on {} in HyperSync range [{effective_from_block}, {to_block}]",
+                            dex.dex.name, self.chain.name
+                        )
+                    })?;
                     let blocks_progress = block_number - last_block_saved;
                     last_block_saved = block_number;
 
-                    let pool = dex.parse_pool_created_event_hypersync(log)?;
+                    let pool = dex.parse_pool_created_event_hypersync(log).with_context(|| {
+                        format!(
+                            "failed to parse HyperSync pool creation log for {} on {} at block {block_number}",
+                            dex.dex.name, self.chain.name
+                        )
+                    })?;
                     total_discovered += 1;
 
                     if self.cache.get_pool(&pool.pool_identifier).is_some() {
@@ -339,11 +357,7 @@ impl<'a> PoolDiscoveryService<'a> {
 
                 Ok(())
             } => result
-        };
-
-        sync_result?;
-
-        Ok(())
+        }
     }
 
     async fn flush_pool_event_blocks(&mut self, blocks: &mut Vec<Block>) -> anyhow::Result<()> {

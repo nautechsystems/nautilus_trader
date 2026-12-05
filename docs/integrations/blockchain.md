@@ -419,6 +419,9 @@ Pool discovery:
 - Stores valid tokens and pools in the cache.
 - Skips invalid token metadata. `DexPoolFilters` can also exclude empty token metadata.
 
+If discovery fails to decode or parse a pool-creation log, it aborts and leaves the DEX's last synced
+block unchanged.
+
 ### Live data
 
 - `use_hypersync_for_live_data = true`: subscribe to blocks through HyperSync for live timestamps

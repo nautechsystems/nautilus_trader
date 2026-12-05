@@ -118,7 +118,7 @@ pub(crate) async fn run_sync_dex(
     data_client
         .sync_exchange_pools(&dex_type, 0, None, reset)
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to sync pools: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("Failed to sync pools: {e:#}"))?;
 
     Ok(())
 }

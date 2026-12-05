@@ -1560,8 +1560,9 @@ mod tests {
 
     #[cfg(not(madsim))]
     mod live_streams {
-        use std::{cell::Cell, sync::Once};
+        use std::{cell::Cell, collections::BTreeSet, sync::Once};
 
+        use alloy::primitives::address;
         use axum::{
             Json, Router,
             body::to_bytes,
@@ -1569,13 +1570,25 @@ mod tests {
             http::StatusCode,
             response::{IntoResponse, Response},
         };
+        use nautilus_model::defi::{PoolIdentifier, Token};
         use serde_json::{Value, json};
         use tokio::{sync::oneshot, time::Instant};
+        use ustr::Ustr;
 
         use super::*;
-        use crate::hypersync::wire::{
-            Page,
-            tests::{TOKEN, json_client_with_retries},
+        use crate::{
+            cache::{
+                BlockchainCache, database::tests::test_pool_options,
+                tests::connect_cache_test_database_with_options,
+            },
+            contracts::erc20::Erc20Contract,
+            exchanges::get_dex_extended,
+            hypersync::wire::{
+                Page,
+                tests::{TOKEN, json_client_with_retries},
+            },
+            rpc::http::BlockchainHttpRpcClient,
+            services::PoolDiscoveryService,
         };
 
         const DEX: DexType = DexType::PancakeSwapV3;
@@ -1610,6 +1623,15 @@ mod tests {
             Height,
             Request,
             Reset,
+        }
+
+        enum DiscoveryExit {
+            Success,
+            MalformedLog,
+            InvalidWireTopic,
+            MissingBlockNumber,
+            Cancelled,
+            RequestError,
         }
 
         #[rstest]
@@ -1676,6 +1698,231 @@ mod tests {
             );
             assert!(stream.next().await.is_none());
             server.abort();
+        }
+
+        #[rstest]
+        #[case::success(DiscoveryExit::Success, 185)]
+        #[case::malformed_log(DiscoveryExit::MalformedLog, 183)]
+        #[case::invalid_wire_topic(DiscoveryExit::InvalidWireTopic, 183)]
+        #[case::missing_block_number(DiscoveryExit::MissingBlockNumber, 183)]
+        #[case::cancelled(DiscoveryExit::Cancelled, 183)]
+        #[case::request_error(DiscoveryExit::RequestError, 183)]
+        #[tokio::test]
+        async fn pool_discovery_preserves_session_settings_and_checkpoints_only_on_success(
+            #[case] exit: DiscoveryExit,
+            #[case] expected_checkpoint: u64,
+        ) {
+            let startup_options = [("synchronous_commit", "on"), ("work_mem", "4MB")];
+
+            let pool_options = test_pool_options().after_connect(|connection, _| {
+                Box::pin(async move {
+                    sqlx::raw_sql("SET synchronous_commit TO remote_apply; SET work_mem TO '7MB'")
+                        .execute(connection)
+                        .await?;
+                    Ok(())
+                })
+            });
+
+            let Some((database, schema)) =
+                connect_cache_test_database_with_options(&startup_options, pool_options)
+                    .await
+                    .unwrap()
+            else {
+                return;
+            };
+
+            let (url, mut requests, server) = start_loopback_server().await;
+            let client = loopback_height_client(&url);
+            let chain = Arc::clone(&client.chain);
+            let dex = get_dex_extended(chain.name, &DexType::UniswapV3).unwrap();
+            let rpc_client = BlockchainHttpRpcClient::new(url.clone(), None, None).unwrap();
+            let contract = Erc20Contract::new(Arc::new(rpc_client), true);
+            let config = BlockchainDataClientConfig::builder()
+                .chain(Arc::clone(&chain))
+                .http_rpc_url(url.into())
+                .build();
+            let cancel = CancellationToken::new();
+            let mut cache = BlockchainCache::new(Arc::clone(&chain));
+            cache.database = Some(database.clone());
+            cache.add_dex(Arc::clone(&dex.dex)).await.unwrap();
+            let token0_address = address!("0x2e5353426c89f4ecd52d1036da822d47e73376c4");
+            let token1_address = address!("0x838930cfe7502dd36b0b1ebbef8001fbf94f3bfb");
+
+            let token0 = Token::new(
+                Arc::clone(&chain),
+                token0_address,
+                "Token 0".into(),
+                "T0".into(),
+                6,
+            );
+
+            let token1 = Token::new(
+                Arc::clone(&chain),
+                token1_address,
+                "Token 1".into(),
+                "T1".into(),
+                18,
+            );
+
+            cache.add_tokens_batch(vec![token0, token1]).await.unwrap();
+            cache
+                .update_dex_last_synced_block(&dex.dex.name, 183)
+                .await
+                .unwrap();
+            let settings_before = database.session_settings().await;
+
+            let mut service = PoolDiscoveryService::new(
+                chain,
+                &mut cache,
+                &contract,
+                &client,
+                cancel.clone(),
+                config,
+            );
+
+            let drive = async {
+                let query = requests.recv().await.unwrap();
+                assert_eq!(query.path, "/query");
+                assert_eq!(query.body["from_block"], 184);
+                assert_eq!(query.body["to_block"], 186);
+
+                match exit {
+                    DiscoveryExit::Success
+                    | DiscoveryExit::MalformedLog
+                    | DiscoveryExit::InvalidWireTopic
+                    | DiscoveryExit::MissingBlockNumber => {
+                        let page = pool_creation_page(&exit);
+                        query.reply(Json(page));
+                    }
+                    DiscoveryExit::Cancelled => {
+                        cancel.cancel();
+                        return Some(query);
+                    }
+                    DiscoveryExit::RequestError => query.reply(StatusCode::UNAUTHORIZED),
+                }
+
+                None
+            };
+
+            let (result, pending) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(service.sync_pools(dex, 0, Some(185), false), drive)
+            })
+            .await
+            .unwrap();
+
+            drop(pending);
+
+            let checkpoint = cache
+                .get_dex_last_synced_block(&dex.dex.name)
+                .await
+                .unwrap();
+            let settings_after = database.session_settings().await;
+            let pool_identifier =
+                PoolIdentifier::Address(Ustr::from("0xB9Fc136980D98C034a529AadbD5651c087365D5f"));
+            let pool = cache.get_pool(&pool_identifier);
+            server.abort();
+            schema.cleanup().await.unwrap();
+
+            assert_eq!(checkpoint, Some(expected_checkpoint));
+            let expected_settings =
+                BTreeSet::from([("remote_apply".to_string(), "7MB".to_string())]);
+            assert_eq!(settings_before, expected_settings);
+            assert_eq!(settings_after, expected_settings);
+
+            let pool = pool.map(|pool| {
+                (
+                    pool.token0.address,
+                    pool.token1.address,
+                    pool.fee,
+                    pool.tick_spacing,
+                )
+            });
+
+            let expected_pool = matches!(exit, DiscoveryExit::Success).then_some((
+                token0_address,
+                token1_address,
+                Some(3_000),
+                Some(60),
+            ));
+            assert_eq!(pool, expected_pool);
+
+            match exit {
+                DiscoveryExit::Success => result.unwrap(),
+                DiscoveryExit::MalformedLog => {
+                    let error = result.unwrap_err();
+                    assert_eq!(
+                        error.to_string(),
+                        format!(
+                            "failed to parse HyperSync pool creation log for {} on {} at block 185",
+                            dex.dex.name, dex.dex.chain.name
+                        )
+                    );
+                    assert_eq!(
+                        error.root_cause().to_string(),
+                        "Pool created event data too short: expected at least 64 bytes, was 3"
+                    );
+                }
+                DiscoveryExit::InvalidWireTopic => {
+                    let error = result.unwrap_err();
+                    assert_eq!(
+                        error.to_string(),
+                        format!(
+                            "failed to read HyperSync pool creation stream for {} on {} in range [184, 185]",
+                            dex.dex.name, dex.dex.chain.name
+                        )
+                    );
+
+                    let Some(RequestError::Decode(cause)) = error.downcast_ref() else {
+                        panic!("Expected HyperSync decode error, was {error:#}");
+                    };
+
+                    assert_eq!(
+                        cause.to_string().split(" at line ").next(),
+                        Some("invalid string length")
+                    );
+                }
+                DiscoveryExit::MissingBlockNumber => {
+                    let error = result.unwrap_err();
+                    assert_eq!(
+                        error.to_string(),
+                        format!(
+                            "failed to read block number for {} pool creation log on {} in HyperSync range [184, 185]",
+                            dex.dex.name, dex.dex.chain.name
+                        )
+                    );
+                    assert_eq!(
+                        error.root_cause().to_string(),
+                        "Missing block number in the log"
+                    );
+                }
+                DiscoveryExit::Cancelled => {
+                    assert_eq!(result.unwrap_err().to_string(), "Sync cancelled");
+                }
+                DiscoveryExit::RequestError => {
+                    assert_eq!(
+                        result.unwrap_err().root_cause().to_string(),
+                        "HyperSync returned HTTP 401"
+                    );
+                }
+            }
+        }
+
+        fn pool_creation_page(exit: &DiscoveryExit) -> Value {
+            let mut page: Value = serde_json::from_str(include_str!(
+                "../../test_data/hypersync/arbitrum_uniswap_v3_pool_created_page.json"
+            ))
+            .unwrap();
+            let log = &mut page["data"][0]["logs"][0];
+            match exit {
+                DiscoveryExit::MalformedLog => log["data"] = json!("0x010203"),
+                DiscoveryExit::InvalidWireTopic => log["topic0"] = json!("0x01"),
+                DiscoveryExit::MissingBlockNumber => {
+                    log.as_object_mut().unwrap().remove("block_number");
+                }
+                _ => {}
+            }
+
+            page
         }
 
         #[rstest]

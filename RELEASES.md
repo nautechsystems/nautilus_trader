@@ -53,6 +53,7 @@ Released on TBD (UTC).
 - Fixed blockchain HyperSync DEX event feed not starting after its initial height request fails
 - Fixed blockchain HyperSync live feeds starting at genesis when the height response omits the height
 - Fixed blockchain live pool events waiting indefinitely for skipped or missed HyperSync blocks
+- Fixed missing DEX, chain, and block context in blockchain pool-creation parser errors
 - Fixed blockchain pool snapshot height failures stopping live data
 - Fixed missing HyperSync fallback after blockchain RPC subscription failures for `SubscribeBlocks`
 - Fixed Bybit duplicate `OrderAccepted` for reconciled orders that are later canceled or filled
