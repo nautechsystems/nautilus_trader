@@ -3082,7 +3082,6 @@ const TRADE_HISTORY: &[(u64, u64, &str)] = &[(1_000, 1_000, "trade-1"), (2_000, 
 #[case::live_copy_of_earlier_history(TRADE_HISTORY, &[(1_000, 2_500, "trade-1")], &[1_000, 2_000])]
 #[case::distinct_trade_at_history_end(TRADE_HISTORY, &[(2_000, 2_500, "trade-3")], &[1_000, 2_000, 2_500])]
 #[case::late_print_before_history_end(TRADE_HISTORY, &[(1_500, 2_500, "trade-0")], &[1_000, 2_000, 2_500])]
-#[case::trade_after_history_end(TRADE_HISTORY, &[(3_000, 3_000, "trade-3")], &[1_000, 2_000, 3_000])]
 // The aggregator skips the history's trade-2 as stale, so its live copy is the one counted
 #[case::live_copy_of_stale_history(
     &[(1_000, 1_000, "trade-1"), (3_000, 3_000, "trade-3"), (2_000, 2_000, "trade-2")],
@@ -3277,6 +3276,7 @@ fn test_update_subscriptions_request_aggregator_skips_live_data_delivered_before
             None,
         ),
     )));
+    data_engine.process_data(Data::Trade(make_trade(1_000, 2_500, "trade-1")));
     data_engine.process_data(Data::Trade(make_trade(2_000, 2_500, "trade-2")));
     data_engine.process_data(Data::Trade(make_trade(3_000, 3_000, "trade-3")));
     data_engine.response_envelope(DataResponseEnvelope::terminal(request_id, None));
@@ -3480,8 +3480,8 @@ fn test_update_subscriptions_request_quote_aggregator_replays_held_quotes(
         )
     };
 
-    // A live quote with the fields of the history's last quote, then a new quote, arrive while
-    // the request is pending. Quotes carry no venue identity, so neither is dropped
+    // A live quote with the fields of the history's last quote and a new quote arrive while the
+    // request is pending, and neither is dropped, as quotes carry no venue identity.
     data_engine.process_data(Data::Quote(make_quote("0.65001", 2_000, 2_500)));
     data_engine.process_data(Data::Quote(make_quote("0.65002", 3_000, 3_000)));
     data_engine.response(DataResponse::Quotes(QuotesResponse::new(

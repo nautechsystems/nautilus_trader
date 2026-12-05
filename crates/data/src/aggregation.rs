@@ -6132,6 +6132,42 @@ mod tests {
     }
 
     #[rstest]
+    fn test_time_bar_aggregator_updates_applied_skips_stale_update(equity_aapl: Equity) {
+        let instrument = InstrumentAny::Equity(equity_aapl);
+        let bar_spec = BarSpecification::new(1, BarAggregation::Second, PriceType::Last);
+        let bar_type = BarType::new(instrument.id(), bar_spec, AggregationSource::Internal);
+        let (_, record) = recording_handler();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut aggregator = TimeBarAggregator::new(
+            bar_type,
+            instrument.price_precision(),
+            instrument.size_precision(),
+            Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+            record,
+            true,  // build_with_no_updates
+            false, // timestamp_on_close
+            BarIntervalType::LeftOpen,
+            None, // time_bars_origin_offset
+            TimeZone::UTC,
+            15,    // bar_build_delay
+            false, // skip_first_non_full_bar
+        );
+
+        aggregator.update(
+            Price::from("100.00"),
+            Quantity::from(1),
+            UnixNanos::from(2_000),
+        );
+        aggregator.update(
+            Price::from("101.00"),
+            Quantity::from(1),
+            UnixNanos::from(1_000),
+        );
+
+        assert_eq!(BarAggregator::updates_applied(&aggregator), 1);
+    }
+
+    #[rstest]
     #[case::self_link(1)]
     #[case::two_levels(2)]
     #[case::three_levels(3)]

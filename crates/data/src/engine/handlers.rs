@@ -49,9 +49,7 @@ impl<T: WarmupData> WarmupBuffer<T> {
     pub(super) fn new() -> Self {
         Self(Rc::new(RefCell::new(Some(WarmupState {
             held: Vec::new(),
-            held_since: None,
             history: AHashMap::new(),
-            history_end: None,
         }))))
     }
 
@@ -62,12 +60,6 @@ impl<T: WarmupData> WarmupBuffer<T> {
             return false;
         };
 
-        let ts_event = item.ts_event();
-        warmup.held_since = Some(
-            warmup
-                .held_since
-                .map_or(ts_event, |since| since.min(ts_event)),
-        );
         warmup.held.push(*item);
         true
     }
@@ -77,33 +69,17 @@ impl<T: WarmupData> WarmupBuffer<T> {
         let mut warmup = self.0.borrow_mut();
         let warmup = warmup.as_mut().expect(WARMING_UP);
         warmup.held.clear();
-        warmup.held_since = None;
     }
 
     /// Records a historical `item` replayed while warming up.
     pub(super) fn record_history(&self, item: &T) {
         let mut warmup = self.0.borrow_mut();
         let warmup = warmup.as_mut().expect(WARMING_UP);
-        let ts_event = item.ts_event();
-        let held_since = warmup.held_since;
-
-        // Live data can repeat the history from the first held `ts_event` on
-        let may_repeat = |ts_event| held_since.is_some_and(|since| since <= ts_event);
-
-        match warmup.history_end {
-            Some(end) if ts_event > end => {
-                if !may_repeat(end) {
-                    warmup.history.remove(&end);
-                }
-                warmup.history_end = Some(ts_event);
-            }
-            Some(_) => {}
-            None => warmup.history_end = Some(ts_event),
-        }
-
-        if warmup.history_end == Some(ts_event) || may_repeat(ts_event) {
-            warmup.history.entry(ts_event).or_default().push(*item);
-        }
+        warmup
+            .history
+            .entry(item.ts_event())
+            .or_default()
+            .push(*item);
     }
 
     /// Ends the warm-up and returns the held data the history did not deliver, in arrival order.
@@ -111,9 +87,7 @@ impl<T: WarmupData> WarmupBuffer<T> {
     /// Drops each held item that is a confirmed copy of a historical item at its `ts_event`,
     /// wherever it arrives, one per historical item.
     pub(super) fn release(&self) -> Vec<T> {
-        let WarmupState {
-            held, mut history, ..
-        } = self.0.borrow_mut().take().expect(WARMING_UP);
+        let WarmupState { held, mut history } = self.0.borrow_mut().take().expect(WARMING_UP);
 
         held.into_iter()
             .filter(|item| {
@@ -133,16 +107,11 @@ impl<T: WarmupData> WarmupBuffer<T> {
     }
 }
 
-/// The live data held during a warm-up, and the historical items it can repeat.
-///
-/// `history` keeps the historical items from the first held `ts_event` on, and those at the last
-/// historical `ts_event`, which a live stream can replay after the history ends.
+/// The live data held during a warm-up, and the historical items it can repeat by `ts_event`.
 #[derive(Debug)]
 struct WarmupState<T> {
     held: Vec<T>,
-    held_since: Option<UnixNanos>,
     history: AHashMap<UnixNanos, Vec<T>>,
-    history_end: Option<UnixNanos>,
 }
 
 /// Data a [`WarmupBuffer`] can match against the history it is replayed with.
@@ -197,9 +166,9 @@ impl WarmupData for Bar {
         self.ts_event
     }
 
-    // A bar type closes one bar at each `ts_event`
+    // A time bar type closes one bar at each `ts_event`, other bar types can close several
     fn is_copy_of(&self, other: &Self) -> bool {
-        self.bar_type == other.bar_type
+        self.bar_type == other.bar_type && self.bar_type.spec().is_time_aggregated()
     }
 
     fn warmup_buffer(warmup: &BarAggregatorWarmup) -> Option<&WarmupBuffer<Self>> {
@@ -399,18 +368,6 @@ mod tests {
 
     use super::*;
 
-    fn quote(bid: &str, ts_event: u64, ts_init: u64) -> QuoteTick {
-        QuoteTick::new(
-            InstrumentId::from("AUD/USD.SIM"),
-            Price::from(bid),
-            Price::from("1.00010"),
-            Quantity::from("1000"),
-            Quantity::from("1000"),
-            UnixNanos::from(ts_event),
-            UnixNanos::from(ts_init),
-        )
-    }
-
     fn trade(trade_id: &str, ts_event: u64, ts_init: u64) -> TradeTick {
         TradeTick::new(
             InstrumentId::from("AUD/USD.SIM"),
@@ -445,16 +402,6 @@ mod tests {
     }
 
     #[rstest]
-    fn test_warmup_release_keeps_held_quote_with_the_fields_of_a_historical_one() {
-        let warmup = WarmupBuffer::new();
-        let held = quote("1.00000", 1_000, 1_500);
-        assert!(warmup.hold(&held));
-        warmup.record_history(&quote("1.00000", 1_000, 1_000));
-
-        assert_eq!(warmup.release(), vec![held]);
-    }
-
-    #[rstest]
     fn test_warmup_release_drops_held_bar_for_a_historical_close() {
         let bar_type = BarType::from("AUD/USD.SIM-1-MINUTE-BID-EXTERNAL");
         let bar = |close: &str, ts_init: u64| {
@@ -485,14 +432,26 @@ mod tests {
     }
 
     #[rstest]
-    fn test_warmup_drops_copy_of_history_end_held_after_it() {
+    fn test_warmup_release_keeps_held_non_time_bar_at_a_historical_close() {
+        let bar = Bar::new(
+            BarType::from("AUD/USD.SIM-100-VOLUME-BID-EXTERNAL"),
+            Price::from("1.00000"),
+            Price::from("1.00010"),
+            Price::from("0.99990"),
+            Price::from("1.00005"),
+            Quantity::from("100"),
+            UnixNanos::from(60_000),
+            UnixNanos::from(60_000),
+        );
         let warmup = WarmupBuffer::new();
-        warmup.record_history(&trade("trade-1", 1_000, 1_000));
-        warmup.record_history(&trade("trade-2", 2_000, 2_000));
-        let newer = trade("trade-3", 3_000, 3_000);
+        let held = Bar {
+            close: Price::from("1.00010"),
+            ts_init: UnixNanos::from(60_500),
+            ..bar
+        };
+        assert!(warmup.hold(&held));
+        warmup.record_history(&bar);
 
-        assert!(warmup.hold(&trade("trade-2", 2_000, 2_500)));
-        assert!(warmup.hold(&newer));
-        assert_eq!(warmup.release(), vec![newer]);
+        assert_eq!(warmup.release(), vec![held]);
     }
 }
