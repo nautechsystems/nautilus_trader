@@ -445,10 +445,15 @@ reconciliation handles the unknown price.
 | Leverage control | -    | ✓      | ✓       | -      | Not applicable for Options.                                 |
 | Margin mode      | -    | ✓      | ✓       | ✓      | `ISOLATED_MARGIN`, `REGULAR_MARGIN`, or `PORTFOLIO_MARGIN`. |
 
-Set `margin_mode` on the execution client config to apply a `BybitMarginMode` to the account when
-the client connects. Startup fails if the request fails, even when the account already uses the
-configured mode. For a venue rejection, the client logs the error code and each reason code and
-message that Bybit returns. Leave `margin_mode` unset to use the account's current mode.
+At startup, the execution client requests any configured `margin_mode`, then reads and logs the
+effective mode from `/v5/account/info`. Leave `margin_mode` unset to keep the account's current mode.
+Startup fails if the switch request fails, even when the account already uses the configured mode.
+It also fails if the client cannot read the mode or the effective mode differs from the configured
+mode. For a rejected switch, the client logs Bybit's error code and any reason codes and messages
+Bybit returns.
+
+In `PORTFOLIO_MARGIN`, the client logs a warning and skips configured `futures_leverages` from the
+Rust execution client config.
 
 #### Portfolio margin account state
 

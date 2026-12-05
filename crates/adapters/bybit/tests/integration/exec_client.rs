@@ -1159,70 +1159,40 @@ async fn test_exec_client_connect_applies_position_mode_for_derivative_symbols()
 }
 
 #[rstest]
+#[case::regular(BybitMarginMode::RegularMargin)]
+#[case::isolated(BybitMarginMode::IsolatedMargin)]
 #[tokio::test]
-async fn test_exec_client_connect_applies_leverage_and_margin_mode() {
-    let _capture = client_logging::capture_logs().await;
+async fn test_exec_client_connect_applies_leverage_and_margin_mode(#[case] mode: BybitMarginMode) {
     let (addr, state) = start_test_server().await.unwrap();
-    let trader_id = TraderId::from("TESTER-001");
-    let account_id = AccountId::from("BYBIT-001");
-    let client_id = *BYBIT_CLIENT_ID;
-
-    let cache = Rc::new(RefCell::new(Cache::default()));
-    add_test_account_to_cache(&cache, account_id);
-
-    let core = ExecutionClientCore::new(
-        trader_id,
-        client_id,
-        *BYBIT_VENUE,
-        OmsType::Netting,
-        account_id,
-        AccountType::Margin,
-        None,
-        cache,
-    );
-
-    let mut leverages = std::collections::HashMap::new();
-    leverages.insert("ETHUSDT-LINEAR".to_string(), 5);
+    let mut account_info = load_test_data("http_get_account_info.json");
+    account_info["result"]["marginMode"] = json!(mode);
+    *state.account_info_response.lock().await = Some((StatusCode::OK, account_info));
 
     let mut config = create_test_exec_config(addr);
-    config.futures_leverages = Some(leverages);
-    config.margin_mode = Some(BybitMarginMode::RegularMargin);
-
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    set_exec_event_sender(tx);
-
-    let mut client = BybitExecutionClient::new(core, config).unwrap();
+    config.futures_leverages = Some([("ETHUSDT-LINEAR".to_owned(), 5)].into());
+    config.margin_mode = Some(mode);
+    let (mut client, _rx, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
 
     client.connect().await.unwrap();
 
-    wait_until_async(
-        || async {
-            !state.set_leverage_requests.lock().await.is_empty()
-                && !state.set_margin_mode_requests.lock().await.is_empty()
-        },
-        Duration::from_secs(10),
-    )
-    .await;
-
-    let leverage_reqs = state.set_leverage_requests.lock().await;
-    assert_eq!(leverage_reqs.len(), 1);
     assert_eq!(
-        leverage_reqs[0].get("symbol").and_then(|v| v.as_str()),
-        Some("ETHUSDT"),
+        *state.account_configuration_requests.lock().await,
+        ["set-margin-mode", "account-info", "set-leverage"],
     );
     assert_eq!(
-        leverage_reqs[0].get("buyLeverage").and_then(|v| v.as_str()),
-        Some("5"),
+        *state.set_leverage_requests.lock().await,
+        [json!({
+            "category": "linear",
+            "symbol": "ETHUSDT",
+            "buyLeverage": "5",
+            "sellLeverage": "5",
+        })],
     );
-    drop(leverage_reqs);
-
-    let margin_reqs = state.set_margin_mode_requests.lock().await;
-    assert_eq!(margin_reqs.len(), 1);
     assert_eq!(
-        margin_reqs[0].get("setMarginMode").and_then(|v| v.as_str()),
-        Some("REGULAR_MARGIN"),
+        *state.set_margin_mode_requests.lock().await,
+        [json!({"setMarginMode": mode})],
     );
-    drop(margin_reqs);
 
     client.disconnect().await.unwrap();
 }
@@ -1233,14 +1203,14 @@ async fn test_exec_client_connect_applies_leverage_and_margin_mode() {
     StatusCode::OK,
     json!({"retCode": 0, "retMsg": "Request accepted", "result": {"reasons": []}}),
     None,
-    Some((log::Level::Info, "Set account margin mode to IsolatedMargin")),
+    Some((log::Level::Info, "Effective Bybit account margin mode: ISOLATED_MARGIN")),
 )]
 #[case::unchanged(
     BybitMarginMode::RegularMargin,
     StatusCode::OK,
     json!({"retCode": 0, "retMsg": "Request accepted", "result": {"reasons": []}}),
     None,
-    Some((log::Level::Info, "Set account margin mode to RegularMargin")),
+    Some((log::Level::Info, "Effective Bybit account margin mode: REGULAR_MARGIN")),
 )]
 #[case::low_equity(
     BybitMarginMode::PortfolioMargin,
@@ -1302,6 +1272,9 @@ async fn test_exec_client_connect_margin_mode_response(
     let _capture = client_logging::capture_logs().await;
     let (addr, state) = start_test_server().await.unwrap();
     *state.set_margin_mode_response.lock().await = Some((status, response));
+    let mut account_info = load_test_data("http_get_account_info.json");
+    account_info["result"]["marginMode"] = json!(mode);
+    *state.account_info_response.lock().await = Some((StatusCode::OK, account_info));
 
     let mut config = create_test_exec_config(addr);
     config.margin_mode = Some(mode);
@@ -1321,10 +1294,21 @@ async fn test_exec_client_connect_margin_mode_response(
         vec![json!({"setMarginMode": mode})],
     );
 
+    let expected_requests: &[_] = if expected_error.is_some() {
+        &["set-margin-mode"]
+    } else {
+        &["set-margin-mode", "account-info"]
+    };
+
+    assert_eq!(
+        state.account_configuration_requests.lock().await.as_slice(),
+        expected_requests,
+    );
+
     let margin_logs: Vec<_> = client_logging::messages()
         .into_iter()
         .filter(|(_, message)| {
-            message.starts_with("Set account margin mode")
+            message.starts_with("Effective Bybit account margin mode")
                 || message.starts_with("Bybit rejected the account margin mode request")
         })
         .collect();
@@ -1341,6 +1325,112 @@ async fn test_exec_client_connect_margin_mode_response(
         assert!(!client.ws_trade.is_active());
         assert_eq!(state.wallet_balance_requests.load(Ordering::Relaxed), 0);
     }
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::account_default(None, &["account-info"])]
+#[case::configured(Some(BybitMarginMode::PortfolioMargin), &["set-margin-mode", "account-info"])]
+#[tokio::test]
+async fn test_exec_client_connect_portfolio_margin_skips_leverage(
+    #[case] margin_mode: Option<BybitMarginMode>,
+    #[case] expected_requests: &[&str],
+) {
+    let _capture = client_logging::capture_logs().await;
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut account_info = load_test_data("http_get_account_info.json");
+    account_info["result"]["marginMode"] = json!("PORTFOLIO_MARGIN");
+    *state.account_info_response.lock().await = Some((StatusCode::OK, account_info));
+
+    let mut config = create_test_exec_config(addr);
+    config.margin_mode = margin_mode;
+    config.futures_leverages = Some([("ETHUSDT-LINEAR".to_owned(), 5)].into());
+    let (mut client, _rx, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+
+    client.connect().await.unwrap();
+
+    assert!(client.is_connected());
+    assert_eq!(
+        state.account_configuration_requests.lock().await.as_slice(),
+        expected_requests,
+    );
+
+    let logs: Vec<_> = client_logging::messages()
+        .into_iter()
+        .filter(|(_, message)| {
+            message.starts_with("Effective Bybit account margin mode")
+                || message.starts_with("Skipping Bybit futures_leverages")
+        })
+        .collect();
+
+    assert_eq!(
+        logs,
+        [
+            (
+                log::Level::Info,
+                "Effective Bybit account margin mode: PORTFOLIO_MARGIN".to_owned()
+            ),
+            (
+                log::Level::Warn,
+                "Skipping Bybit futures_leverages in PORTFOLIO_MARGIN mode".to_owned()
+            ),
+        ],
+    );
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::mismatch(
+    Some(BybitMarginMode::IsolatedMargin),
+    None,
+    &["set-margin-mode", "account-info"],
+    "Bybit account margin mode REGULAR_MARGIN differs from configured mode ISOLATED_MARGIN",
+)]
+#[case::unavailable(
+    None,
+    Some((StatusCode::BAD_GATEWAY, json!({"retCode": 0, "retMsg": "OK", "result": {}}))),
+    &["account-info"],
+    "failed to read Bybit account margin mode",
+)]
+#[tokio::test]
+async fn test_exec_client_connect_margin_mode_readback_failure(
+    #[case] margin_mode: Option<BybitMarginMode>,
+    #[case] account_info_response: Option<(StatusCode, Value)>,
+    #[case] expected_requests: &[&str],
+    #[case] expected_error: &str,
+) {
+    let _capture = client_logging::capture_logs().await;
+    let (addr, state) = start_test_server().await.unwrap();
+    *state.account_info_response.lock().await = account_info_response;
+
+    let mut config = create_test_exec_config(addr);
+    config.max_retries = 0;
+    config.margin_mode = margin_mode;
+    config.futures_leverages = Some([("ETHUSDT-LINEAR".to_owned(), 5)].into());
+    config.position_mode =
+        Some([("ETHUSDT-LINEAR".to_owned(), BybitPositionMode::BothSides)].into());
+    let (mut client, _rx, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+
+    let error = client.connect().await.unwrap_err();
+
+    assert_eq!(error.to_string(), expected_error);
+    assert!(!client.is_connected());
+    assert!(!client.ws_private.is_active());
+    assert!(!client.ws_trade.is_active());
+    assert_eq!(state.wallet_balance_requests.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        state.account_configuration_requests.lock().await.as_slice(),
+        expected_requests,
+    );
+    assert!(
+        client_logging::messages()
+            .iter()
+            .any(|(level, message)| *level == log::Level::Error && message == expected_error),
+    );
 
     client.disconnect().await.unwrap();
 }

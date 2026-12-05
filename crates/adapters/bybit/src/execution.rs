@@ -77,7 +77,7 @@ use crate::{
         consts::BYBIT_VENUE,
         credential::credential_env_vars,
         enums::{
-            BybitAccountType, BybitEnvironment, BybitMarginAction, BybitOrderSide,
+            BybitAccountType, BybitEnvironment, BybitMarginAction, BybitMarginMode, BybitOrderSide,
             BybitOrderSmpType, BybitOrderType, BybitPositionIdx, BybitPositionMode,
             BybitProductType, BybitTpSlMode, resolve_trigger_type,
         },
@@ -852,15 +852,51 @@ impl BybitExecutionClient {
     }
 
     async fn apply_account_configuration(&self) -> anyhow::Result<()> {
-        self.apply_leverages_setting().await;
+        self.apply_margin_mode_setting().await?;
+        let margin_mode = self.read_margin_mode().await?;
+        self.apply_leverages_setting(margin_mode).await;
         self.apply_position_modes_setting().await;
-        self.apply_margin_mode_setting().await
+        Ok(())
     }
 
-    async fn apply_leverages_setting(&self) {
+    async fn read_margin_mode(&self) -> anyhow::Result<BybitMarginMode> {
+        let effective = self
+            .http_client
+            .get_account_info()
+            .await
+            .context("failed to read Bybit account margin mode")
+            .inspect_err(|e| log::error!("{e}"))?
+            .result
+            .margin_mode;
+
+        log::info!("Effective Bybit account margin mode: {effective}");
+
+        if let Some(configured) = self.config.margin_mode
+            && configured != effective
+        {
+            let e = anyhow::anyhow!(
+                "Bybit account margin mode {effective} differs from configured mode {configured}"
+            );
+            log::error!("{e}");
+            return Err(e);
+        }
+
+        Ok(effective)
+    }
+
+    async fn apply_leverages_setting(&self, margin_mode: BybitMarginMode) {
         let Some(leverages) = &self.config.futures_leverages else {
             return;
         };
+
+        if leverages.is_empty() {
+            return;
+        }
+
+        if margin_mode == BybitMarginMode::PortfolioMargin {
+            log::warn!("Skipping Bybit futures_leverages in {margin_mode} mode");
+            return;
+        }
 
         for (symbol_str, leverage) in leverages {
             self.apply_leverage_entry(symbol_str, *leverage).await;
@@ -932,7 +968,6 @@ impl BybitExecutionClient {
                 _ => anyhow::Error::from(e).context("failed to set margin mode"),
             })?;
 
-        log::info!("Set account margin mode to {margin_mode:?}");
         Ok(())
     }
 
