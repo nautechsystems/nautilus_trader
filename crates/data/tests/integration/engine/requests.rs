@@ -3075,13 +3075,22 @@ fn test_request_trades_with_bar_types_param_sets_up_aggregation_through_streamin
     assert_eq!(data_engine.request_pipeline_count(), 0);
 }
 
+const TRADE_HISTORY: &[(u64, u64, &str)] = &[(1_000, 1_000, "trade-1"), (2_000, 2_000, "trade-2")];
+
 #[rstest]
-#[case::live_copy_of_history_end(&[(2_000, 2_500, "trade-2")], &[1_000, 2_000])]
-#[case::live_copy_of_earlier_history(&[(1_000, 2_500, "trade-1")], &[1_000, 2_000])]
-#[case::distinct_trade_at_history_end(&[(2_000, 2_500, "trade-3")], &[1_000, 2_000, 2_500])]
-#[case::late_print_before_history_end(&[(1_500, 2_500, "trade-0")], &[1_000, 2_000, 2_500])]
-#[case::trade_after_history_end(&[(3_000, 3_000, "trade-3")], &[1_000, 2_000, 3_000])]
-fn test_update_subscriptions_request_aggregator_skips_live_data_the_history_delivered(
+#[case::live_copy_of_history_end(TRADE_HISTORY, &[(2_000, 2_500, "trade-2")], &[1_000, 2_000])]
+#[case::live_copy_of_earlier_history(TRADE_HISTORY, &[(1_000, 2_500, "trade-1")], &[1_000, 2_000])]
+#[case::distinct_trade_at_history_end(TRADE_HISTORY, &[(2_000, 2_500, "trade-3")], &[1_000, 2_000, 2_500])]
+#[case::late_print_before_history_end(TRADE_HISTORY, &[(1_500, 2_500, "trade-0")], &[1_000, 2_000, 2_500])]
+#[case::trade_after_history_end(TRADE_HISTORY, &[(3_000, 3_000, "trade-3")], &[1_000, 2_000, 3_000])]
+// The aggregator skips the history's trade-2 as stale, so its live copy is the one counted
+#[case::live_copy_of_stale_history(
+    &[(1_000, 1_000, "trade-1"), (3_000, 3_000, "trade-3"), (2_000, 2_000, "trade-2")],
+    &[(2_000, 3_500, "trade-2")],
+    &[1_000, 3_000, 3_500],
+)]
+fn test_update_subscriptions_request_aggregator_skips_live_copies_of_counted_history(
+    #[case] history: &[(u64, u64, &str)],
     #[case] live: &[(u64, u64, &str)],
     #[case] expected_bar_times: &[u64],
     audusd_sim: CurrencyPair,
@@ -3159,10 +3168,10 @@ fn test_update_subscriptions_request_aggregator_skips_live_data_the_history_deli
         request_id,
         client_id,
         instrument_id,
-        vec![
-            make_trade(1_000, 1_000, "trade-1"),
-            make_trade(2_000, 2_000, "trade-2"),
-        ],
+        history
+            .iter()
+            .map(|(ts_event, ts_init, trade_id)| make_trade(*ts_event, *ts_init, trade_id))
+            .collect::<Vec<_>>(),
         None,
         None,
         UnixNanos::from(10_000),
@@ -3178,104 +3187,6 @@ fn test_update_subscriptions_request_aggregator_skips_live_data_the_history_deli
         .collect();
     bar_times.reverse();
     assert_eq!(bar_times, expected_bar_times);
-}
-
-#[rstest]
-fn test_update_subscriptions_request_aggregator_counts_live_copy_of_stale_history_trade(
-    audusd_sim: CurrencyPair,
-    stub_msgbus: Rc<RefCell<MessageBus>>,
-    client_id: ClientId,
-    venue: Venue,
-) {
-    let _ = stub_msgbus;
-    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
-    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
-    let instrument_id = audusd_sim.id;
-    cache
-        .borrow_mut()
-        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
-        .unwrap();
-    let mut data_engine = DataEngine::new(clock, Rc::clone(&cache), None);
-    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
-    register_mock_client(
-        Rc::new(RefCell::new(VirtualClock::new())),
-        Rc::clone(&cache),
-        client_id,
-        venue,
-        None,
-        &recorder,
-        &mut data_engine,
-    );
-
-    let bar_type = BarType::from(format!("{instrument_id}-1-TICK-LAST-INTERNAL").as_str());
-    let request_id = UUID4::new();
-    let params: Params = serde_json::from_value(json!({
-        "bar_types": [bar_type.to_string()],
-        "update_subscriptions": true,
-    }))
-    .unwrap();
-    data_engine.execute(DataCommand::Request(RequestCommand::Trades(
-        RequestTrades::new(
-            instrument_id,
-            None,
-            None,
-            None,
-            Some(client_id),
-            request_id,
-            UnixNanos::default(),
-            Some(params.clone()),
-        ),
-    )));
-    data_engine.execute(DataCommand::Subscribe(SubscribeCommand::Bars(
-        SubscribeBars::new(
-            bar_type,
-            Some(client_id),
-            Some(venue),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-        ),
-    )));
-
-    let make_trade = |ts_event: u64, ts_init: u64, trade_id: &str| {
-        TradeTick::new(
-            instrument_id,
-            Price::from("0.65000"),
-            Quantity::from("1000"),
-            AggressorSide::Buy,
-            TradeId::new(trade_id),
-            UnixNanos::from(ts_event),
-            UnixNanos::from(ts_init),
-        )
-    };
-
-    // The aggregator skips the history's trade-2 as stale, so its live copy is the one counted
-    data_engine.process_data(Data::Trade(make_trade(2_000, 3_500, "trade-2")));
-    data_engine.response(DataResponse::Trades(TradesResponse::new(
-        request_id,
-        client_id,
-        instrument_id,
-        vec![
-            make_trade(1_000, 1_000, "trade-1"),
-            make_trade(3_000, 3_000, "trade-3"),
-            make_trade(2_000, 2_000, "trade-2"),
-        ],
-        None,
-        None,
-        UnixNanos::from(10_000),
-        Some(params),
-    )));
-
-    let mut bar_times: Vec<u64> = cache
-        .borrow()
-        .bars(&bar_type)
-        .unwrap_or_default()
-        .iter()
-        .map(|bar| bar.ts_event.as_u64())
-        .collect();
-    bar_times.reverse();
-    assert_eq!(bar_times, [1_000, 3_000, 3_500]);
 }
 
 #[rstest]
@@ -3598,13 +3509,20 @@ fn test_update_subscriptions_request_quote_aggregator_replays_held_quotes(
     assert_eq!(bar_times, [1_000, 2_000, 2_500, 3_000]);
 }
 
+const MINUTE: u64 = 60_000_000_000;
+
 #[rstest]
-fn test_update_subscriptions_request_composite_skips_live_copy_of_history_bar(
+// A live copy of the history's last source bar, then a new one
+#[case::live_copy_of_history_end(&[1, 2, 3, 4], &[(4, 4 * MINUTE + 1), (5, 5 * MINUTE)], &[2 * MINUTE, 4 * MINUTE])]
+// The composite skips the history's minute-3 bar as stale, so its live copy is the one counted
+#[case::live_copy_of_stale_history(&[1, 2, 4, 3], &[(3, 4 * MINUTE + 1)], &[2 * MINUTE, 4 * MINUTE + 1])]
+fn test_update_subscriptions_request_composite_skips_live_copies_of_counted_history(
+    #[case] history_minutes: &[u64],
+    #[case] live: &[(u64, u64)],
+    #[case] expected_bar_times: &[u64],
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
 ) {
-    const MINUTE: u64 = 60_000_000_000;
-
     let _ = stub_msgbus;
     let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
     let cache = Rc::new(RefCell::new(Cache::default()));
@@ -3672,16 +3590,16 @@ fn test_update_subscriptions_request_composite_skips_live_copy_of_history_bar(
         )
     };
 
-    // A live copy of the history's last source bar, then a new one, arrive while the request is
-    // pending.
-    data_engine.process_data(Data::Bar(source_bar(4, 4 * MINUTE + 1)));
-    data_engine.process_data(Data::Bar(source_bar(5, 5 * MINUTE)));
+    for (minute, ts_init) in live {
+        data_engine.process_data(Data::Bar(source_bar(*minute, *ts_init)));
+    }
     data_engine.response(DataResponse::Bars(BarsResponse::new(
         request_id,
         client_id,
         source_type,
-        (1..=4)
-            .map(|minute| source_bar(minute, minute * MINUTE))
+        history_minutes
+            .iter()
+            .map(|minute| source_bar(*minute, minute * MINUTE))
             .collect::<Vec<_>>(),
         None,
         None,
@@ -3697,106 +3615,5 @@ fn test_update_subscriptions_request_composite_skips_live_copy_of_history_bar(
         .map(|bar| bar.ts_event.as_u64())
         .collect();
     bar_times.reverse();
-    assert_eq!(bar_times, [2 * MINUTE, 4 * MINUTE]);
-}
-
-#[rstest]
-fn test_update_subscriptions_request_composite_counts_live_copy_of_stale_history_bar(
-    stub_msgbus: Rc<RefCell<MessageBus>>,
-    client_id: ClientId,
-) {
-    const MINUTE: u64 = 60_000_000_000;
-
-    let _ = stub_msgbus;
-    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
-    let cache = Rc::new(RefCell::new(Cache::default()));
-    let instrument = equity_aapl();
-    let venue = instrument.id().venue;
-    cache
-        .borrow_mut()
-        .add_instrument(InstrumentAny::Equity(instrument))
-        .unwrap();
-    let mut data_engine = DataEngine::new(clock, Rc::clone(&cache), None);
-    let recorder = Rc::new(RefCell::new(Vec::new()));
-    register_mock_client(
-        Rc::new(RefCell::new(VirtualClock::new())),
-        Rc::clone(&cache),
-        client_id,
-        venue,
-        None,
-        &recorder,
-        &mut data_engine,
-    );
-
-    // Two source bars make one composite bar
-    let source_type = BarType::from("AAPL.XNAS-1-MINUTE-LAST-EXTERNAL");
-    let composite = BarType::from("AAPL.XNAS-2-TICK-LAST-INTERNAL@1-MINUTE-EXTERNAL");
-    let request_id = UUID4::new();
-    let params: Params = serde_json::from_value(json!({
-        "bar_types": [composite.to_string()],
-        "update_subscriptions": true,
-    }))
-    .unwrap();
-    data_engine
-        .execute_request(RequestCommand::Bars(RequestBars::new(
-            source_type,
-            None,
-            None,
-            None,
-            Some(client_id),
-            request_id,
-            UnixNanos::default(),
-            Some(params.clone()),
-        )))
-        .unwrap();
-    data_engine
-        .execute_subscribe(SubscribeCommand::Bars(SubscribeBars::new(
-            composite,
-            Some(client_id),
-            Some(venue),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-        )))
-        .unwrap();
-
-    let source_bar = |minute: u64, ts_init: u64| {
-        Bar::new(
-            source_type,
-            Price::from("100.00"),
-            Price::from("101.00"),
-            Price::from("99.00"),
-            Price::from("100.50"),
-            Quantity::from("10"),
-            UnixNanos::from(minute * MINUTE),
-            UnixNanos::from(ts_init),
-        )
-    };
-
-    // The composite skips the history's minute-3 bar as stale, so its live copy is the one counted
-    data_engine.process_data(Data::Bar(source_bar(3, 4 * MINUTE + 1)));
-    data_engine.response(DataResponse::Bars(BarsResponse::new(
-        request_id,
-        client_id,
-        source_type,
-        [1, 2, 4, 3]
-            .into_iter()
-            .map(|minute| source_bar(minute, minute * MINUTE))
-            .collect::<Vec<_>>(),
-        None,
-        None,
-        UnixNanos::from(10 * MINUTE),
-        Some(params),
-    )));
-
-    let mut bar_times: Vec<u64> = cache
-        .borrow()
-        .bars(&composite.standard())
-        .unwrap_or_default()
-        .iter()
-        .map(|bar| bar.ts_event.as_u64())
-        .collect();
-    bar_times.reverse();
-    assert_eq!(bar_times, [2 * MINUTE, 4 * MINUTE + 1]);
+    assert_eq!(bar_times, expected_bar_times);
 }
