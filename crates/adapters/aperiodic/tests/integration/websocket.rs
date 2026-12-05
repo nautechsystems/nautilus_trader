@@ -1761,10 +1761,6 @@ async fn test_disconnect_drains_pending_handshake_before_restart() {
 
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
 #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
-#[expect(
-    clippy::result_large_err,
-    reason = "the handshake callback uses the transport error response"
-)]
 async fn test_rejected_handshake_can_be_drained_and_restarted() {
     let (listener, addr) = listener().await;
     let (mut client, mut events) = client(addr);
@@ -2051,10 +2047,6 @@ async fn accept(listener: &TcpListener) -> Socket {
     upgrade(peer).await
 }
 
-#[expect(
-    clippy::result_large_err,
-    reason = "the handshake callback uses the transport error response"
-)]
 async fn upgrade(peer: TcpStream) -> Socket {
     bounded(accept_hdr_async(peer, |req: &Request, reply: Response| {
         assert_eq!(req.uri().path_and_query().unwrap().as_str(), "/v1/stream");

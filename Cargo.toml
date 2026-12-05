@@ -143,7 +143,7 @@ aws-lc-rs = { version = "1.19.0", default-features = false, features = [
   "non-fips", # FIPS 140-3 mode blocked: aws-lc-fips-sys requires Go toolchain
 ] }
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
-blake3 = { version = "1.8.8", default-features = false, features = ["std"] }
+blake3 = { version = "1.8.9", default-features = false, features = ["std"] }
 # Pinned: 3.10.1 pulls prettyplease 0.3 while prost-build still requires 0.2.
 bon = "=3.9.3"
 bytes = { version = "1.12.2", features = ["serde"] }
@@ -172,7 +172,7 @@ futures-util = { version = "0.3.34", default-features = false, features = [
   "sink",
 ] }
 h2 = "0.4.21"
-http = "1.5.0"
+http = "1.6.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.0", default-features = false, features = [
@@ -292,7 +292,7 @@ sqlx = { version = "0.9.0", default-features = false, features = [
 ] }
 strum = { version = "0.28.0", features = ["derive"] }
 syn = { version = "3.0.10", features = ["full"] }
-sysinfo = { version = "0.40.4", default-features = false, features = [
+sysinfo = { version = "0.40.5", default-features = false, features = [
   "system",
 ] }
 tabled = { version = "0.22.0", default-features = false, features = ["std"] }
@@ -337,8 +337,8 @@ zeroize = { version = "1.9.2", features = ["alloc", "zeroize_derive"] }
 # -----------------------------------------------------------------------------
 # Adapter dependencies
 # -----------------------------------------------------------------------------
-alloy = { version = "2.6.1", default-features = false }
-bollard = { version = "0.21.1", default-features = false, features = [
+alloy = { version = "2.7.0", default-features = false }
+bollard = { version = "0.22.0", default-features = false, features = [
   "http",
   "pipe",
 ] }
@@ -385,7 +385,7 @@ rcgen = { version = "0.14.10", default-features = false, features = [
   "crypto",
   "pem",
 ] }
-rstest = { version = "0.29.0", default-features = false }
+rstest = { version = "0.29.1", default-features = false }
 tempfile = "3.27.0"
 turmoil = "0.7.2"
 

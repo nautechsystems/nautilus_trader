@@ -14,10 +14,16 @@
 # -------------------------------------------------------------------------------------------------
 """Normalize GFM table column widths and delimiter padding in Markdown files."""
 
+from __future__ import annotations
+
 import re
 import sys
-from collections.abc import Iterator
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 __all__: tuple[str, ...] = ()

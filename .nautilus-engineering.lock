@@ -1,6 +1,6 @@
 version = 1
 repository = "https://github.com/nautechsystems/nautilus_engineering"
-revision = "cfa72246caf3e76f1877ee8551493831e0ef1ff3"
+revision = "30ebab9baa63e0d6e084995d93da530ba66b45bd"
 manifest_sha256 = "8689b59a2c9458bdf1a6141a7d95d30934fbd5892c78d6430c055f464b62e471"
 marker_file = ".nautilus-engineering.syncing"
 profiles = ["sync"]
@@ -14,7 +14,7 @@ executable = false
 [[file]]
 artifact = "pre-commit-shell"
 path = ".nautilus-engineering/pre-commit/shell.yaml"
-sha256 = "e7bc92530160b85a1774328d443ef46c5f706cf1cf2fedb0a75e89588c35453d"
+sha256 = "93af527cd0a362d4edb9d6a44186fbefc70d16af931aa66e0120d1f73bc42fe8"
 executable = false
 
 [[file]]
@@ -44,7 +44,7 @@ executable = false
 [[file]]
 artifact = "shared-tool-catalog"
 path = ".nautilus-engineering/tools.toml"
-sha256 = "3149d028eab2b8f32e74256ccb706b3bb6516c4c9e273b8c05aa4179a79245ea"
+sha256 = "af5879ffc13630d779736d6f5358429371c0333f1fdb5e911be79fde0c6ee554"
 executable = false
 
 [[file]]
@@ -86,7 +86,7 @@ executable = true
 [[file]]
 artifact = "markdown-table-check"
 path = "scripts/check-markdown-tables.py"
-sha256 = "fb7b983c71991c52526756710aa5c90682addd1d7e01749407863f3e7c77953d"
+sha256 = "84fc80368a4df438abeeef37f1e14fdbbea83ba90f71b08b56a2a55966e6648c"
 executable = false
 
 [[file]]
@@ -110,7 +110,7 @@ executable = true
 [[file]]
 artifact = "github-action-pin-check"
 path = "scripts/ci/check-github-action-shas.sh"
-sha256 = "1bb731e945822869fcb3d9a835e56e067cf6f5a241ebfe3d7cd262d59367e676"
+sha256 = "34174316a4f8243fc522a47ac5c11f3b8ed0db8733e65c028afa9816bdf86c3b"
 executable = true
 
 [[file]]

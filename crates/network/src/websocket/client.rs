@@ -967,7 +967,7 @@ fn tungstenite_request(
     let mut request = url.into_client_request().map_err(TransportError::from)?;
 
     for (key, value) in headers {
-        let value = HeaderValue::from_str(&value)
+        let value = HeaderValue::from_bytes(value.as_bytes())
             .map_err(|e| TransportError::Handshake(format!("invalid header value: {e}")))?;
         let name: HeaderName = key
             .parse()
@@ -2530,7 +2530,7 @@ impl ReconnectHeaders {
             ))
         })?;
 
-        HeaderValue::from_str(value).map_err(|e| {
+        HeaderValue::from_bytes(value.as_bytes()).map_err(|e| {
             TransportError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("Invalid WebSocket reconnect header value: {e}"),
@@ -5421,9 +5421,28 @@ mod tests {
         assert_eq!(headers.snapshot(), initial);
     }
 
+    #[rstest]
+    #[case::tungstenite_ascii(TransportBackend::Tungstenite, "Bearer initial", "Bearer refreshed")]
+    #[case::tungstenite_utf8(
+        TransportBackend::Tungstenite,
+        "Bearer initial-\u{e9}",
+        "Bearer refreshed-\u{a3}"
+    )]
+    #[cfg_attr(
+        feature = "transport-sockudo",
+        case::sockudo_utf8(
+            TransportBackend::Sockudo,
+            "Bearer initial-\u{e9}",
+            "Bearer refreshed-\u{a3}"
+        )
+    )]
     #[tokio::test]
     #[allow(clippy::result_large_err)]
-    async fn test_reconnect_uses_updated_headers_without_interrupting_active_connection() {
+    async fn test_reconnect_uses_updated_headers_without_interrupting_active_connection(
+        #[case] backend: TransportBackend,
+        #[case] initial_header: &str,
+        #[case] refreshed_header: &str,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (header_tx, mut header_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -5440,7 +5459,7 @@ mod tests {
                             .headers()
                             .get_all("authorization")
                             .iter()
-                            .map(|value| value.to_str().unwrap().to_string())
+                            .map(|value| std::str::from_utf8(value.as_bytes()).unwrap().to_string())
                             .collect::<Vec<_>>();
                         header_tx.send(values).unwrap();
                         Ok(response)
@@ -5462,7 +5481,7 @@ mod tests {
 
         let config = WebSocketConfig {
             url: format!("ws://127.0.0.1:{port}"),
-            headers: vec![("Authorization".into(), "Bearer initial".into())],
+            headers: vec![("Authorization".into(), initial_header.into())],
             heartbeat_interval_secs: None,
             heartbeat_payload: None,
             connect_timeout_ms: Some(1_000),
@@ -5474,7 +5493,7 @@ mod tests {
             heartbeat_timeout_secs: None,
             idle_timeout_ms: None,
             writer_capacity: None,
-            backend: TransportBackend::Tungstenite,
+            backend,
             proxy_url: None,
             max_message_size_bytes: None,
             max_frame_size_bytes: None,
@@ -5490,11 +5509,11 @@ mod tests {
         let initial = header_rx.recv().await.unwrap();
         let reconnect_headers = client.reconnect_headers();
         reconnect_headers
-            .update("authorization", "Bearer refreshed")
+            .update("authorization", refreshed_header)
             .unwrap();
 
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(initial, vec!["Bearer initial"]);
+        assert_eq!(initial, vec![initial_header]);
         assert!(client.is_active());
         assert!(header_rx.try_recv().is_err());
         assert!(!format!("{reconnect_headers:?}").contains("refreshed"));
@@ -5505,7 +5524,7 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        assert_eq!(refreshed, vec!["Bearer refreshed"]);
+        assert_eq!(refreshed, vec![refreshed_header]);
 
         client.disconnect().await;
         server_task.abort();

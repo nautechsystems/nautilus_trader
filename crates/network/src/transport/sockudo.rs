@@ -218,7 +218,7 @@ fn validate_extra_header(name: &str, value: &str) -> Result<(), SockudoError> {
         ));
     }
 
-    http::HeaderValue::from_str(value)
+    http::HeaderValue::from_bytes(value.as_bytes())
         .map_err(|_| SockudoError::InvalidHttp("invalid header value"))?;
     Ok(())
 }

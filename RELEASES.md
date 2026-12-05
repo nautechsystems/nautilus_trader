@@ -82,13 +82,24 @@ Released on TBD (UTC).
 - Improved Derive market orders to price from the cached quote without a REST request
 - Improved Derive single-instrument ticker requests to use `public/get_ticker`
 - Upgraded Rust (MSRV) to 1.100.1
+- Upgraded `cargo-binstall` tool to v1.29.0
 - Upgraded `cargo-deny` tool to v0.22.2
-- Upgraded `prek` tool to v0.5.12
+- Upgraded `prek` tool to v0.6.0
+- Upgraded `uv` tool and pre-commit hook to v0.13.10
+- Upgraded `shfmt` pre-commit hook to v3.15.0
+- Upgraded `typos` pre-commit hook to v1.53.0
 - Upgraded `zizmor` pre-commit hook to v1.33.1
 - Upgraded `ahash` crate to v0.8.15
-- Upgraded `blake3` crate to v1.8.8
+- Upgraded `alloy` crate to v2.7.0
+- Upgraded `blake3` crate to v1.8.9
+- Upgraded `bollard` crate to v0.22.0
+- Upgraded `http` crate to v1.6.0
+- Upgraded `rstest` crate to v0.29.1
+- Upgraded `sysinfo` crate to v0.40.5
 - Upgraded `toml` crate to v1.2.3
-- Upgraded `ty` package (dev) to v0.0.108
+- Upgraded `plotly` package to v7.2.0
+- Upgraded `polars` package (dev) to v2.2.0
+- Upgraded `ty` package (dev) to v0.0.112
 
 ### Documentation Updates
 

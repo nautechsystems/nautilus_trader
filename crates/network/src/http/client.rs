@@ -222,7 +222,7 @@ impl HttpClient {
             let header_name = HeaderName::from_str(&key)
                 .map_err(|e| HttpClientError::Error(format!("Invalid header name '{key}': {e}")))?;
 
-            let mut header_value = HeaderValue::from_str(&value).map_err(|e| {
+            let mut header_value = HeaderValue::from_bytes(value.as_bytes()).map_err(|e| {
                 HttpClientError::Error(format!("Invalid header value for '{key}': {e}"))
             })?;
 
@@ -748,7 +748,7 @@ impl InnerHttpClient {
             for (key, value) in headers {
                 let key = HeaderName::from_bytes(key.as_bytes())
                     .map_err(|e| HttpClientError::from(format!("Invalid header name: {e}")))?;
-                let value = HeaderValue::from_str(&value)
+                let value = HeaderValue::from_bytes(value.as_bytes())
                     .map_err(|e| HttpClientError::from(format!("Invalid header value: {e}")))?;
 
                 if header_map.insert(key.clone(), value).is_some() {
@@ -1317,8 +1317,10 @@ mod tests {
     async fn capture_request(request: Request) -> impl IntoResponse {
         let (parts, body) = request.into_parts();
         let body = to_bytes(body, usize::MAX).await.unwrap();
-        let default_header = parts.headers.get("x-default").unwrap().to_str().unwrap();
-        let request_header = parts.headers.get("x-request").unwrap().to_str().unwrap();
+        let default_header =
+            std::str::from_utf8(parts.headers.get("x-default").unwrap().as_bytes()).unwrap();
+        let request_header =
+            std::str::from_utf8(parts.headers.get("x-request").unwrap().as_bytes()).unwrap();
         let query = parts.uri.query().unwrap_or_default();
         let body = String::from_utf8(body.to_vec()).unwrap();
         let capture = format!(
@@ -1498,13 +1500,17 @@ mod tests {
     }
 
     #[rstest]
+    #[case::ascii("default-a", "request-b")]
+    #[case::utf8("default-\u{e9}", "request-\u{a3}")]
     #[tokio::test]
     async fn test_request_preserves_wire_semantics_and_extracts_response_headers(
+        #[case] default_header: &str,
+        #[case] request_header: &str,
         #[values(false, true)] redact_url: bool,
     ) {
         let addr = start_test_server().await.unwrap();
         let mut default_headers = HashMap::new();
-        default_headers.insert("x-default".to_string(), "default-a".to_string());
+        default_headers.insert("x-default".to_string(), default_header.to_string());
         let client = HttpClient::builder()
             .redact_url(redact_url)
             .headers(default_headers)
@@ -1517,7 +1523,7 @@ mod tests {
             vec!["A B".to_string(), "C/D".to_string()],
         );
         let mut request_headers = HashMap::new();
-        request_headers.insert("x-request".to_string(), "request-b".to_string());
+        request_headers.insert("x-request".to_string(), request_header.to_string());
 
         let response = client
             .request(
@@ -1539,7 +1545,10 @@ mod tests {
         );
         assert_eq!(
             response.body.as_ref(),
-            b"PUT\n/capture\nexisting=seed&tag=A+B&tag=C%2FD\ndefault-a\nrequest-b\npayload-c"
+            format!(
+                "PUT\n/capture\nexisting=seed&tag=A+B&tag=C%2FD\n{default_header}\n{request_header}\npayload-c"
+            )
+            .as_bytes()
         );
     }
 

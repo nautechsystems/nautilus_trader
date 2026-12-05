@@ -250,7 +250,7 @@ for branch in develop master; do
   printf '%s\n' '# Signing change' > "$signing_repo/scripts/ci/sign-pypi-attestations.bash"
   commit_changes "$signing_repo" "Change release signing"
   CI_RELEASE_REPAIR_TREE=$(git -C "$signing_repo" rev-parse 'HEAD^{tree}') \
-  REF_NAME=$branch run_plan "$signing_repo" push "" "$signing_base"
+    REF_NAME=$branch run_plan "$signing_repo" push "" "$signing_base"
   expect_status 0
   expect_plan $'run_tests=true\nrun_rust_tests=false\ngithub_changed=false'
   expect_text "$RUN_STDOUT" "Python-only changes: skipping Rust tests"

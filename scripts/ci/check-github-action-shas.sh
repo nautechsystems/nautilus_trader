@@ -90,7 +90,7 @@ grep -h '^[[:space:]]*-*[[:space:]]*uses:[[:space:]]*' "$@" |
   sed -e 's/^[[:space:]]*-\{0,1\}[[:space:]]*uses:[[:space:]]*//' |
   sort -u > "$USES_LINES"
 pipeline_status=("${PIPESTATUS[@]}")
-if ((pipeline_status[0] > 1 || pipeline_status[1] > 1 || \
+if ((pipeline_status[0] > 1 || pipeline_status[1] > 1 ||
   pipeline_status[2] != 0 || pipeline_status[3] != 0)); then
   echo "Could not collect GitHub Action references" >&2
   exit 2

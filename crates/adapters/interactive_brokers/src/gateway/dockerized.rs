@@ -202,8 +202,16 @@ impl DockerizedIBGateway {
             .or_else(|| std::env::var("TWS_PASSWORD").ok().map(SecretString::from))
             .ok_or_else(|| anyhow::anyhow!("password not set nor available in env TWS_PASSWORD"))?;
 
-        // Connect to Docker
-        let docker = Docker::connect_with_local_defaults().context(
+        // The gateway publishes ports on localhost, independently of the active Docker context
+        #[cfg(unix)]
+        let docker = match std::env::var("DOCKER_HOST") {
+            Ok(host) if host.starts_with("unix://") => Docker::connect_with_host(&host),
+            _ => Docker::connect_with_socket_defaults(),
+        };
+
+        #[cfg(windows)]
+        let docker = Docker::connect_with_context("default");
+        let docker = docker.context(
             "Failed to connect to the local Docker daemon. Ensure Docker is running and the local Docker socket is available",
         )?;
 
