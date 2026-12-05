@@ -26,10 +26,8 @@ The Rust crate also exposes `CoinApiHttpClient` and `CoinApiWebSocketClient` for
 - [Python examples](https://github.com/nautechsystems/nautilus_trader/tree/develop/examples/live/coinapi/)
 - [Rust examples](https://github.com/nautechsystems/nautilus_trader/tree/develop/crates/adapters/coinapi/examples/)
 
-The live examples load Coinbase BTC/USD, stream quotes, trades, and one-minute bars, and request recent
-bars. They use a 10-credit REST budget and a price precision override of 3. Edit the instrument and
-subscription settings for your feed, and update the precision override when changing instruments.
-Historical data can lag the live feed, so a request for recent bars may return no records.
+The live examples stream Coinbase BTC/USD quotes, trades, and one-minute bars, and request historical
+bars. Set the instrument, subscriptions, REST credit budget, and price precision for your feed.
 
 ## CoinAPI documentation
 
@@ -82,8 +80,8 @@ missing keys and keys containing characters outside visible ASCII. REST requests
 authenticate with `X-CoinAPI-Key`. `hello` frames carry no credential. Credentials remain redacted in logs and
 errors. Importing the Python package neither reads credentials nor connects.
 
-Production uses encrypted REST and WebSocket endpoints. Sandbox access is not verified. Use a production
-Market Data API key. No execution account configuration is required.
+Use a production Market Data API key with the encrypted REST and WebSocket endpoints below. No execution
+account configuration is required.
 
 | Interface    | Production endpoint               | Role                        |
 | ------------ | --------------------------------- | --------------------------- |
@@ -372,16 +370,20 @@ applies it when it builds the instrument, so the definition, streams, and histor
 use it. An override for an instrument outside the selections, or above the maximum Nautilus
 precision, fails at construction. Size precision has no override.
 
+For Coinbase BTC/USD one-second OHLCV, a price such as `50425.525` requires three decimal places.
+If CoinAPI reports a `0.01` price resolution, the client uses precision 2 and drops bars with
+such prices. Use an override of 3 to preserve all three decimal places.
+
 ```python
 data_config = CoinApiDataClientConfig(
     instruments=[
         CoinApiInstrumentSelection(
             "COINBASE",
-            [InstrumentId.from_str("LTC-USD.COINBASE")],
-            filter_symbol_id="COINBASE_SPOT_LTC_USD",
+            [InstrumentId.from_str("BTC-USD.COINBASE")],
+            filter_symbol_id="COINBASE_SPOT_BTC_USD",
         ),
     ],
-    price_precisions={InstrumentId.from_str("LTC-USD.COINBASE"): 3},
+    price_precisions={InstrumentId.from_str("BTC-USD.COINBASE"): 3},
 )
 ```
 
@@ -391,8 +393,7 @@ In Rust, pass the same map to `CoinApiDataClientConfig::builder().price_precisio
 
 :::warning
 CoinAPI OHLCV prices can carry more decimal places than instrument metadata allows, even when
-trade prices fit. For example, a BTC/USD OHLCV price of `84761.955` does not fit a `0.01` resolution.
-Set a suitable `price_precisions` override to avoid missing bars.
+trade prices fit. Set a suitable `price_precisions` override to avoid missing bars.
 
 Historical OHLCV volumes can also contain small numeric tails, such as `1.2582318399999999` for `1.25823184`.
 The client accepts them within the [bounded tolerance](#precision). Larger mismatches still drop the bar.
@@ -410,25 +411,12 @@ work and drop the connection without waiting.
 ### Account limits
 
 REST usage is subject to concurrency limits and data credits. WebSocket usage is metered by data transfer.
-Check your account's entitlements, connection allowance, and
-[current pricing](https://www.coinapi.io/products/market-data-api/pricing?ref=nautilus) before choosing feeds.
-A plan's transfer allowance does not guarantee access to every channel or source.
+Check your account's feed entitlements and connection allowance. CoinAPI publishes plan allowances and
+overages on its [pricing page](https://www.coinapi.io/products/market-data-api/pricing?ref=nautilus).
 
-The pricing page lists these daily allowances as of October 2026. Check the linked page for changes
-and overage charges.
-
-| Plan          | REST credits | Tier 1 transfer | Tier 2 transfer |
-| ------------- | ------------ | --------------- | --------------- |
-| Pay As You Go | Metered      | Metered         | Metered         |
-| Startup       | 1,000        | 32 GiB          | Metered         |
-| Streamer      | 10,000       | 128 GiB         | 1 GiB           |
-| Pro           | 100,000      | 512 GiB         | 64 GiB          |
-| Enterprise    | Custom       | Custom          | Custom          |
-
-CoinAPI classifies trades, quotes, and L2 books as Tier 1, and OHLCV as Tier 2. See the
-[usage FAQ](https://www.coinapi.io/products/market-data-api/faq?ref=nautilus). Its
-[L3 pricing guide](https://www.coinapi.io/blog/tier-1-vs-tier-2-market-data-level-3-order-book?ref=nautilus)
-classifies continuous L3 streams as Tier 2. Confirm billing and access for your chosen feeds.
+CoinAPI bills trades, quotes, and L2 books as Tier 1. OHLCV and continuous L3 streams use Tier 2.
+See the [usage FAQ](https://www.coinapi.io/products/market-data-api/faq?ref=nautilus) and
+[L3 pricing guide](https://www.coinapi.io/blog/tier-1-vs-tier-2-market-data-level-3-order-book?ref=nautilus).
 
 Each client uses one WebSocket connection. Other nodes or clients using the same account can occupy
 its available connection slots and cause HTTP 429 responses. Reduce concurrent connections to fit
@@ -459,12 +447,8 @@ See the [API limits reference](https://www.coinapi.io/products/market-data-api/d
 ### REST request pacing
 
 Set a positive `min_request_interval_ms` to space REST attempts across endpoints, retries, and
-history pages on one client. Pacing is off by default. With a 10-request-per-minute organization
-limit, `7_000` ms allows at most nine starts per rolling minute per client. Divide that limit among
-clients and jobs.
-
-The Rust and Python live testers use this interval and cap each historical request at 60 records
-from the last hour. Adjust the pacing to fit the quota shared by your clients and jobs.
+history pages on one client. Pacing is off by default. An interval of `7_000` ms allows at most nine
+starts per rolling minute per client. Set the interval for the quota shared by your clients and jobs.
 
 The client backs off on HTTP 429 and fails promptly on HTTP 403. For HTTP 429, 500, 502, 503, or 504,
 `Retry-After` in seconds or HTTP-date format starts a REST cooldown if the deadline fits the local
@@ -528,10 +512,9 @@ Pagination avoids duplicate records at page boundaries by rereading a trailing t
 when a full page needs continuation. Paging fails if records at one timestamp fill a whole page,
 preventing cursor advancement, or if a page is not in ascending order.
 
-CoinAPI documents ascending results but does not specify the ordering clock or stable ordering within
-timestamp ties. Pagination assumes inclusive restarts by exchange time for quotes and trades and by
-period start for OHLCV. Observed responses match this assumption, but CoinAPI does not guarantee it
-for every symbol or window.
+CoinAPI documents ascending results and leaves the ordering clock, start-time inclusivity, and tie
+ordering unspecified. Pagination assumes inclusive restarts by exchange time for quotes and trades
+and by period start for OHLCV.
 
 #### Records outside the window
 
@@ -602,8 +585,9 @@ Register an instrument with `add_instrument(instrument, symbol_id=None, symbol_i
 `await loader.request_instruments(instruments)` to fetch the supplied selections. `symbol_id` identifies REST
 requests; `symbol_id_int` maps consolidated OHLCV file rows. Calling `add_instrument` again replaces
 both the definition and its provider mappings; supply the IDs again when replacing a definition that
-needs REST or consolidated-file access. Definitions remain cached until explicitly replaced. Tick and book methods use the registered price
-and size precision and reject values requiring rounding. Consolidated bar volumes retain observed precision after export normalization.
+needs REST or consolidated-file access. Definitions remain cached until explicitly replaced. Tick and book
+methods use the registered price and size precision and reject values requiring rounding. Consolidated bar
+volumes retain the precision of the normalized source values.
 
 - `load_book_deltas`, `load_quotes`, and `load_trades` read local files; matching `stream_*` methods
   return chunk iterators. `load_bars` reads consolidated OHLCV files for registered numeric IDs.
@@ -916,19 +900,18 @@ IDs for subscriptions.
 | Symptom                                              | Likely cause                                                                                         | Action                                                                                        |
 | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
 | `CoinAPI API key not configured` at build            | Neither `api_key` nor `COINAPI_API_KEY` is set.                                                      | Set one of them.                                                                              |
-| `subscription change failed, retrying` with HTTP 429 | Another client or node holds the account's only connection.                                          | Stop the other connection; the client retries until CoinAPI frees the slot.                   |
+| `subscription change failed, retrying` with HTTP 429 | The account has reached its WebSocket connection limit.                                              | Free a connection slot so the client's next retry can connect.                                |
 | `WsHelloPerIp` error, then no data                   | Too many `hello` messages from this IP, including other clients.                                     | Reduce subscription churn on the IP; the next subscription reconnects.                        |
 | `Conflicting CoinAPI book subscription`              | The instrument already streams another book channel or depth.                                        | Unsubscribe its book first, or request the same channel and depth.                            |
 | `CoinAPI streams one book channel per connection`    | Another instrument streams a different book channel.                                                 | Use the active channel, or unsubscribe every book first.                                      |
 | Repeated `Invalid book message` warnings             | Book levels exceed instrument precision, or L3 entries lack order IDs.                               | Override price precision if needed, or use L2 for a source without order IDs.                 |
 | `Dropping CoinAPI` quote, trade, or bar warnings     | Prices or sizes exceed the instrument's precision; OHLCV volume needs rounding beyond its tolerance. | Override price precision if needed; size precision and the volume tolerance have no override. |
-| Historical request for the last hour returns empty   | History can lag live data; recent history may not be available yet.                                  | Request an earlier window.                                                                    |
+| Recent historical request returns empty              | The historical feed can lag live data.                                                               | Request an earlier window.                                                                    |
 | `credit budget truncated` history warning            | The credit budget ran out partway through a range request.                                           | Raise `credit_budget` or narrow the window.                                                   |
 
 ## Limitations
 
 - Historical book snapshots and automatic regional REST failover are not supported.
-- Sandbox access is not verified.
 - Size precision comes only from CoinAPI metadata and has no override.
 - Automatic instrument updates, status events, metrics, and options are not supported.
 - The adapter does not list S3 objects.
