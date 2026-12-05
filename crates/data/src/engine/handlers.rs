@@ -377,16 +377,29 @@ mod tests {
     }
 
     #[rstest]
-    fn test_warmup_release_drops_one_held_copy_per_historical_trade() {
-        let warmup = WarmupBuffer::new();
-        let held = [
-            trade("trade-0", 500, 1_400),
+    #[case::one_held_copy_per_historical_trade(
+        vec![
             trade("trade-1", 1_000, 1_500),
             trade("trade-2", 2_000, 2_500),
             trade("trade-2", 2_000, 2_600),
             trade("trade-3", 2_000, 2_700),
             trade("trade-4", 3_000, 3_000),
-        ];
+        ],
+        vec![2, 3, 4],
+    )]
+    #[case::distinct_trade_before_copies_of_two_historical_trades(
+        vec![
+            trade("trade-3", 2_000, 2_400),
+            trade("trade-1", 1_000, 1_500),
+            trade("trade-2", 2_000, 2_500),
+        ],
+        vec![0],
+    )]
+    fn test_warmup_release_drops_one_held_copy_per_historical_trade(
+        #[case] held: Vec<TradeTick>,
+        #[case] replayed: Vec<usize>,
+    ) {
+        let warmup = WarmupBuffer::new();
 
         for item in &held {
             assert!(warmup.hold(item));
@@ -394,7 +407,8 @@ mod tests {
         warmup.record_history(&trade("trade-1", 1_000, 1_000));
         warmup.record_history(&trade("trade-2", 2_000, 2_000));
 
-        assert_eq!(warmup.release(), vec![held[0], held[3], held[4], held[5]]);
+        let expected: Vec<TradeTick> = replayed.iter().map(|&i| held[i]).collect();
+        assert_eq!(warmup.release(), expected);
         assert!(!warmup.hold(&held[0]));
     }
 
