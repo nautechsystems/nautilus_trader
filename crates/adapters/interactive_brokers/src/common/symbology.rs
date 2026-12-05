@@ -444,7 +444,7 @@ pub static VENUE_MEMBERS: LazyLock<HashMap<&'static str, Vec<&'static str>>> =
         map.insert("NDEX", vec!["ENDEX"]);
         // CME Group Exchanges
         map.insert("XCME", vec!["CME"]);
-        map.insert("XCEC", vec!["CME"]);
+        map.insert("XCEC", vec!["COMEX"]);
         map.insert("XFXS", vec!["CME"]);
         // Chicago Board of Trade Segments
         map.insert("XCBT", vec!["CBOT"]);
@@ -731,11 +731,15 @@ pub fn determine_venue_from_contract(
 /// Convert an Interactive Brokers exchange code to a MIC venue when known.
 #[must_use]
 pub fn exchange_to_mic_venue(exchange: &str) -> Option<String> {
-    VENUE_MEMBERS.iter().find_map(|(venue_member, exchanges)| {
-        exchanges
-            .contains(&exchange)
-            .then(|| (*venue_member).to_string())
-    })
+    // Prefer operating MICs where CME Group exchanges have multiple venue entries
+    ["XCME", "XCBT", "XNYM"]
+        .iter()
+        .chain(VENUE_MEMBERS.keys())
+        .find_map(|venue| {
+            VENUE_MEMBERS[*venue]
+                .contains(&exchange)
+                .then(|| (*venue).to_string())
+        })
 }
 
 /// Convert a NautilusTrader `InstrumentId` to an Interactive Brokers `Contract`.
@@ -1634,11 +1638,11 @@ mod tests {
     }
 
     #[rstest]
-    fn test_possible_exchanges_for_opra_routes_to_smart() {
-        assert_eq!(
-            possible_exchanges_for_venue("OPRA"),
-            vec!["SMART".to_string()]
-        );
+    #[case("OPRA", &["SMART"])]
+    #[case("XCEC", &["COMEX"])]
+    #[case("GLBX", &["CBOT", "CME", "NYBOT", "NYMEX"])]
+    fn test_possible_exchanges_for_venue(#[case] venue: &str, #[case] expected: &[&str]) {
+        assert_eq!(possible_exchanges_for_venue(venue), expected);
     }
 
     #[rstest]
@@ -1726,8 +1730,13 @@ mod tests {
     }
 
     #[rstest]
-    fn test_opra_route_does_not_create_reverse_smart_mapping() {
-        assert_eq!(exchange_to_mic_venue("SMART"), None);
+    #[case("SMART", None)]
+    #[case("COMEX", Some("XCEC"))]
+    #[case("CME", Some("XCME"))]
+    #[case("CBOT", Some("XCBT"))]
+    #[case("NYMEX", Some("XNYM"))]
+    fn test_exchange_to_mic_venue(#[case] exchange: &str, #[case] expected: Option<&str>) {
+        assert_eq!(exchange_to_mic_venue(exchange).as_deref(), expected);
     }
 
     #[rstest]
