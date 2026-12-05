@@ -156,17 +156,25 @@ impl KalshiHttpClient {
             return Ok(());
         }
 
-        let limits = if self.quota.has_override() {
-            Ok(())
-        } else {
-            match self.get_account_limits().await {
-                Ok(_) => Ok(()),
-                Err(e) if e.is_subaccount_restricted() => {
-                    log::debug!("Kalshi restricted API key uses conservative Basic quota limits");
+        // Discovery always runs first. The configured tier is a fallback only:
+        // it applies when `/account/limits` fails with a subaccount-restriction
+        // 403. When discovery succeeds, the limits Kalshi reports are used.
+        let limits = match self.get_account_limits().await {
+            Ok(_) => Ok(()),
+            Err(e) if e.is_subaccount_restricted() => {
+                if self.quota.has_fallback_tier() {
+                    log::debug!(
+                        "Kalshi restricted API key: applying configured quota tier fallback"
+                    );
+                    self.quota.apply_fallback()
+                } else {
+                    log::debug!(
+                        "Kalshi restricted API key uses conservative Basic quota limits"
+                    );
                     self.quota.set_basic_limits()
                 }
-                Err(e) => Err(e),
             }
+            Err(e) => Err(e),
         };
 
         let costs = self.get_endpoint_costs().await.map(|_| ());
@@ -1505,7 +1513,7 @@ impl KalshiHttpClient {
             .clone();
 
         if let Some(tier) = tier {
-            quota.bind_override(tier)?;
+            quota.set_fallback_tier(tier)?;
         }
         drop(owners);
         client.credential = Some(Arc::new(credential));

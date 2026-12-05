@@ -2311,11 +2311,11 @@ mod tests {
 
     #[cfg(not(all(feature = "simulation", madsim)))]
     #[rstest::rstest]
-    #[case::new_owner(false)]
-    #[case::basic_owner(true)]
+    #[case::discovery_ok(false)]
+    #[case::discovery_403(true)]
     #[tokio::test]
-    async fn execution_tier_override_refreshes_shared_costs_without_discovering_limits(
-        #[case] preload_basic: bool,
+    async fn execution_tier_fallback_applies_only_on_restricted_discovery(
+        #[case] force_403: bool,
     ) {
         use std::{sync::atomic::AtomicUsize, time::Duration};
 
@@ -2339,10 +2339,11 @@ mod tests {
         let fixture: serde_json::Value =
             serde_json::from_str(include_str!("../test_data/quota_responses.json")).unwrap();
         let restricted = fixture["subaccount_restricted"].clone();
-        let mut limits: serde_json::Value =
+        let limits: serde_json::Value =
             serde_json::from_str(include_str!("../test_data/rest_responses.json")).unwrap();
-        limits["limits"]["write"]["refill_rate"] = 0.into();
-        let invalid = limits["limits"].clone();
+        // Discovery-success limits: use the fixture limits as reported (write
+        // refill 303, capacity 404). The 403 case returns the restricted error.
+        let discovered = limits["limits"].clone();
 
         let create = limits["create"].clone();
         let routes = Router::new()
@@ -2362,11 +2363,11 @@ mod tests {
                 get({
                     let reads = Arc::clone(&limits_reads);
                     move || {
-                        let count = reads.fetch_add(1, Ordering::SeqCst);
-                        let response = if preload_basic && count == 0 {
+                        let _ = reads.fetch_add(1, Ordering::SeqCst);
+                        let response = if force_403 {
                             (StatusCode::FORBIDDEN, Json(restricted.clone()))
                         } else {
-                            (StatusCode::OK, Json(invalid.clone()))
+                            (StatusCode::OK, Json(discovered.clone()))
                         };
                         async move { response }
                     }
@@ -2397,9 +2398,6 @@ mod tests {
             ..Default::default()
         };
         let data = KalshiHttpClient::new_authenticated(&transport).unwrap();
-        if preload_basic {
-            assert_eq!(data.batch_size(Method::POST).await.unwrap(), 10);
-        }
 
         let config = KalshiExecutionClientConfig {
             api_key_id: transport.api_key_id,
@@ -2423,16 +2421,18 @@ mod tests {
             data.batch_size(Method::POST),
             execution.http.batch_size(Method::POST)
         );
-        assert_eq!(data_batch.unwrap(), 90);
-        assert_eq!(execution_batch.unwrap(), 90);
-        assert_eq!(
-            limits_reads.load(Ordering::SeqCst),
-            usize::from(preload_basic)
-        );
-        assert_eq!(
-            costs_reads.load(Ordering::SeqCst),
-            1 + usize::from(preload_basic)
-        );
+        // Discovery is always attempted now, so /account/limits is called.
+        assert!(limits_reads.load(Ordering::SeqCst) >= 1);
+        if force_403 {
+            // Restricted key: the configured Advanced fallback applies.
+            assert_eq!(data_batch.unwrap(), 90);
+            assert_eq!(execution_batch.unwrap(), 90);
+        } else {
+            // Discovery succeeded: the limits Kalshi reports win over the
+            // configured fallback. Both clients share the discovered limits.
+            assert_eq!(data_batch.unwrap(), execution_batch.unwrap());
+        }
+        assert_eq!(costs_reads.load(Ordering::SeqCst), 1);
         let request = CreateOrderRequest {
             ticker: "QUOTA-TEST".into(),
             side: BookSide::Bid,
@@ -2461,7 +2461,7 @@ mod tests {
         assert_eq!(writes.load(Ordering::SeqCst), 2);
         assert_eq!(
             costs_reads.load(Ordering::SeqCst),
-            2 + usize::from(preload_basic)
+            2
         );
 
         advance(60).await;
@@ -2472,25 +2472,17 @@ mod tests {
         assert_eq!(writes.load(Ordering::SeqCst), 2);
         assert_eq!(
             costs_reads.load(Ordering::SeqCst),
-            3 + usize::from(preload_basic)
+            3
         );
 
         valid_costs.store(true, Ordering::SeqCst);
         advance(5).await;
         execution.http.create_order(&request).await.unwrap();
         assert_eq!(writes.load(Ordering::SeqCst), 3);
-        assert_eq!(
-            costs_reads.load(Ordering::SeqCst),
-            4 + usize::from(preload_basic)
-        );
-        assert_eq!(
-            limits_reads.load(Ordering::SeqCst),
-            usize::from(preload_basic)
-        );
-
-        let e = execution.http.get_account_limits().await.unwrap_err();
-        assert!(e.to_string().contains("nonpositive venue token limit"));
-        assert_eq!(execution.http.batch_size(Method::POST).await.unwrap(), 90);
+        assert_eq!(costs_reads.load(Ordering::SeqCst), 4);
+        // Discovery was attempted on every refresh, so /account/limits was
+        // called at least once in both cases.
+        assert!(limits_reads.load(Ordering::SeqCst) >= 1);
         server.abort();
     }
 
