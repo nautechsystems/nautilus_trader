@@ -1,0 +1,38 @@
+[
+  {
+    "time_period_start": "2026-12-03T12:00:00.0000000Z",
+    "time_period_end": "2026-12-03T12:01:00.0000000Z",
+    "time_open": "2026-12-03T12:00:00.0078470Z",
+    "time_close": "2026-12-03T12:00:59.5822890Z",
+    "price_open": 52390.52,
+    "price_high": 52443.99,
+    "price_low": 52250,
+    "price_close": 52353.7,
+    "volume_traded": 119.24121319000005,
+    "trades_count": 4103
+  },
+  {
+    "time_period_start": "2026-12-03T12:01:00.0000000Z",
+    "time_period_end": "2026-12-03T12:02:00.0000000Z",
+    "time_open": "2026-12-03T12:01:00.1238950Z",
+    "time_close": "2026-12-03T12:01:59.9312440Z",
+    "price_open": 52353.7,
+    "price_high": 52427.69,
+    "price_low": 52250,
+    "price_close": 52259.73,
+    "volume_traded": 37.72657141,
+    "trades_count": 4920
+  },
+  {
+    "time_period_start": "2026-12-03T12:04:00.0000000Z",
+    "time_period_end": "2026-12-03T12:05:00.0000000Z",
+    "time_open": "2026-12-03T12:04:00.0237320Z",
+    "time_close": "2026-12-03T12:04:59.9839150Z",
+    "price_open": 52412.89,
+    "price_high": 52447.71,
+    "price_low": 52350.01,
+    "price_close": 52395.73,
+    "volume_traded": 21.5762238,
+    "trades_count": 3635
+  }
+]
