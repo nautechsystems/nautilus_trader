@@ -88,7 +88,7 @@ use nautilus_model::{
         AccountType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, PositionSide,
         TimeInForce, TriggerType,
     },
-    events::{AccountState, OrderEventAny},
+    events::{AccountState, OrderEventAny, order::spec::OrderPendingUpdateSpec},
     identifiers::{
         AccountId, ClientOrderId, InstrumentId, OrderListId, StrategyId, TradeId, TraderId,
         VenueOrderId,
@@ -2778,40 +2778,186 @@ async fn test_non_definitive_modify_failure_does_not_emit_modify_rejected(
 }
 
 #[rstest]
+#[case::price_only(11030, "other_reject", None, "51000.0", "20", "10")]
+#[case::amount_only(11030, "other_reject", Some("30"), "50000.0", "30", "20")]
+#[case::price_and_amount(11030, "other_reject", Some("30"), "51000.0", "30", "20")]
+#[case::other_refusal(
+    11030,
+    "other_reject order rejected",
+    Some("30"),
+    "51000.0",
+    "30",
+    "20"
+)]
+#[case::order_overlap(10003, "order_overlap", Some("30"), "51000.0", "30", "20")]
 #[tokio::test]
-async fn test_explicit_venue_modify_rejection_emits_modify_rejected() {
-    let (client, mut rx, cache, _request_count) =
-        connected_client_with_command_responses(CommandResponses {
-            modify: CommandResponse::VenueReject {
-                code: 10003,
-                message: "price_not_changed",
-            },
-            ..Default::default()
-        })
-        .await;
+async fn test_venue_modify_rejection_preserves_order_terms(
+    #[case] code: i64,
+    #[case] message: &'static str,
+    #[case] quantity: Option<&str>,
+    #[case] price: &str,
+    #[case] expected_amount: &str,
+    #[case] expected_leaves: &str,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    state.command_responses.lock().await.modify = CommandResponse::VenueReject { code, message };
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    let account_id = client.account_id();
+    add_test_account_to_cache(&cache, account_id);
+    client.connect().await.unwrap();
 
     let client_order_id = ClientOrderId::new("venue-modify-reject-test-001");
-    add_limit_order_to_cache(&cache, client_order_id, TimeInForce::Gtc);
+    let venue_order_id = VenueOrderId::from("DERIBIT-ORDER-1");
+    let order = add_sized_limit_order_to_cache(
+        &cache,
+        client_order_id,
+        Quantity::from("20"),
+        Price::from("50000.0"),
+    );
+    client.submit_order(submit_order_command(&order)).unwrap();
+    let next_order_event = |event: &ExecutionEvent| matches!(event, ExecutionEvent::Order(event) if event.client_order_id() == client_order_id);
 
-    client
-        .modify_order(modify_order_command(client_order_id))
+    let ExecutionEvent::Order(submitted @ OrderEventAny::Submitted(_)) =
+        recv_until(&mut rx, next_order_event).await
+    else {
+        panic!("Expected OrderSubmitted event");
+    };
+
+    let ExecutionEvent::Order(accepted @ OrderEventAny::Accepted(_)) =
+        recv_until(&mut rx, next_order_event).await
+    else {
+        panic!("Expected OrderAccepted event");
+    };
+
+    cache.borrow_mut().update_order(&submitted).unwrap();
+    cache.borrow_mut().update_order(&accepted).unwrap();
+
+    let command = ModifyOrder {
+        quantity: quantity.map(Quantity::from),
+        price: Some(Price::from(price)),
+        ..modify_order_command(client_order_id)
+    };
+
+    let mut pending = OrderPendingUpdateSpec::builder()
+        .trader_id(command.trader_id)
+        .strategy_id(command.strategy_id)
+        .instrument_id(command.instrument_id)
+        .client_order_id(client_order_id)
+        .venue_order_id(venue_order_id)
+        .account_id(account_id)
+        .build();
+    pending.causation_id = Some(command.command_id);
+    let pending_order = cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::PendingUpdate(pending))
+        .unwrap();
+    assert_eq!(pending_order.status(), OrderStatus::PendingUpdate);
+
+    client.modify_order(command.clone()).unwrap();
+    let result = recv_until(&mut rx, next_order_event).await;
+
+    let ExecutionEvent::Order(OrderEventAny::ModifyRejected(event)) = result else {
+        panic!("Expected ModifyRejected event, was {result:?}");
+    };
+
+    let order = cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::ModifyRejected(event))
         .unwrap();
 
-    match recv_until(&mut rx, |event| {
-        matches!(
-            event,
-            ExecutionEvent::Order(OrderEventAny::ModifyRejected(event))
-                if event.client_order_id == client_order_id
-        )
-    })
-    .await
     {
-        ExecutionEvent::Order(OrderEventAny::ModifyRejected(event)) => {
-            assert_eq!(event.client_order_id, client_order_id);
-            assert!(event.reason.contains("price_not_changed"));
-        }
-        other => panic!("Expected ModifyRejected event, was {other:?}"),
+        let texts = state.command_request_texts.lock().await;
+        assert_eq!(texts.len(), 2);
+        let request: RawEditRequest = serde_json::from_str(&texts[1]).unwrap();
+        assert_eq!(request.params.order_id, venue_order_id.as_str());
+        assert_eq!(request.params.amount.get(), expected_amount);
+        assert_eq!(request.params.price.get(), price);
     }
+
+    assert_eq!(event.causation_id, Some(command.command_id));
+    assert_eq!(event.trader_id, test_trader_id());
+    assert_eq!(event.strategy_id, test_strategy_id());
+    assert_eq!(event.instrument_id, test_instrument_id());
+    assert_eq!(event.client_order_id, client_order_id);
+    assert_eq!(event.venue_order_id, Some(venue_order_id));
+    assert_eq!(event.account_id, Some(account_id));
+    assert_eq!(event.reason.as_str(), message);
+    assert_eq!(order.status(), OrderStatus::Accepted);
+    assert!(!order.has_pending_update_command());
+    assert_eq!(order.venue_order_id(), Some(venue_order_id));
+    assert_eq!(order.price(), Some(Price::from("50000.0")));
+    assert_eq!(order.quantity(), Quantity::from("20"));
+    assert_eq!(order.filled_qty(), Quantity::from("0"));
+    assert_eq!(order.leaves_qty(), Quantity::from("20"));
+
+    let mut trade = valid_btc_trade();
+    trade["order_id"] = json!(venue_order_id.as_str());
+    trade["label"] = json!(client_order_id.as_str());
+    trade["state"] = json!("open");
+    send_trade_notification(&state, &[trade.clone(), trade]).await;
+    let result = recv_until(&mut rx, next_order_event).await;
+
+    let ExecutionEvent::Order(OrderEventAny::Filled(fill)) = result else {
+        panic!("Expected OrderFilled event, was {result:?}");
+    };
+
+    assert_eq!(fill.venue_order_id, venue_order_id);
+    assert_eq!(fill.trade_id, TradeId::from("BTC-VALID"));
+    assert_eq!(fill.last_px, Price::from("50000.0"));
+    assert_eq!(fill.last_qty, Quantity::from("10"));
+    assert_eq!(fill.commission, Some(Money::from("0.00010000 BTC")));
+    cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::Filled(fill))
+        .unwrap();
+
+    state.command_responses.lock().await.modify = CommandResponse::Success;
+    let next_command_id = UUID4::new();
+    pending.event_id = UUID4::new();
+    pending.causation_id = Some(next_command_id);
+    cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::PendingUpdate(pending))
+        .unwrap();
+    client
+        .modify_order(ModifyOrder {
+            command_id: next_command_id,
+            ..command
+        })
+        .unwrap();
+
+    let result = recv_until(&mut rx, next_order_event).await;
+
+    let ExecutionEvent::Order(OrderEventAny::Updated(event)) = result else {
+        panic!("Expected OrderUpdated event, was {result:?}");
+    };
+
+    let order = cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::Updated(event))
+        .unwrap();
+
+    assert_eq!(event.causation_id, Some(next_command_id));
+    assert_eq!(event.venue_order_id, Some(venue_order_id));
+    assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+    assert!(!order.has_pending_update_command());
+    assert_eq!(order.price(), Some(Price::from(price)));
+    assert_eq!(order.quantity(), Quantity::from(expected_amount));
+    assert_eq!(order.filled_qty(), Quantity::from("10"));
+    assert_eq!(order.leaves_qty(), Quantity::from(expected_leaves));
+    assert_eq!(state.command_request_count.load(Ordering::Relaxed), 3);
+
+    let mut portfolio = load_json("ws_portfolio.json");
+    portfolio["params"]["data"]["equity"] = json!(56.00055);
+    *state.notification.lock().await = Some(portfolio);
+    let marker_total = Money::from("56.00055 USDT");
+    recv_until(&mut rx, |event| {
+        assert!(!next_order_event(event), "Unexpected order event: {event:?}");
+        matches!(event, ExecutionEvent::Account(state) if state.balances.iter().any(|balance| balance.total == marker_total))
+    })
+    .await;
+
+    client.disconnect().await.unwrap();
 }
 
 #[rstest]

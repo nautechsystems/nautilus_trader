@@ -89,6 +89,7 @@ Released on TBD (UTC).
 
 - Clarified pre-fill and activation checks for bracket orders in the execution test specification
 - Clarified Deribit recovery behavior for multiple non-grouped book channels on one instrument
+- Clarified Deribit order modification and cancellation behavior during speed bumps
 - Updated the Kalshi data tester examples to request definitions for the configured demo markets
 
 ### Deprecations

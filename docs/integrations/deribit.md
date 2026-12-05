@@ -747,6 +747,17 @@ A modify command must carry the venue order ID and a price. If either is missing
 `OrderModifyDenied` without reaching Deribit. Quantity is optional and falls back to the cached order's current
 quantity.
 
+#### Speed bumps
+
+On affected instruments, a speed bump briefly holds an order that would match immediately.
+
+- Under Deribit's [December 8, 2026 JSON-RPC release](https://docs.deribit.com/changelogs/jsonrpc#release-08-12-2026),
+  Deribit refuses a modify during the hold with error `11030` (`other_reject`). The adapter emits
+  `OrderModifyRejected`. The order can still trade at its existing terms, and a fresh modify can succeed
+  after the hold ends. Deribit also uses `11030` for other refusals.
+- An order canceled during the hold can still fill when Deribit releases it. Deribit cancels any unfilled
+  remainder. The adapter routes fills received after `OrderCanceled` through reconciliation.
+
 ### Position management
 
 | Feature          | Supported | Notes                                                              |
