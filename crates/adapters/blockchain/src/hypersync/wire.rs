@@ -33,6 +33,12 @@ const REQUEST_TIMEOUT_SECS: u64 = 30;
 const RATE_LIMIT_RESET_HEADER: &str = "x-ratelimit-reset";
 const PAYLOAD_FALLBACK_BLOCKS: u64 = 200;
 
+#[derive(Clone, Copy)]
+pub(super) enum MissingHeight {
+    Error,
+    Zero,
+}
+
 #[derive(Debug)]
 pub(super) struct JsonClient {
     http: HttpClient,
@@ -74,10 +80,7 @@ impl JsonClient {
     }
 
     pub(super) async fn get_height(&self) -> anyhow::Result<u64> {
-        let height: ArchiveHeight = Box::pin(self.request(Method::GET, &self.height_url, None))
-            .await
-            .context("request HyperSync height")?;
-        Ok(height.height.unwrap_or(0))
+        self.get_height_with_fallback(MissingHeight::Error).await
     }
 
     pub(super) async fn get(&self, query: &Query) -> anyhow::Result<Page> {
@@ -108,6 +111,7 @@ impl JsonClient {
     pub(super) fn stream(
         self: &Arc<Self>,
         mut query: Query,
+        missing_height: MissingHeight,
     ) -> impl Stream<Item = anyhow::Result<Page>> + use<> {
         let client = Arc::clone(self);
         let single_block = query
@@ -124,7 +128,7 @@ impl JsonClient {
                 let past_archive = (query.to_block.is_none() || empty_single_block)
                     && match page.archive_height {
                         Some(height) => next_block > height,
-                        None => next_block > client.get_height().await?,
+                        None => next_block > client.get_height_with_fallback(missing_height).await?,
                     };
                 if empty_single_block && past_archive {
                     break;
@@ -138,6 +142,19 @@ impl JsonClient {
                 }
                 query.from_block = next_block;
             }
+        }
+    }
+
+    async fn get_height_with_fallback(&self, missing_height: MissingHeight) -> anyhow::Result<u64> {
+        let height: ArchiveHeight = Box::pin(self.request(Method::GET, &self.height_url, None))
+            .await
+            .context("request HyperSync height")?;
+
+        match missing_height {
+            MissingHeight::Error => height
+                .height
+                .context("HyperSync height response is missing height"),
+            MissingHeight::Zero => Ok(height.height.unwrap_or(0)),
         }
     }
 
@@ -442,7 +459,7 @@ pub(super) mod tests {
             },
         };
 
-        let pages: Vec<_> = client.stream(query).collect().await;
+        let pages: Vec<_> = client.stream(query, MissingHeight::Error).collect().await;
         server.abort();
 
         assert_eq!(*requests.lock().await, [40, 40, 41]);
@@ -703,7 +720,11 @@ pub(super) mod tests {
             },
         };
 
-        let pages: Vec<_> = client.stream(query).take(2).collect().await;
+        let pages: Vec<_> = client
+            .stream(query, MissingHeight::Error)
+            .take(2)
+            .collect()
+            .await;
         server.abort();
 
         assert_eq!(

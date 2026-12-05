@@ -7726,6 +7726,13 @@ pub(crate) mod tests {
         Ok(BlockchainCacheDatabase { pool })
     }
 
+    #[cfg(not(madsim))]
+    pub(crate) fn disconnected_test_database() -> BlockchainCacheDatabase {
+        let options = PgConnectOptions::new().host("127.0.0.1").port(1);
+        let pool = PgPoolOptions::new().connect_lazy_with(options);
+        BlockchainCacheDatabase { pool }
+    }
+
     impl BlockchainCacheDatabase {
         /// Loads the complete durable finalized-header ledger for tests
         pub(crate) async fn load_execution_verification_resume(

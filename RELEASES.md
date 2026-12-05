@@ -16,6 +16,7 @@ Released on TBD (UTC).
 
 - Removed Architect AX `AxInstrument.state`; use `delisted_at` for delisting and `InstrumentStatus` for trading state
 - Changed Architect AX `AxPosition` and `AxPerSymbolRisk` to require `signed_cost_basis`; `signed_notional` is optional
+- Changed blockchain `HyperSyncClient::current_block` to return `Result`. Handle height lookup errors
 - Changed Bybit startup to require a successful `margin_mode` request. Unset `margin_mode` to keep the account's mode
 - Changed Deribit `DeribitHttpError` to add `retry_after` and retry-control variants. Update exhaustive matches
 - Changed Deribit `parse_position_status_report` to return `Result` for an unknown direction or zero-rounded size
@@ -46,6 +47,9 @@ Released on TBD (UTC).
 - Fixed blockchain reconnect keeping a stale in-flight slot that blocked new transactions
 - Fixed blockchain HyperSync block feed stopping after height, request, or malformed-block failures
 - Fixed blockchain HyperSync DEX event feed not starting after its initial height request fails
+- Fixed blockchain HyperSync live feeds starting at genesis when the height response omits the height
+- Fixed blockchain live pool events waiting indefinitely for skipped or missed HyperSync blocks
+- Fixed blockchain pool snapshot height failures stopping live data
 - Fixed Bybit duplicate `OrderAccepted` for reconciled orders that are later canceled or filled
 - Fixed Bybit portfolio margin account state missing USD margin and WebSocket Spot order locks
 - Fixed Deribit data and execution repeated connect reporting ready while the WebSocket is reconnecting

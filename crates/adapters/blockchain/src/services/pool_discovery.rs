@@ -127,7 +127,7 @@ impl<'a> PoolDiscoveryService<'a> {
 
         let to_block = match to_block {
             Some(block) => block,
-            None => self.hypersync_client.current_block().await,
+            None => self.hypersync_client.current_block().await?,
         };
 
         // Skip sync if already up to date
@@ -172,15 +172,12 @@ impl<'a> PoolDiscoveryService<'a> {
 
         let factory_address = &dex.factory;
         let pair_created_event_signature = dex.pool_created_event.as_ref();
-        let pools_stream = self
-            .hypersync_client
-            .request_contract_events_stream(
-                effective_from_block,
-                Some(to_block),
-                factory_address,
-                vec![pair_created_event_signature],
-            )
-            .await;
+        let pools_stream = self.hypersync_client.try_request_contract_events_stream(
+            effective_from_block,
+            Some(to_block),
+            factory_address,
+            vec![pair_created_event_signature],
+        );
 
         tokio::pin!(pools_stream);
 
@@ -210,7 +207,7 @@ impl<'a> PoolDiscoveryService<'a> {
 
             result = async {
                 while let Some(item) = pools_stream.next().await {
-                    let log = match item {
+                    let log = match item? {
                         PoolEventStreamItem::Block(block) => {
                             self.cache.cache_block_metadata(&block)?;
                             block_db_buffer.push(block);

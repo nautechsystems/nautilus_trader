@@ -33,12 +33,13 @@ use nautilus_model::{
     defi::{Block, Blockchain, DexType, SharedChain},
     identifiers::InstrumentId,
 };
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
     HypersyncLog,
     transform::transform_hypersync_block,
-    wire::{Batch, FieldSelection, JsonClient, Query, RequestError},
+    wire::{Batch, FieldSelection, JsonClient, MissingHeight, Query, RequestError},
 };
 use crate::{
     exchanges::{extended::DexExtended, get_dex_extended},
@@ -88,7 +89,7 @@ pub struct HyperSyncClient {
     /// Background DEX event stream tasks keyed by DEX type.
     dex_event_tasks: AHashMap<DexType, DexEventStreamTask>,
     /// Channel for sending blockchain messages to the adapter data client.
-    tx: Option<tokio::sync::mpsc::UnboundedSender<BlockchainMessage>>,
+    tx: Option<HyperSyncSender>,
     /// Index of pool addressed keyed by instrument ID.
     pool_addresses: AHashMap<InstrumentId, Address>,
     /// Cancellation token for graceful shutdown of background tasks.
@@ -132,10 +133,17 @@ impl HyperSyncClient {
             blocks_task: TaskSlot::new(),
             blocks_cancellation_token: None,
             dex_event_tasks: AHashMap::new(),
-            tx,
+            tx: tx.map(HyperSyncSender::Blockchain),
             pool_addresses: AHashMap::new(),
             cancellation_token,
         })
+    }
+
+    pub(crate) fn set_live_sender(
+        &mut self,
+        tx: tokio::sync::mpsc::UnboundedSender<HyperSyncMessage>,
+    ) {
+        self.tx = Some(HyperSyncSender::Live(tx));
     }
 
     #[must_use]
@@ -193,6 +201,13 @@ impl HyperSyncClient {
             log::error!("Failed to get DEX registration for {dex} on {chain}");
             return;
         };
+
+        let blocks_subscription = self.blocks_cancellation_token.clone();
+        if matches!(tx, HyperSyncSender::Live(_)) && blocks_subscription.is_none() {
+            log::error!("Cannot start HyperSync DEX event stream for {dex} without a block feed");
+            return;
+        }
+
         let stream_token = self.cancellation_token.child_token();
         let task_token = stream_token.clone();
 
@@ -206,12 +221,12 @@ impl HyperSyncClient {
         let mut task = TaskSlot::new();
         if let Err(e) = task.spawn(async move {
             Self::run_dex_event_stream(
-                dex,
                 client,
                 tx,
                 task_filter,
                 dex_extended,
                 task_next_from_block,
+                blocks_subscription,
                 task_token,
             )
             .await;
@@ -245,16 +260,51 @@ impl HyperSyncClient {
         contract_address: &Address,
         topics: Vec<&str>,
     ) -> impl Stream<Item = PoolEventStreamItem> + use<> {
+        self.contract_events_stream(
+            from_block,
+            to_block,
+            contract_address,
+            topics,
+            MissingHeight::Zero,
+        )
+        .map(|item| item.unwrap())
+    }
+
+    pub(crate) fn try_request_contract_events_stream(
+        &self,
+        from_block: u64,
+        to_block: Option<u64>,
+        contract_address: &Address,
+        topics: Vec<&str>,
+    ) -> impl Stream<Item = anyhow::Result<PoolEventStreamItem>> + use<> {
+        self.contract_events_stream(
+            from_block,
+            to_block,
+            contract_address,
+            topics,
+            MissingHeight::Error,
+        )
+    }
+
+    fn contract_events_stream(
+        &self,
+        from_block: u64,
+        to_block: Option<u64>,
+        contract_address: &Address,
+        topics: Vec<&str>,
+        missing_height: MissingHeight,
+    ) -> impl Stream<Item = anyhow::Result<PoolEventStreamItem>> + use<> {
         let log_selections = backfill_log_selections(contract_address, topics);
-        let query = Self::construct_query_with_log_selections(from_block, to_block, log_selections);
+        let query =
+            Self::construct_query_with_log_selections(from_block, to_block, log_selections, false);
 
         let chain = self.chain.name;
-        let pages = self.client.stream(query);
+        let pages = self.client.stream(query, missing_height);
 
-        async_stream::stream! {
+        async_stream::try_stream! {
             tokio::pin!(pages);
             while let Some(response) = pages.next().await {
-                let response = response.unwrap();
+                let response = response?;
                 for item in pool_events_from_response(chain, response.data) {
                     yield item;
                 }
@@ -293,13 +343,13 @@ impl HyperSyncClient {
         log::debug!("HyperSync client disconnected");
     }
 
-    /// Returns the current block
+    /// Returns the current HyperSync archive height.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the client height request fails.
-    pub async fn current_block(&self) -> u64 {
-        self.client.get_height().await.unwrap()
+    /// Returns an error if the request fails or the response has no height.
+    pub async fn current_block(&self) -> anyhow::Result<u64> {
+        self.client.get_height().await
     }
 
     /// Creates a stream that yields blockchain blocks within the specified range.
@@ -312,16 +362,34 @@ impl HyperSyncClient {
         from_block: u64,
         to_block: Option<u64>,
     ) -> impl Stream<Item = Block> {
+        self.blocks_stream(from_block, to_block, MissingHeight::Zero)
+            .map(|block| block.unwrap())
+    }
+
+    pub(crate) fn try_request_blocks_stream(
+        &self,
+        from_block: u64,
+        to_block: Option<u64>,
+    ) -> impl Stream<Item = anyhow::Result<Block>> + use<> {
+        self.blocks_stream(from_block, to_block, MissingHeight::Error)
+    }
+
+    fn blocks_stream(
+        &self,
+        from_block: u64,
+        to_block: Option<u64>,
+        missing_height: MissingHeight,
+    ) -> impl Stream<Item = anyhow::Result<Block>> + use<> {
         let query = Self::construct_block_query(from_block, to_block);
-        let pages = self.client.stream(query);
+        let pages = self.client.stream(query, missing_height);
         let chain = self.chain.name;
 
-        async_stream::stream! {
+        async_stream::try_stream! {
             tokio::pin!(pages);
             while let Some(response) = pages.next().await {
-                let response = response.unwrap();
+                let response = response?;
                 for received_block in response.data.into_iter().flat_map(|batch| batch.blocks) {
-                    let block = transform_hypersync_block(chain, received_block).unwrap();
+                    let block = transform_hypersync_block(chain, received_block)?;
                     yield block;
                 }
             }
@@ -364,6 +432,10 @@ impl HyperSyncClient {
             }
             log::error!("Failed to start HyperSync blocks subscription task: {e}");
         }
+    }
+
+    pub(crate) fn blocks_subscription(&self) -> Option<&CancellationToken> {
+        self.blocks_cancellation_token.as_ref()
     }
 
     /// Unsubscribes from new blocks by stopping the background watch task.
@@ -426,38 +498,54 @@ impl HyperSyncClient {
         from_block: u64,
         to_block: Option<u64>,
         event_filters: &[(String, Vec<Address>)],
+        include_log_block_hash: bool,
     ) -> Query {
         let log_selections: Vec<serde_json::Value> = event_filters
             .iter()
             .map(|(signature, addresses)| pair_log_selection(signature, addresses))
             .collect();
 
-        Self::construct_query_with_log_selections(from_block, to_block, log_selections)
+        Self::construct_query_with_log_selections(
+            from_block,
+            to_block,
+            log_selections,
+            include_log_block_hash,
+        )
     }
 
     fn construct_query_with_log_selections(
         from_block: u64,
         to_block: Option<u64>,
         log_selections: Vec<serde_json::Value>,
+        include_log_block_hash: bool,
     ) -> Query {
+        const LOG_FIELDS: &[&str] = &[
+            "block_hash",
+            "block_number",
+            "transaction_hash",
+            "transaction_index",
+            "log_index",
+            "address",
+            "data",
+            "topic0",
+            "topic1",
+            "topic2",
+            "topic3",
+        ];
+
+        let log_fields = if include_log_block_hash {
+            LOG_FIELDS
+        } else {
+            &LOG_FIELDS[1..]
+        };
+
         Query {
             from_block,
             to_block: Self::to_hypersync_exclusive_bound(to_block),
             blocks: vec![],
             logs: log_selections,
             field_selection: FieldSelection {
-                log: &[
-                    "block_number",
-                    "transaction_hash",
-                    "transaction_index",
-                    "log_index",
-                    "address",
-                    "data",
-                    "topic0",
-                    "topic1",
-                    "topic2",
-                    "topic3",
-                ],
+                log: log_fields,
                 // Join block fields so callers can resolve each event's ts_event
                 block: &[
                     "number",
@@ -479,7 +567,7 @@ impl HyperSyncClient {
     async fn run_block_stream(
         chain: Blockchain,
         client: Arc<JsonClient>,
-        tx: tokio::sync::mpsc::UnboundedSender<BlockchainMessage>,
+        tx: HyperSyncSender,
         cancellation_token: tokio_util::sync::CancellationToken,
     ) {
         log::debug!("Starting task 'blocks_feed");
@@ -491,6 +579,11 @@ impl HyperSyncClient {
         };
 
         let mut query = Self::construct_block_query(current_block_height, None);
+        tx.send_block_page(
+            std::iter::empty(),
+            Some(current_block_height),
+            &cancellation_token,
+        );
 
         loop {
             tokio::select! {
@@ -511,16 +604,18 @@ impl HyperSyncClient {
                         }
                     };
 
-                    for received_block in response.data.into_iter().flat_map(|batch| batch.blocks) {
-                        match transform_hypersync_block(chain, received_block) {
-                            Ok(block) => {
-                                if let Err(e) = tx.send(BlockchainMessage::Block(block)) {
-                                    log::error!("Error sending message: {e}");
+                    let blocks = response.data.into_iter().flat_map(|batch| batch.blocks)
+                        .filter_map(|received_block| {
+                            match transform_hypersync_block(chain, received_block) {
+                                Ok(block) => Some(block),
+                                Err(e) => {
+                                    log::error!("Skipping HyperSync block in the page from block {}: {e}", query.from_block);
+                                    None
                                 }
                             }
-                            Err(e) => log::error!("Skipping HyperSync block in the page from block {}: {e}", query.from_block),
-                        }
-                    }
+                        });
+                    let progress = (response.next_block > query.from_block).then_some(response.next_block);
+                    tx.send_block_page(blocks, progress, &cancellation_token);
 
                     if let Some(archive_block_height) = response.archive_height
                         && archive_block_height < response.next_block
@@ -547,14 +642,15 @@ impl HyperSyncClient {
     }
 
     async fn run_dex_event_stream(
-        dex: DexType,
         client: Arc<JsonClient>,
-        tx: tokio::sync::mpsc::UnboundedSender<BlockchainMessage>,
+        tx: HyperSyncSender,
         filter: DexEventStreamFilter,
         dex_extended: &'static DexExtended,
         next_from_block: Arc<AtomicU64>,
+        blocks_subscription: Option<CancellationToken>,
         cancellation_token: tokio_util::sync::CancellationToken,
     ) {
+        let dex = dex_extended.dex.name;
         log::debug!("Starting task 'dex_event_stream' for {dex}");
 
         loop {
@@ -572,10 +668,14 @@ impl HyperSyncClient {
                 height
             });
 
-            let query =
-                Self::construct_contract_events_query(from_block, None, &filter.event_filters);
+            let query = Self::construct_contract_events_query(
+                from_block,
+                None,
+                &filter.event_filters,
+                matches!(tx, HyperSyncSender::Live(_)),
+            );
 
-            let pages = client.stream(query);
+            let pages = client.stream(query, MissingHeight::Error);
             tokio::pin!(pages);
 
             let mut received_response = false;
@@ -609,7 +709,7 @@ impl HyperSyncClient {
                         next_from_block.fetch_max(response.next_block, Ordering::Relaxed);
 
                         for log in response.data.into_iter().flat_map(|batch| batch.logs) {
-                            Self::send_dex_event_log(&tx, dex_extended, &log);
+                            Self::send_dex_event_log(&tx, dex_extended, &log, blocks_subscription.as_ref());
                         }
                     }
                 }
@@ -667,9 +767,10 @@ impl HyperSyncClient {
     }
 
     fn send_dex_event_log(
-        tx: &tokio::sync::mpsc::UnboundedSender<BlockchainMessage>,
+        tx: &HyperSyncSender,
         dex_extended: &DexExtended,
         log: &HypersyncLog,
+        subscription: Option<&CancellationToken>,
     ) {
         let event_signature = match log.topics.first().and_then(|t| t.as_ref()) {
             Some(log_argument) => hex::encode_prefixed(log_argument.as_slice()),
@@ -736,8 +837,8 @@ impl HyperSyncClient {
 
         match event {
             Ok(event) => {
-                if let Err(e) = tx.send(event) {
-                    log::error!("Failed to send {event_name} event: {e}");
+                if !tx.send_event(event, subscription) {
+                    log::error!("Failed to send {event_name} event, receiver closed");
                 }
             }
             Err(e) => {
@@ -778,6 +879,109 @@ impl HyperSyncClient {
                 log::error!("HyperSync DEX event stream task for {dex} did not stop after abort");
                 false
             }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum HyperSyncMessage {
+    Data {
+        message: BlockchainMessage,
+        subscription: CancellationToken,
+    },
+    Block {
+        block: Option<Block>,
+        repeated: Vec<Block>,
+        next_block: Option<u64>,
+        subscription: CancellationToken,
+    },
+}
+
+#[derive(Clone, Debug)]
+enum HyperSyncSender {
+    Blockchain(tokio::sync::mpsc::UnboundedSender<BlockchainMessage>),
+    Live(tokio::sync::mpsc::UnboundedSender<HyperSyncMessage>),
+}
+
+impl HyperSyncSender {
+    fn send_block_page(
+        &self,
+        blocks: impl Iterator<Item = Block>,
+        next_block: Option<u64>,
+        subscription: &CancellationToken,
+    ) {
+        match self {
+            Self::Blockchain(tx) => {
+                for block in blocks {
+                    if tx.send(BlockchainMessage::Block(block)).is_err() {
+                        log::error!("Failed to send HyperSync block, receiver closed");
+                    }
+                }
+            }
+            Self::Live(tx) => {
+                let mut blocks: Vec<_> = blocks.collect();
+                blocks.sort_by_key(|block| block.number);
+                let mut blocks = blocks.into_iter().peekable();
+                if blocks.peek().is_none() {
+                    if next_block.is_some() {
+                        Self::send_block(tx, None, Vec::new(), next_block, subscription);
+                    }
+
+                    return;
+                }
+
+                while let Some(block) = blocks.next() {
+                    let mut repeated = Vec::new();
+                    while let Some(entry) = blocks.next_if(|entry| entry.number == block.number) {
+                        repeated.push(entry);
+                    }
+
+                    let progress = next_block.map(|page_end| {
+                        blocks
+                            .peek()
+                            .map_or(page_end, |next| next.number.min(page_end))
+                    });
+
+                    Self::send_block(tx, Some(block), repeated, progress, subscription);
+                }
+            }
+        }
+    }
+
+    fn send_block(
+        tx: &tokio::sync::mpsc::UnboundedSender<HyperSyncMessage>,
+        block: Option<Block>,
+        repeated: Vec<Block>,
+        next_block: Option<u64>,
+        subscription: &CancellationToken,
+    ) {
+        let message = HyperSyncMessage::Block {
+            block,
+            repeated,
+            next_block,
+            subscription: subscription.clone(),
+        };
+
+        if tx.send(message).is_err() {
+            log::error!("Failed to send HyperSync block or progress, receiver closed");
+        }
+    }
+
+    fn send_event(
+        &self,
+        message: BlockchainMessage,
+        subscription: Option<&CancellationToken>,
+    ) -> bool {
+        match self {
+            Self::Blockchain(tx) => tx.send(message).is_ok(),
+            Self::Live(tx) => subscription.is_some_and(|subscription| {
+                let data = HyperSyncMessage::Data {
+                    message,
+                    subscription: subscription.clone(),
+                };
+
+                tx.send(data).is_ok()
+            }),
         }
     }
 }
@@ -1119,6 +1323,7 @@ mod tests {
                 "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67".to_string(),
                 vec![address],
             )],
+            true,
         );
 
         assert_eq!(query.from_block, 10);
@@ -1135,6 +1340,7 @@ mod tests {
                 "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67".to_string(),
                 vec![address],
             )],
+            true,
         );
 
         assert_eq!(query.from_block, 10);
@@ -1142,7 +1348,11 @@ mod tests {
     }
 
     #[rstest]
-    fn construct_contract_events_query_open_upper_bound_stays_open() {
+    #[case::adapter(true)]
+    #[case::legacy(false)]
+    fn construct_contract_events_query_open_upper_bound_stays_open(
+        #[case] include_log_block_hash: bool,
+    ) {
         let address = Address::from_str("0x0000000000000000000000000000000000000001").unwrap();
         let query = HyperSyncClient::construct_contract_events_query(
             10,
@@ -1151,10 +1361,15 @@ mod tests {
                 "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67".to_string(),
                 vec![address],
             )],
+            include_log_block_hash,
         );
 
         assert_eq!(query.from_block, 10);
         assert_eq!(query.to_block, None);
+        assert_eq!(
+            query.field_selection.log.contains(&"block_hash"),
+            include_log_block_hash
+        );
     }
 
     #[rstest]
@@ -1214,6 +1429,7 @@ mod tests {
                 (swap_sig.to_string(), vec![pool_a]),
                 (mint_sig.to_string(), vec![pool_b]),
             ],
+            true,
         );
 
         let value = serde_json::to_value(&query).expect("query serializes");
@@ -1357,7 +1573,10 @@ mod tests {
         use tokio::{sync::oneshot, time::Instant};
 
         use super::*;
-        use crate::hypersync::wire::tests::{TOKEN, json_client_with_retries};
+        use crate::hypersync::wire::{
+            Page,
+            tests::{TOKEN, json_client_with_retries},
+        };
 
         const DEX: DexType = DexType::PancakeSwapV3;
 
@@ -1413,6 +1632,185 @@ mod tests {
 
         #[rstest]
         #[case::blocks(true)]
+        #[case::contract_events(false)]
+        #[tokio::test]
+        async fn single_block_stream_returns_missing_fallback_height_error(#[case] blocks: bool) {
+            let (url, mut requests, server) = start_loopback_server().await;
+
+            let client = loopback_height_client(&url);
+            let mut stream: std::pin::Pin<Box<dyn Stream<Item = anyhow::Result<()>>>> = if blocks {
+                let stream = client.try_request_blocks_stream(40, Some(40));
+                Box::pin(stream.map(|block| block.map(|_| ())))
+            } else {
+                let stream = client.try_request_contract_events_stream(
+                    40,
+                    Some(40),
+                    &Address::ZERO,
+                    Vec::new(),
+                );
+                Box::pin(stream.map(|event| event.map(|_| ())))
+            };
+
+            let drive = async {
+                let query = requests.recv().await.unwrap();
+                assert_eq!(query.path, "/query");
+                assert_eq!(query.body["from_block"], 40);
+                assert_eq!(query.body["to_block"], 41);
+                query.reply(Json(json!({"next_block": 40, "data": []})));
+                request(&mut requests, "/height", None)
+                    .await
+                    .reply(Json(json!({})));
+            };
+
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(stream.next(), drive)
+            })
+            .await
+            .unwrap();
+
+            let error = result.unwrap().unwrap_err();
+
+            assert_eq!(
+                error.to_string(),
+                "HyperSync height response is missing height"
+            );
+            assert!(stream.next().await.is_none());
+            server.abort();
+        }
+
+        #[rstest]
+        #[case::empty_single_block(Some(40), &[])]
+        #[case::open_ended_page(None, &[40])]
+        #[tokio::test]
+        async fn public_stream_preserves_missing_fallback_height(
+            #[case] to_block: Option<u64>,
+            #[case] expected: &[u64],
+            #[values(false, true)] contract_events: bool,
+        ) {
+            let (url, mut requests, server) = start_loopback_server().await;
+            let client = loopback_height_client(&url);
+
+            let drive = async {
+                let query = requests.recv().await.unwrap();
+                assert_eq!(query.path, "/query");
+                assert_eq!(query.body["from_block"], 40);
+                assert_eq!(
+                    query.body.get("to_block").and_then(Value::as_u64),
+                    to_block.map(|end| end + 1)
+                );
+
+                let response = if to_block.is_some() {
+                    json!({"next_block": 40, "data": []})
+                } else {
+                    let (mut page, _, _) = fee_protocol_page();
+                    page.as_object_mut().unwrap().remove("archive_height");
+                    page["data"][0].as_object_mut().unwrap().remove("logs");
+                    page
+                };
+
+                query.reply(Json(response));
+                request(&mut requests, "/height", None)
+                    .await
+                    .reply(Json(json!({})));
+            };
+
+            let collect = async {
+                if contract_events {
+                    client
+                        .request_contract_events_stream(40, to_block, &Address::ZERO, Vec::new())
+                        .await
+                        .map(|item| match item {
+                            PoolEventStreamItem::Block(block) => block.number,
+                            PoolEventStreamItem::Log(_) => panic!("expected only block metadata"),
+                        })
+                        .collect::<Vec<_>>()
+                        .await
+                } else {
+                    client
+                        .request_blocks_stream(40, to_block)
+                        .await
+                        .map(|block| block.number)
+                        .collect::<Vec<_>>()
+                        .await
+                }
+            };
+
+            let (blocks, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(collect, drive)
+            })
+            .await
+            .unwrap();
+
+            assert_eq!(blocks, expected);
+            server.abort();
+        }
+
+        fn loopback_height_client(url: &str) -> HyperSyncClient {
+            HyperSyncClient {
+                chain: Arc::new(Chain::new(Blockchain::Arbitrum, 42161)),
+                client: Arc::new(json_client_with_retries(&url.parse().unwrap(), 0)),
+                blocks_task: TaskSlot::new(),
+                blocks_cancellation_token: None,
+                dex_event_tasks: AHashMap::new(),
+                tx: None,
+                pool_addresses: AHashMap::new(),
+                cancellation_token: CancellationToken::new(),
+            }
+        }
+
+        #[rstest]
+        fn live_block_page_advances_after_last_entry_at_each_height() {
+            let (response, _, _) = fee_protocol_page();
+            let page: Page = serde_json::from_value(response).unwrap();
+            let block = page.data[0].blocks[0];
+            let repeated_hash = B256::repeat_byte(0x22);
+
+            let repeated = HypersyncBlock {
+                hash: Some(repeated_hash),
+                ..block
+            };
+
+            let later = HypersyncBlock {
+                number: Some(42),
+                ..block
+            };
+
+            let expected = [
+                (
+                    40,
+                    42,
+                    block.hash.unwrap().to_string(),
+                    vec![repeated_hash.to_string()],
+                ),
+                (42, 45, block.hash.unwrap().to_string(), vec![]),
+            ];
+
+            let blocks = [later, block, repeated]
+                .into_iter()
+                .map(|block| transform_hypersync_block(Blockchain::Arbitrum, block).unwrap());
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            HyperSyncSender::Live(tx).send_block_page(blocks, Some(45), &CancellationToken::new());
+
+            let actual: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+                .map(|message| match message {
+                    HyperSyncMessage::Block {
+                        block: Some(block),
+                        repeated,
+                        next_block: Some(progress),
+                        ..
+                    } => {
+                        let hashes = repeated.into_iter().map(|entry| entry.hash).collect();
+                        (block.number, progress, block.hash, hashes)
+                    }
+                    _ => panic!("expected a block height with progress, received {message:?}"),
+                })
+                .collect();
+
+            assert_eq!(actual, expected);
+        }
+
+        #[rstest]
+        #[case::blocks(true)]
         #[case::dex_events(false)]
         #[tokio::test(start_paused = true)]
         async fn live_stream_retries_at_the_same_cursor_and_cancels(
@@ -1438,17 +1836,17 @@ mod tests {
                 tokio::spawn(HyperSyncClient::run_block_stream(
                     Blockchain::Arbitrum,
                     client,
-                    tx,
+                    HyperSyncSender::Blockchain(tx),
                     cancel.clone(),
                 ))
             } else {
                 tokio::spawn(HyperSyncClient::run_dex_event_stream(
-                    DEX,
                     client,
-                    tx,
+                    HyperSyncSender::Blockchain(tx),
                     DexEventStreamFilter::new(vec![(signature.clone(), vec![pool])]),
                     get_dex_extended(Blockchain::Arbitrum, &DEX).unwrap(),
                     Arc::new(AtomicU64::new(40)),
+                    None,
                     cancel.clone(),
                 ))
             };
@@ -1568,16 +1966,20 @@ mod tests {
             let stream = tokio::spawn(HyperSyncClient::run_block_stream(
                 Blockchain::Arbitrum,
                 client,
-                tx,
+                HyperSyncSender::Live(tx),
                 cancel.clone(),
             ));
 
             let (mut page, _, _) = fee_protocol_page();
             let block = page["data"][0]["blocks"][0].take();
-            page["data"][0]["blocks"] = json!([{"number": 39}, block]);
-            page["archive_height"] = json!(40);
+            page["data"][0]["blocks"] = json!([block, {"number": 41}]);
+            page["archive_height"] = json!(41);
+            page["next_block"] = json!(42);
 
             let drive = async {
+                request(&mut requests, "/height", None)
+                    .await
+                    .reply(Json(json!({})));
                 reject_and_await_retry(&mut requests, "/height", None)
                     .await
                     .reply(Json(json!({"height": 40})));
@@ -1586,8 +1988,8 @@ mod tests {
                     .reply(Json(page));
                 reject_and_await_retry(&mut requests, "/height", None)
                     .await
-                    .reply(Json(json!({"height": 41})));
-                request(&mut requests, "/query", Some(41)).await
+                    .reply(Json(json!({"height": 42})));
+                request(&mut requests, "/query", Some(42)).await
             };
 
             let pending = tokio::time::timeout(Duration::from_secs(10), drive)
@@ -1595,7 +1997,25 @@ mod tests {
                 .unwrap();
 
             match rx.try_recv().unwrap() {
-                BlockchainMessage::Block(block) => assert_eq!(block.number, 40),
+                HyperSyncMessage::Block {
+                    block: None,
+                    repeated,
+                    next_block: Some(40),
+                    ..
+                } => assert!(repeated.is_empty()),
+                event => panic!("unexpected blockchain message: {event:?}"),
+            }
+
+            match rx.try_recv().unwrap() {
+                HyperSyncMessage::Block {
+                    block: Some(block),
+                    repeated,
+                    next_block: Some(42),
+                    ..
+                } => {
+                    assert_eq!(block.number, 40);
+                    assert!(repeated.is_empty());
+                }
                 event => panic!("unexpected blockchain message: {event:?}"),
             }
 
@@ -1626,16 +2046,19 @@ mod tests {
             let (_, signature, pool) = fee_protocol_page();
 
             let stream = tokio::spawn(HyperSyncClient::run_dex_event_stream(
-                DEX,
                 client,
-                tx,
+                HyperSyncSender::Blockchain(tx),
                 DexEventStreamFilter::new(vec![(signature, vec![pool])]),
                 get_dex_extended(Blockchain::Arbitrum, &DEX).unwrap(),
                 Arc::new(AtomicU64::new(DEX_CURSOR_UNRESOLVED)),
+                None,
                 cancel.clone(),
             ));
 
             let drive = async {
+                request(&mut requests, "/height", None)
+                    .await
+                    .reply(Json(json!({"height": null})));
                 reject_and_await_retry(&mut requests, "/height", None)
                     .await
                     .reply(Json(json!({"height": 0})));
@@ -1676,7 +2099,7 @@ mod tests {
                 blocks_task: TaskSlot::new(),
                 blocks_cancellation_token: None,
                 dex_event_tasks: AHashMap::new(),
-                tx: Some(tx),
+                tx: Some(HyperSyncSender::Blockchain(tx)),
                 pool_addresses: AHashMap::new(),
                 cancellation_token: tokio_util::sync::CancellationToken::new(),
             };
