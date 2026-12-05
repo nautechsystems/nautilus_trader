@@ -1006,7 +1006,7 @@ fn instrument_id_to_contract(
         security_type: SecurityType::Stock,
         exchange: Exchange::from("SMART"),
         currency: Currency::from(""), // Will be resolved from contract details
-        primary_exchange: Exchange::from(exchange_str),
+        primary_exchange: stock_primary_exchange(exchange_str),
         ..Default::default()
     }
 }
@@ -1054,7 +1054,7 @@ fn instrument_id_to_ib_contract_raw(
         SecurityType::Stock => Contract {
             security_type,
             exchange: Exchange::from("SMART"),
-            primary_exchange: Exchange::from(exchange_str),
+            primary_exchange: stock_primary_exchange(exchange_str),
             local_symbol: local_symbol.to_string(),
             ..Default::default()
         },
@@ -1080,6 +1080,13 @@ fn instrument_id_to_ib_contract_raw(
     };
 
     Some(contract)
+}
+
+fn stock_primary_exchange(exchange: &str) -> Exchange {
+    match exchange {
+        "SMART" => Exchange::from(""),
+        exchange => Exchange::from(exchange),
+    }
 }
 
 /// Currency pair captures
@@ -1848,16 +1855,25 @@ mod tests {
     }
 
     #[rstest]
-    fn test_plain_symbol_on_smart_builds_a_stock_not_a_cfd() {
+    #[case::default_routing(None, "")]
+    #[case::provider_routing(Some("SMART"), "")]
+    #[case::explicit_listing(Some("ARCA"), "ARCA")]
+    fn test_plain_symbol_on_smart_builds_a_stock(
+        #[case] exchange: Option<&str>,
+        #[case] primary_exchange: &str,
+    ) {
         let instrument_id = InstrumentId::from("SPY.SMART");
 
         let contract = Symbology::new(SymbologyMethod::Simplified)
-            .contract(instrument_id, None)
+            .contract(instrument_id, exchange)
             .unwrap();
 
         assert_eq!(contract.security_type, SecurityType::Stock);
         assert_eq!(contract.symbol.as_str(), "SPY");
         assert_eq!(contract.exchange.as_str(), "SMART");
+        assert_eq!(contract.primary_exchange.as_str(), primary_exchange);
+        assert_eq!(contract.currency.as_str(), "");
+        assert_eq!(contract.local_symbol, "");
     }
 
     #[rstest]
@@ -2037,8 +2053,14 @@ mod tests {
     }
 
     #[rstest]
-    fn test_instrument_id_to_ib_contract_parses_raw_stock_symbol() {
-        let instrument_id = InstrumentId::from("AAPL=STK.NASDAQ");
+    #[case::listing("AAPL=STK.NASDAQ", "AAPL", "NASDAQ")]
+    #[case::smart("SPY=STK.SMART", "SPY", "")]
+    fn test_instrument_id_to_ib_contract_parses_raw_stock_symbol(
+        #[case] instrument_id: &str,
+        #[case] local_symbol: &str,
+        #[case] primary_exchange: &str,
+    ) {
+        let instrument_id = InstrumentId::from(instrument_id);
 
         let contract = Symbology::new(SymbologyMethod::Simplified)
             .contract(instrument_id, None)
@@ -2046,8 +2068,8 @@ mod tests {
 
         assert_eq!(contract.security_type, SecurityType::Stock);
         assert_eq!(contract.exchange.as_str(), "SMART");
-        assert_eq!(contract.primary_exchange.as_str(), "NASDAQ");
-        assert_eq!(contract.local_symbol.as_str(), "AAPL");
+        assert_eq!(contract.primary_exchange.as_str(), primary_exchange);
+        assert_eq!(contract.local_symbol, local_symbol);
         assert!(contract.symbol.as_str().is_empty());
     }
 
