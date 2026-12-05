@@ -658,7 +658,7 @@ const FUTURES_MONTH_CODES: &[(char, &str)] = &[
     ('Z', "12"),
 ];
 
-/// Returns the venue `symbol_to_mic_venue` maps the contract's symbol to, by prefix match.
+/// Returns the venue for the longest `symbol_to_mic_venue` prefix that matches the contract symbol.
 #[must_use]
 pub fn symbol_mic_venue(
     contract: &Contract,
@@ -667,7 +667,8 @@ pub fn symbol_mic_venue(
     let symbol = contract.symbol.as_str();
     symbol_to_mic_venue
         .iter()
-        .find(|(symbol_prefix, _)| symbol.starts_with(symbol_prefix.as_str()))
+        .filter(|(symbol_prefix, _)| symbol.starts_with(symbol_prefix.as_str()))
+        .max_by_key(|(symbol_prefix, _)| symbol_prefix.len())
         .map(|(_, symbol_venue)| symbol_venue.clone())
 }
 
@@ -1397,6 +1398,7 @@ mod tests {
 
     use super::{
         Symbology, exchange_to_mic_venue, instrument_id_to_contract, possible_exchanges_for_venue,
+        symbol_mic_venue,
     };
     use crate::config::SymbologyMethod;
 
@@ -1737,6 +1739,29 @@ mod tests {
     #[case("NYMEX", Some("XNYM"))]
     fn test_exchange_to_mic_venue(#[case] exchange: &str, #[case] expected: Option<&str>) {
         assert_eq!(exchange_to_mic_venue(exchange).as_deref(), expected);
+    }
+
+    #[rstest]
+    fn test_overlapping_symbol_prefixes_resolve_to_the_longest_match() {
+        let contract = Contract {
+            symbol: Symbol::from("SPYG"),
+            security_type: SecurityType::Stock,
+            ..Default::default()
+        };
+
+        // Repeat with independently seeded maps to catch first-match lookup
+        for _ in 0..64 {
+            let overrides = std::collections::HashMap::from([
+                ("SP".to_string(), "XNYS".to_string()),
+                ("SPY".to_string(), "ARCX".to_string()),
+                ("S".to_string(), "XNAS".to_string()),
+            ]);
+
+            assert_eq!(
+                symbol_mic_venue(&contract, &overrides).as_deref(),
+                Some("ARCX")
+            );
+        }
     }
 
     #[rstest]
