@@ -27,7 +27,7 @@ use nautilus_model::defi::DexType;
 pub struct DefiDataSubscriptionManager {
     block_demand_explicit: bool,
     block_demand_pool_events: bool,
-    block_feed_backend: Option<BlockFeedBackend>,
+    block_feed_state: Option<BlockFeedState>,
     pool_swap_event_encoded: AHashMap<DexType, String>,
     pool_mint_event_encoded: AHashMap<DexType, String>,
     pool_burn_event_encoded: AHashMap<DexType, String>,
@@ -61,13 +61,21 @@ impl DefiDataSubscriptionManager {
             BlockFeedOwner::PoolEvents => self.block_demand_pool_events = true,
         }
 
-        self.block_feed_backend
-            .is_none()
-            .then_some(preferred_backend)
+        self.block_feed_state.is_none().then_some(preferred_backend)
+    }
+
+    pub(crate) fn block_feed_rpc_pending(&mut self) {
+        self.block_feed_state = Some(BlockFeedState::RpcPending);
+    }
+
+    pub(crate) fn block_feed_reconnecting(&mut self) {
+        if self.block_feed_state == Some(BlockFeedState::Active(BlockFeedBackend::Rpc)) {
+            self.block_feed_rpc_pending();
+        }
     }
 
     pub(crate) fn block_feed_started(&mut self, backend: BlockFeedBackend) {
-        self.block_feed_backend = Some(backend);
+        self.block_feed_state = Some(BlockFeedState::Active(backend));
     }
 
     pub(crate) fn remove_block_demand(
@@ -82,20 +90,31 @@ impl DefiDataSubscriptionManager {
         if self.has_block_demand() {
             None
         } else {
-            self.block_feed_backend
+            self.block_feed_backend()
         }
     }
 
     pub(crate) fn block_feed_stopped(&mut self, backend: BlockFeedBackend) {
-        if self.block_feed_backend == Some(backend) {
-            self.block_feed_backend = None;
+        if self.block_feed_backend() == Some(backend) {
+            self.block_feed_state = None;
         }
     }
 
     pub(crate) fn clear_block_demand(&mut self) {
         self.block_demand_explicit = false;
         self.block_demand_pool_events = false;
-        self.block_feed_backend = None;
+        self.block_feed_state = None;
+    }
+
+    pub(crate) fn has_explicit_block_demand(&self) -> bool {
+        self.block_demand_explicit
+    }
+
+    fn block_feed_backend(&self) -> Option<BlockFeedBackend> {
+        self.block_feed_state.map(|state| match state {
+            BlockFeedState::RpcPending => BlockFeedBackend::Rpc,
+            BlockFeedState::Active(backend) => backend,
+        })
     }
 
     pub(crate) fn has_pool_event_subscriptions(&self) -> bool {
@@ -694,6 +713,12 @@ pub(crate) enum BlockFeedBackend {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockFeedState {
+    RpcPending,
+    Active(BlockFeedBackend),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BlockFeedOwner {
     Explicit,
     PoolEvents,
@@ -895,7 +920,7 @@ mod tests {
 
         assert!(!manager.block_demand_explicit);
         assert!(!manager.block_demand_pool_events);
-        assert_eq!(manager.block_feed_backend, None);
+        assert_eq!(manager.block_feed_state, None);
         assert_eq!(
             manager.add_block_demand(BlockFeedOwner::Explicit, backend),
             Some(backend)

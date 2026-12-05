@@ -27,7 +27,7 @@ use crate::rpc::{
 
 #[derive(Debug)]
 pub struct BaseRpcClient {
-    base_client: CoreBlockchainRpcClient,
+    pub(in crate::rpc) base_client: CoreBlockchainRpcClient,
 }
 
 impl BaseRpcClient {

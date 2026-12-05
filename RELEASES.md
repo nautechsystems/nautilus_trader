@@ -52,6 +52,7 @@ Released on TBD (UTC).
 - Fixed blockchain HyperSync live feeds starting at genesis when the height response omits the height
 - Fixed blockchain live pool events waiting indefinitely for skipped or missed HyperSync blocks
 - Fixed blockchain pool snapshot height failures stopping live data
+- Fixed missing HyperSync fallback after blockchain RPC subscription failures for `SubscribeBlocks`
 - Fixed Bybit duplicate `OrderAccepted` for reconciled orders that are later canceled or filled
 - Fixed Bybit portfolio margin account state missing USD margin and WebSocket Spot order locks
 - Fixed Deribit data and execution repeated connect reporting ready while the WebSocket is reconnecting

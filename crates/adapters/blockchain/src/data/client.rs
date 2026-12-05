@@ -54,6 +54,8 @@ use crate::{
     hypersync::client::HyperSyncMessage,
     rpc::{
         BlockchainRpcClient,
+        core::RpcStreamUpdate,
+        error::BlockchainRpcClientError,
         types::{BlockchainMessage, RpcEventType},
     },
 };
@@ -192,10 +194,9 @@ impl BlockchainDataClient {
         let mut hypersync_next_block = 0;
 
         loop {
-            let next_block = core_client
-                .rpc_client
-                .is_none()
-                .then_some(hypersync_next_block);
+            let hypersync = core_client.rpc_client.is_none()
+                || core_client.hypersync_client.blocks_subscription().is_some();
+            let next_block = hypersync.then_some(hypersync_next_block);
 
             tokio::select! {
                 () = cancellation_token.cancelled() => {
@@ -228,7 +229,7 @@ impl BlockchainDataClient {
                                     log::error!("Error processing subscribe command: {e}");
                                 }
 
-                                if core_client.rpc_client.is_none()
+                                if next_block.is_some()
                                     && core_client.hypersync_client.blocks_subscription().is_none()
                                 {
                                     pending_pool_messages.clear();
@@ -284,20 +285,36 @@ impl BlockchainDataClient {
                 }
                 msg = async {
                     match core_client.rpc_client {
-                        Some(ref mut rpc_client) => rpc_client.next_rpc_message().await,
+                        Some(ref mut rpc_client) => rpc_client.next_rpc_update().await,
                         None => std::future::pending().await,  // Never resolves
                     }
                 } => {
-                    // This branch only fires when we actually receive a message
                     match msg {
-                        Ok(msg) => {
+                        Ok(RpcStreamUpdate::Message(msg)) => {
                             Self::process_live_blockchain_message(
                                 msg,
                                 &mut core_client,
                                 &mut pending_pool_messages,
-                                None,
+                                next_block,
                             )
                             .await;
+                        }
+                        Ok(RpcStreamUpdate::Reconnected { block_confirmed }) => {
+                            if !block_confirmed {
+                                core_client.subscription_manager.block_feed_reconnecting();
+                            }
+                        }
+                        Ok(RpcStreamUpdate::BlockSubscriptionConfirmed) => {
+                            core_client.subscription_manager.block_feed_started(BlockFeedBackend::Rpc);
+                            log::debug!("Subscribed to blocks via RPC");
+                        }
+                        Ok(RpcStreamUpdate::BlockSubscriptionFailed(error)) => {
+                            if let Err(e) = Self::handle_rpc_block_feed_failure(&mut core_client, error).await {
+                                log::error!("Error establishing RPC block feed: {e}");
+                            }
+                        }
+                        Ok(RpcStreamUpdate::PoolSubscriptionFailed(error)) => {
+                            log::error!("Error establishing RPC pool feed: {error}");
                         }
                         Err(e) => {
                             log::error!("Error processing RPC message: {e}");
@@ -1143,17 +1160,29 @@ impl BlockchainDataClient {
             Self::subscribe_block_feed(core_client, BlockFeedOwner::PoolEvents).await?;
         }
 
+        let mut failures = Vec::new();
+
         if let Some(ref mut rpc) = core_client.rpc_client {
             for (event_type, addresses, event_signature) in updates {
-                if let Some(event_signature) = event_signature {
-                    rpc.subscribe_pool_events(event_type, &addresses, event_signature)
-                        .await?;
+                if let Some(event_signature) = event_signature
+                    && let Err(e) = rpc
+                        .subscribe_pool_events(event_type, &addresses, event_signature)
+                        .await
+                {
+                    failures.push(format!("{event_type:?} ({e})"));
                 }
             }
         }
 
         if !has_pool_event_subscriptions {
             Self::unsubscribe_block_feed(core_client, BlockFeedOwner::PoolEvents).await?;
+        }
+
+        if !failures.is_empty() {
+            anyhow::bail!(
+                "RPC pool subscription updates failed for {}",
+                failures.join(", ")
+            );
         }
 
         Ok(())
@@ -1210,40 +1239,48 @@ impl BlockchainDataClient {
             return Ok(());
         };
 
-        let started_backend = match backend {
+        match backend {
             BlockFeedBackend::Rpc => {
                 let Some(rpc) = core_client.rpc_client.as_mut() else {
                     anyhow::bail!("RPC block feed selected without an RPC client")
                 };
 
-                match rpc.subscribe_blocks().await {
-                    Ok(()) => {
-                        log::debug!("Successfully subscribed to blocks via RPC");
-                        BlockFeedBackend::Rpc
-                    }
-                    Err(e) if owner == BlockFeedOwner::Explicit => {
-                        log::warn!(
-                            "RPC blocks subscription failed: {e}, falling back to HyperSync"
-                        );
-                        core_client.hypersync_client.subscribe_blocks();
-                        tokio::task::yield_now().await;
-                        BlockFeedBackend::HyperSync
-                    }
-                    Err(e) => return Err(e.into()),
+                if let Err(e) = rpc.subscribe_blocks().await {
+                    return Self::handle_rpc_block_feed_failure(core_client, e).await;
                 }
-            }
-            BlockFeedBackend::HyperSync => {
-                log::debug!("Subscribing to blocks via HyperSync");
-                core_client.hypersync_client.subscribe_blocks();
-                tokio::task::yield_now().await;
-                BlockFeedBackend::HyperSync
-            }
-        };
 
+                core_client.subscription_manager.block_feed_rpc_pending();
+            }
+            BlockFeedBackend::HyperSync => Self::start_hypersync_block_feed(core_client).await,
+        }
+
+        Ok(())
+    }
+
+    async fn handle_rpc_block_feed_failure(
+        core_client: &mut BlockchainDataClientCore,
+        error: BlockchainRpcClientError,
+    ) -> anyhow::Result<()> {
         core_client
             .subscription_manager
-            .block_feed_started(started_backend);
+            .block_feed_stopped(BlockFeedBackend::Rpc);
+
+        if !core_client.subscription_manager.has_explicit_block_demand() {
+            return Err(error.into());
+        }
+
+        log::warn!("RPC blocks subscription failed: {error}, falling back to HyperSync");
+        Self::start_hypersync_block_feed(core_client).await;
         Ok(())
+    }
+
+    async fn start_hypersync_block_feed(core_client: &mut BlockchainDataClientCore) {
+        log::debug!("Subscribing to blocks via HyperSync");
+        core_client.hypersync_client.subscribe_blocks();
+        tokio::task::yield_now().await;
+        core_client
+            .subscription_manager
+            .block_feed_started(BlockFeedBackend::HyperSync);
     }
 
     async fn unsubscribe_block_feed(
@@ -1647,6 +1684,18 @@ mod tests {
         run_live_data_test("stopped_block_feed_child");
     }
 
+    #[cfg(not(any(madsim, feature = "turmoil")))]
+    #[rstest]
+    fn rejected_explicit_block_subscription_starts_hypersync() {
+        run_live_data_test("rejected_explicit_block_subscription_child");
+    }
+
+    #[cfg(not(madsim))]
+    #[rstest]
+    fn rpc_pool_update_reports_each_failed_filter() {
+        run_live_data_test("rpc_pool_update_reports_each_failed_filter_child");
+    }
+
     #[cfg(not(madsim))]
     fn run_live_data_test(name: &str) {
         let executable = std::env::current_exe().unwrap();
@@ -1663,6 +1712,251 @@ mod tests {
             stdout.contains(&format!("test {child_test} ... ok")),
             "{stdout}"
         );
+    }
+
+    #[cfg(not(madsim))]
+    #[ignore = "runs only in the isolated process with a dummy HyperSync token"]
+    #[tokio::test]
+    async fn rpc_pool_update_reports_each_failed_filter_child() {
+        let mut chain = Chain::from_chain_id(1).unwrap().clone();
+        chain.hypersync_url = Some("http://127.0.0.1:1".to_string());
+        let config = BlockchainDataClientConfig::builder()
+            .chain(Arc::new(chain))
+            .http_rpc_url("http://127.0.0.1:1".into())
+            .wss_rpc_url("ws://127.0.0.1:1".into())
+            .use_hypersync_for_live_data(false)
+            .build();
+        let mut core =
+            BlockchainDataClientCore::new(config, None, None, CancellationToken::new()).unwrap();
+        let dex_id = DexType::UniswapV3;
+        let dex = get_dex_extended(core.chain.name, &dex_id).unwrap();
+        let manager = &mut core.subscription_manager;
+        manager.register_dex_for_subscriptions(
+            dex_id,
+            dex.swap_created_event.as_ref(),
+            dex.mint_created_event.as_ref(),
+            dex.burn_created_event.as_ref(),
+            dex.collect_created_event.as_ref(),
+            dex.flash_created_event.as_deref(),
+        );
+        manager.block_feed_started(BlockFeedBackend::Rpc);
+        manager.subscribe_swaps(dex_id, address!("1111111111111111111111111111111111111111"));
+        manager.subscribe_flashes(dex_id, address!("2222222222222222222222222222222222222222"));
+
+        let error = BlockchainDataClient::update_rpc_pool_event_subscriptions(&mut core, dex_id)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "RPC pool subscription updates failed for PoolSwap(UniswapV3) (Client error: Client not connected), PoolFlash(UniswapV3) (Client error: Client not connected)",
+        );
+    }
+
+    #[cfg(not(any(madsim, feature = "turmoil")))]
+    #[ignore = "runs only in the isolated process with a dummy HyperSync token"]
+    #[tokio::test]
+    async fn rejected_explicit_block_subscription_child() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+        let height_requested = Arc::new(tokio::sync::Notify::new());
+        let notify = Arc::clone(&height_requested);
+        let app = Router::new().route(
+            "/height",
+            get(move || {
+                let notify = Arc::clone(&notify);
+                async move {
+                    notify.notify_one();
+                    StatusCode::BAD_REQUEST
+                }
+            }),
+        );
+
+        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_url = format!("http://{}", http.local_addr().unwrap());
+
+        let http_server = tokio::spawn(async move { axum::serve(http, app).await.unwrap() });
+
+        let pool = weth_usdt_pool();
+        let pool_address = pool.pool_identifier.to_address().unwrap();
+        let flash_topic =
+            alloy::primitives::keccak256(b"Flash(address,address,uint256,uint256,uint256,uint256)");
+        let previous_hash = B256::repeat_byte(0x40);
+        let pending_hash = B256::repeat_byte(0x42);
+        let send_logs = Arc::new(tokio::sync::Notify::new());
+        let logs_ready = Arc::clone(&send_logs);
+
+        let ws = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let wss_rpc_url = format!("ws://{}", ws.local_addr().unwrap());
+        let cancel = CancellationToken::new();
+        let ws_cancel = cancel.clone();
+
+        let ws_server = tokio::spawn(async move {
+            let (stream, _) = ws.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            let request = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+            assert_eq!(request["method"], "eth_subscribe");
+            assert_eq!(
+                request["params"],
+                serde_json::json!(["logs", {
+                    "address": [format!("{pool_address:?}")],
+                    "topics": [flash_topic.to_string()],
+                }]),
+            );
+            let ack = serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": "0x1"});
+            socket
+                .send(Message::Text(ack.to_string().into()))
+                .await
+                .unwrap();
+
+            let request = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+            assert_eq!(request["method"], "eth_subscribe");
+            assert_eq!(request["params"], serde_json::json!(["newHeads"]));
+            let rejection = serde_json::json!({
+                "jsonrpc": "2.0", "id": request["id"],
+                "error": {"code": -32602, "message": "Invalid params"},
+            });
+            socket
+                .send(Message::Text(rejection.to_string().into()))
+                .await
+                .unwrap();
+            logs_ready.notified().await;
+
+            for (block_number, hash, log_index) in [(42, pending_hash, 0), (40, previous_hash, 1)] {
+                let log = serde_json::json!({
+                    "jsonrpc": "2.0", "method": "eth_subscription",
+                    "params": {
+                        "subscription": "0x1",
+                        "result": {
+                            "removed": false,
+                            "address": format!("{pool_address:?}"),
+                            "blockNumber": format!("0x{block_number:x}"),
+                            "blockHash": hash.to_string(),
+                            "transactionHash": B256::repeat_byte(0x11).to_string(),
+                            "transactionIndex": "0x0",
+                            "logIndex": format!("0x{log_index:x}"),
+                            "data": format!("0x{}", "00".repeat(128)),
+                            "topics": [flash_topic.to_string(), B256::ZERO.to_string(), B256::ZERO.to_string()]
+                        }
+                    }
+                });
+                socket
+                    .send(Message::Text(log.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+
+            ws_cancel.cancelled().await;
+        });
+
+        let mut chain = Chain::from_chain_id(1).unwrap().clone();
+        chain.hypersync_url = Some(http_url.clone());
+        let config = BlockchainDataClientConfig::builder()
+            .chain(Arc::new(chain))
+            .http_rpc_url(http_url.into())
+            .wss_rpc_url(wss_rpc_url.into())
+            .use_hypersync_for_live_data(false)
+            .build();
+        let (data_tx, mut data_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut core =
+            BlockchainDataClientCore::new(config, None, Some(data_tx.into()), cancel.clone())
+                .unwrap();
+        core.cache.add_pool(pool.as_ref().clone()).await.unwrap();
+        let block = test_block(42, &pending_hash.to_string(), 42);
+        core.cache.cache_block_metadata(&block).unwrap();
+        let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (hypersync_tx, hypersync_rx) = tokio::sync::mpsc::unbounded_channel();
+        core.hypersync_client.set_live_sender(hypersync_tx.clone());
+        let rpc = core.rpc_client.as_mut().unwrap();
+        rpc.connect().await.unwrap();
+        rpc.subscribe_pool_events(
+            RpcEventType::PoolFlash(DexType::UniswapV3),
+            &[pool_address],
+            flash_topic.to_string(),
+        )
+        .await
+        .unwrap();
+
+        let process = tokio::spawn(BlockchainDataClient::process_messages(
+            core,
+            command_rx,
+            hypersync_rx,
+            cancel.clone(),
+        ));
+
+        let command = SubscribeBlocks::new(
+            Blockchain::Ethereum,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        );
+
+        command_tx
+            .send(DefiDataCommand::Subscribe(DefiSubscribeCommand::Blocks(
+                command,
+            )))
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), height_requested.notified())
+            .await
+            .expect("HyperSync did not start after RPC rejected the block subscription");
+
+        let subscription = cancel.child_token();
+        hypersync_tx
+            .send(HyperSyncMessage::Block {
+                block: Some(test_block(40, &previous_hash.to_string(), 40)),
+                repeated: vec![],
+                next_block: Some(41),
+                subscription: subscription.clone(),
+            })
+            .unwrap();
+
+        let marker = tokio::time::timeout(Duration::from_secs(5), data_rx.recv())
+            .await
+            .unwrap();
+        assert!(
+            matches!(marker, Some(DataEvent::DeFi(DefiData::Block(block))) if block.number == 40)
+        );
+
+        send_logs.notify_one();
+        let previous = tokio::time::timeout(Duration::from_secs(5), data_rx.recv())
+            .await
+            .unwrap();
+        assert!(matches!(
+            previous,
+            Some(DataEvent::DeFi(DefiData::PoolFlash(event)))
+                if event.block == 40 && event.log_index == 1 && event.ts_event == UnixNanos::from(40)
+        ));
+
+        hypersync_tx
+            .send(HyperSyncMessage::Block {
+                block: None,
+                repeated: vec![],
+                next_block: Some(43),
+                subscription,
+            })
+            .unwrap();
+
+        let event = tokio::time::timeout(Duration::from_secs(5), data_rx.recv())
+            .await
+            .unwrap();
+
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), process)
+            .await
+            .unwrap()
+            .unwrap();
+        ws_server.await.unwrap();
+        http_server.abort();
+        assert!(matches!(
+            event,
+            Some(DataEvent::DeFi(DefiData::PoolFlash(event)))
+                if event.block == 42 && event.log_index == 0 && event.ts_event == UnixNanos::from(42)
+        ));
     }
 
     #[cfg(not(madsim))]

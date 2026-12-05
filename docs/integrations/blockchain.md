@@ -426,6 +426,10 @@ Pool discovery:
 - `use_hypersync_for_live_data = false`: use WSS RPC block and pool-log subscriptions for live
   swaps, liquidity updates, fee collections, flash events, and fee-protocol events.
 
+WSS RPC subscriptions become active when the node confirms them. For `SubscribeBlocks`, the block
+feed falls back to HyperSync if the RPC send fails or the node rejects the subscription. The adapter
+logs failures for pool-log subscriptions and for block feeds requested only by pool subscriptions.
+
 HyperSync live streams recover from failed requests without a new subscription.
 
 - **Request retries**: The HTTP client first retries transient failures. When a height or data

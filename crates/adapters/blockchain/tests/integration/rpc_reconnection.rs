@@ -30,7 +30,10 @@ use std::{
 
 use alloy::primitives::address;
 use futures_util::{SinkExt, StreamExt};
-use nautilus_blockchain::rpc::{core::CoreBlockchainRpcClient, types::RpcEventType};
+use nautilus_blockchain::rpc::{
+    core::CoreBlockchainRpcClient,
+    types::{BlockchainMessage, RpcEventType},
+};
 use nautilus_common::{
     live::runner::replace_system_event_sender,
     messages::{SystemEvent, system::SocketState},
@@ -45,7 +48,7 @@ use tokio_tungstenite::{accept_async, tungstenite::Message};
 use turmoil::{Builder, net};
 use ustr::Ustr;
 
-/// Simulates a blockchain RPC node that handles eth_subscribe and sends block notifications.
+/// Simulates a blockchain RPC node that handles `eth_subscribe` and sends block notifications.
 async fn blockchain_rpc_server(
     counter: Arc<AtomicUsize>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -416,7 +419,12 @@ fn test_rpc_reconnect_with_unconfirmed_subscription_creates_single_subscription(
 }
 
 #[rstest]
-fn test_rpc_reconnect_resends_sent_but_unconfirmed_subscription() {
+#[case::unconfirmed(false, 2)]
+#[case::queued_data(true, 1)]
+fn test_rpc_reconnect_drains_old_data_and_resends_subscription(
+    #[case] queued_data: bool,
+    #[case] first_block: u64,
+) {
     let subscribes_seen = Arc::new(AtomicUsize::new(0));
     let server_count = Arc::clone(&subscribes_seen);
     let mut sim = Builder::new().build();
@@ -426,13 +434,24 @@ fn test_rpc_reconnect_resends_sent_but_unconfirmed_subscription() {
         async move {
             let listener = net::TcpListener::bind("0.0.0.0:8545").await?;
 
-            // First connection: read the subscribe, hold its confirmation, then drop
-            if let Ok((stream, _)) = listener.accept().await
-                && let Ok(mut ws) = accept_async(stream).await
-            {
-                let _ = ws.next().await;
-                tokio::time::sleep(Duration::from_millis(300)).await;
+            let (stream, _) = listener.accept().await?;
+            let mut old_socket = accept_async(stream).await?;
+            let request: serde_json::Value =
+                serde_json::from_str(&old_socket.next().await.unwrap()?.into_text()?)?;
+
+            if queued_data {
+                let response = subscribe_confirmation_json(&request["id"], "0x1");
+                let notification = block_notification_json("0x1");
+                old_socket
+                    .send(Message::Text(response.to_string().into()))
+                    .await?;
+                old_socket
+                    .send(Message::Text(notification.to_string().into()))
+                    .await?;
             }
+
+            old_socket.close(None).await?;
+            drop(old_socket);
 
             // Second connection: confirm every subscribe and notify per id
             if let Ok((stream, _)) = listener.accept().await
@@ -454,7 +473,8 @@ fn test_rpc_reconnect_resends_sent_but_unconfirmed_subscription() {
                         let _ = ws.send(Message::Text(response.to_string().into())).await;
 
                         tokio::time::sleep(Duration::from_millis(50)).await;
-                        let notification = block_notification_json(&sid);
+                        let mut notification = block_notification_json(&sid);
+                        notification["params"]["result"]["number"] = serde_json::json!("0x2");
                         let _ = ws
                             .send(Message::Text(notification.to_string().into()))
                             .await;
@@ -467,21 +487,51 @@ fn test_rpc_reconnect_resends_sent_but_unconfirmed_subscription() {
     });
 
     sim.client("client", async move {
-        let chain = Chain::new(Blockchain::Ethereum, 1);
-        let mut rpc_client =
-            CoreBlockchainRpcClient::new(chain, "ws://rpc-node:8545".to_string(), None);
-
+        let TestRpcClient {
+            mut rpc_client,
+            mut system_rx,
+            registry: _registry,
+            endpoint,
+        } = setup_test_client().await;
         rpc_client.connect().await.expect("Should connect");
+        wait_for_socket_state(
+            &mut system_rx,
+            endpoint,
+            SocketState::Connected,
+            "connected",
+        )
+        .await;
         rpc_client
             .subscribe_blocks()
             .await
             .expect("Should subscribe");
 
-        // Recovery must resend the stale pending request exactly once
-        let msg = tokio::time::timeout(Duration::from_secs(8), rpc_client.next_rpc_message())
-            .await
-            .expect("timed out waiting for block after recovery");
-        assert!(msg.is_ok(), "Should receive block after recovery resends");
+        wait_for_socket_state(
+            &mut system_rx,
+            endpoint,
+            SocketState::Disconnected,
+            "disconnected",
+        )
+        .await;
+        wait_for_socket_state(
+            &mut system_rx,
+            endpoint,
+            SocketState::Connected,
+            "reconnected",
+        )
+        .await;
+
+        for expected in first_block..=2 {
+            let message =
+                tokio::time::timeout(Duration::from_secs(5), rpc_client.next_rpc_message())
+                    .await??;
+
+            let BlockchainMessage::Block(block) = message else {
+                panic!("expected block")
+            };
+
+            assert_eq!(block.number, expected);
+        }
 
         Ok(())
     });

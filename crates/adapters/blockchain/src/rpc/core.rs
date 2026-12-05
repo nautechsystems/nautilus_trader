@@ -14,9 +14,10 @@
 // -------------------------------------------------------------------------------------------------
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     fmt::Debug,
     sync::Arc,
+    time::Duration,
 };
 
 use alloy::primitives::Address;
@@ -33,8 +34,12 @@ use nautilus_model::defi::{
 };
 use nautilus_network::{
     RECONNECTED,
+    dst::time,
+    error::SendError,
     http::create_standard_nautilus_headers,
-    websocket::{TransportBackend, WebSocketClient, WebSocketConfig, channel_message_handler},
+    websocket::{
+        TransportBackend, WebSocketClient, WebSocketConfig, channel_epoch_message_handler,
+    },
 };
 use tokio_tungstenite::tungstenite::Message;
 
@@ -49,6 +54,8 @@ use crate::rpc::{
         is_unsubscribe_confirmation_response,
     },
 };
+
+const RPC_CONNECT_TIMEOUT_MS: u64 = 10_000;
 
 /// Core implementation of a blockchain RPC client that serves as the base for all chain-specific clients.
 ///
@@ -69,20 +76,41 @@ pub struct CoreBlockchainRpcClient {
     pending_subscription_request: HashMap<u64, (RpcEventType, u64)>,
     /// Request ids pruned by reconnect whose confirmations arrive too late to act on.
     dead_subscription_requests: HashSet<u64>,
-    /// Maps active subscription IDs to their corresponding event types for message
-    /// deserialization.
-    subscription_event_types: HashMap<String, RpcEventType>,
+    /// Tracks active subscription IDs with event type and owning connection epoch.
+    subscription_event_types: HashMap<String, (RpcEventType, u64)>,
     /// The active WebSocket client connection.
     wss_client: Option<Arc<WebSocketClient>>,
     /// Channel receiver for consuming WebSocket messages.
-    wss_consumer_rx: Option<tokio::sync::mpsc::UnboundedReceiver<Message>>,
+    wss_consumer_rx: Option<tokio::sync::mpsc::UnboundedReceiver<(u64, Message)>>,
     /// Tracks desired subscriptions that need to be re-established on reconnection.
-    subscriptions: Arc<tokio::sync::RwLock<HashMap<RpcEventType, RpcSubscription>>>,
+    subscriptions: HashMap<RpcEventType, RpcSubscription>,
     /// WebSocket transport backend (defaults to `Sockudo`).
     transport_backend: TransportBackend,
     /// Optional proxy URL for the WebSocket connection.
     proxy_url: Option<SecretString>,
     socket_control: Option<SocketControl>,
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep market data inline on the receive path"
+)]
+pub(crate) enum RpcStreamUpdate {
+    Message(BlockchainMessage),
+    Reconnected { block_confirmed: bool },
+    BlockSubscriptionConfirmed,
+    BlockSubscriptionFailed(BlockchainRpcClientError),
+    PoolSubscriptionFailed(BlockchainRpcClientError),
+}
+
+impl RpcStreamUpdate {
+    fn subscription_failed(event_type: RpcEventType, error: BlockchainRpcClientError) -> Self {
+        if event_type == RpcEventType::NewBlock {
+            Self::BlockSubscriptionFailed(error)
+        } else {
+            Self::PoolSubscriptionFailed(error)
+        }
+    }
 }
 
 impl Debug for CoreBlockchainRpcClient {
@@ -108,12 +136,12 @@ impl Debug for CoreBlockchainRpcClient {
                 "wss_consumer_rx",
                 &self.wss_consumer_rx.as_ref().map(|_| "<Receiver>"),
             )
-            .field("confirmed_subscriptions", &"<RwLock<HashMap>>")
+            .field("subscription_count", &self.subscriptions.len())
             .finish()
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct RpcSubscription {
     name: String,
     filter: Option<serde_json::Value>,
@@ -133,6 +161,7 @@ impl RpcSubscription {
             .map(|address| format!("{address:?}"))
             .collect();
         addresses.sort();
+        addresses.dedup();
 
         Self {
             name: "logs".to_string(),
@@ -164,7 +193,7 @@ impl CoreBlockchainRpcClient {
             dead_subscription_requests: HashSet::new(),
             subscription_event_types: HashMap::new(),
             wss_consumer_rx: None,
-            subscriptions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            subscriptions: HashMap::new(),
             transport_backend: TransportBackend::default(),
             proxy_url: proxy_url.map(SecretString::from),
             socket_control: None,
@@ -197,7 +226,7 @@ impl CoreBlockchainRpcClient {
     ///
     /// Returns an error if the WebSocket connection fails.
     pub async fn connect(&mut self) -> anyhow::Result<()> {
-        let (handler, rx) = channel_message_handler();
+        let (handler, rx) = channel_epoch_message_handler();
 
         // Most blockchain RPC nodes require a heartbeat to keep the connection alive
         let heartbeat_interval = 30;
@@ -208,7 +237,7 @@ impl CoreBlockchainRpcClient {
             headers,
             heartbeat_interval_secs: Some(heartbeat_interval),
             heartbeat_payload: None,
-            connect_timeout_ms: Some(10_000),
+            connect_timeout_ms: Some(RPC_CONNECT_TIMEOUT_MS),
             reconnect_delay_initial_ms: Some(1_000),
             reconnect_delay_max_ms: Some(30_000),
             reconnect_backoff_factor: Some(2.0),
@@ -226,9 +255,9 @@ impl CoreBlockchainRpcClient {
             max_frame_size_bytes: None,
         };
 
-        let client = WebSocketClient::builder()
+        let client = WebSocketClient::epoch_builder()
             .config(config)
-            .message_handler(handler)
+            .epoch_handler(handler)
             .maybe_state_sink(self.socket_control.as_ref().map(SocketControl::sink))
             .connect()
             .await?;
@@ -249,12 +278,20 @@ impl CoreBlockchainRpcClient {
         event_type: RpcEventType,
         subscription: RpcSubscription,
     ) -> Result<(), BlockchainRpcClientError> {
-        if self.subscriptions.read().await.contains_key(&event_type) {
+        if self.subscriptions.contains_key(&event_type) {
             return Ok(());
         }
 
-        self.send_subscription_request(event_type, subscription)
+        self.subscriptions.insert(event_type, subscription.clone());
+        if let Err(e) = self
+            .send_subscription_request(event_type, &subscription)
             .await
+        {
+            self.subscriptions.remove(&event_type);
+            return Err(e);
+        }
+
+        Ok(())
     }
 
     async fn replace_subscription(
@@ -262,83 +299,109 @@ impl CoreBlockchainRpcClient {
         event_type: RpcEventType,
         subscription: RpcSubscription,
     ) -> Result<(), BlockchainRpcClientError> {
+        if self.subscriptions.get(&event_type) == Some(&subscription) {
+            return Ok(());
+        }
+
         self.unsubscribe_event_type(event_type).await?;
-        self.send_subscription_request(event_type, subscription)
-            .await
+        self.subscribe_events(event_type, subscription).await
     }
 
     async fn send_subscription_request(
         &mut self,
         event_type: RpcEventType,
-        subscription: RpcSubscription,
+        subscription: &RpcSubscription,
     ) -> Result<(), BlockchainRpcClientError> {
-        if let Some(client) = &self.wss_client {
-            log::debug!(
-                "Subscribing to '{}' on chain '{}'",
-                subscription.name,
-                self.chain.name
-            );
-            let msg = serde_json::json!({
-                "method": "eth_subscribe",
-                "id": self.request_id,
-                "jsonrpc": "2.0",
-                "params": subscription.params()
-            });
-            let request_id = self.request_id;
-            let connection_epoch = client.connection_epoch();
-            self.request_id += 1;
+        let Some(client) = &self.wss_client else {
+            return Err(BlockchainRpcClientError::ClientError(String::from(
+                "Client not connected",
+            )));
+        };
 
-            // Track desired first so a cancelled send is still retried by recovery
-            self.subscriptions
-                .write()
-                .await
-                .insert(event_type, subscription);
+        log::debug!(
+            "Subscribing to '{}' on chain '{}'",
+            subscription.name,
+            self.chain.name
+        );
+        let request_id = self.request_id;
+        self.request_id += 1;
+        let message = serde_json::json!({
+            "method": "eth_subscribe",
+            "id": request_id,
+            "jsonrpc": "2.0",
+            "params": subscription.params()
+        });
 
-            // Yield before recording: the send below must not suspend before queueing
-            tokio::task::yield_now().await;
+        // Yield before recording so cancelling recovery here leaves the request eligible to retry
+        tokio::task::yield_now().await;
 
-            // Record before sending: a cancelled send still wrote its frame
+        let mut retry = true;
+
+        let result = loop {
+            let connection_epoch = match Self::wait_for_subscription_epoch(client).await {
+                Ok(epoch) => epoch,
+                Err(e) => break Err(e),
+            };
+
             self.pending_subscription_request
                 .insert(request_id, (event_type, connection_epoch));
+            // With no rate-limit keys, only a connection change can suspend before enqueue.
+            // A cooperative yield could otherwise strand pending state on the active epoch.
+            let result = tokio::task::unconstrained(client.send_text_on_connection(
+                message.to_string(),
+                None,
+                connection_epoch,
+            ))
+            .await;
 
-            if let Err(e) = client
-                .send_text_on_connection(msg.to_string(), None, connection_epoch)
-                .await
-            {
-                log::error!("Error sending subscribe message: {e:?}");
-                self.pending_subscription_request.remove(&request_id);
+            if !retry || !matches!(result, Err(SendError::ConnectionChanged)) {
+                break result;
             }
 
-            Ok(())
-        } else {
-            Err(BlockchainRpcClientError::ClientError(String::from(
-                "Client not connected",
-            )))
-        }
+            // The writer did not queue a frame on the replacement connection
+            self.pending_subscription_request.remove(&request_id);
+            retry = false;
+        };
+
+        result.map_err(|e| {
+            self.pending_subscription_request.remove(&request_id);
+            BlockchainRpcClientError::ClientError(format!(
+                "Sending RPC subscription for {event_type:?} failed: {e}"
+            ))
+        })
     }
 
-    /// Re-establishes all confirmed subscriptions after reconnection.
-    async fn resubscribe_all(&mut self) {
-        // Prior connection is dead so its server ids stay stale
-        self.subscription_event_types.clear();
+    async fn wait_for_subscription_epoch(client: &WebSocketClient) -> Result<u64, SendError> {
+        time::timeout(Duration::from_millis(RPC_CONNECT_TIMEOUT_MS), async {
+            loop {
+                // Sample the epoch first so a concurrent reconnect cannot bind pending state
+                // to a writer whose connection has not become active.
+                let epoch = client.connection_epoch();
+                let mode = client.connection_mode();
+                if mode.is_active() {
+                    return Ok(epoch);
+                }
 
-        // Stale requests must not block their resend
-        if let Some(client) = &self.wss_client {
-            let connection_epoch = client.connection_epoch();
-            let dead: Vec<u64> = self
-                .pending_subscription_request
-                .iter()
-                .filter(|(_, (_, pending_epoch))| *pending_epoch != connection_epoch)
-                .map(|(request_id, _)| *request_id)
-                .collect();
-            self.dead_subscription_requests.extend(dead);
+                if mode.is_terminal() {
+                    return Err(SendError::Closed);
+                }
+
+                time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .map_err(|_| SendError::Timeout)?
+    }
+
+    fn reset_subscriptions_after_reconnect(&mut self, connection_epoch: u64) {
+        // The replacement reader can deliver a confirmation before the reconnect marker
+        self.subscription_event_types
+            .retain(|_, (_, epoch)| *epoch == connection_epoch);
+        self.dead_subscription_requests.extend(
             self.pending_subscription_request
-                .retain(|_, (_, pending_epoch)| *pending_epoch == connection_epoch);
-        } else {
-            self.pending_subscription_request.clear();
-        }
-
-        self.ensure_subscribed().await;
+                .extract_if(|_, (_, epoch)| *epoch != connection_epoch)
+                .map(|(request_id, _)| request_id),
+        );
     }
 
     /// Sends every desired subscription lacking a live id or fresh request.
@@ -355,8 +418,7 @@ impl CoreBlockchainRpcClient {
             return;
         }
 
-        let missing = self.missing_subscriptions(connection_epoch).await;
-
+        let missing = self.missing_subscriptions(connection_epoch);
         if !missing.is_empty() {
             log::info!(
                 "Re-establishing {} subscription(s) for chain '{}'",
@@ -375,30 +437,27 @@ impl CoreBlockchainRpcClient {
                 break;
             }
 
-            if self
-                .send_subscription_request(event_type, subscription)
+            if let Err(e) = self
+                .send_subscription_request(event_type, &subscription)
                 .await
-                .is_err()
             {
-                break;
+                log::warn!("RPC subscription recovery failed: {e}");
             }
         }
     }
 
     /// Desired subscriptions with neither a live id nor a fresh request on this connection.
-    async fn missing_subscriptions(
-        &self,
-        connection_epoch: u64,
-    ) -> Vec<(RpcEventType, RpcSubscription)> {
-        let subscriptions = self.subscriptions.read().await;
-
-        subscriptions
+    fn missing_subscriptions(&self, connection_epoch: u64) -> Vec<(RpcEventType, RpcSubscription)> {
+        self.subscriptions
             .iter()
             .filter(|(event_type, _)| {
                 let live = self
                     .subscription_event_types
                     .values()
-                    .any(|live_type| live_type == *event_type);
+                    .any(|(live_type, epoch)| {
+                        live_type == *event_type && *epoch == connection_epoch
+                    });
+
                 let fresh = self.pending_subscription_request.values().any(
                     |(pending_type, pending_epoch)| {
                         pending_type == *event_type && *pending_epoch == connection_epoch
@@ -413,10 +472,15 @@ impl CoreBlockchainRpcClient {
 
     /// Terminates a subscription with the blockchain node using the provided subscription ID.
     async fn unsubscribe_events(
-        &self,
+        &mut self,
         subscription_id: String,
+        connection_epoch: u64,
     ) -> Result<(), BlockchainRpcClientError> {
         if let Some(client) = &self.wss_client {
+            if client.connection_epoch() != connection_epoch {
+                return Ok(());
+            }
+
             log::debug!(
                 "Unsubscribing from '{}' on chain {}",
                 subscription_id,
@@ -424,16 +488,17 @@ impl CoreBlockchainRpcClient {
             );
             let msg = serde_json::json!({
                 "method": "eth_unsubscribe",
-                "id": 1,
+                "id": self.request_id,
                 "jsonrpc": "2.0",
                 "params": [subscription_id]
             });
+            self.request_id += 1;
 
             // Yield first so pre-queue suspension cannot drop this untracked send
             tokio::task::yield_now().await;
 
             if let Err(e) = client
-                .send_text_on_connection(msg.to_string(), None, client.connection_epoch())
+                .send_text_on_connection(msg.to_string(), None, connection_epoch)
                 .await
             {
                 log::error!("Error sending unsubscribe message: {e:?}");
@@ -450,15 +515,15 @@ impl CoreBlockchainRpcClient {
         &mut self,
         event_type: RpcEventType,
     ) -> Result<(), BlockchainRpcClientError> {
-        let subscription_ids_to_remove: Vec<String> = self
+        let subscription_ids_to_remove: Vec<_> = self
             .subscription_event_types
             .iter()
-            .filter(|(_, active_event_type)| **active_event_type == event_type)
-            .map(|(id, _)| id.clone())
+            .filter(|(_, (active_event_type, _))| *active_event_type == event_type)
+            .map(|(id, (_, epoch))| (id.clone(), *epoch))
             .collect();
 
-        for id in subscription_ids_to_remove {
-            self.unsubscribe_events(id.clone()).await?;
+        for (id, epoch) in subscription_ids_to_remove {
+            self.unsubscribe_events(id.clone(), epoch).await?;
             self.subscription_event_types.remove(&id);
         }
 
@@ -483,7 +548,7 @@ impl CoreBlockchainRpcClient {
             },
         );
 
-        self.subscriptions.write().await.remove(&event_type);
+        self.subscriptions.remove(&event_type);
 
         Ok(())
     }
@@ -497,7 +562,8 @@ impl CoreBlockchainRpcClient {
     async fn handle_subscription_confirmation(
         &mut self,
         json: &serde_json::Value,
-    ) -> Result<(), BlockchainRpcClientError> {
+        epoch: u64,
+    ) -> Result<Option<RpcEventType>, BlockchainRpcClientError> {
         let subscription_request_id = json
             .get("id")
             .and_then(serde_json::Value::as_u64)
@@ -516,168 +582,266 @@ impl CoreBlockchainRpcClient {
                 )
             })?;
 
-        let Some((event_type, _)) = self
+        let event_type = match self
             .pending_subscription_request
-            .remove(&subscription_request_id)
-        else {
-            // Requests pruned by reconnect died with their connection,
-            // their server subscription is already gone
-            if self
-                .dead_subscription_requests
-                .remove(&subscription_request_id)
-            {
+            .entry(subscription_request_id)
+        {
+            Entry::Occupied(entry) if entry.get().1 == epoch => entry.remove().0,
+            Entry::Occupied(_) => return Ok(None),
+            Entry::Vacant(_) => {
+                // Requests pruned by reconnect died with their connection,
+                // their server subscription is already gone
+                if self
+                    .dead_subscription_requests
+                    .remove(&subscription_request_id)
+                {
+                    log::debug!(
+                        "Ignoring confirmation for request '{subscription_request_id}' pruned by reconnect on chain '{}'",
+                        self.chain.name
+                    );
+                    return Ok(None);
+                }
+
+                // Never unsubscribe an id that is live: under
+                // connection-local id reuse the stale result can collide
+                // with the replacement subscription.
+                if self
+                    .subscription_event_types
+                    .get(result)
+                    .is_some_and(|(_, live_epoch)| *live_epoch == epoch)
+                {
+                    log::debug!(
+                        "Skipping unsubscribe for stale confirmation colliding with live id '{result}' on chain '{}'",
+                        self.chain.name
+                    );
+                    return Ok(None);
+                }
+
                 log::debug!(
-                    "Ignoring confirmation for request '{subscription_request_id}' pruned by reconnect on chain '{}'",
+                    "Unsubscribing from stale subscription confirmation '{result}' on chain '{}'",
                     self.chain.name
                 );
-                return Ok(());
+                self.unsubscribe_events(result.to_string(), epoch).await?;
+                return Ok(None);
             }
-
-            // Never unsubscribe an id that is live: under
-            // connection-local id reuse the stale result can collide
-            // with the replacement subscription.
-            if self.subscription_event_types.contains_key(result) {
-                log::debug!(
-                    "Skipping unsubscribe for stale confirmation colliding with live id '{result}' on chain '{}'",
-                    self.chain.name
-                );
-                return Ok(());
-            }
-
-            log::debug!(
-                "Unsubscribing from stale subscription confirmation '{result}' on chain '{}'",
-                self.chain.name
-            );
-            self.unsubscribe_events(result.to_string()).await?;
-            return Ok(());
         };
 
-        if self.subscriptions.read().await.contains_key(&event_type) {
+        if self.subscriptions.contains_key(&event_type) {
+            if self
+                .subscription_event_types
+                .get(result)
+                .is_some_and(|(_, live_epoch)| *live_epoch > epoch)
+            {
+                return Ok(None);
+            }
+
             self.subscription_event_types
-                .insert(result.to_string(), event_type);
+                .insert(result.to_string(), (event_type, epoch));
+            Ok(Some(event_type))
         } else {
-            self.unsubscribe_events(result.to_string()).await?;
+            self.unsubscribe_events(result.to_string(), epoch).await?;
+            Ok(None)
+        }
+    }
+
+    fn handle_subscription_rejection(
+        &mut self,
+        request_id: u64,
+        error: &serde_json::Value,
+        epoch: u64,
+        current: bool,
+    ) -> Option<RpcStreamUpdate> {
+        let Entry::Occupied(entry) = self.pending_subscription_request.entry(request_id) else {
+            return None;
+        };
+
+        if entry.get().1 != epoch {
+            return None;
         }
 
-        Ok(())
+        let (event_type, _) = entry.remove();
+
+        if !current {
+            return None;
+        }
+
+        self.subscriptions.remove(&event_type);
+
+        let message = if let Some(code) = error.get("code").and_then(serde_json::Value::as_i64) {
+            format!(
+                "RPC subscription for {event_type:?} rejected with code {code} (request {request_id})"
+            )
+        } else {
+            format!("RPC subscription for {event_type:?} rejected (request {request_id})")
+        };
+
+        Some(RpcStreamUpdate::subscription_failed(
+            event_type,
+            BlockchainRpcClientError::ClientError(message),
+        ))
     }
 
     /// Waits for and returns the next available message from the WebSocket channel.
     pub async fn wait_on_rpc_channel(&mut self) -> Option<Message> {
-        self.wss_consumer_rx.as_mut()?.recv().await
+        self.wait_on_rpc_frame().await.map(|(_, message)| message)
     }
 
-    /// Retrieves, parses, and returns the next blockchain RPC message as a structured `BlockchainRpcMessage` type.
+    /// Returns the next blockchain data message from the RPC WebSocket.
     ///
-    /// Handles subscription confirmations, events, and reconnection signals automatically.
+    /// Processes subscription confirmations and restores subscriptions after reconnecting.
     ///
     /// # Errors
     ///
-    /// Returns an error if the RPC channel encounters an error or if deserialization of the message fails.
+    /// Returns an error if the node rejects a subscription, the channel closes, or a message cannot
+    /// be parsed or processed. Call the matching subscribe method again to retry a rejected
+    /// subscription.
     pub async fn next_rpc_message(
         &mut self,
     ) -> Result<BlockchainMessage, BlockchainRpcClientError> {
+        loop {
+            match self.next_rpc_update().await? {
+                RpcStreamUpdate::Message(message) => return Ok(message),
+                RpcStreamUpdate::BlockSubscriptionFailed(e)
+                | RpcStreamUpdate::PoolSubscriptionFailed(e) => return Err(e),
+                RpcStreamUpdate::Reconnected {
+                    block_confirmed: _block_confirmed,
+                } => {}
+                RpcStreamUpdate::BlockSubscriptionConfirmed => {}
+            }
+        }
+    }
+
+    pub(crate) async fn next_rpc_update(
+        &mut self,
+    ) -> Result<RpcStreamUpdate, BlockchainRpcClientError> {
         // Repair any restore a cancelled call left behind
         self.ensure_subscribed().await;
 
-        while let Some(msg) = self.wait_on_rpc_channel().await {
-            match msg {
-                Message::Text(text) => {
-                    if text == RECONNECTED {
-                        log::info!("Detected reconnection for chain '{}'", self.chain.name);
-
-                        self.resubscribe_all().await;
-                        continue;
-                    }
-
-                    match serde_json::from_str::<serde_json::Value>(&text) {
-                        Ok(json) => {
-                            if is_unsubscribe_confirmation_response(&json) {
-                                log::debug!(
-                                    "Received unsubscribe confirmation on chain '{}'",
-                                    self.chain.name
-                                );
-                                continue;
-                            } else if is_subscription_confirmation_response(&json) {
-                                self.handle_subscription_confirmation(&json).await?;
-                                continue;
-                            } else if is_subscription_event(&json) {
-                                let subscription_id = match extract_rpc_subscription_id(&json) {
-                                    Some(id) => id,
-                                    None => {
-                                        return Err(BlockchainRpcClientError::InternalRpcClientError(
-                                        "Error parsing subscription id from valid rpc response"
-                                            .to_string(),
-                                    ));
-                                    }
-                                };
-
-                                if let Some(event_type) =
-                                    self.subscription_event_types.get(subscription_id).copied()
-                                {
-                                    match event_type {
-                                        RpcEventType::NewBlock => {
-                                            return match serde_json::from_value::<
-                                                RpcNodeWssResponse<Block>,
-                                            >(
-                                                json
-                                            ) {
-                                                Ok(block_response) => {
-                                                    let mut block = block_response.params.result;
-                                                    block.set_chain(self.chain.name);
-                                                    Ok(BlockchainMessage::Block(block))
-                                                }
-                                                Err(e) => Err(
-                                                    BlockchainRpcClientError::MessageParsingError(
-                                                        format!(
-                                                            "Error parsing rpc response to block with error {e}"
-                                                        ),
-                                                    ),
-                                                ),
-                                            };
-                                        }
-                                        RpcEventType::PoolSwap(_)
-                                        | RpcEventType::PoolMint(_)
-                                        | RpcEventType::PoolBurn(_)
-                                        | RpcEventType::PoolCollect(_)
-                                        | RpcEventType::PoolFlash(_)
-                                        | RpcEventType::PoolFeeProtocolUpdate(_)
-                                        | RpcEventType::PoolFeeProtocolCollect(_) => {
-                                            let log = Self::parse_rpc_log_response(json)?;
-
-                                            return self.blockchain_message_from_pool_log(
-                                                event_type, &log,
-                                            );
-                                        }
-                                    }
-                                }
-                                return Err(BlockchainRpcClientError::InternalRpcClientError(
-                                    format!(
-                                        "Event type not found for defined subscription id {subscription_id}"
-                                    ),
-                                ));
-                            }
-                            return Err(BlockchainRpcClientError::UnsupportedRpcResponseType(
-                                json.to_string(),
-                            ));
-                        }
-                        Err(e) => {
-                            return Err(BlockchainRpcClientError::MessageParsingError(
-                                e.to_string(),
-                            ));
-                        }
-                    }
-                }
-                Message::Pong(_) => {}
+        while let Some((epoch, msg)) = self.wait_on_rpc_frame().await {
+            let text = match msg {
+                Message::Text(text) => text,
+                Message::Pong(_) => continue,
                 _ => {
                     return Err(BlockchainRpcClientError::UnsupportedRpcResponseType(
                         msg.to_string(),
                     ));
                 }
+            };
+
+            if text == RECONNECTED {
+                if !self.is_current_epoch(epoch) {
+                    continue;
+                }
+
+                log::info!("Detected reconnection for chain '{}'", self.chain.name);
+                self.reset_subscriptions_after_reconnect(epoch);
+                let block_confirmed = self
+                    .subscription_event_types
+                    .values()
+                    .any(|(event_type, _)| *event_type == RpcEventType::NewBlock);
+                return Ok(RpcStreamUpdate::Reconnected { block_confirmed });
+            }
+
+            let json = serde_json::from_str::<serde_json::Value>(&text)
+                .map_err(|e| BlockchainRpcClientError::MessageParsingError(e.to_string()))?;
+
+            if is_subscription_event(&json) {
+                return self
+                    .parse_subscription_event(json, epoch)
+                    .map(RpcStreamUpdate::Message);
+            }
+
+            if let Some(update) = self.handle_subscription_response(json, epoch).await? {
+                return Ok(update);
             }
         }
 
         Err(BlockchainRpcClientError::NoMessageReceived)
+    }
+
+    async fn wait_on_rpc_frame(&mut self) -> Option<(u64, Message)> {
+        self.wss_consumer_rx.as_mut()?.recv().await
+    }
+
+    async fn handle_subscription_response(
+        &mut self,
+        json: serde_json::Value,
+        epoch: u64,
+    ) -> Result<Option<RpcStreamUpdate>, BlockchainRpcClientError> {
+        let current = self.is_current_epoch(epoch);
+
+        if let Some(error) = json.get("error")
+            && let Some(request_id) = json.get("id").and_then(serde_json::Value::as_u64)
+        {
+            if self.dead_subscription_requests.remove(&request_id)
+                || self.pending_subscription_request.contains_key(&request_id)
+            {
+                return Ok(self.handle_subscription_rejection(request_id, error, epoch, current));
+            }
+        } else if is_unsubscribe_confirmation_response(&json) {
+            log::debug!(
+                "Received unsubscribe confirmation on chain '{}'",
+                self.chain.name
+            );
+            return Ok(None);
+        } else if is_subscription_confirmation_response(&json) {
+            let event_type = self.handle_subscription_confirmation(&json, epoch).await?;
+            return Ok((current && event_type == Some(RpcEventType::NewBlock))
+                .then_some(RpcStreamUpdate::BlockSubscriptionConfirmed));
+        }
+
+        if !current {
+            return Ok(None);
+        }
+
+        Err(BlockchainRpcClientError::UnsupportedRpcResponseType(
+            json.to_string(),
+        ))
+    }
+
+    fn is_current_epoch(&self, epoch: u64) -> bool {
+        self.wss_client
+            .as_ref()
+            .is_none_or(|client| client.connection_epoch() == epoch)
+    }
+
+    fn parse_subscription_event(
+        &self,
+        json: serde_json::Value,
+        epoch: u64,
+    ) -> Result<BlockchainMessage, BlockchainRpcClientError> {
+        let subscription_id = extract_rpc_subscription_id(&json).ok_or_else(|| {
+            BlockchainRpcClientError::InternalRpcClientError(
+                "Error parsing subscription id from valid rpc response".to_string(),
+            )
+        })?;
+
+        let event_type = self
+            .subscription_event_types
+            .get(subscription_id)
+            .filter(|(_, live_epoch)| *live_epoch == epoch)
+            .map(|(event_type, _)| *event_type)
+            .ok_or_else(|| {
+                BlockchainRpcClientError::InternalRpcClientError(format!(
+                    "Event type not found for defined subscription id {subscription_id}"
+                ))
+            })?;
+
+        if event_type == RpcEventType::NewBlock {
+            let response =
+                serde_json::from_value::<RpcNodeWssResponse<Block>>(json).map_err(|e| {
+                    BlockchainRpcClientError::MessageParsingError(format!(
+                        "Error parsing rpc response to block with error {e}"
+                    ))
+                })?;
+
+            let mut block = response.params.result;
+            block.set_chain(self.chain.name);
+            return Ok(BlockchainMessage::Block(block));
+        }
+
+        let log = Self::parse_rpc_log_response(json)?;
+        self.blockchain_message_from_pool_log(event_type, &log)
     }
 
     fn parse_rpc_log_response(json: serde_json::Value) -> Result<RpcLog, BlockchainRpcClientError> {
@@ -784,21 +948,27 @@ impl CoreBlockchainRpcClient {
         }
     }
 
-    /// Subscribes to real-time block updates from the blockchain node.
+    /// Requests real-time block updates from the blockchain node.
+    ///
+    /// Call [`Self::next_rpc_message`] to process the node's response.
     ///
     /// # Errors
     ///
-    /// Returns an error if the subscription request fails or if the client is not connected.
+    /// Returns an error if the client cannot send the request.
     pub async fn subscribe_blocks(&mut self) -> Result<(), BlockchainRpcClientError> {
         self.subscribe_events(RpcEventType::NewBlock, RpcSubscription::new("newHeads"))
             .await
     }
 
-    /// Subscribes to real-time pool logs for one event type.
+    /// Updates the pool-log subscription for one event type with the given addresses.
+    ///
+    /// An unchanged filter keeps its existing subscription. Pass an empty address list to
+    /// cancel the subscription for that event type. Call [`Self::next_rpc_message`] to process
+    /// the node's response.
     ///
     /// # Errors
     ///
-    /// Returns an error if the subscription request fails or if the client is not connected.
+    /// Returns an error if the event type is `NewBlock` or the client cannot send the request.
     pub async fn subscribe_pool_events(
         &mut self,
         event_type: RpcEventType,
@@ -1011,11 +1181,11 @@ mod tests {
         );
         client.subscription_event_types.insert(
             "0xpool".to_string(),
-            RpcEventType::PoolSwap(DexType::UniswapV3),
+            (RpcEventType::PoolSwap(DexType::UniswapV3), 0),
         );
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         client.wss_consumer_rx = Some(rx);
-        tx.send(Message::Text(
+        tx.send((0, Message::Text(
             serde_json::json!({
                 "jsonrpc": "2.0",
                 "method": "eth_subscription",
@@ -1036,7 +1206,7 @@ mod tests {
             })
             .to_string()
             .into(),
-        ))
+        )))
         .expect("removed pool log should enqueue");
         drop(tx);
 
@@ -1076,10 +1246,13 @@ mod tests {
         );
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         client.wss_consumer_rx = Some(rx);
-        tx.send(Message::Text(
-            serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": true})
-                .to_string()
-                .into(),
+        tx.send((
+            0,
+            Message::Text(
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": true})
+                    .to_string()
+                    .into(),
+            ),
         ))
         .expect("unsubscribe ack should enqueue");
         drop(tx);
@@ -1093,6 +1266,412 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unchanged_pool_filter_preserves_pending_subscription() {
+        let mut client = CoreBlockchainRpcClient::new(
+            Chain::from_chain_id(1).unwrap().clone(),
+            "ws://127.0.0.1:9".to_string(),
+            None,
+        );
+
+        let event_type = RpcEventType::PoolSwap(DexType::UniswapV3);
+        let first = address!("1111111111111111111111111111111111111111");
+        let second = address!("2222222222222222222222222222222222222222");
+        let signature = "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67";
+        let subscription = RpcSubscription::pool_logs(&[first, second], signature);
+        client
+            .subscriptions
+            .insert(event_type, subscription.clone());
+        client
+            .pending_subscription_request
+            .insert(9, (event_type, 4));
+
+        client
+            .subscribe_pool_events(event_type, &[second, first, second], signature.to_string())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            client.subscriptions,
+            HashMap::from([(event_type, subscription)])
+        );
+        assert_eq!(
+            client.pending_subscription_request,
+            HashMap::from([(9, (event_type, 4))])
+        );
+    }
+
+    #[cfg(not(any(madsim, feature = "turmoil")))]
+    #[tokio::test]
+    async fn exhausted_budget_does_not_leave_an_unwritten_pending_subscription() {
+        use std::pin::pin;
+
+        use futures_util::{StreamExt, poll};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        let mut client = CoreBlockchainRpcClient::new(
+            Chain::from_chain_id(1).unwrap().clone(),
+            format!("ws://{}", listener.local_addr().unwrap()),
+            None,
+        );
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(stream).await.unwrap()
+        });
+
+        client.connect().await.unwrap();
+        let mut socket = server.await.unwrap();
+        client
+            .subscriptions
+            .insert(RpcEventType::NewBlock, RpcSubscription::new("newHeads"));
+
+        let client = tokio::spawn(async move {
+            {
+                let mut restore = pin!(client.ensure_subscribed());
+                assert!(poll!(&mut restore).is_pending());
+
+                while tokio::task::coop::has_budget_remaining() {
+                    tokio::task::consume_budget().await;
+                }
+
+                assert!(poll!(&mut restore).is_pending());
+            }
+
+            client
+        })
+        .await
+        .unwrap();
+
+        let request = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("pending restore did not enqueue a frame")
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap();
+        let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+        assert_eq!(
+            request,
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "eth_subscribe", "params": ["newHeads"],
+            })
+        );
+        assert_eq!(
+            client.pending_subscription_request,
+            HashMap::from([(1, (RpcEventType::NewBlock, 0))]),
+        );
+    }
+
+    #[cfg(not(any(madsim, feature = "turmoil")))]
+    #[tokio::test]
+    async fn subscribe_blocks_send_failure_clears_request_and_desired_subscription() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        let mut client = CoreBlockchainRpcClient::new(
+            Chain::from_chain_id(1).unwrap().clone(),
+            format!("ws://{}", listener.local_addr().unwrap()),
+            None,
+        );
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(stream).await.unwrap()
+        });
+
+        client.connect().await.unwrap();
+        let _socket = server.await.unwrap();
+        client.wss_client.as_ref().unwrap().disconnect().await;
+
+        let error = client.subscribe_blocks().await.unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Client error: Sending RPC subscription for NewBlock failed: send failed: client closed or disconnecting",
+        );
+        assert!(client.pending_subscription_request.is_empty());
+        assert!(client.subscriptions.is_empty());
+        assert!(client.subscription_event_types.is_empty());
+    }
+
+    #[cfg(not(any(madsim, feature = "turmoil")))]
+    #[tokio::test]
+    async fn subscription_recovery_keeps_desired_state_when_send_fails() {
+        use std::pin::pin;
+
+        use futures_util::poll;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        let mut client = CoreBlockchainRpcClient::new(
+            Chain::from_chain_id(1).unwrap().clone(),
+            format!("ws://{}", listener.local_addr().unwrap()),
+            None,
+        );
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(stream).await.unwrap()
+        });
+
+        client.connect().await.unwrap();
+        let _socket = server.await.unwrap();
+        let ws = Arc::clone(client.wss_client.as_ref().unwrap());
+        client
+            .subscriptions
+            .insert(RpcEventType::NewBlock, RpcSubscription::new("newHeads"));
+
+        {
+            let mut restore = pin!(client.ensure_subscribed());
+            assert!(poll!(&mut restore).is_pending());
+            assert!(poll!(&mut restore).is_pending());
+            ws.disconnect().await;
+            restore.await;
+        }
+
+        assert_eq!(
+            client.subscriptions.keys().copied().collect::<Vec<_>>(),
+            [RpcEventType::NewBlock],
+        );
+        assert!(client.pending_subscription_request.is_empty());
+        assert!(client.subscription_event_types.is_empty());
+    }
+
+    #[cfg(feature = "turmoil")]
+    #[rstest]
+    #[case::completed(false)]
+    #[case::cancelled(true)]
+    fn subscribe_blocks_retries_after_writer_rejects_old_connection(#[case] cancel: bool) {
+        use std::pin::pin;
+
+        use futures_util::{SinkExt, StreamExt, poll};
+        use tokio_tungstenite::accept_async;
+        use turmoil::{Builder, net::TcpListener};
+
+        let dialed = Arc::new(tokio::sync::Notify::new());
+        let handshake = Arc::new(tokio::sync::Notify::new());
+        let mut sim = Builder::new().build();
+        let server_dialed = Arc::clone(&dialed);
+        let server_handshake = Arc::clone(&handshake);
+        sim.host("rpc-node", move || {
+            let dialed = Arc::clone(&server_dialed);
+            let handshake = Arc::clone(&server_handshake);
+
+            async move {
+                let listener = TcpListener::bind("0.0.0.0:8545").await?;
+                let (stream, _) = listener.accept().await?;
+                let old_socket = tokio::spawn(async move {
+                    let mut socket = accept_async(stream).await.unwrap();
+                    assert!(!matches!(socket.next().await, Some(Ok(Message::Text(_)))));
+                });
+
+                let (stream, _) = listener.accept().await?;
+                dialed.notify_one();
+                handshake.notified().await;
+                let mut socket = accept_async(stream).await?;
+                let request = socket.next().await.unwrap()?.into_text()?;
+                let request: serde_json::Value = serde_json::from_str(&request)?;
+                assert_eq!(request["method"], "eth_subscribe");
+                assert_eq!(request["params"], serde_json::json!(["newHeads"]));
+                old_socket.await?;
+                let response = serde_json::json!({
+                    "id": request["id"], "jsonrpc": "2.0", "result": "0x1",
+                });
+                socket
+                    .send(Message::Text(response.to_string().into()))
+                    .await?;
+                std::future::pending::<()>().await;
+                Ok(())
+            }
+        });
+
+        sim.client("client", async move {
+            let mut client = CoreBlockchainRpcClient::new(
+                Chain::new(Blockchain::Ethereum, 1),
+                "ws://rpc-node:8545".to_string(),
+                None,
+            );
+
+            client.connect().await.unwrap();
+            let socket = Arc::clone(client.wss_client.as_ref().unwrap());
+            let initial_epoch = socket.connection_epoch();
+
+            {
+                let mut subscribe = pin!(client.subscribe_blocks());
+                assert!(poll!(&mut subscribe).is_pending());
+                assert!(poll!(&mut subscribe).is_pending());
+                assert!(socket.request_reconnect());
+                assert_eq!(socket.connection_epoch(), initial_epoch);
+
+                tokio::select! {
+                    biased;
+                    result = &mut subscribe => panic!("submission finished before the handshake: {result:?}"),
+                    ready = tokio::time::timeout(Duration::from_secs(5), dialed.notified()) => {
+                        ready.expect("replacement socket was not dialed");
+                    }
+                }
+                assert!(poll!(&mut subscribe).is_pending());
+
+                if !cancel {
+                    handshake.notify_one();
+                    tokio::time::timeout(Duration::from_secs(5), subscribe)
+                        .await
+                        .expect("subscribe should finish after reconnect")?;
+                }
+            }
+
+            if cancel {
+                assert!(client.pending_subscription_request.is_empty());
+                handshake.notify_one();
+            }
+
+            let first =
+                tokio::time::timeout(Duration::from_secs(5), client.next_rpc_update())
+                    .await
+                    .expect("first update should arrive")?;
+            let second = tokio::time::timeout(Duration::from_secs(5), client.next_rpc_update())
+                .await
+                .expect("second update should arrive")?;
+            assert_eq!(socket.connection_epoch(), initial_epoch + 1);
+            assert!(matches!(
+                (first, second),
+                (RpcStreamUpdate::Reconnected { block_confirmed: false }, RpcStreamUpdate::BlockSubscriptionConfirmed)
+                    | (RpcStreamUpdate::BlockSubscriptionConfirmed, RpcStreamUpdate::Reconnected { block_confirmed: true })
+            ));
+            assert_eq!(
+                client.subscription_event_types,
+                HashMap::from([(
+                    "0x1".to_string(),
+                    (RpcEventType::NewBlock, initial_epoch + 1)
+                )]),
+            );
+            Ok(())
+        });
+
+        sim.run().unwrap();
+    }
+
+    #[tokio::test]
+    async fn late_reconnect_notification_keeps_current_subscription() {
+        let mut client = CoreBlockchainRpcClient::new(
+            Chain::from_chain_id(1).unwrap().clone(),
+            "ws://127.0.0.1:9".to_string(),
+            None,
+        );
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        client.wss_consumer_rx = Some(rx);
+        let pool_event = RpcEventType::PoolSwap(DexType::UniswapV3);
+        client
+            .subscription_event_types
+            .insert("old".to_string(), (pool_event, 0));
+        client
+            .pending_subscription_request
+            .insert(1, (pool_event, 0));
+        client
+            .pending_subscription_request
+            .insert(2, (RpcEventType::NewBlock, 1));
+        client
+            .pending_subscription_request
+            .insert(3, (RpcEventType::PoolMint(DexType::UniswapV3), 0));
+        client
+            .subscriptions
+            .insert(RpcEventType::NewBlock, RpcSubscription::new("newHeads"));
+        client
+            .subscriptions
+            .insert(pool_event, RpcSubscription::new("logs"));
+        let ack = serde_json::json!({"id": 2, "jsonrpc": "2.0", "result": "0x1"});
+        let retired_ack = serde_json::json!({"id": 1, "jsonrpc": "2.0", "result": "0x1"});
+        tx.send((1, Message::Text(ack.to_string().into()))).unwrap();
+        tx.send((0, Message::Text(retired_ack.to_string().into())))
+            .unwrap();
+        tx.send((1, Message::Text(RECONNECTED.into()))).unwrap();
+
+        let ack = client.next_rpc_update().await.unwrap();
+        let reconnect = client.next_rpc_update().await.unwrap();
+
+        assert!(matches!(ack, RpcStreamUpdate::BlockSubscriptionConfirmed));
+        assert!(matches!(
+            reconnect,
+            RpcStreamUpdate::Reconnected {
+                block_confirmed: true
+            }
+        ));
+        assert_eq!(
+            client.subscription_event_types,
+            HashMap::from([("0x1".to_string(), (RpcEventType::NewBlock, 1))]),
+        );
+        assert!(client.pending_subscription_request.is_empty());
+        assert_eq!(client.dead_subscription_requests, HashSet::from([3]));
+        assert_eq!(
+            client
+                .missing_subscriptions(1)
+                .iter()
+                .map(|(event_type, _)| *event_type)
+                .collect::<Vec<_>>(),
+            [pool_event],
+        );
+    }
+
+    #[tokio::test]
+    async fn next_rpc_message_rejection_clears_only_the_matching_subscription() {
+        let mut client = CoreBlockchainRpcClient::new(
+            Chain::from_chain_id(1).unwrap().clone(),
+            "ws://127.0.0.1:9".to_string(),
+            None,
+        );
+
+        let pool_event = RpcEventType::PoolSwap(DexType::UniswapV3);
+        client.subscriptions.insert(
+            pool_event,
+            RpcSubscription::pool_logs(
+                &[address!("1111111111111111111111111111111111111111")],
+                "0x01",
+            ),
+        );
+        client
+            .subscriptions
+            .insert(RpcEventType::NewBlock, RpcSubscription::new("newHeads"));
+        client
+            .pending_subscription_request
+            .insert(2, (pool_event, 0));
+        client
+            .pending_subscription_request
+            .insert(3, (RpcEventType::NewBlock, 0));
+        client.dead_subscription_requests.insert(1);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        client.wss_consumer_rx = Some(rx);
+
+        for request_id in [1, 2] {
+            let rejection = serde_json::json!({
+                "jsonrpc": "2.0", "id": request_id,
+                "error": {"code": -32602, "message": "Invalid params"},
+            });
+            tx.send((0, Message::Text(rejection.to_string().into())))
+                .unwrap();
+        }
+
+        drop(tx);
+
+        let error = client.next_rpc_message().await.unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Client error: RPC subscription for PoolSwap(UniswapV3) rejected with code -32602 (request 2)",
+        );
+        assert_eq!(
+            client.pending_subscription_request,
+            HashMap::from([(3, (RpcEventType::NewBlock, 0))]),
+        );
+        assert_eq!(
+            client.subscriptions.keys().copied().collect::<Vec<_>>(),
+            [RpcEventType::NewBlock]
+        );
+        assert!(client.dead_subscription_requests.is_empty());
+        assert!(client.subscription_event_types.is_empty());
+    }
+
+    #[tokio::test]
     async fn next_rpc_message_sets_client_chain_on_new_block() {
         let mut client = CoreBlockchainRpcClient::new(
             Chain::from_chain_id(8453)
@@ -1103,28 +1682,31 @@ mod tests {
         );
         client
             .subscription_event_types
-            .insert("0xblocks".to_string(), RpcEventType::NewBlock);
+            .insert("0xblocks".to_string(), (RpcEventType::NewBlock, 0));
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         client.wss_consumer_rx = Some(rx);
-        tx.send(Message::Text(
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "method": "eth_subscription",
-                "params": {
-                    "subscription": "0xblocks",
-                    "result": {
-                        "hash": "0xabc",
-                        "number": "0x10",
-                        "parentHash": "0xdef",
-                        "miner": "0x0000000000000000000000000000000000000001",
-                        "gasLimit": "0x1c9c380",
-                        "gasUsed": "0x5208",
-                        "timestamp": "0x6553f100"
+        tx.send((
+            0,
+            Message::Text(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "eth_subscription",
+                    "params": {
+                        "subscription": "0xblocks",
+                        "result": {
+                            "hash": "0xabc",
+                            "number": "0x10",
+                            "parentHash": "0xdef",
+                            "miner": "0x0000000000000000000000000000000000000001",
+                            "gasLimit": "0x1c9c380",
+                            "gasUsed": "0x5208",
+                            "timestamp": "0x6553f100"
+                        }
                     }
-                }
-            })
-            .to_string()
-            .into(),
+                })
+                .to_string()
+                .into(),
+            ),
         ))
         .expect("block notification should enqueue");
 
@@ -1153,13 +1735,16 @@ mod tests {
         );
         client
             .subscription_event_types
-            .insert("0x1".to_string(), RpcEventType::NewBlock);
+            .insert("0x1".to_string(), (RpcEventType::NewBlock, 0));
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         client.wss_consumer_rx = Some(rx);
-        tx.send(Message::Text(
-            serde_json::json!({"jsonrpc": "2.0", "id": 999, "result": "0x1"})
-                .to_string()
-                .into(),
+        tx.send((
+            0,
+            Message::Text(
+                serde_json::json!({"jsonrpc": "2.0", "id": 999, "result": "0x1"})
+                    .to_string()
+                    .into(),
+            ),
         ))
         .expect("stale confirmation should enqueue");
         drop(tx);
@@ -1185,10 +1770,13 @@ mod tests {
         );
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         client.wss_consumer_rx = Some(rx);
-        tx.send(Message::Text(
-            serde_json::json!({"jsonrpc": "2.0", "id": 998, "result": "0xdead"})
-                .to_string()
-                .into(),
+        tx.send((
+            0,
+            Message::Text(
+                serde_json::json!({"jsonrpc": "2.0", "id": 998, "result": "0xdead"})
+                    .to_string()
+                    .into(),
+            ),
         ))
         .expect("stale confirmation should enqueue");
         drop(tx);

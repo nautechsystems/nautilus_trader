@@ -56,6 +56,23 @@ pub enum BlockchainRpcClientAny {
     Polygon(PolygonRpcClient),
 }
 
+#[cfg(feature = "hypersync")]
+impl BlockchainRpcClientAny {
+    pub(crate) async fn next_rpc_update(
+        &mut self,
+    ) -> Result<core::RpcStreamUpdate, BlockchainRpcClientError> {
+        let client = match self {
+            Self::Arbitrum(client) => &mut client.base_client,
+            Self::Base(client) => &mut client.base_client,
+            Self::Bsc(client) => &mut client.base_client,
+            Self::Ethereum(client) => &mut client.base_client,
+            Self::Polygon(client) => &mut client.base_client,
+        };
+
+        client.next_rpc_update().await
+    }
+}
+
 #[async_trait::async_trait]
 #[enum_dispatch]
 pub trait BlockchainRpcClient {
