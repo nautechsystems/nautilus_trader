@@ -6,6 +6,7 @@ import decimal
 import enum
 import typing
 
+from nautilus_trader import live
 from nautilus_trader import model
 from nautilus_trader import network
 
@@ -94,6 +95,8 @@ class HyperliquidDataClientConfig:
     def stale_stream_max_targeted_resubscribes(self) -> int: ...
     @property
     def book_snapshot_timeout_secs(self) -> int: ...
+    @property
+    def instrument_provider(self) -> live.InstrumentProviderConfig: ...
     def __init__(
         self,
         environment: HyperliquidEnvironment | None = None,
@@ -113,6 +116,7 @@ class HyperliquidDataClientConfig:
         stale_stream_max_targeted_resubscribes: int | None = None,
         book_snapshot_timeout_secs: int | None = None,
         book_feed: str | None = None,
+        instrument_provider: live.InstrumentProviderConfig | None = None,
     ) -> None: ...
     @property
     def book_feed(self) -> str: ...

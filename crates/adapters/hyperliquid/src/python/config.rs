@@ -16,6 +16,7 @@
 //! Python bindings for Hyperliquid configuration.
 
 use nautilus_core::{python::to_pyvalue_err, string::secret::SecretString};
+use nautilus_live::config::InstrumentProviderConfig;
 use nautilus_model::identifiers::AccountId;
 use nautilus_network::websocket::TransportBackend;
 use pyo3::prelude::*;
@@ -57,6 +58,7 @@ impl HyperliquidDataClientConfig {
         stale_stream_max_targeted_resubscribes = None,
         book_snapshot_timeout_secs = None,
         book_feed = None,
+        instrument_provider = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -77,6 +79,7 @@ impl HyperliquidDataClientConfig {
         stale_stream_max_targeted_resubscribes: Option<u32>,
         book_snapshot_timeout_secs: Option<u64>,
         book_feed: Option<String>,
+        instrument_provider: Option<InstrumentProviderConfig>,
     ) -> PyResult<Self> {
         let defaults = Self::default();
         let book_feed = book_feed
@@ -111,6 +114,7 @@ impl HyperliquidDataClientConfig {
             update_instruments_interval_mins: update_instruments_interval_mins
                 .unwrap_or(defaults.update_instruments_interval_mins),
             transport_backend: transport_backend.unwrap_or(defaults.transport_backend),
+            instrument_provider: instrument_provider.unwrap_or_default(),
         })
     }
 

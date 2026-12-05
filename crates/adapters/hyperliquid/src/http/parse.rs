@@ -289,14 +289,8 @@ pub fn parse_spot_instruments(meta: &SpotMeta) -> Result<Vec<HyperliquidInstrume
         tokens_by_index.insert(token.index, token);
     }
 
-    // Cache canonical pairs first because base-token aliases are first-write-wins
     let mut pairs = meta.universe.iter().collect::<Vec<_>>();
-    pairs.sort_by(|a, b| {
-        b.is_canonical
-            .cmp(&a.is_canonical)
-            .then(a.index.cmp(&b.index))
-    });
-
+    pairs.sort_by_key(|pair| spot_pair_priority(pair.is_canonical, u64::from(pair.index)));
     for pair in pairs {
         let base_token = tokens_by_index
             .get(&pair.tokens[0])
@@ -348,6 +342,10 @@ pub fn parse_spot_instruments(meta: &SpotMeta) -> Result<Vec<HyperliquidInstrume
     }
 
     Ok(defs)
+}
+
+pub(super) const fn spot_pair_priority(is_canonical: bool, pair_index: u64) -> (bool, u64) {
+    (!is_canonical, pair_index)
 }
 
 // Precision for HIP-4 outcome side tokens, which `outcomeMeta` does not expose.
@@ -2046,9 +2044,7 @@ mod tests {
 
     #[rstest]
     fn test_parse_spot_instruments_sorts_canonical_before_non_canonical() {
-        // Non-canonical pair uses a lower pair index than the canonical one;
-        // the sort must still put canonical first so the base-token alias in
-        // cache_instrument resolves to the canonical instrument.
+        // Canonical pairs sort first even when their pair index is higher
         let tokens = vec![
             SpotToken {
                 name: "USDC".to_string(),

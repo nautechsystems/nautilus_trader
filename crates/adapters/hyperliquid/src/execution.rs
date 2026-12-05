@@ -115,6 +115,7 @@ const RECONNECT_RECOVERY_MARGIN: DurationNanos = DurationNanos::from_secs(30);
 
 // The history endpoints can lag the live state by seconds, so recovery reads them again after this
 const RECONNECT_FOLLOW_UP_DELAY: Duration = Duration::from_secs(5);
+const INSTRUMENT_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 pub struct HyperliquidExecutionClient {
@@ -534,9 +535,44 @@ impl HyperliquidExecutionClient {
             .partition(|instrument| instrument.ts_init() <= requested_at);
         earlier.extend(instruments);
         earlier.extend(later);
-        self.http_client.merge_instruments(&earlier);
-        self.ws_client.merge_instruments(&earlier);
+        Self::merge_instrument_definitions(&self.http_client, &self.ws_client, earlier);
 
+        Ok(())
+    }
+
+    fn start_instrument_refresh(&self) -> anyhow::Result<()> {
+        self.session_tasks.spawn(self.instrument_refresh())?;
+        Ok(())
+    }
+
+    fn instrument_refresh(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
+        let http_client = self.http_client.clone();
+        let ws_client = self.ws_client.clone();
+        let cancellation = self.session_tasks.cancellation_token();
+        async move {
+            cancellation
+                .run_until_cancelled(async {
+                    loop {
+                        tokio::time::sleep(INSTRUMENT_REFRESH_INTERVAL).await;
+
+                        if let Err(e) = Self::refresh_instruments(&http_client, &ws_client).await {
+                            log::warn!(
+                                "Failed to refresh Hyperliquid execution instruments: {e:?}"
+                            );
+                        }
+                    }
+                })
+                .await;
+        }
+    }
+
+    async fn refresh_instruments(
+        http_client: &HyperliquidHttpClient,
+        ws_client: &HyperliquidWebSocketClient,
+    ) -> anyhow::Result<()> {
+        let mut instruments = http_client.fetch_instruments().await?;
+        instruments.retain(|instrument| http_client.allows_instrument(instrument.id()));
+        Self::merge_instrument_definitions(http_client, ws_client, instruments);
         Ok(())
     }
 
@@ -636,15 +672,19 @@ impl HyperliquidExecutionClient {
     }
 
     fn report_client(&self) -> anyhow::Result<HyperliquidReportClient> {
-        // Reports can be collected before connect() initializes the transport caches
-        if let Some(pending) = self.instruments_pending.borrow().as_ref() {
-            self.http_client.merge_instruments(pending);
-        }
+        self.merge_pending_instruments_for_reports();
 
         Ok(HyperliquidReportClient {
             http_client: self.http_client.clone(),
             account_address: self.get_account_address()?,
         })
+    }
+
+    fn merge_pending_instruments_for_reports(&self) {
+        if let Some(pending) = self.instruments_pending.borrow().as_ref() {
+            self.http_client
+                .merge_fresh_instruments(pending.clone(), drop);
+        }
     }
 
     fn cached_report_oid(&self, cmd: &GenerateOrderStatusReport) -> Option<u64> {
@@ -888,14 +928,25 @@ impl HyperliquidExecutionClient {
             return;
         }
 
-        // this is the only step that makes a market listed after our bootstrap
-        // submittable, so it is traceable rather than silent
-        log::debug!(
-            "Applying instrument update: instrument_id={}",
-            instrument.id()
-        );
-        http_client.cache_instrument(&instrument);
-        ws_client.cache_instrument(instrument);
+        Self::merge_instrument_definitions(http_client, ws_client, vec![instrument]);
+    }
+
+    fn merge_instrument_definitions(
+        http_client: &HyperliquidHttpClient,
+        ws_client: &HyperliquidWebSocketClient,
+        instruments: Vec<InstrumentAny>,
+    ) {
+        http_client.merge_fresh_instruments(instruments, |mut fresh| {
+            let cached = ws_client.instruments_cache();
+            let cached = cached.load();
+            fresh.retain(|instrument| {
+                cached
+                    .get(&instrument.raw_symbol().inner())
+                    .is_none_or(|previous| !previous.same_definition(instrument))
+            });
+
+            ws_client.merge_instruments(&fresh);
+        });
     }
 }
 
@@ -2243,6 +2294,8 @@ impl ExecutionClient for HyperliquidExecutionClient {
             log::warn!("Outcome settlement polling not started: {e}");
         }
 
+        self.start_instrument_refresh()?;
+
         self.core.set_connected();
         setup_guard.disarm();
 
@@ -2375,9 +2428,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
         let ts_init = self.clock.get_time_ns();
         let account_address = self.get_account_address()?;
 
-        if let Some(pending) = self.instruments_pending.borrow().as_ref() {
-            self.http_client.merge_instruments(pending);
-        }
+        self.merge_pending_instruments_for_reports();
 
         let lookback_start = lookback_mins
             .map(DurationNanos::try_from_mins)
@@ -5163,12 +5214,13 @@ mod tests {
     use super::{
         CancelEntry, ExecutionClient, ExecutionClientCore, ExecutionReport, FifoCache,
         HyperliquidExecutionClient, HyperliquidExecutionClientConfig, HyperliquidHttpClient,
-        HyperliquidWebSocketClient, PostRejectionRoute, StagedBracketChild, StagedBracketState,
-        WsDispatchState, attach_known_client_order_id, build_ouo_resize_request,
-        can_fast_cancel_order, classify_post_failure, determine_order_list_grouping,
-        handle_execution_report, reconnect_reports_from_history, register_order_context_into,
-        resolve_order_legs, run_scheduled_cancel_refresh, split_fast_cancel_requests, ts_venue,
-        validate_order_for_hyperliquid, validate_query_order_fills,
+        HyperliquidWebSocketClient, INSTRUMENT_REFRESH_INTERVAL, PostRejectionRoute,
+        StagedBracketChild, StagedBracketState, WsDispatchState, attach_known_client_order_id,
+        build_ouo_resize_request, can_fast_cancel_order, classify_post_failure,
+        determine_order_list_grouping, handle_execution_report, reconnect_reports_from_history,
+        register_order_context_into, resolve_order_legs, run_scheduled_cancel_refresh,
+        split_fast_cancel_requests, ts_venue, validate_order_for_hyperliquid,
+        validate_query_order_fills,
     };
     use crate::{
         common::{
@@ -5461,11 +5513,11 @@ mod tests {
             .http_client
             .set_base_info_url(format!("http://{address}/info"));
         client.subscribe_instruments();
-        client.on_instrument(buffered[0].clone());
-        client.on_instrument(buffered[1].clone());
         let refreshed =
             create_instrument_from_def(&buffered_defs[0], UnixNanos::from(456)).unwrap();
         client.on_instrument(refreshed.clone());
+        client.on_instrument(buffered[0].clone());
+        client.on_instrument(buffered[1].clone());
         if let Some(reason) = initial_error {
             let error = client
                 .ensure_instruments_initialized_async()
@@ -5526,6 +5578,187 @@ mod tests {
         server.abort();
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn test_partial_restart_keeps_newer_private_instrument_definition() {
+        let stage = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let state = Arc::clone(&stage);
+        let app = Router::new().route(
+            "/info",
+            post(move |Json(request): Json<Value>| {
+                let stage = state.load(std::sync::atomic::Ordering::Relaxed);
+
+                async move {
+                    let meta: Value = load_test_data("http_meta_perp_sample.json");
+                    Json(match request["type"].as_str().unwrap() {
+                        "spotMeta" => json!({"universe": [], "tokens": []}),
+                        "allPerpMetas" if stage == 0 => json!([meta]),
+                        "allPerpMetas" if stage == 1 => json!([meta, {"universe": [
+                            {"name": "xyz:NEW", "szDecimals": 3, "maxLeverage": 10},
+                        ]}]),
+                        "allPerpMetas" => Value::Null,
+                        "meta" => meta,
+                        _ => json!([]),
+                    })
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut client = make_execution_client();
+        client
+            .http_client
+            .set_base_info_url(format!("http://{address}/info"));
+        client.subscribe_instruments();
+        client.ensure_instruments_initialized_async().await.unwrap();
+
+        let older_meta: PerpMeta = serde_json::from_value(json!({"universe": [
+            {"name": "xyz:NEW", "szDecimals": 2, "maxLeverage": 10},
+        ]}))
+        .unwrap();
+        let older_defs = parse_perp_instruments(&older_meta, 120_000).unwrap();
+        let older = create_instrument_from_def(&older_defs[0], client.clock.get_time_ns()).unwrap();
+
+        stage.store(1, std::sync::atomic::Ordering::Relaxed);
+        HyperliquidExecutionClient::refresh_instruments(&client.http_client, &client.ws_client)
+            .await
+            .unwrap();
+        client.stop().unwrap();
+        client.subscribe_instruments();
+        client.on_instrument(older.clone());
+
+        let report_client = client.report_client().unwrap();
+        assert_eq!(
+            report_client
+                .http_client
+                .get_asset_index(older.symbol().as_str()),
+            Some(110_000),
+        );
+
+        stage.store(2, std::sync::atomic::Ordering::Relaxed);
+        client.ensure_instruments_initialized_async().await.unwrap();
+        client.on_instrument(older.clone());
+
+        let current = client.ws_client.get_instrument(&older.id()).unwrap();
+        assert_eq!(current.size_precision(), 3);
+        assert_eq!(
+            client
+                .http_client
+                .get_asset_index(current.symbol().as_str()),
+            Some(110_000),
+        );
+        assert_eq!(client.http_client.get_asset_index("BTC-USD-PERP"), Some(0));
+        server.abort();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_execution_refresh_loads_new_market_without_data_publication() {
+        let listed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let state = Arc::clone(&listed);
+        let app = Router::new().route(
+            "/info",
+            post(move |Json(request): Json<Value>| {
+                let listed = state.load(std::sync::atomic::Ordering::Relaxed);
+
+                async move {
+                    Json(match request["type"].as_str().unwrap() {
+                        "spotMeta" => json!({"universe": [], "tokens": []}),
+                        "allPerpMetas" => {
+                            let mut meta: Value = load_test_data("http_meta_perp_sample.json");
+                            if listed {
+                                meta["universe"].as_array_mut().unwrap().push(
+                                    json!({"name": "NEW", "szDecimals": 3, "maxLeverage": 5}),
+                                );
+                            }
+
+                            json!([meta])
+                        }
+                        "userFills" => {
+                            let mut fill = btc_user_fill(
+                                101,
+                                "0xabc",
+                                1_700_000_000_000,
+                                "0x0000000000000000000000000000000a",
+                            );
+                            fill.coin = Ustr::from("NEW");
+                            json!([fill])
+                        }
+                        _ => json!([]),
+                    })
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut client = make_execution_client();
+        client
+            .http_client
+            .set_base_info_url(format!("http://{address}/info"));
+        client.ensure_instruments_initialized_async().await.unwrap();
+        let account = client.get_account_address().unwrap();
+        let instrument_id = InstrumentId::from("NEW-USD-PERP.HYPERLIQUID");
+        assert!(client.ws_client.get_instrument(&instrument_id).is_none());
+        assert!(
+            client
+                .http_client
+                .request_fill_reports(&account, None)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("Fill snapshot incomplete")
+        );
+
+        let meta: PerpMeta = load_test_data("http_meta_perp_sample.json");
+        let mut defs = parse_perp_instruments(&meta, 0).unwrap();
+        defs[0].asset_index = 99;
+        let stale_btc = create_instrument_from_def(&defs[0], client.clock.get_time_ns()).unwrap();
+        let btc_id = stale_btc.id();
+        let ws_btc_ts = client.ws_client.get_instrument(&btc_id).unwrap().ts_init();
+
+        listed.store(true, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::pause();
+
+        let refresh = tokio::spawn(client.instrument_refresh());
+        tokio::task::yield_now().await;
+        tokio::time::advance(INSTRUMENT_REFRESH_INTERVAL).await;
+        tokio::time::resume();
+        wait_until_async(
+            || async { client.ws_client.get_instrument(&instrument_id).is_some() },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        client.on_instrument(stale_btc);
+        let reports = client
+            .http_client
+            .request_fill_reports(&account, None)
+            .await
+            .unwrap();
+
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].instrument_id, instrument_id);
+        assert_eq!(reports[0].venue_order_id, VenueOrderId::from("101"));
+        assert_eq!(reports[0].last_qty.as_decimal(), Decimal::new(1, 3));
+        assert_eq!(reports[0].last_px.as_decimal(), Decimal::from(100_000));
+        assert_eq!(client.http_client.get_asset_index("NEW-USD-PERP"), Some(3));
+        assert_eq!(client.http_client.get_asset_index("BTC-USD-PERP"), Some(0));
+        assert_eq!(
+            client.ws_client.get_instrument(&btc_id).unwrap().ts_init(),
+            ws_btc_ts,
+        );
+        client.session_tasks.abort();
+        tokio::time::timeout(Duration::from_secs(5), refresh)
+            .await
+            .unwrap()
+            .unwrap();
+        server.abort();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires explicit live testnet bootstrap validation"]
     async fn test_live_testnet_execution_bootstrap() {
@@ -5554,6 +5787,20 @@ mod tests {
             let started = std::time::Instant::now();
             client.ensure_instruments_initialized_async().await.unwrap();
             client.start_ws_stream().await.unwrap();
+            let btc_asset_index = client.http_client.get_asset_index("BTC-USD-PERP").unwrap();
+            let meta: PerpMeta = load_test_data("http_meta_perp_sample.json");
+            let mut defs = parse_perp_instruments(&meta, 0).unwrap();
+            defs[0].asset_index = btc_asset_index + 1;
+            let stale_btc =
+                create_instrument_from_def(&defs[0], client.clock.get_time_ns()).unwrap();
+            HyperliquidExecutionClient::refresh_instruments(&client.http_client, &client.ws_client)
+                .await
+                .unwrap();
+            client.on_instrument(stale_btc);
+            assert_eq!(
+                client.http_client.get_asset_index("BTC-USD-PERP"),
+                Some(btc_asset_index),
+            );
             let cache = client.ws_client.instruments_cache();
             let snapshot = cache.load();
             for instrument in &instruments {

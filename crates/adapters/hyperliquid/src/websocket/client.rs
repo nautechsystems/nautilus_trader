@@ -2496,6 +2496,25 @@ impl HyperliquidWebSocketClient {
         }
     }
 
+    pub(crate) fn exclude_all_dex_asset_ctxs_instruments(&self, excluded: &AHashSet<InstrumentId>) {
+        let cached = self.all_dex_asset_ctxs_instrument_ids.load();
+        let mut updates = AHashMap::new();
+
+        for (dex, ids) in cached.iter() {
+            if ids.iter().flatten().any(|id| excluded.contains(id)) {
+                let ids = ids
+                    .iter()
+                    .map(|id| id.filter(|id| !excluded.contains(id)))
+                    .collect();
+                updates.insert(*dex, ids);
+            }
+        }
+
+        if !updates.is_empty() {
+            self.cache_all_dex_asset_ctxs_instrument_ids(updates);
+        }
+    }
+
     async fn subscribe_asset_context_data(
         &self,
         instrument_id: InstrumentId,

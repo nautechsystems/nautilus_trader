@@ -41,10 +41,12 @@ use axum::{
     routing::post,
 };
 use futures_util::StreamExt;
+use jiff::Timestamp;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use nautilus_common::{
     actor::{DataActor, DataActorConfig, DataActorCore},
     clients::DataClient,
+    config::ConfigError,
     enums::Environment,
     live::runner::{replace_system_event_sender, set_data_event_sender},
     messages::{
@@ -52,7 +54,7 @@ use nautilus_common::{
         data::{
             DataResponseEnvelope, RequestBars, RequestBookSnapshot, RequestCustomData,
             RequestFundingRates, RequestInstrument, RequestInstruments, RequestTrades,
-            SubscribeBookDeltas, SubscribeBookDepth, SubscribeCustomData,
+            SubscribeBookDeltas, SubscribeBookDepth, SubscribeCustomData, SubscribeInstrument,
             SubscribeInstrumentStatus, SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades,
             UnsubscribeCustomData, UnsubscribeInstrumentStatus, UnsubscribeMarkPrices,
         },
@@ -102,7 +104,9 @@ use crate::{
 #[derive(Clone, Default)]
 struct TestServerState {
     reject_info_requests: Arc<tokio::sync::Mutex<bool>>,
+    serve_outcome_meta: bool,
     spot_meta_unavailable: Arc<tokio::sync::Mutex<bool>>,
+    hip3_collateral_token: Arc<tokio::sync::Mutex<Option<u32>>>,
     info_request_count: Arc<tokio::sync::Mutex<usize>>,
     all_perp_metas_request_count: Arc<tokio::sync::Mutex<usize>>,
     last_request_type: Arc<tokio::sync::Mutex<Option<String>>>,
@@ -284,8 +288,9 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
                     .into_response();
             }
             let standard_meta = standard_perp_meta(&state).await;
+            let collateral_token = state.hip3_collateral_token.lock().await.unwrap_or(360);
             let hip3_meta = json!({
-                "collateralToken": 360,
+                "collateralToken": collateral_token,
                 "universe": [
                     {"name": "xyz:XYZ100", "szDecimals": 4, "maxLeverage": 30, "growthMode": "enabled"},
                     {"name": "xyz:TSLA", "szDecimals": 3, "maxLeverage": 10, "growthMode": "enabled", "marginMode": "strictIsolated"},
@@ -311,6 +316,9 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
         }
         "spotMeta" => Json(spot_meta_fixture()).into_response(),
         "spotMetaAndAssetCtxs" => Json(json!([spot_meta_fixture(), []])).into_response(),
+        "outcomeMeta" if state.serve_outcome_meta => {
+            Json(load_json("http_outcome_meta.json")).into_response()
+        }
         "fundingHistory" => Json(load_json("http_funding_history.json")).into_response(),
         "l2Book" => {
             let book = load_json("http_l2_book_btc.json");
@@ -1391,6 +1399,148 @@ async fn test_data_client_emits_hip3_instruments() {
 }
 
 #[rstest]
+#[case::unfiltered(
+    json!({}),
+    &[
+        "1-NO-OUTCOME", "1-YES-OUTCOME", "2-NO-OUTCOME", "2-YES-OUTCOME",
+        "3-NO-OUTCOME", "3-YES-OUTCOME", "ATOM-USD-PERP", "BTC-USD-PERP",
+        "ETH-USD-PERP", "PURR-USDC-SPOT", "xyz:NVDA-USD-PERP", "xyz:TSLA-USD-PERP",
+        "xyz:XYZ100-USD-PERP",
+    ],
+)]
+#[case::perp(json!({"market_types": "PeRp"}), &["ATOM-USD-PERP", "BTC-USD-PERP", "ETH-USD-PERP"])]
+#[case::hip3(
+    json!({"market_types": ["perp_hip3"]}),
+    &["xyz:NVDA-USD-PERP", "xyz:TSLA-USD-PERP", "xyz:XYZ100-USD-PERP"],
+)]
+#[case::spot_alias(json!({"kinds": "spot"}), &["PURR-USDC-SPOT"])]
+#[case::outcome(
+    json!({"market_types": ["outcome"]}),
+    &["1-NO-OUTCOME", "1-YES-OUTCOME", "2-NO-OUTCOME", "2-YES-OUTCOME", "3-NO-OUTCOME", "3-YES-OUTCOME"],
+)]
+#[case::base(json!({"bases": ["btc", "purr"]}), &["BTC-USD-PERP", "PURR-USDC-SPOT"])]
+#[case::quote(
+    json!({"quotes": "usdh"}),
+    &["2-NO-OUTCOME", "2-YES-OUTCOME", "xyz:NVDA-USD-PERP", "xyz:TSLA-USD-PERP", "xyz:XYZ100-USD-PERP"],
+)]
+#[case::symbol(json!({"symbols": "XYZ:TSLA-USD-PERP"}), &["xyz:TSLA-USD-PERP"])]
+#[case::intersection(
+    json!({"market_types": ["perp", "spot"], "kinds": "outcome", "bases": "btc"}),
+    &["BTC-USD-PERP"],
+)]
+#[case::empty_primary(json!({"market_types": [], "kinds": "spot"}), &["PURR-USDC-SPOT"])]
+#[case::no_match(json!({"symbols": "ABSENT-USD-PERP"}), &[])]
+#[tokio::test]
+async fn test_data_client_filters_loaded_instruments(
+    #[case] filters: Value,
+    #[case] expected: &[&str],
+) {
+    let state = TestServerState {
+        serve_outcome_meta: true,
+        ..Default::default()
+    };
+
+    let addr = start_mock_server(state).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+
+    let mut config = create_data_client_config(addr);
+    config.instrument_provider.filters = serde_json::from_value(filters).unwrap();
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+
+    let mut symbols = Vec::new();
+
+    while let Ok(event) = rx.try_recv() {
+        if let DataEvent::Data(Data::Instrument(instrument)) = event {
+            symbols.push(instrument.symbol());
+        }
+    }
+
+    symbols.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+
+    assert_eq!(
+        symbols
+            .iter()
+            .map(|symbol| symbol.as_str())
+            .collect::<Vec<_>>(),
+        expected,
+    );
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::refresh(None)]
+#[case::dated(Some(Timestamp::UNIX_EPOCH))]
+#[tokio::test]
+async fn test_data_client_request_preserves_instrument_filters(#[case] start: Option<Timestamp>) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+
+    let mut config = create_data_client_config(addr);
+    config
+        .instrument_provider
+        .filters
+        .insert("bases".into(), json!("btc"));
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+
+    while rx.try_recv().is_ok() {}
+
+    *state.new_perp_listed.lock().await = true;
+
+    let mut request = instruments_request();
+    request.start = start;
+    let request_id = request.request_id;
+    client.request_instruments(request).unwrap();
+    let events = recv_until_response(&mut rx).await;
+    let (response, published) = events.split_last().unwrap();
+
+    let DataEvent::Response(DataResponse::Instruments(response)) = response else {
+        panic!("Expected instrument response, was {response:?}");
+    };
+
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(response.start, start.map(|_| UnixNanos::default()));
+    assert_eq!(response.data.len(), 1);
+    assert_eq!(
+        response.data[0].id(),
+        InstrumentId::from("BTC-USD-PERP.HYPERLIQUID")
+    );
+    assert!(
+        !published
+            .iter()
+            .any(|event| matches!(event, DataEvent::Data(Data::Instrument(_))))
+    );
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::scalar(json!(42))]
+#[case::array_member(json!(["BTC-USD-PERP", 42]))]
+fn test_data_client_rejects_invalid_instrument_filter(#[case] value: Value) {
+    let mut config = HyperliquidDataClientConfig::default();
+    config
+        .instrument_provider
+        .filters
+        .insert("symbols".into(), value);
+
+    let error = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap_err();
+
+    assert_eq!(
+        error.downcast_ref::<ConfigError>(),
+        Some(&ConfigError::invalid_format(
+            "instrument_provider.filters.symbols",
+            "a string or an array of strings",
+        )),
+    );
+}
+
+#[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_subscribe_trades() {
     let state = TestServerState::default();
@@ -2104,6 +2254,202 @@ async fn test_data_client_subscribe_all_dex_asset_ctxs_custom_data() {
         Duration::from_secs(5),
     )
     .await;
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_client_filters_all_dex_asset_ctxs() {
+    let _log_capture = lock_stale_log_capture().await;
+    let logger = install_capturing_warn_logger();
+    let addr = start_mock_server(TestServerState::default()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+
+    let mut config = create_data_client_config(addr);
+    config
+        .instrument_provider
+        .filters
+        .insert("symbols".into(), json!("ETH-USD-PERP"));
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+
+    let data_type = DataType::new("HyperliquidAllDexsAssetCtxs", None, None);
+
+    let subscription = SubscribeCustomData::new(
+        Some(*HYPERLIQUID_CLIENT_ID),
+        None,
+        data_type.clone(),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    client.subscribe(subscription).unwrap();
+
+    let custom = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = rx.recv().await {
+            if let DataEvent::Data(Data::Custom(custom)) = event
+                && custom.data_type == data_type
+            {
+                return custom;
+            }
+        }
+
+        panic!("Data event channel closed before emitting all-dex asset contexts");
+    })
+    .await
+    .expect("Timed out waiting for all-dex asset contexts");
+
+    let payload = custom
+        .data
+        .as_any()
+        .downcast_ref::<HyperliquidAllDexsAssetCtxs>()
+        .unwrap();
+
+    assert_eq!(payload.entries.len(), 1);
+    assert_eq!(
+        payload.entries[0].instrument_id,
+        InstrumentId::from("ETH-USD-PERP.HYPERLIQUID"),
+    );
+    assert_eq!(payload.entries[0].mark_price, Price::from("2123.7"));
+    assert!(!logger.messages().iter().any(|message| {
+        message == "Missing Hyperliquid allDexsAssetCtxs instrument mapping for dex='' index=0"
+    }));
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_client_removes_market_that_stops_matching_quotes() {
+    let state = TestServerState::default();
+    *state.hip3_collateral_token.lock().await = Some(0);
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+
+    let mut config = create_data_client_config(addr);
+    config
+        .instrument_provider
+        .filters
+        .insert("quotes".into(), json!("USDC"));
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+
+    while rx.try_recv().is_ok() {}
+
+    let instrument_id = InstrumentId::from("xyz:TSLA-USD-PERP.HYPERLIQUID");
+    client
+        .subscribe_instrument_status(instrument_status_subscription(instrument_id))
+        .unwrap();
+    let initial_status = rx.try_recv().unwrap();
+
+    let DataEvent::Data(Data::InstrumentStatus(status)) = initial_status else {
+        panic!("Expected initial trading status, was {initial_status:?}");
+    };
+
+    assert_eq!(status.instrument_id, instrument_id);
+    assert_eq!(status.action, MarketStatusAction::Trading);
+
+    *state.all_perp_metas_unavailable.lock().await = true;
+    client.request_instruments(instruments_request()).unwrap();
+    let partial = recv_until_response(&mut rx).await;
+    assert!(instrument_statuses(&partial).is_empty());
+    client
+        .subscribe_instrument(SubscribeInstrument::new(
+            instrument_id,
+            Some(*HYPERLIQUID_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .unwrap();
+    let cached = rx.try_recv().unwrap();
+    assert!(
+        matches!(cached, DataEvent::Data(Data::Instrument(instrument)) if instrument.id() == instrument_id)
+    );
+
+    *state.all_perp_metas_unavailable.lock().await = false;
+    *state.hip3_collateral_token.lock().await = Some(360);
+    client.request_instruments(instruments_request()).unwrap();
+    let refreshed = recv_until_response(&mut rx).await;
+
+    let Some(DataEvent::Response(DataResponse::Instruments(response))) = refreshed.last() else {
+        panic!("Expected filtered instruments response");
+    };
+
+    assert_eq!(response.data.len(), 4);
+    assert!(
+        response
+            .data
+            .iter()
+            .all(|instrument| !instrument.symbol().as_str().contains(':'))
+    );
+    assert!(instrument_statuses(&refreshed).is_empty());
+
+    let command = SubscribeInstrument::new(
+        instrument_id,
+        Some(*HYPERLIQUID_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    client.subscribe_instrument(command).unwrap();
+    assert!(rx.try_recv().is_err());
+    let data_type = DataType::new("HyperliquidAllDexsAssetCtxs", None, None);
+
+    let subscription = SubscribeCustomData::new(
+        Some(*HYPERLIQUID_CLIENT_ID),
+        None,
+        data_type.clone(),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    client.subscribe(subscription).unwrap();
+
+    let ids = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = rx.recv().await {
+            if let DataEvent::Data(Data::Custom(custom)) = event
+                && custom.data_type == data_type
+            {
+                let payload = custom
+                    .data
+                    .as_any()
+                    .downcast_ref::<HyperliquidAllDexsAssetCtxs>()
+                    .unwrap();
+                return payload
+                    .entries
+                    .iter()
+                    .map(|entry| entry.instrument_id)
+                    .collect::<Vec<_>>();
+            }
+        }
+
+        panic!("Data event channel closed before emitting all-dex asset contexts");
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(
+        ids,
+        [
+            "BTC-USD-PERP.HYPERLIQUID",
+            "ETH-USD-PERP.HYPERLIQUID",
+            "ATOM-USD-PERP.HYPERLIQUID"
+        ]
+        .map(InstrumentId::from)
+    );
 
     client.disconnect().await.unwrap();
 }

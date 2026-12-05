@@ -82,7 +82,7 @@ use crate::{
     config::{HyperliquidBookFeed, HyperliquidDataClientConfig},
     data_types::register_hyperliquid_custom_data,
     http::{
-        client::HyperliquidHttpClient,
+        client::{HyperliquidHttpClient, InstrumentFilters},
         models::{HyperliquidCandle, HyperliquidFundingHistoryEntry, HyperliquidL2Book},
         parse::parse_recent_trade,
     },
@@ -123,8 +123,10 @@ impl HyperliquidDataClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the HTTP client fails to initialize.
+    /// Returns an error if an instrument filter has an invalid format or the HTTP client
+    /// fails to initialize.
     pub fn new(client_id: ClientId, config: HyperliquidDataClientConfig) -> anyhow::Result<Self> {
+        let instrument_filters = InstrumentFilters::new(&config.instrument_provider.filters)?;
         let clock = get_atomic_clock_realtime();
         let data_sender = get_data_event_sender();
 
@@ -162,6 +164,8 @@ impl HyperliquidDataClient {
         if let Some(url) = &config.base_url_http {
             http_client.set_base_info_url(url.clone());
         }
+
+        http_client.set_instrument_filters(instrument_filters);
 
         let ws_url = config.base_url_ws.clone();
         let ws_client = HyperliquidWebSocketClient::new_with_book_feed(
@@ -555,6 +559,13 @@ impl HyperliquidDataClient {
             .context("failed to fetch instruments during bootstrap")?;
         let instruments = snapshot.instruments;
 
+        exclude_instruments(
+            snapshot.excluded,
+            &self.instruments,
+            &self.coin_to_instrument_id,
+            &self.http_client,
+            &self.ws_client,
+        );
         cache_instruments(
             &instruments,
             &self.instruments,
@@ -563,7 +574,8 @@ impl HyperliquidDataClient {
             &self.ws_client,
         );
         self.instrument_status.lock().store(snapshot.statuses);
-        rebuild_all_dex_asset_ctxs_mapping(&self.http_client, &self.ws_client).await;
+        rebuild_all_dex_asset_ctxs_mapping(&self.http_client, &self.ws_client, &self.instruments)
+            .await;
 
         log::debug!(
             "Bootstrapped {} instruments with {} coin mappings",
@@ -1920,6 +1932,44 @@ fn cache_instruments(
     ws_client.merge_instruments(instruments);
 }
 
+fn exclude_instruments(
+    excluded: Vec<InstrumentAny>,
+    instruments_by_id: &AtomicMap<InstrumentId, InstrumentAny>,
+    coin_to_instrument_id: &AtomicMap<Ustr, InstrumentId>,
+    http_client: &HyperliquidHttpClient,
+    ws_client: &HyperliquidWebSocketClient,
+) -> AHashSet<InstrumentId> {
+    let excluded_ids: AHashSet<_> = excluded.iter().map(Instrument::id).collect();
+    if excluded_ids.is_empty() {
+        return excluded_ids;
+    }
+
+    instruments_by_id.rcu(|instruments| {
+        for id in &excluded_ids {
+            instruments.remove(id);
+        }
+    });
+
+    coin_to_instrument_id.rcu(|coins| coins.retain(|_, id| !excluded_ids.contains(id)));
+    ws_client.exclude_all_dex_asset_ctxs_instruments(&excluded_ids);
+
+    // Preserve fresh parsing context for subscriptions that already use these instruments
+    let refresh: Vec<_> = excluded
+        .into_iter()
+        .filter(|instrument| {
+            ws_client
+                .get_instrument_by_symbol(&instrument.raw_symbol().inner())
+                .is_some_and(|cached| {
+                    cached.id() == instrument.id() && !cached.same_definition(instrument)
+                })
+        })
+        .collect();
+
+    http_client.merge_instruments(&refresh);
+    ws_client.merge_instruments(&refresh);
+    excluded_ids
+}
+
 /// Rebuilds the `allDexsAssetCtxs` mapping from the HTTP client's cached instruments.
 ///
 /// Callers rebuild on every pass rather than only when a definition changed. The
@@ -1930,12 +1980,21 @@ fn cache_instruments(
 async fn rebuild_all_dex_asset_ctxs_mapping(
     http_client: &HyperliquidHttpClient,
     ws_client: &HyperliquidWebSocketClient,
+    instruments_by_id: &AtomicMap<InstrumentId, InstrumentAny>,
 ) {
     match http_client.build_all_dex_asset_ctxs_instrument_ids().await {
         Ok(mapping) => {
+            let instruments = instruments_by_id.load();
+
             let mapping = mapping
                 .into_iter()
-                .map(|(dex, instrument_ids)| (Ustr::from(dex.as_str()), instrument_ids))
+                .map(|(dex, mut instrument_ids)| {
+                    for id in &mut instrument_ids {
+                        *id = id.filter(|id| instruments.contains_key(id));
+                    }
+
+                    (Ustr::from(dex.as_str()), instrument_ids)
+                })
                 .collect();
             ws_client.cache_all_dex_asset_ctxs_instrument_ids(mapping);
         }
@@ -2001,6 +2060,15 @@ async fn refresh_instruments(
         .await
         .context("failed to fetch Hyperliquid instruments")?;
 
+    let excluded_ids = exclude_instruments(
+        snapshot.excluded,
+        instruments_by_id,
+        coin_to_instrument_id,
+        http_client,
+        ws_client,
+    );
+    instrument_status.lock().exclude(&excluded_ids);
+
     // emit statuses after definitions, so a subscriber never sees a status for an
     // instrument it has not received
     let refresh = reconcile_instruments(
@@ -2060,7 +2128,7 @@ async fn reconcile_instruments(
         }
     }
 
-    rebuild_all_dex_asset_ctxs_mapping(http_client, ws_client).await;
+    rebuild_all_dex_asset_ctxs_mapping(http_client, ws_client, instruments_by_id).await;
 
     InstrumentRefresh {
         added,

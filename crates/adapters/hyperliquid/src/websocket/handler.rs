@@ -1544,11 +1544,15 @@ impl FeedHandler {
             }
 
             for (index, ctx) in ctxs.into_iter().enumerate() {
-                let Some(Some(instrument_id)) = instrument_ids.get(index).copied() else {
-                    log::warn!(
-                        "Missing Hyperliquid allDexsAssetCtxs instrument mapping for dex='{dex}' index={index}"
-                    );
-                    continue;
+                let instrument_id = match instrument_ids.get(index).copied() {
+                    Some(Some(instrument_id)) => instrument_id,
+                    Some(None) => continue,
+                    None => {
+                        log::warn!(
+                            "Missing Hyperliquid allDexsAssetCtxs instrument mapping for dex='{dex}' index={index}"
+                        );
+                        continue;
+                    }
                 };
 
                 match Self::normalize_all_dex_asset_ctx_entry(&dex, instrument_id, ctx) {

@@ -11,6 +11,7 @@ Released on TBD (UTC).
 - Added Aperiodic aggregate discovery, history, and live data for Binance USD-M, OKX, and Hyperliquid
 - Added Aperiodic all-symbol WebSocket subscriptions in Rust and Python for entitled plans
 - Added Architect AX index price subscriptions
+- Added Hyperliquid `instrument_provider` filters by market type, base, quote, and symbol
 
 ### Breaking Changes
 

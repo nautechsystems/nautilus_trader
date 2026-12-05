@@ -60,6 +60,12 @@ impl InstrumentStatusState {
         self.statuses = statuses;
     }
 
+    pub(crate) fn exclude(&mut self, instrument_ids: &AHashSet<InstrumentId>) {
+        for instrument_id in instrument_ids {
+            self.statuses.remove(instrument_id);
+        }
+    }
+
     /// Applies a new status snapshot, emitting [`InstrumentStatus`] events for changes
     /// and removals of subscribed instruments.
     ///

@@ -29,14 +29,16 @@ use nautilus_hyperliquid::{
     factories::{HyperliquidDataClientFactory, HyperliquidExecutionClientFactory},
     python,
 };
+use nautilus_live::config::InstrumentProviderConfig;
 use nautilus_model::identifiers::{AccountId, ClientId, TraderId};
 use nautilus_network::websocket::TransportBackend;
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::{
     IntoPyObjectExt, Py, Python,
-    types::{PyAny, PyAnyMethods, PyModule, PyTuple},
+    types::{PyAny, PyAnyMethods, PyDict, PyDictMethods, PyModule, PyTuple},
 };
 use rstest::rstest;
+use serde_json::json;
 
 const SMOKE_PRIVATE_KEY: &str =
     "0x59c6995e998f97a5a0044966f094538a1da6d1310dce3f687da73cf015b05d7e";
@@ -183,6 +185,39 @@ fn test_hyperliquid_book_feed_python_configuration() {
         kwargs.set_item("book_feed", "fast").unwrap();
         let error = cls.call((), Some(&kwargs)).unwrap_err();
         assert!(error.is_instance_of::<PyValueError>(py));
+    });
+}
+
+#[rstest]
+fn test_hyperliquid_data_config_accepts_instrument_provider() {
+    Python::initialize();
+
+    Python::attach(|py| {
+        let filters = PyDict::new(py);
+        filters.set_item("symbols", vec!["BTC-USD-PERP"]).unwrap();
+        let provider_kwargs = PyDict::new(py);
+        provider_kwargs.set_item("filters", filters).unwrap();
+        let provider = py
+            .get_type::<InstrumentProviderConfig>()
+            .call((), Some(&provider_kwargs))
+            .unwrap();
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("instrument_provider", provider).unwrap();
+        let module = register_hyperliquid_python_module(py);
+        let cls = module.getattr("HyperliquidDataClientConfig").unwrap();
+        let obj = cls.call((), Some(&kwargs)).unwrap();
+        let config: HyperliquidDataClientConfig = obj.extract().unwrap();
+        let exposed: InstrumentProviderConfig = obj
+            .getattr("instrument_provider")
+            .unwrap()
+            .extract()
+            .unwrap();
+
+        assert_eq!(
+            config.instrument_provider.filters,
+            [("symbols".to_string(), json!(["BTC-USD-PERP"]))].into()
+        );
+        assert_eq!(exposed, config.instrument_provider);
     });
 }
 

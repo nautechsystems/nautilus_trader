@@ -14611,12 +14611,20 @@ async fn test_report_task_observes_instrument_update_during_collection() {
         .await
         .unwrap();
     add_test_perp_instrument_to_cache(&cache);
-    let instrument = cache
+
+    let InstrumentAny::CryptoPerpetual(mut instrument) = cache
         .borrow()
         .instrument(&InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT))
         .unwrap()
-        .clone();
-    client.on_instrument(instrument);
+        .clone()
+    else {
+        unreachable!();
+    };
+
+    let ts = get_atomic_clock_realtime().get_time_ns();
+    instrument.ts_event = ts;
+    instrument.ts_init = ts;
+    client.on_instrument(InstrumentAny::CryptoPerpetual(instrument));
     state.info_release.notify_one();
     worker.await.unwrap();
     let report = (task.finish)().unwrap().unwrap();

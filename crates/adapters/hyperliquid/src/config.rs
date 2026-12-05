@@ -18,7 +18,7 @@
 #[cfg(test)]
 use nautilus_core::string::secret::REDACTED;
 use nautilus_core::string::secret::SecretString;
-use nautilus_live::book::DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS;
+use nautilus_live::{book::DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS, config::InstrumentProviderConfig};
 use nautilus_model::identifiers::AccountId;
 use nautilus_network::websocket::TransportBackend;
 use serde::{Deserialize, Serialize};
@@ -136,6 +136,9 @@ pub struct HyperliquidDataClientConfig {
     /// the `transport-sockudo` feature is disabled).
     #[builder(default)]
     pub transport_backend: TransportBackend,
+    /// Filters that select the data client's instrument universe.
+    #[builder(default)]
+    pub instrument_provider: InstrumentProviderConfig,
 }
 
 #[cfg(feature = "python")]
@@ -154,6 +157,7 @@ nautilus_core::impl_pyo3_config_getters!(HyperliquidDataClientConfig {
     stale_stream_recovery_cooldown_secs: u64,
     stale_stream_max_targeted_resubscribes: u32,
     book_snapshot_timeout_secs: u64,
+    instrument_provider: InstrumentProviderConfig,
 });
 
 impl Default for HyperliquidDataClientConfig {

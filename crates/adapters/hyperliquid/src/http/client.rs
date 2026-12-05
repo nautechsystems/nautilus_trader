@@ -30,9 +30,12 @@ use std::{
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
-use nautilus_common::cache::InstrumentLookupError;
+use nautilus_common::{
+    cache::InstrumentLookupError,
+    config::{ConfigError, ConfigResult},
+};
 use nautilus_core::{
-    AtomicMap, UUID4, UnixNanos,
+    AtomicMap, Params, UUID4, UnixNanos,
     datetime::datetime_to_unix_nanos,
     serialization::deserialize_decimal_from_str,
     string::secret::SecretString,
@@ -116,6 +119,7 @@ use crate::{
             parse_perp_instruments_with_collateral, parse_position_status_report,
             parse_recent_public_trade, parse_spot_instruments, parse_spot_position_status_report,
             parse_unlisted_outcome_instrument, resolve_perp_collateral_currency,
+            spot_pair_priority,
         },
         query::{ExchangeAction, InfoRequest},
         rate_limits::{
@@ -236,6 +240,8 @@ const RATE_LIMIT_BACKOFF_CAP: Duration = Duration::from_secs(5);
 const RATE_LIMIT_INFO_RETRIES_MAX: u32 = 3;
 const RETRY_AFTER_HEADER: &str = "retry-after";
 const VAULT_TOKEN_PREFIX: &str = "vntls:";
+const SPOT_PAIR_CANONICAL_KEY: &str = "isCanonical";
+const SPOT_PAIR_INDEX_KEY: &str = "index";
 
 /// Maximum rows returned per `fundingHistory` call (the venue per-response cap).
 pub const HYPERLIQUID_FUNDING_HISTORY_MAX_LIMIT: usize = 500;
@@ -1007,6 +1013,7 @@ impl HyperliquidRawHttpClient {
 pub struct HyperliquidHttpClient {
     pub(crate) inner: Arc<HyperliquidRawHttpClient>,
     clock: &'static AtomicTime,
+    instrument_update_lock: Arc<Mutex<()>>,
     instruments: Arc<AtomicMap<Ustr, InstrumentAny>>,
     instruments_by_coin: Arc<AtomicMap<(Ustr, HyperliquidProductType), InstrumentAny>>,
     /// Mapping from symbol to asset index for order submission.
@@ -1023,6 +1030,7 @@ pub struct HyperliquidHttpClient {
     market_order_slippage_bps: u32,
     include_builder_attribution: bool,
     product_type_mask: u8,
+    instrument_filters: Option<Arc<InstrumentFilters>>,
 }
 
 impl Default for HyperliquidHttpClient {
@@ -1036,6 +1044,11 @@ impl HyperliquidHttpClient {
     const ALL_PRODUCT_TYPES: u8 = Self::product_type_flag(HyperliquidProductType::Perp)
         | Self::product_type_flag(HyperliquidProductType::Spot)
         | Self::product_type_flag(HyperliquidProductType::Outcome);
+    const COIN_LOOKUP_PRIORITY: [HyperliquidProductType; 3] = [
+        HyperliquidProductType::Outcome,
+        HyperliquidProductType::Perp,
+        HyperliquidProductType::Spot,
+    ];
 
     /// Creates a new [`HyperliquidHttpClient`] for public endpoints only.
     ///
@@ -1070,6 +1083,7 @@ impl HyperliquidHttpClient {
         Self {
             inner: Arc::new(raw_client),
             clock: get_atomic_clock_realtime(),
+            instrument_update_lock: Arc::new(Mutex::new(())),
             instruments: Arc::new(AtomicMap::new()),
             instruments_by_coin: Arc::new(AtomicMap::new()),
             asset_indices: Arc::new(AtomicMap::new()),
@@ -1081,6 +1095,7 @@ impl HyperliquidHttpClient {
             market_order_slippage_bps: crate::common::parse::DEFAULT_MARKET_SLIPPAGE_BPS,
             include_builder_attribution: true,
             product_type_mask: Self::ALL_PRODUCT_TYPES,
+            instrument_filters: None,
         }
     }
 
@@ -1176,6 +1191,7 @@ impl HyperliquidHttpClient {
         Ok(Self {
             inner: Arc::new(raw_client),
             clock: get_atomic_clock_realtime(),
+            instrument_update_lock: Arc::new(Mutex::new(())),
             instruments: Arc::new(AtomicMap::new()),
             instruments_by_coin: Arc::new(AtomicMap::new()),
             asset_indices: Arc::new(AtomicMap::new()),
@@ -1187,6 +1203,7 @@ impl HyperliquidHttpClient {
             market_order_slippage_bps: crate::common::parse::DEFAULT_MARKET_SLIPPAGE_BPS,
             include_builder_attribution: true,
             product_type_mask: Self::ALL_PRODUCT_TYPES,
+            instrument_filters: None,
         })
     }
 
@@ -1255,6 +1272,7 @@ impl HyperliquidHttpClient {
                 Ok(Self {
                     inner: Arc::new(raw_client),
                     clock: get_atomic_clock_realtime(),
+                    instrument_update_lock: Arc::new(Mutex::new(())),
                     instruments: Arc::new(AtomicMap::new()),
                     instruments_by_coin: Arc::new(AtomicMap::new()),
                     asset_indices: Arc::new(AtomicMap::new()),
@@ -1266,6 +1284,7 @@ impl HyperliquidHttpClient {
                     market_order_slippage_bps: crate::common::parse::DEFAULT_MARKET_SLIPPAGE_BPS,
                     include_builder_attribution: true,
                     product_type_mask: Self::ALL_PRODUCT_TYPES,
+                    instrument_filters: None,
                 })
             }
             None => {
@@ -1300,6 +1319,7 @@ impl HyperliquidHttpClient {
         Ok(Self {
             inner: Arc::new(raw_client),
             clock: get_atomic_clock_realtime(),
+            instrument_update_lock: Arc::new(Mutex::new(())),
             instruments: Arc::new(AtomicMap::new()),
             instruments_by_coin: Arc::new(AtomicMap::new()),
             asset_indices: Arc::new(AtomicMap::new()),
@@ -1311,6 +1331,7 @@ impl HyperliquidHttpClient {
             market_order_slippage_bps: crate::common::parse::DEFAULT_MARKET_SLIPPAGE_BPS,
             include_builder_attribution: true,
             product_type_mask: Self::ALL_PRODUCT_TYPES,
+            instrument_filters: None,
         })
     }
 
@@ -1429,6 +1450,11 @@ impl HyperliquidHttpClient {
     }
 
     pub(crate) fn merge_instruments(&self, instruments: &[InstrumentAny]) {
+        let _guard = self.instrument_update_lock.lock();
+        self.merge_instruments_locked(instruments);
+    }
+
+    fn merge_instruments_locked(&self, instruments: &[InstrumentAny]) {
         if instruments.is_empty() {
             return;
         }
@@ -1437,7 +1463,6 @@ impl HyperliquidHttpClient {
         self.instruments.rcu(|m| {
             for instrument in instruments {
                 m.insert(instrument.symbol().inner(), instrument.clone());
-                m.insert(instrument.raw_symbol().inner(), instrument.clone());
             }
         });
 
@@ -1462,6 +1487,50 @@ impl HyperliquidHttpClient {
                 }
             });
         }
+    }
+
+    pub(crate) fn merge_fresh_instruments(
+        &self,
+        instruments: Vec<InstrumentAny>,
+        apply_accepted: impl FnOnce(Vec<InstrumentAny>),
+    ) {
+        let _guard = self.instrument_update_lock.lock();
+        let cached = self.instruments.load();
+        let mut latest = AHashMap::<InstrumentId, usize>::with_capacity(instruments.len());
+        let mut accepted = Vec::<InstrumentAny>::with_capacity(instruments.len());
+        for instrument in instruments {
+            let id = instrument.id();
+            if latest
+                .get(&id)
+                .map(|&index| &accepted[index])
+                .or_else(|| {
+                    cached
+                        .get(&id.symbol.inner())
+                        .filter(|entry| entry.id() == id)
+                })
+                .is_none_or(|previous| previous.ts_init() <= instrument.ts_init())
+            {
+                latest.insert(id, accepted.len());
+                accepted.push(instrument);
+            }
+        }
+
+        // Earlier accepted definitions can supply asset indexes and coin aliases
+        self.merge_instruments_locked(&accepted);
+        let fresh = if accepted.len() == latest.len() {
+            accepted
+        } else {
+            accepted
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, instrument)| {
+                    (latest[&instrument.id()] == index).then_some(instrument)
+                })
+                .collect()
+        };
+
+        // Keep the stream cache update in the same order as HTTP cache writes
+        apply_accepted(fresh);
     }
 
     fn cache_asset_indices(&self, instruments: &[InstrumentAny]) {
@@ -1525,15 +1594,10 @@ impl HyperliquidHttpClient {
         if product_type.is_none() {
             let guard = self.instruments_by_coin.load();
 
-            if let Some(instrument) = guard.get(&(*coin, HyperliquidProductType::Outcome)) {
-                return Some(instrument.clone());
-            }
-
-            if let Some(instrument) = guard.get(&(*coin, HyperliquidProductType::Perp)) {
-                return Some(instrument.clone());
-            }
-
-            if let Some(instrument) = guard.get(&(*coin, HyperliquidProductType::Spot)) {
+            if let Some(instrument) = Self::COIN_LOOKUP_PRIORITY
+                .into_iter()
+                .find_map(|product| guard.get(&(*coin, product)))
+            {
                 return Some(instrument.clone());
             }
         }
@@ -1552,14 +1616,14 @@ impl HyperliquidHttpClient {
 
         // Settled HIP-4 outcomes drop out of `outcomeMeta`, so uncached
         // instruments default to USDC because the encoding lacks a quote token.
+        // With no venue observation, the fallback must yield to fetched metadata.
         if product_type.is_none_or(|product| product == HyperliquidProductType::Outcome)
             && let Ok(asset_id) = parse_outcome_symbol(coin)
             && let Ok(def) = parse_unlisted_outcome_instrument(asset_id)
-            && let Some(instrument) = create_instrument_from_def(&def, self.clock.get_time_ns())
+            && let Some(instrument) = create_instrument_from_def(&def, UnixNanos::default())
         {
             log::debug!("Creating instrument for unlisted outcome coin: {coin}");
-            self.cache_instrument(&instrument);
-            return Some(instrument);
+            return Some(self.cache_instrument_if_missing(instrument));
         }
 
         // Vault tokens aren't in standard API, create synthetic instruments
@@ -1612,14 +1676,23 @@ impl HyperliquidHttpClient {
                     .unwrap(),
             );
 
-            self.cache_instrument(&instrument);
-
-            Some(instrument)
+            Some(self.cache_instrument_if_missing(instrument))
         } else {
             // For non-vault tokens, log warning and return None
             log::warn!("Instrument not found in cache: {coin}");
             None
         }
+    }
+
+    fn cache_instrument_if_missing(&self, instrument: InstrumentAny) -> InstrumentAny {
+        let _guard = self.instrument_update_lock.lock();
+
+        if let Some(cached) = self.instruments.get_cloned(&instrument.symbol().inner()) {
+            return cached;
+        }
+
+        self.merge_instruments_locked(std::slice::from_ref(&instrument));
+        instrument
     }
 
     pub(crate) fn set_product_types(
@@ -1834,14 +1907,17 @@ impl HyperliquidHttpClient {
     }
 
     pub(crate) async fn fetch_instruments(&self) -> Result<Vec<InstrumentAny>> {
+        let ts_init = self.clock.get_time_ns();
         let (defs, _) = self.load_instrument_defs().await?;
-        Ok(self.convert_defs(defs))
+        let mut instruments = instruments_from_defs_owned(defs, ts_init);
+        self.filter_instruments(&mut instruments);
+        Ok(instruments)
     }
 
     /// Fetch all available instruments together with the market status of each.
     pub(crate) async fn request_instruments_with_statuses(&self) -> Result<InstrumentSnapshot> {
+        let ts_init = self.clock.get_time_ns();
         let (defs, loaded) = self.load_instrument_defs().await?;
-        self.cache_asset_indices_from_defs(&defs);
 
         let def_statuses: AHashMap<Ustr, MarketStatusAction> = defs
             .iter()
@@ -1854,12 +1930,22 @@ impl HyperliquidHttpClient {
                 (def.symbol, action)
             })
             .collect();
-        let instruments = self.convert_defs(defs);
+
+        let mut instruments = instruments_from_defs_owned(defs, ts_init);
 
         // The standard perp fallback can supply instruments without full product coverage
         if instruments.is_empty() && loaded.is_empty() {
             return Err(Error::exchange("no usable metadata"));
         }
+
+        let excluded = self
+            .instrument_filters
+            .as_ref()
+            .map_or_else(Vec::new, |filters| {
+                instruments
+                    .extract_if(.., |instrument| !filters.includes(instrument))
+                    .collect()
+            });
 
         // Defs that fail conversion yield no instrument, so they get no status
         let statuses = instruments
@@ -1874,9 +1960,20 @@ impl HyperliquidHttpClient {
 
         Ok(InstrumentSnapshot {
             instruments,
+            excluded,
             statuses,
             loaded,
         })
+    }
+
+    pub(crate) fn set_instrument_filters(&mut self, filters: Option<InstrumentFilters>) {
+        self.instrument_filters = filters.map(Arc::new);
+    }
+
+    fn filter_instruments(&self, instruments: &mut Vec<InstrumentAny>) {
+        if let Some(filters) = &self.instrument_filters {
+            instruments.retain(|instrument| filters.includes(instrument));
+        }
     }
 
     /// Builds the `allDexsAssetCtxs` normalization map from dex name to ordered instrument IDs.
@@ -1916,18 +2013,17 @@ impl HyperliquidHttpClient {
         for (dex_index, meta) in all_metas.iter().enumerate() {
             let dex_name = resolve_perp_dex_name(dex_index, meta, perp_dexs.as_deref());
             let mut instrument_ids = Vec::with_capacity(meta.universe.len());
-
             for asset in &meta.universe {
-                if let Some(instrument_id) = raw_symbol_to_id.get(&asset.name) {
-                    instrument_ids.push(Some(*instrument_id));
-                } else {
+                let instrument_id = raw_symbol_to_id.get(&asset.name).copied();
+                if instrument_id.is_none() && self.instrument_filters.is_none() {
                     log::warn!(
                         "Missing cached Hyperliquid instrument for dex='{}' raw_symbol='{}'",
                         dex_name,
                         asset.name
                     );
-                    instrument_ids.push(None);
                 }
+
+                instrument_ids.push(instrument_id);
             }
 
             mapping.insert(dex_name, instrument_ids);
@@ -1961,10 +2057,16 @@ impl HyperliquidHttpClient {
 
     /// Get the price precision for a cached instrument by interned symbol.
     pub(crate) fn get_price_precision_for_symbol(&self, symbol: Ustr) -> Option<u8> {
-        self.instruments
-            .load()
-            .get(&symbol)
-            .map(|inst| inst.price_precision())
+        if let Some(instrument) = self.instruments.load().get(&symbol) {
+            return Some(instrument.price_precision());
+        }
+
+        let cached = self.instruments_by_coin.load();
+        Self::COIN_LOOKUP_PRIORITY
+            .into_iter()
+            .filter_map(|product| cached.get(&(symbol, product)))
+            .find(|instrument| instrument.raw_symbol().inner() == symbol)
+            .map(Instrument::price_precision)
     }
 
     /// Get mapping from spot fill coin identifiers to instrument symbols.
@@ -4485,9 +4587,94 @@ pub(crate) struct ReportSweep<T> {
 #[derive(Debug)]
 pub(crate) struct InstrumentSnapshot {
     pub instruments: Vec<InstrumentAny>,
+    pub excluded: Vec<InstrumentAny>,
     pub statuses: AHashMap<InstrumentId, MarketStatusAction>,
     /// Product types whose metadata loaded in full.
     pub loaded: AHashSet<HyperliquidProductType>,
+}
+
+#[derive(Debug)]
+pub(crate) struct InstrumentFilters {
+    market_types: AHashSet<String>,
+    bases: AHashSet<String>,
+    quotes: AHashSet<String>,
+    symbols: AHashSet<String>,
+}
+
+impl InstrumentFilters {
+    pub(crate) fn new(filters: &HashMap<String, Value>) -> ConfigResult<Option<Self>> {
+        let market_types = filters.get("market_types").filter(|value| match value {
+            Value::Null => false,
+            Value::String(value) => !value.is_empty(),
+            Value::Array(values) => !values.is_empty(),
+            _ => true,
+        });
+
+        let market_types = match market_types {
+            Some(value) => Self::values("market_types", Some(value))?,
+            None => Self::values("kinds", filters.get("kinds"))?,
+        };
+
+        let bases = Self::values("bases", filters.get("bases"))?;
+        let quotes = Self::values("quotes", filters.get("quotes"))?;
+        let symbols = Self::values("symbols", filters.get("symbols"))?;
+        if market_types.is_empty() && bases.is_empty() && quotes.is_empty() && symbols.is_empty() {
+            return Ok(None);
+        }
+
+        Ok(Some(Self {
+            market_types,
+            bases,
+            quotes,
+            symbols,
+        }))
+    }
+
+    fn includes(&self, instrument: &InstrumentAny) -> bool {
+        let symbol = instrument.symbol();
+        let market_type = match instrument {
+            InstrumentAny::CryptoPerpetual(_) if symbol.as_str().contains(':') => "PERP_HIP3",
+            InstrumentAny::CryptoPerpetual(_) => "PERP",
+            InstrumentAny::BinaryOption(_) => "OUTCOME",
+            _ => "SPOT",
+        };
+
+        (self.market_types.is_empty() || self.market_types.contains(market_type))
+            && (self.bases.is_empty()
+                || instrument
+                    .base_currency()
+                    .is_some_and(|base| self.bases.contains(&base.code.to_ascii_uppercase())))
+            && (self.quotes.is_empty()
+                || self
+                    .quotes
+                    .contains(&instrument.quote_currency().code.to_ascii_uppercase()))
+            && (self.symbols.is_empty()
+                || self.symbols.contains(&symbol.as_str().to_ascii_uppercase()))
+    }
+
+    fn values(key: &str, value: Option<&Value>) -> ConfigResult<AHashSet<String>> {
+        let invalid = || {
+            ConfigError::invalid_format(
+                format!("instrument_provider.filters.{key}"),
+                "a string or an array of strings",
+            )
+        };
+
+        match value {
+            None | Some(Value::Null) => Ok(AHashSet::new()),
+            Some(Value::String(value)) => Ok(AHashSet::from([value.to_ascii_uppercase()])),
+            Some(Value::Array(values)) => values
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_ascii_uppercase)
+                        .ok_or_else(&invalid)
+                })
+                .collect(),
+            Some(_) => Err(invalid()),
+        }
+    }
 }
 
 fn reconciliation_dexes_from_builders(
@@ -4593,7 +4780,15 @@ fn cache_coin_aliases(
     let coin = instrument.raw_symbol().inner();
 
     // Composite key allows disambiguating same coin across PERP and SPOT
-    cache.insert((coin, product_type), instrument.clone());
+    let coin_key = (coin, product_type);
+    let mut instrument = instrument.clone();
+    if product_type == HyperliquidProductType::Spot
+        && let Some(previous) = cache.get(&coin_key)
+    {
+        preserve_spot_pair_priority(&mut instrument, previous);
+    }
+
+    cache.insert(coin_key, instrument.clone());
 
     // Secondary alias key for two distinct callers:
     //
@@ -4614,19 +4809,64 @@ fn cache_coin_aliases(
     // `cache_alias_for_symbol` keeps the two rules co-located so
     // every caller derives the same key.
     //
-    // Keep aliases on their original venue market while refreshing
-    // its definition, canonical spot pairs are cached first.
+    // Spot balances name the base token. Use the catalog's pair priority even
+    // when a filtered data client caches a different pair first.
     if let Some(alias_ustr) =
         cache_alias_for_symbol(full_symbol.as_str()).map(|alias| Ustr::from(alias.as_str()))
     {
+        let priority = |instrument: &InstrumentAny| {
+            let info = instrument.info();
+            spot_pair_priority(
+                info.and_then(|info| info.get_bool(SPOT_PAIR_CANONICAL_KEY)) == Some(true),
+                info.and_then(|info| info.get_u64(SPOT_PAIR_INDEX_KEY))
+                    .unwrap_or(u64::MAX),
+            )
+        };
+
         let key = (alias_ustr, product_type);
         if alias_ustr != coin
-            && cache
-                .get(&key)
-                .is_none_or(|cached| cached.raw_symbol() == instrument.raw_symbol())
+            && cache.get(&key).is_none_or(|cached| {
+                cached.raw_symbol() == instrument.raw_symbol()
+                    || (product_type == HyperliquidProductType::Spot
+                        && priority(&instrument) < priority(cached))
+            })
         {
-            cache.insert(key, instrument.clone());
+            cache.insert(key, instrument);
         }
+    }
+}
+
+fn preserve_spot_pair_priority(instrument: &mut InstrumentAny, previous: &InstrumentAny) {
+    let InstrumentAny::CurrencyPair(pair) = instrument else {
+        return;
+    };
+
+    if pair.id != previous.id() || pair.raw_symbol != previous.raw_symbol() {
+        return;
+    }
+
+    let Some(previous_info) = previous.info() else {
+        return;
+    };
+
+    let mut missing = [SPOT_PAIR_CANONICAL_KEY, SPOT_PAIR_INDEX_KEY]
+        .into_iter()
+        .filter(|key| {
+            pair.info
+                .as_ref()
+                .is_none_or(|info| !info.contains_key(*key))
+        })
+        .filter_map(|key| {
+            previous_info
+                .get(key)
+                .map(|value| (key.to_owned(), value.clone()))
+        })
+        .peekable();
+
+    if missing.peek().is_some() {
+        let mut info = pair.info.as_deref().cloned().unwrap_or_default();
+        info.extend(missing);
+        pair.info = Some(Params::new(info));
     }
 }
 
@@ -4662,7 +4902,9 @@ mod tests {
     use nautilus_core::{Params, UUID4, UnixNanos, hex, time::get_atomic_clock_realtime};
     use nautilus_model::{
         currencies::CURRENCY_MAP,
-        enums::{CurrencyType, OrderSide, OrderStatus, OrderType, TimeInForce, TriggerType},
+        enums::{
+            CurrencyType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce, TriggerType,
+        },
         events::{OrderEventAny, OrderInitialized},
         identifiers::{
             AccountId, ClientOrderId, InstrumentId, StrategyId, Symbol, TraderId, VenueOrderId,
@@ -4672,6 +4914,7 @@ mod tests {
         reports::OrderStatusReport,
         types::{Currency, Price, Quantity},
     };
+    use nautilus_network::websocket::TransportBackend;
     use nautilus_testkit::http::assert_http_redirect_rejected;
     use rstest::rstest;
     use rust_decimal_macros::dec;
@@ -4692,11 +4935,16 @@ mod tests {
             error::Error,
             models::{
                 Cloid, HyperliquidExchangeAction, HyperliquidExchangeResponse,
-                HyperliquidOrderStatusEntry, PerpAsset, PerpDex, PerpMeta,
+                HyperliquidOrderStatusEntry, OutcomeMeta, PerpAsset, PerpDex, PerpMeta, SpotMeta,
+            },
+            parse::{
+                create_instrument_from_def, parse_outcome_instruments, parse_perp_instruments,
+                parse_spot_instruments,
             },
             query::InfoRequest,
         },
         signing::{HyperliquidActionType, HyperliquidEip712Signer, SignRequest, nonce::TimeNonce},
+        websocket::client::HyperliquidWebSocketClient,
     };
 
     const TEST_PRIVATE_KEY: &str =
@@ -5853,14 +6101,8 @@ mod tests {
         );
         assert_eq!(by_full_symbol.unwrap().id(), instrument.id());
 
-        // Verify it can be looked up by raw_symbol (coin) - backward compatibility
-        let by_raw_symbol = instruments.get(&Ustr::from("vntls:vCURSOR"));
-        assert!(
-            by_raw_symbol.is_some(),
-            "Instrument should be accessible by raw_symbol (Hyperliquid coin identifier)"
-        );
-        assert_eq!(by_raw_symbol.unwrap().id(), instrument.id());
         drop(instruments);
+        assert_eq!(client.get_price_precision("vntls:vCURSOR"), Some(8));
 
         // Verify it can be looked up by composite key (coin, product_type)
         let instruments_by_coin = client.instruments_by_coin.load();
@@ -5990,73 +6232,144 @@ mod tests {
         assert_eq!(instrument.quote_currency(), Currency::USDC());
         assert_eq!(instrument.settlement_currency(), Currency::USDC());
         assert_eq!(client.get_asset_index(symbol), Some(asset_index));
+
+        let meta: OutcomeMeta = serde_json::from_value(json!({"outcomes": [{
+            "outcome": 20, "name": "Test outcome", "description": "",
+            "quoteToken": "USDH", "sideSpecs": [],
+        }]}))
+        .unwrap();
+        let definitions = parse_outcome_instruments(&meta).unwrap();
+        let instruments = definitions
+            .iter()
+            .map(|def| create_instrument_from_def(def, UnixNanos::from(123)).unwrap())
+            .collect();
+
+        let ws_client = HyperliquidWebSocketClient::new(
+            None,
+            HyperliquidEnvironment::Mainnet,
+            None,
+            TransportBackend::default(),
+            None,
+        );
+
+        client.merge_fresh_instruments(instruments, |fresh| ws_client.merge_instruments(&fresh));
+
+        // Model a fallback prepared before the refresh and inserted after it
+        let resolved = client.cache_instrument_if_missing(instrument.clone());
+
+        let InstrumentAny::BinaryOption(mut stale) = instrument else {
+            unreachable!();
+        };
+
+        stale.ts_init = UnixNanos::from(122);
+        client.merge_fresh_instruments(vec![InstrumentAny::BinaryOption(stale)], |fresh| {
+            ws_client.merge_instruments(&fresh);
+        });
+
+        let reported = client
+            .get_or_create_instrument(&Ustr::from(coin), product_type)
+            .unwrap();
+        let streamed = ws_client.get_instrument(&reported.id()).unwrap();
+        for current in [resolved, reported, streamed] {
+            assert_eq!(current.id().symbol.as_str(), symbol);
+            assert_eq!(current.quote_currency().code.as_str(), "USDH");
+            assert_eq!(current.ts_init(), UnixNanos::from(123));
+        }
     }
 
     #[rstest]
-    fn test_cache_instrument_base_alias_first_write_wins_for_spot() {
-        // Two spot pairs share the base token "HYPE": the canonical pair is
-        // cached first; a subsequent non-canonical pair must not overwrite the
-        // base-token alias so lookups by "HYPE" keep resolving to the canonical
-        // instrument.
-        let client = HyperliquidHttpClient::new(HyperliquidEnvironment::Mainnet, 60, None).unwrap();
+    #[case::canonical_priority(true, 99)]
+    #[case::pair_index_priority(false, 232)]
+    #[tokio::test]
+    async fn test_spot_position_follows_catalog_pair_priority(
+        #[case] canonical: bool,
+        #[case] other_index: u32,
+    ) {
+        let app = Router::new().route(
+            "/info",
+            post(|Json(request): Json<Value>| async move {
+                assert_eq!(request["type"], "spotClearinghouseState");
+                Json(json!({"balances": [
+                    {"coin": "HYPE", "token": 150, "total": "2.75", "hold": "0.25", "entryNtl": "55"},
+                ]}))
+            }),
+        );
 
-        let hype = Currency::new("HYPE", 8, 0, "HYPE", CurrencyType::Crypto);
-        let usdc = Currency::new("USDC", 6, 0, "USDC", CurrencyType::Crypto);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let account_id = AccountId::from("HYPERLIQUID-001");
+        let mut client = HyperliquidHttpClient::default();
+        client.set_base_info_url(format!("http://{address}/info"));
+        client.set_account_id(account_id);
+
+        let meta: SpotMeta = serde_json::from_value(json!({
+            "tokens": [
+                {"name": "USDC", "index": 0, "szDecimals": 8, "weiDecimals": 8, "tokenId": "0x1", "isCanonical": true},
+                {"name": "HYPE", "index": 150, "szDecimals": 2, "weiDecimals": 8, "tokenId": "0x96", "isCanonical": true},
+                {"name": "USDH", "index": 360, "szDecimals": 2, "weiDecimals": 8, "tokenId": "0x168", "isCanonical": true},
+            ],
+            "universe": [
+                {"name": "@107", "tokens": [150, 0], "index": 107, "isCanonical": canonical},
+                {"name": format!("@{other_index}"), "tokens": [150, 360], "index": other_index, "isCanonical": false},
+            ],
+        }))
+        .unwrap();
+        let defs = parse_spot_instruments(&meta).unwrap();
         let clock = get_atomic_clock_realtime();
         let ts = clock.get_time_ns();
+        let preferred = create_instrument_from_def(&defs[0], ts).unwrap();
+        let other = create_instrument_from_def(&defs[1], ts).unwrap();
 
-        let canonical = InstrumentAny::CurrencyPair(
-            CurrencyPair::builder()
-                .instrument_id(InstrumentId::new(
-                    Symbol::new("HYPE-USDC-SPOT"),
-                    *HYPERLIQUID_VENUE,
-                ))
-                .raw_symbol(Symbol::new("@107"))
-                .base_currency(hype)
-                .quote_currency(usdc)
-                .price_precision(5)
-                .size_precision(2)
-                .price_increment(Price::from("0.00001"))
-                .size_increment(Quantity::from("0.01"))
-                .ts_event(ts)
-                .ts_init(ts)
-                .build()
-                .unwrap(),
+        client.cache_instrument(&other);
+
+        let InstrumentAny::CurrencyPair(mut partial) = preferred.clone() else {
+            unreachable!();
+        };
+
+        let partial_ts = UnixNanos::from(ts.as_u64() + 1);
+        partial.ts_init = partial_ts;
+        partial.info = None;
+        client.merge_fresh_instruments(
+            vec![
+                preferred.clone(),
+                InstrumentAny::CurrencyPair(partial),
+                other.clone(),
+            ],
+            |fresh| {
+                assert_eq!(fresh.len(), 2);
+                let latest_preferred = fresh
+                    .iter()
+                    .find(|inst| inst.id() == preferred.id())
+                    .unwrap();
+                assert_eq!(latest_preferred.ts_init(), partial_ts);
+                assert_eq!(latest_preferred.info(), None);
+            },
         );
 
-        let non_canonical = InstrumentAny::CurrencyPair(
-            CurrencyPair::builder()
-                .instrument_id(InstrumentId::new(
-                    Symbol::new("HYPE-USDC-SPOT"),
-                    *HYPERLIQUID_VENUE,
-                ))
-                .raw_symbol(Symbol::new("@999"))
-                .base_currency(hype)
-                .quote_currency(usdc)
-                .price_precision(5)
-                .size_precision(2)
-                .price_increment(Price::from("0.00001"))
-                .size_increment(Quantity::from("0.01"))
-                .ts_event(ts)
-                .ts_init(ts)
-                .build()
-                .unwrap(),
-        );
-
-        client.merge_instruments(&[canonical.clone(), non_canonical.clone()]);
-
-        let instruments_by_coin = client.instruments_by_coin.load();
-        let by_base = instruments_by_coin
-            .get(&(Ustr::from("HYPE"), HyperliquidProductType::Spot))
-            .expect("base alias must resolve");
+        let reports = client
+            .request_spot_position_status_reports(
+                "0x1234567890123456789012345678901234567890",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reports.len(), 1);
+        let report = &reports[0];
+        assert_eq!(report.account_id, account_id);
         assert_eq!(
-            by_base.raw_symbol().inner().as_str(),
-            "@107",
-            "base alias must point to the canonical pair, not the one cached later",
+            report.instrument_id,
+            InstrumentId::from("HYPE-USDC-SPOT.HYPERLIQUID")
         );
-        drop(instruments_by_coin);
+        assert_eq!(report.position_side, PositionSide::Long);
+        assert_eq!(report.quantity, Quantity::from("2.75"));
+        assert_eq!(report.avg_px_open, Some(dec!(20)));
+        let resolved = client
+            .get_or_create_instrument(&Ustr::from("HYPE"), Some(HyperliquidProductType::Spot))
+            .unwrap();
+        assert_eq!(resolved.ts_init(), partial_ts);
 
-        let InstrumentAny::CurrencyPair(mut refreshed) = canonical else {
+        let InstrumentAny::CurrencyPair(mut refreshed) = preferred else {
             unreachable!();
         };
 
@@ -6065,7 +6378,7 @@ mod tests {
         refreshed.size_precision = 3;
         refreshed.size_increment = Quantity::from("0.001");
         let refreshed = InstrumentAny::CurrencyPair(refreshed);
-        client.merge_instruments(&[refreshed.clone(), non_canonical]);
+        client.merge_instruments(&[refreshed.clone(), other]);
 
         let resolved = client
             .get_or_create_instrument(&Ustr::from("HYPE"), Some(HyperliquidProductType::Spot))
@@ -6074,6 +6387,7 @@ mod tests {
             serde_json::to_value(&resolved).unwrap(),
             serde_json::to_value(&refreshed).unwrap(),
         );
+        server.abort();
     }
 
     #[rstest]
@@ -6276,6 +6590,64 @@ mod tests {
         assert_eq!(client.get_asset_index("NEW-USD-PERP"), Some(42));
         assert_eq!(client.get_asset_index("OTHER-USD-PERP"), None);
         assert!(Arc::ptr_eq(&asset_indices, &client.asset_indices.load()));
+    }
+
+    #[rstest]
+    fn test_fresh_instruments_preserve_superseded_asset_index() {
+        let client = HyperliquidHttpClient::default();
+        let symbol = "NEW-USD-PERP";
+
+        let InstrumentAny::CryptoPerpetual(mut indexed) = perp_with_asset_index(symbol, Some(42))
+        else {
+            unreachable!();
+        };
+
+        indexed.ts_init = UnixNanos::from(100);
+        let mut partial = indexed.clone();
+        partial.ts_init = UnixNanos::from(200);
+        partial.info = None;
+        client.merge_fresh_instruments(
+            vec![
+                InstrumentAny::CryptoPerpetual(indexed),
+                InstrumentAny::CryptoPerpetual(partial),
+            ],
+            |fresh| {
+                assert_eq!(fresh.len(), 1);
+                assert_eq!(fresh[0].ts_init(), UnixNanos::from(200));
+                assert_eq!(fresh[0].info(), None);
+            },
+        );
+
+        assert_eq!(client.get_asset_index(symbol), Some(42));
+    }
+
+    #[rstest]
+    fn test_fresh_instruments_ignore_raw_symbol_collisions() {
+        let client = HyperliquidHttpClient::default();
+        let meta: PerpMeta = serde_json::from_value(json!({"universe": [
+            {"name": "xyz:ABC", "szDecimals": 4, "maxLeverage": 10},
+            {"name": "xyz:ABC-USD-PERP", "szDecimals": 3, "maxLeverage": 10},
+        ]}))
+        .unwrap();
+        let mut defs = parse_perp_instruments(&meta, 110_000).unwrap();
+        let instruments = defs
+            .iter()
+            .map(|def| create_instrument_from_def(def, UnixNanos::from(200)).unwrap())
+            .collect();
+        client.merge_fresh_instruments(instruments, drop);
+        defs[0].asset_index = 120_000;
+        let stale = create_instrument_from_def(&defs[0], UnixNanos::from(100)).unwrap();
+        client.merge_fresh_instruments(vec![stale], |fresh| assert!(fresh.is_empty()));
+
+        assert_eq!(client.get_asset_index("xyz:ABC-USD-PERP"), Some(110_000));
+        assert_eq!(client.get_price_precision("xyz:ABC-USD-PERP"), Some(2));
+        let raw_coin = client
+            .get_or_create_instrument(
+                &Ustr::from("xyz:ABC-USD-PERP"),
+                Some(HyperliquidProductType::Perp),
+            )
+            .unwrap();
+        assert_eq!(raw_coin.symbol().as_str(), "xyz:ABC-USD-PERP-USD-PERP");
     }
 
     fn btc_history_client() -> HyperliquidHttpClient {
