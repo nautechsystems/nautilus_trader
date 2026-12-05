@@ -250,21 +250,32 @@ impl HyperliquidDataClient {
         request_id: UUID4,
         request: impl std::future::Future<Output = anyhow::Result<DataResponse>> + Send + 'static,
     ) -> anyhow::Result<()> {
+        // Bound the whole refresh, including time queued behind another instrument update
+        let deadline = Duration::from_secs(self.config.http_timeout_secs);
+
+        self.spawn_request("instrument request", request_id, async move {
+            match timeout(deadline, request).await {
+                Ok(result) => result,
+                Err(_) => Err(anyhow::anyhow!("Hyperliquid instrument request timed out")),
+            }
+        })
+    }
+
+    fn spawn_request(
+        &self,
+        description: &'static str,
+        request_id: UUID4,
+        request: impl std::future::Future<Output = anyhow::Result<DataResponse>> + Send + 'static,
+    ) -> anyhow::Result<()> {
         let tasks = self.pending_tasks.spawner()?;
         let cancelled = tasks.cancellation_token();
         let sender = self.data_sender.clone();
 
-        // Bound the whole refresh, including time queued behind another instrument update
-        let deadline = Duration::from_secs(self.config.http_timeout_secs);
-
         tasks.spawn(async move {
             let result = tokio::select! {
                 biased;
-                () = cancelled.cancelled() => Err(anyhow::anyhow!("Hyperliquid instrument request cancelled")),
-                result = timeout(deadline, request) => match result {
-                    Ok(result) => result,
-                    Err(_) => Err(anyhow::anyhow!("Hyperliquid instrument request timed out")),
-                },
+                () = cancelled.cancelled() => Err(anyhow::anyhow!("Hyperliquid {description} cancelled")),
+                result = request => result,
             };
 
             let event = match result {
@@ -277,7 +288,7 @@ impl HyperliquidDataClient {
             };
 
             if let Err(e) = sender.send(event) {
-                log::error!("Failed to complete instrument request {request_id}: {e}");
+                log::error!("Failed to complete {description} {request_id}: {e}");
             }
         })?;
 
@@ -1623,7 +1634,6 @@ impl DataClient for HyperliquidDataClient {
         log::debug!("Requesting bars for {bar_type}");
 
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let start = request.start;
         let end = request.end;
         let limit = request.limit.map(|n| n.get() as u32);
@@ -1635,12 +1645,12 @@ impl DataClient for HyperliquidDataClient {
         let end_nanos = datetime_to_unix_nanos(end);
         let instruments = Arc::clone(&self.instruments);
 
-        self.spawn_task("request_bars", async move {
+        self.spawn_request("bar request", request_id, async move {
             let bars = request_bars_from_http(http, bar_type, start, end, limit, instruments)
                 .await
                 .context("bar request failed")?;
 
-            let response = DataResponse::Bars(BarsResponse::new(
+            Ok(DataResponse::Bars(BarsResponse::new(
                 request_id,
                 client_id,
                 bar_type,
@@ -1649,15 +1659,8 @@ impl DataClient for HyperliquidDataClient {
                 end_nanos,
                 clock.get_time_ns(),
                 params,
-            ));
-
-            if let Err(e) = sender.send(DataEvent::Response(response)) {
-                log::error!("Failed to send bars response: {e}");
-            }
-            Ok(())
-        });
-
-        Ok(())
+            )))
+        })
     }
 
     fn request_trades(&self, request: RequestTrades) -> anyhow::Result<()> {
@@ -1673,7 +1676,6 @@ impl DataClient for HyperliquidDataClient {
 
         let coin = instrument.raw_symbol().to_string();
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let client_id = request.client_id.unwrap_or(self.client_id);
         let request_id = request.request_id;
         let params = request.params;
@@ -1682,7 +1684,7 @@ impl DataClient for HyperliquidDataClient {
         let start_nanos = datetime_to_unix_nanos(request.start);
         let end_nanos = datetime_to_unix_nanos(request.end);
 
-        self.spawn_task("request_trades", async move {
+        self.spawn_request("trade request", request_id, async move {
             // `recentTrades` depends on the Hyperliquid indexer; nodes without it
             // return HTTP 422. Treat that as "no coverage" and serve an empty
             // response so the awaiting caller still completes.
@@ -1714,7 +1716,7 @@ impl DataClient for HyperliquidDataClient {
 
             log::debug!("Fetched {} trades for {instrument_id}", trades.len());
 
-            let response = DataResponse::Trades(TradesResponse::new(
+            Ok(DataResponse::Trades(TradesResponse::new(
                 request_id,
                 client_id,
                 instrument_id,
@@ -1723,15 +1725,8 @@ impl DataClient for HyperliquidDataClient {
                 end_nanos,
                 clock.get_time_ns(),
                 params,
-            ));
-
-            if let Err(e) = sender.send(DataEvent::Response(response)) {
-                log::error!("Failed to send trades response: {e}");
-            }
-            Ok(())
-        });
-
-        Ok(())
+            )))
+        })
     }
 
     fn request_data(&self, request: RequestCustomData) -> anyhow::Result<()> {
@@ -1751,7 +1746,6 @@ impl DataClient for HyperliquidDataClient {
             Some(instrument_id.to_string()),
         );
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let request_id = request.request_id;
         let client_id = request.client_id;
         let params = request.params;
@@ -1763,7 +1757,7 @@ impl DataClient for HyperliquidDataClient {
         let end_nanos = datetime_to_unix_nanos(end);
         let venue = self.venue();
 
-        self.spawn_task("request_public_trades", async move {
+        self.spawn_request("public trade request", request_id, async move {
             let trades = http
                 .request_public_trades(instrument_id, start, end, limit)
                 .await
@@ -1774,7 +1768,7 @@ impl DataClient for HyperliquidDataClient {
                 .map(|trade| CustomData::new(Arc::new(trade), data_type.clone()))
                 .collect();
 
-            let response = DataResponse::Data(CustomDataResponse::new(
+            Ok(DataResponse::Data(CustomDataResponse::new(
                 request_id,
                 client_id,
                 Some(venue),
@@ -1784,15 +1778,8 @@ impl DataClient for HyperliquidDataClient {
                 end_nanos,
                 clock.get_time_ns(),
                 params,
-            ));
-
-            if let Err(e) = sender.send(DataEvent::Response(response)) {
-                log::error!("Failed to send public trades response: {e}");
-            }
-            Ok(())
-        });
-
-        Ok(())
+            )))
+        })
     }
 
     fn request_funding_rates(&self, request: RequestFundingRates) -> anyhow::Result<()> {
@@ -1811,7 +1798,6 @@ impl DataClient for HyperliquidDataClient {
 
         let instrument = instrument.clone();
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let client_id = request.client_id.unwrap_or(self.client_id);
         let request_id = request.request_id;
         let params = request.params;
@@ -1822,7 +1808,7 @@ impl DataClient for HyperliquidDataClient {
         let start_nanos = datetime_to_unix_nanos(start_dt);
         let end_nanos = datetime_to_unix_nanos(end_dt);
 
-        self.spawn_task("request_funding_rates", async move {
+        self.spawn_request("funding rate request", request_id, async move {
             let funding_rates = http
                 .request_funding_rates(&instrument, start_dt, end_dt, limit)
                 .await
@@ -1833,7 +1819,7 @@ impl DataClient for HyperliquidDataClient {
                 funding_rates.len(),
             );
 
-            let response = DataResponse::FundingRates(FundingRatesResponse::new(
+            Ok(DataResponse::FundingRates(FundingRatesResponse::new(
                 request_id,
                 client_id,
                 instrument_id,
@@ -1842,15 +1828,8 @@ impl DataClient for HyperliquidDataClient {
                 end_nanos,
                 clock.get_time_ns(),
                 params,
-            ));
-
-            if let Err(e) = sender.send(DataEvent::Response(response)) {
-                log::error!("Failed to send funding rates response: {e}");
-            }
-            Ok(())
-        });
-
-        Ok(())
+            )))
+        })
     }
 
     fn request_book_snapshot(&self, request: RequestBookSnapshot) -> anyhow::Result<()> {
@@ -1867,13 +1846,12 @@ impl DataClient for HyperliquidDataClient {
         let depth = request.depth.map(|d| d.get());
 
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let client_id = request.client_id.unwrap_or(self.client_id);
         let request_id = request.request_id;
         let params = request.params;
         let clock = self.clock;
 
-        self.spawn_task("request_book_snapshot", async move {
+        self.spawn_request("book snapshot request", request_id, async move {
             let l2_book = http
                 .info_l2_book(&raw_symbol)
                 .await
@@ -1887,7 +1865,7 @@ impl DataClient for HyperliquidDataClient {
                 depth,
             );
 
-            let response = DataResponse::Book(BookResponse::new(
+            Ok(DataResponse::Book(BookResponse::new(
                 request_id,
                 client_id,
                 instrument_id,
@@ -1896,15 +1874,8 @@ impl DataClient for HyperliquidDataClient {
                 None,
                 clock.get_time_ns(),
                 params,
-            ));
-
-            if let Err(e) = sender.send(DataEvent::Response(response)) {
-                log::error!("Failed to send book snapshot response: {e}");
-            }
-            Ok(())
-        });
-
-        Ok(())
+            )))
+        })
     }
 }
 

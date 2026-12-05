@@ -2175,6 +2175,9 @@ request, including time waiting for another instrument refresh. Failed refreshes
 instruments, timeouts, and client shutdown produce a failed completion with the original request ID.
 Partial metadata loads retain their existing best-effort behavior.
 
+Bar, trade, public trade, funding rate, and book snapshot requests also produce a failed completion
+with the original request ID when their HTTP request fails or the client shuts down.
+
 ### Execution client configuration options
 
 | Option                          | Default           | Description                                                                                                                                |
