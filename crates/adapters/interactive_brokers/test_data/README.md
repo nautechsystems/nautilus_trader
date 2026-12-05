@@ -52,3 +52,8 @@ has a tick of 0.25 so the test can detect a refresh from the wrong contract.
 The dated ES cases qualify conId 501 with and without a security type before requesting the
 ES futures for CME, USD and trading class ES. The cached AAPL case requests conId 265598 as an
 option with put right, even when the provider already holds a stock with that ID.
+
+`smart_stock_lookup_responses.json` contains synthetic details for two SMART-routed stock listings
+with the same symbol but different contract IDs, exchanges, currencies, and ticks. The test selects
+response frames to cover one listing, repeated details for the same listing, multiple listings,
+and a decode error before the end marker. The expected request omits the primary exchange.
