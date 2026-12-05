@@ -15,25 +15,29 @@
 
 use std::{cell::RefCell, rc::Rc};
 
+use ahash::AHashMap;
 use nautilus_common::msgbus::Handler;
-use nautilus_core::WeakCell;
+use nautilus_core::{UnixNanos, WeakCell};
 use nautilus_model::{
     data::{Bar, BarType, QuoteTick, TradeTick},
     identifiers::InstrumentId,
 };
 use ustr::Ustr;
 
+use super::bar::BarAggregatorWarmup;
 use crate::aggregation::{BarAggregator, SpreadQuoteAggregator};
 
 // Between built-in handlers (10) and default user handlers (0)
 pub(super) const BAR_AGGREGATOR_PRIORITY: u32 = 5;
+
+const WARMING_UP: &str = "a warm-up in the engine is not yet released";
 
 /// Holds live data back from a bar aggregator that is still replaying a historical request.
 ///
 /// The buffer collects while it is `Some` and is emptied by [`WarmupBuffer::release`], after which
 /// the handlers holding it pass data straight through again.
 #[derive(Debug)]
-pub(super) struct WarmupBuffer<T>(Rc<RefCell<Option<Vec<T>>>>);
+pub(super) struct WarmupBuffer<T>(Rc<RefCell<Option<WarmupState<T>>>>);
 
 impl<T> Clone for WarmupBuffer<T> {
     fn clone(&self) -> Self {
@@ -41,25 +45,137 @@ impl<T> Clone for WarmupBuffer<T> {
     }
 }
 
-impl<T: Copy> WarmupBuffer<T> {
+impl<T: WarmupData> WarmupBuffer<T> {
     pub(super) fn new() -> Self {
-        Self(Rc::new(RefCell::new(Some(Vec::new()))))
+        Self(Rc::new(RefCell::new(Some(WarmupState {
+            held: Vec::new(),
+            history: AHashMap::new(),
+        }))))
     }
 
     /// Holds `item` and returns `true` while warming up, otherwise returns `false`.
     fn hold(&self, item: &T) -> bool {
-        match self.0.borrow_mut().as_mut() {
-            Some(held) => {
-                held.push(*item);
-                true
-            }
-            None => false,
-        }
+        let mut warmup = self.0.borrow_mut();
+        let Some(warmup) = warmup.as_mut() else {
+            return false;
+        };
+
+        warmup.held.push(*item);
+        true
     }
 
-    /// Ends the warm-up and returns the data held in arrival order.
+    /// Drops the held data and keeps holding.
+    pub(super) fn drop_held(&self) {
+        let mut warmup = self.0.borrow_mut();
+        let warmup = warmup.as_mut().expect(WARMING_UP);
+        warmup.held.clear();
+    }
+
+    /// Records a historical `item` replayed while warming up.
+    pub(super) fn record_history(&self, item: &T) {
+        let mut warmup = self.0.borrow_mut();
+        let warmup = warmup.as_mut().expect(WARMING_UP);
+        warmup
+            .history
+            .entry(item.ts_event())
+            .or_default()
+            .push(*item);
+    }
+
+    /// Ends the warm-up and returns the held data the history did not deliver, in arrival order.
+    ///
+    /// Drops each held item that is a confirmed copy of a historical item at its `ts_event`,
+    /// wherever it arrives, one per historical item.
     pub(super) fn release(&self) -> Vec<T> {
-        self.0.borrow_mut().take().unwrap_or_default()
+        let WarmupState { held, mut history } = self.0.borrow_mut().take().expect(WARMING_UP);
+
+        held.into_iter()
+            .filter(|item| {
+                let Some(delivered) = history.get_mut(&item.ts_event()) else {
+                    return true;
+                };
+
+                match delivered.iter().position(|d| item.is_copy_of(d)) {
+                    Some(position) => {
+                        delivered.swap_remove(position);
+                        false
+                    }
+                    None => true,
+                }
+            })
+            .collect()
+    }
+}
+
+/// The live data held during a warm-up, and the historical items it can repeat by `ts_event`.
+#[derive(Debug)]
+struct WarmupState<T> {
+    held: Vec<T>,
+    history: AHashMap<UnixNanos, Vec<T>>,
+}
+
+/// Data a [`WarmupBuffer`] can match against the history it is replayed with.
+pub(super) trait WarmupData: Copy {
+    fn ts_event(&self) -> UnixNanos;
+
+    /// Returns whether `other`, at the same `ts_event`, is confirmed as another copy of the same
+    /// venue item.
+    fn is_copy_of(&self, other: &Self) -> bool;
+
+    /// Returns the buffer in `warmup` that holds this data type, if any.
+    fn warmup_buffer(warmup: &BarAggregatorWarmup) -> Option<&WarmupBuffer<Self>>;
+}
+
+impl WarmupData for QuoteTick {
+    fn ts_event(&self) -> UnixNanos {
+        self.ts_event
+    }
+
+    // A quote carries no venue identity, and two distinct quotes can share every field
+    fn is_copy_of(&self, _other: &Self) -> bool {
+        false
+    }
+
+    fn warmup_buffer(warmup: &BarAggregatorWarmup) -> Option<&WarmupBuffer<Self>> {
+        match warmup {
+            BarAggregatorWarmup::Quote(buffer) => Some(buffer),
+            _ => None,
+        }
+    }
+}
+
+impl WarmupData for TradeTick {
+    fn ts_event(&self) -> UnixNanos {
+        self.ts_event
+    }
+
+    fn is_copy_of(&self, other: &Self) -> bool {
+        self.trade_id == other.trade_id
+    }
+
+    fn warmup_buffer(warmup: &BarAggregatorWarmup) -> Option<&WarmupBuffer<Self>> {
+        match warmup {
+            BarAggregatorWarmup::Trade(buffer) => Some(buffer),
+            _ => None,
+        }
+    }
+}
+
+impl WarmupData for Bar {
+    fn ts_event(&self) -> UnixNanos {
+        self.ts_event
+    }
+
+    // A time bar type closes one bar at each `ts_event`, other bar types can close several
+    fn is_copy_of(&self, other: &Self) -> bool {
+        self.bar_type == other.bar_type && self.bar_type.spec().is_time_aggregated()
+    }
+
+    fn warmup_buffer(warmup: &BarAggregatorWarmup) -> Option<&WarmupBuffer<Self>> {
+        match warmup {
+            BarAggregatorWarmup::Bar(buffer) => Some(buffer),
+            _ => None,
+        }
     }
 }
 
@@ -238,5 +354,104 @@ impl Handler<QuoteTick> for SpreadQuoteHandler {
         if let Some(agg) = self.aggregator.upgrade() {
             agg.borrow_mut().handle_quote_tick(*quote);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nautilus_model::{
+        enums::AggressorSide,
+        identifiers::TradeId,
+        types::{Price, Quantity},
+    };
+    use rstest::rstest;
+
+    use super::*;
+
+    fn trade(trade_id: &str, ts_event: u64, ts_init: u64) -> TradeTick {
+        TradeTick::new(
+            InstrumentId::from("AUD/USD.SIM"),
+            Price::from("1.00000"),
+            Quantity::from("1000"),
+            AggressorSide::Buy,
+            TradeId::new(trade_id),
+            UnixNanos::from(ts_event),
+            UnixNanos::from(ts_init),
+        )
+    }
+
+    #[rstest]
+    fn test_warmup_release_drops_one_held_copy_per_historical_trade() {
+        let warmup = WarmupBuffer::new();
+        let held = [
+            trade("trade-1", 1_000, 1_500),
+            trade("trade-2", 2_000, 2_500),
+            trade("trade-2", 2_000, 2_600),
+            trade("trade-3", 2_000, 2_700),
+            trade("trade-4", 3_000, 3_000),
+        ];
+
+        for item in &held {
+            assert!(warmup.hold(item));
+        }
+        warmup.record_history(&trade("trade-1", 1_000, 1_000));
+        warmup.record_history(&trade("trade-2", 2_000, 2_000));
+
+        assert_eq!(warmup.release(), vec![held[2], held[3], held[4]]);
+        assert!(!warmup.hold(&held[0]));
+    }
+
+    #[rstest]
+    fn test_warmup_release_drops_held_bar_for_a_historical_close() {
+        let bar_type = BarType::from("AUD/USD.SIM-1-MINUTE-BID-EXTERNAL");
+        let bar = |close: &str, ts_init: u64| {
+            Bar::new(
+                bar_type,
+                Price::from("1.00000"),
+                Price::from("1.00010"),
+                Price::from("0.99990"),
+                Price::from(close),
+                Quantity::from("1000"),
+                UnixNanos::from(60_000),
+                UnixNanos::from(ts_init),
+            )
+        };
+        let warmup = WarmupBuffer::new();
+        let revised = bar("1.00005", 60_500);
+        let newer = Bar {
+            ts_event: UnixNanos::from(120_000),
+            ..revised
+        };
+
+        for item in [revised, newer] {
+            assert!(warmup.hold(&item));
+        }
+        warmup.record_history(&bar("1.00000", 60_000));
+
+        assert_eq!(warmup.release(), vec![newer]);
+    }
+
+    #[rstest]
+    fn test_warmup_release_keeps_held_non_time_bar_at_a_historical_close() {
+        let bar = Bar::new(
+            BarType::from("AUD/USD.SIM-100-VOLUME-BID-EXTERNAL"),
+            Price::from("1.00000"),
+            Price::from("1.00010"),
+            Price::from("0.99990"),
+            Price::from("1.00005"),
+            Quantity::from("100"),
+            UnixNanos::from(60_000),
+            UnixNanos::from(60_000),
+        );
+        let warmup = WarmupBuffer::new();
+        let held = Bar {
+            close: Price::from("1.00010"),
+            ts_init: UnixNanos::from(60_500),
+            ..bar
+        };
+        assert!(warmup.hold(&held));
+        warmup.record_history(&bar);
+
+        assert_eq!(warmup.release(), vec![held]);
     }
 }
