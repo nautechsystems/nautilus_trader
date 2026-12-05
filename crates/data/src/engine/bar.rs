@@ -333,12 +333,10 @@ impl DataEngine {
                 continue;
             }
 
-            self.update_request_bar_aggregator_with_history(
-                *bar_type,
-                aggregator_request_id,
-                &quote,
-                |aggregator| aggregator.handle_quote(quote),
-            );
+            // A quote carries no venue identity, so no history is kept to match its live copies
+            self.update_request_bar_aggregator(*bar_type, aggregator_request_id, |aggregator| {
+                aggregator.handle_quote(quote);
+            });
         }
     }
 
