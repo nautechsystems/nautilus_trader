@@ -396,14 +396,49 @@ instead of looping.
 A bar request with a start time returns the bars closing within `[start, end]`. The adapter fetches it in one
 request, or for one-second bars in consecutive requests of at most `2000 S`, IB's limit for that bar size. IB's
 pacing rules refuse six or more requests for one contract within two seconds, so a one-second range over about
-10,000 seconds can fail. If a request fails, the historical client returns an error and the data client
-responds with no bars. Historical trade ticks with IB's zero size are skipped before constructing the
-positive-quantity Nautilus type. Other invalid conversions still fail the request.
+10,000 seconds can fail. On an IB request error, the historical client returns the error. The data client skips
+a page when IB explicitly reports that the query returned no data. Other request errors return
+`DataRequestFailed` with the bars fetched so far.
+
+Historical trade ticks with IB's zero size are skipped before constructing the positive-quantity Nautilus
+type. Other invalid conversions still fail the request.
 
 IB controls pacing, available history, supported bar sizes, and regular-trading-hours filtering.
 For continuous futures, IB rejects an explicit bar end time. The adapter omits it and requests one
 duration segment anchored to the request time, so the result can fall outside the requested start
 and end range.
+
+### Historical and instrument responses
+
+The IB data client returns historical data and instrument definitions without writing them back to the catalog.
+When a request fails, `DataRequestFailed` carries the usable rows received.
+
+Trades without size, trades with zero size, and ticks that exceed the instrument's size precision are skipped.
+If ibapi reports a subscription buffer overflow (`SUBSCRIPTION_LAG_CODE`), the data client stops paging
+and returns the ticks it received before the notice in `DataRequestFailed`.
+
+A bar page with no `HistoricalDataEnd` stops paging and returns its usable bars and earlier pages in
+`DataRequestFailed`. A page with an end marker that reports shorter bounds preserves its usable bars and
+allows paging to continue. An explicit HMDS no-data reply also allows paging to continue. Other HMDS errors,
+including pacing and permission failures, stop the request and retain bars from earlier successful pages.
+
+Use `params={"force_instrument_update": True}` to route an instrument refresh past the catalog and to IB.
+The adapter also accepts a string flag on requests it receives. A forced `request_instrument` completes only
+when TWS supplies the requested definition. If the lookup fails after receiving it, `DataRequestFailed`
+includes that definition. The adapter rebuilds generic spreads from freshly loaded legs.
+
+A forced `request_instruments` refresh returns the definitions received for the requested contracts.
+Without an explicit contract list, it refreshes the instruments already known to the live provider for
+the requested venue. When IB has qualified a contract, the refresh uses its IB contract ID, currency, and exchange,
+including on a bounded lookup. A bounded lookup uses a temporary provider and leaves the live provider's disk
+cache untouched.
+
+An invalid `ib_contracts` value or a contract specification that fails to parse, fails to load, or produces no
+instruments fails the request. A `conId` must be a JSON integer in the range [0, 2147483647]. Zero means
+unspecified and requires another contract selector, such as a symbol. If a spec fails, the response includes
+instruments loaded from the other specs and any usable rows from the failed spec. A row with invalid venue
+data or an invalid price increment fails individually, and later valid definitions still appear in the response.
+When the request specifies a venue, only instruments with that Nautilus venue appear in the response.
 
 ## Execution capabilities
 

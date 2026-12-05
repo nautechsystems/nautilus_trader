@@ -81,6 +81,15 @@ impl Symbology {
         contract: &Contract,
         venue: Option<Venue>,
     ) -> anyhow::Result<InstrumentId> {
+        if contract.security_type == SecurityType::Stock {
+            let symbol = if contract.local_symbol.is_empty() {
+                contract.symbol.as_str()
+            } else {
+                contract.local_symbol.as_str()
+            };
+            anyhow::ensure!(!symbol.trim().is_empty(), "Missing IB stock symbol");
+        }
+
         let instrument_id = match self.method {
             SymbologyMethod::Simplified => contract_to_instrument_id_simplified(
                 contract,
