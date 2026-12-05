@@ -16,7 +16,7 @@
 //! Recovery episodes for Deribit order books over the shared runner.
 //!
 //! Each replacement sends [`HandlerCommand::RecoverBook`] back to the feed handler, which
-//! unsubscribes and resubscribes the book's channels, then completes once the venue confirms
+//! unsubscribes and resubscribes the book's channel, then completes once the venue confirms
 //! the resubscribe. The feed handler polls the returned work alongside commands and frames.
 
 use std::{future::Future, pin::Pin, sync::Arc};
@@ -52,17 +52,17 @@ pub(crate) fn recover(
     Box::pin(async move {
         recovery
             .run(
-                key.clone(),
+                key,
                 snapshot_timeout,
                 |cancel, gate| {
                     let cmd_tx = cmd_tx.clone();
                     let recovery = Arc::clone(&recovery);
-                    let (instrument, channel) = key.command_parts();
+                    let channel = key.channel();
+
                     async move {
                         let (completion, rx) = tokio::sync::oneshot::channel();
                         cmd_tx
                             .send(HandlerCommand::RecoverBook {
-                                instrument,
                                 channel,
                                 cancel,
                                 gate,

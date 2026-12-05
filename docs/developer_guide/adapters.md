@@ -1064,9 +1064,10 @@ snapshot parsing. The shared types describe the result of validation and monitor
   reconnects. Advancing empty snapshots count as updates. Replacement uses an unsubscribe/subscribe pair on
   the existing socket. See [Derive order book recovery](../integrations/derive.md#order-book-recovery) for
   timer defaults and the notification correlation limit.
-- **Deribit**: sequences non-grouped channels by `change_id`/`prev_change_id` per instrument and
-  tracks grouped channels as snapshot-only books by exact channel. Replacement uses an
-  unsubscribe/subscribe pair on the existing socket. See
+- **Deribit**: tracks recovery by exact channel. Non-grouped channels sequence by
+  `change_id`/`prev_change_id` and allow one interval per instrument per connection. Grouped
+  channels stream standalone snapshots. Replacement uses an unsubscribe/subscribe pair on the
+  existing socket. See
   [Deribit sequence gap recovery](../integrations/deribit.md#sequence-gap-recovery) for timer
   defaults and live validation.
 - **Kraken**: replaces subscriptions with an unsubscribe/subscribe pair. Spot matches

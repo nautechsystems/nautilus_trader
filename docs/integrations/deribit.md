@@ -459,10 +459,9 @@ tick-by-tick book updates.
 
 ### Sequence gap recovery
 
-The adapter tracks one `change_id` chain per instrument across its non-grouped book channels and
-checks the `prev_change_id` of each incremental update against it. A delta that arrives before the
-first snapshot is dropped. Grouped channels stream standalone snapshots, so each grouped channel
-tracks its own book; its snapshots need no chain validation.
+The adapter tracks sequence by exact channel. For non-grouped channels, it checks each incremental
+update's `prev_change_id` against the last accepted `change_id` and drops deltas before the first
+snapshot. Grouped channels stream standalone snapshots that need no chain validation.
 
 When a gap is detected (a missed message), or a level in a book message fails conversion to `Price`
 or `Quantity` (for example, a value beyond their range), the adapter drops that message and starts
@@ -470,9 +469,9 @@ a bounded recovery. A valid snapshot can reseed the sequence and complete recove
 subscription replacement starts. When recovery replaces a subscription, the adapter:
 
 1. Suppresses updates for the affected book until it accepts a fresh snapshot.
-2. Unsubscribes from the book's channels.
+2. Unsubscribes from the affected channel.
 3. Resubscribes once the unsubscribe is acknowledged, to obtain a fresh snapshot.
-4. Resumes normal processing once a resubscribed channel delivers a snapshot that converts,
+4. Resumes normal processing once the channel delivers a snapshot that converts,
    reseeding the sequence from it.
 
 During recovery, the strategy will not receive stale or incomplete book updates. A user-initiated
@@ -481,8 +480,8 @@ retries transient failures with backoff, then keeps retrying on a 1-15 minute ce
 snapshot arrives. A rejected resubscribe retries within the budget for retryable venue codes
 and skips to the ceiling otherwise.
 
-A replacement resubscribes only after the venue acknowledges the unsubscribe for every channel;
-until then the attempt keeps the unsubscribe in flight and each retry re-sends it. Deribit echoes
+A replacement resubscribes only after the venue acknowledges the channel's unsubscribe. Until then,
+the attempt keeps the unsubscribe in flight and each retry re-sends it. Deribit echoes
 unsubscribed channels even when they were already gone, so a rejected resubscribe cannot stall
 later attempts waiting for an acknowledgement that never comes. Each replacement resubscribes at
 most once; a retrying attempt ignores late acknowledgements to earlier attempts.
@@ -500,15 +499,17 @@ than the stale threshold triggers an unsubscribe/resubscribe cycle. Set the thre
 disable stale recovery when that churn is unwanted; gaps and snapshot timeouts still start a
 recovery.
 
-:::warning[Subscribe each instrument to one non-grouped book channel]
-Use one non-grouped book channel per instrument on each WebSocket connection. Successive calls to
-`DeribitWebSocketClient::subscribe_book` can open different channels for the same instrument, such as
-`book.{instrument}.raw` and `book.{instrument}.100ms`. The adapter emits their deltas for the same book.
+:::note[Non-grouped book intervals]
+`DeribitWebSocketClient::subscribe_book` and `subscribe` reject a second non-grouped interval for
+the same instrument on one connection. A conflicting call sends no subscription requests.
 
-A replacement targets every desired non-grouped channel for that instrument, including one waiting
-for its first snapshot. Each accepted snapshot clears the shared book and resets its sequence.
-Updates on the other channel can then trigger repeated gaps and recoveries. Grouped channels
-recover independently.
+To switch intervals, release all subscriptions to the old interval before subscribing to the new
+one. Once the release takes effect, the client drops frames from the old channel. The new channel
+starts with its own snapshot, which can have a lower sequence or an earlier timestamp than the last
+update from the old interval.
+
+Grouped channels, including depth subscriptions, are outside this limit and recover independently.
+The data client uses a non-grouped channel for `raw` deltas and grouped channels for other intervals.
 :::
 
 The adapter logs a warning and skips a malformed level, including a value that does not parse as a

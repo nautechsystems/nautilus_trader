@@ -115,6 +115,7 @@ pub struct DeribitWebSocketClient {
     handler_tasks: Arc<TaskGroup>,
     connect_lock: Arc<tokio::sync::Mutex<()>>,
     subscriptions_state: SubscriptionState,
+    subscriptions_lock: Arc<Mutex<()>>,
     instruments_cache: Arc<AtomicMap<Ustr, InstrumentAny>>,
     option_greeks_subs: Arc<AtomicSet<InstrumentId>>,
     mark_price_subs: Arc<AtomicSet<InstrumentId>>,
@@ -231,6 +232,7 @@ impl DeribitWebSocketClient {
             handler_tasks: Arc::new(TaskGroup::new()),
             connect_lock: Arc::new(tokio::sync::Mutex::new(())),
             subscriptions_state,
+            subscriptions_lock: Arc::new(Mutex::new(())),
             instruments_cache: Arc::new(AtomicMap::new()),
             option_greeks_subs: Arc::new(AtomicSet::new()),
             mark_price_subs: Arc::new(AtomicSet::new()),
@@ -634,7 +636,11 @@ impl DeribitWebSocketClient {
             self.cancellation_token = CancellationToken::new();
         }
 
-        self.subscriptions_state.clear();
+        {
+            let _guard = self.subscriptions_lock.lock();
+            self.subscriptions_state.clear();
+        }
+
         self.book_depth_subs.lock().await.clear();
 
         // No-op ping handler: handler responds to pings directly
@@ -737,6 +743,7 @@ impl DeribitWebSocketClient {
 
         // Spawn handler task
         let subscriptions_state = self.subscriptions_state.clone();
+        let subscriptions_lock = Arc::clone(&self.subscriptions_lock);
         let credential = self.credential.clone();
         let auth_tracker = self.auth_tracker.clone();
         let auth_state = self.auth_state.clone();
@@ -785,7 +792,13 @@ impl DeribitWebSocketClient {
                                 let _ = cmd_tx.send(HandlerCommand::SetHeartbeat { interval });
                             }
 
-                            let channels = subscriptions_state.reset_after_reconnect();
+                            {
+                                let _guard = subscriptions_lock.lock();
+                                let channels = subscriptions_state.reset_after_reconnect();
+                                if credential.is_none() && !channels.is_empty() {
+                                    let _ = cmd_tx.send(HandlerCommand::Subscribe { channels });
+                                }
+                            }
 
                             // Check if we need to re-authenticate
                             if let Some(cred) = &credential {
@@ -799,11 +812,6 @@ impl DeribitWebSocketClient {
                                     auth_state.read().await.as_ref().map(|s| s.scope.clone());
 
                                 send_auth_request(cred, previous_scope, &cmd_tx);
-                            } else {
-                                // No credentials - resubscribe immediately
-                                if !channels.is_empty() {
-                                    let _ = cmd_tx.send(HandlerCommand::Subscribe { channels });
-                                }
                             }
                         }
                         NautilusWsMessage::Authenticated(result) => {
@@ -835,6 +843,7 @@ impl DeribitWebSocketClient {
                                     result.scope
                                 );
 
+                                let _guard = subscriptions_lock.lock();
                                 let channels = subscriptions_state.all_topics();
 
                                 if !channels.is_empty() {
@@ -892,6 +901,7 @@ impl DeribitWebSocketClient {
                                     - resubscribing to public channels only"
                                 );
 
+                                let _guard = subscriptions_lock.lock();
                                 let all = subscriptions_state.all_topics();
                                 let mut public_channels = Vec::new();
 
@@ -902,6 +912,8 @@ impl DeribitWebSocketClient {
                                         subscriptions_state.mark_unsubscribe(ch);
                                         subscriptions_state.confirm_unsubscribe(ch);
                                         subscriptions_state.remove_reference(ch);
+                                        handler
+                                            .drop_released_book_tracking(std::slice::from_ref(ch));
                                     } else {
                                         public_channels.push(ch.clone());
                                     }
@@ -1141,6 +1153,8 @@ impl DeribitWebSocketClient {
     }
 
     async fn send_subscribe(&self, channels: Vec<String>) -> DeribitWsResult<()> {
+        let _guard = self.subscriptions_lock.lock();
+        self.validate_book_intervals(&channels)?;
         let mut channels_to_subscribe = Vec::new();
 
         for channel in channels {
@@ -1175,7 +1189,38 @@ impl DeribitWebSocketClient {
         Ok(())
     }
 
+    fn validate_book_intervals(&self, channels: &[String]) -> DeribitWsResult<()> {
+        let mut requested = AHashMap::new();
+
+        for channel in channels {
+            if let Some(instrument) = non_grouped_book_instrument(channel)
+                && let Some(previous) = requested.insert(instrument, channel.as_str())
+                && previous != channel
+            {
+                return Err(DeribitWsError::Subscribe(format!(
+                    "Conflicting book channels for {instrument}: {previous}, {channel}"
+                )));
+            }
+        }
+
+        if !requested.is_empty() {
+            for active in self.subscriptions_state.all_topics() {
+                if let Some(instrument) = non_grouped_book_instrument(&active)
+                    && let Some(channel) = requested.get(instrument)
+                    && *channel != active
+                {
+                    return Err(DeribitWsError::Subscribe(format!(
+                        "Unsubscribe from {active} before subscribing to {channel}"
+                    )));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     async fn send_unsubscribe(&self, channels: Vec<String>) -> DeribitWsResult<()> {
+        let _guard = self.subscriptions_lock.lock();
         let mut channels_to_unsubscribe = Vec::new();
 
         for channel in channels {
@@ -1264,7 +1309,8 @@ impl DeribitWebSocketClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if subscription fails or raw is requested without authentication.
+    /// Returns an error if subscription fails, raw is requested without authentication, or
+    /// the instrument already has a different non-grouped interval on this connection.
     pub async fn subscribe_book(
         &self,
         instrument_id: InstrumentId,
@@ -1693,7 +1739,8 @@ impl DeribitWebSocketClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if subscription fails.
+    /// Returns an error if subscription fails or a non-grouped book channel conflicts with
+    /// another interval for the same instrument. In the latter case, the entire batch is rejected.
     pub async fn subscribe(&self, channels: Vec<String>) -> DeribitWsResult<()> {
         self.send_subscribe(channels).await
     }
@@ -1982,6 +2029,12 @@ impl DeribitWebSocketClient {
     }
 }
 
+fn non_grouped_book_instrument(channel: &str) -> Option<&str> {
+    let (instrument, interval) = channel.strip_prefix("book.")?.split_once('.')?;
+    (!instrument.is_empty() && !interval.is_empty() && !interval.contains('.'))
+        .then_some(instrument)
+}
+
 fn grouped_book_channel(
     instrument_id: InstrumentId,
     group: &str,
@@ -2074,6 +2127,82 @@ mod tests {
             rx.try_recv(),
             Err(tokio::sync::mpsc::error::TryRecvError::Empty)
         ));
+    }
+
+    #[tokio::test]
+    async fn non_grouped_book_intervals_are_exclusive() {
+        let ws_client =
+            DeribitWebSocketClient::new_public(DeribitEnvironment::Testnet, None).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        *ws_client.cmd_tx.write() = tx;
+        let clone = ws_client.clone();
+        let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+        let first = "book.BTC-PERPETUAL.100ms";
+        let second = "book.BTC-PERPETUAL.agg2";
+        let grouped = "book.BTC-PERPETUAL.none.10.100ms";
+
+        let conflict = ws_client
+            .subscribe(vec![first.to_owned(), second.to_owned()])
+            .await;
+        assert!(matches!(conflict, Err(DeribitWsError::Subscribe(_))));
+        assert!(ws_client.subscriptions_state.all_topics().is_empty());
+        assert_eq!(ws_client.subscriptions_state.get_reference_count(first), 0);
+        assert_eq!(ws_client.subscriptions_state.get_reference_count(second), 0);
+        assert!(rx.try_recv().is_err());
+
+        ws_client.subscribe_book(instrument_id, None).await.unwrap();
+        clone.subscribe(vec![first.to_owned()]).await.unwrap();
+        assert!(matches!(
+            clone
+                .subscribe_book(instrument_id, Some(DeribitUpdateInterval::Agg2))
+                .await,
+            Err(DeribitWsError::Subscribe(_))
+        ));
+        assert_eq!(ws_client.subscriptions_state.get_reference_count(first), 2);
+        assert_eq!(ws_client.subscriptions_state.get_reference_count(second), 0);
+
+        ws_client.subscribe(vec![grouped.to_owned()]).await.unwrap();
+        clone.unsubscribe_book(instrument_id, None).await.unwrap();
+        assert!(matches!(
+            clone
+                .subscribe_book(instrument_id, Some(DeribitUpdateInterval::Agg2))
+                .await,
+            Err(DeribitWsError::Subscribe(_))
+        ));
+        ws_client
+            .unsubscribe_book(instrument_id, None)
+            .await
+            .unwrap();
+        clone
+            .subscribe_book(instrument_id, Some(DeribitUpdateInterval::Agg2))
+            .await
+            .unwrap();
+
+        for (subscribe, channel) in [
+            (true, first),
+            (true, grouped),
+            (false, first),
+            (true, second),
+        ] {
+            let command = rx.try_recv().unwrap();
+            match command {
+                HandlerCommand::Subscribe { channels } if subscribe => {
+                    assert_eq!(channels, [channel]);
+                }
+                HandlerCommand::Unsubscribe { channels } if !subscribe => {
+                    assert_eq!(channels, [channel]);
+                }
+                _ => panic!("unexpected subscription command"),
+            }
+        }
+
+        assert!(rx.try_recv().is_err());
+        assert_eq!(ws_client.subscriptions_state.get_reference_count(first), 0);
+        assert_eq!(ws_client.subscriptions_state.get_reference_count(second), 1);
+        assert_eq!(
+            ws_client.subscriptions_state.get_reference_count(grouped),
+            1
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
