@@ -591,6 +591,7 @@ impl OrderRequestState {
             return;
         };
 
+        self.dispatch_state.sent_prices.remove(&client_order_id);
         let reason = reason.filter(|s| !s.is_empty()).unwrap_or("UNKNOWN");
 
         let event = OrderRejected::new(
@@ -1664,6 +1665,9 @@ mod tests {
         let mut harness = make_harness(60_000);
         let cl_ord_id = ClientOrderId::from(CLIENT_ORDER_ID);
         register_default_identity(&harness.dispatch_state, cl_ord_id);
+        harness
+            .dispatch_state
+            .record_sent_prices(cl_ord_id, None, Some(Price::from("48000")));
 
         let req_id = 7;
         harness
@@ -1681,6 +1685,7 @@ mod tests {
         harness.state.handle_response(&response, 2_000);
 
         assert_eq!(harness.state.pending_len(), 0);
+        assert_eq!(harness.dispatch_state.sent_prices(&cl_ord_id), None);
         let event = harness.recv_event();
         match event {
             OrderEventAny::Rejected(e) => {

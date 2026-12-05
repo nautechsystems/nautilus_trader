@@ -17,10 +17,10 @@
 //!
 //! A single spot execution can carry both a status update (handled via the
 //! order event path) and a fill (when `exec_id` is present, handled via the
-//! fill path). Tracked orders emit typed events; untracked orders fall through
+//! fill path). Tracked orders emit typed events; external orders fall through
 //! to reports.
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use nautilus_common::messages::ExecutionReport;
 use nautilus_core::{AtomicMap, UUID4, UnixNanos};
@@ -46,7 +46,7 @@ use crate::{
     common::lookup_instrument_in_snapshot,
     websocket::spot_v2::{
         enums::KrakenExecType,
-        messages::KrakenWsExecutionData,
+        messages::{KrakenWsExecutionData, KrakenWsExecutionTriggers},
         parse::{RetainedOrderFields, parse_ws_fill_report, parse_ws_retained_order_status_report},
     },
 };
@@ -71,6 +71,10 @@ pub fn execution(
     account_id: AccountId,
     ts_init: UnixNanos,
 ) {
+    if let Some(order_type) = exec.order_type {
+        state.record_venue_order_type(&exec.order_id, order_type);
+    }
+
     execution_inner(
         exec,
         state,
@@ -123,10 +127,6 @@ fn execution_inner(
     account_id: AccountId,
     ts_init: UnixNanos,
 ) {
-    if let Some(order_type) = exec.order_type {
-        state.record_venue_order_type(&exec.order_id, order_type);
-    }
-
     // Resolve the trading symbol. Per Kraken's executions docs, follow-up
     // frames (`new`, `amended`, `restated`, `status`) carry only changed
     // fields and omit `symbol`. We cache the symbol from the first frame for
@@ -238,11 +238,14 @@ fn execution_inner(
         return;
     }
 
+    let status_frame =
+        tracked_trigger_frame(exec, resolved_id.filter(|_| identity.is_some()), state);
+
     // Status update. A tracked order's frame can omit its type and quantity, which its identity
     // holds. The identity carries the latest quantity the venue confirmed, which a `cl_ord_id` the
     // frame echoes can predate.
     match parse_ws_retained_order_status_report(
-        exec,
+        &status_frame,
         None,
         identity.as_ref().map(|identity| identity.order_type),
         instrument,
@@ -312,6 +315,42 @@ fn execution_inner(
             Err(e) => log::error!("Failed to parse fill report: {e}"),
         }
     }
+}
+
+// A tracked fixed order's sent trigger is absolute. Explicit relative pricing invalidates it
+fn tracked_trigger_frame<'a>(
+    exec: &'a KrakenWsExecutionData,
+    client_order_id: Option<ClientOrderId>,
+    state: &WsDispatchState,
+) -> Cow<'a, KrakenWsExecutionData> {
+    let Some((client_order_id, triggers)) = client_order_id.zip(exec.triggers.as_ref()) else {
+        return Cow::Borrowed(exec);
+    };
+
+    if let Some(price_type) = triggers.price_type.as_deref() {
+        if price_type != "static" {
+            state.forget_sent_trigger_price(client_order_id);
+        }
+
+        return Cow::Borrowed(exec);
+    }
+
+    if exec.exec_type != KrakenExecType::Amended
+        || triggers.price.is_none()
+        || state
+            .sent_prices(&client_order_id)
+            .is_none_or(|sent| sent.trigger_price.is_none())
+    {
+        return Cow::Borrowed(exec);
+    }
+
+    Cow::Owned(KrakenWsExecutionData {
+        triggers: Some(KrakenWsExecutionTriggers {
+            price_type: Some("static".to_string()),
+            ..triggers.clone()
+        }),
+        ..exec.clone()
+    })
 }
 
 /// Reports a frame of an untracked order completed from the order's shape. Returns false when the
@@ -915,10 +954,9 @@ fn report_close_fill_gap(
     }
 }
 
-/// Sends a tracked fill to the engine: as a fill report while the startup read is open, or for a
-/// restored order, including one startup reconciliation imported, whose instrument's startup
-/// wallet read returned at or after the trade, so a position correction from that balance covers
-/// the trade, and as an `OrderFilled` otherwise.
+/// Sends a tracked fill to the engine: as a fill report while the startup read is open, or for an
+/// order restored at connect whose instrument's startup wallet read returned at or after the trade,
+/// so a position correction from that balance covers the trade, and as an `OrderFilled` otherwise.
 ///
 /// During the read, a restored order's fill whose frame states its cumulative filled quantity is
 /// recorded once sent, so the startup mass status can count it toward the order's row.

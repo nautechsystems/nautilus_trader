@@ -20,10 +20,7 @@
 //!
 //! 1. The execution client registers an [`OrderIdentity`] in [`WsDispatchState`]
 //!    when it submits an order. The Spot client also restores one at connect
-//!    for each active order it submitted that the cache holds, and, once
-//!    startup reconciliation ends, for each open order reconciliation
-//!    imported, unless its Kraken type is a trailing stop or the adapter
-//!    already keeps its terms from its `pending_new` frame or a snapshot entry.
+//!    for each active order it submitted that the cache holds.
 //! 2. WebSocket execution messages are routed through the per-product dispatch
 //!    functions in [`futures`] and [`spot`]. For tracked orders the dispatch
 //!    builds typed [`OrderEventAny`] events and emits them directly via
@@ -33,9 +30,8 @@
 //!
 //! The dispatch state lives in an `Arc<WsDispatchState>` shared between the
 //! main client thread (which registers identities at submission and, on Spot,
-//! restores them at connect and after startup reconciliation) and the spawned
-//! WebSocket consumer task. `DashMap`/`DashSet` provide lock-free concurrent
-//! access.
+//! restores them at connect) and the spawned WebSocket consumer task.
+//! `DashMap`/`DashSet` provide lock-free concurrent access.
 
 pub mod futures;
 pub mod spot;
@@ -123,9 +119,8 @@ impl DeltaSnapshot {
     }
 }
 
-/// Identity metadata of an order this client tracks, captured at submission
-/// or, on Spot, taken from the cached order when the client restores it at
-/// connect or tracks it after startup reconciliation imports it.
+/// Identity metadata of an order submitted through this client, captured at
+/// submission or, on Spot, restored from the cache at connect.
 ///
 /// Stored in [`WsDispatchState::order_identities`] keyed by the full Nautilus
 /// [`ClientOrderId`]. The dispatch functions use the identity to build typed
@@ -208,12 +203,11 @@ impl StartupReadState {
 /// Per-client dispatch state shared between order submission and the
 /// WebSocket consumer task.
 ///
-/// Tracks the orders submitted through this client, the active orders the Spot
-/// client restores from the cache at connect, and the open orders it tracks
-/// once startup reconciliation imports them (so we can route venue
-/// events to typed [`OrderEventAny`] emissions for tracked orders, and fall
-/// back to reports for the rest), and provides cross-stream dedup for
-/// `OrderAccepted`, `OrderTriggered` and `OrderFilled` emissions.
+/// Tracks which orders were submitted through this client, including active
+/// orders the Spot client restores from the cache at connect (so we can route
+/// venue events to typed [`OrderEventAny`] emissions for tracked orders, and
+/// fall back to reports for external orders), and provides cross-stream dedup
+/// for `OrderAccepted`, `OrderTriggered` and `OrderFilled` emissions.
 #[derive(Debug)]
 pub struct WsDispatchState {
     /// Tracked orders keyed by full Nautilus [`ClientOrderId`].
@@ -242,13 +236,11 @@ pub struct WsDispatchState {
     /// it connects only while it tracks an order, and dispatches only the
     /// entries of tracked orders from that snapshot (see `execution/spot.rs`);
     /// a subscription replayed after a reconnect always asks for it. An
-    /// order `restore_order` tracks with a venue order id is seeded with its
-    /// symbol: an active order the Spot client restores at connect, or an
-    /// open order startup reconciliation imports unless Kraken holds it as a
-    /// trailing stop. For any other open order, until a reconnect restates
-    /// it, a delta frame that omits `symbol` is dropped at symbol resolution
-    /// and its state is recovered via REST reconciliation
-    /// (`request_order_status_reports`).
+    /// active order the Spot client restores with a venue order id the cache
+    /// holds is seeded with its symbol (`restore_order`). For any other open
+    /// order, until a reconnect restates it, a delta frame that omits
+    /// `symbol` is dropped at symbol resolution and its state is recovered
+    /// via REST reconciliation (`request_order_status_reports`).
     ///
     /// Steady-state eviction happens on terminal exec types
     /// (`Canceled`/`Filled`/`Expired`). Bounded by `DEDUP_CAPACITY` as a
@@ -264,29 +256,25 @@ pub struct WsDispatchState {
     /// which loses the typed `OrderAccepted` event - the symptom behind
     /// issue #4051.
     ///
-    /// Populated whenever a frame resolves a `cl_ord_id` (first writer
-    /// wins, keyed by venue `order_id`), and by `restore_order` for an order
-    /// it tracks with a venue order id, which replaces a binding a frame
-    /// cached from the `cl_ord_id` Kraken first held the order under.
-    /// Consulted before a frame's `cl_ord_id`, so a venue order keeps the
-    /// client order ID it is bound to. Mirrors the
+    /// Populated whenever a frame resolves a `cl_ord_id`, and for a restored
+    /// order whose venue order id the cache holds (first writer wins, keyed
+    /// by venue `order_id`). Consulted before a frame's `cl_ord_id`, so a
+    /// venue order keeps the client order ID it is bound to. Mirrors the
     /// `venue_client_map` used by the futures dispatch path.
     ///
     /// Eviction policy matches `order_symbol_cache`: cleared on terminal
     /// exec types and bounded by `DEDUP_CAPACITY` as a safety net.
     pub order_client_id_cache: DashMap<String, ClientOrderId>,
-    /// Venue order ID of each order `restore_order` is given with one, whether or not it tracks
-    /// the order, and of each quote-quantity order the Spot client restores at connect, keyed by
-    /// client order ID, so a frame of another venue order that echoes the order's `cl_ord_id` is
-    /// told apart from the order's own. Bounded by `DEDUP_CAPACITY` as a safety net.
+    /// Venue order ID of each active order the Spot client restored with one, keyed by client
+    /// order ID, so a frame of another venue order that echoes the order's `cl_ord_id` is told
+    /// apart from the order's own. Bounded by `DEDUP_CAPACITY` as a safety net.
     restored_venue_order_ids: DashMap<ClientOrderId, VenueOrderId>,
-    /// Client order IDs of the orders `restore_order` tracked since the latest connect (restored
-    /// at connect, or tracked once startup reconciliation imported them), until they leave
-    /// dispatch. These are the restored orders. Bounded by `DEDUP_CAPACITY` as a safety net.
+    /// Client order IDs of the orders restored at the latest connect, until they leave dispatch.
+    /// Bounded by `DEDUP_CAPACITY` as a safety net.
     restored_orders: DashSet<ClientOrderId>,
     /// Price and trigger price dispatch last sent the engine for each tracked Spot order, so an
-    /// open-orders snapshot updates the engine only when it states a change. Bounded by
-    /// `DEDUP_CAPACITY` as a safety net.
+    /// open-orders snapshot updates the engine only when it states a change. Retains the
+    /// absolute trigger for sparse amendments until terminal cleanup.
     sent_prices: DashMap<ClientOrderId, SentPrices>,
     /// Last snapshot of qty / filled / price / `trigger_price` seen on a
     /// tracked `OpenOrdersDelta`.
@@ -340,11 +328,10 @@ pub struct WsDispatchState {
     connect_snapshot: AtomicBool,
     /// Kraken order type of a spot order, keyed by venue `order_id`.
     ///
-    /// A Nautilus order rebuilt from a report holds a trailing stop as a fixed one, so the modify
-    /// guard and the tracking of an order recovered through reconciliation read the venue type
-    /// here. Recorded from each REST open order and each executions frame that states it (first
-    /// writer wins) and removed on the order's terminal frame. A venue order keeps its type, so a
-    /// new connection keeps the entries. Bounded by `DEDUP_CAPACITY` as a safety net.
+    /// Reconciliation rebuilds a trailing stop as a fixed stop, so the modify guard checks the
+    /// venue type. REST open-order reads and executions frames supply the type. The first type
+    /// recorded for an ID survives reconnects, and a terminal frame removes it.
+    /// Terminal REST reports also remove their entries.
     venue_order_types: DashMap<String, KrakenOrderType>,
     clearing: AtomicBool,
 }
@@ -398,30 +385,16 @@ impl WsDispatchState {
         self.order_identities.insert(client_order_id, identity);
     }
 
-    /// Tracks an order the engine holds that this dispatch has not registered in the session, so
-    /// its stream updates dispatch as a tracked order: an active order the client submitted that
-    /// the cache holds at connect, or an open order startup reconciliation imported.
-    ///
-    /// Seeds the order's identity, accepted and triggered state, filled quantity with the trades
-    /// behind it, so the stream's copy of one counts once, and prices. With a venue order ID it
-    /// also records that ID, so a frame of another venue order echoing the order's `cl_ord_id` is
-    /// told apart, and binds the ID to the order's client order ID and symbol, which a sparse
-    /// frame omits. The binding replaces one a frame cached from the `cl_ord_id` Kraken first held
-    /// the order under. The startup read forgets a restored order the venue reports closed
-    /// (`align_restored_orders`).
-    ///
-    /// An import is tracked while the stream dispatches, so every side table is written before
-    /// the identity makes the order visible to dispatch.
+    /// Restores the dispatch context of an active cached order, so its stream
+    /// updates dispatch as a tracked order: its identity, accepted and triggered
+    /// state, filled quantity and prices, and the client order ID and symbol of
+    /// its venue order ID, which a sparse frame omits. The startup read forgets
+    /// a restored order the venue reports closed (`align_restored_orders`).
     ///
     /// Leaves an identity already registered in this session in place, and
     /// skips an order this dispatch has already filled.
     pub(crate) fn restore_order(&self, order: &OrderAny) {
         let client_order_id = order.client_order_id();
-        let venue_order_id = order.venue_order_id();
-
-        if let Some(venue_order_id) = venue_order_id {
-            self.record_restored_venue_order_id(client_order_id, venue_order_id);
-        }
 
         if self.filled_orders.contains(&client_order_id) {
             return;
@@ -440,13 +413,10 @@ impl WsDispatchState {
             self.insert_triggered(client_order_id);
         }
         self.record_filled_qty(client_order_id, order.filled_qty());
-        self.remember_trades(order.trade_ids());
         self.record_sent_prices(client_order_id, order.price(), order.trigger_price());
-        self.evict_if_full(&self.restored_orders);
-        self.restored_orders.insert(client_order_id);
 
-        if let Some(venue_order_id) = venue_order_id {
-            self.bind_order_client_id(venue_order_id.as_str(), client_order_id);
+        if let Some(venue_order_id) = order.venue_order_id() {
+            self.cache_order_client_id(venue_order_id.as_str(), client_order_id);
             self.cache_order_symbol(
                 venue_order_id.as_str(),
                 order.instrument_id().symbol.as_str(),
@@ -460,9 +430,11 @@ impl WsDispatchState {
             order_type: order.order_type(),
             quantity: order.quantity(),
         });
+        self.evict_if_full(&self.restored_orders);
+        self.restored_orders.insert(client_order_id);
     }
 
-    /// Forgets the orders restored since an earlier connect.
+    /// Forgets which orders an earlier connect restored.
     pub(crate) fn forget_restored_orders(&self) {
         self.restored_orders.clear();
     }
@@ -572,16 +544,6 @@ impl WsDispatchState {
             .or_insert(client_order_id);
     }
 
-    /// Binds a venue `order_id` to the client order ID the engine holds for it, replacing one a frame
-    /// cached from its `cl_ord_id` before the order was tracked.
-    pub(crate) fn bind_order_client_id(&self, order_id: &str, client_order_id: ClientOrderId) {
-        if !self.order_client_id_cache.contains_key(order_id) {
-            self.evict_map_if_full(&self.order_client_id_cache);
-        }
-        self.order_client_id_cache
-            .insert(order_id.to_string(), client_order_id);
-    }
-
     /// Returns the `ClientOrderId` previously cached for a venue `order_id`,
     /// if any.
     #[must_use]
@@ -595,8 +557,7 @@ impl WsDispatchState {
         self.order_client_id_cache.remove(order_id);
     }
 
-    /// Records the venue order ID of an order the Spot client restores at connect or tracks once
-    /// startup reconciliation imported it.
+    /// Records the venue order ID of an active order the Spot client restores.
     pub(crate) fn record_restored_venue_order_id(
         &self,
         client_order_id: ClientOrderId,
@@ -620,13 +581,27 @@ impl WsDispatchState {
 
     /// Records the Kraken order type of a venue `order_id` if not already present.
     pub(crate) fn record_venue_order_type(&self, order_id: &str, order_type: KrakenOrderType) {
-        if self.venue_order_types.contains_key(order_id) {
-            return;
-        }
-        self.evict_map_if_full(&self.venue_order_types);
         self.venue_order_types
             .entry(order_id.to_string())
             .or_insert(order_type);
+    }
+
+    /// Records types from the open-order rows and forgets those with terminal REST evidence.
+    pub(crate) fn record_order_report_types(
+        &self,
+        open_order_types: &[(VenueOrderId, KrakenOrderType)],
+        reports: &[OrderStatusReport],
+    ) {
+        for (venue_order_id, order_type) in open_order_types {
+            self.record_venue_order_type(venue_order_id.as_str(), *order_type);
+        }
+
+        for report in reports
+            .iter()
+            .filter(|report| report.order_status.is_closed())
+        {
+            self.forget_venue_order_type(report.venue_order_id.as_str());
+        }
     }
 
     /// Returns the Kraken order type recorded for a venue `order_id`, if any.
@@ -671,16 +646,6 @@ impl WsDispatchState {
         route()?;
         Self::remember_trade(&mut set, trade_id);
         Ok(true)
-    }
-
-    fn remember_trades<'a>(&self, trade_ids: impl IntoIterator<Item = &'a TradeId>) {
-        let mut set = self.emitted_trades.lock();
-
-        for trade_id in trade_ids {
-            if !set.contains(trade_id) {
-                Self::remember_trade(&mut set, *trade_id);
-            }
-        }
     }
 
     fn remember_trade(set: &mut IndexSet<TradeId>, trade_id: TradeId) {
@@ -817,7 +782,7 @@ impl WsDispatchState {
         f(&mut self.startup_read.lock())
     }
 
-    /// Returns whether the order is restored and dispatch still tracks it.
+    /// Returns whether the latest connect restored the order and dispatch still tracks it.
     pub(crate) fn is_restored(&self, client_order_id: &ClientOrderId) -> bool {
         self.restored_orders.contains(client_order_id)
     }
@@ -840,10 +805,16 @@ impl WsDispatchState {
         price: Option<Price>,
         trigger_price: Option<Price>,
     ) {
-        self.evict_map_if_full(&self.sent_prices);
         let mut sent = self.sent_prices.entry(client_order_id).or_default();
         sent.price = price.or(sent.price);
         sent.trigger_price = trigger_price.or(sent.trigger_price);
+    }
+
+    /// Forgets the absolute trigger when Kraken restates it as an offset.
+    pub(crate) fn forget_sent_trigger_price(&self, client_order_id: ClientOrderId) {
+        if let Some(mut sent) = self.sent_prices.get_mut(&client_order_id) {
+            sent.trigger_price = None;
+        }
     }
 
     /// Returns the price and trigger price dispatch last sent the engine for an order, if recorded.
@@ -1319,11 +1290,6 @@ mod tests {
             accepted.then(|| order.instrument_id().symbol.to_string()),
         );
         assert_eq!(
-            state.is_restored_at_other_venue_order(&cid, "ONEWVO-BBBBB-BBBBBB"),
-            accepted,
-            "the venue order ID the cached order holds is recorded",
-        );
-        assert_eq!(
             state.sent_prices(&cid),
             Some(SentPrices {
                 price: Some(Price::from("26599.9")),
@@ -1567,40 +1533,41 @@ mod tests {
         );
     }
 
-    /// An order restored with a venue order ID binds it to the client order ID the engine holds,
-    /// also when a frame first bound it to the `cl_ord_id` Kraken held the order under.
     #[rstest]
-    #[case::unbound(None)]
-    #[case::bound_by_a_frame(Some("O-FRAME"))]
-    fn test_restore_order_binds_its_venue_order_id_over_a_frame_binding(
-        #[case] frame_binding: Option<&str>,
-    ) {
+    fn test_sent_prices_retain_active_trigger_evidence_until_terminal_cleanup() {
         let state = WsDispatchState::new();
-        let order = cached_order(true, None);
-
-        if let Some(frame_cid) = frame_binding {
-            state.cache_order_client_id(RESTORED_VENUE_ORDER_ID, ClientOrderId::new(frame_cid));
+        let stop_id = ClientOrderId::from("O-FIXED");
+        let trigger = Price::from("48000");
+        state.record_sent_prices(stop_id, None, Some(trigger));
+        for index in 0..DEDUP_CAPACITY {
+            state.record_sent_prices(ClientOrderId::new(format!("O-{index}")), None, None);
         }
 
-        state.restore_order(&order);
+        let active_trigger = state
+            .sent_prices(&stop_id)
+            .and_then(|sent| sent.trigger_price);
+        state.cleanup_terminal(&stop_id);
 
-        assert_eq!(
-            state.lookup_order_client_id(RESTORED_VENUE_ORDER_ID),
-            Some(order.client_order_id()),
-        );
+        assert_eq!(active_trigger, Some(trigger));
+        assert_eq!(state.sent_prices(&stop_id), None);
     }
 
-    /// Restoring an order remembers the trades of the fills the engine holds, so the stream's copy
-    /// of one is a duplicate while a new trade is not.
     #[rstest]
-    fn test_restore_order_remembers_the_trades_of_its_fills() {
+    fn test_venue_order_types_retain_active_orders_until_terminal_evidence() {
         let state = WsDispatchState::new();
-        let order = cached_order(true, Some("0.4"));
+        state.record_venue_order_type("O-FIXED", KrakenOrderType::StopLoss);
+        for index in 0..DEDUP_CAPACITY {
+            state.record_venue_order_type(&format!("O-{index}"), KrakenOrderType::Limit);
+        }
 
-        state.restore_order(&order);
+        let active = state.venue_order_type("O-FIXED");
+        let mut terminal = venue_report(OrderStatus::Canceled, "1.0");
+        terminal.venue_order_id = VenueOrderId::from("O-FIXED");
+        state.record_order_report_types(&[], &[terminal]);
 
-        assert!(state.check_and_insert_trade(*order.trade_ids()[0]));
-        assert!(!state.check_and_insert_trade(TradeId::new("TSTRM2-AAAAA-000002")));
+        assert_eq!(active, Some(KrakenOrderType::StopLoss));
+        assert_eq!(state.venue_order_type("O-FIXED"), None);
+        assert_eq!(state.venue_order_type("O-0"), Some(KrakenOrderType::Limit));
     }
 
     #[rstest]

@@ -2402,6 +2402,7 @@ impl KrakenSpotHttpClient {
             if product_type_from_symbol(target_id.symbol.as_str()) == KrakenProductType::Spot {
                 coverage.truncate(None);
             }
+
             return Ok(SpotOrderReports {
                 reports: all_reports,
                 coverage,
@@ -2441,6 +2442,7 @@ impl KrakenSpotHttpClient {
                     .map_err(|e| {
                         anyhow::anyhow!("OpenOrders: failed to parse order {order_id}: {e}")
                     })?;
+
             open_order_types.push((report.venue_order_id, order.descr.ordertype));
             all_reports.push(report);
         }

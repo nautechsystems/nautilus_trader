@@ -50,8 +50,8 @@ use nautilus_live::{
 use nautilus_model::{
     accounts::AccountAny,
     enums::{
-        AccountType, OmsType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce,
-        TrailingOffsetType, TriggerType,
+        AccountType, OmsType, OrderSide, OrderType, PositionSide, TimeInForce, TrailingOffsetType,
+        TriggerType,
     },
     events::{OrderDeniedReason, OrderEventAny},
     identifiers::{
@@ -284,23 +284,17 @@ impl KrakenSpotExecutionClient {
                     .insert(kraken_cl_ord_id, client_order_id);
             }
 
+            if let Some(venue_order_id) = order.venue_order_id() {
+                self.ws_dispatch_state
+                    .record_restored_venue_order_id(client_order_id, venue_order_id);
+            }
+
             // Untracked as at submission, see `register_order_identity`
             if order.is_quote_quantity() {
-                if let Some(venue_order_id) = order.venue_order_id() {
-                    self.ws_dispatch_state
-                        .record_restored_venue_order_id(client_order_id, venue_order_id);
-                }
                 continue;
             }
 
             self.ws_dispatch_state.restore_order(&order);
-        }
-    }
-
-    fn record_open_order_types(&self, open_order_types: &[(VenueOrderId, KrakenOrderType)]) {
-        for (venue_order_id, order_type) in open_order_types {
-            self.ws_dispatch_state
-                .record_venue_order_type(venue_order_id.as_str(), *order_type);
         }
     }
 
@@ -663,51 +657,22 @@ impl KrakenSpotExecutionClient {
     }
 
     fn modify_single_order(&self, cmd: &ModifyOrder) {
-        // Kraken holds a trailing stop's trigger at an offset from the market, while a modify
-        // carries an absolute trigger price: a modify that moves a trailing stop's trigger is
-        // denied, and one that restates it goes out without it. A fixed stop sends its trigger as
-        // given, since its cached trigger lags an amend in flight that the restated value may undo.
-        let cached = self.core.cache().order(&cmd.client_order_id).map(|order| {
-            let venue_type = cmd
-                .venue_order_id
-                .or_else(|| order.venue_order_id())
-                .and_then(|id| self.ws_dispatch_state.venue_order_type(id.as_str()));
-            (trail_kind(&order, venue_type), order.trigger_price())
-        });
-
-        let deny = |reason: &str| {
-            log::warn!("{reason}: client_order_id={}", cmd.client_order_id);
-            self.emitter.emit_order_modify_denied_event(
-                cmd.strategy_id,
-                cmd.instrument_id,
-                cmd.client_order_id,
-                cmd.venue_order_id,
-                reason,
-                self.clock.get_time_ns(),
-                Some(cmd.command_id),
-            );
-        };
-
-        let mut cmd = Cow::Borrowed(cmd);
-
-        if let (Some((kind, current)), Some(trigger)) = (cached, cmd.trigger_price)
-            && kind != TrailKind::Fixed
-        {
-            if current == Some(trigger) {
-                if cmd.quantity.is_none() && cmd.price.is_none() {
-                    deny("Kraken Spot amend has nothing to change: the trigger is unchanged");
-                    return;
-                }
-
-                cmd.to_mut().trigger_price = None;
-            } else if kind == TrailKind::Trailing {
-                deny("A Kraken Spot trailing stop's trigger is an offset, not an absolute price");
-                return;
-            } else {
-                deny("Cannot tell whether this Kraken Spot stop is a trailing stop");
+        let cmd = match self.prepare_amend(cmd) {
+            Ok(cmd) => cmd,
+            Err(reason) => {
+                log::warn!("{reason}: client_order_id={}", cmd.client_order_id);
+                self.emitter.emit_order_modify_denied_event(
+                    cmd.strategy_id,
+                    cmd.instrument_id,
+                    cmd.client_order_id,
+                    cmd.venue_order_id,
+                    reason,
+                    self.clock.get_time_ns(),
+                    Some(cmd.command_id),
+                );
                 return;
             }
-        }
+        };
 
         let use_ws_trade = resolve_use_ws_trade(cmd.params.as_ref(), self.config.use_ws_trade);
         if use_ws_trade && self.ws.is_active() {
@@ -718,6 +683,55 @@ impl KrakenSpotExecutionClient {
         }
 
         self.amend_via_rest(&cmd);
+    }
+
+    fn prepare_amend<'a>(
+        &self,
+        cmd: &'a ModifyOrder,
+    ) -> Result<Cow<'a, ModifyOrder>, &'static str> {
+        let mut cmd = Cow::Borrowed(cmd);
+
+        let Some(trigger) = cmd.trigger_price else {
+            return Ok(cmd);
+        };
+
+        let cache = self.core.cache();
+        let order = cache.order(&cmd.client_order_id);
+        let venue_order_id = cmd
+            .venue_order_id
+            .or_else(|| order.as_ref().and_then(|order| order.venue_order_id()));
+        let venue_type =
+            venue_order_id.and_then(|id| self.ws_dispatch_state.venue_order_type(id.as_str()));
+        let order = order.filter(|order| order.venue_order_id() == venue_order_id);
+        let kind = trail_kind(order.as_deref(), venue_type);
+        if kind == TrailKind::Fixed {
+            // A shortened client ID can identify an older order while submission is in flight
+            let venue_order_id = venue_order_id
+                .ok_or("Cannot amend the trigger without a Kraken Spot venue order ID")?;
+
+            if cmd.venue_order_id.is_none() {
+                cmd.to_mut().venue_order_id = Some(venue_order_id);
+            }
+
+            return Ok(cmd);
+        }
+
+        let current_trigger = order.and_then(|order| order.trigger_price());
+        if current_trigger == Some(trigger) {
+            if cmd.quantity.is_none() && cmd.price.is_none() {
+                return Err("Kraken Spot amend has nothing to change: the trigger is unchanged");
+            }
+
+            cmd.to_mut().trigger_price = None;
+            return Ok(cmd);
+        }
+
+        match kind {
+            TrailKind::Trailing => {
+                Err("A Kraken Spot trailing stop's trigger is an offset, not an absolute price")
+            }
+            _ => Err("Cannot tell whether this Kraken Spot stop is a trailing stop"),
+        }
     }
 
     fn amend_via_rest(&self, cmd: &ModifyOrder) {
@@ -1275,54 +1289,6 @@ impl ExecutionClient for KrakenSpotExecutionClient {
         self.core.cache().account_owned(&self.core.account_id)
     }
 
-    fn register_external_order(
-        &self,
-        client_order_id: ClientOrderId,
-        venue_order_id: VenueOrderId,
-        _instrument_id: InstrumentId,
-        _strategy_id: StrategyId,
-        _ts_init: UnixNanos,
-    ) {
-        let state = &self.ws_dispatch_state;
-        let venue_id = venue_order_id.as_str();
-
-        let fixed = state
-            .venue_order_type(venue_id)
-            .is_some_and(|order_type| !is_trailing_order_type(order_type));
-
-        // A trailing stop's frames state its trigger as an offset, which the order cannot take, and
-        // an order the executions stream reported first keeps the shape its frames build
-        if !fixed || state.spot_order_shape(venue_id).is_some() {
-            return;
-        }
-
-        let cache = self.core.cache();
-        let Some(order) = cache.order(&client_order_id) else {
-            log::warn!("Cannot track recovered Kraken Spot order {client_order_id}: not cached");
-            return;
-        };
-
-        // The node calls this at startup once reconciliation has applied the order's state, while
-        // the engine calls it for an order imported mid-session before then, so only an order
-        // with its state applied is tracked
-        if order.status() == OrderStatus::Initialized || order.is_closed() {
-            return;
-        }
-
-        // The type checked above is that of `venue_order_id`, while tracking binds the venue order
-        // ID the order holds
-        if order.venue_order_id() != Some(venue_order_id) {
-            log::warn!(
-                "Cannot track recovered Kraken Spot order {client_order_id}: it holds venue order \
-                 ID {:?}, not {venue_order_id}",
-                order.venue_order_id(),
-            );
-            return;
-        }
-
-        state.restore_order(&order);
-    }
-
     fn generate_account_state(
         &self,
         balances: Vec<AccountBalance>,
@@ -1511,7 +1477,8 @@ impl ExecutionClient for KrakenSpotExecutionClient {
             .http
             .request_order_status_reports_checked(account_id, cmd.instrument_id, None, None, false)
             .await?;
-        self.record_open_order_types(&read.open_order_types);
+        self.ws_dispatch_state
+            .record_order_report_types(&read.open_order_types, &read.reports);
         let (reports, coverage) = (read.reports, read.coverage);
 
         // Match by venue_order_id or client_order_id (comparing truncated form
@@ -1568,7 +1535,8 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                 cmd.open_only,
             )
             .await?;
-        self.record_open_order_types(&read.open_order_types);
+        self.ws_dispatch_state
+            .record_order_report_types(&read.open_order_types, &read.reports);
         Ok(read.reports)
     }
 
@@ -1634,7 +1602,8 @@ impl ExecutionClient for KrakenSpotExecutionClient {
             .http
             .request_order_status_reports_checked(account_id, None, start, None, false)
             .await?;
-        self.record_open_order_types(&read.open_order_types);
+        self.ws_dispatch_state
+            .record_order_report_types(&read.open_order_types, &read.reports);
         let (order_reports, orders_coverage) = (read.reports, read.coverage);
         self.ws_dispatch_state.align_restored_orders(&order_reports);
         let orders_complete = orders_coverage.is_complete();
@@ -1753,10 +1722,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                 .await
                 .context("Failed to query order")?;
 
-            for (venue_order_id, order_type) in &read.open_order_types {
-                ws_dispatch_state.record_venue_order_type(venue_order_id.as_str(), *order_type);
-            }
-
+            ws_dispatch_state.record_order_report_types(&read.open_order_types, &read.reports);
             match read
                 .reports
                 .into_iter()
@@ -2061,19 +2027,27 @@ enum TrailKind {
     Unknown,
 }
 
-/// Returns whether `order` trails at Kraken, given the Kraken type recorded for its venue order.
-///
-/// Reconciliation rebuilds a Kraken trailing stop as a stop-market or stop-limit order, so for
-/// those the recorded type decides, and a stop it created whose type is unrecorded is unknown.
-fn trail_kind(order: &OrderAny, venue_type: Option<KrakenOrderType>) -> TrailKind {
+// Reconciliation rebuilds trailing stops as fixed stops, so the venue type takes priority
+fn trail_kind(order: Option<&OrderAny>, venue_type: Option<KrakenOrderType>) -> TrailKind {
+    if venue_type.is_some_and(is_trailing_order_type) {
+        return TrailKind::Trailing;
+    }
+
+    let Some(order) = order else {
+        return if venue_type.is_some() {
+            TrailKind::Fixed
+        } else {
+            TrailKind::Unknown
+        };
+    };
+
     match order.order_type() {
         OrderType::TrailingStopMarket | OrderType::TrailingStopLimit => TrailKind::Trailing,
-        OrderType::StopMarket | OrderType::StopLimit => match venue_type {
-            Some(order_type) if is_trailing_order_type(order_type) => TrailKind::Trailing,
-            Some(_) => TrailKind::Fixed,
-            None if order.init_event().reconciliation => TrailKind::Unknown,
-            None => TrailKind::Fixed,
-        },
+        OrderType::StopMarket | OrderType::StopLimit
+            if venue_type.is_none() && order.init_event().reconciliation =>
+        {
+            TrailKind::Unknown
+        }
         _ => TrailKind::Fixed,
     }
 }

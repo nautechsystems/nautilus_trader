@@ -503,8 +503,12 @@ total at or below the filled quantity.
 A modify's new trigger price goes to Kraken Futures as the edit's `stopPrice`,
 and the open-orders update that follows emits `OrderUpdated` with the new
 trigger. Kraken Spot receives it as the amend's `trigger_price`, over WebSocket or
-REST. For an order the adapter tracks, the `amended` executions frame that follows
-emits `OrderUpdated` with the new trigger, as does the response to a WebSocket amend.
+REST. A trigger amend uses the Kraken venue order ID. For a tracked order, an
+`amended` executions frame with a static trigger emits `OrderUpdated` with the
+new trigger, as does the response to a WebSocket amend. If an `amended` frame
+omits the trigger units, the adapter uses the tracked order's last known
+absolute trigger units when available. It applies the confirmed quantity and
+limit price independently of the trigger.
 Kraken Spot holds a trailing stop's trigger at an offset from
 the market, while a modify carries an absolute trigger price. Reconciliation
 rebuilds a Kraken trailing stop as a stop-market or stop-limit order, so the
@@ -513,8 +517,9 @@ executions frames. A modify that moves a Spot trailing stop's trigger is denied
 with `OrderModifyDenied` and nothing is sent, and one that restates the trigger
 goes out without it. A fixed stop sends its trigger as given. A stop that
 reconciliation created and whose Kraken type the adapter has not read is denied
-a moved trigger and leaves a restated one out. A modify left with nothing to
-change is denied.
+a moved trigger and leaves a restated one out. When the local order is missing,
+the adapter checks the recorded venue type and denies the trigger if the type is
+trailing or unknown. A modify left with nothing to change is denied.
 
 Kraken Futures reports each edit's outcome in `editStatus.status`. `edited` and `filled` confirm the
 edit, and the private feeds carry the update or the fills. These statuses refuse the edit and emit
@@ -892,7 +897,7 @@ page, with a cap of 500 pages per read. Reaching the cap logs a warning:
 - An executions frame states the order's price only when it carries `limit_price`, never at a
   fill price. Its trigger is `triggers.price` when `triggers.price_type` is `static`, tracking the
   `last` or `index` price. A relative or trailing trigger reads as none. A frame without
-  `order_type` reads the trigger of an order the node tracks by the type the node holds it as.
+  `order_type` reads the trigger of an order the node submitted by the type it was submitted as.
 
 #### Orders placed outside the node
 
@@ -921,27 +926,12 @@ Spot client tracks an order, such as one it restores (see
 [Orders open across a restart](#orders-open-across-a-restart)), and skips the snapshot's entries for
 any other order, which stays with startup reconciliation as on a connection without the snapshot.
 
-Startup reconciliation imports as an external order each order open before the node connected that
-the cache does not hold, including the node's own orders resting across a restart without a cache
-database. Once reconciliation ends, the Spot client tracks such an order that is still open with
-the terms reconciliation applied, under the client order ID the engine holds even if a frame named
-the order by another `cl_ord_id` first, and with the trades the engine holds, so the stream's copy of
-one counts once. Its frames then resolve without `symbol` or `cl_ord_id` and apply as order events,
-as for a restored order (see [Orders open across a restart](#orders-open-across-a-restart)). No
-snapshot follows its registration, so a change Kraken makes between the startup order read and the
-end of reconciliation, such as a resize, reaches the client only through a later frame that states
-it or the next reconnect's snapshot. Until then a trade can complete the order at its read quantity,
-and the client then drops the order's later trades. A Kraken trailing stop stays untracked, since
-its frames state its trigger as an offset, as does an order whose terms the adapter already keeps
-from its `pending_new` frame or a snapshot entry.
-
 Each frame reports alone, and a trade's fill arrives as its own report, for an order the adapter
 keeps nothing of or one the engine cannot rebuild from its `pending_new` frame or snapshot entry.
-That covers orders open before the node connected that the Spot client does not track (see
-[Orders open across a restart](#orders-open-across-a-restart)), until a reconnect restates them;
-Kraken trailing stops, whose frames state their trigger as an offset; orders whose trigger
-`price_type` is not `static`; take-profit-limit orders whose trigger sits above a buy limit or below
-a sell limit; and GTD orders whose expiry is absent.
+That covers orders open before the node connected that the Spot client does not restore (see
+[Orders open across a restart](#orders-open-across-a-restart)), until a reconnect restates them,
+orders whose trigger `price_type` is not `static`, take-profit-limit orders whose trigger sits
+above a buy limit or below a sell limit, and GTD orders whose expiry is absent.
 
 #### Fill reports
 
@@ -994,12 +984,11 @@ with the row that counts it, rather than inferring it from a row that reports th
 the fill report the stream sent applies as a duplicate.
 A fill whose frame omits `cum_qty`, or whose report the engine's channel did not take, does not join.
 
-With wallet position reports (`use_spot_position_reports` in cash mode), the fill of a restored
-order, or of one the client tracks once startup reconciliation imported it, still reaches the engine
-as a fill report after the read when the startup `Balance` read reported the order's instrument and
-returned at or after the trade, so a correction from that balance covers a trade whose frame arrives
-late. The fill of a later trade, or of a trade on an instrument that read did not report, applies as
-an order event.
+With wallet position reports (`use_spot_position_reports` in cash mode), a restored order's fill
+still reaches the engine as a fill report after the read when the startup `Balance` read reported the
+order's instrument and returned at or after the trade, so a correction from that balance covers a
+trade whose frame arrives late. The fill of a later trade, or of a trade on an instrument that read
+did not report, applies as an order event.
 
 Fills made while the node was down reach the engine through reconciliation: startup reconciliation
 applies those a trade read holds, and the stream's later fills apply on top. It infers none from an
@@ -1019,22 +1008,19 @@ the cache holds in flight takes its acceptance from a snapshot entry that echoes
 its cached terms: a resize Kraken made to it reaches the engine only through startup
 reconciliation, and the client tracks it at its cached quantity.
 
-Kraken keeps an order's venue order ID through an amend, so another venue order whose frames echo
-the `cl_ord_id` of an order restored with a venue order ID, or tracked once startup reconciliation
-imported it, is a new order reusing that ID, shortened or not. Its frames report without the client
-order ID, so they apply to the order holding their own venue order ID and leave the restored order
-alone. This covers a quote-quantity order's ID as well.
+Kraken keeps an order's venue order ID through an amend, so another venue order whose frames echo the
+`cl_ord_id` of an order restored with a venue order ID is a new order reusing that ID, shortened or
+not. Its frames report without the client order ID, so they apply to the order holding their own venue
+order ID and leave the restored order alone. This covers a quote-quantity order's ID as well.
 
-The client does not restore these orders when the cache holds them at connect, and until a reconnect
-restates them each of their frames reports alone, as described under
-[Orders placed outside the node](#orders-placed-outside-the-node). Kraken's documented `trade` frame
-omits `order_qty`, so such a report can carry the filled quantity as the order quantity, and
+These orders are not restored, and until a reconnect restates them each of their frames reports alone,
+as described under [Orders placed outside the node](#orders-placed-outside-the-node). Kraken's documented
+`trade` frame omits `order_qty`, so such a report can carry the filled quantity as the order quantity, and
 reconciliation can reduce the order to what has filled:
 
 - Quote-quantity orders.
 - Orders of the `EXTERNAL` strategy or of another execution client.
-- Orders the engine rebuilt from reports in an earlier session, which reconciliation does not import
-  again.
+- Orders the engine rebuilt from reports.
 
 An order not yet accepted at the restart has no venue order ID, so until a frame that carries its
 `cl_ord_id` and `symbol` arrives, such as its snapshot entry, its frames that omit `symbol` are
@@ -1055,7 +1041,8 @@ Known limits of the restore:
   connects stays at its cached quantity, so a fill from the same window can close it while Kraken
   keeps the rest working.
 - With wallet position reports, a fill no trade read holds moves the position twice: once through
-  the startup position correction from the balance, and again when the order's close infers it.
+  the startup position correction from the balance, and again when the order's close infers it, as
+  on develop.
 - A stop-limit that triggered while the stream was down, with a cancel pending, gets a trigger the
   engine does not apply to an order pending cancel.
 - If the WebSocket reconnects while the client connects, before it subscribes to executions, the first
