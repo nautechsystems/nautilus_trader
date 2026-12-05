@@ -34,6 +34,7 @@ Released on TBD (UTC).
 - Fixed backtest reset carrying order ID counters and runtime state across runs (#5806), thanks @costajohnt and @sronix
 - Fixed simulated order liquidity reporting to match recorded fills, including sandbox orders restored on startup
 - Fixed `LiveNode` disposal hanging when Redis cache writes stall (#5737)
+- Fixed PostgreSQL cache failing to persist trailing stop orders (#5808), thanks for reporting @ramzitannous
 - Fixed Redis message-bus workers staying active after asynchronous close
 - Fixed replay when the snapshot covers a legacy flip fill and Redis already holds the replacement
 - Fixed duplicate Redis position writes when replaying legacy flip openings and ignored fills
