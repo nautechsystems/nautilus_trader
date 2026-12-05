@@ -22,6 +22,7 @@ use std::{
 
 use ahash::{AHashMap, AHashSet};
 use jiff::{
+    Timestamp,
     civil::{Date, Time},
     tz::TimeZone,
 };
@@ -318,14 +319,12 @@ impl FXRolloverInterestModule {
         self.rollover_completed.set(false);
     }
 
-    fn rollover_time_ns(date: Date) -> u64 {
+    fn rollover_timestamp(date: Date) -> Timestamp {
         let rollover_eastern = date.to_datetime(Time::constant(17, 0, 0, 0));
-        let timestamp = eastern_timezone()
+        eastern_timezone()
             .to_ambiguous_timestamp(rollover_eastern)
             .unambiguous()
             .expect("unambiguous rollover time")
-            .as_nanosecond();
-        u64::try_from(timestamp).expect("rollover timestamp in range")
     }
 
     fn weekday_on_or_before(mut date: Date) -> Date {
@@ -591,7 +590,7 @@ impl FXRolloverInterestModule {
         let batch_end_date = loop {
             if booking_date > observed_date
                 || (booking_date == observed_date
-                    && ts_now.as_u64() < Self::rollover_time_ns(booking_date))
+                    && ts_now.to_datetime_utc() < Self::rollover_timestamp(booking_date))
             {
                 return SimulationModuleResult::NotReady;
             }
@@ -611,7 +610,8 @@ impl FXRolloverInterestModule {
 
             let next = Self::next_weekday(booking_date);
             if next > observed_date
-                || (next == observed_date && ts_now.as_u64() < Self::rollover_time_ns(next))
+                || (next == observed_date
+                    && ts_now.to_datetime_utc() < Self::rollover_timestamp(next))
             {
                 break booking_date;
             }
@@ -692,7 +692,7 @@ impl FXRolloverInterestModule {
         if attempt_eastern.date() != batch_end_date {
             log::warn!(
                 "Rollover batch through {batch_end_date}, scheduled through {}, booked late at {attempt_time}",
-                UnixNanos::from(Self::rollover_time_ns(batch_end_date))
+                Self::rollover_timestamp(batch_end_date).as_nanosecond()
             );
         }
     }
@@ -800,7 +800,7 @@ impl SimulationModule for FXRolloverInterestModule {
             day.date
         };
 
-        if ts_now.as_u64() < Self::rollover_time_ns(date) {
+        if ts_now.to_datetime_utc() < Self::rollover_timestamp(date) {
             return Ok(SimulationModuleResult::NotReady);
         }
 
