@@ -28,7 +28,7 @@ use nautilus_common::config::ConfigError;
 use nautilus_core::{string::secret::SecretString, time::get_atomic_clock_realtime};
 use nautilus_network::{
     http::{
-        HttpClient, HttpClientError, HttpRedirectPolicy, HttpResponse, Method,
+        HttpClient, HttpClientError, HttpRedirectPolicy, HttpResponse, Method, StatusCode,
         create_standard_nautilus_headers,
     },
     retry::{RetryConfig, RetryError, RetryManager},
@@ -595,15 +595,35 @@ impl KalshiHttpClient {
         &self,
         request: &CreateOrderRequest,
     ) -> Result<CreateOrderResponse, KalshiHttpError> {
+        self.create_order_with_operation(request, Operation::Write)
+            .await
+    }
+
+    pub(crate) async fn submit_order(
+        &self,
+        request: &CreateOrderRequest,
+    ) -> Result<CreateOrderResponse, KalshiHttpError> {
+        self.create_order_with_operation(request, Operation::SubmitOrder)
+            .await
+    }
+
+    async fn create_order_with_operation(
+        &self,
+        request: &CreateOrderRequest,
+        operation: Operation,
+    ) -> Result<CreateOrderResponse, KalshiHttpError> {
         validate_create(request)?;
-        self.send(
-            Method::POST,
-            &["portfolio", "events", "orders"],
-            &(),
-            Some(request),
-            true,
-        )
-        .await
+        let response = self
+            .send_raw(
+                Method::POST,
+                &["portfolio", "events", "orders"],
+                &(),
+                Some(request),
+                true,
+                operation,
+            )
+            .await?;
+        decode_response(response)
     }
 
     /// Sends independent V2 order requests once in one batch.
@@ -1382,7 +1402,7 @@ impl KalshiHttpClient {
         }
 
         if self.cancellation.is_cancelled()
-            || request.operation == Operation::Write
+            || request.operation != Operation::Read
                 && self.dispatch_check.as_ref().is_some_and(|check| !check())
         {
             return Err(KalshiHttpError::Canceled {
@@ -1391,6 +1411,21 @@ impl KalshiHttpClient {
         }
 
         dispatched.store(true, Ordering::Release);
+
+        if request.operation == Operation::SubmitOrder {
+            // The order outcome is known as soon as the final 429 headers arrive
+            return self
+                .client
+                .post_skipping_body_on_status(
+                    request.url.as_str(),
+                    headers,
+                    request.body.clone(),
+                    StatusCode::TOO_MANY_REQUESTS,
+                )
+                .await
+                .map_err(KalshiHttpError::Transport);
+        }
+
         self.client
             .request(
                 request.method.clone(),
@@ -1491,6 +1526,7 @@ type QuotaOwners = HashMap<(String, Vec<u8>), Arc<KalshiQuota>>;
 enum Operation {
     Read,
     Write,
+    SubmitOrder,
 }
 
 struct PreparedRequest {
@@ -1537,7 +1573,7 @@ fn request_charge(
         Operation::Read if path == ["portfolio", "balance"] => Bucket::Balance,
         Operation::Read => Bucket::Read,
         Operation::Write if batch => Bucket::Write(0),
-        Operation::Write => match shard {
+        Operation::Write | Operation::SubmitOrder => match shard {
             Some(shard) => Bucket::Write(
                 u32::try_from(shard)
                     .map_err(|_| KalshiHttpError::Quota("invalid exchange shard"))?,

@@ -98,7 +98,7 @@ impl Submission {
             Some(self.epoch),
             session,
         );
-        let result = self.http.create_order(&self.request).await;
+        let result = self.http.submit_order(&self.request).await;
 
         self.resolve(result);
     }
@@ -132,6 +132,28 @@ impl Submission {
     }
 
     pub(super) fn resolve(&self, result: Result<CreateOrderResponse, KalshiHttpError>) -> bool {
+        let resolved = match result {
+            Err(
+                KalshiHttpError::Venue { status: 429, .. }
+                | KalshiHttpError::Http { status: 429, .. }
+                | KalshiHttpError::Status(429),
+            ) => {
+                self.reject("rate limited (HTTP 429)", false);
+                true
+            }
+            result => self.apply_outcome(result),
+        };
+
+        if !self.cancellation.is_cancelled()
+            && self.refresh.send(PrivateStreamCommand::Refresh).is_err()
+        {
+            log::warn!("Kalshi submission recovery stopped");
+        }
+
+        resolved
+    }
+
+    fn apply_outcome(&self, result: Result<CreateOrderResponse, KalshiHttpError>) -> bool {
         let reason = result.as_ref().err().map(rejection_reason);
 
         let (outcome, due_post_only) = match result {
@@ -158,12 +180,6 @@ impl Submission {
                     log::warn!("Kalshi submission requires recovery: {reason}");
                 }
             }
-        }
-
-        if !self.cancellation.is_cancelled()
-            && self.refresh.send(PrivateStreamCommand::Refresh).is_err()
-        {
-            log::warn!("Kalshi submission recovery stopped");
         }
 
         resolved
@@ -642,6 +658,46 @@ pub(super) mod tests {
     }
 
     #[rstest]
+    fn status_only_429_rejects_submission_and_releases_reservation() {
+        let (mut submission, mut output) = pending();
+        let id = submission.order.client_order_id();
+        {
+            let mut state = submission.state.lock().unwrap();
+            state.ledger.refresh(Decimal::ONE, HashMap::new()).unwrap();
+            state
+                .submit(
+                    &mut submission.order,
+                    Decimal::new(75, 2),
+                    None,
+                    &submission.emitter,
+                )
+                .unwrap();
+            state.epoch = Some(submission.epoch);
+        }
+        submission.ready.store(true, Ordering::Release);
+
+        assert!(submission.resolve(Err(KalshiHttpError::Status(429))));
+        assert!(submission.ready.load(Ordering::Acquire));
+        let state = submission.state.lock().unwrap();
+        assert_eq!(state.epoch, Some(submission.epoch));
+        assert_eq!(state.orders[&id].order.status(), OrderStatus::Rejected);
+        assert_eq!(
+            state.ledger.balance().unwrap().locked.as_decimal(),
+            Decimal::ZERO
+        );
+        let rejected: Vec<_> = std::iter::from_fn(|| output.try_recv().ok())
+            .filter_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Rejected(event)) => Some(event),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].client_order_id, id);
+        assert_eq!(rejected[0].reason.as_str(), "rate limited (HTTP 429)");
+        assert!(!rejected[0].due_post_only);
+    }
+
+    #[rstest]
     #[case::unfilled(0, 125, false)]
     #[case::partially_filled(25, 100, true)]
     #[case::short_remaining(0, 100, false)]
@@ -792,6 +848,7 @@ pub(super) mod tests {
     #[case(400, "duplicate_client_order_id", false)]
     #[case(409, "duplicate_client_order_id", false)]
     #[case(400, "unrecognized_outcome", false)]
+    #[case(429, "too_many_requests", false)]
     #[case(503, "invalid_order", false)]
     fn failure_classification_requires_definitive_rejection(
         #[case] status: u16,
