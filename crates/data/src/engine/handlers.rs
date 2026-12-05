@@ -13,14 +13,14 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, fmt::Debug, hash::Hash, rc::Rc};
 
 use ahash::AHashMap;
 use nautilus_common::msgbus::Handler;
 use nautilus_core::{UnixNanos, WeakCell};
 use nautilus_model::{
     data::{Bar, BarType, QuoteTick, TradeTick},
-    identifiers::InstrumentId,
+    identifiers::{InstrumentId, TradeId},
 };
 use ustr::Ustr;
 
@@ -37,9 +37,9 @@ const WARMING_UP: &str = "a warm-up in the engine is not yet released";
 /// The buffer collects while it is `Some` and is emptied by [`WarmupBuffer::release`], after which
 /// the handlers holding it pass data straight through again.
 #[derive(Debug)]
-pub(super) struct WarmupBuffer<T>(Rc<RefCell<Option<WarmupState<T>>>>);
+pub(super) struct WarmupBuffer<T: WarmupData>(Rc<RefCell<Option<WarmupState<T>>>>);
 
-impl<T> Clone for WarmupBuffer<T> {
+impl<T: WarmupData> Clone for WarmupBuffer<T> {
     fn clone(&self) -> Self {
         Self(Rc::clone(&self.0))
     }
@@ -49,7 +49,7 @@ impl<T: WarmupData> WarmupBuffer<T> {
     pub(super) fn new() -> Self {
         Self(Rc::new(RefCell::new(Some(WarmupState {
             held: Vec::new(),
-            history: AHashMap::new(),
+            counted: AHashMap::new(),
         }))))
     }
 
@@ -71,69 +71,66 @@ impl<T: WarmupData> WarmupBuffer<T> {
         warmup.held.clear();
     }
 
-    /// Records a historical `item` replayed while warming up.
+    /// Records a historical `item` the aggregator counted while warming up.
     pub(super) fn record_history(&self, item: &T) {
+        let Some(key) = item.warmup_key() else {
+            return;
+        };
         let mut warmup = self.0.borrow_mut();
         let warmup = warmup.as_mut().expect(WARMING_UP);
-        warmup
-            .history
-            .entry(item.ts_event())
-            .or_default()
-            .push(*item);
+        *warmup.counted.entry(key).or_default() += 1;
     }
 
     /// Ends the warm-up and returns the held data the history did not deliver, in arrival order.
     ///
-    /// Drops each held item that is a confirmed copy of a historical item at its `ts_event`,
-    /// wherever it arrives, one per historical item.
+    /// Each counted historical item drops one held item with its key, so a second live copy of
+    /// one item is still replayed.
     pub(super) fn release(&self) -> Vec<T> {
-        let WarmupState { held, mut history } = self.0.borrow_mut().take().expect(WARMING_UP);
+        let WarmupState { held, mut counted } = self.0.borrow_mut().take().expect(WARMING_UP);
 
         held.into_iter()
             .filter(|item| {
-                let Some(delivered) = history.get_mut(&item.ts_event()) else {
+                let Some(key) = item.warmup_key() else {
                     return true;
                 };
 
-                match delivered.iter().position(|d| item.is_copy_of(d)) {
-                    Some(position) => {
-                        delivered.swap_remove(position);
+                match counted.get_mut(&key) {
+                    Some(count) if *count > 0 => {
+                        *count -= 1;
                         false
                     }
-                    None => true,
+                    _ => true,
                 }
             })
             .collect()
     }
 }
 
-/// The live data held during a warm-up, and the historical items it can repeat by `ts_event`.
+/// The live data held during a warm-up, and how many counted historical items have each key.
 #[derive(Debug)]
-struct WarmupState<T> {
+struct WarmupState<T: WarmupData> {
     held: Vec<T>,
-    history: AHashMap<UnixNanos, Vec<T>>,
+    counted: AHashMap<T::Key, u32>,
 }
 
 /// Data a [`WarmupBuffer`] can match against the history it is replayed with.
 pub(super) trait WarmupData: Copy {
-    fn ts_event(&self) -> UnixNanos;
+    /// What identifies one venue item across its historical and live copies.
+    type Key: Eq + Hash + Debug;
 
-    /// Returns whether `other`, at the same `ts_event`, is confirmed as another copy of the same
-    /// venue item.
-    fn is_copy_of(&self, other: &Self) -> bool;
+    /// Returns the key that confirms another copy of this item, or `None` if no field does.
+    fn warmup_key(&self) -> Option<Self::Key>;
 
     /// Returns the buffer in `warmup` that holds this data type, if any.
     fn warmup_buffer(warmup: &BarAggregatorWarmup) -> Option<&WarmupBuffer<Self>>;
 }
 
 impl WarmupData for QuoteTick {
-    fn ts_event(&self) -> UnixNanos {
-        self.ts_event
-    }
+    type Key = ();
 
     // A quote carries no venue identity, and two distinct quotes can share every field
-    fn is_copy_of(&self, _other: &Self) -> bool {
-        false
+    fn warmup_key(&self) -> Option<Self::Key> {
+        None
     }
 
     fn warmup_buffer(warmup: &BarAggregatorWarmup) -> Option<&WarmupBuffer<Self>> {
@@ -145,12 +142,10 @@ impl WarmupData for QuoteTick {
 }
 
 impl WarmupData for TradeTick {
-    fn ts_event(&self) -> UnixNanos {
-        self.ts_event
-    }
+    type Key = (UnixNanos, TradeId);
 
-    fn is_copy_of(&self, other: &Self) -> bool {
-        self.trade_id == other.trade_id
+    fn warmup_key(&self) -> Option<Self::Key> {
+        Some((self.ts_event, self.trade_id))
     }
 
     fn warmup_buffer(warmup: &BarAggregatorWarmup) -> Option<&WarmupBuffer<Self>> {
@@ -162,13 +157,14 @@ impl WarmupData for TradeTick {
 }
 
 impl WarmupData for Bar {
-    fn ts_event(&self) -> UnixNanos {
-        self.ts_event
-    }
+    type Key = (UnixNanos, BarType);
 
     // A time bar type closes one bar at each `ts_event`, other bar types can close several
-    fn is_copy_of(&self, other: &Self) -> bool {
-        self.bar_type == other.bar_type && self.bar_type.spec().is_time_aggregated()
+    fn warmup_key(&self) -> Option<Self::Key> {
+        self.bar_type
+            .spec()
+            .is_time_aggregated()
+            .then_some((self.ts_event, self.bar_type))
     }
 
     fn warmup_buffer(warmup: &BarAggregatorWarmup) -> Option<&WarmupBuffer<Self>> {
@@ -384,6 +380,7 @@ mod tests {
     fn test_warmup_release_drops_one_held_copy_per_historical_trade() {
         let warmup = WarmupBuffer::new();
         let held = [
+            trade("trade-0", 500, 1_400),
             trade("trade-1", 1_000, 1_500),
             trade("trade-2", 2_000, 2_500),
             trade("trade-2", 2_000, 2_600),
@@ -397,7 +394,7 @@ mod tests {
         warmup.record_history(&trade("trade-1", 1_000, 1_000));
         warmup.record_history(&trade("trade-2", 2_000, 2_000));
 
-        assert_eq!(warmup.release(), vec![held[2], held[3], held[4]]);
+        assert_eq!(warmup.release(), vec![held[0], held[3], held[4], held[5]]);
         assert!(!warmup.hold(&held[0]));
     }
 
