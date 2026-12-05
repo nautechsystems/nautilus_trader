@@ -80,8 +80,9 @@ Rotation compares a row with the open file alone, so a late row at or before a s
 Interval-based promotion follows `ts_init` as well. It seals each open file except the rows at the
 file's latest `ts_init`, which a later row can still share: they move to the next file and stay
 staged until a row with a later `ts_init` arrives or the writer closes, so rows sharing a `ts_init`
-reach the catalog together. A file holding only such rows stays open. The writer keeps these rows in
-memory so promotion can move them, and once 10,000 of them follow earlier rows in a file, they move
+reach the catalog together. If a file holds only the latest group, each promotion tick writes its
+buffered rows to disk and leaves the file open. The writer retains the latest rows that follow
+earlier rows in memory so promotion can move them. Once 10,000 such rows accumulate, they move
 to the next file at once and the file of earlier rows is sealed. This also holds only while
 each staged type's `ts_init` does not decrease: after a late row, promotion seals the whole file until
 a row with a later `ts_init` arrives. With `use_ts_event_for_ts_init=True`, the catalog orders rows
@@ -164,8 +165,8 @@ named after it, then cuts them off the file and makes the copy the next file bef
 file. A crash in between leaves the copy, which recovery resolves together with its file: it removes
 the copy while the file still ends at the copied rows' `ts_init`, and otherwise recovers it as a
 `-held.feather` file of its own, so the rows reach the catalog once. A copy left empty, before any
-row reached it, stays in place and its file is sealed. While another process holds
-the copy, recovery leaves the file unsealed, so it is not promoted before the copy is resolved.
+row reached it, stays in place and its file is sealed. Recovery leaves both files alone while
+another process holds either file.
 
 Recovery runs when a streaming writer starts on the run folder, and when
 `ParquetDataCatalog.read_backtest()`, `read_live_run()`, or `convert_stream_to_data()` reads the

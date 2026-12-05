@@ -1615,6 +1615,32 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[cfg(unix)]
+    fn interval_tick_persists_a_quiet_streams_latest_group() {
+        let directory = TempDir::new().unwrap();
+        let snapshot = TempDir::new().unwrap();
+
+        let (mut writer, clock) = interval_writer_with(directory.path(), |config| {
+            config.flush_interval_ms = Some(0);
+        });
+
+        let newest = quote_at(23);
+        writer.write_data(Data::Quote(newest)).unwrap();
+
+        clock.fetch_add(1_000_000, Ordering::Relaxed);
+        writer.maybe_promote().unwrap();
+        let completed = writer.wait().unwrap();
+        copy_directory(directory.path(), snapshot.path());
+        drop(writer);
+
+        let (mut restarted, _) = interval_writer(snapshot.path());
+        restarted.close().unwrap();
+
+        assert!(completed.is_empty());
+        assert_eq!(promoted_quotes(snapshot.path()), [newest]);
+    }
+
     // Windows locks block reads of the open files, so only Unix copies them
     #[rstest]
     #[cfg(unix)]

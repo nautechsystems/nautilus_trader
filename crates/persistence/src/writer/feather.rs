@@ -18,6 +18,8 @@
     reason = "Feather writer public methods forward encoding and file IO errors directly"
 )]
 
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     any::Any,
     borrow::Cow,
@@ -390,31 +392,65 @@ impl FeatherFile {
         rotation_config: &RotationConfig,
         hold_newest: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let partial_path = path.with_extension(FEATHER_PARTIAL_EXTENSION);
+        let file = Self::reserve_partial(path, &partial_path)?;
         Self::create_at(
+            file,
             path,
-            path.with_extension(FEATHER_PARTIAL_EXTENSION),
+            partial_path,
             schema,
             rotation_config,
             hold_newest,
         )
     }
 
+    fn reserve_partial(path: &Path, partial_path: &Path) -> io::Result<File> {
+        let file = Self::open_new(partial_path)?;
+        if let Err(e) = Self::check_destination(path) {
+            drop(file);
+            let _ = fs::remove_file(partial_path);
+            return Err(e);
+        }
+
+        Ok(file)
+    }
+
+    // A competing writer can finish between path selection and reservation
+    fn check_destination(path: &Path) -> io::Result<()> {
+        if path.try_exists()?
+            || path
+                .with_extension(FEATHER_REFUSED_EXTENSION)
+                .try_exists()?
+            || path.with_extension(FEATHER_HELD_EXTENSION).try_exists()?
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("Feather destination {} already exists", path.display()),
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn open_new(partial_path: &Path) -> io::Result<File> {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(partial_path)
+    }
+
     fn create_at(
+        file: File,
         path: &Path,
         partial_path: PathBuf,
         schema: &Schema,
         rotation_config: &RotationConfig,
         hold_newest: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&partial_path)?;
-
         // Recovery can briefly lock a new, empty file before its writer does, so wait it out
         file.lock().map_err(|e| {
             format!(
@@ -635,13 +671,21 @@ impl FeatherFile {
         path: &Path,
         rotation_config: &RotationConfig,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        let held_path = self.path.with_extension(FEATHER_HELD_EXTENSION);
+        let file = Self::open_new(&held_path)?;
+
         let mut copy = Self::create_at(
+            file,
             path,
-            self.path.with_extension(FEATHER_HELD_EXTENSION),
+            held_path.clone(),
             &self.schema,
             rotation_config,
             self.hold_newest,
-        )?;
+        )
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&held_path);
+        })?;
+
         let mut newest = NewestRows::default();
 
         for batch in self.newest.iter().flat_map(|newest| &newest.batches) {
@@ -650,18 +694,25 @@ impl FeatherFile {
 
         copy.newest = Some(newest);
         copy.last_ts_init = self.last_ts_init;
-        copy.flush()?;
-        copy.check_size_rotation()?;
-
         // The copy must be durable before the rows are cut off this file
-        copy.writer.get_ref().inner.get_ref().sync_all()?;
+        if let Err(e) = copy
+            .flush_and_sync()
+            .and_then(|()| copy.check_size_rotation())
+        {
+            drop(copy);
+            let _ = fs::remove_file(held_path);
+            return Err(e.into());
+        }
+
         Ok(copy)
     }
 
     // Drops the newest rows and cuts the ones written off the end of the file
     fn cut_newest(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        self.write_older()?;
+        self.writer.flush()?;
+
         if let Some(offset) = self.newest.take().and_then(|newest| newest.offset) {
-            self.writer.flush()?;
             let counting = self.writer.get_mut();
             let file = counting.inner.get_mut();
             file.set_len(offset)?;
@@ -675,7 +726,17 @@ impl FeatherFile {
     // The held copy becomes this file's partial file, its open state before sealing
     fn move_to_partial_path(&mut self) -> io::Result<()> {
         let partial_path = self.path.with_extension(FEATHER_PARTIAL_EXTENSION);
-        fs::rename(&self.partial_path, &partial_path)?;
+
+        // Reserve the name before rename can replace an existing writer's partial file
+        let reservation = Self::reserve_partial(&self.path, &partial_path)?;
+        // The directory entry reserves the name, and Windows filesystems may require a closed handle
+        drop(reservation);
+
+        if let Err(e) = fs::rename(&self.partial_path, &partial_path) {
+            let _ = fs::remove_file(&partial_path);
+            return Err(e);
+        }
+
         self.partial_path = partial_path;
         Ok(())
     }
@@ -688,6 +749,12 @@ impl FeatherFile {
         self.write_older()?;
         self.write_newest()?;
         self.writer.flush()
+    }
+
+    fn flush_and_sync(&mut self) -> Result<(), ArrowError> {
+        self.flush()?;
+        self.writer.get_ref().inner.get_ref().sync_all()?;
+        Ok(())
     }
 
     fn seal(mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -991,7 +1058,18 @@ impl FeatherWriter {
         }
 
         let (first_ts, _) = record_batch_ts_init_range(batches)?;
-        let path = self.rotated_for(path, first_ts)?;
+        let mut path = self.rotated_for(path, first_ts)?;
+
+        // Retry a failed handoff before taking more rows into a full group
+        if self
+            .writers
+            .get(&path)
+            .is_some_and(FeatherFile::newest_is_full)
+        {
+            self.hold_newest(&path)?;
+            path = self.get_writer_path(path.data_type);
+        }
+
         let Some(file) = self.writers.get_mut(&path) else {
             return Ok(());
         };
@@ -1150,10 +1228,13 @@ impl FeatherWriter {
         };
 
         let partial_path = file.partial_path.clone();
-        let result = file
-            .seal()
-            .inspect_err(|_| recover_released_feather_file(&partial_path));
-        self.notify_sealed(path);
+        let result = file.seal().inspect_err(|_| {
+            if let Some(adopted) = recover_released_feather_file(&partial_path) {
+                self.notify_sealed(&adopted);
+            }
+        });
+
+        self.notify_sealed(&path.path);
         result
     }
 
@@ -1174,15 +1255,19 @@ impl FeatherWriter {
             path.path.display()
         );
 
-        recover_released_feather_file(&partial_path);
-        self.notify_sealed(path);
+        let adopted = recover_released_feather_file(&partial_path);
+        self.notify_sealed(&path.path);
+
+        if let Some(adopted) = adopted {
+            self.notify_sealed(&adopted);
+        }
     }
 
-    fn notify_sealed(&self, path: &FileWriterPath) {
+    fn notify_sealed(&self, path: &Path) {
         if let Some(sealed_tx) = &self.sealed_tx
-            && path.path.exists()
+            && path.exists()
         {
-            let _ = sealed_tx.send(path.path.clone());
+            let _ = sealed_tx.send(path.to_path_buf());
         }
     }
 
@@ -1354,14 +1439,21 @@ impl FeatherWriter {
     /// (`Self::with_hold_newest`) seals every file whole.
     pub(crate) fn seal_for_promotion(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         self.seal_each(|writer, path| {
-            let Some(file) = writer.writers.get(path) else {
+            let Some(file) = writer.writers.get_mut(path) else {
                 return Ok(());
             };
 
             match (&file.newest, file.has_older_rows) {
                 (None, _) => writer.seal_file(path),
-                (Some(_), false) => Ok(()),
                 (Some(_), true) => writer.hold_newest(path),
+                (Some(_), false) => {
+                    if let Err(e) = file.flush_and_sync() {
+                        writer.abandon_file(path);
+                        return Err(e.into());
+                    }
+
+                    Ok(())
+                }
             }
         })
     }
@@ -1411,36 +1503,49 @@ impl FeatherWriter {
         };
 
         let next = self.reserve_writer_path(path.data_type.clone());
-        let held_path = path.path.with_extension(FEATHER_HELD_EXTENSION);
+        let held = self.writers[path].copy_newest(&next.path, &self.rotation_config)?;
+        self.finish_hold(path, next, held, ts_init)
+    }
 
-        // The file still holds the rows, so an incomplete copy is discarded
-        let mut held = self.writers[path]
-            .copy_newest(&next.path, &self.rotation_config)
-            .inspect_err(|_| {
-                let _ = fs::remove_file(&held_path);
-            })?;
-
-        // Unlocked, the copy is resolved with the abandoned file (`recover_partial_feather_file`)
-        if let Some(Err(e)) = self.writers.get_mut(path).map(FeatherFile::cut_newest) {
+    fn finish_hold(
+        &mut self,
+        owner: &FileWriterPath,
+        mut next: FileWriterPath,
+        mut held: FeatherFile,
+        ts_init: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let result = self
+            .writers
+            .get_mut(owner)
+            .expect("the held copy has an open owner")
+            .cut_newest()
+            .and_then(|()| self.install_held_copy(&mut next, &mut held));
+        if let Err(e) = result {
             drop(held);
-            self.abandon_file(path);
+            self.abandon_file(owner);
             return Err(e);
         }
 
-        // Once cut off the file, the rows are only in the copy, so it becomes the next file before
-        // the file is sealed, and a file that fails to seal is recovered without waiting on it.
-        if let Err(e) = held.move_to_partial_path() {
-            log::warn!(
-                "Kept Feather file {} open at {}: {e}",
-                next.path.display(),
-                held_path.display()
-            );
-        }
-
         self.writers.insert(next.clone(), held);
-        // The held rows are the next file's first: they set its next rotation
         self.scheduled_rotation_due(&next, ts_init);
-        self.seal_file(path)
+        self.seal_file(owner)
+    }
+
+    fn install_held_copy(
+        &mut self,
+        next: &mut FileWriterPath,
+        held: &mut FeatherFile,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        loop {
+            match held.move_to_partial_path() {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    *next = self.reserve_writer_path(next.data_type.clone());
+                    held.path.clone_from(&next.path);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 
     /// Seals all open files and reports any write error recorded since the last flush.
@@ -2023,93 +2128,133 @@ pub(crate) fn recover_partial_feather_files(directory: &Path) {
 
             if entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
                 directories.push(path);
-                continue;
-            }
-
-            let name = path.to_string_lossy();
-            let result = if name.ends_with(&partial_suffix) {
-                recover_partial_feather_file(&path)
-            } else if name.ends_with(&held_suffix) {
-                recover_held_copy(&path)
             } else {
-                Ok(())
-            };
-
-            if let Err(e) = result {
-                log::warn!("Failed to recover Feather file {}: {e}", path.display());
+                recover_staged_entry(&entry, &path, &partial_suffix, &held_suffix);
             }
         }
     }
 }
 
-// Recovers a file its writer released after a failure, so its complete batches stay promotable
-fn recover_released_feather_file(partial_path: &Path) {
-    if let Err(e) = recover_partial_feather_file(partial_path) {
-        log::error!(
-            "Failed to recover Feather file {}: {e}",
-            partial_path.display()
-        );
+fn recover_staged_entry(
+    entry: &fs::DirEntry,
+    path: &Path,
+    partial_suffix: &str,
+    held_suffix: &str,
+) {
+    let name = path.to_string_lossy();
+    let partial_path = if name.ends_with(partial_suffix) {
+        // Directory entries provide metadata without opening a reservation on Windows
+        if is_empty_partial(entry) {
+            return;
+        }
+
+        Cow::Borrowed(path)
+    } else if name.ends_with(held_suffix) {
+        Cow::Owned(
+            path.with_extension("")
+                .with_extension(FEATHER_PARTIAL_EXTENSION),
+        )
+    } else {
+        return;
+    };
+
+    if let Err(e) = recover_partial_feather_file(&partial_path) {
+        log::warn!("Failed to recover Feather file {}: {e}", path.display());
     }
 }
 
-// Resolves a held copy of a file's newest rows. The rows were copied before they were cut off the
-// file, so while the file still ends at their `ts_init` it holds them and the copy is removed;
-// otherwise the copy is their only record and is recovered as a file of its own.
-fn recover_held_copy(held_path: &Path) -> anyhow::Result<()> {
-    let Some(held) = lock_abandoned_file(held_path)? else {
-        return Ok(());
-    };
-
-    // A writer renames the copy before unlocking it
-    if !held_path.try_exists()? {
-        return Ok(());
+fn is_empty_partial(entry: &fs::DirEntry) -> bool {
+    if !is_empty_file_entry(entry) {
+        return false;
     }
 
-    // The copy is removed before its file is sealed, so a sealed file holds the rows only once
-    // the copy is gone, however a pass ends.
-    let owner = held_path.with_extension("");
-    let owner_partial = owner.with_extension(FEATHER_PARTIAL_EXTENSION);
-
-    // A writer creates the copy empty before locking it, so the rows were never cut off the file
-    if held.metadata()?.len() == 0 {
-        return seal_partial_feather_file(&owner_partial);
+    #[cfg(windows)]
+    {
+        // The enumeration may predate the writer's last flush
+        let path = entry.path();
+        let name = entry.file_name();
+        path.parent()
+            .and_then(|directory| fs::read_dir(directory).ok())
+            .and_then(|entries| {
+                entries
+                    .flatten()
+                    .find(|current| current.file_name() == name)
+            })
+            .is_some_and(|current| is_empty_file_entry(&current))
     }
 
-    let Some((held_ts_init, _)) = complete_ts_init_range(&held)? else {
-        fs::remove_file(held_path)?;
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
 
-        log::warn!(
-            "Removed Feather file {} with no complete record batch",
-            held_path.display()
-        );
-        return seal_partial_feather_file(&owner_partial);
+fn is_empty_file_entry(entry: &fs::DirEntry) -> bool {
+    entry
+        .metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.len() == 0)
+}
+
+// Recovers a file its writer released after a failure, so its complete batches stay promotable
+fn recover_released_feather_file(partial_path: &Path) -> Option<PathBuf> {
+    match recover_partial_feather_file(partial_path) {
+        Ok(adopted) => adopted,
+        Err(e) => {
+            log::error!(
+                "Failed to recover Feather file {}: {e}",
+                partial_path.display()
+            );
+            None
+        }
+    }
+}
+
+// Resolves a copy while holding both files so the owner cannot be sealed independently.
+fn recover_held_copy(
+    partial_path: &Path,
+    owner: Option<&File>,
+    held_path: &Path,
+    held: &File,
+) -> anyhow::Result<Option<PathBuf>> {
+    let sealed = partial_path.with_extension("");
+
+    let Some((held_ts_init, _)) = complete_ts_init_range(held)? else {
+        // A live writer can create an empty copy before it locks it
+        if held.metadata()?.len() != 0 {
+            fs::remove_file(held_path)?;
+            log::warn!(
+                "Removed Feather file {} with no complete record batch",
+                held_path.display()
+            );
+        }
+
+        seal_partial_feather_file(partial_path, owner)?;
+        return Ok(None);
     };
 
-    let owner_ts_init = match lock_abandoned_file(&owner_partial)? {
-        Some(file) => complete_ts_init_range(&file)?.map(|(_, last)| last),
-        None if owner_partial.try_exists()? => return Ok(()),
-        None => match File::open(&owner) {
-            Ok(file) => complete_ts_init_range(&file)?.map(|(_, last)| last),
+    let owner_range = if let Some(file) = owner {
+        complete_ts_init_range(file)?
+    } else {
+        match File::open(&sealed) {
+            Ok(file) => complete_ts_init_range(&file)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
-        },
+        }
     };
 
-    if owner_ts_init == Some(held_ts_init) {
+    if owner_range.is_some_and(|(_, last)| last == held_ts_init) {
         fs::remove_file(held_path)?;
-
         log::warn!(
             "Removed Feather file {}, whose rows {} holds",
             held_path.display(),
-            owner.display()
+            sealed.display()
         );
-        return seal_partial_feather_file(&owner_partial);
+        seal_partial_feather_file(partial_path, owner)?;
+        return Ok(None);
     }
 
-    seal_partial_feather_file(&owner_partial)?;
-
-    let stem = owner.file_stem().unwrap_or_default().to_string_lossy();
-    let adopted = owner.with_file_name(format!("{stem}-held.{FEATHER_PARTIAL_EXTENSION}"));
+    let stem = sealed.file_stem().unwrap_or_default().to_string_lossy();
+    let adopted = sealed.with_file_name(format!("{stem}-held.{FEATHER_PARTIAL_EXTENSION}"));
 
     anyhow::ensure!(
         !adopted.try_exists()? && !adopted.with_extension("").try_exists()?,
@@ -2119,12 +2264,17 @@ fn recover_held_copy(held_path: &Path) -> anyhow::Result<()> {
     );
 
     fs::rename(held_path, &adopted)?;
-    drop(held);
-    seal_partial_feather_file(&adopted)
+    seal_partial_feather_file(partial_path, owner)?;
+    seal_partial_feather_file(&adopted, Some(held))?;
+    Ok(Some(adopted.with_extension("")))
 }
 
 // The `ts_init` range of a staged file's complete batches, ignoring a write cut short
 fn complete_ts_init_range(file: &File) -> anyhow::Result<Option<(u64, u64)>> {
+    if file.metadata()?.len() == 0 {
+        return Ok(None);
+    }
+
     let input = FeatherRecoveryReader(BufReader::new(file));
     let reader = match StreamReader::try_new(input, None) {
         Ok(reader) => reader,
@@ -2175,28 +2325,70 @@ fn lock_abandoned_file(path: &Path) -> anyhow::Result<Option<File>> {
         Err(e) => return Err(e.into()),
     };
 
+    lock_recovery_file(file, path)
+}
+
+fn lock_recovery_file(file: File, path: &Path) -> anyhow::Result<Option<File>> {
+    #[cfg(not(unix))]
+    let _ = path;
+
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => {
+            #[cfg(unix)]
+            if !path_matches_file(&file, path)? {
+                return Ok(None);
+            }
+
+            Ok(Some(file))
+        }
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(e)) => Err(e.into()),
     }
 }
 
-// A file with a held copy is recovered with it, so it is not promoted before the copy is resolved
-fn recover_partial_feather_file(partial_path: &Path) -> anyhow::Result<()> {
+// Another recovery can remove the pathname between opening and locking the file
+#[cfg(unix)]
+fn path_matches_file(file: &File, path: &Path) -> io::Result<bool> {
+    let locked = file.metadata()?;
+
+    let current = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+
+    Ok(locked.dev() == current.dev() && locked.ino() == current.ino())
+}
+
+fn recover_partial_feather_file(partial_path: &Path) -> anyhow::Result<Option<PathBuf>> {
     let held_path = partial_path
         .with_extension("")
         .with_extension(FEATHER_HELD_EXTENSION);
 
-    if held_path.try_exists()? {
-        return recover_held_copy(&held_path);
+    // Acquire the locks in writer order before resolving a pair
+    let owner = lock_abandoned_file(partial_path)?;
+    if owner.is_none() && partial_path.try_exists()? {
+        return Ok(None);
     }
 
-    seal_partial_feather_file(partial_path)
+    match lock_abandoned_file(&held_path)? {
+        Some(held) if held_path.try_exists()? => {
+            if owner.is_none() && partial_path.try_exists()? {
+                return Ok(None);
+            }
+
+            recover_held_copy(partial_path, owner.as_ref(), &held_path, &held)
+        }
+        _ if held_path.try_exists()? => Ok(None),
+        _ => {
+            seal_partial_feather_file(partial_path, owner.as_ref())?;
+            Ok(None)
+        }
+    }
 }
 
-fn seal_partial_feather_file(partial_path: &Path) -> anyhow::Result<()> {
-    let Some(file) = lock_abandoned_file(partial_path)? else {
+fn seal_partial_feather_file(partial_path: &Path, file: Option<&File>) -> anyhow::Result<()> {
+    let Some(mut file) = file else {
         return Ok(());
     };
 
@@ -2212,7 +2404,8 @@ fn seal_partial_feather_file(partial_path: &Path) -> anyhow::Result<()> {
     let mut complete_len = 0;
     let mut tail_error = None;
 
-    let input = FeatherRecoveryReader(BufReader::new(&file));
+    file.rewind()?;
+    let input = FeatherRecoveryReader(BufReader::new(file));
     match StreamReader::try_new(input, None) {
         Ok(mut reader) => loop {
             match reader.next() {
@@ -3040,6 +3233,127 @@ mod tests {
 
         assert_eq!(sealed_at_the_cap, expected_sealed_at_the_cap);
         assert_eq!(files, expected_files);
+    }
+
+    #[rstest]
+    fn failed_copy_keeps_the_retained_group_at_the_row_cap() {
+        let directory = TempDir::new().unwrap();
+        let mut writer = unrotated_writer(directory.path());
+        writer.write(quote_at(1)).unwrap();
+
+        let owner = writer.get_writer_path(NautilusDataType::QuoteTick.into());
+        let held = owner.path.with_extension(FEATHER_HELD_EXTENSION);
+        File::create(&held).unwrap();
+
+        let cap = DEFAULT_DATA_BATCH_CHUNK_SIZE;
+        let first = writer.write_batch(vec![quote_at(2); cap]).unwrap_err();
+        let first_retained = writer.writers[&owner].newest_rows();
+        let second = writer.write(quote_at(2)).unwrap_err();
+        let second_retained = writer.writers[&owner].newest_rows();
+
+        fs::remove_file(&held).unwrap();
+        writer.write(quote_at(2)).unwrap();
+        writer.close().unwrap();
+
+        assert_eq!(
+            [
+                first.downcast_ref::<io::Error>().unwrap().kind(),
+                second.downcast_ref::<io::Error>().unwrap().kind(),
+            ],
+            [io::ErrorKind::AlreadyExists; 2]
+        );
+        assert_eq!([first_retained, second_retained], [cap; 2]);
+        assert_eq!(
+            sealed_timestamps(directory.path()),
+            vec![vec![1], vec![2; cap + 1]]
+        );
+    }
+
+    #[rstest]
+    #[case::open(false)]
+    #[case::sealed(true)]
+    fn held_copy_retries_at_a_free_destination(#[case] sealed: bool) {
+        let directory = TempDir::new().unwrap();
+        let mut writer = unrotated_writer(directory.path());
+        writer.write(quote_at(1)).unwrap();
+        writer.write(quote_at(2)).unwrap();
+
+        let owner = writer.get_writer_path(NautilusDataType::QuoteTick.into());
+        let next = writer.reserve_writer_path(owner.data_type.clone());
+
+        let mut other = unrotated_writer(directory.path());
+        other.write(quote_at(3)).unwrap();
+        other.flush().unwrap();
+        if sealed {
+            other.close().unwrap();
+        }
+
+        let copy = writer.writers[&owner]
+            .copy_newest(&next.path, &writer.rotation_config)
+            .unwrap();
+        writer.finish_hold(&owner, next, copy, 2).unwrap();
+        writer.write(quote_at(2)).unwrap();
+        writer.close().unwrap();
+        other.close().unwrap();
+
+        assert_eq!(
+            sealed_timestamps(directory.path()),
+            vec![vec![1], vec![2, 2], vec![3]]
+        );
+    }
+
+    #[rstest]
+    fn writer_rejects_a_destination_sealed_after_path_selection() {
+        let directory = TempDir::new().unwrap();
+        let mut writer = unrotated_writer(directory.path());
+        let stale = writer.reserve_writer_path(NautilusDataType::QuoteTick.into());
+        let partial = stale.path.with_extension(FEATHER_PARTIAL_EXTENSION);
+
+        let mut other = unrotated_writer(directory.path());
+        other.write(quote_at(1)).unwrap();
+        other.close().unwrap();
+
+        let error = writer.create_writer(stale, &quote_at(2)).unwrap_err();
+        writer.write(quote_at(2)).unwrap();
+        writer.close().unwrap();
+
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(!partial.exists());
+        assert_eq!(sealed_timestamps(directory.path()), vec![vec![1], vec![2]]);
+    }
+
+    #[rstest]
+    fn failed_held_move_recovers_and_notifies_both_files() {
+        let directory = TempDir::new().unwrap();
+        let (sealed_tx, sealed_rx) = std::sync::mpsc::channel();
+        let mut writer = unrotated_writer(directory.path()).with_sealed_sender(sealed_tx);
+        writer.write(quote_at(1)).unwrap();
+        writer.write(quote_at(2)).unwrap();
+
+        let owner = writer.get_writer_path(NautilusDataType::QuoteTick.into());
+
+        let next = FileWriterPath {
+            path: directory.path().join("missing").join("quotes_0.feather"),
+            data_type: owner.data_type.clone(),
+        };
+
+        let copy = writer.writers[&owner]
+            .copy_newest(&next.path, &writer.rotation_config)
+            .unwrap();
+
+        let error = writer.finish_hold(&owner, next, copy, 2).unwrap_err();
+        let mut notified = sealed_rx.try_iter().collect::<Vec<_>>();
+        notified.sort();
+
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(sealed_timestamps(directory.path()), vec![vec![1], vec![2]]);
+        assert_eq!(notified, feather_files(directory.path(), FEATHER_EXTENSION));
     }
 
     // The held rows are the next file's first, so they set its interval boundary
@@ -4115,29 +4429,44 @@ mod tests {
     }
 
     #[rstest]
-    #[case::before_the_cut(&[1, 2], FEATHER_PARTIAL_EXTENSION, vec![vec![1, 2]])]
-    #[case::after_the_cut(&[1], FEATHER_PARTIAL_EXTENSION, vec![vec![1], vec![2]])]
-    #[case::after_the_seal(&[1], FEATHER_EXTENSION, vec![vec![1], vec![2]])]
-    #[case::after_promotion_deleted_the_file(&[], FEATHER_EXTENSION, vec![vec![2]])]
+    #[case::before_the_cut(Some([1, 2].as_slice()), FEATHER_PARTIAL_EXTENSION, vec![vec![1, 2]])]
+    #[case::after_the_cut(Some([1].as_slice()), FEATHER_PARTIAL_EXTENSION, vec![vec![1], vec![2]])]
+    #[case::after_the_seal(Some([1].as_slice()), FEATHER_EXTENSION, vec![vec![1], vec![2]])]
+    #[case::after_promotion_deleted_the_file(None, FEATHER_EXTENSION, vec![vec![2]])]
+    #[case::before_owner_write(Some([].as_slice()), FEATHER_PARTIAL_EXTENSION, vec![vec![2]])]
     fn recovery_keeps_the_rows_of_a_held_copy_once(
-        #[case] owner_rows: &[u64],
+        #[case] owner_rows: Option<&[u64]>,
         #[case] owner_extension: &str,
         #[case] expected: Vec<Vec<u64>>,
     ) {
         let temp_dir = TempDir::new().unwrap();
         let owner = temp_dir.path().join("quotes").join("quotes_0.feather");
 
-        if !owner_rows.is_empty() {
-            let partial = write_partial_file(temp_dir.path(), owner_rows);
-            fs::rename(partial, owner.with_extension(owner_extension)).unwrap();
+        match owner_rows {
+            Some([]) => {
+                fs::create_dir_all(owner.parent().unwrap()).unwrap();
+                File::create(owner.with_extension(owner_extension)).unwrap();
+            }
+            Some(rows) => {
+                let partial = write_partial_file(temp_dir.path(), rows);
+                fs::rename(partial, owner.with_extension(owner_extension)).unwrap();
+            }
+            None => {}
         }
 
         write_held_copy(&owner, &[2]);
         recover_partial_feather_files(temp_dir.path());
 
+        let empty_owner = owner_rows
+            .filter(|rows| rows.is_empty())
+            .map(|_| owner.with_extension(FEATHER_PARTIAL_EXTENSION));
+
         assert_eq!(sealed_timestamps(temp_dir.path()), expected);
         assert!(feather_files(temp_dir.path(), FEATHER_HELD_EXTENSION).is_empty());
-        assert!(feather_files(temp_dir.path(), FEATHER_PARTIAL_EXTENSION).is_empty());
+        assert_eq!(
+            feather_files(temp_dir.path(), FEATHER_PARTIAL_EXTENSION),
+            empty_owner.into_iter().collect::<Vec<_>>()
+        );
     }
 
     // A writer creates the copy empty before it locks it
@@ -4176,16 +4505,18 @@ mod tests {
     // Another process recovering the run can hold the copy, and the file waits for it, so it is
     // not promoted while the copy may still hold its rows.
     #[rstest]
-    fn recovery_leaves_a_file_whose_held_copy_is_locked() {
+    #[case::held(FEATHER_HELD_EXTENSION)]
+    #[case::owner(FEATHER_PARTIAL_EXTENSION)]
+    fn recovery_leaves_the_pair_while_either_file_is_locked(#[case] extension: &str) {
         let temp_dir = TempDir::new().unwrap();
         let owner = temp_dir.path().join("quotes").join("quotes_0.feather");
         let partial = write_partial_file(temp_dir.path(), &[1, 2]);
         fs::rename(partial, owner.with_extension(FEATHER_PARTIAL_EXTENSION)).unwrap();
-        let held = write_held_copy(&owner, &[2]);
+        write_held_copy(&owner, &[2]);
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
-            .open(&held)
+            .open(owner.with_extension(extension))
             .unwrap();
         lock.lock().unwrap();
 
@@ -4197,6 +4528,51 @@ mod tests {
         assert_eq!(sealed_while_locked, Vec::<Vec<u64>>::new());
         assert_eq!(sealed_timestamps(temp_dir.path()), vec![vec![1, 2]]);
         assert!(feather_files(temp_dir.path(), FEATHER_HELD_EXTENSION).is_empty());
+    }
+
+    #[rstest]
+    #[cfg(unix)]
+    fn recovery_rejects_a_lock_on_a_replaced_partial_file() {
+        let directory = TempDir::new().unwrap();
+        let partial = directory.path().join("quotes.feather.partial");
+        let stale = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&partial)
+            .unwrap();
+        fs::remove_file(&partial).unwrap();
+        fs::write(&partial, b"replacement").unwrap();
+
+        let locked = lock_recovery_file(stale, &partial).unwrap();
+
+        assert!(locked.is_none());
+        assert_eq!(fs::read(&partial).unwrap(), b"replacement");
+    }
+
+    #[rstest]
+    fn recovery_reads_a_partial_that_was_empty_at_enumeration() {
+        let directory = TempDir::new().unwrap();
+        let scratch = TempDir::new().unwrap();
+        let partial = directory.path().join("quotes_0.feather.partial");
+        File::create(&partial).unwrap();
+
+        let entry = fs::read_dir(directory.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.metadata().unwrap().len(), 0);
+
+        let flushed = write_partial_file(scratch.path(), &[1, 2]);
+        fs::copy(flushed, &partial).unwrap();
+
+        let partial_suffix = format!(".{FEATHER_PARTIAL_EXTENSION}");
+        let held_suffix = format!(".{FEATHER_HELD_EXTENSION}");
+        recover_staged_entry(&entry, &partial, &partial_suffix, &held_suffix);
+
+        assert_eq!(sealed_timestamps(directory.path()), vec![vec![1, 2]]);
+        assert!(!partial.exists());
     }
 
     #[rstest]
