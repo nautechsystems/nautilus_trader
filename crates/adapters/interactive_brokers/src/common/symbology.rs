@@ -658,11 +658,7 @@ const FUTURES_MONTH_CODES: &[(char, &str)] = &[
     ('Z', "12"),
 ];
 
-/// Returns the venue `symbol_to_mic_venue` maps the contract's symbol to, by prefix match.
-///
-/// When several prefixes match (for example `SP` and `SPY` for the symbol `SPY`), the longest
-/// prefix wins. The map is unordered, so without this the result would depend on hash iteration
-/// order and could differ from run to run.
+/// Returns the venue for the longest `symbol_to_mic_venue` prefix that matches the contract symbol.
 #[must_use]
 pub fn symbol_mic_venue(
     contract: &Contract,
@@ -1748,25 +1744,22 @@ mod tests {
     #[rstest]
     fn test_overlapping_symbol_prefixes_resolve_to_the_longest_match() {
         let contract = Contract {
-            symbol: Symbol::from("SPY"),
+            symbol: Symbol::from("SPYG"),
             security_type: SecurityType::Stock,
             ..Default::default()
         };
 
-        // `symbol_mic_venue` takes a std `HashMap`, whose `RandomState` cannot be seeded,
-        // so each map below gets a random iteration order. The fix is order-independent,
-        // so this cannot flake. The old first-match code would pass only if all 64 maps
-        // happened to iterate `SPY` first.
+        // Repeat with independently seeded maps to catch first-match lookup
         for _ in 0..64 {
             let overrides = std::collections::HashMap::from([
-                ("SP".to_string(), "SHORT".to_string()),
-                ("SPY".to_string(), "LONG".to_string()),
-                ("S".to_string(), "SHORTER".to_string()),
+                ("SP".to_string(), "XNYS".to_string()),
+                ("SPY".to_string(), "ARCX".to_string()),
+                ("S".to_string(), "XNAS".to_string()),
             ]);
 
             assert_eq!(
-                symbol_mic_venue(&contract, &overrides),
-                Some("LONG".to_string())
+                symbol_mic_venue(&contract, &overrides).as_deref(),
+                Some("ARCX")
             );
         }
     }

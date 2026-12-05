@@ -674,7 +674,7 @@ The symbology method controls symbol conversion. Venue selection is a separate s
 precedence:
 
 1. CFD and commodity contracts use the adapter pseudo-venues `IBCFD` and `IBCMDTY`.
-1. A matching `symbol_to_mic_venue` prefix wins for other security types.
+1. The longest matching `symbol_to_mic_venue` prefix wins for other security types.
 1. Stock primary exchange and a compatible cached venue take precedence over SMART routing.
 1. Contract details can supply a non-SMART valid exchange.
 1. `convert_exchange_to_mic_venue=True` converts a known exchange to its MIC.
@@ -698,6 +698,10 @@ The pseudo-venues are part of the adapter namespace under both symbology methods
 symbology can produce `IBDE30.IBCFD` or `XAUUSD.IBCMDTY`, while raw symbology adds the security type to the
 symbol. These venues take precedence over `symbol_to_mic_venue` and `convert_exchange_to_mic_venue`. They do
 not describe a separate IB routing mechanism.
+
+When the provider finds an instrument ID in its contract ID cache, it returns that ID before applying
+the venue rules above. A cache created before the longest-prefix rule can still return an ID assigned
+using a shorter prefix.
 
 Use the same provider config for data and execution clients so both resolve identical IDs. Startup
 `load_ids` and `load_contracts` are required entries: client initialization fails if a configured
