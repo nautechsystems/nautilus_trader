@@ -538,9 +538,13 @@ impl HandlerPeer {
         .await
     }
 
-    async fn deliver_marker(&mut self, marker: Vec<u8>) -> Vec<u64> {
+    fn send_marker(&self, marker: Vec<u8>) {
         assert_eq!(marker, RECONNECTED.as_bytes());
         self.raw.send(marker).unwrap();
+    }
+
+    async fn deliver_marker(&mut self, marker: Vec<u8>) -> Vec<u64> {
+        self.send_marker(marker);
 
         match within("handler reconnect notification", self.handler.next()).await {
             Some(BinanceFuturesWsStreamsMessage::Reconnected(ids)) => ids,
@@ -758,7 +762,9 @@ async fn test_replacement_topics_after_delayed_markers() {
         }
     })
     .await;
-    assert!(feed.deliver_marker(later).await.is_empty());
+
+    feed.send_marker(later);
+    assert!(feed.handler.next().now_or_never().is_none());
     tokio::time::resume();
     feed.commands
         .send(Command::Subscribe {
@@ -822,7 +828,17 @@ async fn check_marker_before_active(install_during_handoff: bool) {
     let initial = feed.command(&mut original, "initial subscription").await;
     assert_eq!(initial["params"], json!([keep]));
 
-    if install_during_handoff {
+    let old_unsubscribe_id = if install_during_handoff {
+        feed.raw
+            .send(
+                json!({"result": null, "id": initial["id"]})
+                    .to_string()
+                    .into_bytes(),
+            )
+            .unwrap();
+        assert!(feed.handler.next().now_or_never().is_none());
+        assert_eq!(feed.subscriptions.len(), 1);
+
         feed.commands
             .send(Command::Unsubscribe {
                 streams: vec!["solusdt@trade".into()],
@@ -833,7 +849,10 @@ async fn check_marker_before_active(install_during_handoff: bool) {
             .command(&mut original, "unacknowledged unsubscribe")
             .await;
         assert_eq!(removal["method"], "UNSUBSCRIBE");
-    }
+        Some(removal["id"].as_u64().unwrap())
+    } else {
+        None
+    };
 
     assert_eq!(
         reconnect.request_reconnect(),
@@ -863,13 +882,19 @@ async fn check_marker_before_active(install_during_handoff: bool) {
 
     if let Some(client) = replacement {
         feed.commands.send(Command::SetClient(client)).unwrap();
-        assert!(
-            matches!(within("old client's abandoned unsubscribe", feed.handler.next()).await,
-            Some(BinanceFuturesWsStreamsMessage::Reconnected(ids)) if ids == [41])
-        );
+        assert!(feed.handler.next().now_or_never().is_none());
+        assert!(feed.subscriptions.confirmed().is_empty());
+        assert_eq!(feed.subscriptions.pending_subscribe_topics(), [keep]);
     }
 
-    assert!(feed.deliver_marker(earlier).await.is_empty());
+    if let Some(id) = old_unsubscribe_id {
+        feed.raw
+            .send(json!({"result": null, "id": id}).to_string().into_bytes())
+            .unwrap();
+        assert!(feed.handler.next().now_or_never().is_none());
+    }
+
+    feed.send_marker(earlier);
     assert!(feed.handler.next().now_or_never().is_none());
     tokio::time::advance(Duration::from_millis(timeout_ms + 1)).await;
     assert!(feed.handler.next().now_or_never().is_none());
@@ -881,7 +906,16 @@ async fn check_marker_before_active(install_during_handoff: bool) {
     let genuine = within("replacement active marker", held.recv())
         .await
         .unwrap();
-    assert!(feed.deliver_marker(genuine).await.is_empty());
+
+    let abandoned = if install_during_handoff {
+        vec![41]
+    } else {
+        Vec::new()
+    };
+
+    assert_eq!(feed.deliver_marker(genuine.clone()).await, abandoned);
+    feed.send_marker(genuine);
+    assert!(feed.handler.next().now_or_never().is_none());
     let barrier = "bnbusdt@trade";
     feed.commands
         .send(Command::Subscribe {
@@ -950,7 +984,8 @@ async fn test_replacement_topics_after_set_client() {
         })
         .unwrap();
     assert!(feed.handler.next().now_or_never().is_none());
-    assert!(feed.deliver_marker(late).await.is_empty());
+    feed.send_marker(late);
+    assert!(feed.handler.next().now_or_never().is_none());
     let next = feed
         .command(&mut peer, "B's unsubscribe after A's delayed marker")
         .await;
@@ -1066,11 +1101,8 @@ async fn test_replacement_topics_after_disconnect_then_set_client() {
     .await;
     assert_eq!(topics, BTreeSet::from([btc.into(), ada.into()]));
     assert_eq!(abandoned, [41]);
-    assert!(
-        feed.deliver_marker(RECONNECTED.as_bytes().to_vec())
-            .await
-            .is_empty()
-    );
+    feed.send_marker(RECONNECTED.as_bytes().to_vec());
+    assert!(feed.handler.next().now_or_never().is_none());
 }
 
 #[tokio::test]

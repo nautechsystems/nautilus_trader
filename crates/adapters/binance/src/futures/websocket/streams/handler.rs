@@ -273,6 +273,7 @@ impl BinanceFuturesDataWsFeedHandler {
         }
 
         self.inner = Some(client);
+
         // Disconnect drops the transport, not the handler's subscription intent.
         let abandoned = self.restore_subscriptions();
         if !abandoned.is_empty() {
@@ -374,17 +375,20 @@ impl BinanceFuturesDataWsFeedHandler {
         epoch: Option<u64>,
     ) -> Option<BinanceFuturesWsStreamsMessage> {
         if raw == RECONNECTED.as_bytes() {
-            if let Some(epoch) = epoch {
-                self.connection_epoch = Some(epoch);
-            } else if let Some(client) = &self.inner {
-                // Byte-only notifications have no owner. The writer advances its epoch
-                // before activation, so a late marker must not claim a still-inactive epoch.
-                let current = active_epoch(client);
-                if current.is_none() || self.connection_epoch == current {
-                    return Some(BinanceFuturesWsStreamsMessage::Reconnected(Vec::new()));
+            let epoch = match epoch {
+                Some(epoch) => epoch,
+                None => {
+                    // The writer advances its epoch before activation
+                    let epoch = active_epoch(self.inner.as_ref()?)?;
+                    if self.connection_epoch == Some(epoch) {
+                        return None;
+                    }
+
+                    epoch
                 }
-                self.connection_epoch = current;
-            }
+            };
+
+            self.connection_epoch = Some(epoch);
             log::info!("WebSocket reconnected, restoring subscriptions");
             return Some(BinanceFuturesWsStreamsMessage::Reconnected(
                 self.restore_subscriptions(),
@@ -404,6 +408,8 @@ impl BinanceFuturesDataWsFeedHandler {
         };
 
         if json.get("result").is_some() || json.get("id").is_some() {
+            // While an installed client awaits activation, replies belong to the old client
+            self.connection_epoch?;
             return self.handle_subscription_response(&json);
         }
 
@@ -425,13 +431,18 @@ impl BinanceFuturesDataWsFeedHandler {
 
     fn restore_subscriptions(&mut self) -> Vec<u64> {
         self.sending = None;
+        self.pending_requests.clear();
+        let mut streams = self.subscriptions_state.reset_after_reconnect();
+
+        if self.connection_epoch.is_none() {
+            return Vec::new();
+        }
+
         let abandoned = self
             .unsubscribe_correlations
             .drain()
             .map(|(_, (id, _))| id)
             .collect();
-        self.pending_requests.clear();
-        let mut streams = self.subscriptions_state.reset_after_reconnect();
 
         // A pool removal takes effect even if its unsubscribe is still queued
         if let Some(assigned) = &self.assigned_streams {
@@ -444,7 +455,7 @@ impl BinanceFuturesDataWsFeedHandler {
         }
 
         // Replay already processed intent before dequeuing newer subscription changes
-        if self.connection_epoch.is_some() && !streams.is_empty() {
+        if !streams.is_empty() {
             self.send_subscribe(streams);
         }
 
@@ -830,7 +841,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn test_correlated_unsubscribe_without_client_is_abandoned_on_reconnect() {
+    async fn test_correlated_unsubscribe_without_client_survives_stale_marker() {
         let signal = Arc::new(AtomicBool::new(false));
         let request_id_counter = Arc::new(AtomicU64::new(1));
         let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -851,12 +862,12 @@ mod tests {
         // must survive so the reconnect abandons the drain it protects
         handler.send_unsubscribe(vec!["btcusdt@depth5@100ms".to_string()], Some(7));
 
-        let msg = handler.handle_raw_message(RECONNECTED.as_bytes(), None);
-
-        let Some(BinanceFuturesWsStreamsMessage::Reconnected(abandoned)) = msg else {
-            panic!("expected Reconnected");
-        };
-        assert_eq!(abandoned, vec![7]);
+        assert!(
+            handler
+                .handle_raw_message(RECONNECTED.as_bytes(), None)
+                .is_none()
+        );
+        assert_eq!(handler.restore_subscriptions(), [7]);
         assert!(out_rx.try_recv().is_err());
     }
 
