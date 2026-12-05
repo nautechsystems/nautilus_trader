@@ -699,6 +699,17 @@ symbology can produce `IBDE30.IBCFD` or `XAUUSD.IBCMDTY`, while raw symbology ad
 symbol. These venues take precedence over `symbol_to_mic_venue` and `convert_exchange_to_mic_venue`. They do
 not describe a separate IB routing mechanism.
 
+A plain symbol such as `SPY.SMART` requests a SMART-routed stock. IB can return multiple listings
+for the same symbol. If the lookup is ambiguous, use the listing venue, such as `SPY.ARCX` for
+the ARCA-listed stock. See the [IB stock contract guide](https://www.interactivebrokers.com/docs/tws-api/contracts/stocks).
+
+To migrate a node that used simplified `.SMART` IDs for CFDs, close all positions and cancel all
+working orders on that node, including locally emulated orders, before switching to a fresh trading
+cache. Update `load_ids` and strategy configuration to use `.IBCFD`, for example `IBDE30.IBCFD` or
+`EUR/USD.IBCFD`. Move the provider cache file (`cache_path`) aside before restarting the node. Keep
+the old trading cache and its instrument definitions together if you need to recover historical
+positions.
+
 Use the same provider config for data and execution clients so both resolve identical IDs. Startup
 `load_ids` and `load_contracts` are required entries: client initialization fails if a configured
 instrument cannot be resolved.
