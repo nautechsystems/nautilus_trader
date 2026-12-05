@@ -452,8 +452,16 @@ It also fails if the client cannot read the mode or the effective mode differs f
 mode. For a rejected switch, the client logs Bybit's error code and any reason codes and messages
 Bybit returns.
 
+Bybit Demo supports portfolio margin with simulated funds. To switch a Unified Trading Account to
+`PORTFOLIO_MARGIN`, use one-way position mode and clear any hedge-mode orders or positions. Bybit
+requires an account initial margin rate of at most 100% after the switch. Inverse contracts require
+their settlement asset to be enabled as collateral. See
+[Bybit's margin mode requirements](https://www.bybit.com/en/help-center/article/Differences-Between-the-Margin-Modes-Under-the-Unified-Trading-Account).
+
 In `PORTFOLIO_MARGIN`, the client logs a warning and skips configured `futures_leverages` from the
-Rust execution client config.
+Rust execution client config. Bybit's [REST position endpoint](https://bybit-exchange.github.io/docs/v5/position)
+returns empty strings for position-level leverage, initial and maintenance margin, and liquidation price.
+Monitor the account maintenance margin rate for liquidation risk.
 
 #### Portfolio margin account state
 
@@ -583,12 +591,12 @@ For non-emulated bracket order lists sent to the Bybit adapter, the entry, take-
 OCO linkage for these legs.
 
 :::warning
-Bybit [rejects reduce-only limit orders when no position exists](https://www.bybit.com/en/help-center/article/Reduce-Only-Order).
-In demo trading, an `ETHUSDT-LINEAR` bracket with a resting limit entry can have its entry and conditional
-reduce-only stop-market SL accepted while the non-conditional reduce-only limit TP is rejected with
-`current position is zero, cannot fix reduce-only order qty`.
-The accepted legs can leave the position without a TP order. With `StrategyConfig.manage_contingent_orders`
-enabled, the TP rejection can also cancel its open SL sibling, leaving no exit orders.
+Bybit requires an open position for non-conditional reduce-only limit orders. It can accept a
+resting bracket entry and its conditional reduce-only stop-market SL while rejecting the limit TP
+with `current position is zero, cannot fix reduce-only order qty`. A later entry fill can leave the
+position without a TP order. With `StrategyConfig.manage_contingent_orders` enabled, the TP rejection
+can also cancel the open SL sibling, leaving neither exit in place. See
+[Bybit's reduce-only order rules](https://www.bybit.com/en/help-center/article/Reduce-Only-Order).
 :::
 
 Wait for confirmed entry fills before submitting separate reduce-only exits, and size them to the filled
@@ -1223,10 +1231,9 @@ WebSocket automatically reconnects. Fast fills with an empty `orderLinkId` are c
 order ID and deferred until the corresponding order update when necessary.
 
 :::warning
-Fast-execution-derived commission is **not authoritative from the venue**. Cached rates can be stale,
-and the formula excludes special fee schedules such as RPI, `extraFees`, product-specific fee caps,
-and rounding rules not verified against the venue. Use the standard `execution` channel or REST
-execution reports when authoritative `execFee` accounting is required.
+Fast-execution commissions are estimates. Cached rates can be stale, and the calculation uses the
+adapter's rounding rules and excludes RPI fee rates, `extraFees`, and product-specific fee caps.
+Use the standard `execution` channel or REST execution reports for venue-reported `execFee` accounting.
 :::
 
 The fast channel delivers only ordinary `Trade` executions. It does not provide other execution types

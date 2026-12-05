@@ -3184,6 +3184,100 @@ mod tests {
     }
 
     #[rstest]
+    #[case::linear(
+        "linear", "ETHUSDT-LINEAR.BYBIT", "0.01", dec!(1391.01),
+        1_796_466_965_187_000_000, ["0", "0"],
+    )]
+    #[case::option(
+        "option", "ETH-7DEC26-1200-P-USDT-OPTION.BYBIT", "0.1", dec!(10.1),
+        1_796_466_965_190_000_000, ["", ""],
+    )]
+    fn parse_portfolio_margin_position_from_rest_and_websocket(
+        #[case] product: &str,
+        #[case] expected_instrument: &str,
+        #[case] expected_quantity: &str,
+        #[case] expected_entry: Decimal,
+        #[case] expected_timestamp: u64,
+        #[case] expected_ws_margins: [&str; 2],
+    ) {
+        use crate::{
+            http::models::BybitPositionListResponse,
+            websocket::{
+                messages::BybitWsAccountPositionMsg, parse::parse_ws_position_status_report,
+            },
+        };
+
+        let http: BybitPositionListResponse = serde_json::from_str(&load_test_json(&format!(
+            "http_get_positions_portfolio_margin_{product}.json",
+        )))
+        .unwrap();
+        let ws: BybitWsAccountPositionMsg = serde_json::from_str(&load_test_json(&format!(
+            "ws_account_position_portfolio_margin_{product}.json",
+        )))
+        .unwrap();
+        let http_position = &http.result.list[0];
+        let ws_position = &ws.data[0];
+        let instrument = if ws_position.category == BybitProductType::Option {
+            let instruments: BybitInstrumentOptionResponse =
+                serde_json::from_str(&load_test_json("http_get_instruments_option.json")).unwrap();
+            let mut definition = instruments.result.list[0].clone();
+            definition.symbol = http_position.symbol;
+            definition.quote_coin = Ustr::from("USDT");
+            definition.settle_coin = Ustr::from("USDT");
+            definition.lot_size_filter.qty_step = "0.1".to_string();
+            definition.lot_size_filter.min_order_qty = "0.1".to_string();
+            parse_option_instrument(&definition, TS, TS).unwrap()
+        } else {
+            let instruments: BybitInstrumentLinearResponse =
+                serde_json::from_str(&load_test_json("http_get_instruments_linear.json")).unwrap();
+            let definition = instruments
+                .result
+                .list
+                .iter()
+                .find(|definition| definition.symbol == http_position.symbol)
+                .unwrap();
+            parse_linear_instrument(definition, TS, TS).unwrap()
+        };
+
+        let account_id = AccountId::from("BYBIT-001");
+
+        let http_report =
+            parse_position_status_report(http_position, account_id, &instrument, TS).unwrap();
+        let ws_report =
+            parse_ws_position_status_report(ws_position, account_id, &instrument, TS).unwrap();
+
+        assert_eq!(http_position.symbol, ws_position.symbol);
+        assert!(http_position.leverage.is_empty());
+        assert!(http_position.liq_price.is_empty());
+        assert!(http_position.position_im.is_empty());
+        assert!(http_position.position_mm.is_empty());
+        assert!(ws_position.leverage.is_empty());
+        assert!(ws_position.liq_price.is_empty());
+        assert_eq!(
+            [
+                ws_position.position_im.as_str(),
+                ws_position.position_mm.as_str()
+            ],
+            expected_ws_margins,
+        );
+
+        for report in [http_report, ws_report] {
+            assert_eq!(report.account_id, account_id);
+            assert_eq!(
+                report.instrument_id,
+                InstrumentId::from(expected_instrument)
+            );
+            assert_eq!(report.position_side, PositionSide::Long);
+            assert_eq!(report.quantity, Quantity::from(expected_quantity));
+            assert_eq!(report.avg_px_open, Some(expected_entry));
+            assert_eq!(report.liquidation_price, None);
+            assert_eq!(report.venue_position_id, None);
+            assert_eq!(report.ts_last, UnixNanos::new(expected_timestamp));
+            assert_eq!(report.ts_init, TS);
+        }
+    }
+
+    #[rstest]
     fn parse_http_order_iv_closed_reconciles() {
         let json = load_test_json("http_get_instruments_option.json");
         let response: BybitInstrumentOptionResponse = serde_json::from_str(&json).unwrap();

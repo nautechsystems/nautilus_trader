@@ -50,21 +50,6 @@ Limit orders omit attribution when the instrument's cached maker fee is negative
 - [Rust examples](examples/)
 - [Python examples](../../../examples/live/bybit/)
 
-## Test fixtures
-
-`test_data/http_get_order_iv_canceled.json` contains one order from Bybit mainnet
-`GET /v5/order/history?category=option`, captured on 2026-11-17. The `orderId` and `orderLinkId`
-values are replaced; all other fields retain their venue values, including the empty `price` and
-`avgPrice` fields.
-
-`test_data/http_get_wallet_balance_portfolio_margin.json` and `test_data/ws_account_wallet_portfolio_margin.json`
-come from a Bybit demo account in portfolio margin mode, captured on 2026-12-02. The account held an ETHUSDT
-linear position and a BTC option position, with resting linear, option, and Spot orders. The HTTP fixture is
-the `GET /v5/account/wallet-balance?accountType=UNIFIED` response. The WebSocket fixture is the last private
-`wallet` message after those orders; its `id` replaces the account UID. All other fields retain their venue
-values, including the empty per-coin `totalOrderIM`, `totalPositionIM`, and `totalPositionMM` fields and the
-zero `accountIMRate` and `accountMMRate`.
-
 ## License
 
 The source code for NautilusTrader is available on GitHub under the [GNU Lesser General Public License v3.0](https://www.gnu.org/licenses/lgpl-3.0.en.html).
