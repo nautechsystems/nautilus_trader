@@ -3826,6 +3826,7 @@ impl SubmissionPeer {
 
         let gate = Arc::clone(&self.ack_gate);
         let body_gate = Arc::clone(&self.body_gate);
+
         tokio::spawn(async move {
             let permit = gate.acquire().await.unwrap();
             permit.forget();
