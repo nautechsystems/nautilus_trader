@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::Context;
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
@@ -946,7 +946,7 @@ impl PolymarketExecutionClient {
 
         self.shared_token_instruments.insert(
             ustr::Ustr::from(instrument.raw_symbol().as_str()),
-            instrument.clone(),
+            Arc::new(instrument.clone()),
         );
 
         let submitter = self.submitter.clone();

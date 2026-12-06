@@ -428,12 +428,12 @@ fn validate_order_row_values(
 }
 
 fn resolve_target_instrument(
-    instruments: &AtomicMap<Ustr, InstrumentAny>,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     token_id: Ustr,
     requested_instrument_id: Option<InstrumentId>,
     evidence: &str,
 ) -> anyhow::Result<InstrumentAny> {
-    let instrument = instruments.get_cloned(&token_id).with_context(|| {
+    let instrument = instruments.get_cloned(&token_id).map(Arc::unwrap_or_clone).with_context(|| {
         requested_instrument_id.map_or_else(
             || format!("{evidence} token {token_id} has no loaded Polymarket instrument"),
             |requested_instrument_id| {
@@ -575,7 +575,7 @@ enum OrderEvidenceScope<'a> {
 
 fn build_order_report_from_order(
     order: &PolymarketOpenOrder,
-    instruments: &AtomicMap<Ustr, InstrumentAny>,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     ctx: &FillContext<'_>,
     scope: OrderEvidenceScope<'_>,
     ts_init: UnixNanos,
@@ -629,6 +629,7 @@ fn build_order_report_from_order(
         )?,
         OrderEvidenceScope::Collection { instrument_filter } => match instruments
             .get_cloned(&order.asset_id)
+            .map(Arc::unwrap_or_clone)
         {
             Some(instrument) => instrument,
             None => {
@@ -735,7 +736,7 @@ fn build_order_report_from_order(
 
 pub(crate) fn build_target_order_report(
     order: &PolymarketOpenOrder,
-    instruments: &AtomicMap<Ustr, InstrumentAny>,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     ctx: &FillContext<'_>,
     scope: TargetOrderReportScope<'_>,
     ts_init: UnixNanos,
@@ -899,7 +900,7 @@ pub(crate) fn without_order_status_pending_trades(
 pub(crate) fn build_fill_reports_from_trades(
     trades: &[PolymarketTradeReport],
     ctx: &FillContext<'_>,
-    instruments: &AtomicMap<Ustr, InstrumentAny>,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     scope: FillReportScope,
     ts_init: UnixNanos,
     load_ids: Option<&[InstrumentId]>,
@@ -921,7 +922,7 @@ pub(crate) fn build_fill_reports_from_trades(
 pub(crate) fn collect_fill_reports_from_trades(
     trades: &[PolymarketTradeReport],
     ctx: &FillContext<'_>,
-    instruments: &AtomicMap<Ustr, InstrumentAny>,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     scope: FillReportScope,
     ts_init: UnixNanos,
     load_ids: Option<&[InstrumentId]>,
@@ -1134,7 +1135,7 @@ fn classify_target_trade(
 fn select_reportable_order_ids<'a>(
     trade: &'a PolymarketTradeReport,
     ctx: &FillContext<'_>,
-    instruments: &AtomicMap<Ustr, InstrumentAny>,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     instrument_filter: Option<InstrumentId>,
     load_ids: Option<&[InstrumentId]>,
     lookback_start: Option<UnixNanos>,
@@ -1212,7 +1213,7 @@ fn select_reportable_order_ids<'a>(
 /// Converts open orders into order status reports.
 pub(crate) fn build_order_reports_from_orders(
     orders: &[PolymarketOpenOrder],
-    instruments: &AtomicMap<Ustr, InstrumentAny>,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     ctx: &FillContext<'_>,
     instrument_filter: Option<InstrumentId>,
     ts_init: UnixNanos,
@@ -1360,7 +1361,7 @@ pub(crate) fn build_reconciliation_position_reports(
     positions: &[DataApiPosition],
     account_id: AccountId,
     ts_init: UnixNanos,
-    instruments: &AtomicMap<Ustr, InstrumentAny>,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     instrument_filter: Option<InstrumentId>,
     load_ids: Option<&[InstrumentId]>,
     resolved_balances: &ResolvedBalanceScope,
@@ -1389,7 +1390,7 @@ fn build_reconciliation_position_report(
     position: &DataApiPosition,
     account_id: AccountId,
     ts_init: UnixNanos,
-    instruments: &AtomicMap<Ustr, InstrumentAny>,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     instrument_filter: Option<InstrumentId>,
     collection_load_ids: Option<&[InstrumentId]>,
     resolved_balances: &ResolvedBalanceScope,
@@ -1426,7 +1427,7 @@ fn build_reconciliation_position_report(
 pub(crate) async fn generate_mass_status(
     http_client: &PolymarketClobHttpClient,
     data_api_client: &PolymarketDataApiHttpClient,
-    instruments: &AtomicMap<Ustr, InstrumentAny>,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     ctx: &FillContext<'_>,
     core: &ExecutionClientCore,
     lookback_mins: Option<u64>,
@@ -1619,7 +1620,7 @@ pub(crate) async fn generate_mass_status(
 pub(crate) async fn wallet_instrument_ids(
     http_client: &PolymarketClobHttpClient,
     data_api_client: &PolymarketDataApiHttpClient,
-    instruments: &AtomicMap<Ustr, InstrumentAny>,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     ctx: &FillContext<'_>,
     load_ids: Option<&[InstrumentId]>,
     resolved_balances: &ResolvedBalanceScope,
@@ -1657,7 +1658,7 @@ pub(crate) async fn wallet_instrument_ids(
 pub(crate) async fn filter_unsupported_orders(
     http_client: &PolymarketClobHttpClient,
     orders: &mut Vec<PolymarketOpenOrder>,
-    instruments: &AtomicMap<Ustr, InstrumentAny>,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     ctx: &FillContext<'_>,
     instrument_filter: Option<InstrumentId>,
     load_ids: Option<&[InstrumentId]>,
@@ -1715,7 +1716,7 @@ pub(crate) async fn filter_unsupported_orders(
 pub(crate) async fn filter_unsupported_positions(
     http_client: &PolymarketClobHttpClient,
     positions: &mut Vec<DataApiPosition>,
-    instruments: &AtomicMap<Ustr, InstrumentAny>,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     instrument_filter: Option<InstrumentId>,
     load_ids: Option<&[InstrumentId]>,
     resolved_balances: &ResolvedBalanceScope,
@@ -1817,7 +1818,7 @@ async fn recover_open_order_fills(
     reports: &[OrderStatusReport],
     trades: &[PolymarketTradeReport],
     ctx: &FillContext<'_>,
-    instruments: &AtomicMap<Ustr, InstrumentAny>,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     ts_init: UnixNanos,
     core: &ExecutionClientCore,
 ) -> anyhow::Result<Vec<FillReport>> {
@@ -2763,9 +2764,9 @@ mod tests {
             .expect("valid test instrument")
     }
 
-    fn test_instruments() -> AtomicMap<Ustr, InstrumentAny> {
+    fn test_instruments() -> AtomicMap<Ustr, Arc<InstrumentAny>> {
         let instruments = AtomicMap::new();
-        instruments.insert(Ustr::from(TEST_TOKEN_ID), test_instrument());
+        instruments.insert(Ustr::from(TEST_TOKEN_ID), Arc::new(test_instrument()));
         instruments
     }
 
@@ -2818,7 +2819,7 @@ mod tests {
                 .contains("Unsupported Polymarket data protocol")
         );
         let instruments = AtomicMap::new();
-        instruments.insert(Ustr::from(TEST_TOKEN_ID), instrument);
+        instruments.insert(Ustr::from(TEST_TOKEN_ID), Arc::new(instrument));
         let ctx = test_fill_context();
         let trade = confirmed_taker_trade();
         let result = build_fill_reports_from_trades(
@@ -2858,7 +2859,7 @@ mod tests {
         let original = serde_json::to_value(&instrument).unwrap();
         assert_eq!(execution_protocol_supported(&instrument), supported);
         let instruments = AtomicMap::new();
-        instruments.insert(Ustr::from(TEST_TOKEN_ID), instrument.clone());
+        instruments.insert(Ustr::from(TEST_TOKEN_ID), Arc::new(instrument.clone()));
         let ctx = test_fill_context();
         let trade = confirmed_taker_trade();
         let result = build_fill_reports_from_trades(
@@ -3128,7 +3129,7 @@ mod tests {
         let instruments = AtomicMap::new();
         instruments.insert(
             Ustr::from(TEST_TOKEN_ID),
-            instrument_with_fee_schedule(dec!(0.01)),
+            Arc::new(instrument_with_fee_schedule(dec!(0.01))),
         );
         let trade = confirmed_taker_trade();
         let venue_order_id = VenueOrderId::from(trade.taker_order_id.as_str());
@@ -3153,7 +3154,7 @@ mod tests {
 
         instruments.insert(
             Ustr::from(TEST_TOKEN_ID),
-            instrument_with_fee_schedule(dec!(0.02)),
+            Arc::new(instrument_with_fee_schedule(dec!(0.02))),
         );
 
         let (reports, _) = build_fill_reports_from_trades(
