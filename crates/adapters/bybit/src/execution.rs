@@ -1415,23 +1415,26 @@ impl ExecutionClient for BybitExecutionClient {
                     }
 
                     if state.fast_execution {
-                        let recoverable = !report.order_status.is_closed()
-                            || has_pending_fast_execution(report.venue_order_id, &state);
-                        if recoverable
-                            && let Some(client_order_id) = report.client_order_id
-                            && !state.order_identities.contains_key(&client_order_id)
-                            && let Some(order_side) = report.order_side
                         {
-                            state.order_identities.insert(
-                                client_order_id,
-                                OrderIdentity {
+                            let _guard = state.lock_order_lifecycle();
+                            let recoverable = !report.order_status.is_closed()
+                                || has_pending_fast_execution(report.venue_order_id, &state);
+
+                            if recoverable
+                                && let Some(client_order_id) = report.client_order_id
+                                && !state.order_was_terminal(client_order_id)
+                                && let Some(order_side) = report.order_side
+                            {
+                                let identity = OrderIdentity {
                                     instrument_id: report.instrument_id,
                                     strategy_id,
                                     order_side,
                                     order_type: report.order_type,
                                     venue_position_id: report.venue_position_id,
-                                },
-                            );
+                                };
+
+                                state.order_identities.entry(client_order_id).or_insert(identity);
+                            }
                         }
 
                         cache_reconciliation_order_identity(
@@ -2064,7 +2067,7 @@ impl ExecutionClient for BybitExecutionClient {
 
                 if let Err(e) = result {
                     if let Some(reason) = submit_rejection_reason(&e) {
-                        cleanup_terminal(client_order_id, &dispatch_state);
+                        dispatch_state.cleanup_rejected_order(client_order_id);
                         let ts_event = clock.get_time_ns();
                         emitter.emit_order_rejected_event(
                             strategy_id,
@@ -2117,7 +2120,7 @@ impl ExecutionClient for BybitExecutionClient {
 
             if let Err(e) = ws_trade.place_order_with_id(params, req_id.clone()).await {
                 dispatch_state.pending_requests.remove(&req_id);
-                cleanup_terminal(client_order_id, &dispatch_state);
+                dispatch_state.cleanup_rejected_order(client_order_id);
                 let reason = e.to_string();
                 emitter.emit_order_rejected_event(
                     strategy_id,
@@ -2362,7 +2365,7 @@ impl ExecutionClient for BybitExecutionClient {
                         .await
                     {
                         if let Some(reason) = submit_rejection_reason(&e) {
-                            cleanup_terminal(cid, &dispatch_state);
+                            dispatch_state.cleanup_rejected_order(cid);
                             let ts_event = clock.get_time_ns();
                             emitter.emit_order_rejected_event(
                                 strategy_id,
@@ -2438,7 +2441,7 @@ impl ExecutionClient for BybitExecutionClient {
                 let ts_event = clock.get_time_ns();
 
                 for client_order_id in client_order_ids {
-                    cleanup_terminal(client_order_id, &dispatch_state);
+                    dispatch_state.cleanup_rejected_order(client_order_id);
                     emitter.emit_order_rejected_event(
                         strategy_id,
                         instrument_id,
@@ -3806,6 +3809,8 @@ fn cache_reconciliation_order_identity(
     instruments: &AHashMap<Ustr, InstrumentAny>,
     emitter: &ExecutionEventEmitter,
 ) {
+    let _guard = state.lock_order_lifecycle();
+
     let Some(client_order_id) = report.client_order_id else {
         if state.fast_execution
             && has_pending_fast_execution(report.venue_order_id, state)
@@ -3865,8 +3870,7 @@ fn reconcile_fast_order_report(
             .or_insert(identity);
     }
 
-    let tracked = state.order_identities.contains_key(&client_order_id);
-    if tracked {
+    if state.order_identities.contains_key(&client_order_id) {
         record_venue_order_id(client_order_id, report.venue_order_id, state);
     }
 
@@ -3886,7 +3890,7 @@ fn reconcile_fast_order_report(
         return;
     }
 
-    if tracked && closed {
+    if closed && state.order_identities.contains_key(&client_order_id) {
         cleanup_terminal_when_ready(client_order_id, report.filled_qty, state);
     }
 }
@@ -3900,10 +3904,21 @@ fn restore_cached_order(
     let cache = core?.cache();
     let order = cache.order(&client_order_id)?;
 
-    // Callers publish the returned identity afterwards, so dispatch never sees it unaccepted
+    let quote_replay = report.order_status == OrderStatus::PartiallyFilled
+        && order.status() == OrderStatus::Filled
+        && quote_market_initial_qty(&order).is_some();
+
+    if !quote_replay
+        && (state.order_was_terminal(client_order_id)
+            || (!report.order_status.is_closed() && order.is_closed()))
+    {
+        return None;
+    }
+
+    // Dispatch looks up the identity before it checks acceptance
     if order.ts_accepted().is_some() {
-        state.insert_accepted(client_order_id);
         state.seed_report_snapshot(client_order_id, report);
+        state.insert_accepted(client_order_id);
     }
 
     Some(OrderIdentity {
@@ -3938,7 +3953,11 @@ mod tests {
     use std::{
         cell::RefCell,
         rc::Rc,
-        sync::atomic::{AtomicBool, Ordering},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        thread,
         time::Duration,
     };
 
@@ -3957,7 +3976,7 @@ mod tests {
                 ExecutionReport, ModifyOrder, SubmitOrder, SubmitOrderList,
             },
         },
-        testing::wait_until_async,
+        testing::{wait_until, wait_until_async},
     };
     use nautilus_core::{Params, UUID4};
     use nautilus_live::ExecutionClientCore;
@@ -5541,6 +5560,232 @@ mod tests {
             apply_dispatched_events(&mut rx, &mut order),
             vec!["canceled"]
         );
+    }
+
+    #[rstest]
+    fn test_stale_open_report_after_terminal_dispatch_keeps_order_untracked(
+        #[values(false, true)] fast: bool,
+    ) {
+        let (mut client, cache, mut order, report) = restored_order_client(fast);
+        let cid = order.client_order_id();
+        let accepted =
+            TestOrderEventStubs::accepted(&order, client.core.account_id, report.venue_order_id);
+        order.apply(accepted).unwrap();
+        cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(tx);
+        reconcile_report(&client, &report);
+
+        let canceled = restored_order_message(BybitOrderStatus::Canceled, "30000", "1700000005000");
+        dispatch_restored(&client, &canceled);
+        let terminal = rx.try_recv().unwrap();
+
+        // Reconciliation can finish before the engine applies the cancellation
+        reconcile_report(&client, &report);
+        let late = restored_order_message(BybitOrderStatus::New, "31000", "1700000004000");
+        dispatch_restored(&client, &late);
+
+        let ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) = terminal else {
+            panic!("expected a cancellation for the tracked order, found {terminal:?}");
+        };
+
+        assert_eq!(canceled.client_order_id, cid);
+        assert_eq!(canceled.venue_order_id, Some(report.venue_order_id));
+        let state = &client.dispatch_state;
+        assert!(!state.order_identities.contains_key(&cid));
+        assert!(!state.order_venue_ids.contains_key(&cid));
+        assert!(!state.venue_order_ids.contains_key(&report.venue_order_id));
+        assert!(!state.emitted_accepted.contains(&cid));
+        assert!(!state.order_snapshots.contains_key(&cid));
+        let replay = rx.try_recv().unwrap();
+
+        let ExecutionEvent::Report(ExecutionReport::Order(replayed)) = replay else {
+            panic!("expected an untracked status report, found {replay:?}");
+        };
+
+        assert_eq!(replayed.client_order_id, Some(cid));
+        assert_eq!(replayed.venue_order_id, report.venue_order_id);
+        assert_eq!(replayed.order_status, OrderStatus::Accepted);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn test_acceptance_repair_seeds_snapshot_before_publishing_marker(
+        #[values(false, true)] fast: bool,
+    ) {
+        let (mut client, cache, mut order, mut report) = restored_order_client(fast);
+        let cid = order.client_order_id();
+        let submitted = TestOrderEventStubs::submitted(&order, client.core.account_id);
+        order.apply(submitted).unwrap();
+        let accepted =
+            TestOrderEventStubs::accepted(&order, client.core.account_id, report.venue_order_id);
+        cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+        report.ts_last = UnixNanos::from(1_700_000_003_000_000_000);
+        reconcile_report(&client, &report);
+        cache.borrow_mut().update_order(&accepted).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(tx);
+        let state = client.dispatch_state.as_ref();
+        assert!(!state.order_snapshots.contains_key(&cid));
+        assert!(state.emitted_accepted.insert(cid));
+
+        thread::scope(|scope| {
+            let (locked_tx, locked_rx) = mpsc::channel();
+            let (seeded_tx, seeded_rx) = mpsc::channel();
+
+            scope.spawn(move || {
+                // Hold the acceptance shard until the snapshot is visible
+                state.emitted_accepted.retain(|id| {
+                    if *id != cid {
+                        return true;
+                    }
+
+                    locked_tx.send(()).unwrap();
+                    let _ = seeded_rx.recv();
+                    false
+                });
+            });
+
+            locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            scope.spawn(move || {
+                wait_until(
+                    || state.order_snapshots.contains_key(&cid),
+                    Duration::from_secs(5),
+                );
+                seeded_tx.send(()).unwrap();
+            });
+
+            reconcile_report(&client, &report);
+        });
+
+        let amended = restored_order_message(BybitOrderStatus::New, "32000", "1700000005000");
+        dispatch_restored(&client, &amended);
+        let stale = restored_order_message(BybitOrderStatus::New, "31000", "1700000004000");
+        dispatch_restored(&client, &stale);
+
+        let event = rx.try_recv().unwrap();
+
+        let ExecutionEvent::Order(OrderEventAny::Updated(updated)) = event else {
+            panic!("expected one amendment after acceptance repair, found {event:?}");
+        };
+
+        assert_eq!(updated.client_order_id, cid);
+        assert_eq!(updated.venue_order_id, Some(report.venue_order_id));
+        assert_eq!(updated.quantity, report.quantity);
+        assert_eq!(updated.price, Some(Price::from("32000.0")));
+        assert_eq!(updated.trigger_price, None);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn test_reconciliation_and_terminal_dispatch_serialize_order_state(
+        #[values(false, true)] fast: bool,
+    ) {
+        let (mut client, cache, mut order, report) = restored_order_client(fast);
+        let cid = order.client_order_id();
+        let accepted =
+            TestOrderEventStubs::accepted(&order, client.core.account_id, report.venue_order_id);
+        order.apply(accepted).unwrap();
+        cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+        reconcile_report(&client, &report);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(tx);
+        let state = client.dispatch_state.as_ref();
+        let account_id = client.core.account_id;
+        let clock = client.clock;
+        let instruments = Arc::clone(&client.http_client.instruments_cache);
+        let emitter = client.emitter.clone();
+        let lifecycle = parking_lot::MutexGuard::mutex(&state.lock_order_lifecycle());
+        let deadline = Duration::from_secs(5);
+        state.order_snapshots.remove(&cid);
+
+        thread::scope(|scope| {
+            let (locked_tx, locked_rx) = mpsc::channel();
+            let (publish_tx, publish_rx) = mpsc::channel();
+            let (restored_tx, restored_rx) = mpsc::channel();
+            let (dispatch_tx, dispatch_rx) = mpsc::channel();
+
+            scope.spawn(move || {
+                // Pause restore after the snapshot write and before identity publication
+                state.emitted_accepted.retain(|id| {
+                    if *id != cid {
+                        return true;
+                    }
+
+                    locked_tx.send(()).unwrap();
+                    let _ = publish_rx.recv();
+                    true
+                });
+            });
+
+            locked_rx.recv_timeout(deadline).unwrap();
+
+            scope.spawn(move || {
+                wait_until(|| state.order_snapshots.contains_key(&cid), deadline);
+                assert!(
+                    lifecycle.try_lock().is_none(),
+                    "restore must hold the lifecycle lock"
+                );
+
+                // Pause terminal cleanup after removing the identity and before removing the snapshot
+                let snapshot = state.order_snapshots.entry(cid);
+
+                scope.spawn(move || {
+                    let canceled = restored_order_message(
+                        BybitOrderStatus::Canceled,
+                        "30000",
+                        "1700000005000",
+                    );
+                    dispatch_tx.send(()).unwrap();
+                    dispatch_ws_message(
+                        &canceled,
+                        account_id,
+                        &instruments.load(),
+                        clock,
+                        state,
+                        &emitter,
+                    );
+                });
+
+                dispatch_rx.recv_timeout(deadline).unwrap();
+                publish_tx.send(()).unwrap();
+                restored_rx.recv_timeout(deadline).unwrap();
+                wait_until(|| !state.order_identities.contains_key(&cid), deadline);
+                assert!(
+                    lifecycle.try_lock().is_none(),
+                    "dispatch must hold the lifecycle lock"
+                );
+                drop(snapshot);
+            });
+
+            reconcile_report(&client, &report);
+            restored_tx.send(()).unwrap();
+        });
+
+        let event = rx.try_recv().unwrap();
+
+        let ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) = event else {
+            panic!("expected a tracked cancellation, found {event:?}");
+        };
+
+        assert_eq!(canceled.client_order_id, cid);
+        assert_eq!(canceled.venue_order_id, Some(report.venue_order_id));
+        assert!(!state.order_identities.contains_key(&cid));
+        assert!(!state.order_venue_ids.contains_key(&cid));
+        assert!(!state.venue_order_ids.contains_key(&report.venue_order_id));
+        assert!(!state.order_snapshots.contains_key(&cid));
+        assert!(!state.emitted_accepted.contains(&cid));
+        assert!(rx.try_recv().is_err());
     }
 
     fn restored_order_client(
@@ -7716,11 +7961,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case::pending(true)]
-    #[case::late_closed(false)]
+    #[case::pending(true, false)]
+    #[case::late_closed(false, false)]
+    #[case::stale_open_after_cleanup(false, true)]
     #[tokio::test]
     async fn test_query_order_restores_pending_fill_without_recreating_completed_state(
         #[case] recover_pending: bool,
+        #[case] stale_open: bool,
     ) {
         let client_order_id = ClientOrderId::from("O-FAST-DRAIN");
         let instrument_id = InstrumentId::from("ETHUSDT-LINEAR.BYBIT");
@@ -7733,10 +7980,14 @@ mod tests {
         .unwrap();
         orders["result"]["nextPageCursor"] = serde_json::json!("");
         orders["result"]["list"].as_array_mut().unwrap().truncate(1);
-        orders["result"]["list"][0]["orderStatus"] = serde_json::json!("Filled");
+
+        let status = if stale_open { "New" } else { "Filled" };
+        orders["result"]["list"][0]["orderStatus"] = serde_json::json!(status);
         orders["result"]["list"][0]["orderId"] = serde_json::json!(report.venue_order_id.as_str());
         orders["result"]["list"][0]["orderLinkId"] = serde_json::json!(client_order_id.as_str());
-        orders["result"]["list"][0]["cumExecQty"] = serde_json::json!("0.5");
+
+        let filled_qty = if stale_open { "0" } else { "0.5" };
+        orders["result"]["list"][0]["cumExecQty"] = serde_json::json!(filled_qty);
         let (mut client, _cache, server) = order_report_client(orders).await;
         Arc::get_mut(&mut client.dispatch_state)
             .unwrap()
@@ -7752,7 +8003,7 @@ mod tests {
         let mut instruments = AHashMap::new();
         instruments.insert(instrument_id.symbol.inner(), instrument);
         client.http_client.instruments_cache.store(instruments);
-        if recover_pending {
+        if recover_pending || stale_open {
             client.dispatch_state.order_identities.insert(
                 client_order_id,
                 OrderIdentity {
@@ -7763,6 +8014,12 @@ mod tests {
                     venue_position_id: None,
                 },
             );
+        }
+
+        if stale_open {
+            client
+                .dispatch_state
+                .cleanup_rejected_order(client_order_id);
         }
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -7817,10 +8074,21 @@ mod tests {
             ));
         }
 
-        assert!(matches!(
-            rx.try_recv().unwrap(),
-            ExecutionEvent::Report(ExecutionReport::Order(_))
-        ));
+        let event = rx.try_recv().unwrap();
+
+        let ExecutionEvent::Report(ExecutionReport::Order(reconciled)) = event else {
+            panic!("expected order report, found {event:?}");
+        };
+
+        let expected_status = if stale_open {
+            OrderStatus::Accepted
+        } else {
+            OrderStatus::Filled
+        };
+
+        assert_eq!(reconciled.client_order_id, Some(client_order_id));
+        assert_eq!(reconciled.venue_order_id, report.venue_order_id);
+        assert_eq!(reconciled.order_status, expected_status);
         assert!(rx.try_recv().is_err());
 
         if !recover_pending {

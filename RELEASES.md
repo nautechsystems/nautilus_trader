@@ -61,6 +61,7 @@ Released on TBD (UTC).
 - Fixed missing HyperSync fallback after blockchain RPC subscription failures for `SubscribeBlocks`
 - Fixed Bybit duplicate `OrderAccepted` for reconciled orders that are later canceled or filled
 - Fixed Bybit portfolio margin account state missing USD margin and WebSocket Spot order locks
+- Fixed Bybit re-tracking closed orders after reconciliation or fast fills and missing newer WebSocket amendments
 - Fixed Deribit data and execution repeated connect reporting ready while the WebSocket is reconnecting
 - Fixed Deribit execution startup reporting ready before the engine has the account
 - Fixed Deribit startup reconciliation missing instrument definitions for open orders and positions
