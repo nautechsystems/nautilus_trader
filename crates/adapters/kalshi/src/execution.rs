@@ -2396,6 +2396,7 @@ mod tests {
         );
         // Discovery is always attempted now, so /account/limits is called.
         assert!(limits_reads.load(Ordering::SeqCst) >= 1);
+
         if force_403 {
             // Restricted key: the configured Advanced fallback applies
             // (900-token budget, capped at the venue's 30-order limit).
