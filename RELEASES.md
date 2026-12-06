@@ -27,8 +27,11 @@ Released on TBD (UTC).
 - Changed Lighter `DAY` orders to expire at UTC midnight. Submit at least five minutes and one second
   before midnight and use matching expiries across nonzero-expiry legs in native order groups
 - Changed price-derived and Kraken L3 order IDs in non-AES builds. Use Kraken L3 snapshots and deltas from one version
+- Changed built-in Redis ingress to reject `AccountState`. Use custom ingress with account authorization
 
 ### Security
+
+- Fixed Redis ingress accepting account updates from writers without authority over the target account
 
 ### Fixes
 

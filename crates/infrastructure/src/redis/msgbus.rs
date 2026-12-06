@@ -741,6 +741,8 @@ async fn write_buffer(
 
 /// Streams messages from Redis streams and sends them over the provided `tx` channel.
 ///
+/// Skips account state messages because Redis ingress cannot authorize account publishers.
+///
 /// # Errors
 ///
 /// Returns an error if:
@@ -1035,6 +1037,11 @@ fn decode_bus_message(stream_msg: &redis::Value) -> anyhow::Result<BusMessage> {
         None => BusPayloadType::Custom(Ustr::default()),
     };
 
+    anyhow::ensure!(
+        payload_type != BusPayloadType::AccountState,
+        "Redis ingress cannot authorize account state publishers"
+    );
+
     Ok(BusMessage::with_str_topic(
         topic,
         payload_type,
@@ -1240,6 +1247,25 @@ mod tests {
         assert_eq!(msg.payload_type, BusPayloadType::QuoteTick);
         assert_eq!(msg.encoding, SerializationEncoding::MsgPack);
         assert_eq!(msg.payload, Bytes::from("data1"));
+    }
+
+    #[rstest]
+    fn test_decode_bus_message_rejects_account_state() {
+        let stream_msg = Value::Array(vec![
+            Value::BulkString(b"topic".to_vec()),
+            Value::BulkString(b"topic1".to_vec()),
+            Value::BulkString(b"type".to_vec()),
+            Value::BulkString(b"AccountState".to_vec()),
+            Value::BulkString(b"payload".to_vec()),
+            Value::BulkString(b"data1".to_vec()),
+        ]);
+
+        let error = decode_bus_message(&stream_msg).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Redis ingress cannot authorize account state publishers"
+        );
     }
 
     #[rstest]

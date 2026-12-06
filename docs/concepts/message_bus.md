@@ -369,11 +369,17 @@ type to be registered for streaming and skips unregistered types without decodin
 When the `DataEngine` registers its handlers, external data-client registrations in its cache enable
 built-in market-data processing. Messages whose inbound topic exactly matches the engine's topic for
 that payload use normal cache updates, publication, and managed-book maintenance.
-See [external streams](#external-streams) for configuration.
 Custom data, DeFi data, other topics, and buses without a registered engine retain direct republishing.
-Inbound `AccountState` messages go through Portfolio's account endpoint rather than directly to the
-inbound topic. Portfolio must be registered; it updates the cache before publishing accepted states
-on `events.account.{account_id}`. Rejected account updates are not published.
+See [external streams](#external-streams) for configuration.
+
+The built-in Redis ingress cannot authorize publishers for individual accounts. It rejects
+`AccountState` messages and logs an error for each rejection. Use [`types_filter`](#types-filtering)
+to exclude `AccountState` from a producer's outbound streams.
+
+A custom `MessageBusExternalIngress` must authorize the publisher for the target account before
+forwarding `AccountState` with a valid topic. The bus routes these messages to Portfolio's account
+endpoint regardless of topic. Portfolio must be registered. It updates the cache before publishing
+accepted states on `events.account.{account_id}`.
 
 A Rust ingress implementation can attach optional `BusMessageSource` provenance: the publisher ID,
 process instance ID, stream, and sequence. Rust `msgbus::current_external_source()` exposes it while
