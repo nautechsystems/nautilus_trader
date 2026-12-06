@@ -2286,11 +2286,52 @@ fn test_process_mass_status_filters_terminal_orders_by_current_fills(
 }
 
 #[rstest]
-fn test_process_mass_status_retains_order_spanning_position_lifecycles() {
+#[case::working_order_in_snapshot_account("TEST-001")]
+#[case::working_order_in_other_account("TEST-002")]
+fn test_process_mass_status_defers_prior_lifecycle_fills_for_pending_cancel(
+    instrument: InstrumentAny,
+    #[case] order_account: &str,
+) {
+    let mut order =
+        create_limit_order_report(&instrument, "ORDER1", OrderStatus::PendingCancel, "0.00");
+    order.account_id = AccountId::from(order_account);
+    let venue_order_id = order.venue_order_id;
+    let mut mass_status = create_two_lifecycle_mass_status(
+        &instrument,
+        vec![order.clone()],
+        Quantity::from("0.10"),
+        dec!(4050.00),
+    );
+    let original = mass_status.fill_reports();
+    let mut other_fills = vec![
+        original[&venue_order_id][0].clone(),
+        original[&VenueOrderId::from("ORDER2")][0].clone(),
+    ];
+
+    // Both accounts have a completed lifecycle with the same venue order and trade IDs
+    for fill in &mut other_fills {
+        fill.account_id = AccountId::from("TEST-002");
+    }
+
+    mass_status.add_fill_reports(other_fills);
+
+    let result = process_mass_status_for_reconciliation(&mass_status, &instrument, None).unwrap();
+
+    assert_eq!(result.orders.get(&venue_order_id), Some(&order));
+    assert!(!result.fills.contains_key(&venue_order_id));
+    assert!(result.order_only_fill_keys.is_empty());
+}
+
+#[rstest]
+#[case::filled(OrderStatus::Filled, false)]
+#[case::pending_cancel_shared_id(OrderStatus::PendingCancel, true)]
+fn test_process_mass_status_retains_order_spanning_position_lifecycles(
+    #[case] status: OrderStatus,
+    #[case] shared_venue_order_id: bool,
+) {
     let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
     let spanning_id = VenueOrderId::from("ORDER4");
-    let mut spanning_order =
-        create_limit_order_report(&instrument, "ORDER4", OrderStatus::Filled, "0.05");
+    let mut spanning_order = create_limit_order_report(&instrument, "ORDER4", status, "0.05");
     // An absent order side preserves each fill's side for zero-crossing detection
     spanning_order.order_side = None;
     let original = create_two_lifecycle_mass_status(
@@ -2323,6 +2364,13 @@ fn test_process_mass_status_retains_order_spanning_position_lifecycles() {
 
     mass_status.add_order_reports(vec![spanning_order.clone()]);
     mass_status.add_fill_reports(fills);
+    let expected_fills = mass_status.fill_reports();
+    if shared_venue_order_id {
+        let mut foreign_fill = expected_fills[&spanning_id][0].clone();
+        foreign_fill.account_id = AccountId::from("TEST-002");
+        mass_status.add_fill_reports(vec![foreign_fill]);
+    }
+
     mass_status.add_position_reports(
         original
             .position_reports()
@@ -2337,7 +2385,7 @@ fn test_process_mass_status_retains_order_spanning_position_lifecycles() {
         result.orders.into_values().collect::<Vec<_>>(),
         vec![spanning_order]
     );
-    assert_eq!(result.fills, mass_status.fill_reports());
+    assert_eq!(result.fills, expected_fills);
     assert_eq!(
         result.fills[&spanning_id]
             .iter()

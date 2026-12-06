@@ -80,7 +80,8 @@ pub fn generate_reconciliation_order_events(
 /// Unlike [`generate_reconciliation_order_events`], a material decrease in cumulative filled
 /// quantity is treated as evidence that previously applied fills were voided. The caller establishes
 /// snapshot freshness and applies any companion fills before generating corrections. A snapshot can
-/// correct retained fills even when it contains no new trades.
+/// correct retained fills even when it contains no new trades. `PendingCancel` reports defer fill
+/// decreases until the venue confirms a subsequent status.
 #[must_use]
 pub fn generate_reconciliation_order_snapshot_events(
     order: &OrderAny,
@@ -88,11 +89,15 @@ pub fn generate_reconciliation_order_snapshot_events(
     instrument: Option<&InstrumentAny>,
     ts_now: UnixNanos,
 ) -> Vec<OrderEventAny> {
-    generate_reconciliation_order_events_inner(order, report, instrument, ts_now, true, None)
+    generate_reconciliation_order_snapshot_events_with_commission(
+        order, report, instrument, ts_now, None,
+    )
 }
 
 /// Generates reconciliation events for an authoritative venue snapshot with an inferred-fill
 /// commission supplied by the responsible execution client.
+///
+/// Uses the same fill correction rules as [`generate_reconciliation_order_snapshot_events`].
 #[must_use]
 pub fn generate_reconciliation_order_snapshot_events_with_commission(
     order: &OrderAny,
@@ -101,7 +106,14 @@ pub fn generate_reconciliation_order_snapshot_events_with_commission(
     ts_now: UnixNanos,
     commission: Option<Money>,
 ) -> Vec<OrderEventAny> {
-    generate_reconciliation_order_events_inner(order, report, instrument, ts_now, true, commission)
+    generate_reconciliation_order_events_inner(
+        order,
+        report,
+        instrument,
+        ts_now,
+        report.order_status != OrderStatus::PendingCancel,
+        commission,
+    )
 }
 
 fn generate_reconciliation_order_events_inner(
@@ -555,7 +567,10 @@ pub fn generate_external_order_status_events_with_commission(
     ));
 
     match report.order_status {
-        OrderStatus::Accepted | OrderStatus::Triggered => vec![accepted],
+        // A pending venue cancel establishes acceptance without a local cancel command
+        OrderStatus::Accepted | OrderStatus::Triggered | OrderStatus::PendingCancel => {
+            vec![accepted]
+        }
         OrderStatus::PartiallyFilled | OrderStatus::Filled => {
             let mut events = vec![accepted];
 
@@ -685,6 +700,7 @@ fn create_reconciliation_fill_voids(
         if effective.is_zero() {
             continue;
         }
+
         let removed = remaining.min(effective);
         let voided_qty = prior_qty + removed;
         let commission_voided = fill.commission.and_then(|commission| {
