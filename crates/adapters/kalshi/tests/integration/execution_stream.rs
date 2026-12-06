@@ -2671,11 +2671,16 @@ async fn startup_retries_cached_position_mismatch() {
     .unwrap();
 }
 
+#[rstest]
+#[case::older_balance(true)]
+#[case::same_second(false)]
 #[tokio::test]
-async fn cold_recovery_applies_fills_that_land_during_collection() {
+async fn cold_recovery_applies_fills_that_land_during_collection(#[case] stale: bool) {
     tokio::time::timeout(Duration::from_secs(15), async {
         let mut peer = Peer::with_timeout(None, 10).await;
         peer.config.ws_timeout_secs = 10;
+        peer.market.lock().unwrap()["close_time"] = "2100-01-01T00:00:00Z".into();
+        peer.limits.lock().unwrap()["usage_tier"] = "expert".into();
         let instrument = bootstrap_instrument();
         let (harness, mut client, mut output, _data) =
             bootstrap_consumer(&peer, &instrument, false);
@@ -2683,6 +2688,8 @@ async fn cold_recovery_applies_fills_that_land_during_collection() {
             .forget_permits(peer.cutoff_gate.available_permits());
 
         let mut fills = Vec::new();
+        let total = Money::from_decimal_exact(dec("0.5501"), Currency::USD()).unwrap();
+        let balances = vec![AccountBalance::new(total, Money::zero(Currency::USD()), total)];
 
         {
             let connect = client.connect();
@@ -2692,9 +2699,47 @@ async fn cold_recovery_applies_fills_that_land_during_collection() {
                 () = peer.cutoff_read.notified() => {},
             }
 
-            filled_bootstrap(&peer, &instrument, false, [Decimal::ZERO; 2]);
-            peer.cutoff_gate
-                .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+            let empty = peer.positions.lock().unwrap().clone();
+            let fill_second = filled_cash_bootstrap(&peer, &instrument);
+            let balance_second = fill_second + i64::from(stale);
+            if stale {
+                peer.balance.lock().unwrap()["updated_ts"] = (fill_second - 1).into();
+                peer.cutoff_gate.add_permits(1);
+
+                tokio::select! {
+                    biased;
+                    result = &mut connect => panic!("connect completed with stale cash: {result:?}"),
+                    event = output.recv() => panic!("stale cash recovery emitted an event: {event:?}"),
+                    () = peer.cutoff_read.notified() => {},
+                }
+                assert_eq!(peer.balance_reads.load(Ordering::SeqCst), 3);
+
+                let orders = std::mem::replace(&mut *peer.orders.lock().unwrap(), json!({"orders": [], "cursor": ""}));
+                let fills = std::mem::replace(&mut *peer.fills.lock().unwrap(), json!({"fills": [], "cursor": ""}));
+                let positions = std::mem::replace(&mut *peer.positions.lock().unwrap(), empty);
+                peer.balance.lock().unwrap()["updated_ts"] = (fill_second - 1).into();
+                peer.cutoff_gate.add_permits(1);
+
+                tokio::select! {
+                    biased;
+                    result = &mut connect => panic!("connect completed with stale cash on retry: {result:?}"),
+                    event = output.recv() => panic!("stale cash retry emitted an event: {event:?}"),
+                    () = peer.cutoff_read.notified() => {},
+                }
+                assert_eq!(peer.balance_reads.load(Ordering::SeqCst), 5);
+                assert!(harness.cache().borrow().account(&peer.config.account_id).is_none());
+                *peer.orders.lock().unwrap() = orders;
+                *peer.fills.lock().unwrap() = fills;
+                *peer.positions.lock().unwrap() = positions;
+            }
+
+            {
+                let mut balance = peer.balance.lock().unwrap();
+                balance["balance_dollars"] = "0.5501".into();
+                balance["updated_ts"] = balance_second.into();
+            }
+
+            peer.cutoff_gate.add_permits(1);
 
             loop {
                 tokio::select! {
@@ -2703,7 +2748,13 @@ async fn cold_recovery_applies_fills_that_land_during_collection() {
                     event = output.recv() => match event.unwrap() {
                         ExecutionEvent::Report(ExecutionReport::Fill(fill)) => fills.push(fill.trade_id),
                         event @ ExecutionEvent::Account(_) => {
-                            account(event, harness.cache());
+                            std::future::poll_fn(|cx| {
+                                assert!(connect.as_mut().poll(cx).is_pending());
+                                Poll::Ready(())
+                            }).await;
+                            let state = account(event, harness.cache());
+                            assert_eq!(state.balances, balances);
+                            assert_eq!(state.ts_event.as_seconds(), u64::try_from(balance_second).unwrap());
                         }
                         _ => {}
                     }
@@ -2712,6 +2763,118 @@ async fn cold_recovery_applies_fills_that_land_during_collection() {
         }
 
         assert_eq!(fills, vec![TradeId::from("fill-a"), TradeId::from("fill-b")]);
+        assert!(client.is_connected());
+
+        let order = native_order(&harness, "cold-recovery-order", OrderSide::Buy, false);
+        harness
+            .cache()
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(harness.client_id()), false)
+            .unwrap();
+        let cmd = SubmitOrder::from_order(
+            &order,
+            harness.trader_id(),
+            Some(harness.client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+        );
+        client.submit_order(cmd).unwrap();
+        peer.submissions.written.notified().await;
+
+        {
+            let writes = peer.submissions.writes.lock().unwrap();
+            assert_eq!(writes.len(), 1);
+            assert_eq!(writes[0]["client_order_id"], "cold-recovery-order");
+        }
+
+        client.disconnect().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cold_recovery_checks_cash_until_the_account_is_cached() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        peer.limits.lock().unwrap()["usage_tier"] = "expert".into();
+        let instrument = bootstrap_instrument();
+        let (harness, mut client, mut output, _data) =
+            bootstrap_consumer(&peer, &instrument, false);
+        let market = peer.market_gate.acquire().await.unwrap();
+        peer.cutoff_gate
+            .forget_permits(peer.cutoff_gate.available_permits());
+
+        {
+            let connect = client.connect();
+            tokio::pin!(connect);
+            tokio::select! {
+                result = &mut connect => panic!("connect completed before recovery collection: {result:?}"),
+                () = peer.cutoff_read.notified() => {},
+            }
+            let next_pass = peer.cutoff_read.notified();
+            tokio::pin!(next_pass);
+            next_pass.as_mut().enable();
+            peer.cutoff_gate.add_permits(1);
+
+            let initial = tokio::select! {
+                result = &mut connect => panic!("connect completed before account observation: {result:?}"),
+                event = output.recv() => event.unwrap(),
+            };
+            assert!(matches!(&initial, ExecutionEvent::Account(state) if state.info.is_some()));
+
+            tokio::select! {
+                result = &mut connect => panic!("connect completed before account observation: {result:?}"),
+                () = &mut next_pass => {},
+            }
+            let fill_second = filled_cash_bootstrap(&peer, &instrument);
+
+            {
+                let mut balance = peer.balance.lock().unwrap();
+                balance["balance_dollars"] = "0.5501".into();
+                balance["updated_ts"] = fill_second.into();
+            }
+
+            peer.cutoff_gate.add_permits(1);
+
+            tokio::select! {
+                result = &mut connect => panic!("connect completed before definition lookup: {result:?}"),
+                () = peer.market_read.notified() => {},
+            }
+
+            let fill_second = u64::try_from(fill_second).unwrap();
+            let initial = account(initial, harness.cache());
+            assert!(initial.ts_event.as_seconds() < fill_second);
+
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_millis(10)).await;
+            std::future::poll_fn(|cx| {
+                assert!(connect.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            }).await;
+
+            tokio::time::resume();
+            drop(market);
+
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut connect => panic!("connect accepted the superseded account: {result:?}"),
+                    event = output.recv() => {
+                        if let event @ ExecutionEvent::Account(_) = event.unwrap() {
+                            let state = account(event, harness.cache());
+                            assert_eq!(state.balances[0].total.as_decimal(), dec("0.5501"));
+                            assert_eq!(state.ts_event.as_seconds(), fill_second);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            connect.await.unwrap();
+        }
+
         assert!(client.is_connected());
         client.disconnect().await.unwrap();
     })
@@ -3599,6 +3762,19 @@ fn filled_bootstrap(peer: &Peer, instrument: &BinaryOption, short: bool, fees: [
     *peer.fills.lock().unwrap() = json!({"fills": fills, "cursor": ""});
     *peer.positions.lock().unwrap() =
         json!({"market_positions": [position], "event_positions": [], "cursor": ""});
+}
+
+fn filled_cash_bootstrap(peer: &Peer, instrument: &BinaryOption) -> i64 {
+    filled_bootstrap(peer, instrument, false, [Decimal::ZERO; 2]);
+    let mut fills = peer.fills.lock().unwrap();
+    let fills = fills["fills"].as_array_mut().unwrap();
+    for fill in &mut *fills {
+        fill["yes_price_dollars"] = "0.6000".into();
+        fill["no_price_dollars"] = "0.4000".into();
+    }
+
+    let ts: jiff::Timestamp = fills[1]["created_time"].as_str().unwrap().parse().unwrap();
+    ts.as_second()
 }
 
 fn bootstrap_consumer(

@@ -1035,6 +1035,10 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 - **Connection**: `connect()` waits for the current account session and recovered protocol
   generation. Node startup reconciliation must also finish before order flow. A failed data or execution
   connection aborts node startup; the startup error names the failed client without provider error text.
+- During **cold startup**, recovery compares the balance for the configured subaccount and shard
+  with the latest startup fill in completed REST recovery snapshots. A balance timestamp in an
+  earlier second triggers a retry within `ws_timeout_secs`. Recovery accepts a same-second
+  timestamp because the venue timestamp cannot establish posting order within a second.
 - **Context errors**: `KALSHI_ORDER_CONTEXT_REQUIRED` identifies a filled order without sufficient
   cached context. `KALSHI_OPENING_CONTEXT_REQUIRED` identifies a nonzero position without opening
   authority. The adapter logs each code with its recovery action. Restore complete cached orders

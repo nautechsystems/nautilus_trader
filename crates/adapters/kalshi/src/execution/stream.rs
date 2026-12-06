@@ -50,7 +50,7 @@ use crate::{
     config::KalshiExecutionClientConfig,
     http::{
         client::KalshiHttpClient,
-        models::{Balance, Field, OrderStatus as VenueStatus},
+        models::{Field, OrderStatus as VenueStatus},
         query::{AccountQuery, SettlementsQuery},
     },
     websocket::{
@@ -97,6 +97,7 @@ impl PrivateStream {
         startup: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     ) {
         let mut startup = Some(startup);
+
         let mut interval = time::interval(Duration::from_secs(1));
         interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
@@ -110,13 +111,11 @@ impl PrivateStream {
                 },
                 event = receiver.recv() => match event {
                     Some(KalshiWsEvent::Ready { .. }) => {
-                        self.ready.store(false, Ordering::Release);
-                        self.state.lock().expect("private state lock is not poisoned").invalidate();
+                        self.invalidate();
                         true
                     }
                     Some(KalshiWsEvent::Error { message, .. }) => {
-                        self.ready.store(false, Ordering::Release);
-                        self.state.lock().expect("private state lock is not poisoned").invalidate();
+                        self.invalidate();
                         log::warn!("Kalshi private stream requires recovery: {message}");
                         false
                     }
@@ -155,11 +154,7 @@ impl PrivateStream {
                 }
                 Err(e) => {
                     let fatal = e.downcast_ref::<RecoveryContextError>().is_some();
-                    self.ready.store(false, Ordering::Release);
-                    self.state
-                        .lock()
-                        .expect("private state lock is not poisoned")
-                        .invalidate();
+                    self.invalidate();
                     log::warn!("Kalshi private recovery remains incomplete: {e}");
 
                     if fatal && let Some(startup) = startup.take() {
@@ -170,11 +165,7 @@ impl PrivateStream {
             }
         }
 
-        self.ready.store(false, Ordering::Release);
-        self.state
-            .lock()
-            .expect("private state lock is not poisoned")
-            .invalidate();
+        self.invalidate();
 
         if let Err(e) = self.ws_client.stop().await {
             log::warn!("Kalshi private shutdown failed: {e}");
@@ -196,21 +187,12 @@ impl PrivateStream {
         let mut notices = RecoveryNotices::default();
         let CollectedRecovery {
             balance,
+            ts_event,
             cash_changed,
             snapshot,
             started_at,
             notices_cutoff,
         } = self.collect(receiver, &query, &mut notices).await?;
-        anyhow::ensure!(
-            balance.balance_dollars.0 >= Decimal::ZERO
-                && balance.balance_dollars.0.normalize().scale() <= 4,
-            "invalid Direct cash precision"
-        );
-        let seconds = u64::try_from(balance.updated_ts).context("negative account timestamp")?;
-        let nanos = seconds
-            .checked_mul(1_000_000_000)
-            .context("account timestamp overflow")?;
-        let ts_event = UnixNanos::from(nanos);
 
         let prepared = async {
             let settlements = self.prepare_settlements(&snapshot).await?;
@@ -292,6 +274,7 @@ impl PrivateStream {
         state.check_settlements(&plans, &settlements)?;
         let projected = state.preview(&plans, &openings, &settlements)?;
         let positions = self.prepare_positions(&snapshot, &projected)?;
+
         let exposure_changed =
             projected != state.positions || external_leaves != state.external_leaves;
 
@@ -300,7 +283,7 @@ impl PrivateStream {
             state.invalidate();
         }
 
-        state.ledger.refresh(balance.balance_dollars.0, holds)?;
+        state.ledger.refresh(balance, holds)?;
         state.record_execution(&plans);
         state.positions = openings;
         state.apply_plans(plans, &self.emitter)?;
@@ -509,12 +492,13 @@ impl PrivateStream {
             return Ok(false);
         }
 
-        self.ready.store(false, Ordering::Release);
         let mut state = self
             .state
             .lock()
             .expect("private state lock is not poisoned");
 
+        // Serialize notice invalidation with startup account observation
+        self.ready.store(false, Ordering::Release);
         state.notice(message, recovery.is_some())?;
         if let Some(notices) = recovery {
             notices.record(message)?;
@@ -533,11 +517,7 @@ impl PrivateStream {
         while let Ok(event) = receiver.try_recv() {
             match event {
                 KalshiWsEvent::Ready { .. } | KalshiWsEvent::Error { .. } => {
-                    self.ready.store(false, Ordering::Release);
-                    self.state
-                        .lock()
-                        .expect("private state lock is not poisoned")
-                        .invalidate();
+                    self.invalidate();
                     anyhow::bail!("private connection changed during preparation")
                 }
                 KalshiWsEvent::Message { message, .. } => {
@@ -551,6 +531,15 @@ impl PrivateStream {
         coverage
     }
 
+    fn invalidate(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("private state lock is not poisoned");
+        self.ready.store(false, Ordering::Release);
+        state.invalidate();
+    }
+
     async fn collect(
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
@@ -562,7 +551,14 @@ impl PrivateStream {
             let before = http.get_account_balance(query).await?;
             let started_at = get_atomic_clock_realtime().get_time_ns();
 
-            let (notices_cutoff, start, tracked, owned, external): (_, _, Vec<_>, Vec<_>, Vec<_>) = {
+            let (notices_cutoff, start, tracked, owned, external, startup_pending): (
+                _,
+                _,
+                Vec<_>,
+                Vec<_>,
+                Vec<_>,
+                _,
+            ) = {
                 let mut state = self
                     .state
                     .lock()
@@ -579,6 +575,7 @@ impl PrivateStream {
                         .map(|context| context.order.clone())
                         .collect(),
                     state.external_order_notices(),
+                    state.startup_cash.is_some(),
                 )
             };
 
@@ -604,10 +601,28 @@ impl PrivateStream {
             }
 
             let balance = http.get_account_balance(query).await?;
+            let total = balance.balance_dollars.0;
+            anyhow::ensure!(
+                total >= Decimal::ZERO && total.normalize().scale() <= 4,
+                "invalid Direct cash precision"
+            );
+            let seconds =
+                u64::try_from(balance.updated_ts).context("negative account timestamp")?;
+            let nanos = seconds
+                .checked_mul(1_000_000_000)
+                .context("account timestamp overflow")?;
+
+            if startup_pending {
+                self.state
+                    .lock()
+                    .expect("private state lock is not poisoned")
+                    .check_startup_cash(seconds, &snapshot.fills)?;
+            }
 
             Ok(CollectedRecovery {
                 cash_changed: before.balance_dollars != balance.balance_dollars,
-                balance,
+                balance: total,
+                ts_event: UnixNanos::from(nanos),
                 snapshot,
                 started_at,
                 notices_cutoff,
@@ -1030,7 +1045,8 @@ enum RecoveryOutcome {
 }
 
 struct CollectedRecovery {
-    balance: Balance,
+    balance: Decimal,
+    ts_event: UnixNanos,
     cash_changed: bool,
     snapshot: KalshiExecutionSnapshot,
     started_at: UnixNanos,

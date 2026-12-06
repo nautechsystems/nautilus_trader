@@ -52,7 +52,7 @@ use super::{
 use crate::{
     common::{enums::OrderType as VenueOrderType, parse::parse_instrument_id},
     http::models::{
-        BookSide, Field, FixedPoint, MarketPosition, Order as VenueOrder,
+        BookSide, Field, Fill, FixedPoint, MarketPosition, Order as VenueOrder,
         OrderStatus as VenueStatus, OutcomeSide,
     },
     websocket::messages::KalshiWsMessage,
@@ -67,6 +67,7 @@ pub struct PrivateState {
     pub(super) session: String,
     pub(super) epoch: Option<(u64, u64)>,
     pub(super) start: UnixNanos,
+    pub(super) startup_cash: Option<StartupCash>,
     pub(super) submissions: HashSet<ClientOrderId>,
     pub(super) batches: HashSet<UUID4>,
     pub(super) mutations: HashMap<ClientOrderId, PendingMutation>,
@@ -105,6 +106,7 @@ impl PrivateState {
             session: UUID4::new().to_string(),
             epoch: None,
             start: get_atomic_clock_realtime().get_time_ns(),
+            startup_cash: None,
             submissions: HashSet::new(),
             batches: HashSet::new(),
             mutations: HashMap::new(),
@@ -698,6 +700,30 @@ impl PrivateState {
         self.rewind_recovery(start);
         instrument_id?;
         order?;
+        Ok(())
+    }
+
+    pub(super) fn check_startup_cash(
+        &mut self,
+        balance_seconds: u64,
+        fills: &[Fill],
+    ) -> anyhow::Result<()> {
+        let Some(cash) = &mut self.startup_cash else {
+            return Ok(());
+        };
+
+        for fill in fills {
+            let ts = timestamp(&fill.created_time)?;
+            if ts >= cash.started_at {
+                cash.latest_fill_ts = cash.latest_fill_ts.max(ts);
+            }
+        }
+
+        if !cash.covers(balance_seconds) {
+            self.invalidate();
+            anyhow::bail!("Kalshi startup balance predates a recovered fill");
+        }
+
         Ok(())
     }
 
@@ -2301,6 +2327,25 @@ struct FillNotice {
     order: Option<VenueOrderId>,
     ts_event: UnixNanos,
     sequence: u64,
+}
+
+#[derive(Debug)]
+pub(super) struct StartupCash {
+    started_at: UnixNanos,
+    latest_fill_ts: UnixNanos,
+}
+
+impl StartupCash {
+    pub(super) fn new(started_at: UnixNanos) -> Self {
+        Self {
+            started_at,
+            latest_fill_ts: UnixNanos::default(),
+        }
+    }
+
+    pub(super) fn covers(&self, balance_seconds: u64) -> bool {
+        balance_seconds >= self.latest_fill_ts.as_seconds()
+    }
 }
 
 #[derive(Debug, Default)]

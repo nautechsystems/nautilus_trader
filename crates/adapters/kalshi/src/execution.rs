@@ -74,8 +74,14 @@ use nautilus_model::{
 use nautilus_network::dst::time::Instant;
 use rust_decimal::Decimal;
 
+pub use self::{
+    context::{OrderPlan, PrivateState},
+    reports::{fill as fill_report, order as order_report},
+    snapshot::{KalshiExecutionSnapshot, collect_snapshot},
+    submit::request,
+};
 use self::{
-    context::RecoveryContextError,
+    context::{RecoveryContextError, StartupCash},
     mutation::{ADMISSION_TIMEOUT, Command, Mutation, PendingMutation},
     settlement::Registration,
     snapshot::{
@@ -83,12 +89,6 @@ use self::{
         collect_snapshot_at, load_definition, timestamp, validate_definition, validate_order_scope,
     },
     stream::{PrivateStream, PrivateStreamCommand},
-};
-pub use self::{
-    context::{OrderPlan, PrivateState},
-    reports::{fill as fill_report, order as order_report},
-    snapshot::{KalshiExecutionSnapshot, collect_snapshot},
-    submit::request,
 };
 use crate::{
     common::{
@@ -704,10 +704,15 @@ impl KalshiExecutionClient {
         self.core.set_stopped();
         self.core.set_disconnected();
         self.ready.store(false, Ordering::Release);
-        self.private
-            .lock()
-            .expect("private state lock is not poisoned")
-            .invalidate();
+
+        {
+            let mut state = self
+                .private
+                .lock()
+                .expect("private state lock is not poisoned");
+            state.startup_cash = None;
+            state.invalidate();
+        }
 
         if let Some(mut timer) = self.settlement_timer.take() {
             timer.cancel();
@@ -872,6 +877,7 @@ impl ExecutionClient for KalshiExecutionClient {
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
+        let started_at = self.clock.get_time_ns();
         anyhow::ensure!(!self.disposed, "Kalshi execution client is disposed");
         anyhow::ensure!(
             self.emitter.is_initialized(),
@@ -932,6 +938,12 @@ impl ExecutionClient for KalshiExecutionClient {
             ws_client: ws_client.clone(),
         };
 
+        let cash = StartupCash::new(started_at);
+        self.private
+            .lock()
+            .expect("private state lock is not poisoned")
+            .startup_cash = Some(cash);
+
         self.session_tasks.spawn(stream.run(
             receiver,
             pending,
@@ -953,29 +965,34 @@ impl ExecutionClient for KalshiExecutionClient {
                 Duration::from_secs(self.config.ws_timeout_secs),
                 async {
                     loop {
-                        let session = self
-                            .private
-                            .lock()
-                            .expect("private state lock is not poisoned")
-                            .session
-                            .clone();
-
                         if let Some(AccountAny::Cash(account)) = self.get_account() {
                             anyhow::ensure!(
                                 !account.base.calculate_account_state && !account.allow_borrowing,
                                 "Kalshi bootstrap account policy mismatch"
                             );
-
-                            if account
-                                .base
-                                .base_last_event()
-                                .and_then(|event| event.info)
-                                .is_some_and(|info| {
-                                    info.get("kalshi_session")
-                                        .and_then(serde_json::Value::as_str)
-                                        == Some(session.as_str())
+                            let mut state = self
+                                .private
+                                .lock()
+                                .expect("private state lock is not poisoned");
+                            let epoch = ws_client.connection_epoch();
+                            if epoch.is_some()
+                                && state.epoch == epoch
+                                && account.base.base_last_event().is_some_and(|event| {
+                                    state
+                                        .startup_cash
+                                        .as_ref()
+                                        .is_none_or(|cash| cash.covers(event.ts_event.as_seconds()))
+                                        && event
+                                            .info
+                                            .as_ref()
+                                            .and_then(|info| info.get("kalshi_session"))
+                                            .and_then(serde_json::Value::as_str)
+                                            == Some(state.session.as_str())
                                 })
                             {
+                                state.startup_cash = None;
+                                self.core.set_started();
+                                self.core.set_connected();
                                 break;
                             }
                         }
@@ -1000,8 +1017,6 @@ impl ExecutionClient for KalshiExecutionClient {
             return Err(e);
         }
 
-        self.core.set_started();
-        self.core.set_connected();
         guard.disarm();
         Ok(())
     }
