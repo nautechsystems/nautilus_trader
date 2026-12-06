@@ -224,6 +224,7 @@ impl Peer {
             written: tokio::sync::Notify::new(),
             outcome: Mutex::new(String::from("resting")),
             ack_gate: Arc::new(tokio::sync::Semaphore::new(0)),
+            body_gate: Arc::new(tokio::sync::Semaphore::new(0)),
         });
 
         let changes = Arc::new(MutationPeer {
@@ -3770,6 +3771,7 @@ struct SubmissionPeer {
     written: tokio::sync::Notify,
     outcome: Mutex<String>,
     ack_gate: Arc<tokio::sync::Semaphore>,
+    body_gate: Arc<tokio::sync::Semaphore>,
 }
 
 impl SubmissionPeer {
@@ -3823,6 +3825,7 @@ impl SubmissionPeer {
         };
 
         let gate = Arc::clone(&self.ack_gate);
+        let body_gate = Arc::clone(&self.body_gate);
         tokio::spawn(async move {
             let permit = gate.acquire().await.unwrap();
             permit.forget();
@@ -3842,7 +3845,9 @@ impl SubmissionPeer {
 
             if mode == "rate-limited-delayed" {
                 stream.write_all(headers.as_bytes()).await.unwrap();
-                tokio::time::sleep(Duration::from_millis(1_250)).await;
+                // Keep the body withheld until the test releases it: the
+                // rejection must come from the 429 headers alone.
+                let _body_permit = body_gate.acquire().await.unwrap();
                 let _ = stream.write_all(body.as_bytes()).await;
                 return;
             }
@@ -4264,6 +4269,18 @@ async fn single_submit_429_and_lost_response_recovery_at_shutdown(#[case] mode: 
             )
             .await;
             peer.submissions.ack_gate.add_permits(1);
+
+            if mode == "rate-limited-delayed" {
+                // The body stays withheld until the order is Rejected and the
+                // locked cash is zero: the rejection must come from the 429
+                // headers alone, before any body arrives.
+                wait_until_async(
+                    || async { status() == OrderStatus::Rejected && locked() == Decimal::ZERO },
+                    Duration::from_secs(5),
+                )
+                .await;
+                peer.submissions.body_gate.add_permits(1);
+            }
 
             if mode == "disconnect" {
                 wait_until_async(|| async { queries.get() > 0 }, Duration::from_secs(3)).await;

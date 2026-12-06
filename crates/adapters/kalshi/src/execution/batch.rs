@@ -641,7 +641,7 @@ mod tests {
     #[case::missing_item("missing")]
     #[case::duplicate_item("duplicate")]
     fn ambiguous_batch_invalidates_readiness_until_account_recovery(#[case] mode: &str) {
-        let (submission, mut output) = pending();
+        let (submission, mut output, _) = pending();
         submission.ready.store(true, Ordering::Release);
 
         submission.state.lock().unwrap().epoch = Some((3, 4));

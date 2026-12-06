@@ -132,25 +132,19 @@ impl Submission {
     }
 
     pub(super) fn resolve(&self, result: Result<CreateOrderResponse, KalshiHttpError>) -> bool {
-        let resolved = match result {
+        match result {
             Err(
                 KalshiHttpError::Venue { status: 429, .. }
                 | KalshiHttpError::Http { status: 429, .. }
                 | KalshiHttpError::Status(429),
             ) => {
+                // A definitive 429 rejection releases the hold at once; skip
+                // the immediate recovery refresh for this response.
                 self.reject("rate limited (HTTP 429)", false);
                 true
             }
             result => self.apply_outcome(result),
-        };
-
-        if !self.cancellation.is_cancelled()
-            && self.refresh.send(PrivateStreamCommand::Refresh).is_err()
-        {
-            log::warn!("Kalshi submission recovery stopped");
         }
-
-        resolved
     }
 
     fn apply_outcome(&self, result: Result<CreateOrderResponse, KalshiHttpError>) -> bool {
@@ -180,6 +174,12 @@ impl Submission {
                     log::warn!("Kalshi submission requires recovery: {reason}");
                 }
             }
+        }
+
+        if !self.cancellation.is_cancelled()
+            && self.refresh.send(PrivateStreamCommand::Refresh).is_err()
+        {
+            log::warn!("Kalshi submission recovery stopped");
         }
 
         resolved
@@ -581,6 +581,7 @@ pub(super) mod tests {
     pub(in crate::execution) fn pending() -> (
         Submission,
         tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+        tokio::sync::mpsc::UnboundedReceiver<PrivateStreamCommand>,
     ) {
         let fixtures: serde_json::Value =
             serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
@@ -620,7 +621,7 @@ pub(super) mod tests {
         emitter.set_sender(sender);
         let state = Arc::new(Mutex::new(PrivateState::new()));
         let session = state.lock().unwrap().session.clone();
-        let (refresh, _) = tokio::sync::mpsc::unbounded_channel();
+        let (refresh, refresh_rx) = tokio::sync::mpsc::unbounded_channel();
 
         (
             Submission {
@@ -639,12 +640,13 @@ pub(super) mod tests {
                 cancellation: CancellationToken::new(),
             },
             output,
+            refresh_rx,
         )
     }
 
     #[rstest]
     fn ambiguous_submission_invalidates_readiness_until_account_recovery() {
-        let (submission, mut output) = pending();
+        let (submission, mut output, _) = pending();
         submission.ready.store(true, Ordering::Release);
 
         submission.state.lock().unwrap().epoch = Some((3, 4));
@@ -659,7 +661,7 @@ pub(super) mod tests {
 
     #[rstest]
     fn status_only_429_rejects_submission_and_releases_reservation() {
-        let (mut submission, mut output) = pending();
+        let (mut submission, mut output, mut refresh_rx) = pending();
         let id = submission.order.client_order_id();
         {
             let mut state = submission.state.lock().unwrap();
@@ -677,6 +679,8 @@ pub(super) mod tests {
         submission.ready.store(true, Ordering::Release);
 
         assert!(submission.resolve(Err(KalshiHttpError::Status(429))));
+        // A definitive 429 rejection skips the immediate recovery refresh.
+        assert!(refresh_rx.try_recv().is_err());
         assert!(submission.ready.load(Ordering::Acquire));
         let state = submission.state.lock().unwrap();
         assert_eq!(state.epoch, Some(submission.epoch));
@@ -706,7 +710,7 @@ pub(super) mod tests {
         #[case] remaining: i64,
         #[case] invalidated: bool,
     ) {
-        let (mut submission, mut output) = pending();
+        let (mut submission, mut output, _) = pending();
         let id = submission.order.client_order_id();
 
         {
@@ -757,7 +761,7 @@ pub(super) mod tests {
     #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
     #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
     async fn pending_command_drop_delivers_one_denial(#[values(false, true)] forced: bool) {
-        let (submission, mut output) = pending();
+        let (submission, mut output, _) = pending();
         let id = submission.order.client_order_id();
         let state = Arc::clone(&submission.state);
         let tasks = TaskGroup::new();
@@ -808,7 +812,7 @@ pub(super) mod tests {
     #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
     #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
     async fn canceled_submission_is_denied_without_a_hold() {
-        let (submission, mut output) = pending();
+        let (submission, mut output, _) = pending();
         let id = submission.order.client_order_id();
         let state = Arc::clone(&submission.state);
         state
