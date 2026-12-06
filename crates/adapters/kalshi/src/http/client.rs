@@ -168,9 +168,7 @@ impl KalshiHttpClient {
                     );
                     self.quota.apply_fallback()
                 } else {
-                    log::debug!(
-                        "Kalshi restricted API key uses conservative Basic quota limits"
-                    );
+                    log::debug!("Kalshi restricted API key uses conservative Basic quota limits");
                     self.quota.set_basic_limits()
                 }
             }

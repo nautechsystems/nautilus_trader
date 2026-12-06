@@ -2314,9 +2314,7 @@ mod tests {
     #[case::discovery_ok(false)]
     #[case::discovery_403(true)]
     #[tokio::test]
-    async fn execution_tier_fallback_applies_only_on_restricted_discovery(
-        #[case] force_403: bool,
-    ) {
+    async fn execution_tier_fallback_applies_only_on_restricted_discovery(#[case] force_403: bool) {
         use std::{sync::atomic::AtomicUsize, time::Duration};
 
         use axum::{
@@ -2424,13 +2422,16 @@ mod tests {
         // Discovery is always attempted now, so /account/limits is called.
         assert!(limits_reads.load(Ordering::SeqCst) >= 1);
         if force_403 {
-            // Restricted key: the configured Advanced fallback applies.
-            assert_eq!(data_batch.unwrap(), 90);
-            assert_eq!(execution_batch.unwrap(), 90);
+            // Restricted key: the configured Advanced fallback applies
+            // (900-token budget, capped at the venue's 30-order limit).
+            assert_eq!(data_batch.unwrap(), 30);
+            assert_eq!(execution_batch.unwrap(), 30);
         } else {
             // Discovery succeeded: the limits Kalshi reports win over the
-            // configured fallback. Both clients share the discovered limits.
-            assert_eq!(data_batch.unwrap(), execution_batch.unwrap());
+            // configured fallback. Both clients share the discovered limits
+            // (write capacity 404 / cost 10 = 40).
+            assert_eq!(data_batch.unwrap(), 40);
+            assert_eq!(execution_batch.unwrap(), 40);
         }
         assert_eq!(costs_reads.load(Ordering::SeqCst), 1);
         let request = CreateOrderRequest {
@@ -2459,10 +2460,7 @@ mod tests {
         advance(60).await;
         execution.http.create_order(&request).await.unwrap();
         assert_eq!(writes.load(Ordering::SeqCst), 2);
-        assert_eq!(
-            costs_reads.load(Ordering::SeqCst),
-            2
-        );
+        assert_eq!(costs_reads.load(Ordering::SeqCst), 2);
 
         advance(60).await;
         valid_costs.store(false, Ordering::SeqCst);
@@ -2470,10 +2468,7 @@ mod tests {
         assert!(e.is_definitely_not_sent());
         assert!(execution.http.create_order(&request).await.is_err());
         assert_eq!(writes.load(Ordering::SeqCst), 2);
-        assert_eq!(
-            costs_reads.load(Ordering::SeqCst),
-            3
-        );
+        assert_eq!(costs_reads.load(Ordering::SeqCst), 3);
 
         valid_costs.store(true, Ordering::SeqCst);
         advance(5).await;
@@ -2483,6 +2478,147 @@ mod tests {
         // Discovery was attempted on every refresh, so /account/limits was
         // called at least once in both cases.
         assert!(limits_reads.load(Ordering::SeqCst) >= 1);
+        server.abort();
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test]
+    async fn fallback_then_unrelated_limits_error_blocks_writes() {
+        use std::{sync::atomic::AtomicUsize, time::Duration};
+
+        use axum::{
+            Json, Router,
+            http::StatusCode,
+            routing::{get, post},
+        };
+        use nautilus_core::string::secret::SecretString;
+        use nautilus_network::http::Method;
+
+        use crate::http::{
+            models::{BookSide, FixedPoint, SelfTradePrevention, TimeInForce as VenueTimeInForce},
+            query::CreateOrderRequest,
+        };
+
+        let limits_reads = Arc::new(AtomicUsize::new(0));
+        let costs_reads = Arc::new(AtomicUsize::new(0));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../test_data/quota_responses.json")).unwrap();
+        let restricted = fixture["subaccount_restricted"].clone();
+        let limits: serde_json::Value =
+            serde_json::from_str(include_str!("../test_data/rest_responses.json")).unwrap();
+        let create = limits["create"].clone();
+        let unrelated = serde_json::json!({"error": "forbidden"});
+
+        let routes = Router::new()
+            .route(
+                "/portfolio/events/orders",
+                post({
+                    let writes = Arc::clone(&writes);
+                    move || {
+                        writes.fetch_add(1, Ordering::SeqCst);
+                        let create = create.clone();
+                        async move { Json(create) }
+                    }
+                }),
+            )
+            .route(
+                "/account/limits",
+                get({
+                    let reads = Arc::clone(&limits_reads);
+                    move || {
+                        // First refresh: the restricted-key 403 applies the
+                        // configured Advanced fallback. Later refreshes: an
+                        // unrelated limits error (a 403 without the
+                        // restriction message) must fail the refresh.
+                        let n = reads.fetch_add(1, Ordering::SeqCst);
+                        let response = if n == 0 {
+                            (StatusCode::FORBIDDEN, Json(restricted.clone()))
+                        } else {
+                            (StatusCode::FORBIDDEN, Json(unrelated.clone()))
+                        };
+                        async move { response }
+                    }
+                }),
+            )
+            .route(
+                "/account/endpoint_costs",
+                get({
+                    let reads = Arc::clone(&costs_reads);
+                    move || {
+                        let _ = reads.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            Json(serde_json::json!({"default_cost": 10, "endpoint_costs": []}))
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: SecretString = format!("http://{}", listener.local_addr().unwrap()).into();
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let transport = KalshiDataClientConfig {
+            api_key_id: Some("explicit-quota-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            base_url_http: Some(url.clone()),
+            ..Default::default()
+        };
+        let data = KalshiHttpClient::new_authenticated(&transport).unwrap();
+
+        let config = KalshiExecutionClientConfig {
+            api_key_id: transport.api_key_id,
+            private_key: transport.private_key,
+            base_url_http: Some(url),
+            quota_tier_override: Some("advanced".into()),
+            ..Default::default()
+        };
+        let core = ExecutionClientCore::new(
+            "TRADER-001".into(),
+            "KALSHI".into(),
+            *KALSHI_VENUE,
+            OmsType::Netting,
+            config.account_id,
+            AccountType::Cash,
+            Some(Currency::USD()),
+            Rc::new(RefCell::new(Cache::default())),
+        );
+        let execution = KalshiExecutionClient::new(core, config).unwrap();
+        let (data_batch, execution_batch) = tokio::join!(
+            data.batch_size(Method::POST),
+            execution.http.batch_size(Method::POST)
+        );
+        // The fallback applies (Advanced, capped at 30).
+        assert_eq!(data_batch.unwrap(), 30);
+        assert_eq!(execution_batch.unwrap(), 30);
+
+        let request = CreateOrderRequest {
+            ticker: "QUOTA-TEST".into(),
+            side: BookSide::Bid,
+            count: FixedPoint(Decimal::ONE),
+            price: FixedPoint(Decimal::new(50, 2)),
+            time_in_force: VenueTimeInForce::GoodTillCanceled,
+            self_trade_prevention_type: SelfTradePrevention::Maker,
+            subaccount: 0,
+            exchange_index: 3,
+            client_order_id: Some("quota-order".into()),
+            expiration_time: None,
+            post_only: None,
+            cancel_order_on_pause: None,
+            reduce_only: None,
+        };
+        execution.http.create_order(&request).await.unwrap();
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+
+        // Expire the discovery TTL so the next order triggers a refresh,
+        // which now hits the unrelated limits error with valid costs.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::time::resume();
+
+        let e = execution.http.create_order(&request).await.unwrap_err();
+        assert!(e.is_definitely_not_sent());
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        assert_eq!(costs_reads.load(Ordering::SeqCst), 2);
         server.abort();
     }
 
