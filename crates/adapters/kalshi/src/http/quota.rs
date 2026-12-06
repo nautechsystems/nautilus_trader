@@ -39,6 +39,10 @@ use crate::common::{
 const TOKEN_SCALE: u128 = 1_000_000_000;
 const DISCOVERY_TTL: Duration = Duration::from_secs(60);
 
+/// Kalshi caps Advanced-tier batch creates at 30 orders per request. The
+/// 900-token burst budget would otherwise admit a 31-order request.
+const ADVANCED_BATCH_LIMIT: usize = 30;
+
 /// Shared token owner for one Kalshi account and environment.
 ///
 /// Pass the same owner to data and execution transports, including transports using different
@@ -79,10 +83,7 @@ impl KalshiQuota {
     pub(super) fn set_fallback_tier(&self, tier: &ApiUsageTier) -> anyhow::Result<()> {
         let mut meter = self.meter.lock().expect("quota lock is not poisoned");
         if let Some(existing) = &meter.fallback_tier {
-            anyhow::ensure!(
-                existing == tier,
-                "conflicting Kalshi quota tier overrides"
-            );
+            anyhow::ensure!(existing == tier, "conflicting Kalshi quota tier overrides");
             return Ok(());
         }
         // Validate the tier resolves to limits now so a bad config fails fast,
@@ -130,8 +131,14 @@ impl KalshiQuota {
         canceled: bool,
     ) -> Result<(), KalshiHttpError> {
         let mut meter = self.meter.lock().expect("quota lock is not poisoned");
+        // Every refresh must return valid limits or the specific restriction
+        // 403 before admitting writes. When the fallback override is active,
+        // an unrelated limits error must fail the refresh instead of being
+        // swallowed by the stored fallback limits.
         let result = if meter.override_limits.is_some() {
-            costs.and_then(|()| meter.refresh_override_limits())
+            discovered_limits
+                .and(costs)
+                .and_then(|()| meter.refresh_override_limits())
         } else {
             discovered_limits.and(costs)
         };
@@ -209,12 +216,20 @@ impl KalshiQuota {
         }
 
         let size = meter.write.bucket_capacity as u128 / meter.cost(charge);
-        usize::try_from(size)
-            .ok()
-            .filter(|size| *size > 0)
-            .ok_or(KalshiHttpError::Quota(
-                "one batch item exceeds write capacity",
-            ))
+        let size =
+            usize::try_from(size)
+                .ok()
+                .filter(|size| *size > 0)
+                .ok_or(KalshiHttpError::Quota(
+                    "one batch item exceeds write capacity",
+                ))?;
+        // Kalshi caps Advanced-tier batch creates at 30 orders per request,
+        // below what the 900-token burst budget would otherwise admit.
+        if meter.tier == Some(ApiUsageTier::Advanced) {
+            Ok(size.min(ADVANCED_BATCH_LIMIT))
+        } else {
+            Ok(size)
+        }
     }
 }
 
@@ -304,6 +319,7 @@ struct Meter<C: Clock> {
     write: BucketLimit,
     balance: BucketLimit,
     buckets: HashMap<Bucket, Balance<C::Instant>>,
+    tier: Option<ApiUsageTier>,
     override_limits: Option<AccountLimits>,
     fallback_tier: Option<ApiUsageTier>,
     costs: Option<EndpointCosts>,
@@ -330,6 +346,7 @@ impl<C: Clock> Meter<C> {
                 bucket_capacity: 1,
             },
             buckets: HashMap::new(),
+            tier: None,
             override_limits: None,
             fallback_tier: None,
             costs: None,
@@ -365,6 +382,7 @@ impl<C: Clock> Meter<C> {
         self.update_balances();
         self.read = limits.read.clone();
         self.write = limits.write.clone();
+        self.tier = Some(limits.usage_tier.clone());
 
         let rate = if matches!(
             limits.usage_tier,
@@ -767,21 +785,20 @@ mod tests {
         assert_eq!(quota.batch_size(&charge).unwrap(), 10);
 
         // A conflicting fallback tier is rejected.
-        assert!(quota
-            .set_fallback_tier(&ApiUsageTier::Basic)
-            .is_err());
+        assert!(quota.set_fallback_tier(&ApiUsageTier::Basic).is_err());
         quota.set_fallback_tier(&ApiUsageTier::Advanced).unwrap();
 
-        // Discovery success applies the discovered limits (Advanced: 90).
+        // Discovery success applies the discovered limits (Advanced: 90 tokens
+        // of budget, capped at the venue's 30-order per-request limit).
         let discovered = predictions_limits(&ApiUsageTier::Advanced).unwrap();
         quota.set_limits(&discovered, 0).unwrap();
         quota.finish_refresh(Ok(()), Ok(()), false).unwrap();
-        assert_eq!(quota.batch_size(&charge).unwrap(), 90);
+        assert_eq!(quota.batch_size(&charge).unwrap(), 30);
 
-        // A 403 applies the stored fallback tier.
+        // A 403 applies the stored fallback tier (same venue cap).
         quota.apply_fallback().unwrap();
         quota.finish_refresh(Ok(()), Ok(()), false).unwrap();
-        assert_eq!(quota.batch_size(&charge).unwrap(), 90);
+        assert_eq!(quota.batch_size(&charge).unwrap(), 30);
 
         // A later successful discovery clears the active fallback and its
         // limits win again.
