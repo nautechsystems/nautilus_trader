@@ -1017,7 +1017,7 @@ struct PolymarketReportClient {
     account_id: AccountId,
     http_client: PolymarketClobHttpClient,
     data_api_client: PolymarketDataApiHttpClient,
-    token_instruments: Arc<AtomicMap<Ustr, InstrumentAny>>,
+    token_instruments: Arc<AtomicMap<Ustr, Arc<InstrumentAny>>>,
     signer_type: PolymarketSignerType,
     user_address: String,
     api_key: SecretString,
@@ -1799,7 +1799,7 @@ fn cap_order_status_report(
 async fn fetch_confirmed_fill_reports(
     http_client: &PolymarketClobHttpClient,
     ctx: &FillContext<'_>,
-    token_instruments: &AtomicMap<Ustr, InstrumentAny>,
+    token_instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     params: GetTradesParams,
     scope: FillReportScope,
     ts_init: UnixNanos,
