@@ -1850,16 +1850,27 @@ impl InteractiveBrokersInstrumentProvider {
                 .with_context(|| {
                     format!("Failed to convert instrument ID {instrument_id} to IB contract")
                 })?;
+
+            let requires_unique_listing = contract.security_type == SecurityType::Stock
+                && contract.primary_exchange.is_empty();
             let (rows, completion) = collect_contract_details(client, &contract).await;
             if let Err(e) = completion.with_context(|| {
                 format!("Failed to fetch contract details for {instrument_id} on {exchange}")
             }) {
-                if rows.is_empty() || !options.allow_partial {
+                if rows.is_empty() || !options.allow_partial || requires_unique_listing {
                     last_error = Some(e);
                     continue;
                 }
                 load.failures.push(format!("{e:#}"));
             }
+
+            anyhow::ensure!(
+                !requires_unique_listing
+                    || rows.windows(2).all(|pair| {
+                        pair[0].contract.contract_id == pair[1].contract.contract_id
+                    }),
+                "Multiple IB stock listings match {instrument_id}. Specify the listing venue",
+            );
 
             if !rows.is_empty() {
                 self.process_contract_details(
@@ -3199,6 +3210,67 @@ mod tests {
 
     fn option_chain_exchanges() -> Vec<crate::stubs::IbExchange> {
         serde_json::from_str(include_str!("../../test_data/option_chain_responses.json")).unwrap()
+    }
+
+    #[rstest]
+    #[case::unique(&[0, 2], None)]
+    #[case::same_contract_twice(&[0, 0, 2], None)]
+    #[case::ambiguous(
+        &[0, 1, 2],
+        Some("Multiple IB stock listings match SPY.SMART. Specify the listing venue")
+    )]
+    #[case::interrupted(&[0, 3], Some("Failed to fetch contract details for SPY.SMART on SMART"))]
+    #[tokio::test]
+    async fn test_smart_stock_lookup_requires_one_confirmed_listing(
+        #[case] responses: &[usize],
+        #[case] error: Option<&str>,
+    ) {
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
+        let id = InstrumentId::from("SPY.SMART");
+
+        let mut exchanges: Vec<crate::stubs::IbExchange> = serde_json::from_str(include_str!(
+            "../../test_data/smart_stock_lookup_responses.json"
+        ))
+        .unwrap();
+        let lookup = &mut exchanges[1];
+        lookup.responses = responses
+            .iter()
+            .map(|&index| lookup.responses[index].clone())
+            .collect();
+        crate::stubs::check_ib_request_bodies(&mut exchanges, "smart_stock_lookup");
+
+        crate::stubs::with_ib_replay(exchanges, async |client| {
+            let load = provider
+                .load_instrument_with_failures(&client, id, None, None)
+                .await;
+
+            if let Some(expected) = error {
+                assert_eq!(load.unwrap_err().to_string(), expected);
+                assert_eq!(provider.count(), 0);
+                assert_eq!(provider.instrument_id_to_ib_contract(&id), None);
+                assert_eq!(provider.get_instrument_id_by_contract_id(9001), None);
+                assert_eq!(provider.get_instrument_id_by_contract_id(9002), None);
+            } else {
+                let load = load.unwrap();
+                let details = provider.instrument_id_to_ib_contract_details(&id).unwrap();
+                let contract = details.contract;
+
+                assert_eq!(load.instrument_ids, vec![id; responses.len() - 1]);
+                assert!(load.failures.is_empty());
+                assert_eq!(provider.count(), 1);
+                assert_eq!(provider.get_instrument_id_by_contract_id(9001), Some(id));
+                assert_eq!(contract.contract_id, 9001);
+                assert_eq!(contract.symbol.as_str(), "SPY");
+                assert_eq!(contract.security_type, SecurityType::Stock);
+                assert_eq!(contract.exchange.as_str(), "SMART");
+                assert_eq!(contract.primary_exchange.as_str(), "ARCA");
+                assert_eq!(contract.currency.as_str(), "USD");
+            }
+        })
+        .await;
     }
 
     #[tokio::test]
