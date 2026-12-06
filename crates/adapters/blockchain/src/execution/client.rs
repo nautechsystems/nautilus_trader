@@ -6431,6 +6431,7 @@ mod tests {
 
     use std::{
         cell::RefCell,
+        future::Future,
         rc::Rc,
         sync::atomic::{AtomicU64, Ordering},
     };
@@ -6473,12 +6474,15 @@ mod tests {
         types::Price,
     };
     use rstest::rstest;
-    use sqlx::postgres::{PgAdvisoryLock, PgAdvisoryLockKey, PgPoolOptions};
+    use sqlx::{
+        PgPool,
+        postgres::{PgAdvisoryLock, PgAdvisoryLockKey, PgPoolOptions},
+    };
     use ustr::Ustr;
 
     use super::*;
     use crate::{
-        cache::database::tests::connect_test_database,
+        cache::database::tests::{connect_test_database, postgres_backend_pid},
         config::{
             BlockchainCallEdgeManifest, BlockchainChainAnchorConfig, BlockchainContractManifest,
             BlockchainContractProbe, BlockchainContractRole, BlockchainDeploymentManifest,
@@ -6487,10 +6491,7 @@ mod tests {
         },
         constants::BLOCKCHAIN_VENUE,
         exchanges::arbitrum::UNISWAP_V3,
-        rpc::http::{
-            EXECUTION_RPC_TIMEOUT_SECS,
-            tests::mock::{MockRpcState, start_mock_rpc_server},
-        },
+        rpc::http::tests::mock::{MockRpcState, start_mock_rpc_server},
     };
 
     /// Polls for the receipt of a broadcast transaction until it exists or the poll bound
@@ -7797,13 +7798,11 @@ mod tests {
     }
 
     async fn await_pending_tasks(client: &BlockchainExecutionClient) {
-        tokio::time::timeout(TEST_TIMEOUT, async {
-            while !client.pending_tasks.all_finished() {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_until_async(
+            || async { client.pending_tasks.all_finished() },
+            TEST_TIMEOUT,
+        )
+        .await;
     }
 
     fn collect_order_events(
@@ -12551,18 +12550,15 @@ mod tests {
             .ensure_execution_payload_storage(&keys)
             .await
             .unwrap();
-        let lease = database
+        let mut lease = database
             .acquire_execution_payload_lease(&keys)
             .await
             .unwrap();
+        let blocker_pid = lease.backend_pid().await;
         let rotated = payload_test_keys([0x72; 32], vec![[0x71; 32]], "action-lease");
         let mut operation = Box::pin(database.rewrap_execution_payload_storage(&rotated, 1));
 
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), &mut operation)
-                .await
-                .is_err()
-        );
+        wait_for_postgres_blocker(&admin_pool, &schema, blocker_pid, &mut operation).await;
         let state: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT operation FROM {schema}.execution_payload_state"
         )))
@@ -12572,7 +12568,7 @@ mod tests {
         assert_eq!(state, "ready");
 
         drop(lease);
-        tokio::time::timeout(Duration::from_secs(2), operation)
+        tokio::time::timeout(TEST_TIMEOUT, operation)
             .await
             .unwrap()
             .unwrap();
@@ -13350,7 +13346,8 @@ mod tests {
         let state = swap_rpc_state()
             .await
             .with_response("eth_getTransactionReceipt", RECEIPT_NULL)
-            .with_response_release("eth_getTransactionReceipt", Arc::clone(&receipt_release));
+            .with_response_release("eth_getTransactionReceipt", receipt_release);
+
         let Some((admin_pool, schema, mut client, state, _)) =
             swap_client_with_database("execution_submit_inclusion_timeout_test", state).await
         else {
@@ -13361,11 +13358,10 @@ mod tests {
         let mut receiver = start_with_events(&mut client);
 
         client.submit_order(submit_order_cmd(&order)).unwrap();
-        await_recorded_requests(&state, "eth_getTransactionReceipt", 3).await;
+        await_recorded_requests(&state, "eth_getTransactionReceipt", 1).await;
         tokio::time::timeout(Duration::from_secs(3), await_pending_tasks(&client))
             .await
-            .unwrap();
-        receipt_release.add_permits(3);
+            .expect("execution did not honor the receipt timeout");
 
         // Broadcast acceptance was observed, so the order is submitted; the unobserved
         // inclusion justifies no further event
@@ -15021,7 +15017,9 @@ mod tests {
     async fn reconnect_after_aborted_submission_releases_preparing_claim() {
         // The swap task blocks in its first RPC; disconnect aborts it mid-preparation, and the
         // following connect awaits termination and releases the stale claim
-        let state = ready_rpc_state().with_sleep("eth_getBlockByNumber", Duration::from_secs(30));
+        let response_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let state = ready_rpc_state().with_response_release("eth_getBlockByNumber", response_gate);
+
         let Some((admin_pool, schema, mut client, state, _)) =
             swap_client_with_database("execution_reconnect_claim_test", state).await
         else {
@@ -15110,7 +15108,9 @@ mod tests {
         setup_execution_schema(&admin_pool, &schema).await;
 
         let db_options: sqlx::postgres::PgConnectOptions = pg_config.into();
-        let db_options = db_options.options([("search_path", schema.clone())]);
+        let db_options = db_options
+            .options([("search_path", schema.clone())])
+            .application_name(&schema);
         let database = connect_test_database(db_options).await.unwrap();
 
         let state = signing_rpc_state();
@@ -15156,26 +15156,11 @@ mod tests {
             .execute(&mut *lock_transaction)
             .await
             .unwrap();
+        let blocker_pid = postgres_backend_pid(&mut lock_transaction).await;
 
         let value = U256::from(1_000_000_000_000_000_u64);
-        let in_flight = Arc::clone(&client.in_flight);
         let mut wrap = Box::pin(client.wrap(value));
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                tokio::select! {
-                    result = &mut wrap => {
-                        panic!("persistence completed while the table was locked: {result:?}")
-                    }
-                    () = tokio::time::sleep(Duration::from_millis(1)) => {}
-                }
-
-                if matches!(*in_flight.lock(), Some(InFlightSlot::AwaitingFinality(_))) {
-                    break;
-                }
-            }
-        })
-        .await
-        .unwrap();
+        wait_for_postgres_blocker(&admin_pool, &schema, blocker_pid, &mut wrap).await;
         drop(wrap);
         lock_transaction.rollback().await.unwrap();
 
@@ -15450,10 +15435,10 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_after_dispatch_keeps_record_and_in_flight_slot() {
-        let state = signing_rpc_state().with_sleep(
-            "eth_sendRawTransaction",
-            Duration::from_secs(EXECUTION_RPC_TIMEOUT_SECS + 2),
-        );
+        let response_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let state =
+            signing_rpc_state().with_response_release("eth_sendRawTransaction", response_gate);
+
         let Some((admin_pool, schema, mut client, state)) =
             execution_client_with_database("execution_cancel_test", state).await
         else {
@@ -15498,13 +15483,12 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_during_receipt_polling_keeps_record_and_in_flight_slot() {
+        let response_gate = Arc::new(tokio::sync::Semaphore::new(0));
         let state = signing_rpc_state()
             .with_send_raw_transaction_echo()
             .with_response("eth_getTransactionReceipt", RECEIPT_SUCCESS)
-            .with_sleep(
-                "eth_getTransactionReceipt",
-                Duration::from_secs(EXECUTION_RPC_TIMEOUT_SECS + 2),
-            );
+            .with_response_release("eth_getTransactionReceipt", response_gate);
+
         let Some((admin_pool, schema, mut client, state)) =
             execution_client_with_database("execution_receipt_cancel_test", state).await
         else {
@@ -15600,10 +15584,12 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_table_loss_does_not_release_rejected_broadcast() {
+        let response_gate = Arc::new(tokio::sync::Semaphore::new(0));
         let state = signing_rpc_state()
             .with_response("eth_sendRawTransaction", SEND_RAW_TRANSACTION_REJECTED)
             .with_response("eth_getTransactionReceipt", RECEIPT_NULL)
-            .with_sleep("eth_sendRawTransaction", Duration::from_secs(1));
+            .with_response_release("eth_sendRawTransaction", Arc::clone(&response_gate));
+
         let Some((admin_pool, schema, mut client, state)) =
             execution_client_with_database("execution_rejected_update_test", state).await
         else {
@@ -15621,6 +15607,7 @@ mod tests {
         .execute(&admin_pool)
         .await
         .unwrap();
+        response_gate.add_permits(1);
 
         let error = wrap.await.unwrap_err();
 
@@ -15722,12 +15709,11 @@ mod tests {
 
     #[tokio::test]
     async fn broadcast_timeout_marks_dropped_and_keeps_ownership() {
+        let response_gate = Arc::new(tokio::sync::Semaphore::new(0));
         let state = signing_rpc_state()
             .with_response("eth_getTransactionReceipt", RECEIPT_NULL)
-            .with_sleep(
-                "eth_sendRawTransaction",
-                Duration::from_secs(EXECUTION_RPC_TIMEOUT_SECS + 2),
-            );
+            .with_response_release("eth_sendRawTransaction", response_gate);
+
         let Some((admin_pool, schema, mut client, _)) =
             execution_client_with_database("execution_timeout_test", state).await
         else {
@@ -16603,16 +16589,12 @@ mod tests {
         .await
         .unwrap();
 
+        let blocker_pid = postgres_backend_pid(&mut reservation).await;
         let mut reconciliation = Box::pin(database.get_active_execution_intent(42161, WALLET));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), &mut reconciliation)
-                .await
-                .is_err(),
-            "reconciliation did not wait for the reservation fence"
-        );
+        wait_for_postgres_blocker(&admin_pool, &schema, blocker_pid, &mut reconciliation).await;
 
         reservation.commit().await.unwrap();
-        let intent = tokio::time::timeout(Duration::from_secs(2), reconciliation)
+        let intent = tokio::time::timeout(TEST_TIMEOUT, reconciliation)
             .await
             .unwrap()
             .unwrap()
@@ -19137,6 +19119,43 @@ mod tests {
         assert!(client.in_flight.lock().is_none());
     }
 
+    async fn wait_for_postgres_blocker<T: Debug>(
+        admin_pool: &PgPool,
+        application: &str,
+        blocker_pid: i32,
+        operation: impl Future<Output = T>,
+    ) {
+        let observer = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(TEST_TIMEOUT)
+            .connect_with((*admin_pool.connect_options()).clone())
+            .await
+            .unwrap();
+
+        let blocked = wait_until_async(
+            || async {
+                sqlx::query_scalar(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM pg_stat_activity
+                         WHERE datname = current_database() AND wait_event_type = 'Lock'
+                         AND application_name = $1 AND $2 = ANY(pg_blocking_pids(pid))
+                     )",
+                )
+                .bind(application)
+                .bind(blocker_pid)
+                .fetch_one(&observer)
+                .await
+                .unwrap()
+            },
+            TEST_TIMEOUT,
+        );
+
+        tokio::select! {
+            result = operation => panic!("operation completed before reaching the PostgreSQL lock: {result:?}"),
+            () = blocked => {}
+        }
+    }
+
     async fn connect_test_postgres(
         test_name: &str,
     ) -> Option<(sqlx::PgPool, PostgresConnectOptions)> {
@@ -19186,7 +19205,9 @@ mod tests {
         setup_execution_schema(&admin_pool, &schema).await;
 
         let db_options: sqlx::postgres::PgConnectOptions = pg_config.into();
-        let db_options = db_options.options([("search_path", schema.clone())]);
+        let db_options = db_options
+            .options([("search_path", schema.clone())])
+            .application_name(&schema);
         let database = connect_test_database(db_options).await.unwrap();
         let addr = start_mock_rpc_server(state.clone()).await;
         let mut client = test_client(format!("http://{addr}"));

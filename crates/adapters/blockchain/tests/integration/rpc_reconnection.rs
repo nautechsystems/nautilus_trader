@@ -44,9 +44,14 @@ use nautilus_model::{
     identifiers::{ClientId, Venue},
 };
 use rstest::rstest;
-use tokio_tungstenite::{accept_async, tungstenite::Message};
+use serde_json::Value;
+use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 use turmoil::{Builder, net};
 use ustr::Ustr;
+
+const SUBSCRIPTION_FENCE_TOPIC: &str =
+    "0x7a53080ba414158be7ec69b987b5fb7d07dee101fe85488f0853ae16239d0bde";
+const SUBSCRIPTION_FENCE_ID: &str = "0xff";
 
 /// Simulates a blockchain RPC node that handles `eth_subscribe` and sends block notifications.
 async fn blockchain_rpc_server(
@@ -68,8 +73,14 @@ async fn blockchain_rpc_server(
                             // Parse RPC request
                             if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
                                 let method = json.get("method").and_then(|m| m.as_str());
-
                                 match method {
+                                    Some("eth_subscribe")
+                                        if acknowledge_subscription_fence(
+                                            &mut ws_stream,
+                                            &json,
+                                        )
+                                        .await
+                                        .unwrap() => {}
                                     Some("eth_subscribe") => {
                                         // Send subscription confirmation
                                         counter.fetch_add(1, Ordering::SeqCst);
@@ -85,7 +96,6 @@ async fn blockchain_rpc_server(
                                             .await;
 
                                         // Send a test block notification
-                                        tokio::time::sleep(Duration::from_millis(50)).await;
                                         let notification = block_notification_json(&sid);
 
                                         let _ = ws_stream
@@ -281,20 +291,8 @@ fn test_rpc_basic_subscription() {
             .await
             .expect("Should subscribe");
 
-        // Wait for subscription confirmation and block notification
-        tokio::time::sleep(Duration::from_millis(200)).await;
-
-        // Get the block message
-        let msg = rpc_client.next_rpc_message().await;
-        assert!(msg.is_ok(), "Should receive block message");
-
-        // Recovery must not duplicate the fresh subscription
-        let duplicate =
-            tokio::time::timeout(Duration::from_millis(300), rpc_client.next_rpc_message()).await;
-        assert!(
-            duplicate.is_err(),
-            "Duplicate block proves duplicate server subscriptions"
-        );
+        expect_block(&mut rpc_client, 1).await;
+        wait_for_subscription_fence(&mut rpc_client).await;
 
         drop(rpc_client);
         assert!(
@@ -318,18 +316,22 @@ fn test_rpc_basic_subscription() {
 fn test_rpc_reconnect_with_unconfirmed_subscription_creates_single_subscription() {
     let subscribes_seen = Arc::new(AtomicUsize::new(0));
     let server_count = Arc::clone(&subscribes_seen);
+    let close_first = Arc::new(tokio::sync::Notify::new());
+    let server_close_first = Arc::clone(&close_first);
     let mut sim = Builder::new().build();
 
     sim.host("rpc-node", move || {
         let server_count = Arc::clone(&server_count);
+        let close_first = Arc::clone(&server_close_first);
+
         async move {
             let listener = net::TcpListener::bind("0.0.0.0:8545").await?;
 
-            // First connection: accept then drop to trigger client reconnect
+            // First connection: wait for the client to observe Connected, then drop it
             if let Ok((stream, _)) = listener.accept().await
                 && let Ok(ws) = accept_async(stream).await
             {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                close_first.notified().await;
                 drop(ws);
             }
 
@@ -340,11 +342,14 @@ fn test_rpc_reconnect_with_unconfirmed_subscription_creates_single_subscription(
                 let mut sub_id = 0_u64;
 
                 loop {
-                    let next = tokio::time::timeout(Duration::from_millis(500), ws.next()).await;
-                    let Ok(Some(msg)) = next else { break };
-                    if let Ok(Message::Text(text)) = msg
-                        && let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
-                        && json.get("method").and_then(|m| m.as_str()) == Some("eth_subscribe")
+                    let Some(Ok(msg)) = ws.next().await else {
+                        break;
+                    };
+
+                    if let Message::Text(text) = msg
+                        && let Ok(json) = serde_json::from_str::<Value>(&text)
+                        && json["method"] == "eth_subscribe"
+                        && !acknowledge_subscription_fence(&mut ws, &json).await?
                     {
                         server_count.fetch_add(1, Ordering::SeqCst);
                         sub_id += 1;
@@ -352,7 +357,6 @@ fn test_rpc_reconnect_with_unconfirmed_subscription_creates_single_subscription(
                         let response = subscribe_confirmation_json(json.get("id").unwrap(), &sid);
                         let _ = ws.send(Message::Text(response.to_string().into())).await;
 
-                        tokio::time::sleep(Duration::from_millis(50)).await;
                         let notification = block_notification_json(&sid);
                         let _ = ws
                             .send(Message::Text(notification.to_string().into()))
@@ -382,7 +386,7 @@ fn test_rpc_reconnect_with_unconfirmed_subscription_creates_single_subscription(
         )
         .await;
 
-        // Server drops the first connection; subscribe while reconnecting
+        close_first.notify_one();
         wait_for_socket_state(
             &mut system_rx,
             endpoint,
@@ -396,16 +400,8 @@ fn test_rpc_reconnect_with_unconfirmed_subscription_creates_single_subscription(
             .await
             .expect("Should subscribe");
 
-        // First block arrives after recovery; a second proves duplication
-        let msg = rpc_client.next_rpc_message().await;
-        assert!(msg.is_ok(), "Should receive block after reconnection");
-
-        let duplicate =
-            tokio::time::timeout(Duration::from_millis(300), rpc_client.next_rpc_message()).await;
-        assert!(
-            duplicate.is_err(),
-            "Duplicate block proves duplicate server subscriptions"
-        );
+        expect_block(&mut rpc_client, 1).await;
+        wait_for_subscription_fence(&mut rpc_client).await;
 
         Ok(())
     });
@@ -448,6 +444,7 @@ fn test_rpc_reconnect_drains_old_data_and_resends_subscription(
                 old_socket
                     .send(Message::Text(notification.to_string().into()))
                     .await?;
+                await_client_pong(&mut old_socket).await?;
             }
 
             old_socket.close(None).await?;
@@ -460,11 +457,14 @@ fn test_rpc_reconnect_drains_old_data_and_resends_subscription(
                 let mut sub_id = 0_u64;
 
                 loop {
-                    let next = tokio::time::timeout(Duration::from_millis(500), ws.next()).await;
-                    let Ok(Some(msg)) = next else { break };
-                    if let Ok(Message::Text(text)) = msg
-                        && let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
-                        && json.get("method").and_then(|m| m.as_str()) == Some("eth_subscribe")
+                    let Some(Ok(msg)) = ws.next().await else {
+                        break;
+                    };
+
+                    if let Message::Text(text) = msg
+                        && let Ok(json) = serde_json::from_str::<Value>(&text)
+                        && json["method"] == "eth_subscribe"
+                        && !acknowledge_subscription_fence(&mut ws, &json).await?
                     {
                         server_count.fetch_add(1, Ordering::SeqCst);
                         sub_id += 1;
@@ -472,7 +472,6 @@ fn test_rpc_reconnect_drains_old_data_and_resends_subscription(
                         let response = subscribe_confirmation_json(json.get("id").unwrap(), &sid);
                         let _ = ws.send(Message::Text(response.to_string().into())).await;
 
-                        tokio::time::sleep(Duration::from_millis(50)).await;
                         let mut notification = block_notification_json(&sid);
                         notification["params"]["result"]["number"] = serde_json::json!("0x2");
                         let _ = ws
@@ -522,16 +521,10 @@ fn test_rpc_reconnect_drains_old_data_and_resends_subscription(
         .await;
 
         for expected in first_block..=2 {
-            let message =
-                tokio::time::timeout(Duration::from_secs(5), rpc_client.next_rpc_message())
-                    .await??;
-
-            let BlockchainMessage::Block(block) = message else {
-                panic!("expected block")
-            };
-
-            assert_eq!(block.number, expected);
+            expect_block(&mut rpc_client, expected).await;
         }
+
+        wait_for_subscription_fence(&mut rpc_client).await;
 
         Ok(())
     });
@@ -551,10 +544,15 @@ fn test_rpc_reconnect_mid_restore_cancel_recovers_both_types() {
 
     let seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
     let server_seen = Arc::clone(&seen);
+    let client_seen = Arc::clone(&seen);
+    let restored = Arc::new(tokio::sync::Notify::new());
+    let server_restored = Arc::clone(&restored);
     let mut sim = Builder::new().build();
 
     sim.host("rpc-node", move || {
         let server_seen = Arc::clone(&server_seen);
+        let restored = Arc::clone(&server_restored);
+
         async move {
             let listener = net::TcpListener::bind("0.0.0.0:8545").await?;
             loop {
@@ -574,54 +572,8 @@ fn test_rpc_reconnect_mid_restore_cancel_recovers_both_types() {
                     seen.len() - 1
                 };
 
-                let mut sub_id = 0_u64;
-                let mut head_sid: Option<String> = None;
-
-                loop {
-                    let next = tokio::time::timeout(Duration::from_millis(500), ws.next()).await;
-                    let Ok(Some(msg)) = next else { break };
-                    let Ok(Message::Text(text)) = msg else { break };
-
-                    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
-                        continue;
-                    };
-
-                    if json.get("method").and_then(|m| m.as_str()) != Some("eth_subscribe") {
-                        continue;
-                    }
-
-                    let name = json
-                        .get("params")
-                        .and_then(|p| p.get(0))
-                        .and_then(|n| n.as_str())
-                        .unwrap_or("unknown")
-                        .to_string();
-                    server_seen
-                        .lock()
-                        .expect("test lock poisoned")
-                        .get_mut(conn_idx)
-                        .expect("connection slot exists")
-                        .push(name.clone());
-                    sub_id += 1;
-                    let sid = format!("0x{sub_id:x}");
-                    let response = subscribe_confirmation_json(json.get("id").unwrap(), &sid);
-                    let _ = ws.send(Message::Text(response.to_string().into())).await;
-
-                    if name == "newHeads" {
-                        head_sid = Some(sid.clone());
-                    }
-
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-
-                    // Restore order across types is not deterministic: only notify
-                    // once newHeads has subscribed, regardless of arrival order.
-                    if let Some(head_sid) = head_sid.clone() {
-                        let notification = block_notification_json(&head_sid);
-                        let _ = ws
-                            .send(Message::Text(notification.to_string().into()))
-                            .await;
-                    }
-                }
+                serve_restore_requests(&mut ws, &server_seen, conn_idx, &restored).await?;
+                tokio::spawn(drain_socket(ws));
             }
 
             Ok::<(), Box<dyn std::error::Error>>(())
@@ -659,10 +611,9 @@ fn test_rpc_reconnect_mid_restore_cancel_recovers_both_types() {
             .expect("Should subscribe pool logs");
 
         // Drain both confirmations so both ids are live
-        let first = rpc_client.next_rpc_message().await;
-        assert!(first.is_ok(), "Should receive first block");
-        let second = rpc_client.next_rpc_message().await;
-        assert!(second.is_ok(), "Should receive second block");
+        expect_block(&mut rpc_client, 1).await;
+        expect_block(&mut rpc_client, 1).await;
+        wait_for_subscription_fence(&mut rpc_client).await;
 
         drive_reconnect(&registry, endpoint, &mut system_rx).await;
 
@@ -671,14 +622,14 @@ fn test_rpc_reconnect_mid_restore_cancel_recovers_both_types() {
         let mut restore = Box::pin(rpc_client.next_rpc_message());
         assert!(futures_util::poll!(&mut restore).is_pending());
         assert!(futures_util::poll!(&mut restore).is_pending());
+        tokio::time::timeout(Duration::from_secs(5), restored.notified())
+            .await
+            .expect("server did not receive a restored subscription");
+        assert_eq!(client_seen.lock().unwrap()[1].len(), 1);
         drop(restore);
 
-        // Drive normally: both types must be live exactly once
-        let msg = tokio::time::timeout(Duration::from_secs(5), rpc_client.next_rpc_message())
-            .await
-            .expect("timed out waiting for block after cancelled restore");
-        assert!(msg.is_ok(), "Should receive block after recovery completes");
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        expect_block(&mut rpc_client, 1).await;
+        wait_for_subscription_fence(&mut rpc_client).await;
 
         Ok(())
     });
@@ -710,91 +661,20 @@ fn test_rpc_reconnect_replaced_request_ignores_stale_confirmation() {
     let unsubscribes_seen = Arc::new(AtomicUsize::new(0));
     let server_subs = Arc::clone(&subscribes_seen);
     let server_unsubs = Arc::clone(&unsubscribes_seen);
+    let confirmation = Arc::new(tokio::sync::Notify::new());
+    let server_confirmation = Arc::clone(&confirmation);
     let mut sim = Builder::new().build();
 
     sim.host("rpc-node", move || {
         let server_subs = Arc::clone(&server_subs);
         let server_unsubs = Arc::clone(&server_unsubs);
+        let confirmation = Arc::clone(&server_confirmation);
+
         async move {
             let listener = net::TcpListener::bind("0.0.0.0:8545").await?;
 
-            // First connection: confirm the subscribe, then the client replaces it
-            if let Ok((stream, _)) = listener.accept().await
-                && let Ok(mut ws) = accept_async(stream).await
-            {
-                let mut sub_id = 0_u64;
-
-                loop {
-                    let next = tokio::time::timeout(Duration::from_millis(500), ws.next()).await;
-                    let Ok(Some(msg)) = next else { break };
-                    let Ok(Message::Text(text)) = msg else { break };
-
-                    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
-                        continue;
-                    };
-
-                    if json.get("method").and_then(|m| m.as_str()) == Some("eth_subscribe") {
-                        sub_id += 1;
-                        let sid = format!("0x{sub_id:x}");
-                        let response = subscribe_confirmation_json(json.get("id").unwrap(), &sid);
-                        let _ = ws.send(Message::Text(response.to_string().into())).await;
-                    }
-                }
-            }
-
-            // Second connection: the stale confirmation must not unsubscribe here
-            if let Ok((stream, _)) = listener.accept().await
-                && let Ok(mut ws) = accept_async(stream).await
-            {
-                let mut sub_id = 0_u64;
-                let mut live: Vec<String> = Vec::new();
-
-                loop {
-                    let next = tokio::time::timeout(Duration::from_millis(500), ws.next()).await;
-
-                    let Ok(Some(msg)) = next else {
-                        // Quiet: notify each live subscription once more
-                        for sid in live.clone() {
-                            let notification = block_notification_json(&sid);
-                            let _ = ws
-                                .send(Message::Text(notification.to_string().into()))
-                                .await;
-                        }
-
-                        break;
-                    };
-
-                    let Ok(Message::Text(text)) = msg else { break };
-
-                    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
-                        continue;
-                    };
-
-                    if json.get("method").and_then(|m| m.as_str()) == Some("eth_subscribe") {
-                        server_subs.fetch_add(1, Ordering::SeqCst);
-                        sub_id += 1;
-                        let sid = format!("0x{sub_id:x}");
-                        live.push(sid.clone());
-                        let response = subscribe_confirmation_json(json.get("id").unwrap(), &sid);
-                        let _ = ws.send(Message::Text(response.to_string().into())).await;
-                        let notification = block_notification_json(&sid);
-                        let _ = ws
-                            .send(Message::Text(notification.to_string().into()))
-                            .await;
-                    } else if json.get("method").and_then(|m| m.as_str()) == Some("eth_unsubscribe")
-                    {
-                        server_unsubs.fetch_add(1, Ordering::SeqCst);
-
-                        if let Some(sid) = json
-                            .get("params")
-                            .and_then(|p| p.get(0))
-                            .and_then(|s| s.as_str())
-                        {
-                            live.retain(|live_sid| live_sid != sid);
-                        }
-                    }
-                }
-            }
+            queue_old_confirmation(&listener, &confirmation).await?;
+            observe_recovery(&listener, &server_subs, &server_unsubs).await?;
 
             Ok::<(), Box<dyn std::error::Error>>(())
         }
@@ -821,8 +701,9 @@ fn test_rpc_reconnect_replaced_request_ignores_stale_confirmation() {
             .subscribe_blocks()
             .await
             .expect("Should subscribe");
-        // Let the confirmation arrive without consuming it
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::timeout(Duration::from_secs(5), confirmation.notified())
+            .await
+            .expect("old subscription confirmation did not reach the client");
 
         // Replace the subscription on the new connection before draining
         drive_reconnect(&registry, endpoint, &mut system_rx).await;
@@ -837,14 +718,8 @@ fn test_rpc_reconnect_replaced_request_ignores_stale_confirmation() {
             .expect("Should resubscribe");
 
         // The replacement stays live: no stale unsubscribe may cancel it
-        let first = tokio::time::timeout(Duration::from_secs(5), rpc_client.next_rpc_message())
-            .await
-            .expect("timed out waiting for first block");
-        assert!(first.is_ok(), "Should receive first block");
-        let second = tokio::time::timeout(Duration::from_secs(5), rpc_client.next_rpc_message())
-            .await
-            .expect("timed out waiting for second block");
-        assert!(second.is_ok(), "Should receive second block");
+        expect_block(&mut rpc_client, 1).await;
+        wait_for_subscription_fence(&mut rpc_client).await;
 
         Ok(())
     });
@@ -868,101 +743,25 @@ fn test_rpc_reconnect_pruned_request_ignores_stale_confirmation() {
     let unsubscribes_seen = Arc::new(AtomicUsize::new(0));
     let server_subs = Arc::clone(&subscribes_seen);
     let server_unsubs = Arc::clone(&unsubscribes_seen);
+    let confirmation = Arc::new(tokio::sync::Notify::new());
+    let server_confirmation = Arc::clone(&confirmation);
     let mut sim = Builder::new().build();
 
     sim.host("rpc-node", move || {
         let server_subs = Arc::clone(&server_subs);
         let server_unsubs = Arc::clone(&server_unsubs);
+        let confirmation = Arc::clone(&server_confirmation);
+
         async move {
             let listener = net::TcpListener::bind("0.0.0.0:8545").await?;
 
-            // First connection: the client only passes through it
-            if let Ok((stream, _)) = listener.accept().await
-                && let Ok(mut ws) = accept_async(stream).await
-            {
-                loop {
-                    let next = tokio::time::timeout(Duration::from_millis(500), ws.next()).await;
-                    let Ok(Some(msg)) = next else { break };
-                    let Ok(Message::Text(_)) = msg else { break };
-                }
-            }
+            // The first connection carries no subscriptions
+            let (stream, _) = listener.accept().await?;
+            let socket = accept_async(stream).await?;
+            tokio::spawn(drain_socket(socket));
 
-            // Second connection: confirm the subscribe, then the client moves on
-            if let Ok((stream, _)) = listener.accept().await
-                && let Ok(mut ws) = accept_async(stream).await
-            {
-                let mut sub_id = 0_u64;
-
-                loop {
-                    let next = tokio::time::timeout(Duration::from_millis(500), ws.next()).await;
-                    let Ok(Some(msg)) = next else { break };
-                    let Ok(Message::Text(text)) = msg else { break };
-
-                    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
-                        continue;
-                    };
-
-                    if json.get("method").and_then(|m| m.as_str()) == Some("eth_subscribe") {
-                        sub_id += 1;
-                        let sid = format!("0x{sub_id:x}");
-                        let response = subscribe_confirmation_json(json.get("id").unwrap(), &sid);
-                        let _ = ws.send(Message::Text(response.to_string().into())).await;
-                    }
-                }
-            }
-
-            // Third connection: the pruned confirmation must not unsubscribe here
-            if let Ok((stream, _)) = listener.accept().await
-                && let Ok(mut ws) = accept_async(stream).await
-            {
-                let mut sub_id = 0_u64;
-                let mut live: Vec<String> = Vec::new();
-
-                loop {
-                    let next = tokio::time::timeout(Duration::from_millis(500), ws.next()).await;
-
-                    let Ok(Some(msg)) = next else {
-                        for sid in live.clone() {
-                            let notification = block_notification_json(&sid);
-                            let _ = ws
-                                .send(Message::Text(notification.to_string().into()))
-                                .await;
-                        }
-
-                        break;
-                    };
-
-                    let Ok(Message::Text(text)) = msg else { break };
-
-                    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
-                        continue;
-                    };
-
-                    if json.get("method").and_then(|m| m.as_str()) == Some("eth_subscribe") {
-                        server_subs.fetch_add(1, Ordering::SeqCst);
-                        sub_id += 1;
-                        let sid = format!("0x{sub_id:x}");
-                        live.push(sid.clone());
-                        let response = subscribe_confirmation_json(json.get("id").unwrap(), &sid);
-                        let _ = ws.send(Message::Text(response.to_string().into())).await;
-                        let notification = block_notification_json(&sid);
-                        let _ = ws
-                            .send(Message::Text(notification.to_string().into()))
-                            .await;
-                    } else if json.get("method").and_then(|m| m.as_str()) == Some("eth_unsubscribe")
-                    {
-                        server_unsubs.fetch_add(1, Ordering::SeqCst);
-
-                        if let Some(sid) = json
-                            .get("params")
-                            .and_then(|p| p.get(0))
-                            .and_then(|s| s.as_str())
-                        {
-                            live.retain(|live_sid| live_sid != sid);
-                        }
-                    }
-                }
-            }
+            queue_old_confirmation(&listener, &confirmation).await?;
+            observe_recovery(&listener, &server_subs, &server_unsubs).await?;
 
             Ok::<(), Box<dyn std::error::Error>>(())
         }
@@ -992,20 +791,15 @@ fn test_rpc_reconnect_pruned_request_ignores_stale_confirmation() {
             .subscribe_blocks()
             .await
             .expect("Should subscribe");
-        // Let the confirmation arrive without consuming it
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::timeout(Duration::from_secs(5), confirmation.notified())
+            .await
+            .expect("old subscription confirmation did not reach the client");
 
         // Move to the third connection, then drain the backlog
         drive_reconnect(&registry, endpoint, &mut system_rx).await;
 
-        let first = tokio::time::timeout(Duration::from_secs(5), rpc_client.next_rpc_message())
-            .await
-            .expect("timed out waiting for first block");
-        assert!(first.is_ok(), "Should receive first block");
-        let second = tokio::time::timeout(Duration::from_secs(5), rpc_client.next_rpc_message())
-            .await
-            .expect("timed out waiting for second block");
-        assert!(second.is_ok(), "Should receive second block");
+        expect_block(&mut rpc_client, 1).await;
+        wait_for_subscription_fence(&mut rpc_client).await;
 
         Ok(())
     });
@@ -1021,4 +815,218 @@ fn test_rpc_reconnect_pruned_request_ignores_stale_confirmation() {
         0,
         "Pruned confirmation must not unsubscribe on the new connection"
     );
+}
+
+async fn serve_restore_requests(
+    socket: &mut WebSocketStream<net::TcpStream>,
+    server_seen: &Mutex<Vec<Vec<String>>>,
+    conn_idx: usize,
+    restored: &tokio::sync::Notify,
+) -> Result<(), tokio_tungstenite::tungstenite::Error> {
+    let mut sub_id = 0_u64;
+    let mut head_sid: Option<String> = None;
+
+    loop {
+        let Some(Ok(msg)) = socket.next().await else {
+            break;
+        };
+
+        let Message::Text(text) = msg else { continue };
+
+        let Ok(json) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+
+        if acknowledge_subscription_fence(socket, &json).await? {
+            break;
+        }
+
+        if json["method"] != "eth_subscribe" {
+            continue;
+        }
+
+        let name = json
+            .get("params")
+            .and_then(|p| p.get(0))
+            .and_then(|n| n.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        server_seen
+            .lock()
+            .expect("test lock poisoned")
+            .get_mut(conn_idx)
+            .expect("connection slot exists")
+            .push(name.clone());
+        sub_id += 1;
+        let sid = format!("0x{sub_id:x}");
+        let response = subscribe_confirmation_json(json.get("id").unwrap(), &sid);
+        let _ = socket
+            .send(Message::Text(response.to_string().into()))
+            .await;
+
+        if name == "newHeads" {
+            head_sid = Some(sid);
+        }
+
+        if conn_idx == 1 && sub_id == 1 {
+            restored.notify_one();
+        }
+
+        // On recovery, the block follows both confirmations regardless of restore order
+        if let Some(head_sid) = head_sid.as_deref()
+            && (conn_idx == 0 || sub_id == 2)
+        {
+            let notification = block_notification_json(head_sid);
+            let _ = socket
+                .send(Message::Text(notification.to_string().into()))
+                .await;
+        }
+    }
+
+    Ok(())
+}
+
+async fn expect_block(rpc_client: &mut CoreBlockchainRpcClient, number: u64) {
+    let message = tokio::time::timeout(Duration::from_secs(5), rpc_client.next_rpc_message())
+        .await
+        .expect("timed out waiting for block")
+        .unwrap();
+
+    let BlockchainMessage::Block(block) = message else {
+        panic!("expected a block notification, received {message:?}");
+    };
+
+    assert_eq!(block.number, number);
+}
+
+async fn wait_for_subscription_fence(rpc_client: &mut CoreBlockchainRpcClient) {
+    let fence_event = RpcEventType::PoolMint(DexType::UniswapV3);
+    rpc_client
+        .subscribe_pool_events(
+            fence_event,
+            &[address!("0x2222222222222222222222222222222222222222")],
+            SUBSCRIPTION_FENCE_TOPIC.to_owned(),
+        )
+        .await
+        .unwrap();
+
+    // The ordered reply proves the server has processed every earlier request
+    let reply = tokio::time::timeout(Duration::from_secs(5), rpc_client.wait_on_rpc_channel())
+        .await
+        .expect("timed out waiting for the subscription fence")
+        .expect("RPC channel closed before the subscription fence")
+        .into_text()
+        .unwrap();
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["result"], SUBSCRIPTION_FENCE_ID);
+
+    // The confirmation was read directly, so clear the pending request before any reconnect
+    rpc_client
+        .subscribe_pool_events(fence_event, &[], SUBSCRIPTION_FENCE_TOPIC.to_owned())
+        .await
+        .unwrap();
+}
+
+async fn acknowledge_subscription_fence(
+    socket: &mut WebSocketStream<net::TcpStream>,
+    request: &Value,
+) -> Result<bool, tokio_tungstenite::tungstenite::Error> {
+    if request["method"] != "eth_subscribe"
+        || request["params"][1]["topics"][0] != SUBSCRIPTION_FENCE_TOPIC
+    {
+        return Ok(false);
+    }
+
+    let response = subscribe_confirmation_json(&request["id"], SUBSCRIPTION_FENCE_ID);
+    socket
+        .send(Message::Text(response.to_string().into()))
+        .await?;
+    Ok(true)
+}
+
+async fn queue_old_confirmation(
+    listener: &net::TcpListener,
+    confirmation: &tokio::sync::Notify,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (stream, _) = listener.accept().await?;
+    let mut socket = accept_async(stream).await?;
+    let request: Value = serde_json::from_str(&socket.next().await.unwrap()?.into_text()?)?;
+    assert_eq!(request["method"], "eth_subscribe");
+    let response = subscribe_confirmation_json(&request["id"], "0x1");
+    socket
+        .send(Message::Text(response.to_string().into()))
+        .await?;
+
+    await_client_pong(&mut socket).await?;
+    confirmation.notify_one();
+
+    tokio::spawn(drain_socket(socket));
+    Ok(())
+}
+
+async fn await_client_pong(
+    socket: &mut WebSocketStream<net::TcpStream>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // A pong proves the client reader has handled the preceding frames
+    let payload = b"queued".to_vec();
+    socket.send(Message::Ping(payload.clone().into())).await?;
+    while let Some(message) = socket.next().await {
+        if let Message::Pong(received) = message? {
+            assert_eq!(received.as_ref(), payload.as_slice());
+            return Ok(());
+        }
+    }
+
+    Err("socket closed before acknowledging queued frames".into())
+}
+
+async fn drain_socket(mut socket: WebSocketStream<net::TcpStream>) {
+    while let Some(Ok(message)) = socket.next().await {
+        if message.is_close() {
+            break;
+        }
+    }
+}
+
+async fn observe_recovery(
+    listener: &net::TcpListener,
+    subscribes: &AtomicUsize,
+    unsubscribes: &AtomicUsize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (stream, _) = listener.accept().await?;
+    let mut socket = accept_async(stream).await?;
+    let mut next_id = 0;
+
+    while let Some(Ok(message)) = socket.next().await {
+        let Message::Text(text) = message else {
+            continue;
+        };
+
+        let request: Value = serde_json::from_str(&text)?;
+        if acknowledge_subscription_fence(&mut socket, &request).await? {
+            continue;
+        }
+
+        match request["method"].as_str() {
+            Some("eth_subscribe") => {
+                subscribes.fetch_add(1, Ordering::SeqCst);
+                next_id += 1;
+                let sid = format!("0x{next_id:x}");
+                let response = subscribe_confirmation_json(&request["id"], &sid);
+                socket
+                    .send(Message::Text(response.to_string().into()))
+                    .await?;
+                let notification = block_notification_json(&sid);
+                socket
+                    .send(Message::Text(notification.to_string().into()))
+                    .await?;
+            }
+            Some("eth_unsubscribe") => {
+                unsubscribes.fetch_add(1, Ordering::SeqCst);
+            }
+            method => panic!("unexpected RPC method: {method:?}"),
+        }
+    }
+
+    Ok(())
 }

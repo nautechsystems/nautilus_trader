@@ -1196,7 +1196,6 @@ pub(crate) mod tests {
             collections::{HashMap, VecDeque},
             net::SocketAddr,
             sync::Arc,
-            time::Duration,
         };
 
         use alloy::{consensus::TxEnvelope, eips::eip2718::Decodable2718, primitives::TxKind};
@@ -1216,7 +1215,6 @@ pub(crate) mod tests {
             call_responses: HashMap<String, String>,
             contract_call_responses: HashMap<(String, String), String>,
             call_response_sequences: ResponseSequences<String>,
-            sleep_methods: HashMap<String, Duration>,
             response_releases: HashMap<String, Arc<tokio::sync::Semaphore>>,
             requests: Arc<Mutex<Vec<Value>>>,
             sent_raw_transaction: Arc<Mutex<Option<String>>>,
@@ -1337,14 +1335,6 @@ pub(crate) mod tests {
                 self
             }
 
-            /// Delays responses to `method` by `duration`, simulating an unresponsive node.
-            #[cfg(feature = "hypersync")]
-            #[must_use]
-            pub(crate) fn with_sleep(mut self, method: &str, duration: Duration) -> Self {
-                self.sleep_methods.insert(method.to_string(), duration);
-                self
-            }
-
             /// Blocks each response until it consumes one semaphore permit
             #[cfg(feature = "hypersync")]
             #[must_use]
@@ -1374,10 +1364,6 @@ pub(crate) mod tests {
                 && let Some(raw) = request["params"][0].as_str()
             {
                 *state.sent_raw_transaction.lock() = Some(raw.to_string());
-            }
-
-            if let Some(duration) = state.sleep_methods.get(method) {
-                tokio::time::sleep(*duration).await;
             }
 
             if let Some(release) = state.response_releases.get(method) {

@@ -1161,6 +1161,7 @@ pub(crate) mod tests {
     };
 
     use alloy::primitives::{B256, I256, U160, U256, address};
+    use anyhow::Context;
     use futures_util::TryStreamExt;
     use nautilus_core::UnixNanos;
     use nautilus_infrastructure::sql::pg::{PostgresConnectOptions, get_postgres_connect_options};
@@ -2906,12 +2907,15 @@ pub(crate) mod tests {
             );
             admin_pool.close().await;
             connect_options = postgres_test_connect_options(&config);
-            let Some(postgres_pool) =
-                connect_cache_test_pool(connect_options.clone(), "postgres").await
-            else {
-                return Err(e);
-            };
-            admin_pool = postgres_pool;
+            admin_pool = test_pool_options()
+                .max_connections(1)
+                .min_connections(0)
+                .connect_with(connect_options.clone())
+                .await
+                .with_context(|| {
+                    format!("failed to connect as postgres after cache test schema creation failed: {e:#}")
+                })?;
+
             create_cache_test_schema(&admin_pool, &schema_name).await?;
         }
 

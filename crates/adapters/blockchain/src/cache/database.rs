@@ -7705,9 +7705,9 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     use anyhow::Context;
-    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions};
 
-    use super::{BlockchainCacheDatabase, ExecutionVerifiedHeader};
+    use super::{BlockchainCacheDatabase, ExecutionPayloadLease, ExecutionVerifiedHeader};
     use crate::rpc::verification::VERIFICATION_SCHEMA_VERSION;
 
     pub(crate) struct ExecutionVerificationResume {
@@ -7720,6 +7720,22 @@ pub(crate) mod tests {
         pg_options: PgConnectOptions,
     ) -> anyhow::Result<BlockchainCacheDatabase> {
         connect_test_database_with_pool_options(pg_options, test_pool_options()).await
+    }
+
+    impl ExecutionPayloadLease {
+        pub(crate) async fn backend_pid(&mut self) -> i32 {
+            let Self {
+                _transaction: transaction,
+            } = self;
+            postgres_backend_pid(transaction).await
+        }
+    }
+
+    pub(crate) async fn postgres_backend_pid(connection: &mut PgConnection) -> i32 {
+        sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(connection)
+            .await
+            .unwrap()
     }
 
     pub(crate) fn test_pool_options() -> PgPoolOptions {
