@@ -1553,6 +1553,8 @@ impl InteractiveBrokersExecutionClient {
             return Ok(());
         };
 
+        let size_increment = instrument.size_increment();
+
         {
             let mut state = orders.lock()?;
             if let Some(order) = state.active_orders.get_mut(&order_data.order_id) {
@@ -1566,7 +1568,7 @@ impl InteractiveBrokersExecutionClient {
                 if order
                     .pending_modify
                     .as_ref()
-                    .is_some_and(|pending| pending.matches(&order_data.order))
+                    .is_some_and(|pending| pending.matches(&order_data.order, size_increment))
                 {
                     order.pending_modify = None;
                 }

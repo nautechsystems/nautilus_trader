@@ -395,18 +395,27 @@ pub(super) struct PendingModifyValues {
     pub(super) trail_stop_price: Option<f64>,
 }
 
+const AMENDMENT_TOLERANCE: f64 = 1e-9;
+
 impl PendingModifyValues {
-    pub(super) fn matches(&self, order: &ibapi::orders::Order) -> bool {
-        const EPS: f64 = 1e-9;
-        let approx = |a: f64, b: f64| (a - b).abs() <= EPS;
+    pub(super) fn matches(&self, order: &ibapi::orders::Order, size_increment: Quantity) -> bool {
+        let quantity_matches = self.total_quantity.is_none_or(|requested| {
+            let reported = order.total_quantity;
+            let scale = requested.abs().max(reported.abs());
+            let tolerance = AMENDMENT_TOLERANCE + 8.0 * f64::EPSILON * scale;
+
+            // Cap the rounding allowance to distinguish adjacent valid order sizes
+            let tolerance = tolerance.min(size_increment.as_f64() * 0.5);
+            (requested - reported).abs() <= tolerance
+        });
 
         let reflects = |requested: Option<f64>, reported: Option<f64>| {
             requested.is_none_or(|requested| {
-                reported.is_some_and(|reported| approx(requested, reported))
+                reported.is_some_and(|reported| (requested - reported).abs() <= AMENDMENT_TOLERANCE)
             })
         };
 
-        reflects(self.total_quantity, Some(order.total_quantity))
+        quantity_matches
             && reflects(self.limit_price, order.limit_price)
             && reflects(self.aux_price, order.aux_price)
             && reflects(self.trail_stop_price, order.trail_stop_price)
