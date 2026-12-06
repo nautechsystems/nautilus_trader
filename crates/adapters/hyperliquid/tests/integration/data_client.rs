@@ -70,7 +70,7 @@ use nautilus_live::{
 };
 use nautilus_model::{
     data::{
-        BarType, CustomData, Data, DataType, InstrumentStatus, OrderBookDeltas, OrderBookDepth,
+        Bar, BarType, CustomData, Data, DataType, InstrumentStatus, OrderBookDeltas, OrderBookDepth,
     },
     enums::{BookAction, BookType, MarketStatusAction, RecordFlag},
     identifiers::{InstrumentId, TraderId},
@@ -4733,6 +4733,249 @@ async fn test_data_client_request_bars_filters_unfinished_candle() {
     }
 
     client.disconnect().await.unwrap();
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SpawnedRequest {
+    Bars,
+    Trades,
+    PublicTrades,
+    FundingRates,
+    BookSnapshot,
+}
+
+fn submit_spawned_request(
+    client: &HyperliquidDataClient,
+    kind: SpawnedRequest,
+) -> anyhow::Result<UUID4> {
+    let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let request_id = UUID4::new();
+    let client_id = Some(*HYPERLIQUID_CLIENT_ID);
+    let ts_init = UnixNanos::default();
+
+    match kind {
+        SpawnedRequest::Bars => client.request_bars(RequestBars::new(
+            BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL"),
+            None,
+            None,
+            None,
+            client_id,
+            request_id,
+            ts_init,
+            None,
+        )),
+        SpawnedRequest::Trades => client.request_trades(RequestTrades::new(
+            instrument_id,
+            None,
+            None,
+            None,
+            client_id,
+            request_id,
+            ts_init,
+            None,
+        )),
+        SpawnedRequest::PublicTrades => client.request_data(RequestCustomData::new(
+            *HYPERLIQUID_CLIENT_ID,
+            public_trade_data_type(instrument_id),
+            None,
+            None,
+            None,
+            request_id,
+            ts_init,
+            None,
+        )),
+        SpawnedRequest::FundingRates => client.request_funding_rates(RequestFundingRates::new(
+            instrument_id,
+            None,
+            None,
+            None,
+            client_id,
+            request_id,
+            ts_init,
+            None,
+        )),
+        SpawnedRequest::BookSnapshot => client.request_book_snapshot(RequestBookSnapshot::new(
+            instrument_id,
+            None,
+            client_id,
+            request_id,
+            ts_init,
+            None,
+        )),
+    }?;
+
+    Ok(request_id)
+}
+
+#[rstest]
+#[case::bars(SpawnedRequest::Bars)]
+#[case::trades(SpawnedRequest::Trades)]
+#[case::public_trades(SpawnedRequest::PublicTrades)]
+#[case::funding_rates(SpawnedRequest::FundingRates)]
+#[case::book_snapshot(SpawnedRequest::BookSnapshot)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_data_client_request_failure_completes_request(#[case] kind: SpawnedRequest) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    set_data_event_sender(tx);
+    let config = create_data_client_config(addr);
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+    drain_initial_events(&mut rx).await;
+
+    *state.reject_info_requests.lock().await = true;
+    let id = submit_spawned_request(&client, kind).unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("failed request must complete")
+        .unwrap();
+    let DataEvent::RequestFailed(failure) = event else {
+        panic!("expected request failure, was {event:?}");
+    };
+    assert_eq!(failure.request_id, id);
+    assert!(
+        failure.reason.contains("request failed"),
+        "{}",
+        failure.reason
+    );
+    assert!(failure.response.is_none());
+
+    client.disconnect().await.unwrap();
+    let before = *state.info_request_count.lock().await;
+    assert!(submit_spawned_request(&client, kind).is_err());
+    assert_eq!(*state.info_request_count.lock().await, before);
+    assert!(rx.try_recv().is_err());
+}
+
+const SEEDED_BAR_TYPE: &str = "BTC-USD-PERP.HYPERLIQUID-1-TICK-LAST-INTERNAL";
+
+#[derive(Debug)]
+struct BarRequestActor {
+    core: DataActorCore,
+    handle: LiveNodeHandle,
+    trade_messages: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    trade_updates: Arc<tokio::sync::Notify>,
+    request: Rc<RefCell<Option<UUID4>>>,
+    responses: Rc<RefCell<Vec<DataResponseEnvelope>>>,
+    bars: Rc<RefCell<Vec<Bar>>>,
+}
+
+nautilus_actor!(BarRequestActor);
+
+impl DataActor for BarRequestActor {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        let params: Params = serde_json::from_value(json!({
+            "bar_types": [SEEDED_BAR_TYPE],
+            "update_subscriptions": true,
+        }))?;
+
+        // Hyperliquid has no 2-minute candles, so the HTTP fetch fails after submission
+        let id = self.request_bars(
+            BarType::from("BTC-USD-PERP.HYPERLIQUID-2-MINUTE-LAST-EXTERNAL"),
+            None,
+            None,
+            None,
+            Some(*HYPERLIQUID_CLIENT_ID),
+            Some(params),
+        )?;
+        self.request.replace(Some(id));
+        self.subscribe_bars(
+            BarType::from(SEEDED_BAR_TYPE),
+            Some(*HYPERLIQUID_CLIENT_ID),
+            None,
+        );
+        Ok(())
+    }
+
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "hook errors are logged, so failed assertions must panic"
+    )]
+    fn on_data_response(&mut self, response: &DataResponseEnvelope) -> anyhow::Result<()> {
+        assert!(response.completed());
+        assert!(!self.core.is_pending_request(response.correlation_id()));
+        self.responses.borrow_mut().push(response.clone());
+
+        // Source data after the failed seed must reach the subscription live
+        self.trade_messages
+            .try_lock()
+            .map_err(anyhow::Error::from)?
+            .push(json!({
+                "channel": "trades",
+                "data": [{
+                    "coin": "BTC",
+                    "side": "A",
+                    "px": "98500.00",
+                    "sz": "0.25",
+                    "hash": "0xdef456",
+                    "time": 1_703_875_260_000_u64,
+                    "tid": 100_002_u64,
+                    "users": ["0xbuyer", "0xseller"]
+                }]
+            }));
+        self.trade_updates.notify_one();
+        Ok(())
+    }
+
+    fn on_bar(&mut self, bar: &Bar) -> anyhow::Result<()> {
+        self.bars.borrow_mut().push(*bar);
+        if bar.close == Price::from("98500.00") {
+            self.handle.stop();
+        }
+        Ok(())
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_bar_request_failure_completes_actor() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let request = Rc::new(RefCell::new(None));
+    let responses = Rc::new(RefCell::new(Vec::new()));
+    let bars = Rc::new(RefCell::new(Vec::new()));
+    let mut node = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Live)
+        .unwrap()
+        .with_name("HyperliquidBarRequests")
+        .with_reconciliation(false)
+        .with_delay_post_stop_secs(0)
+        .add_data_client(
+            None,
+            Box::new(HyperliquidDataClientFactory::new()),
+            Box::new(create_data_client_config(addr)),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+    node.add_actor(BarRequestActor {
+        core: DataActorCore::new(DataActorConfig::default()),
+        handle: node.handle(),
+        trade_messages: state.compact_messages.clone(),
+        trade_updates: state.compact_updates.clone(),
+        request: request.clone(),
+        responses: responses.clone(),
+        bars: bars.clone(),
+    })
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(15), node.run())
+        .await
+        .expect("failed bar request must complete")
+        .unwrap();
+    let responses = responses.borrow();
+    assert_eq!(responses.len(), 1);
+    assert_eq!(Some(*responses[0].correlation_id()), *request.borrow());
+    assert!(
+        responses[0]
+            .failure_reason()
+            .unwrap()
+            .contains("bar request failed")
+    );
+    assert!(responses[0].response().is_none());
+    assert!(bars.borrow().iter().any(|bar| {
+        bar.bar_type == BarType::from(SEEDED_BAR_TYPE) && bar.close == Price::from("98500.00")
+    }));
 }
 
 #[rstest]

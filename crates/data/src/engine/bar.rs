@@ -937,9 +937,13 @@ impl DataEngine {
                 aggregator.borrow_mut().set_aggregator_weak(aggregator_weak);
             } else {
                 aggregator.borrow_mut().set_clock(Rc::clone(&self.clock));
-                aggregator
-                    .borrow_mut()
-                    .start_timer(Some(Rc::clone(aggregator)));
+
+                // A stopped engine re-arms live timers in `start`
+                if !self.is_stopped {
+                    aggregator
+                        .borrow_mut()
+                        .start_timer(Some(Rc::clone(aggregator)));
+                }
             }
         }
 
