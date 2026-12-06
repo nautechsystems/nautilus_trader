@@ -858,7 +858,7 @@ mod tests {
 
     #[tokio::test]
     async fn change_canceled_before_dispatch_is_denied_without_a_write() {
-        let (mut submission, mut output) = submit::tests::pending();
+        let (mut submission, mut output, _) = submit::tests::pending();
         let order = &mut submission.order;
 
         let submitted = OrderSubmitted::new(
