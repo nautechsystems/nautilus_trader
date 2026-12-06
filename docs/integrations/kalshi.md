@@ -359,13 +359,24 @@ A nonempty starting `cursor` is rejected.
 
 ### Metadata refreshes
 
-The data client continues delivering WebSocket market data during periodic metadata scans. It starts
-the next scan one configured interval after the preceding full refresh completes.
+At startup, `connect()` waits synchronously for fresh instrument definitions before streaming begins.
 
-The client waits for REST at startup and after a new WebSocket generation, lifecycle subscription
-acknowledgment, lifecycle sequence gap, or selected lifecycle notification. The REST read finishes
-before the client processes subsequent books, quotes, or trades. A failed periodic scan or
-synchronous refresh stops the stream.
+After startup, lifecycle recovery runs in the background so WebSocket quotes, trades, and
+synchronized order book updates continue flowing without blocking on REST. Published market status
+can lag while background recovery is in progress.
+
+- **Triggers**: Selected `market_lifecycle_v2` notifications trigger a background refresh for that
+  instrument; WebSocket generation changes, lifecycle subscription acknowledgments, lifecycle
+  sequence gaps, and the periodic refresh timer run full scans across selected markets.
+- **Coalescing**: Overlapping `market_lifecycle_v2` notifications for an instrument coalesce into the
+  active refresh plus at most one follow-up refresh. Overlapping recovery triggers never interrupt an
+  active full scan before it reaches later markets; instead they coalesce into one follow-up scan
+  once the current scan finishes, resetting the periodic timer upon completion.
+- **Transient REST failures and retries**: Background refreshes log transient HTTP and transport
+  failures (such as `429`, `5xx`, network, or retry-budget errors) and retry with bounded delays
+  (`250 ms`, `500 ms`, `1 s`, `2 s`) while market data continues flowing.
+- **Fatal metadata errors**: Non-transient failures (including rejected market admission and
+  conflicting final settlement data) are treated as errors and stop the stream.
 
 ## Market data
 

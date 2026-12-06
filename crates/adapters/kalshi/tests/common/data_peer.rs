@@ -34,6 +34,7 @@ pub(super) struct Peer {
     pub(super) revision: Arc<AtomicUsize>,
     pub(super) market: Arc<Mutex<Option<Value>>>,
     pub(super) requests: Arc<AtomicUsize>,
+    pub(super) fail_requests: Arc<AtomicUsize>,
     pub(super) request_paths: Arc<Mutex<Vec<String>>>,
     pub(super) confirm: Arc<AtomicBool>,
     pub(super) early: Arc<AtomicBool>,
@@ -68,6 +69,8 @@ impl Peer {
         let market = Arc::new(Mutex::new(None::<Value>));
         let definition = Arc::clone(&market);
         let requests = Arc::new(AtomicUsize::new(0));
+        let fail_requests = Arc::new(AtomicUsize::new(0));
+        let failing = Arc::clone(&fail_requests);
         let request_paths = Arc::new(Mutex::new(Vec::new()));
         let paths = Arc::clone(&request_paths);
         let version = Arc::clone(&revision);
@@ -94,6 +97,7 @@ impl Peer {
                         let definition = Arc::clone(&definition);
                         let version = Arc::clone(&version);
                         let count = Arc::clone(&count);
+                        let failing = Arc::clone(&failing);
                         let response_release = Arc::clone(&response_release);
                         let request_observed = Arc::clone(&request_observed);
                         let responses = Arc::clone(&responses);
@@ -111,6 +115,23 @@ impl Peer {
                                 held.await;
                             }
                             responses.acquire().await.unwrap().forget();
+
+                            if failing
+                                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                                .is_ok()
+                            {
+                                let body = r#"{"error":{"code":"service_unavailable","message":"temporary outage"}}"#;
+                                let _ = stream
+                                    .write_all(
+                                        format!(
+                                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                            body.len()
+                                        )
+                                        .as_bytes(),
+                                    )
+                                    .await;
+                                return;
+                            }
 
                             let path = request
                                 .lines()
@@ -337,6 +358,7 @@ impl Peer {
             revision,
             market,
             requests,
+            fail_requests,
             request_paths,
             confirm,
             early,
