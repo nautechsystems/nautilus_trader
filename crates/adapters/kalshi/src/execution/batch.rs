@@ -258,9 +258,7 @@ async fn submit_orders(chunk: &[Submission], epoch: Option<(u64, u64)>) -> bool 
     );
 
     let result = http.create_batch(&request, false).await;
-    let complete = resolve_submissions(chunk, result);
-    let _ = first.refresh.send(PrivateStreamCommand::Refresh);
-    complete
+    resolve_submissions(chunk, result)
 }
 
 fn resolve_submissions(
@@ -272,6 +270,21 @@ fn resolve_submissions(
     let response = match result {
         Ok(response) => response,
         Err(e) => {
+            // A definitive whole-batch 429 rejection releases every hold
+            // at once; skip the recovery refresh (mirrors the single-order
+            // 429 fix in `Submission::resolve`).
+            if matches!(
+                &e,
+                KalshiHttpError::Venue { status: 429, .. }
+                    | KalshiHttpError::Http { status: 429, .. }
+                    | KalshiHttpError::Status(429)
+            ) {
+                for child in chunk {
+                    child.reject("rate limited (HTTP 429)", false);
+                }
+                return true;
+            }
+
             if matches!(submit::classify_failure(&e), CommandFailure::NotSent(_)) {
                 for child in chunk {
                     child.reject(&submit::rejection_reason(&e), false);
@@ -281,6 +294,7 @@ fn resolve_submissions(
                 log::warn!("Kalshi batch submission requires recovery: {e}");
             }
 
+            let _ = first.refresh.send(PrivateStreamCommand::Refresh);
             return false;
         }
     };
@@ -316,6 +330,7 @@ fn resolve_submissions(
         log::warn!("Kalshi batch submission contains unresolved item outcomes");
     }
 
+    let _ = first.refresh.send(PrivateStreamCommand::Refresh);
     complete
 }
 
@@ -675,5 +690,63 @@ mod tests {
         assert!(!chunk[0].ready.load(Ordering::Acquire));
         assert_eq!(chunk[0].state.lock().unwrap().epoch, None);
         assert!(output.try_recv().is_err());
+    }
+
+    #[test]
+    fn whole_batch_429_rejects_every_child_and_skips_refresh() {
+        use nautilus_common::messages::ExecutionEvent;
+        use nautilus_model::events::OrderEventAny;
+
+        let (mut first, mut first_output, mut first_refresh) = pending();
+        let (mut second, mut second_output, _) = pending();
+
+        for submission in [&mut first, &mut second] {
+            {
+                let mut state = submission.state.lock().unwrap();
+                state.ledger.refresh(Decimal::ONE, HashMap::new()).unwrap();
+                state
+                    .submit(
+                        &mut submission.order,
+                        Decimal::new(75, 2),
+                        None,
+                        &submission.emitter,
+                    )
+                    .unwrap();
+                state.epoch = Some(submission.epoch);
+            }
+            submission.ready.store(true, Ordering::Release);
+        }
+
+        let chunk = [first, second];
+        assert!(resolve_submissions(
+            &chunk,
+            Err(KalshiHttpError::Status(429))
+        ));
+
+        // A definitive whole-batch 429 rejection skips the recovery refresh.
+        assert!(first_refresh.try_recv().is_err());
+
+        for (submission, output) in [
+            (&chunk[0], &mut first_output),
+            (&chunk[1], &mut second_output),
+        ] {
+            let id = submission.order.client_order_id();
+            let state = submission.state.lock().unwrap();
+            assert_eq!(state.orders[&id].order.status(), OrderStatus::Rejected);
+            assert_eq!(
+                state.ledger.balance().unwrap().locked.as_decimal(),
+                Decimal::ZERO
+            );
+            let rejected: Vec<_> = std::iter::from_fn(|| output.try_recv().ok())
+                .filter_map(|event| match event {
+                    ExecutionEvent::Order(OrderEventAny::Rejected(event)) => Some(event),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(rejected.len(), 1);
+            assert_eq!(rejected[0].client_order_id, id);
+            assert_eq!(rejected[0].reason.as_str(), "rate limited (HTTP 429)");
+            assert!(!rejected[0].due_post_only);
+        }
     }
 }
