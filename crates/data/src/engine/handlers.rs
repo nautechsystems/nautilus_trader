@@ -15,11 +15,10 @@
 
 use std::{cell::RefCell, fmt::Debug, hash::Hash, rc::Rc};
 
-use ahash::AHashMap;
-use nautilus_common::msgbus::Handler;
+use nautilus_common::{cache::fifo::FifoCacheMap, msgbus::Handler};
 use nautilus_core::{UnixNanos, WeakCell};
 use nautilus_model::{
-    data::{Bar, BarType, QuoteTick, TradeTick},
+    data::{Bar, BarType, HasTsInit, QuoteTick, TradeTick},
     identifiers::{InstrumentId, TradeId},
 };
 use ustr::Ustr;
@@ -31,6 +30,10 @@ use crate::aggregation::{BarAggregator, SpreadQuoteAggregator};
 pub(super) const BAR_AGGREGATOR_PRIORITY: u32 = 5;
 
 const WARMING_UP: &str = "a warm-up in the engine is not yet released";
+
+/// The most counted historical keys a warm-up keeps, evicting the oldest, so a live copy of an
+/// evicted item is replayed.
+const WARMUP_HISTORY_CAPACITY: usize = 10_000;
 
 /// Holds live data back from a bar aggregator that is still replaying a historical request.
 ///
@@ -49,19 +52,19 @@ impl<T: WarmupData> WarmupBuffer<T> {
     pub(super) fn new() -> Self {
         Self(Rc::new(RefCell::new(Some(WarmupState {
             held: Vec::new(),
-            counted: AHashMap::new(),
+            counted: None,
         }))))
     }
 
     /// Holds `item` and returns `true` while warming up, otherwise returns `false`.
     fn hold(&self, item: &T) -> bool {
-        let mut warmup = self.0.borrow_mut();
-        let Some(warmup) = warmup.as_mut() else {
-            return false;
-        };
-
-        warmup.held.push(*item);
-        true
+        match self.0.borrow_mut().as_mut() {
+            Some(warmup) => {
+                warmup.held.push(*item);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Drops the held data and keeps holding.
@@ -78,45 +81,62 @@ impl<T: WarmupData> WarmupBuffer<T> {
         };
         let mut warmup = self.0.borrow_mut();
         let warmup = warmup.as_mut().expect(WARMING_UP);
-        *warmup.counted.entry(key).or_default() += 1;
+        let counted = warmup.counted.get_or_insert_with(FifoCacheMap::new);
+
+        match counted.get_mut(&key) {
+            Some(count) => *count += 1,
+            None => counted.insert(key, 1),
+        }
     }
 
-    /// Ends the warm-up and returns the held data the history did not deliver, in arrival order.
+    /// Ends the warm-up and returns the held data in arrival order.
     ///
-    /// Each counted historical item drops one held item with its key, so a second live copy of
-    /// one item is still replayed.
-    pub(super) fn release(&self) -> Vec<T> {
+    /// Each counted historical item turns one held item with its key into a skip, so a second
+    /// live copy of one item is still replayed.
+    pub(super) fn release(&self) -> Vec<Released<T>> {
         let WarmupState { held, mut counted } = self.0.borrow_mut().take().expect(WARMING_UP);
 
         held.into_iter()
-            .filter(|item| {
-                let Some(key) = item.warmup_key() else {
-                    return true;
-                };
+            .map(|item| {
+                let count = counted
+                    .as_mut()
+                    .zip(item.warmup_key())
+                    .and_then(|(counted, key)| counted.get_mut(&key));
 
-                match counted.get_mut(&key) {
+                match count {
                     Some(count) if *count > 0 => {
                         *count -= 1;
-                        false
+                        Released::Skip(item.ts_init())
                     }
-                    _ => true,
+                    _ => Released::Replay(item),
                 }
             })
             .collect()
     }
 }
 
-/// The live data held during a warm-up, and how many counted historical items have each key.
+/// A held item at the end of a warm-up.
+#[derive(Debug, PartialEq)]
+pub(super) enum Released<T> {
+    /// Data the history did not deliver, which the aggregator handles.
+    Replay(T),
+    /// The `ts_init` of a copy of a counted historical item, which only moves the aggregator's
+    /// time.
+    Skip(UnixNanos),
+}
+
+/// The live data held during a warm-up, and how many counted historical items have each key,
+/// indexed from the first one counted.
 #[derive(Debug)]
 struct WarmupState<T: WarmupData> {
     held: Vec<T>,
-    counted: AHashMap<T::Key, u32>,
+    counted: Option<FifoCacheMap<T::Key, u32, WARMUP_HISTORY_CAPACITY>>,
 }
 
 /// Data a [`WarmupBuffer`] can match against the history it is replayed with.
-pub(super) trait WarmupData: Copy {
+pub(super) trait WarmupData: Copy + HasTsInit {
     /// What identifies one venue item across its historical and live copies.
-    type Key: Eq + Hash + Debug;
+    type Key: Clone + Eq + Hash + Debug;
 
     /// Returns the key that confirms another copy of this item, or `None` if no field does.
     fn warmup_key(&self) -> Option<Self::Key>;
@@ -382,10 +402,11 @@ mod tests {
             trade("trade-1", 1_000, 1_500),
             trade("trade-2", 2_000, 2_500),
             trade("trade-2", 2_000, 2_600),
+            trade("trade-2", 2_000, 2_650),
             trade("trade-3", 2_000, 2_700),
             trade("trade-4", 3_000, 3_000),
         ],
-        vec![2, 3, 4],
+        vec![3, 4, 5],
     )]
     #[case::distinct_trade_before_copies_of_two_historical_trades(
         vec![
@@ -406,8 +427,19 @@ mod tests {
         }
         warmup.record_history(&trade("trade-1", 1_000, 1_000));
         warmup.record_history(&trade("trade-2", 2_000, 2_000));
+        warmup.record_history(&trade("trade-2", 2_000, 2_000));
 
-        let expected: Vec<TradeTick> = replayed.iter().map(|&i| held[i]).collect();
+        let expected: Vec<_> = held
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                if replayed.contains(&i) {
+                    Released::Replay(*item)
+                } else {
+                    Released::Skip(item.ts_init)
+                }
+            })
+            .collect();
         assert_eq!(warmup.release(), expected);
         assert!(!warmup.hold(&held[0]));
     }
@@ -439,7 +471,10 @@ mod tests {
         }
         warmup.record_history(&bar("1.00000", 60_000));
 
-        assert_eq!(warmup.release(), vec![newer]);
+        assert_eq!(
+            warmup.release(),
+            vec![Released::Skip(revised.ts_init), Released::Replay(newer)]
+        );
     }
 
     #[rstest]
@@ -463,6 +498,25 @@ mod tests {
         assert!(warmup.hold(&held));
         warmup.record_history(&bar);
 
-        assert_eq!(warmup.release(), vec![held]);
+        assert_eq!(warmup.release(), vec![Released::Replay(held)]);
+    }
+
+    #[rstest]
+    fn test_warmup_release_replays_copy_of_evicted_history() {
+        let warmup = WarmupBuffer::new();
+        let oldest = trade("trade-0", 1_000, 1_500);
+        let newest = trade("trade-last", 2_000, 2_500);
+        assert!(warmup.hold(&oldest));
+        assert!(warmup.hold(&newest));
+
+        for i in 0..WARMUP_HISTORY_CAPACITY {
+            warmup.record_history(&trade(&format!("trade-{i}"), 1_000, 1_000));
+        }
+        warmup.record_history(&trade("trade-last", 2_000, 2_000));
+
+        assert_eq!(
+            warmup.release(),
+            vec![Released::Replay(oldest), Released::Skip(newest.ts_init)]
+        );
     }
 }
