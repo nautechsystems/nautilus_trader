@@ -32,6 +32,7 @@ Released on TBD (UTC).
 ### Security
 
 - Fixed Redis ingress accepting account updates from writers without authority over the target account
+- Fixed Architect AX exposing session tokens in authentication errors and logs
 
 ### Fixes
 

@@ -31,7 +31,9 @@ use anyhow::Context;
 use http::Method;
 use jiff::{Timestamp, civil::Date};
 use nautilus_core::{
-    AtomicMap, AtomicTime, UUID4, nanos::UnixNanos, string::secret::SecretString,
+    AtomicMap, AtomicTime, UUID4,
+    nanos::UnixNanos,
+    string::secret::{REDACTED, SecretString},
     time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
@@ -47,7 +49,7 @@ use nautilus_model::{
 };
 use nautilus_network::{
     backoff::ExponentialBackoff,
-    http::{HttpClient, HttpRedirectPolicy, create_standard_nautilus_headers},
+    http::{HttpClient, HttpClientError, HttpRedirectPolicy, create_standard_nautilus_headers},
     ratelimiter::quota::Quota,
     retry::{RetryConfig, RetryError, RetryManager},
 };
@@ -404,19 +406,10 @@ impl AxRawHttpClient {
         let is_idempotent = matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
         let should_retry = |error: &AxHttpError| -> bool { is_idempotent && error.is_retryable() };
 
-        let create_error = |error: RetryError| -> AxHttpError {
-            match error {
-                RetryError::Canceled => {
-                    AxHttpError::Canceled("Adapter disconnecting or shutting down".to_string())
-                }
-                error => AxHttpError::NetworkError(error.to_string()),
-            }
-        };
-
         let cancel_token = self.cancellation_token.read().clone();
 
         self.retry_manager
-            .invocation(endpoint.as_str(), operation, should_retry, create_error)
+            .invocation(endpoint.as_str(), operation, should_retry, retry_error)
             .cancellation_token(&cancel_token)
             .execute()
             .await
@@ -554,17 +547,62 @@ impl AxRawHttpClient {
     ) -> Result<AxAuthenticateResponse, AxHttpError> {
         let request = AuthenticateApiKeyRequest::new(api_key, api_secret, expiration_seconds);
 
-        let body = serde_json::to_vec(&request)
-            .map_err(|e| AxHttpError::JsonError(format!("Failed to serialize request: {e}")))?;
+        let body = serde_json::to_string(&request)
+            .map(SecretString::from)
+            .map_err(|_| {
+                AxHttpError::JsonError("Failed to serialize authentication request".into())
+            })?;
 
-        self.send_request::<AxAuthenticateResponse, ()>(
-            Method::POST,
-            "/authenticate",
-            None,
-            Some(body),
-            false,
-        )
-        .await
+        let endpoint = "/authenticate";
+        let url = format!("{}{endpoint}", self.base_url);
+        let mut headers = Self::default_headers();
+        headers.insert("Content-Type".to_string(), "application/json".to_string());
+        let rate_limit_keys = Self::rate_limit_keys(endpoint);
+
+        let operation = || async {
+            let response = self
+                .client
+                .request_with_secret_body(
+                    Method::POST,
+                    url.clone(),
+                    None,
+                    Some(headers.clone()),
+                    body.clone(),
+                    None,
+                    Some(rate_limit_keys.clone()),
+                )
+                .await
+                .map_err(|e| {
+                    let message = match e {
+                        HttpClientError::TimeoutError(_) => "Authentication request timed out",
+                        _ => "Authentication HTTP request failed",
+                    };
+
+                    AxHttpError::NetworkError(message.to_string())
+                })?;
+
+            let status = response.status.as_u16();
+            if !response.status.is_success() {
+                return Err(AxHttpError::UnexpectedStatus {
+                    status,
+                    body: REDACTED.to_string(),
+                });
+            }
+
+            serde_json::from_slice(&response.body).map_err(|_| {
+                AxHttpError::JsonError(format!(
+                    "Failed to deserialize authentication response (HTTP {status})"
+                ))
+            })
+        };
+
+        let cancel_token = self.cancellation_token.read().clone();
+
+        self.retry_manager
+            .invocation(endpoint, operation, |_| false, retry_error)
+            .cancellation_token(&cancel_token)
+            .execute()
+            .await
     }
 
     /// Authenticates using stored credentials or environment variables.
@@ -1151,6 +1189,15 @@ impl AxRawHttpClient {
             true,
         )
         .await
+    }
+}
+
+fn retry_error(e: RetryError) -> AxHttpError {
+    match e {
+        RetryError::Canceled => {
+            AxHttpError::Canceled("Adapter disconnecting or shutting down".to_string())
+        }
+        e => AxHttpError::NetworkError(e.to_string()),
     }
 }
 
