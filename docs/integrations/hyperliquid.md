@@ -454,7 +454,7 @@ size. The clamp applies only when the `userFills` history is complete and under 
 Otherwise the adapter keeps the venue's quantity, and reconciliation can infer the missing fill.
 
 For this clamp, a single-order lookup fetches `userFills` only for a reduce-only order reported `Filled`.
-`QueryOrder` also reads fill history for [eligible ordinary filled orders](#order-fill-recovery).
+`QueryOrder` and `GenerateOrderStatusReport` also read fill history for [eligible ordinary filled orders](#order-fill-recovery).
 
 #### Command and direct requests
 
@@ -1764,7 +1764,8 @@ Upstream references:
 
 ## Order fill recovery
 
-`QueryOrder` recovers missed venue fills before forwarding a fully filled order's status report.
+`QueryOrder` and `GenerateOrderStatusReport` can recover missed venue fills for a fully filled order.
+Periodic open-order checks use `GenerateOrderStatusReport` for single-order lookups.
 
 ### Eligible orders
 
@@ -1772,7 +1773,9 @@ Recovery requires all of these conditions:
 
 - The order is a cached ordinary limit order sized in base currency and tracked by this client
   since submission, without reduce-only behavior or contingent relationships.
-- At query start, it has no modification history, no pending modify, and no applied fills.
+- At query start, it has no modification history or pending modify.
+- `QueryOrder` starts recovery only if the order has no applied fills. `GenerateOrderStatusReport`
+  can also recover a partially filled order if its cached fills match the venue trades.
 - At query start, it is open with one venue order ID, or submitted with none because its acceptance
   never arrived.
 - The venue reports the same order as `Filled`, with quantity and filled quantity equal to its
@@ -1785,19 +1788,24 @@ valid fill identities, complete unique-trade coverage, and no precision loss in 
 price, or fee. Identical records count once; conflicting records for one trade ID reject recovery.
 Complete coverage permits recovery even at the 2,000-fill response cap.
 
-The adapter emits validated fills in chronological order, then the ordinary status report. It discards them
-if the order binds to a different venue order ID than the report's, its terms change during the history read,
-or a modify is pending afterward.
-Engine deduplication handles live fills arriving during the request.
+The adapter emits validated fills in chronological order. `QueryOrder` then forwards the status report.
+`GenerateOrderStatusReport` returns an error after emitting the fills so reconciliation cannot infer
+fills while those events are queued. Open-order checks log this deferral as a targeted query warning.
+
+The adapter discards recovered fills if the order changes venue order ID or terms during the history
+read, or if a modify is pending afterward. `QueryOrder` still forwards the status in these cases.
+`GenerateOrderStatusReport` defers the lookup if the order changes or closes during the request,
+or if a concurrent fill conflicts with the recovered trades. If fills already booked before the lookup
+conflict with the recovered trades, the adapter falls back to the status alone. Engine deduplication
+handles matching live fills that arrive during the request.
 
 If the order passes these checks, an out-of-range commission on a matching fill causes the adapter
-to log the error and withhold the `Filled` report. A later query can recover the fills if the venue
+to log the error and withhold the `Filled` report. A later lookup can recover the fills if the venue
 returns valid commissions.
 
-For other recovery failures, the adapter forwards the status without recovery fills. This includes
-unavailable history, incomplete coverage, and rows for any order that the adapter cannot decode,
-resolve to an instrument, or convert to a report. Any inferred fill has no commission (see
-[Inferred-fill commissions](#inferred-fill-commissions)).
+Other fill-history failures fall back to the status alone. Examples include unavailable history,
+incomplete coverage, and rows for any order that the adapter cannot decode, resolve to an instrument,
+or convert to a report. Any inferred fill has no commission (see [Inferred-fill commissions](#inferred-fill-commissions)).
 
 ### Fees
 
@@ -1807,9 +1815,8 @@ reject recovery.
 
 ### Limits
 
-`GenerateOrderStatusReport` and mass-status collection do not trigger this recovery. It does not
-cover partial or canceled orders, replacement chains, unknown external orders, or orders reloaded
-after a restart.
+Recovery excludes bulk status and mass-status requests, orders the venue reports as partially filled or canceled,
+replacement chains, unknown external orders, and orders reloaded after a restart.
 
 Status and history reads are separate venue requests. Recovery cannot replace an execution inferred by another
 reconciliation before recovered fills apply, or repair its commission. It adds no pagination or retry loop.

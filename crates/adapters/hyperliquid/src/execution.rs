@@ -30,10 +30,13 @@ use nautilus_common::{
     cache::fifo::FifoCache,
     clients::{ExecutionClient, ExecutionReportTask},
     live::runner::get_exec_event_sender,
-    messages::execution::{
-        BatchCancelOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
-        GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
-        ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
+    messages::{
+        ExecutionReport as EngineExecutionReport,
+        execution::{
+            BatchCancelOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
+            GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
+            ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
+        },
     },
     msgbus::{InstrumentSubscription, TypedHandler, switchboard::get_instruments_pattern},
 };
@@ -2113,10 +2116,11 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 order.account_id() == Some(self.core.account_id)
                     && order.instrument_id() == cmd.instrument_id
                     && order.strategy_id() == cmd.strategy_id
+                    && order.filled_qty().is_zero()
+                    && order.trade_ids().is_empty()
             })
-            .and_then(|order| {
-                query_order_recovery_context(&order, venue_order_id, &dispatch_state)
-            });
+            .and_then(|order| order_fill_recovery(&order, venue_order_id, &dispatch_state))
+            .filter(|recovery| recovery.dispatch_venue_order_id == venue_order_id);
 
         self.spawn_task("query_order", async move {
             // Search open orders by cloid first so modify/cancel-replace
@@ -2179,13 +2183,12 @@ impl ExecutionClient for HyperliquidExecutionClient {
                         clamp_reduce_only_report_to_fills(&http_client, &account_address, &mut report)
                             .await;
 
-                        if let Some(context) = recovery_context {
+                        if let Some(recovery) = recovery_context {
                             recover_query_order_fills(
                                 &http_client,
                                 &account_address,
                                 &report,
-                                &context,
-                                venue_order_id,
+                                &recovery,
                                 &dispatch_state,
                                 &emitter,
                             )
@@ -2320,23 +2323,85 @@ impl ExecutionClient for HyperliquidExecutionClient {
         let cached_oid = self.cached_report_oid(cmd);
         let command = cmd.clone();
         let dispatch_state = self.ws_dispatch_state.clone();
+        let collection_state = dispatch_state.clone();
         let emitter = self.emitter.clone();
         let clock = self.clock;
+        let core = self.core.clone();
         let client_order_id = cmd.client_order_id;
+
+        let recovery = client_order_id.and_then(|id| {
+            let cache = core.cache();
+            let order = cache.order(&id)?;
+            let venue_order_id = cmd
+                .venue_order_id
+                .or_else(|| cache.venue_order_id(&id).copied());
+
+            if order.account_id() != Some(core.account_id)
+                || cmd
+                    .instrument_id
+                    .is_some_and(|id| id != order.instrument_id())
+            {
+                return None;
+            }
+
+            order_fill_recovery(&order, venue_order_id, &dispatch_state)
+        });
+
         Some(ExecutionReportTask::new(
             async move {
-                client?
+                let client = client?;
+                let report = client
                     .collect_order_status_report(&command, cached_oid)
-                    .await
+                    .await?;
+
+                let fills = match (&report, recovery) {
+                    (CollectedOrderReport::Oid(report), Some(recovery)) => {
+                        let evidence = collect_query_order_fill_evidence(
+                            &client.http_client,
+                            &client.account_address,
+                            report,
+                            &recovery,
+                            &collection_state,
+                        )
+                        .await;
+
+                        match evidence {
+                            OrderFillEvidence::Skipped => None,
+                            OrderFillEvidence::BindingChanged => anyhow::bail!(
+                                "order binding changed while recovering fills for {}",
+                                recovery.context.identity.client_order_id
+                            ),
+                            OrderFillEvidence::Collected(fills) => Some(fills.context(
+                                "matching venue fill commission cannot be represented as Money",
+                            )?),
+                        }
+                    }
+                    _ => None,
+                };
+
+                Ok((report, fills))
             },
-            move |report| {
-                finish_order_status_report(
+            move |(report, fills)| {
+                let report = finish_order_status_report(
                     report,
                     client_order_id,
                     &dispatch_state,
                     &emitter,
                     clock.get_time_ns(),
-                )
+                )?;
+
+                if let (Some(report), Some(fills), Some(recovery)) = (&report, fills, recovery) {
+                    finish_order_fill_recovery(
+                        &core,
+                        &dispatch_state,
+                        &emitter,
+                        report,
+                        &recovery,
+                        fills,
+                    )?;
+                }
+
+                Ok(report)
             },
         ))
     }
@@ -2382,17 +2447,11 @@ impl ExecutionClient for HyperliquidExecutionClient {
         &self,
         cmd: &GenerateOrderStatusReport,
     ) -> anyhow::Result<Option<OrderStatusReport>> {
-        let report = self
-            .report_client()?
-            .collect_order_status_report(cmd, self.cached_report_oid(cmd))
-            .await?;
-        finish_order_status_report(
-            report,
-            cmd.client_order_id,
-            &self.ws_dispatch_state,
-            &self.emitter,
-            self.clock.get_time_ns(),
-        )
+        let task = self
+            .generate_order_status_report_task(cmd)
+            .expect("Hyperliquid single-order report task");
+        task.collection.await;
+        (task.finish)()
     }
 
     async fn generate_order_status_reports(
@@ -2795,6 +2854,67 @@ fn finish_order_status_report(
         CollectedOrderReport::Oid(report) => Some(report),
         CollectedOrderReport::NotFound => None,
     })
+}
+
+fn finish_order_fill_recovery(
+    core: &ExecutionClientCore,
+    dispatch_state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    report: &OrderStatusReport,
+    recovery: &OrderFillRecovery,
+    fills: Vec<FillReport>,
+) -> anyhow::Result<()> {
+    let id = recovery.context.identity.client_order_id;
+    let cache = core.cache();
+    let order = cache
+        .order(&id)
+        .context("order disappeared during fill recovery")?;
+    anyhow::ensure!(
+        !order.is_closed()
+            && !order.is_pending_update()
+            && order.account_id() == Some(report.account_id)
+            && order
+                .venue_order_id()
+                .is_none_or(|oid| oid == report.venue_order_id)
+            && OrderContext::from(&*order) == recovery.context
+            && query_order_recovery_is_current(dispatch_state, recovery, report),
+        "order binding or terms changed while recovering fills for {id}"
+    );
+
+    if fills.is_empty() {
+        return Ok(());
+    }
+
+    // A same-leg stream fill can overlap recovery, but an inferred fill uses a different trade ID
+    let existing_fills_match = order.events_ref().iter().all(|event| match event {
+        OrderEventAny::Filled(existing) => fills.iter().any(|fill| {
+            existing.trade_id == fill.trade_id
+                && existing.last_qty == fill.last_qty
+                && existing.last_px == fill.last_px
+                && existing.commission == Some(fill.commission)
+        }),
+        _ => true,
+    });
+
+    if !existing_fills_match {
+        if order.events_ref().len() == recovery.event_count {
+            return Ok(());
+        }
+
+        anyhow::bail!("cached fills differ from recovered fills for {id}");
+    }
+
+    let applied_trades = order.trade_ids();
+
+    for fill in fills
+        .into_iter()
+        .filter(|fill| !applied_trades.contains(&&fill.trade_id))
+    {
+        emitter.try_send_execution_report(EngineExecutionReport::Fill(Box::new(fill)))?;
+    }
+
+    // The report consumer can reconcile before the queued fills reach the cache
+    anyhow::bail!("waiting for recovered fills to apply for {id}");
 }
 
 // Mass status clamps a reduce-only `Filled` report to its fills from its own fill sweep. The
@@ -3727,15 +3847,30 @@ impl StagedBracketState {
     }
 }
 
-fn query_order_recovery_context(
+#[derive(Clone, Copy)]
+struct OrderFillRecovery {
+    context: OrderContext,
+    venue_order_id: Option<VenueOrderId>,
+    dispatch_venue_order_id: Option<VenueOrderId>,
+    event_count: usize,
+}
+
+enum OrderFillEvidence {
+    Skipped,
+    BindingChanged,
+    Collected(anyhow::Result<Vec<FillReport>>),
+}
+
+fn order_fill_recovery(
     order: &OrderAny,
     venue_order_id: Option<VenueOrderId>,
     dispatch_state: &WsDispatchState,
-) -> Option<OrderContext> {
-    // A submitted order has no venue order ID until its acceptance arrives
-    let is_tracked_leg = match venue_order_id {
-        Some(_) => order.is_open() && order.venue_order_ids().len() == 1,
-        None => order.status() == OrderStatus::Submitted && order.venue_order_ids().is_empty(),
+) -> Option<OrderFillRecovery> {
+    let is_tracked_leg = match order.venue_order_ids().as_slice() {
+        [id] => order.is_open() && Some(**id) == venue_order_id,
+        [] if venue_order_id.is_some() => order.is_open() && !order.filled_qty().is_zero(),
+        [] => order.status() == OrderStatus::Submitted,
+        _ => false,
     };
 
     if order.order_type() != OrderType::Limit
@@ -3746,8 +3881,6 @@ fn query_order_recovery_context(
         || order.parent_order_id().is_some()
         || !is_tracked_leg
         || order.is_pending_update()
-        || !order.filled_qty().is_zero()
-        || !order.trade_ids().is_empty()
         || order.venue_order_id() != venue_order_id
         || order
             .events()
@@ -3759,25 +3892,69 @@ fn query_order_recovery_context(
 
     let client_order_id = order.client_order_id();
     let context = OrderContext::from(order);
+    let dispatch_venue_order_id = dispatch_state.cached_venue_order_id(&client_order_id);
+    // Acceptance can reach the cache and dispatch at different times
     if dispatch_state.lookup_context(&client_order_id) != Some(context)
-        || dispatch_state.cached_venue_order_id(&client_order_id) != venue_order_id
+        || venue_order_id
+            .zip(dispatch_venue_order_id)
+            .is_some_and(|(cached, dispatched)| cached != dispatched)
         || dispatch_state.has_pending_modify(&client_order_id)
     {
         return None;
     }
 
-    Some(context)
+    Some(OrderFillRecovery {
+        context,
+        venue_order_id,
+        dispatch_venue_order_id,
+        event_count: order.events_ref().len(),
+    })
 }
 
 async fn recover_query_order_fills(
     http_client: &HyperliquidHttpClient,
     account_address: &str,
     report: &OrderStatusReport,
-    context: &OrderContext,
-    venue_order_id: Option<VenueOrderId>,
+    recovery: &OrderFillRecovery,
     dispatch_state: &WsDispatchState,
     emitter: &ExecutionEventEmitter,
 ) -> anyhow::Result<()> {
+    let OrderFillEvidence::Collected(fills) = collect_query_order_fill_evidence(
+        http_client,
+        account_address,
+        report,
+        recovery,
+        dispatch_state,
+    )
+    .await
+    else {
+        return Ok(());
+    };
+
+    let client_order_id = recovery.context.identity.client_order_id;
+    if !query_order_recovery_is_current(dispatch_state, recovery, report) {
+        log::warn!(
+            "Discarding query fill recovery for {client_order_id}: order binding or terms changed"
+        );
+        return Ok(());
+    }
+
+    let fills = fills.with_context(|| format!("failed to recover fills for {client_order_id}"))?;
+    for fill in fills {
+        emitter.send_fill_report(fill);
+    }
+
+    Ok(())
+}
+
+async fn collect_query_order_fill_evidence(
+    http_client: &HyperliquidHttpClient,
+    account_address: &str,
+    report: &OrderStatusReport,
+    recovery: &OrderFillRecovery,
+    dispatch_state: &WsDispatchState,
+) -> OrderFillEvidence {
+    let context = &recovery.context;
     let client_order_id = context.identity.client_order_id;
     let cloid = http_client
         .cached_client_order_id_cloid(&client_order_id)
@@ -3794,38 +3971,47 @@ async fn recover_query_order_fills(
         || report
             .client_order_id
             .is_some_and(|id| id != client_order_id && id.as_str() != cloid_hex)
-        || is_binding_changed(dispatch_state, &client_order_id, venue_order_id, report)
+        || (recovery.dispatch_venue_order_id.is_none()
+            && recovery
+                .venue_order_id
+                .is_some_and(|id| id != report.venue_order_id))
     {
-        return Ok(());
+        return OrderFillEvidence::Skipped;
     }
 
-    let fills =
-        match collect_query_order_fills(http_client, account_address, report, context, cloid).await
-        {
-            Err(e) if !e.is::<FillCommissionError>() => {
-                log::warn!("Failed to recover fills for {client_order_id}: {e:#}");
-                return Ok(());
-            }
-            result => result,
-        };
-
-    // Admission does not own a leg across HTTP awaits; only unchanged bindings may recover
-    if dispatch_state.lookup_context(&client_order_id) != Some(*context)
-        || is_binding_changed(dispatch_state, &client_order_id, venue_order_id, report)
-        || dispatch_state.has_pending_modify(&client_order_id)
-    {
-        log::warn!(
-            "Discarding query fill recovery for {client_order_id}: order binding or terms changed"
-        );
-        return Ok(());
+    if is_binding_changed(
+        dispatch_state,
+        &client_order_id,
+        recovery.dispatch_venue_order_id,
+        report,
+    ) {
+        return OrderFillEvidence::BindingChanged;
     }
 
-    let fills = fills.with_context(|| format!("failed to recover fills for {client_order_id}"))?;
-    for fill in fills {
-        emitter.send_fill_report(fill);
+    match collect_query_order_fills(http_client, account_address, report, context, cloid).await {
+        Err(e) if !e.is::<FillCommissionError>() => {
+            log::warn!("Failed to recover fills for {client_order_id}: {e:#}");
+            OrderFillEvidence::Collected(Ok(Vec::new()))
+        }
+        result => OrderFillEvidence::Collected(result),
     }
+}
 
-    Ok(())
+fn query_order_recovery_is_current(
+    dispatch_state: &WsDispatchState,
+    recovery: &OrderFillRecovery,
+    report: &OrderStatusReport,
+) -> bool {
+    let context = &recovery.context;
+    let id = context.identity.client_order_id;
+    dispatch_state.lookup_context(&id) == Some(*context)
+        && !is_binding_changed(
+            dispatch_state,
+            &id,
+            recovery.dispatch_venue_order_id,
+            report,
+        )
+        && !dispatch_state.has_pending_modify(&id)
 }
 
 // Only a query that started without a venue order ID may still be unbound
