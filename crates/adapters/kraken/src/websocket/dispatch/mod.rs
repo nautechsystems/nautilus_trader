@@ -140,12 +140,12 @@ pub struct OrderIdentity {
     pub quantity: Quantity,
 }
 
-/// The price and trigger price dispatch last sent the engine for a tracked order, each `None` while
-/// unknown.
+/// The last prices dispatch sent the engine and whether Kraken still reports an absolute trigger.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct SentPrices {
     pub(crate) price: Option<Price>,
     pub(crate) trigger_price: Option<Price>,
+    trigger_price_is_absolute: bool,
 }
 
 /// A fill of an order restored at connect that dispatch sent the engine as a fill report during the
@@ -807,13 +807,16 @@ impl WsDispatchState {
     ) {
         let mut sent = self.sent_prices.entry(client_order_id).or_default();
         sent.price = price.or(sent.price);
-        sent.trigger_price = trigger_price.or(sent.trigger_price);
+        if let Some(trigger_price) = trigger_price {
+            sent.trigger_price = Some(trigger_price);
+            sent.trigger_price_is_absolute = true;
+        }
     }
 
-    /// Forgets the absolute trigger when Kraken restates it as an offset.
-    pub(crate) fn forget_sent_trigger_price(&self, client_order_id: ClientOrderId) {
+    /// Records Kraken's trigger price units while retaining the last price sent to the engine.
+    pub(crate) fn record_trigger_price_type(&self, client_order_id: ClientOrderId, absolute: bool) {
         if let Some(mut sent) = self.sent_prices.get_mut(&client_order_id) {
-            sent.trigger_price = None;
+            sent.trigger_price_is_absolute = absolute && sent.trigger_price.is_some();
         }
     }
 
@@ -1294,6 +1297,7 @@ mod tests {
             Some(SentPrices {
                 price: Some(Price::from("26599.9")),
                 trigger_price: None,
+                trigger_price_is_absolute: false,
             }),
         );
         assert!(

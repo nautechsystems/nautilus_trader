@@ -317,7 +317,6 @@ fn execution_inner(
     }
 }
 
-// A tracked fixed order's sent trigger is absolute. Explicit relative pricing invalidates it
 fn tracked_trigger_frame<'a>(
     exec: &'a KrakenWsExecutionData,
     client_order_id: Option<ClientOrderId>,
@@ -328,10 +327,7 @@ fn tracked_trigger_frame<'a>(
     };
 
     if let Some(price_type) = triggers.price_type.as_deref() {
-        if price_type != "static" {
-            state.forget_sent_trigger_price(client_order_id);
-        }
-
+        state.record_trigger_price_type(client_order_id, price_type == "static");
         return Cow::Borrowed(exec);
     }
 
@@ -339,7 +335,7 @@ fn tracked_trigger_frame<'a>(
         || triggers.price.is_none()
         || state
             .sent_prices(&client_order_id)
-            .is_none_or(|sent| sent.trigger_price.is_none())
+            .is_none_or(|sent| !sent.trigger_price_is_absolute)
     {
         return Cow::Borrowed(exec);
     }
@@ -2097,7 +2093,9 @@ mod tests {
     ) {
         let (state, cid) = tracked_state(order_type, sent_prices);
         let (emitter, mut rx) = emitter(true);
-        let recorded = state.sent_prices(&cid);
+        let recorded = state
+            .sent_prices(&cid)
+            .map(|sent| (sent.price, sent.trigger_price));
 
         dispatch(&entry, &state, &emitter);
 
@@ -2106,15 +2104,20 @@ mod tests {
         let (quantity, sent_prices) = match expected.first() {
             Some(Sent::Updated(quantity, price, trigger_price)) => (
                 *quantity,
-                Some(SentPrices {
-                    price: price.or(recorded.and_then(|sent| sent.price)),
-                    trigger_price: trigger_price.or(recorded.and_then(|sent| sent.trigger_price)),
-                }),
+                Some((
+                    price.or(recorded.and_then(|(price, _)| price)),
+                    trigger_price.or(recorded.and_then(|(_, trigger_price)| trigger_price)),
+                )),
             ),
             _ => (Quantity::from("1.0"), recorded),
         };
         assert_eq!(state.lookup_identity(&cid).unwrap().quantity, quantity);
-        assert_eq!(state.sent_prices(&cid), sent_prices);
+        assert_eq!(
+            state
+                .sent_prices(&cid)
+                .map(|sent| (sent.price, sent.trigger_price)),
+            sent_prices,
+        );
     }
 
     /// A restatement after the startup read that the engine's channel does not take leaves the
@@ -2137,6 +2140,7 @@ mod tests {
             Some(SentPrices {
                 price: Some(Price::from("26599.9")),
                 trigger_price: None,
+                trigger_price_is_absolute: false,
             }),
         );
 

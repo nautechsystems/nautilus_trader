@@ -16987,15 +16987,21 @@ fn only_order(harness: &ExecutionHarness) -> OrderAny {
     orders[0].clone()
 }
 
-/// A tracked stop's amendment that omits `order_type` moves the engine order's trigger and limit
-/// to the static prices it states.
+/// A tracked stop's amendment can omit the order type. An omitted trigger unit requires absolute
+/// price evidence, which an unchanged static snapshot can restore without an update.
 #[rstest]
-#[case::static_unit(Some("static"), false, "0.9125")]
-#[case::omitted_unit(None, false, "0.9125")]
-#[case::relative_unit_omitted(None, true, "0.9121")]
+#[case::static_unit(Some("static"), &[], "0.9125")]
+#[case::omitted_unit(None, &[], "0.9125")]
+#[case::relative_amend_unit_omitted(None, &[("amended", "pct", 5.0)], "0.9121")]
+#[case::relative_snapshot_unit_omitted(None, &[("new", "pct", 5.0)], "0.9121")]
+#[case::absolute_snapshot_restores_unit(
+    None,
+    &[("new", "pct", 5.0), ("new", "static", 0.9121)],
+    "0.9125",
+)]
 fn test_spot_tracked_stop_amended_without_order_type_moves_its_trigger(
     #[case] stated_unit: Option<&str>,
-    #[case] previous_relative: bool,
+    #[case] intervening_triggers: &[(&str, &str, f64)],
     #[case] expected_trigger: &str,
 ) {
     let instrument = usdc_eur_pair();
@@ -17049,15 +17055,24 @@ fn test_spot_tracked_stop_amended_without_order_type_moves_its_trigger(
         "triggers": {"reference": "last", "price": 0.9121, "price_type": "static"},
         "timestamp": "2026-01-01T00:00:01.000000Z",
     }));
-    let mut frames = vec![new, start];
-    if previous_relative {
-        frames.push(spot_frame(json!({
+    let mut events = dispatch_spot_frames(&[new, start], &state, &instrument);
+
+    for &(exec_type, price_type, trigger_price) in intervening_triggers {
+        let frame = spot_frame(json!({
             "order_id": venue_order_id,
-            "exec_type": "amended",
+            "exec_type": exec_type,
             "order_status": "new",
-            "triggers": {"reference": "last", "price": 5.0, "price_type": "pct"},
+            "order_qty": 5.0,
+            "triggers": {"reference": "last", "price": trigger_price, "price_type": price_type},
             "timestamp": "2026-01-01T00:00:01.100000Z",
-        })));
+        }));
+        let trigger_events = dispatch_spot_frames(&[frame], &state, &instrument);
+
+        if exec_type == "new" {
+            assert!(trigger_events[0].is_empty());
+        }
+
+        events.extend(trigger_events);
     }
 
     let mut amended = json!({
@@ -17074,9 +17089,12 @@ fn test_spot_tracked_stop_amended_without_order_type_moves_its_trigger(
         amended["triggers"]["price_type"] = json!(stated_unit);
     }
 
-    frames.push(spot_frame(amended));
-
-    replay_spot_events(&harness, dispatch_spot_frames(&frames, &state, &instrument));
+    events.extend(dispatch_spot_frames(
+        &[spot_frame(amended)],
+        &state,
+        &instrument,
+    ));
+    replay_spot_events(&harness, events);
 
     let order = only_order(&harness);
     assert_eq!(
