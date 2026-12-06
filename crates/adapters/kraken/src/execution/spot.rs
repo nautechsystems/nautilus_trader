@@ -53,7 +53,7 @@ use nautilus_model::{
         AccountType, OmsType, OrderSide, OrderType, PositionSide, TimeInForce, TrailingOffsetType,
         TriggerType,
     },
-    events::{OrderDeniedReason, OrderEventAny},
+    events::{OrderAccepted, OrderDeniedReason, OrderEventAny},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TradeId, Venue, VenueOrderId,
     },
@@ -62,6 +62,7 @@ use nautilus_model::{
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, MarginBalance, Price, Quantity},
 };
+use parking_lot::Mutex;
 use rust_decimal::Decimal;
 use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
@@ -123,6 +124,9 @@ pub struct KrakenSpotExecutionClient {
     truncated_id_map: Arc<AtomicMap<String, ClientOrderId>>,
     ws_dispatch_state: Arc<WsDispatchState>,
     order_request_state: Arc<OrderRequestState>,
+    /// Held by the stream dispatcher for each message and by a REST submit's acceptance, so the
+    /// acceptance and the order's stream events reach the engine in the order dispatch decided them.
+    dispatch_lock: Arc<Mutex<()>>,
 }
 
 impl KrakenSpotExecutionClient {
@@ -238,6 +242,7 @@ impl KrakenSpotExecutionClient {
             truncated_id_map: Arc::new(AtomicMap::new()),
             ws_dispatch_state,
             order_request_state,
+            dispatch_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -449,7 +454,14 @@ impl KrakenSpotExecutionClient {
         let emitter = self.emitter.clone();
         let clock = self.clock;
         let dispatch_state = self.ws_dispatch_state.clone();
+        let dispatch_lock = self.dispatch_lock.clone();
         let spot_account_type = self.config.spot_account_type;
+        let submitted = SubmittedOrder {
+            strategy_id,
+            instrument_id,
+            client_order_id,
+            is_quote_quantity,
+        };
 
         self.spawn_task(task_name, async move {
             let result = http
@@ -477,7 +489,15 @@ impl KrakenSpotExecutionClient {
                 .await;
 
             match result {
-                Ok(_) => {}
+                Ok(venue_order_id) => accept_submitted_order(
+                    &dispatch_lock,
+                    &dispatch_state,
+                    &emitter,
+                    &submitted,
+                    venue_order_id,
+                    account_id,
+                    clock.get_time_ns(),
+                ),
                 Err(e) => match command_failure_from_submit_error(&e) {
                     CommandFailure::Ambiguous(reason) => {
                         log::warn!(
@@ -613,6 +633,7 @@ impl KrakenSpotExecutionClient {
         let truncated_id_map = self.truncated_id_map.clone();
         let dispatch_state = self.ws_dispatch_state.clone();
         let order_request_state = self.order_request_state.clone();
+        let dispatch_lock = self.dispatch_lock.clone();
         let account_id = self.core.account_id;
         let clock = self.clock;
         let cancellation_token = self.cancellation_token.clone();
@@ -629,6 +650,7 @@ impl KrakenSpotExecutionClient {
                     msg = stream.next() => {
                         match msg {
                             Some(ws_msg) => {
+                                let _dispatch = dispatch_lock.lock();
                                 Self::handle_ws_message(
                                     ws_msg,
                                     &emitter,
@@ -1000,15 +1022,13 @@ impl KrakenSpotExecutionClient {
         }
     }
 
-    fn batch_add_via_rest(
-        &self,
-        order_tuples: Vec<BatchOrderTuple>,
-        order_meta: Vec<(StrategyId, InstrumentId, ClientOrderId)>,
-    ) {
+    fn batch_add_via_rest(&self, order_tuples: Vec<BatchOrderTuple>, orders: Vec<SubmittedOrder>) {
+        let account_id = self.core.account_id;
         let http = self.http.clone();
         let emitter = self.emitter.clone();
         let clock = self.clock;
         let dispatch_state = self.ws_dispatch_state.clone();
+        let dispatch_lock = self.dispatch_lock.clone();
         let spot_account_type = self.config.spot_account_type;
 
         self.spawn_task("submit_order_list", async move {
@@ -1016,16 +1036,23 @@ impl KrakenSpotExecutionClient {
                 .send_order_batches(order_tuples, spot_account_type)
                 .await;
 
-            for (result, (strategy_id, instrument_id, client_order_id)) in
-                results.into_iter().zip(&order_meta)
-            {
+            for (result, order) in results.into_iter().zip(&orders) {
+                let client_order_id = order.client_order_id;
                 let outcome = match result {
                     Ok(item) => command_failure_from_spot_batch_item(item),
                     Err(e) => Err(command_failure_from_spot_batch_error(&e)),
                 };
 
                 match outcome {
-                    Ok(()) => {}
+                    Ok(venue_order_id) => accept_submitted_order(
+                        &dispatch_lock,
+                        &dispatch_state,
+                        &emitter,
+                        order,
+                        venue_order_id,
+                        account_id,
+                        clock.get_time_ns(),
+                    ),
                     Err(CommandFailure::Ambiguous(reason)) => {
                         log::warn!(
                             "submit_order_list outcome is ambiguous for client_order_id={client_order_id}: {reason}"
@@ -1038,11 +1065,11 @@ impl KrakenSpotExecutionClient {
                         let ts_event = clock.get_time_ns();
                         let due_post_only = reason.contains("POST_ONLY_REJECTED")
                             || reason.contains(KRAKEN_SPOT_POST_ONLY_ERROR);
-                        dispatch_state.cleanup_terminal(client_order_id);
+                        dispatch_state.cleanup_terminal(&client_order_id);
                         emitter.emit_order_rejected_event(
-                            *strategy_id,
-                            *instrument_id,
-                            *client_order_id,
+                            order.strategy_id,
+                            order.instrument_id,
+                            client_order_id,
                             &format!("submit_order_list batch item rejected: {reason}"),
                             ts_event,
                             due_post_only,
@@ -1112,6 +1139,77 @@ type BatchOrderTuple = (
     Option<Quantity>,
     Option<u16>,
 );
+
+/// An order a REST submit sent, as its acceptance names it.
+#[derive(Clone, Copy, Debug)]
+struct SubmittedOrder {
+    strategy_id: StrategyId,
+    instrument_id: InstrumentId,
+    client_order_id: ClientOrderId,
+    is_quote_quantity: bool,
+}
+
+/// Accepts an order a REST submit placed with the venue order ID the response returned, unless the
+/// executions stream has already accepted or closed a tracked order, or reported a quote-quantity
+/// order that is still open.
+///
+/// A tracked order is accepted only while dispatch tracks it and has sent no acceptance for it, so
+/// no acceptance follows one of its stream events or its close, and is then marked accepted once
+/// the acceptance is sent. A quote-quantity order, which dispatch does not track, is accepted only
+/// while dispatch holds neither a client order ID nor a shape for the venue order ID, so none
+/// follows a report of the order while it is open. `lock` is the one the stream dispatcher holds
+/// for each message, so dispatch cannot act on the order between the check and the send.
+fn accept_submitted_order(
+    lock: &Mutex<()>,
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    order: &SubmittedOrder,
+    venue_order_id: VenueOrderId,
+    account_id: AccountId,
+    ts_event: UnixNanos,
+) {
+    let _dispatch = lock.lock();
+    let client_order_id = order.client_order_id;
+    let unreported = if order.is_quote_quantity {
+        state
+            .lookup_order_client_id(venue_order_id.as_str())
+            .is_none()
+            && state.spot_order_shape(venue_order_id.as_str()).is_none()
+    } else {
+        state.lookup_identity(&client_order_id).is_some()
+            && !state.emitted_accepted.contains(&client_order_id)
+    };
+
+    if !unreported {
+        log::debug!(
+            "Skipping REST acceptance of Kraken Spot order {client_order_id} ({venue_order_id}): \
+             the executions stream reported it first"
+        );
+        return;
+    }
+
+    let accepted = OrderAccepted::new(
+        emitter.trader_id(),
+        order.strategy_id,
+        order.instrument_id,
+        client_order_id,
+        venue_order_id,
+        account_id,
+        UUID4::new(),
+        ts_event,
+        ts_event,
+        false,
+    );
+
+    match emitter.try_send_order_event(OrderEventAny::Accepted(accepted)) {
+        Ok(()) => {
+            if !order.is_quote_quantity {
+                state.insert_accepted(client_order_id);
+            }
+        }
+        Err(e) => log::warn!("Failed to accept Kraken Spot order {client_order_id}: {e}"),
+    }
+}
 
 fn build_batch_order(
     order: &OrderAny,
@@ -1774,7 +1872,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
         };
 
         let mut order_tuples = Vec::with_capacity(orders.len());
-        let mut order_meta = Vec::with_capacity(orders.len());
+        let mut submitted_orders = Vec::with_capacity(orders.len());
         let mut prepared_orders = Vec::with_capacity(orders.len());
 
         for order in &orders {
@@ -1826,7 +1924,12 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                 leverage,
             ));
 
-            order_meta.push((order.strategy_id(), order.instrument_id(), client_order_id));
+            submitted_orders.push(SubmittedOrder {
+                strategy_id: order.strategy_id(),
+                instrument_id: order.instrument_id(),
+                client_order_id,
+                is_quote_quantity: order.is_quote_quantity(),
+            });
             prepared_orders.push(order.clone());
         }
 
@@ -1859,7 +1962,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
             }
         }
 
-        self.batch_add_via_rest(order_tuples, order_meta);
+        self.batch_add_via_rest(order_tuples, submitted_orders);
 
         Ok(())
     }
@@ -2357,6 +2460,7 @@ mod tests {
             Arc,
             atomic::{AtomicUsize, Ordering},
         },
+        time::Duration,
     };
 
     use axum::{Router, http::StatusCode, routing::post};
@@ -2371,6 +2475,7 @@ mod tests {
     use nautilus_live::ExecutionEventEmitter;
     use nautilus_model::{
         enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
+        events::OrderEventAny,
         identifiers::{
             AccountId, ClientOrderId, InstrumentId, StrategyId, Symbol, TradeId, TraderId,
             VenueOrderId,
@@ -2379,12 +2484,14 @@ mod tests {
         reports::{FillReport, OrderStatusReport},
         types::{Currency, Money, Price, Quantity},
     };
+    use parking_lot::Mutex;
     use rstest::rstest;
     use serde_json::json;
 
     use super::{
         AccountType, ClientId, CommandFailure, ExecutionClientCore, KrakenSpotExecutionClient,
-        OmsType, StartupReadFill, batch_cancel_item_for_spot, cancel_order_for_spot,
+        OmsType, OrderIdentity, StartupReadFill, SubmittedOrder, WsDispatchState,
+        accept_submitted_order, batch_cancel_item_for_spot, cancel_order_for_spot,
         handle_cancel_failure, resolve_leverage, resolve_use_ws_trade, with_startup_read_fills,
     };
     use crate::{
@@ -2565,6 +2672,79 @@ mod tests {
         );
 
         assert!(rx.try_recv().is_ok(), "venue rejection must emit an event");
+    }
+
+    /// A REST submit's acceptance waits for the lock the stream dispatcher holds while it handles a
+    /// message, and is sent once the lock is released.
+    #[rstest]
+    fn test_rest_acceptance_waits_for_the_dispatch_lock() {
+        let clock = get_atomic_clock_realtime();
+        let mut emitter = ExecutionEventEmitter::new(
+            clock,
+            TraderId::from("TRADER-001"),
+            AccountId::from("KRAKEN-001"),
+            AccountType::Cash,
+            None,
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+        let sender: EventSender<ExecutionEvent> = tx.into();
+        emitter.set_sender(sender);
+        let order = SubmittedOrder {
+            strategy_id: StrategyId::from("S-001"),
+            instrument_id: InstrumentId::from(TEST_INSTRUMENT_ID),
+            client_order_id: ClientOrderId::from("O-REST"),
+            is_quote_quantity: false,
+        };
+        let state = Arc::new(WsDispatchState::new());
+        state.register_identity(
+            order.client_order_id,
+            OrderIdentity {
+                strategy_id: order.strategy_id,
+                instrument_id: order.instrument_id,
+                order_side: OrderSide::Buy,
+                order_type: OrderType::Limit,
+                quantity: Quantity::from("1.0"),
+            },
+        );
+        let lock = Arc::new(Mutex::new(()));
+        let venue_order_id = VenueOrderId::from("OU22CG-KLAF2-FWUDD7");
+
+        let dispatching = lock.lock();
+        let accepting = std::thread::spawn({
+            let lock = Arc::clone(&lock);
+            let state = Arc::clone(&state);
+            move || {
+                accept_submitted_order(
+                    &lock,
+                    &state,
+                    &emitter,
+                    &order,
+                    venue_order_id,
+                    AccountId::from("KRAKEN-001"),
+                    UnixNanos::default(),
+                );
+            }
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let sent_while_dispatching = rx.try_recv().ok();
+        drop(dispatching);
+        accepting.join().unwrap();
+
+        assert!(
+            sent_while_dispatching.is_none(),
+            "sent while dispatching: {sent_while_dispatching:?}"
+        );
+        let accepted = rx
+            .try_recv()
+            .expect("no acceptance after the lock was released");
+        assert!(
+            matches!(
+                accepted,
+                ExecutionEvent::Order(OrderEventAny::Accepted(ref event))
+                    if event.venue_order_id == venue_order_id
+            ),
+            "unexpected event {accepted:?}"
+        );
     }
 
     fn cache_test_spot_instrument(http: &KrakenSpotHttpClient) -> InstrumentId {
