@@ -502,8 +502,24 @@ total at or below the filled quantity.
 
 A modify's new trigger price goes to Kraken Futures as the edit's `stopPrice`,
 and the open-orders update that follows emits `OrderUpdated` with the new
-trigger. Kraken Spot receives it as the WebSocket amend's `trigger_price`. A
-Spot amend sent over REST does not carry a new trigger price.
+trigger. Kraken Spot receives it as the amend's `trigger_price`, over WebSocket or
+REST. A trigger amend uses the Kraken venue order ID. For a tracked order, an
+`amended` executions frame with a static trigger emits `OrderUpdated` with the
+new trigger, as does the response to a WebSocket amend. If an `amended` frame
+omits the trigger units, the adapter uses the tracked order's last known
+absolute trigger units when available. It applies the confirmed quantity and
+limit price independently of the trigger.
+Kraken Spot holds a trailing stop's trigger at an offset from
+the market, while a modify carries an absolute trigger price. Reconciliation
+rebuilds a Kraken trailing stop as a stop-market or stop-limit order, so the
+adapter records each order's Kraken type from its REST open-order reads and
+executions frames. A modify that moves a Spot trailing stop's trigger is denied
+with `OrderModifyDenied` and nothing is sent, and one that restates the trigger
+goes out without it. A fixed stop sends its trigger as given. A stop that
+reconciliation created and whose Kraken type the adapter has not read is denied
+a moved trigger and leaves a restated one out. When the local order is missing,
+the adapter checks the recorded venue type and denies the trigger if the type is
+trailing or unknown. A modify left with nothing to change is denied.
 
 Kraken Futures reports each edit's outcome in `editStatus.status`. `edited` and `filled` confirm the
 edit, and the private feeds carry the update or the fills. These statuses refuse the edit and emit

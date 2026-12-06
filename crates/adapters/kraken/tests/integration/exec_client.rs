@@ -59,7 +59,7 @@ use nautilus_core::{DurationNanos, UUID4, UnixNanos, time::get_atomic_clock_real
 use nautilus_kraken::{
     common::{
         consts::{KRAKEN_CLIENT_ID, KRAKEN_VENUE},
-        enums::{KrakenEnvironment, KrakenProductType},
+        enums::{KrakenEnvironment, KrakenOrderType, KrakenProductType},
         parse::{parse_spot_instrument, parse_tokenized_instrument, truncate_cl_ord_id},
     },
     config::{KrakenDataClientConfig, KrakenExecutionClientConfig},
@@ -182,7 +182,8 @@ struct TestServerState {
     /// Last raw body posted to a batch-cancel endpoint, for asserting the submitted IDs.
     last_batch_cancel_body: Arc<tokio::sync::Mutex<Option<String>>>,
     collection_request_ts: Arc<tokio::sync::Mutex<Option<UnixNanos>>>,
-    /// The path, query and body of each futures send, edit and cancel request, in order.
+    /// The path, query and body of each futures send, edit and cancel request and each spot amend
+    /// request, in order.
     command_requests: Arc<tokio::sync::Mutex<Vec<String>>>,
     orders_status_response: Arc<tokio::sync::Mutex<Option<String>>>,
     /// Served by `/derivatives/api/v3/orders/status` one per request, ahead of the override.
@@ -225,6 +226,8 @@ struct TestServerState {
     /// When set, every executions subscribe asking for `snap_orders` gets this message on its
     /// socket before any later message, as Kraken answers with its open-orders snapshot first.
     ws_executions_snapshot: Arc<tokio::sync::Mutex<Option<String>>>,
+    /// The params of each `amend_order` the server received, without the token.
+    ws_amend_requests: Arc<std::sync::Mutex<Vec<Value>>>,
     /// Pushes a message to each connected WebSocket; `WS_DROP` drops the connection instead.
     ws_message_tx: tokio::sync::broadcast::Sender<String>,
     /// Keyed by request path: the next request to that path pushes the message to each connected
@@ -294,6 +297,7 @@ impl Default for TestServerState {
             ws_connection_count: Arc::new(AtomicUsize::new(0)),
             ws_execution_subscriptions: Arc::new(std::sync::Mutex::new(Vec::new())),
             ws_executions_snapshot: Arc::new(tokio::sync::Mutex::new(None)),
+            ws_amend_requests: Arc::new(std::sync::Mutex::new(Vec::new())),
             submit_request_count: Arc::new(AtomicUsize::new(0)),
             modify_request_count: Arc::new(AtomicUsize::new(0)),
             batch_submit_request_count: Arc::new(AtomicUsize::new(0)),
@@ -382,7 +386,7 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
                         .fetch_add(1, Ordering::Relaxed);
                 }
 
-                if let Some(reply) = ws_reply(&payload)
+                if let Some(reply) = ws_reply(&payload, &state)
                     && socket
                         .send(Message::Text(reply.to_string().into()))
                         .await
@@ -415,7 +419,7 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
 
 const SPOT_WS_VENUE_ORDER_ID: &str = "OWSADD-12345-ACCEPT";
 
-fn ws_reply(payload: &Value) -> Option<Value> {
+fn ws_reply(payload: &Value, state: &TestServerState) -> Option<Value> {
     if payload.get("event").and_then(Value::as_str) == Some("challenge") {
         return Some(json!({
             "event": "challenge",
@@ -424,6 +428,10 @@ fn ws_reply(payload: &Value) -> Option<Value> {
     }
 
     if payload.get("method").and_then(Value::as_str) == Some("amend_order") {
+        let mut params = payload["params"].clone();
+        params.as_object_mut().unwrap().remove("token");
+        state.ws_amend_requests.lock().unwrap().push(params);
+
         return Some(json!({
             "method": "amend_order",
             "req_id": payload["req_id"],
@@ -476,12 +484,12 @@ fn spot_ws_batch_venue_order_id(index: usize) -> String {
 
 async fn handle_http_request(State(state): State<TestServerState>, req: Request) -> Response {
     let path = req.uri().path().to_string();
-
     let req = if matches!(
         path.as_str(),
         "/derivatives/api/v3/sendorder"
             | "/derivatives/api/v3/editorder"
             | "/derivatives/api/v3/cancelorder"
+            | "/0/private/AmendOrder"
     ) {
         let (parts, body) = req.into_parts();
         let body = to_bytes(body, 1024 * 1024).await.unwrap();
@@ -761,6 +769,17 @@ async fn handle_http_request(State(state): State<TestServerState>, req: Request)
                     eth["base"] = serde_json::json!("ETH");
                     eth["quote"] = serde_json::json!("USDT");
                     data["result"]["ETHUSDT"] = eth;
+                    // The captured conditional order rows are on USDC/EUR
+                    let mut usdc = data["result"]["XBTUSDT"].clone();
+                    usdc["altname"] = serde_json::json!("USDCEUR");
+                    usdc["wsname"] = serde_json::json!("USDC/EUR");
+                    usdc["base"] = serde_json::json!("USDC");
+                    usdc["quote"] = serde_json::json!("ZEUR");
+                    usdc["pair_decimals"] = serde_json::json!(4);
+                    usdc["lot_decimals"] = serde_json::json!(8);
+                    usdc["tick_size"] = serde_json::json!("0.0001");
+                    usdc["ordermin"] = serde_json::json!("5");
+                    data["result"]["USDCEUR"] = usdc;
                     json_response(data.to_string())
                 }
             }
@@ -12699,6 +12718,1101 @@ async fn test_futures_modify_sends_trigger_price_as_stop_price(
     assert_eq!(fields, expected);
 }
 
+/// Adds a Spot sell of 0.1 BTC/USDT of `order_type` to the cache with `trigger_price`, created by
+/// reconciliation when `reconciliation` is set. A stop-limit has limit 47500, and a trailing stop
+/// trails 100 behind the market, a trailing-stop-limit with limit 47500 and limit offset 10.
+fn add_spot_conditional_order_to_cache(
+    cache: &Rc<RefCell<Cache>>,
+    client_order_id: ClientOrderId,
+    order_type: OrderType,
+    trigger_price: Option<&str>,
+    reconciliation: bool,
+    venue_order_id: Option<&str>,
+) -> OrderAny {
+    let mut builder = OrderTestBuilder::new(order_type);
+    builder
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(test_spot_instrument_id())
+        .client_order_id(client_order_id)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("0.1"));
+
+    if let Some(trigger_price) = trigger_price {
+        builder.trigger_price(Price::from(trigger_price));
+    }
+
+    if matches!(
+        order_type,
+        OrderType::StopLimit | OrderType::TrailingStopLimit
+    ) {
+        builder.price(Price::from("47500"));
+    }
+
+    if matches!(
+        order_type,
+        OrderType::TrailingStopMarket | OrderType::TrailingStopLimit
+    ) {
+        builder
+            .trailing_offset(dec!(100))
+            .trailing_offset_type(TrailingOffsetType::Price);
+    }
+
+    if order_type == OrderType::TrailingStopLimit {
+        builder.limit_offset(dec!(10));
+    }
+
+    let mut order = builder.build();
+    if reconciliation {
+        let mut init = order.init_event().clone();
+        init.reconciliation = true;
+        order = OrderAny::from_events(vec![OrderEventAny::Initialized(init)]).unwrap();
+    }
+
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+
+    if let Some(venue_order_id) = venue_order_id {
+        set_venue_order_id_on_cached_order(cache, &order, venue_order_id);
+    }
+
+    order
+}
+
+/// A Spot REST amend sends a modify's trigger price as `trigger_price`, beside any new quantity
+/// or limit price, and a modify without one sends none. A trailing stop's modify that restates its
+/// trigger leaves it out, while an order that cannot trail at Kraken keeps a restated one.
+#[rstest]
+#[case::stop_limit_trigger_only(
+    OrderType::StopLimit,
+    false,
+    None,
+    None,
+    Some("48000"),
+    &[("trigger_price", "48000"), ("txid", "V-1")]
+)]
+#[case::stop_limit_price_and_trigger(
+    OrderType::StopLimit,
+    false,
+    None,
+    Some("47900"),
+    Some("48000"),
+    &[("limit_price", "47900"), ("trigger_price", "48000"), ("txid", "V-1")]
+)]
+#[case::stop_limit_quantity_and_trigger(
+    OrderType::StopLimit,
+    false,
+    Some("0.2"),
+    None,
+    Some("48000"),
+    &[("order_qty", "0.2"), ("trigger_price", "48000"), ("txid", "V-1")]
+)]
+#[case::stop_limit_quantity_with_restated_trigger(
+    OrderType::StopLimit,
+    false,
+    Some("0.2"),
+    None,
+    Some("47600"),
+    &[("order_qty", "0.2"), ("trigger_price", "47600"), ("txid", "V-1")]
+)]
+#[case::stop_limit_price_only(
+    OrderType::StopLimit,
+    false,
+    None,
+    Some("47900"),
+    None,
+    &[("limit_price", "47900"), ("txid", "V-1")]
+)]
+#[case::stop_market_trigger_only(
+    OrderType::StopMarket,
+    false,
+    None,
+    None,
+    Some("48000"),
+    &[("trigger_price", "48000"), ("txid", "V-1")]
+)]
+#[case::trailing_stop_quantity_only(
+    OrderType::TrailingStopMarket,
+    false,
+    Some("0.2"),
+    None,
+    None,
+    &[("order_qty", "0.2"), ("txid", "V-1")]
+)]
+#[case::trailing_stop_quantity_with_restated_trigger(
+    OrderType::TrailingStopMarket,
+    false,
+    Some("0.2"),
+    None,
+    Some("47600"),
+    &[("order_qty", "0.2"), ("txid", "V-1")]
+)]
+#[case::reconciled_take_profit_quantity_with_restated_trigger(
+    OrderType::MarketIfTouched,
+    true,
+    Some("0.2"),
+    None,
+    Some("47600"),
+    &[("order_qty", "0.2"), ("trigger_price", "47600"), ("txid", "V-1")]
+)]
+#[tokio::test]
+async fn test_spot_rest_modify_sends_trigger_price(
+    #[case] order_type: OrderType,
+    #[case] reconciliation: bool,
+    #[case] quantity: Option<&str>,
+    #[case] price: Option<&str>,
+    #[case] trigger_price: Option<&str>,
+    #[case] expected: &[(&str, &str)],
+) {
+    let (client, _rx, cache, state) =
+        connected_spot_client_with_command_responses(CommandResponses::default()).await;
+    let order = add_spot_conditional_order_to_cache(
+        &cache,
+        ClientOrderId::new("spot-modify-trigger-001"),
+        order_type,
+        Some("47600"),
+        reconciliation,
+        Some("V-1"),
+    );
+
+    client
+        .modify_order(stop_limit_modify_command(
+            &order,
+            quantity,
+            price,
+            trigger_price,
+        ))
+        .unwrap();
+
+    wait_for_count(&state.modify_request_count, 1).await;
+    let fields = recorded_command_fields(&state, "/0/private/AmendOrder").await;
+    let expected: Vec<(String, String)> = expected
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+        .collect();
+    assert_eq!(fields, expected);
+}
+
+/// Kraken holds a trailing stop's trigger at an offset from the market, so a modify that moves
+/// one's trigger, or names one where none is known, is denied before either route sends it.
+#[rstest]
+#[case::trailing_stop_over_rest(OrderType::TrailingStopMarket, Some("47600"), false)]
+#[case::trailing_stop_limit_over_rest(OrderType::TrailingStopLimit, Some("47600"), false)]
+#[case::trailing_stop_over_websocket(OrderType::TrailingStopMarket, Some("47600"), true)]
+#[case::trailing_stop_without_known_trigger(OrderType::TrailingStopMarket, None, false)]
+#[tokio::test]
+async fn test_spot_modify_denies_a_trailing_stop_trigger(
+    #[case] order_type: OrderType,
+    #[case] known_trigger: Option<&str>,
+    #[case] use_ws_trade: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, mut rx, cache) =
+        create_test_spot_execution_client_with(addr, |config| config.use_ws_trade = use_ws_trade);
+    add_test_spot_account_to_cache(&cache);
+    client.connect().await.unwrap();
+    let client_order_id = ClientOrderId::new("spot-modify-trailing-001");
+    let order = add_spot_conditional_order_to_cache(
+        &cache,
+        client_order_id,
+        order_type,
+        known_trigger,
+        false,
+        Some("V-1"),
+    );
+
+    let modify = stop_limit_modify_command(&order, None, None, Some("48000"));
+    let command_id = modify.command_id;
+    client.modify_order(modify).unwrap();
+
+    let event = recv_until(&mut rx, |event| matches!(event, ExecutionEvent::Order(_))).await;
+
+    let ExecutionEvent::Order(OrderEventAny::ModifyDenied(denied)) = event else {
+        panic!("Expected ModifyDenied, was {event:?}");
+    };
+
+    assert_eq!(
+        (
+            denied.client_order_id,
+            denied.reason.as_str(),
+            denied.causation_id
+        ),
+        (
+            client_order_id,
+            "A Kraken Spot trailing stop's trigger is an offset, not an absolute price",
+            Some(command_id),
+        ),
+    );
+    assert_no_order_event_matching(&mut rx, |_| true).await;
+    assert_eq!(state.modify_request_count.load(Ordering::Relaxed), 0);
+    assert!(state.ws_amend_requests.lock().unwrap().is_empty());
+}
+
+/// A stop-market or stop-limit order reconciliation created, whose Kraken type the client has not
+/// recorded, may be a Kraken trailing stop. A resize that restates its trigger keeps the new
+/// quantity and leaves the trigger out, so no absolute trigger can reach a trailing order.
+#[rstest]
+#[case::trailing_stop(KrakenOrderType::TrailingStop)]
+#[case::trailing_stop_limit(KrakenOrderType::TrailingStopLimit)]
+#[tokio::test]
+async fn test_spot_rest_resize_of_an_unrecorded_reconciled_stop_leaves_its_trigger_out(
+    #[case] kraken_order_type: KrakenOrderType,
+) {
+    let (client, mut rx, cache, state) =
+        connected_spot_client_with_command_responses(CommandResponses::default()).await;
+    let order = add_spot_conditional_order_to_cache(
+        &cache,
+        ClientOrderId::new("spot-unrecorded-stop"),
+        OrderType::from(kraken_order_type),
+        Some("47600"),
+        true,
+        Some("V-1"),
+    );
+
+    client
+        .modify_order(stop_limit_modify_command(
+            &order,
+            Some("0.2"),
+            None,
+            Some("47600"),
+        ))
+        .unwrap();
+
+    wait_for_count(&state.modify_request_count, 1).await;
+    assert_eq!(
+        recorded_command_fields(&state, "/0/private/AmendOrder").await,
+        vec![
+            ("order_qty".to_string(), "0.2".to_string()),
+            ("txid".to_string(), "V-1".to_string()),
+        ],
+    );
+    assert_no_order_event_matching(&mut rx, |event| {
+        matches!(event, OrderEventAny::ModifyDenied(_))
+    })
+    .await;
+}
+
+/// A modify whose only field restates the trigger of an order that may be a Kraken trailing stop
+/// has nothing left to amend, so it is denied with its command ID and nothing is sent.
+#[rstest]
+#[case::held_as_trailing_stop_over_rest(OrderType::TrailingStopMarket, false, false)]
+#[case::unrecorded_reconciled_stop_over_websocket(
+    OrderType::from(KrakenOrderType::TrailingStop),
+    true,
+    true
+)]
+#[tokio::test]
+async fn test_spot_modify_denies_an_amend_left_with_nothing_to_change(
+    #[case] order_type: OrderType,
+    #[case] reconciliation: bool,
+    #[case] use_ws_trade: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, mut rx, cache) =
+        create_test_spot_execution_client_with(addr, |config| config.use_ws_trade = use_ws_trade);
+    add_test_spot_account_to_cache(&cache);
+    client.connect().await.unwrap();
+    let client_order_id = ClientOrderId::new("spot-modify-nothing-001");
+    let order = add_spot_conditional_order_to_cache(
+        &cache,
+        client_order_id,
+        order_type,
+        Some("47600"),
+        reconciliation,
+        Some("V-1"),
+    );
+
+    let modify = stop_limit_modify_command(&order, None, None, Some("47600"));
+    let command_id = modify.command_id;
+    client.modify_order(modify).unwrap();
+
+    let event = recv_until(&mut rx, |event| matches!(event, ExecutionEvent::Order(_))).await;
+
+    let ExecutionEvent::Order(OrderEventAny::ModifyDenied(denied)) = event else {
+        panic!("Expected ModifyDenied, was {event:?}");
+    };
+
+    assert_eq!(
+        (
+            denied.client_order_id,
+            denied.reason.as_str(),
+            denied.causation_id
+        ),
+        (
+            client_order_id,
+            "Kraken Spot amend has nothing to change: the trigger is unchanged",
+            Some(command_id),
+        ),
+    );
+    assert_no_order_event_matching(&mut rx, |_| true).await;
+    assert_eq!(state.modify_request_count.load(Ordering::Relaxed), 0);
+    assert!(state.ws_amend_requests.lock().unwrap().is_empty());
+}
+
+/// Over the WebSocket amend too, a modify that restates a trailing stop's trigger goes out
+/// without it, as does one on a reconciled stop whose Kraken type is unrecorded.
+#[rstest]
+#[case::held_as_trailing_stop(OrderType::TrailingStopMarket, false)]
+#[case::unrecorded_reconciled_stop(OrderType::from(KrakenOrderType::TrailingStop), true)]
+#[tokio::test]
+async fn test_spot_ws_modify_leaves_a_restated_trailing_stop_trigger_out(
+    #[case] order_type: OrderType,
+    #[case] reconciliation: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, _rx, cache) =
+        create_test_spot_execution_client_with(addr, |config| config.use_ws_trade = true);
+    add_test_spot_account_to_cache(&cache);
+    client.connect().await.unwrap();
+    let order = add_spot_conditional_order_to_cache(
+        &cache,
+        ClientOrderId::new("spot-modify-trailing-002"),
+        order_type,
+        Some("47600"),
+        reconciliation,
+        Some("V-1"),
+    );
+
+    client
+        .modify_order(stop_limit_modify_command(
+            &order,
+            Some("0.2"),
+            None,
+            Some("47600"),
+        ))
+        .unwrap();
+
+    wait_until_async(
+        || async { !state.ws_amend_requests.lock().unwrap().is_empty() },
+        Duration::from_secs(5),
+    )
+    .await;
+    let requests = state.ws_amend_requests.lock().unwrap().clone();
+    let mut fields: Vec<&str> = requests[0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    assert_eq!(fields, ["order_id", "order_qty"]);
+    assert_eq!(requests[0]["order_id"], json!("V-1"));
+    assert_eq!(requests.len(), 1);
+    assert_eq!(state.modify_request_count.load(Ordering::Relaxed), 0);
+}
+
+#[rstest]
+#[case::unbound_rest(
+    false,
+    None,
+    None,
+    "Cannot amend the trigger without a Kraken Spot venue order ID"
+)]
+#[case::unbound_websocket(
+    true,
+    None,
+    None,
+    "Cannot amend the trigger without a Kraken Spot venue order ID"
+)]
+#[case::mismatched_rest(
+    false,
+    Some("V-1"),
+    Some("V-OTHER"),
+    "Cannot tell whether this Kraken Spot stop is a trailing stop"
+)]
+#[case::mismatched_websocket(
+    true,
+    Some("V-1"),
+    Some("V-OTHER"),
+    "Cannot tell whether this Kraken Spot stop is a trailing stop"
+)]
+#[tokio::test]
+async fn test_spot_modify_denies_absolute_trigger_without_matching_venue_order_id(
+    #[case] use_ws_trade: bool,
+    #[case] cached_venue_id: Option<&str>,
+    #[case] requested_venue_id: Option<&str>,
+    #[case] reason: &str,
+) {
+    let (client, mut rx, cache, state) = recovered_spot_client(use_ws_trade).await;
+    let order = add_spot_conditional_order_to_cache(
+        &cache,
+        ClientOrderId::from("O-20260516-120000-001-001-1"),
+        OrderType::StopLimit,
+        Some("47600"),
+        false,
+        cached_venue_id,
+    );
+
+    let mut modify = stop_limit_modify_command(&order, None, None, Some("48000"));
+    modify.venue_order_id = requested_venue_id.map(VenueOrderId::from);
+    let command_id = modify.command_id;
+    client.modify_order(modify).unwrap();
+    let event = recv_until(&mut rx, |event| matches!(event, ExecutionEvent::Order(_))).await;
+
+    let ExecutionEvent::Order(OrderEventAny::ModifyDenied(denied)) = event else {
+        panic!("Expected ModifyDenied, was {event:?}");
+    };
+
+    assert_eq!(
+        (
+            denied.client_order_id,
+            denied.venue_order_id,
+            denied.reason.as_str(),
+            denied.causation_id
+        ),
+        (
+            order.client_order_id(),
+            requested_venue_id.map(VenueOrderId::from),
+            reason,
+            Some(command_id),
+        ),
+    );
+    assert_eq!(state.modify_request_count.load(Ordering::Relaxed), 0);
+    assert!(state.ws_amend_requests.lock().unwrap().is_empty());
+}
+
+/// A REST amend sends a tracked stop's new trigger and limit, and the `amended` frame in which
+/// Kraken states them moves the order's trigger and limit with it.
+#[rstest]
+#[case::static_unit(true)]
+#[case::missing_unit(false)]
+#[tokio::test]
+async fn test_spot_rest_trigger_amend_reaches_the_order_through_its_amended_frame(
+    #[case] states_unit: bool,
+) {
+    let (client, mut rx, cache, state) =
+        connected_spot_client_with_command_responses(CommandResponses::default()).await;
+    let client_order_id = ClientOrderId::new("spot-rest-amend");
+    let order = add_spot_conditional_order_to_cache(
+        &cache,
+        client_order_id,
+        OrderType::StopLimit,
+        Some("47600"),
+        false,
+        None,
+    );
+
+    let frame = |data: Value| {
+        json!({"channel": "executions", "type": "update", "data": [data]}).to_string()
+    };
+
+    client.submit_order(submit_order_command(&order)).unwrap();
+    wait_for_count(&state.submit_request_count, 1).await;
+    state
+        .ws_message_tx
+        .send(frame(json!({
+            "order_id": "S-SUBMIT",
+            "cl_ord_id": client_order_id.as_str(),
+            "exec_type": "new",
+            "order_status": "new",
+            "symbol": "BTC/USDT",
+            "timestamp": "2026-04-11T00:00:01.000000Z",
+        })))
+        .unwrap();
+    recv_until(&mut rx, |event| {
+        matches!(event, ExecutionEvent::Order(OrderEventAny::Accepted(_)))
+    })
+    .await;
+
+    set_venue_order_id_on_cached_order(&cache, &order, "S-SUBMIT");
+    let mut modify = stop_limit_modify_command(&order, Some("0.2"), Some("47900"), Some("48000"));
+    modify.venue_order_id = Some(VenueOrderId::from("S-SUBMIT"));
+    client.modify_order(modify).unwrap();
+    wait_for_count(&state.modify_request_count, 1).await;
+
+    // The venue applies what the amend sent and states it in the frame
+    let sent = recorded_command_fields(&state, "/0/private/AmendOrder").await;
+    let sent_price = |key: &str| {
+        sent.iter()
+            .find(|(field, _)| field == key)
+            .map(|(_, value)| value.parse::<f64>().unwrap())
+    };
+
+    let mut amended = json!({
+        "order_id": "S-SUBMIT",
+        "exec_type": "amended",
+        "order_status": "new",
+        "order_qty": 0.2,
+        "timestamp": "2026-04-11T00:00:02.000000Z",
+    });
+
+    if let Some(limit_price) = sent_price("limit_price") {
+        amended["limit_price"] = json!(limit_price);
+    }
+
+    if let Some(trigger_price) = sent_price("trigger_price") {
+        amended["triggers"] = json!({"reference": "last", "price": trigger_price});
+        if states_unit {
+            amended["triggers"]["price_type"] = json!("static");
+        }
+    }
+
+    state.ws_message_tx.send(frame(amended)).unwrap();
+
+    let event = recv_until(&mut rx, |event| {
+        matches!(event, ExecutionEvent::Order(OrderEventAny::Updated(_)))
+    })
+    .await;
+
+    let ExecutionEvent::Order(OrderEventAny::Updated(updated)) = event else {
+        panic!("Expected OrderUpdated, was {event:?}");
+    };
+
+    assert_eq!(
+        (
+            updated.client_order_id,
+            updated.quantity,
+            updated.trigger_price.map(|price| price.as_decimal()),
+            updated.price.map(|price| price.as_decimal()),
+        ),
+        (
+            client_order_id,
+            Quantity::from("0.2"),
+            Some(dec!(48000)),
+            Some(dec!(47900))
+        ),
+    );
+}
+
+/// Captured fixed stop-loss on USDC/EUR, triggering at 1.3402, in `http_open_orders_conditional.json`.
+const RECOVERED_FIXED_STOP: &str = "OCAP02-STOPL-000002";
+/// Captured trailing stop on USDC/EUR, trailing at `+50%` with its trigger at 1.3402, in
+/// `http_open_orders_conditional.json`.
+const RECOVERED_TRAILING_STOP: &str = "OCAP06-TRAIL-000006";
+
+/// A Spot client whose startup mass status read the captured untriggered conditional orders, so it
+/// recorded each one's Kraken type.
+async fn recovered_spot_client(
+    use_ws_trade: bool,
+) -> (
+    KrakenSpotExecutionClient,
+    tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    Rc<RefCell<Cache>>,
+    TestServerState,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    *state.spot_open_orders_json.lock().await =
+        Some(load_test_data("http_open_orders_conditional.json"));
+    let (mut client, rx, cache) =
+        create_test_spot_execution_client_with(addr, |config| config.use_ws_trade = use_ws_trade);
+    add_test_spot_account_to_cache(&cache);
+    connect_and_generate_mass_status(&mut client).await.unwrap();
+    (client, rx, cache, state)
+}
+
+/// The order reconciliation creates from a 5 USDC buy `venue_order_id` triggering at 1.3402: a
+/// stop-market order, or a stop-limit one with limit 1.3500, whose client order ID is its venue
+/// order ID.
+fn recovered_stop(venue_order_id: &str, order_type: OrderType) -> OrderAny {
+    let mut builder = OrderTestBuilder::new(order_type);
+    builder
+        .trader_id(test_trader_id())
+        .strategy_id(StrategyId::from("EXTERNAL"))
+        .instrument_id(InstrumentId::from("USDC/EUR.KRAKEN"))
+        .client_order_id(ClientOrderId::new(venue_order_id))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("5.00000000"))
+        .trigger_price(Price::from("1.3402"));
+
+    if order_type == OrderType::StopLimit {
+        builder.price(Price::from("1.3500"));
+    }
+
+    builder.build()
+}
+
+/// Adds `order` to the cache as reconciliation creates it, accepted under `venue_order_id` when
+/// one is given.
+fn add_reconciled_order_to_cache(
+    cache: &Rc<RefCell<Cache>>,
+    order: &OrderAny,
+    venue_order_id: Option<&str>,
+) -> OrderAny {
+    let mut init = order.init_event().clone();
+    init.reconciliation = true;
+    let order = OrderAny::from_events(vec![OrderEventAny::Initialized(init)]).unwrap();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+
+    if let Some(venue_order_id) = venue_order_id {
+        set_venue_order_id_on_cached_order(cache, &order, venue_order_id);
+    }
+
+    cache
+        .borrow()
+        .order(&order.client_order_id())
+        .unwrap()
+        .clone()
+}
+
+/// Adds the accepted stop-market order reconciliation creates from `venue_order_id`.
+fn add_recovered_stop_to_cache(cache: &Rc<RefCell<Cache>>, venue_order_id: &str) -> OrderAny {
+    add_reconciled_order_to_cache(
+        cache,
+        &recovered_stop(venue_order_id, OrderType::StopMarket),
+        Some(venue_order_id),
+    )
+}
+
+fn recovered_modify(order: &OrderAny, quantity: Option<&str>, trigger: &str) -> ModifyOrder {
+    let mut modify = stop_limit_modify_command(order, quantity, None, Some(trigger));
+    modify.venue_order_id = order.venue_order_id();
+    modify
+}
+
+/// The form fields of every recorded command request to `path`, each sorted, without the nonce.
+async fn recorded_command_requests(
+    state: &TestServerState,
+    path: &str,
+) -> Vec<Vec<(String, String)>> {
+    let requests = state.command_requests.lock().await;
+    requests
+        .iter()
+        .filter(|request| request.starts_with(path))
+        .map(|request| {
+            let mut fields: Vec<(String, String)> = request
+                .split_whitespace()
+                .skip(1)
+                .flat_map(|part| part.split('&'))
+                .filter_map(|pair| pair.split_once('='))
+                .filter(|(key, _)| *key != "nonce")
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect();
+            fields.sort();
+            fields
+        })
+        .collect()
+}
+
+fn owned_fields(fields: &[(&str, &str)]) -> Vec<(String, String)> {
+    fields
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+        .collect()
+}
+
+/// The `trigger_price` and `order_qty` of each WebSocket `amend_order` the server received.
+fn ws_amend_terms(state: &TestServerState) -> Vec<(Option<Decimal>, Option<Decimal>)> {
+    let decimal = |params: &Value, key: &str| {
+        params.get(key).map(|value| {
+            value
+                .to_string()
+                .trim_matches('"')
+                .parse::<Decimal>()
+                .unwrap()
+        })
+    };
+
+    state
+        .ws_amend_requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|params| {
+            (
+                decimal(params, "trigger_price"),
+                decimal(params, "order_qty"),
+            )
+        })
+        .collect()
+}
+
+/// A stop recovered through reconciliation whose Kraken order is a fixed stop sends a restated
+/// trigger as given. A resize that restores the trigger an amend still in flight moves therefore
+/// keeps it, rather than leaving the stop at the moved trigger.
+#[rstest]
+#[case::over_rest(false)]
+#[case::over_websocket(true)]
+#[tokio::test]
+async fn test_spot_modify_of_a_recovered_fixed_stop_sends_a_restated_trigger(
+    #[case] use_ws_trade: bool,
+) {
+    let (client, mut rx, cache, state) = recovered_spot_client(use_ws_trade).await;
+    let order = add_recovered_stop_to_cache(&cache, RECOVERED_FIXED_STOP);
+
+    let mut first = recovered_modify(&order, None, "1.4000");
+    first.venue_order_id = None;
+    client.modify_order(first).unwrap();
+    client
+        .modify_order(recovered_modify(&order, Some("6"), "1.3402"))
+        .unwrap();
+
+    if use_ws_trade {
+        wait_until_async(
+            || async { state.ws_amend_requests.lock().unwrap().len() >= 2 },
+            Duration::from_secs(5),
+        )
+        .await;
+        let requests = state.ws_amend_requests.lock().unwrap().clone();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| &request["order_id"])
+                .collect::<Vec<_>>(),
+            [&json!(RECOVERED_FIXED_STOP), &json!(RECOVERED_FIXED_STOP)],
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.get("cl_ord_id").is_none())
+        );
+        assert_eq!(
+            ws_amend_terms(&state),
+            vec![(Some(dec!(1.4)), None), (Some(dec!(1.3402)), Some(dec!(6))),],
+        );
+        assert_eq!(state.modify_request_count.load(Ordering::Relaxed), 0);
+    } else {
+        wait_for_count(&state.modify_request_count, 2).await;
+        // Each REST amend is its own task, so the two can arrive in either order
+        let mut requests = recorded_command_requests(&state, "/0/private/AmendOrder").await;
+        requests.sort();
+        assert_eq!(
+            requests,
+            vec![
+                owned_fields(&[
+                    ("order_qty", "6"),
+                    ("trigger_price", "1.3402"),
+                    ("txid", RECOVERED_FIXED_STOP),
+                ]),
+                owned_fields(&[("trigger_price", "1.4000"), ("txid", RECOVERED_FIXED_STOP)]),
+            ],
+        );
+    }
+
+    assert_no_order_event_matching(&mut rx, |event| {
+        matches!(event, OrderEventAny::ModifyDenied(_))
+    })
+    .await;
+}
+
+/// A stop recovered through reconciliation whose Kraken order is a trailing stop takes no
+/// absolute trigger: a moved trigger is denied with nothing sent on either route, a resize that
+/// restates the trigger goes out without it, and a restated trigger alone changes nothing.
+#[rstest]
+#[case::moved_over_rest(
+    false,
+    true,
+    None,
+    "1.3000",
+    Some("A Kraken Spot trailing stop's trigger is an offset, not an absolute price"),
+    &[]
+)]
+#[case::moved_over_websocket(
+    true,
+    true,
+    None,
+    "1.3000",
+    Some("A Kraken Spot trailing stop's trigger is an offset, not an absolute price"),
+    &[]
+)]
+#[case::uncached_over_rest(
+    false,
+    false,
+    Some("6"),
+    "1.3000",
+    Some("A Kraken Spot trailing stop's trigger is an offset, not an absolute price"),
+    &[]
+)]
+#[case::uncached_over_websocket(
+    true,
+    false,
+    Some("6"),
+    "1.3000",
+    Some("A Kraken Spot trailing stop's trigger is an offset, not an absolute price"),
+    &[]
+)]
+#[case::restated_with_a_resize(
+    false,
+    true,
+    Some("6"),
+    "1.3402",
+    None,
+    &[("order_qty", "6"), ("txid", RECOVERED_TRAILING_STOP)]
+)]
+#[case::restated_alone(
+    false,
+    true,
+    None,
+    "1.3402",
+    Some("Kraken Spot amend has nothing to change: the trigger is unchanged"),
+    &[]
+)]
+#[tokio::test]
+async fn test_spot_modify_of_a_recovered_trailing_stop_sends_no_absolute_trigger(
+    #[case] use_ws_trade: bool,
+    #[case] cache_order: bool,
+    #[case] quantity: Option<&str>,
+    #[case] trigger: &str,
+    #[case] denial: Option<&str>,
+    #[case] expected: &[(&str, &str)],
+) {
+    let (client, mut rx, cache, state) = recovered_spot_client(use_ws_trade).await;
+    let order = if cache_order {
+        add_recovered_stop_to_cache(&cache, RECOVERED_TRAILING_STOP)
+    } else {
+        recovered_stop(RECOVERED_TRAILING_STOP, OrderType::StopMarket)
+    };
+
+    let mut modify = recovered_modify(&order, quantity, trigger);
+    modify.venue_order_id = Some(VenueOrderId::from(RECOVERED_TRAILING_STOP));
+    let command_id = modify.command_id;
+    client.modify_order(modify).unwrap();
+
+    if let Some(reason) = denial {
+        let event = recv_until(&mut rx, |event| {
+            matches!(event, ExecutionEvent::Order(OrderEventAny::ModifyDenied(_)))
+        })
+        .await;
+
+        let ExecutionEvent::Order(OrderEventAny::ModifyDenied(denied)) = event else {
+            panic!("Expected ModifyDenied, was {event:?}");
+        };
+
+        assert_eq!(
+            (denied.reason.as_str(), denied.causation_id),
+            (reason, Some(command_id)),
+        );
+        assert_no_order_event_matching(&mut rx, |_| true).await;
+        assert_eq!(state.modify_request_count.load(Ordering::Relaxed), 0);
+        assert!(state.ws_amend_requests.lock().unwrap().is_empty());
+    } else {
+        wait_for_count(&state.modify_request_count, 1).await;
+        assert_eq!(
+            recorded_command_fields(&state, "/0/private/AmendOrder").await,
+            owned_fields(expected),
+        );
+    }
+}
+
+/// A stop the executions stream reported as a Kraken trailing stop takes no absolute trigger
+/// either, once reconciliation holds it as a stop-market or stop-limit order.
+#[rstest]
+#[case::trailing_stop("trailing-stop", OrderType::StopMarket)]
+#[case::trailing_stop_limit("trailing-stop-limit", OrderType::StopLimit)]
+#[tokio::test]
+async fn test_spot_modify_of_a_stream_reported_trailing_stop_sends_no_absolute_trigger(
+    #[case] kraken_order_type: &str,
+    #[case] order_type: OrderType,
+) {
+    let (client, mut rx, cache, state) =
+        connected_spot_client_with_command_responses(CommandResponses::default()).await;
+    let venue_order_id = "OWSTRL-AAAAA-000001";
+    state
+        .ws_message_tx
+        .send(
+            json!({"channel": "executions", "type": "update", "data": [{
+                "order_id": venue_order_id,
+                "symbol": "USDC/EUR",
+                "side": "buy",
+                "order_type": kraken_order_type,
+                "exec_type": "pending_new",
+                "order_status": "pending_new",
+                "order_qty": 5.0,
+                "time_in_force": "GTC",
+                "triggers": {"reference": "last", "price": 50.0, "price_type": "pct"},
+                "timestamp": "2026-10-13T00:00:00.000000Z",
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+    recv_until(&mut rx, |event| matches!(event, ExecutionEvent::Report(_))).await;
+    let order = add_reconciled_order_to_cache(
+        &cache,
+        &recovered_stop(venue_order_id, order_type),
+        Some(venue_order_id),
+    );
+
+    client
+        .modify_order(recovered_modify(&order, None, "1.3000"))
+        .unwrap();
+
+    let event = recv_until(&mut rx, |event| {
+        matches!(event, ExecutionEvent::Order(OrderEventAny::ModifyDenied(_)))
+    })
+    .await;
+
+    let ExecutionEvent::Order(OrderEventAny::ModifyDenied(denied)) = event else {
+        panic!("Expected ModifyDenied, was {event:?}");
+    };
+
+    assert_eq!(
+        denied.reason.as_str(),
+        "A Kraken Spot trailing stop's trigger is an offset, not an absolute price",
+    );
+    assert_eq!(state.modify_request_count.load(Ordering::Relaxed), 0);
+}
+
+/// A stop reconciliation created whose Kraken type the client never read may trail or not. A
+/// modify that moves its trigger is denied, while a resize that restates the trigger, or names
+/// none, goes out without a trigger.
+#[rstest]
+#[case::moved(
+    true,
+    None,
+    Some("1.3000"),
+    Some("Cannot tell whether this Kraken Spot stop is a trailing stop"),
+    &[]
+)]
+#[case::uncached_moved(
+    false,
+    None,
+    Some("1.3000"),
+    Some("Cannot tell whether this Kraken Spot stop is a trailing stop"),
+    &[]
+)]
+#[case::restated_with_a_resize(
+    true,
+    Some("6"),
+    Some("1.3402"),
+    None,
+    &[("order_qty", "6"), ("txid", RECOVERED_FIXED_STOP)]
+)]
+#[case::resize_alone(
+    true,
+    Some("6"),
+    None,
+    None,
+    &[("order_qty", "6"), ("txid", RECOVERED_FIXED_STOP)]
+)]
+#[tokio::test]
+async fn test_spot_modify_of_an_unrecorded_reconciled_stop_sends_no_moved_trigger(
+    #[case] cache_order: bool,
+    #[case] quantity: Option<&str>,
+    #[case] trigger: Option<&str>,
+    #[case] denial: Option<&str>,
+    #[case] expected: &[(&str, &str)],
+) {
+    let (client, mut rx, cache, state) =
+        connected_spot_client_with_command_responses(CommandResponses::default()).await;
+
+    let order = if cache_order {
+        add_recovered_stop_to_cache(&cache, RECOVERED_FIXED_STOP)
+    } else {
+        recovered_stop(RECOVERED_FIXED_STOP, OrderType::StopMarket)
+    };
+
+    let mut modify = stop_limit_modify_command(&order, quantity, None, trigger);
+    modify.venue_order_id = Some(VenueOrderId::from(RECOVERED_FIXED_STOP));
+    let command_id = modify.command_id;
+    client.modify_order(modify).unwrap();
+
+    if let Some(reason) = denial {
+        let event = recv_until(&mut rx, |event| {
+            matches!(event, ExecutionEvent::Order(OrderEventAny::ModifyDenied(_)))
+        })
+        .await;
+
+        let ExecutionEvent::Order(OrderEventAny::ModifyDenied(denied)) = event else {
+            panic!("Expected ModifyDenied, was {event:?}");
+        };
+
+        assert_eq!(
+            (denied.reason.as_str(), denied.causation_id),
+            (reason, Some(command_id)),
+        );
+        assert_no_order_event_matching(&mut rx, |_| true).await;
+        assert_eq!(state.modify_request_count.load(Ordering::Relaxed), 0);
+    } else {
+        wait_for_count(&state.modify_request_count, 1).await;
+        assert_eq!(
+            recorded_command_fields(&state, "/0/private/AmendOrder").await,
+            owned_fields(expected),
+        );
+    }
+}
+
+/// The REST read that records an order's Kraken type.
+enum RecordingRead {
+    OpenOrderReports,
+    Lookup,
+    QueryOrder,
+}
+
+/// Each REST read of the open orders records their Kraken types, so a fixed stop it read keeps a
+/// restated trigger in a resize.
+#[rstest]
+#[case::open_order_reports(RecordingRead::OpenOrderReports)]
+#[case::lookup(RecordingRead::Lookup)]
+#[case::query_order(RecordingRead::QueryOrder)]
+#[tokio::test]
+async fn test_spot_rest_open_order_reads_record_the_kraken_type(#[case] read: RecordingRead) {
+    let (client, mut rx, cache, state) =
+        connected_spot_client_with_command_responses(CommandResponses::default()).await;
+    *state.spot_open_orders_json.lock().await =
+        Some(load_test_data("http_open_orders_conditional.json"));
+    let order = add_recovered_stop_to_cache(&cache, RECOVERED_FIXED_STOP);
+    let instrument_id = order.instrument_id();
+    let venue_order_id = VenueOrderId::from(RECOVERED_FIXED_STOP);
+
+    match read {
+        RecordingRead::OpenOrderReports => {
+            client
+                .generate_order_status_reports(&GenerateOrderStatusReports::new(
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    true,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ))
+                .await
+                .unwrap();
+        }
+        RecordingRead::Lookup => {
+            client
+                .generate_order_status_report(&GenerateOrderStatusReport::new(
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    Some(instrument_id),
+                    None,
+                    Some(venue_order_id),
+                    None,
+                    None,
+                ))
+                .await
+                .unwrap()
+                .expect("the order is reported");
+        }
+        RecordingRead::QueryOrder => {
+            client
+                .query_order(QueryOrder::new(
+                    test_trader_id(),
+                    None,
+                    order.strategy_id(),
+                    instrument_id,
+                    order.client_order_id(),
+                    Some(venue_order_id),
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                    None,
+                ))
+                .unwrap();
+            recv_until(&mut rx, |event| matches!(event, ExecutionEvent::Report(_))).await;
+        }
+    }
+
+    client
+        .modify_order(recovered_modify(&order, Some("6"), "1.3402"))
+        .unwrap();
+
+    wait_for_count(&state.modify_request_count, 1).await;
+    assert_eq!(
+        recorded_command_fields(&state, "/0/private/AmendOrder").await,
+        owned_fields(&[
+            ("order_qty", "6"),
+            ("trigger_price", "1.3402"),
+            ("txid", RECOVERED_FIXED_STOP),
+        ]),
+    );
+}
+
 /// A cancel or edit names the order by one identifier: its venue order ID when known, else its
 /// full client order ID. An order sent with a shortened client order ID is held under that form,
 /// so its full ID beside the venue order ID could name no order.
@@ -15873,10 +16987,23 @@ fn only_order(harness: &ExecutionHarness) -> OrderAny {
     orders[0].clone()
 }
 
-/// A tracked stop's amendment that omits `order_type` moves the engine order's trigger and limit
-/// to the static prices it states.
+/// A tracked stop's amendment can omit the order type. An omitted trigger unit requires absolute
+/// price evidence, which an unchanged static snapshot can restore without an update.
 #[rstest]
-fn test_spot_tracked_stop_amended_without_order_type_moves_its_trigger() {
+#[case::static_unit(Some("static"), &[], "0.9125")]
+#[case::omitted_unit(None, &[], "0.9125")]
+#[case::relative_amend_unit_omitted(None, &[("amended", "pct", 5.0)], "0.9121")]
+#[case::relative_snapshot_unit_omitted(None, &[("new", "pct", 5.0)], "0.9121")]
+#[case::absolute_snapshot_restores_unit(
+    None,
+    &[("new", "pct", 5.0), ("new", "static", 0.9121)],
+    "0.9125",
+)]
+fn test_spot_tracked_stop_amended_without_order_type_moves_its_trigger(
+    #[case] stated_unit: Option<&str>,
+    #[case] intervening_triggers: &[(&str, &str, f64)],
+    #[case] expected_trigger: &str,
+) {
     let instrument = usdc_eur_pair();
     let harness = usdc_eur_harness();
     let client_order_id = ClientOrderId::from("O-TRACKED-STOP");
@@ -15919,29 +17046,100 @@ fn test_spot_tracked_stop_amended_without_order_type_moves_its_trigger() {
         "order_qty": 5.0,
         "timestamp": "2026-01-01T00:00:01.000000Z",
     }));
-    let amended = spot_frame(json!({
-        "order_id": "OTRK01-STLMT-000001",
+    let venue_order_id = "OTRK01-STLMT-000001";
+    let start = spot_frame(json!({
+        "order_id": venue_order_id,
         "exec_type": "amended",
         "order_status": "new",
         "order_qty": 5.0,
-        "limit_price": 0.914,
-        "triggers": {"reference": "last", "price": 0.9125, "price_type": "static"},
-        "timestamp": "2026-01-01T00:00:02.000000Z",
+        "triggers": {"reference": "last", "price": 0.9121, "price_type": "static"},
+        "timestamp": "2026-01-01T00:00:01.000000Z",
     }));
+    let mut events = dispatch_spot_frames(&[new, start], &state, &instrument);
 
-    replay_spot_events(
-        &harness,
-        dispatch_spot_frames(&[new, amended], &state, &instrument),
-    );
+    for &(exec_type, price_type, trigger_price) in intervening_triggers {
+        let frame = spot_frame(json!({
+            "order_id": venue_order_id,
+            "exec_type": exec_type,
+            "order_status": "new",
+            "order_qty": 5.0,
+            "triggers": {"reference": "last", "price": trigger_price, "price_type": price_type},
+            "timestamp": "2026-01-01T00:00:01.100000Z",
+        }));
+        let trigger_events = dispatch_spot_frames(&[frame], &state, &instrument);
+
+        if exec_type == "new" {
+            assert!(trigger_events[0].is_empty());
+        }
+
+        events.extend(trigger_events);
+    }
+
+    let mut amended = json!({
+        "order_id": "OTRK01-STLMT-000001",
+        "exec_type": "amended",
+        "order_status": "new",
+        "order_qty": 10.0,
+        "limit_price": 0.914,
+        "triggers": {"reference": "last", "price": 0.9125},
+        "timestamp": "2026-01-01T00:00:02.000000Z",
+    });
+
+    if let Some(stated_unit) = stated_unit {
+        amended["triggers"]["price_type"] = json!(stated_unit);
+    }
+
+    events.extend(dispatch_spot_frames(
+        &[spot_frame(amended)],
+        &state,
+        &instrument,
+    ));
+    replay_spot_events(&harness, events);
 
     let order = only_order(&harness);
     assert_eq!(
-        (order.status(), order.trigger_price(), order.price()),
+        (
+            order.status(),
+            order.quantity(),
+            order.trigger_price(),
+            order.price()
+        ),
         (
             OrderStatus::Accepted,
-            Some(Price::from("0.9125")),
+            Quantity::from("10.00000000"),
+            Some(Price::from(expected_trigger)),
             Some(Price::from("0.9140")),
         ),
+    );
+
+    let fills =
+        [("TABS01-AAAAA-000001", 5.0), ("TABS02-AAAAA-000002", 10.0)].map(|(trade_id, cum_qty)| {
+            spot_frame(json!({
+                "order_id": venue_order_id,
+                "exec_type": "trade",
+                "order_status": "partially_filled",
+                "exec_id": trade_id,
+                "side": "buy",
+                "last_qty": 5.0,
+                "last_price": 0.914,
+                "cum_qty": cum_qty,
+                "timestamp": "2026-01-01T00:00:03.000000Z",
+            }))
+        });
+
+    replay_spot_events(&harness, dispatch_spot_frames(&fills, &state, &instrument));
+
+    let order = only_order(&harness);
+    assert_eq!(
+        (order.status(), order.filled_qty()),
+        (OrderStatus::Filled, Quantity::from("10.00000000"))
+    );
+    assert_eq!(
+        order.trade_ids(),
+        [
+            &TradeId::from("TABS01-AAAAA-000001"),
+            &TradeId::from("TABS02-AAAAA-000002")
+        ]
     );
 }
 

@@ -20,7 +20,7 @@
 //! fill path). Tracked orders emit typed events; external orders fall through
 //! to reports.
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use nautilus_common::messages::ExecutionReport;
 use nautilus_core::{AtomicMap, UUID4, UnixNanos};
@@ -46,7 +46,7 @@ use crate::{
     common::lookup_instrument_in_snapshot,
     websocket::spot_v2::{
         enums::KrakenExecType,
-        messages::KrakenWsExecutionData,
+        messages::{KrakenWsExecutionData, KrakenWsExecutionTriggers},
         parse::{RetainedOrderFields, parse_ws_fill_report, parse_ws_retained_order_status_report},
     },
 };
@@ -71,6 +71,10 @@ pub fn execution(
     account_id: AccountId,
     ts_init: UnixNanos,
 ) {
+    if let Some(order_type) = exec.order_type {
+        state.record_venue_order_type(&exec.order_id, order_type);
+    }
+
     execution_inner(
         exec,
         state,
@@ -90,6 +94,7 @@ pub fn execution(
         state.forget_order_symbol(&exec.order_id);
         state.forget_order_client_id(&exec.order_id);
         state.forget_spot_order_shape(&exec.order_id);
+        state.forget_venue_order_type(&exec.order_id);
     }
 }
 
@@ -233,11 +238,14 @@ fn execution_inner(
         return;
     }
 
+    let status_frame =
+        tracked_trigger_frame(exec, resolved_id.filter(|_| identity.is_some()), state);
+
     // Status update. A tracked order's frame can omit its type and quantity, which its identity
     // holds. The identity carries the latest quantity the venue confirmed, which a `cl_ord_id` the
     // frame echoes can predate.
     match parse_ws_retained_order_status_report(
-        exec,
+        &status_frame,
         None,
         identity.as_ref().map(|identity| identity.order_type),
         instrument,
@@ -307,6 +315,38 @@ fn execution_inner(
             Err(e) => log::error!("Failed to parse fill report: {e}"),
         }
     }
+}
+
+fn tracked_trigger_frame<'a>(
+    exec: &'a KrakenWsExecutionData,
+    client_order_id: Option<ClientOrderId>,
+    state: &WsDispatchState,
+) -> Cow<'a, KrakenWsExecutionData> {
+    let Some((client_order_id, triggers)) = client_order_id.zip(exec.triggers.as_ref()) else {
+        return Cow::Borrowed(exec);
+    };
+
+    if let Some(price_type) = triggers.price_type.as_deref() {
+        state.record_trigger_price_type(client_order_id, price_type == "static");
+        return Cow::Borrowed(exec);
+    }
+
+    if exec.exec_type != KrakenExecType::Amended
+        || triggers.price.is_none()
+        || state
+            .sent_prices(&client_order_id)
+            .is_none_or(|sent| !sent.trigger_price_is_absolute)
+    {
+        return Cow::Borrowed(exec);
+    }
+
+    Cow::Owned(KrakenWsExecutionData {
+        triggers: Some(KrakenWsExecutionTriggers {
+            price_type: Some("static".to_string()),
+            ..triggers.clone()
+        }),
+        ..exec.clone()
+    })
 }
 
 /// Reports a frame of an untracked order completed from the order's shape. Returns false when the
@@ -2053,7 +2093,9 @@ mod tests {
     ) {
         let (state, cid) = tracked_state(order_type, sent_prices);
         let (emitter, mut rx) = emitter(true);
-        let recorded = state.sent_prices(&cid);
+        let recorded = state
+            .sent_prices(&cid)
+            .map(|sent| (sent.price, sent.trigger_price));
 
         dispatch(&entry, &state, &emitter);
 
@@ -2062,15 +2104,20 @@ mod tests {
         let (quantity, sent_prices) = match expected.first() {
             Some(Sent::Updated(quantity, price, trigger_price)) => (
                 *quantity,
-                Some(SentPrices {
-                    price: price.or(recorded.and_then(|sent| sent.price)),
-                    trigger_price: trigger_price.or(recorded.and_then(|sent| sent.trigger_price)),
-                }),
+                Some((
+                    price.or(recorded.and_then(|(price, _)| price)),
+                    trigger_price.or(recorded.and_then(|(_, trigger_price)| trigger_price)),
+                )),
             ),
             _ => (Quantity::from("1.0"), recorded),
         };
         assert_eq!(state.lookup_identity(&cid).unwrap().quantity, quantity);
-        assert_eq!(state.sent_prices(&cid), sent_prices);
+        assert_eq!(
+            state
+                .sent_prices(&cid)
+                .map(|sent| (sent.price, sent.trigger_price)),
+            sent_prices,
+        );
     }
 
     /// A restatement after the startup read that the engine's channel does not take leaves the
@@ -2093,6 +2140,7 @@ mod tests {
             Some(SentPrices {
                 price: Some(Price::from("26599.9")),
                 trigger_price: None,
+                trigger_price_is_absolute: false,
             }),
         );
 

@@ -65,6 +65,8 @@ use parking_lot::Mutex;
 use rust_decimal::Decimal;
 use spot::SpotOrderShape;
 
+use crate::common::enums::KrakenOrderType;
+
 const DEDUP_CAPACITY: usize = 10_000;
 
 /// A terminal open-orders removal whose fills have not all arrived yet.
@@ -138,12 +140,12 @@ pub struct OrderIdentity {
     pub quantity: Quantity,
 }
 
-/// The price and trigger price dispatch last sent the engine for a tracked order, each `None` while
-/// unknown.
+/// The last prices dispatch sent the engine and whether Kraken still reports an absolute trigger.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct SentPrices {
     pub(crate) price: Option<Price>,
     pub(crate) trigger_price: Option<Price>,
+    trigger_price_is_absolute: bool,
 }
 
 /// A fill of an order restored at connect that dispatch sent the engine as a fill report during the
@@ -271,8 +273,8 @@ pub struct WsDispatchState {
     /// Bounded by `DEDUP_CAPACITY` as a safety net.
     restored_orders: DashSet<ClientOrderId>,
     /// Price and trigger price dispatch last sent the engine for each tracked Spot order, so an
-    /// open-orders snapshot updates the engine only when it states a change. Bounded by
-    /// `DEDUP_CAPACITY` as a safety net.
+    /// open-orders snapshot updates the engine only when it states a change. Retains the
+    /// absolute trigger for sparse amendments until terminal cleanup.
     sent_prices: DashMap<ClientOrderId, SentPrices>,
     /// Last snapshot of qty / filled / price / `trigger_price` seen on a
     /// tracked `OpenOrdersDelta`.
@@ -324,6 +326,13 @@ pub struct WsDispatchState {
     /// entries of tracked orders, so any other open order stays with startup reconciliation as on a
     /// subscription without a snapshot, while a reconnect's snapshot dispatches every entry.
     connect_snapshot: AtomicBool,
+    /// Kraken order type of a spot order, keyed by venue `order_id`.
+    ///
+    /// Reconciliation rebuilds a trailing stop as a fixed stop, so the modify guard checks the
+    /// venue type. REST open-order reads and executions frames supply the type. The first type
+    /// recorded for an ID survives reconnects, and a terminal frame removes it.
+    /// Terminal REST reports also remove their entries.
+    venue_order_types: DashMap<String, KrakenOrderType>,
     clearing: AtomicBool,
 }
 
@@ -357,6 +366,7 @@ impl Default for WsDispatchState {
             spot_order_shapes: Mutex::new(FifoCacheMap::new()),
             startup_read: Mutex::new(StartupReadState::default()),
             connect_snapshot: AtomicBool::new(false),
+            venue_order_types: DashMap::new(),
             clearing: AtomicBool::new(false),
         }
     }
@@ -569,6 +579,43 @@ impl WsDispatchState {
             .is_some_and(|venue_order_id| venue_order_id.as_str() != order_id)
     }
 
+    /// Records the Kraken order type of a venue `order_id` if not already present.
+    pub(crate) fn record_venue_order_type(&self, order_id: &str, order_type: KrakenOrderType) {
+        self.venue_order_types
+            .entry(order_id.to_string())
+            .or_insert(order_type);
+    }
+
+    /// Records types from the open-order rows and forgets those with terminal REST evidence.
+    pub(crate) fn record_order_report_types(
+        &self,
+        open_order_types: &[(VenueOrderId, KrakenOrderType)],
+        reports: &[OrderStatusReport],
+    ) {
+        for (venue_order_id, order_type) in open_order_types {
+            self.record_venue_order_type(venue_order_id.as_str(), *order_type);
+        }
+
+        for report in reports
+            .iter()
+            .filter(|report| report.order_status.is_closed())
+        {
+            self.forget_venue_order_type(report.venue_order_id.as_str());
+        }
+    }
+
+    /// Returns the Kraken order type recorded for a venue `order_id`, if any.
+    #[must_use]
+    pub(crate) fn venue_order_type(&self, order_id: &str) -> Option<KrakenOrderType> {
+        self.venue_order_types.get(order_id).map(|r| *r)
+    }
+
+    /// Removes the Kraken order type recorded for a venue `order_id`. Called when the order
+    /// reaches a terminal state on the executions stream.
+    pub(crate) fn forget_venue_order_type(&self, order_id: &str) {
+        self.venue_order_types.remove(order_id);
+    }
+
     /// Atomically inserts a trade id into the dedup set.
     ///
     /// Returns `true` when the trade was already present (i.e. it is a
@@ -758,10 +805,19 @@ impl WsDispatchState {
         price: Option<Price>,
         trigger_price: Option<Price>,
     ) {
-        self.evict_map_if_full(&self.sent_prices);
         let mut sent = self.sent_prices.entry(client_order_id).or_default();
         sent.price = price.or(sent.price);
-        sent.trigger_price = trigger_price.or(sent.trigger_price);
+        if let Some(trigger_price) = trigger_price {
+            sent.trigger_price = Some(trigger_price);
+            sent.trigger_price_is_absolute = true;
+        }
+    }
+
+    /// Records Kraken's trigger price units while retaining the last price sent to the engine.
+    pub(crate) fn record_trigger_price_type(&self, client_order_id: ClientOrderId, absolute: bool) {
+        if let Some(mut sent) = self.sent_prices.get_mut(&client_order_id) {
+            sent.trigger_price_is_absolute = absolute && sent.trigger_price.is_some();
+        }
     }
 
     /// Returns the price and trigger price dispatch last sent the engine for an order, if recorded.
@@ -1241,6 +1297,7 @@ mod tests {
             Some(SentPrices {
                 price: Some(Price::from("26599.9")),
                 trigger_price: None,
+                trigger_price_is_absolute: false,
             }),
         );
         assert!(
@@ -1478,6 +1535,43 @@ mod tests {
             state.lookup_order_symbol(RESTORED_VENUE_ORDER_ID).is_some(),
             kept,
         );
+    }
+
+    #[rstest]
+    fn test_sent_prices_retain_active_trigger_evidence_until_terminal_cleanup() {
+        let state = WsDispatchState::new();
+        let stop_id = ClientOrderId::from("O-FIXED");
+        let trigger = Price::from("48000");
+        state.record_sent_prices(stop_id, None, Some(trigger));
+        for index in 0..DEDUP_CAPACITY {
+            state.record_sent_prices(ClientOrderId::new(format!("O-{index}")), None, None);
+        }
+
+        let active_trigger = state
+            .sent_prices(&stop_id)
+            .and_then(|sent| sent.trigger_price);
+        state.cleanup_terminal(&stop_id);
+
+        assert_eq!(active_trigger, Some(trigger));
+        assert_eq!(state.sent_prices(&stop_id), None);
+    }
+
+    #[rstest]
+    fn test_venue_order_types_retain_active_orders_until_terminal_evidence() {
+        let state = WsDispatchState::new();
+        state.record_venue_order_type("O-FIXED", KrakenOrderType::StopLoss);
+        for index in 0..DEDUP_CAPACITY {
+            state.record_venue_order_type(&format!("O-{index}"), KrakenOrderType::Limit);
+        }
+
+        let active = state.venue_order_type("O-FIXED");
+        let mut terminal = venue_report(OrderStatus::Canceled, "1.0");
+        terminal.venue_order_id = VenueOrderId::from("O-FIXED");
+        state.record_order_report_types(&[], &[terminal]);
+
+        assert_eq!(active, Some(KrakenOrderType::StopLoss));
+        assert_eq!(state.venue_order_type("O-FIXED"), None);
+        assert_eq!(state.venue_order_type("O-0"), Some(KrakenOrderType::Limit));
     }
 
     #[rstest]
