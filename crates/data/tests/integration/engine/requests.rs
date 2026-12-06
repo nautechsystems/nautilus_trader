@@ -786,6 +786,113 @@ fn test_update_subscriptions_request_aggregator_can_subscribe_before_response(
 }
 
 #[rstest]
+#[case::request_failed(true)]
+#[case::late_response(false)]
+fn test_update_subscriptions_request_after_stop_keeps_time_bar_timer_stopped(
+    #[case] fail_request: bool,
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+
+    let instrument_id = audusd_sim.id;
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+
+    let mut data_engine = DataEngine::new(Rc::clone(&clock), Rc::clone(&cache), None);
+    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        Rc::clone(&cache),
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+
+    let bar_type = BarType::from(format!("{instrument_id}-1-MINUTE-LAST-INTERNAL").as_str());
+    let request_id = UUID4::new();
+    let params: Params = serde_json::from_value(json!({
+        "bar_types": [bar_type.to_string()],
+        "update_subscriptions": true,
+    }))
+    .unwrap();
+    let (response_handler, response_saver) =
+        get_typed_message_saving_handler::<DataResponseEnvelope>(None);
+    msgbus::register_response_handler(&request_id, response_handler);
+
+    data_engine.execute(DataCommand::Request(RequestCommand::Trades(
+        RequestTrades::new(
+            instrument_id,
+            None,
+            None,
+            None,
+            Some(client_id),
+            request_id,
+            UnixNanos::default(),
+            Some(params.clone()),
+        ),
+    )));
+    data_engine.execute(DataCommand::Subscribe(SubscribeCommand::Bars(
+        SubscribeBars::new(
+            bar_type,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ),
+    )));
+
+    data_engine.stop();
+
+    if fail_request {
+        data_engine.request_failed(DataRequestFailed {
+            request_id,
+            reason: "cancelled at shutdown".to_string(),
+            response: None,
+        });
+    } else {
+        data_engine.response(DataResponse::Trades(TradesResponse::new(
+            request_id,
+            client_id,
+            instrument_id,
+            vec![TradeTick::new(
+                instrument_id,
+                Price::from("0.65000"),
+                Quantity::from("1000"),
+                AggressorSide::Buy,
+                TradeId::new("historical-1"),
+                UnixNanos::from(1_000),
+                UnixNanos::from(1_000),
+            )],
+            None,
+            None,
+            UnixNanos::from(1_000),
+            Some(params),
+        )));
+    }
+
+    let responses = response_saver.get_messages();
+    assert_eq!(responses.len(), 1);
+    assert!(responses[0].completed());
+    assert_eq!(responses[0].failure_reason().is_some(), fail_request);
+    assert_eq!(clock.borrow().timer_count(), 0);
+
+    data_engine.start();
+
+    assert_eq!(clock.borrow().timer_count(), 1);
+}
+
+#[rstest]
 #[case::live_subscription_retained(false)]
 #[case::live_subscription_released(true)]
 fn test_request_bar_aggregation_after_unsubscribe(
