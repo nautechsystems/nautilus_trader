@@ -267,6 +267,21 @@ mod tests {
     }
 
     #[rstest]
+    fn connection_gap_excludes_unsubscribed_book() {
+        let now = Instant::now();
+        let books = products(&[btc(), eth()]);
+        let tracker = synced(&[btc(), eth()], now);
+
+        // The data client removes the product before a delayed sequence gap is handled
+        books.remove(&eth());
+        tracker.remove(eth());
+
+        assert_eq!(tracker.mark_connection_gap(&books, now), [btc()]);
+        assert!(tracker.claim_recovery(btc()).is_some());
+        assert!(tracker.claim_recovery(eth()).is_none());
+    }
+
+    #[rstest]
     fn gap_suppresses_each_book_until_its_own_snapshot() {
         let now = Instant::now();
         let books = products(&[btc(), eth()]);
