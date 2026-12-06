@@ -26,8 +26,8 @@ use nautilus_backtest::{
     config::{BacktestEngineConfig, SimulatedVenueConfig},
     engine::BacktestEngine,
     modules::{
-        AccountAdjustmentOutcome, CfdSwapModule, ExchangeContext, SimulationModule,
-        SimulationModuleHandle, SimulationModuleResult,
+        AccountAdjustmentOutcome, CfdSwapModule, ExchangeContext, FXRolloverInterestModule,
+        SimulationModule, SimulationModuleHandle, SimulationModuleResult,
     },
     result::CanonicalBacktestResult,
 };
@@ -1478,6 +1478,26 @@ fn test_run_with_empty_data_and_new_york_cfd_swap_rollover() {
                 Weekday::Wednesday,
                 get_timezone("America/New_York").unwrap(),
             ),
+        )])
+        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+        .build()
+        .unwrap();
+    engine.add_venue(venue_config).unwrap();
+
+    engine.run(None, None, None, false).unwrap();
+}
+
+#[rstest]
+fn test_run_with_empty_data_and_fx_rollover() {
+    let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+    let venue_config = SimulatedVenueConfig::builder()
+        .venue(Venue::from("SIM"))
+        .oms_type(OmsType::Netting)
+        .account_type(AccountType::Margin)
+        .book_type(BookType::L1_MBP)
+        .starting_balances(vec![Money::from("1_000_000 USD")])
+        .modules(vec![SimulationModuleHandle::new(
+            FXRolloverInterestModule::new(vec![]),
         )])
         .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
         .build()
