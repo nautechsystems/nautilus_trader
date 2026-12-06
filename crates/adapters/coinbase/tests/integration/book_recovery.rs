@@ -534,7 +534,6 @@ async fn test_sequence_gap_after_unsubscribe_does_not_revive_book() {
                 >= 2
         })
         .await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
     session.drain();
 
     assert_eq!(session.emitted("ETH-USD").len(), eth_before);

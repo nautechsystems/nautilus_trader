@@ -1805,4 +1805,50 @@ mod tests {
             "last unsubscribe must empty the set",
         );
     }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_unsubscribe_book_excludes_book_from_gap_recovery() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        set_data_event_sender(tx);
+
+        let mut client =
+            CoinbaseDataClient::new(*COINBASE_CLIENT_ID, CoinbaseDataClientConfig::default())
+                .expect("client construction");
+        let btc = InstrumentId::from("BTC-USD.COINBASE");
+        let eth = InstrumentId::from("ETH-USD.COINBASE");
+        let now = Instant::now();
+
+        for instrument_id in [btc, eth] {
+            client
+                .book_products
+                .insert(instrument_id, instrument_id.symbol.inner());
+            client
+                .book_sync
+                .record_subscription(instrument_id, now, SnapshotGate::default());
+            assert!(client.book_sync.record_snapshot(instrument_id, now));
+        }
+
+        client
+            .unsubscribe_book_deltas(&UnsubscribeBookDeltas::new(
+                eth,
+                Some(*COINBASE_CLIENT_ID),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .unwrap();
+
+        // Select recovery candidates before BookRouter starts any recovery tasks
+        assert_eq!(
+            client
+                .book_sync
+                .mark_connection_gap(&client.book_products, Instant::now()),
+            [btc]
+        );
+
+        client.teardown_partial_connect().await.unwrap();
+    }
 }
