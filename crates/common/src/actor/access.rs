@@ -15,18 +15,15 @@
 
 //! Checked allocation access for ordered callback dispatch.
 //!
-//! Actor registry guards and component lifecycle operations do not acquire these guards.
-//! Component lifecycle operations use separate ID-based tracking. Callers must prevent
-//! overlapping access through raw handles, actor registry guards, or component lifecycle
-//! operations; allocation-level exclusion applies only between these checked guards.
+//! Under queued delivery, queued callbacks, synchronous entries, component lifecycle operations,
+//! and Python facade methods acquire these guards. The lifecycle functions of the component
+//! registry also keep their ID-based tracking. Unchecked actor references, raw handles, and
+//! every access under synchronous delivery do not acquire them. Callers must prevent overlapping
+//! access through those paths; allocation-level exclusion applies only between these checked
+//! guards.
 //!
-//! Production dispatch does not use these primitives. Activation requires the callback and
-//! runtime boundaries described in `docs/developer_guide/callback_dispatch.md`.
-
-#![allow(
-    dead_code,
-    reason = "activation requires ordered callback dispatch and safe runtime drains"
-)]
+//! Backtests select queued delivery during replay and finalization. See
+//! `docs/developer_guide/callback_dispatch.md` for the runtime boundaries.
 
 use std::{
     any::{Any, TypeId},
@@ -37,9 +34,13 @@ use std::{
 };
 
 use ahash::AHashSet;
+#[cfg(test)]
 use ustr::Ustr;
 
-use super::{Actor, registry::get_actor};
+#[cfg(test)]
+use super::registry::get_actor;
+use super::{Actor, callbacks_queued};
+use crate::component::ComponentAccessError;
 
 thread_local! {
     static BORROWED: Rc<RefCell<AHashSet<*const ()>>> = Rc::default();
@@ -154,17 +155,138 @@ impl<T: Actor> DerefMut for ActorGuard<T> {
     }
 }
 
+/// Holds shared access to the state of a Python facade until it drops.
+///
+/// Under queued delivery the access holds the allocation guard, which excludes other checked
+/// access to the allocation, including another facade access. Under synchronous delivery the
+/// access is unchecked, as a synchronous callback is, and callers must exclude overlapping
+/// access.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct FacadeRef<'a, T> {
+    allocation: &'a UnsafeCell<T>,
+    _guard: Option<AllocationGuard<T>>,
+}
+
+impl<'a, T> FacadeRef<'a, T> {
+    /// Acquires access to `allocation` for the facade that `resource` names.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the allocation is busy under queued delivery.
+    ///
+    /// # Safety
+    ///
+    /// Under synchronous delivery the access is unchecked. While it is live, the caller must
+    /// exclude every other access to `allocation` that conflicts with it. Under queued delivery
+    /// the caller must exclude overlapping access through paths that do not acquire the
+    /// allocation guard.
+    pub unsafe fn acquire(
+        allocation: &'a Rc<UnsafeCell<T>>,
+        resource: &'static str,
+    ) -> Result<Self, ComponentAccessError> {
+        Self::checked(allocation).ok_or(ComponentAccessError::ReadConflict {
+            resource,
+            operation: FACADE_OPERATION,
+        })
+    }
+
+    fn checked(allocation: &'a Rc<UnsafeCell<T>>) -> Option<Self> {
+        let guard = if callbacks_queued() {
+            Some(AllocationGuard::acquire(Rc::clone(allocation))?)
+        } else {
+            None
+        };
+
+        Some(Self {
+            allocation,
+            _guard: guard,
+        })
+    }
+}
+
+impl<T> Deref for FacadeRef<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: The caller of `acquire` excludes conflicting access while this access is live,
+        // and under queued delivery the allocation guard excludes competing checked access
+        unsafe { &*self.allocation.get() }
+    }
+}
+
+/// Holds exclusive access to the state of a Python facade until it drops.
+///
+/// Access follows [`FacadeRef`].
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct FacadeMut<'a, T>(FacadeRef<'a, T>);
+
+impl<'a, T> FacadeMut<'a, T> {
+    /// Acquires access to `allocation` for the facade that `resource` names.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the allocation is busy under queued delivery.
+    ///
+    /// # Safety
+    ///
+    /// Under synchronous delivery the access is unchecked. While it is live, the caller must
+    /// exclude every other access to `allocation` that conflicts with it. Under queued delivery
+    /// the caller must exclude overlapping access through paths that do not acquire the
+    /// allocation guard.
+    pub unsafe fn acquire(
+        allocation: &'a Rc<UnsafeCell<T>>,
+        resource: &'static str,
+    ) -> Result<Self, ComponentAccessError> {
+        FacadeRef::checked(allocation)
+            .map(Self)
+            .ok_or(ComponentAccessError::WriteConflict {
+                resource,
+                operation: FACADE_OPERATION,
+            })
+    }
+}
+
+impl<T> Deref for FacadeMut<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> DerefMut for FacadeMut<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: The caller of `acquire` excludes conflicting access while this access is live,
+        // and under queued delivery the allocation guard excludes competing checked access
+        unsafe { &mut *self.0.allocation.get() }
+    }
+}
+
+const FACADE_OPERATION: &str = "a method call";
+
+#[cfg(test)]
 pub(crate) fn try_get_actor<T: Actor>(id: &Ustr) -> Result<ActorGuard<T>, ActorAccessError> {
     ActorGuard::acquire(get_actor(id).ok_or(ActorAccessError::Missing)?)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ActorAccessError {
+/// Failure to acquire checked access to a registered actor.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ActorAccessError {
+    /// No actor is registered under the ID.
+    #[error("the actor is not registered")]
     Missing,
-    // Includes unavailable tracking during thread-local teardown
+    /// Another access to the actor is active, or thread-local tracking has ended.
+    #[error("the actor is busy")]
     Busy,
+    /// The registered actor has another concrete type.
+    #[error("the actor has another type: expected {expected_type:?}, found {actual_type:?}")]
     WrongType {
+        /// The requested type.
         expected_type: TypeId,
+        /// The type of the registered actor.
         actual_type: TypeId,
     },
 }
@@ -177,9 +299,19 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    #[cfg(feature = "python")]
     use crate::{
-        actor::registry::{
-            clear_actor_registry, deregister_actor, register_actor, with_actor_registry,
+        actor::DataActorConfig,
+        clock::VirtualClock,
+        component::get_component,
+        python::actor::{PyDataActor, PyDataActorInner},
+    };
+    use crate::{
+        actor::{
+            QueuedCallbackScope,
+            registry::{
+                clear_actor_registry, deregister_actor, register_actor, with_actor_registry,
+            },
         },
         cache::Cache,
         clock::Clock,
@@ -418,5 +550,106 @@ mod tests {
         let guard = AllocationGuard::acquire(allocation).unwrap();
         drop(guard);
         assert_eq!(observed.get(), 71);
+    }
+
+    #[cfg(feature = "python")]
+    #[rstest]
+    fn test_python_actor_registration_shares_facade_allocation_and_access() {
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|py| {
+            let id = Ustr::from("CHECKED-PY-ACTOR");
+
+            let instance = pyo3::Bound::new(
+                py,
+                PyDataActor::new(Some(DataActorConfig {
+                    actor_id: Some(id.as_str().into()),
+                    ..Default::default()
+                })),
+            )
+            .unwrap();
+
+            {
+                let mut facade = instance.borrow_mut();
+                facade.set_python_instance(instance.as_any()).unwrap();
+                let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+                let cache = Rc::new(RefCell::new(Cache::default()));
+                facade
+                    .register(TraderId::from("TRADER-001"), clock, cache)
+                    .unwrap();
+            }
+
+            instance.borrow().register_in_global_registries().unwrap();
+
+            let facade_address =
+                std::ptr::from_ref(&*instance.borrow().inner().unwrap()).cast::<()>();
+            let actor = get_actor(&id).unwrap();
+            let component = get_component(&id).unwrap();
+            assert_eq!(Rc::as_ptr(&actor).cast::<()>(), facade_address);
+            assert_eq!(Rc::as_ptr(&component).cast::<()>(), facade_address);
+
+            let actor_guard = ActorGuard::<PyDataActorInner>::acquire(actor).unwrap();
+            assert!(AllocationGuard::acquire(component.clone()).is_none());
+            drop(actor_guard);
+            let _component_guard = AllocationGuard::acquire(component).unwrap();
+            assert_eq!(
+                try_get_actor::<PyDataActorInner>(&id).unwrap_err(),
+                ActorAccessError::Busy
+            );
+        });
+    }
+
+    #[rstest]
+    #[case::queued(true)]
+    #[case::synchronous(false)]
+    fn test_facade_access_excludes_checked_access_under_queued_delivery(#[case] queued: bool) {
+        let allocation = Rc::new(UnsafeCell::new(7_u32));
+
+        let read_conflict = ComponentAccessError::ReadConflict {
+            resource: "facade",
+            operation: "a method call",
+        };
+
+        let write_conflict = ComponentAccessError::WriteConflict {
+            resource: "facade",
+            operation: "a method call",
+        };
+
+        let queued_delivery = queued.then(QueuedCallbackScope::enter);
+
+        // SAFETY: No access is dereferenced while another is live
+        let acquire_ref = || unsafe { FacadeRef::acquire(&allocation, "facade") };
+        // SAFETY: No access is dereferenced while another is live
+        let acquire_mut = || unsafe { FacadeMut::acquire(&allocation, "facade") };
+
+        let compete = || {
+            let read = acquire_ref().map(drop);
+            let write = acquire_mut().map(drop);
+            let guard = AllocationGuard::acquire(Rc::clone(&allocation)).is_some();
+            (read, write, guard)
+        };
+
+        let held = acquire_ref().unwrap();
+        let under_read = compete();
+        drop(held);
+
+        let mut access = acquire_mut().unwrap();
+        *access += 1;
+        let written = *access;
+        let under_write = compete();
+        drop(access);
+        let released = acquire_ref().map(|access| *access);
+
+        drop(queued_delivery);
+
+        let expected = if queued {
+            (Err(read_conflict), Err(write_conflict), false)
+        } else {
+            (Ok(()), Ok(()), true)
+        };
+
+        assert_eq!(under_read, expected);
+        assert_eq!(under_write, expected);
+        assert_eq!(written, 8);
+        assert_eq!(released, Ok(8));
     }
 }

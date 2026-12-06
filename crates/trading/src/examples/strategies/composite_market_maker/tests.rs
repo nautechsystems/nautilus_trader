@@ -16,13 +16,14 @@
 use std::{cell::RefCell, rc::Rc};
 
 use nautilus_common::{
-    actor::DataActor,
+    actor::{DataActor, drain_callbacks, registry::get_actor_unchecked},
     cache::Cache,
     clock::{Clock, VirtualClock},
     messages::execution::TradingCommand,
     msgbus::{
         self, MessagingSwitchboard,
         stubs::{TypedIntoMessageSavingHandler, get_typed_into_message_saving_handler},
+        switchboard::get_event_order_topic,
     },
 };
 use nautilus_core::UnixNanos;
@@ -52,7 +53,7 @@ use rust_decimal_macros::dec;
 use ustr::Ustr;
 
 use super::{CompositeMarketMaker, CompositeMarketMakerConfig};
-use crate::strategy::Strategy;
+use crate::strategy::{Strategy, stubs::run_with_queued_order_events};
 
 const PRECISION: u8 = 2;
 
@@ -1036,6 +1037,71 @@ fn test_on_order_filled_clears_self_cancel_marker_when_fill_closes_order_voided(
     strategy.on_order_filled(&remainder);
 
     assert_eq!(order.status(), OrderStatus::Voided);
+    assert!(strategy.pending_self_cancels.is_empty());
+    assert_eq!(strategy.last_quoted_anchor, Some(dec!(1000.00)));
+    assert_eq!(strategy.last_quoted_residual, Some(dec!(0.05)));
+}
+
+#[rstest]
+fn test_queued_late_remainder_fill_leaves_self_cancel_marker_to_cancel() {
+    let mut strategy = create_cancel_resubmit_strategy();
+    register_strategy(&mut strategy);
+    let cache = strategy.core.cache_rc();
+    strategy.last_quoted_anchor = Some(dec!(1000.00));
+    strategy.last_quoted_residual = Some(dec!(0.05));
+    let order_id = ClientOrderId::from("O-001");
+    strategy.pending_self_cancels.insert(order_id);
+    let topic = get_event_order_topic(strategy.strategy_id().unwrap());
+    let (actor_id, _queued_delivery) = run_with_queued_order_events(strategy);
+
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let account_id = AccountId::from("ACC-001");
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument_id())
+        .client_order_id(order_id)
+        .side(OrderSide::Buy)
+        .price(Price::from("999.00"))
+        .quantity(Quantity::from("0.100"))
+        .build();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+    cache
+        .borrow_mut()
+        .update_order(&TestOrderEventStubs::submitted(&order, account_id))
+        .unwrap();
+    let order = cache
+        .borrow_mut()
+        .update_order(&TestOrderEventStubs::accepted(
+            &order,
+            account_id,
+            VenueOrderId::from("V-001"),
+        ))
+        .unwrap();
+
+    // The cache holds the partial fill, self-cancel, and late remainder fill before delivery
+    let partial = OrderFilledTestBuilder::new(&order, &instrument)
+        .trade_id(TradeId::from("T-001"))
+        .last_qty(Quantity::from("0.050"))
+        .build();
+    let order = cache.borrow_mut().update_order(&partial).unwrap();
+    let canceled = TestOrderEventStubs::canceled(&order, account_id, None);
+    let order = cache.borrow_mut().update_order(&canceled).unwrap();
+    let remainder = OrderFilledTestBuilder::new(&order, &instrument)
+        .trade_id(TradeId::from("T-002"))
+        .last_qty(Quantity::from("0.050"))
+        .build();
+    let order = cache.borrow_mut().update_order(&remainder).unwrap();
+    for event in [&partial, &canceled, &remainder] {
+        msgbus::publish_order_event(topic, event);
+    }
+
+    let pending = drain_callbacks(8);
+
+    let strategy = get_actor_unchecked::<CompositeMarketMaker>(&actor_id);
+    assert_eq!(order.status(), OrderStatus::Filled);
+    assert_eq!(pending, Ok(false));
     assert!(strategy.pending_self_cancels.is_empty());
     assert_eq!(strategy.last_quoted_anchor, Some(dec!(1000.00)));
     assert_eq!(strategy.last_quoted_residual, Some(dec!(0.05)));

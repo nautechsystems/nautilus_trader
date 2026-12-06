@@ -133,6 +133,28 @@ impl BacktestExecutionClient {
         });
     }
 
+    // The engine delivers callbacks in `send` after each event; an error drops the unsent events
+    pub(crate) fn try_drain_queued_events<E>(
+        &self,
+        mut send: impl FnMut(OrderEventAny) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut result = Ok(());
+        DispatchQueue::drain(&self.queued_events, |events| {
+            for event in events {
+                result = send(event);
+                if result.is_err() {
+                    break;
+                }
+            }
+        });
+
+        result
+    }
+
+    pub(crate) fn discard_queued_events(&self) {
+        self.queued_events.borrow_mut().clear();
+    }
+
     pub(crate) fn order_event_handler(&self) -> Rc<dyn Fn(OrderEventAny)> {
         let queued_events = Rc::clone(&self.queued_events);
         Rc::new(move |event| queued_events.borrow_mut().push(event))

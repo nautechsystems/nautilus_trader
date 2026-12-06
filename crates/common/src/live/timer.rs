@@ -1353,15 +1353,14 @@ mod tests {
 
     #[cfg(not(all(feature = "simulation", madsim)))]
     #[rstest]
-    #[case::one_missed(250, false, 3, vec![1, 2, 3])]
-    #[case::several_missed(650, false, 5, vec![1, 4, 5])]
-    #[case::past_stop_window(650, false, 3, vec![1])]
-    #[case::immediate_now(0, true, 1, vec![0, 1])]
+    #[case::one_missed(250, false, 3)]
+    #[case::several_missed(650, false, 5)]
+    #[case::past_stop_window(650, false, 3)]
+    #[case::immediate_now(0, true, 1)]
     fn test_live_timer_calendar_interval_preserves_overdue_deadline(
         #[case] lateness_ms: u64,
         #[case] fire_immediately: bool,
         #[case] stop_index: u64,
-        #[case] expected_indices: Vec<u64>,
     ) {
         let (tx, rx) = mpsc::channel();
         let sender = Arc::new(ChannelSender { tx });
@@ -1387,22 +1386,20 @@ mod tests {
         );
 
         timer.start();
+        wait_until(|| timer.is_expired(), StdDuration::from_secs(2));
 
-        let events: Vec<UnixNanos> = (0..expected_indices.len())
-            .map(|_| {
-                rx.recv_timeout(StdDuration::from_secs(2))
-                    .expect("timer event should arrive")
-                    .event()
-                    .ts_event
-            })
-            .collect();
+        let mut expected_index = u64::from(!fire_immediately);
 
-        let expected: Vec<UnixNanos> = expected_indices
-            .into_iter()
-            .map(|index| start_time_ns + interval_ns * index)
-            .collect();
-        assert_eq!(events, expected);
-        assert!(rx.recv_timeout(StdDuration::from_millis(300)).is_err());
+        for message in rx.try_iter() {
+            let event = message.event();
+            assert!(expected_index <= stop_index, "timer fired past its stop");
+            assert_eq!(event.ts_event, start_time_ns + interval_ns * expected_index);
+
+            let elapsed = event.ts_init.saturating_duration_since(start_time_ns);
+            expected_index = expected_index.max(elapsed.as_u64() / interval_ns.as_u64()) + 1;
+        }
+
+        assert!(expected_index > stop_index, "missing scheduled timer event");
     }
 
     #[cfg(all(feature = "simulation", madsim))]

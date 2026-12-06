@@ -54,7 +54,7 @@
 
 use std::{
     any::TypeId,
-    cell::{RefCell, UnsafeCell},
+    cell::{Cell, RefCell, UnsafeCell},
     fmt::Debug,
     marker::PhantomData,
     ops::{Deref, DerefMut},
@@ -65,6 +65,7 @@ use ahash::AHashMap;
 use ustr::Ustr;
 
 use super::Actor;
+pub use super::access::{ActorAccessError, FacadeMut, FacadeRef};
 
 /// A guard providing mutable access to an actor.
 ///
@@ -140,6 +141,7 @@ impl ActorRegistry {
             Registration {
                 actor,
                 identity: Rc::new(()),
+                lifecycle: Rc::default(),
             },
         );
         drop(actors);
@@ -269,6 +271,96 @@ fn actor_ref_from_rc<T: Actor>(
     })
 }
 
+/// A registered actor that a synchronous entry accesses one step at a time.
+///
+/// A synchronous entry, such as a persistence call or a strategy command, applies its effect
+/// before it returns. It holds access to the actor only inside [`step`](Self::step), so a hook
+/// that runs Python can run between two steps while no access is held. The entry keeps the
+/// allocation it found, so every step reaches the same actor even if a hook replaces the
+/// registration.
+#[doc(hidden)]
+pub struct ActorEntry<T: Actor> {
+    actor: Rc<UnsafeCell<dyn Actor>>,
+    marker: PhantomData<fn(&mut T)>,
+}
+
+impl<T: Actor> Debug for ActorEntry<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(ActorEntry))
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: Actor> ActorEntry<T> {
+    /// Creates an entry for `actor`, which need not be registered.
+    #[must_use]
+    pub fn new(actor: Rc<UnsafeCell<dyn Actor>>) -> Self {
+        Self {
+            actor,
+            marker: PhantomData,
+        }
+    }
+
+    /// Finds the actor registered under `id`.
+    ///
+    /// Under synchronous delivery, returns `None` for an actor of another type. Under queued
+    /// delivery the type is inspected under checked access, so [`step`](Self::step) reports it.
+    #[must_use]
+    pub fn find(id: &Ustr) -> Option<Self> {
+        let actor = get_actor(id)?;
+        if !super::dispatch::queued() {
+            actor_ref_from_rc::<T>(actor.clone()).ok()?;
+        }
+
+        Some(Self::new(actor))
+    }
+
+    /// Runs `step` with access to the actor.
+    ///
+    /// Under queued delivery the access is checked, as for a queued callback. Under synchronous
+    /// delivery it is unchecked, as for a synchronous callback.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the actor has another type, or if the actor is busy under queued
+    /// delivery.
+    pub fn step<R>(&self, step: impl FnOnce(&mut T) -> R) -> Result<R, ActorAccessError> {
+        if super::dispatch::queued() {
+            let mut actor = super::access::ActorGuard::<T>::acquire(self.actor.clone())?;
+            return Ok(step(&mut actor));
+        }
+
+        let mut actor = self.unchecked()?;
+        Ok(step(&mut actor))
+    }
+
+    /// Runs `step` with shared access to the actor, for a step that only reads it.
+    ///
+    /// Access follows [`step`](Self::step), but creates no mutable reference. Under synchronous
+    /// delivery, a caller that holds a shared reference to the actor can therefore read it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the actor has another type, or if the actor is busy under queued
+    /// delivery.
+    pub fn read<R>(&self, step: impl FnOnce(&T) -> R) -> Result<R, ActorAccessError> {
+        if super::dispatch::queued() {
+            let actor = super::access::ActorGuard::<T>::acquire(self.actor.clone())?;
+            return Ok(step(&actor));
+        }
+
+        let actor = self.unchecked()?;
+        Ok(step(&actor))
+    }
+
+    fn unchecked(&self) -> Result<ActorRef<T>, ActorAccessError> {
+        actor_ref_from_rc::<T>(self.actor.clone()).map_err(|e| ActorAccessError::WrongType {
+            expected_type: e.expected_type,
+            actual_type: e.actual_type,
+        })
+    }
+}
+
 /// Checks if an actor with the `id` exists in the registry.
 pub fn actor_exists(id: &Ustr) -> bool {
     with_actor_registry(|registry| registry.contains(id))
@@ -283,48 +375,73 @@ pub fn actor_count() -> usize {
 struct Registration {
     actor: Rc<UnsafeCell<dyn Actor>>,
     identity: Rc<()>,
+    lifecycle: Rc<Cell<u64>>,
 }
 
-#[allow(
-    dead_code,
-    reason = "registration-bound admission remains inactive until runtime integration"
-)]
+impl Registration {
+    fn find(id: &Ustr) -> Option<Self> {
+        ACTOR_REGISTRY
+            .try_with(|registry| registry.actors.borrow().get(id).cloned())
+            .ok()
+            .flatten()
+    }
+
+    // Compares identities only, because the actor can be in use
+    fn is_current(&self, id: &Ustr) -> bool {
+        ACTOR_REGISTRY
+            .try_with(|registry| {
+                registry
+                    .actors
+                    .borrow()
+                    .get(id)
+                    .is_some_and(|entry| Rc::ptr_eq(&entry.identity, &self.identity))
+            })
+            .unwrap_or(false)
+    }
+}
+
+// Matches by address because an actor's ID can change after registration
+pub(super) fn advance_lifecycle(address: *const ()) {
+    let _ = ACTOR_REGISTRY.try_with(|registry| {
+        for entry in registry.actors.borrow().values() {
+            if Rc::as_ptr(&entry.actor).cast::<()>() == address {
+                entry.lifecycle.set(entry.lifecycle.get() + 1);
+            }
+        }
+    });
+}
+
+// Binds the current registration and lifecycle generation of actor `id`
 pub(super) fn reserve_actor<T: Actor, E: 'static>(
     id: Ustr,
     heap_bytes: usize,
 ) -> Option<ActorAdmission<T, E>> {
-    let registration = ACTOR_REGISTRY
-        .try_with(|registry| registry.actors.borrow().get(&id).cloned())
-        .ok()
-        .flatten()?;
+    let registration = Registration::find(&id)?;
+    let generation = registration.lifecycle.get();
     let admission = super::dispatch::reserve(heap_bytes)?;
     Some(ActorAdmission {
         id,
         registration,
+        generation,
         admission,
     })
 }
 
-#[allow(
-    dead_code,
-    reason = "registration-bound admission remains inactive until runtime integration"
-)]
 pub(super) struct ActorAdmission<T: Actor, E> {
     id: Ustr,
     registration: Registration,
+    generation: u64,
     admission: super::dispatch::Admission<ActorDelivery<T, E>>,
 }
 
-#[allow(
-    dead_code,
-    reason = "registration-bound admission remains inactive until runtime integration"
-)]
 impl<T: Actor, E: 'static> ActorAdmission<T, E> {
-    pub(super) fn commit(self, event: E, handler: fn(&mut T, &E)) {
+    // `handler` receives false when the actor changed lifecycle state after admission
+    pub(super) fn commit(self, event: E, handler: fn(&mut T, &E, bool)) {
         self.admission.commit(
             ActorDelivery {
                 id: self.id,
                 registration: self.registration,
+                generation: self.generation,
                 event,
                 handler,
             },
@@ -336,28 +453,22 @@ impl<T: Actor, E: 'static> ActorAdmission<T, E> {
 struct ActorDelivery<T: Actor, E> {
     id: Ustr,
     registration: Registration,
+    generation: u64,
     event: E,
-    handler: fn(&mut T, &E),
+    handler: fn(&mut T, &E, bool),
 }
 
 impl<T: Actor, E> ActorDelivery<T, E> {
     fn run(&mut self) -> bool {
-        let current =
-            ACTOR_REGISTRY
-                .try_with(|registry| {
-                    registry.actors.borrow().get(&self.id).is_some_and(|entry| {
-                        Rc::ptr_eq(&entry.identity, &self.registration.identity)
-                    })
-                })
-                .unwrap_or(false);
-
-        if !current {
+        if !self.registration.is_current(&self.id) {
             return true;
         }
 
+        let current = self.registration.lifecycle.get() == self.generation;
+
         match super::access::ActorGuard::acquire(self.registration.actor.clone()) {
             Ok(mut actor) => {
-                (self.handler)(&mut actor, &self.event);
+                (self.handler)(&mut actor, &self.event, current);
                 true
             }
             Err(super::access::ActorAccessError::Busy) => false,
@@ -365,6 +476,141 @@ impl<T: Actor, E> ActorDelivery<T, E> {
                 super::dispatch::record_failure(super::dispatch::DispatchError::InvalidDestination);
                 true
             }
+        }
+    }
+}
+
+/// A queued actor callback that runs Python while no actor access is held.
+///
+/// Delivery alternates between [`prepare`](Self::prepare), which holds checked access to the
+/// actor, and [`invoke`](Self::invoke), which holds none. Before each `prepare` call, delivery
+/// stops if a fatal dispatch failure is latched or the registration bound at admission has been
+/// removed or replaced. A failure latched by `prepare` stops the invocation it returned. The
+/// callback and each invocation are destroyed after delivery releases its access.
+#[doc(hidden)]
+pub trait DetachedCallback<T: Actor>: 'static {
+    /// Owned work that can convert, call, and destroy Python objects.
+    type Invocation;
+
+    /// Whether an author hook follows the lifecycle generation bound at admission.
+    const LIFECYCLE_BOUND: bool = true;
+
+    /// Prepares the next invocation, or returns `None` when delivery is complete.
+    ///
+    /// `current` is `false` when the actor has changed lifecycle state since admission. Then
+    /// skip author hooks; maintenance that applies in every state can continue. Each author hook
+    /// also needs the delivery eligibility of its route.
+    ///
+    /// Must not run Python, attach to the Python interpreter, or destroy a value whose destructor
+    /// can run Python. Attaching can run the finalizers of objects released while detached.
+    /// Return such values in the invocation.
+    fn prepare(&mut self, actor: &mut T, current: bool) -> Option<Self::Invocation>;
+
+    /// Runs `invocation` while no actor access is held.
+    ///
+    /// Recheck `is_current` after user code that precedes the hook. It checks the fatal latch
+    /// and original registration, plus the admission generation for lifecycle-bound hooks.
+    fn invoke(&mut self, invocation: Self::Invocation, is_current: impl Fn() -> bool);
+}
+
+/// Reserves a queue slot for a [`DetachedCallback`] bound to the current registration and
+/// lifecycle generation of actor `id`.
+///
+/// Returns `None`, before the caller constructs the callback, when the actor is not registered
+/// or callback admission is rejected.
+#[doc(hidden)]
+pub fn reserve_actor_detached<T: Actor, C: DetachedCallback<T>>(
+    id: Ustr,
+    heap_bytes: usize,
+) -> Option<ActorDetachedAdmission<T, C>> {
+    let registration = Registration::find(&id)?;
+    let generation = registration.lifecycle.get();
+    let admission = super::dispatch::reserve(heap_bytes)?;
+    Some(ActorDetachedAdmission {
+        id,
+        registration,
+        generation,
+        admission,
+    })
+}
+
+/// A reserved queue slot that accepts one [`DetachedCallback`].
+#[doc(hidden)]
+pub struct ActorDetachedAdmission<T: Actor, C> {
+    id: Ustr,
+    registration: Registration,
+    generation: u64,
+    admission: super::dispatch::Admission<ActorDetachedDelivery<T, C>>,
+}
+
+impl<T: Actor, C> Debug for ActorDetachedAdmission<T, C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(ActorDetachedAdmission))
+            .field("id", &self.id)
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: Actor, C: DetachedCallback<T>> ActorDetachedAdmission<T, C> {
+    /// Queues `callback` for delivery at a later drain.
+    pub fn commit(self, callback: C) {
+        self.admission.commit(
+            ActorDetachedDelivery {
+                id: self.id,
+                registration: self.registration,
+                generation: self.generation,
+                callback,
+                marker: PhantomData,
+            },
+            ActorDetachedDelivery::run,
+        );
+    }
+}
+
+struct ActorDetachedDelivery<T: Actor, C> {
+    id: Ustr,
+    registration: Registration,
+    generation: u64,
+    callback: C,
+    marker: PhantomData<fn(&mut T)>,
+}
+
+impl<T: Actor, C: DetachedCallback<T>> ActorDetachedDelivery<T, C> {
+    // Returns false while the actor is busy; the next attempt resumes at the pending step
+    fn run(&mut self) -> bool {
+        loop {
+            if super::dispatch::failure().is_some() || !self.registration.is_current(&self.id) {
+                return true;
+            }
+
+            let current = self.registration.lifecycle.get() == self.generation;
+            let invocation =
+                match super::access::ActorGuard::acquire(self.registration.actor.clone()) {
+                    Ok(mut actor) => self.callback.prepare(&mut actor, current),
+                    Err(super::access::ActorAccessError::Busy) => return false,
+                    Err(_) => {
+                        super::dispatch::record_failure(
+                            super::dispatch::DispatchError::InvalidDestination,
+                        );
+                        return true;
+                    }
+                };
+
+            let Some(invocation) = invocation else {
+                return true;
+            };
+
+            // Preparation can latch a failure, which must stop the hook it prepared
+            if super::dispatch::failure().is_some() {
+                return true;
+            }
+
+            self.callback.invoke(invocation, || {
+                super::dispatch::failure().is_none()
+                    && self.registration.is_current(&self.id)
+                    && (!C::LIFECYCLE_BOUND || self.registration.lifecycle.get() == self.generation)
+            });
         }
     }
 }
@@ -378,11 +624,19 @@ pub fn clear_actor_registry() {
 
 #[cfg(test)]
 mod tests {
-    use std::any::Any;
+    use std::{
+        any::Any,
+        panic::{AssertUnwindSafe, catch_unwind},
+    };
 
     use rstest::rstest;
 
     use super::*;
+    use crate::actor::{
+        QueuedCallbackScope,
+        access::{ActorGuard, is_active},
+        dispatch::{self, DispatchError, DrainResult, DrainStatus},
+    };
 
     #[derive(Debug)]
     struct TestActor {
@@ -400,6 +654,514 @@ mod tests {
         }
     }
 
+    type Trace = Rc<RefCell<Vec<String>>>;
+
+    fn is_free(allocation: &Rc<UnsafeCell<TestActor>>) -> bool {
+        ActorGuard::<TestActor>::acquire(allocation.clone()).is_ok()
+    }
+
+    struct TracedInvocation {
+        step: usize,
+        allocation: Rc<UnsafeCell<TestActor>>,
+        trace: Trace,
+    }
+
+    impl Drop for TracedInvocation {
+        fn drop(&mut self) {
+            let free = is_free(&self.allocation);
+            self.trace
+                .borrow_mut()
+                .push(format!("drop:{} free={free}", self.step));
+        }
+    }
+
+    struct TracedCallback {
+        steps: usize,
+        prepared: usize,
+        allocation: Rc<UnsafeCell<TestActor>>,
+        trace: Trace,
+        on_prepare: fn(usize),
+        on_invoke: Box<dyn FnMut(usize)>,
+    }
+
+    impl TracedCallback {
+        fn new(steps: usize, allocation: &Rc<UnsafeCell<TestActor>>, trace: &Trace) -> Self {
+            Self {
+                steps,
+                prepared: 0,
+                allocation: allocation.clone(),
+                trace: trace.clone(),
+                on_prepare: |_| {},
+                on_invoke: Box::new(|_| {}),
+            }
+        }
+    }
+
+    impl DetachedCallback<TestActor> for TracedCallback {
+        type Invocation = TracedInvocation;
+
+        fn prepare(&mut self, actor: &mut TestActor, current: bool) -> Option<TracedInvocation> {
+            let free = is_free(&self.allocation);
+            self.trace.borrow_mut().push(format!(
+                "prepare:{} free={free} current={current}",
+                self.prepared
+            ));
+            (self.on_prepare)(self.prepared);
+            actor.value += 1;
+
+            if self.prepared == self.steps {
+                return None;
+            }
+
+            self.prepared += 1;
+            Some(TracedInvocation {
+                step: self.prepared,
+                allocation: self.allocation.clone(),
+                trace: self.trace.clone(),
+            })
+        }
+
+        fn invoke(&mut self, invocation: TracedInvocation, is_current: impl Fn() -> bool) {
+            let free = is_free(&self.allocation);
+            self.trace
+                .borrow_mut()
+                .push(format!("invoke:{} free={free}", invocation.step));
+            (self.on_invoke)(invocation.step);
+            self.trace
+                .borrow_mut()
+                .push(format!("current={}", is_current()));
+        }
+    }
+
+    impl Drop for TracedCallback {
+        fn drop(&mut self) {
+            let free = is_free(&self.allocation);
+            self.trace
+                .borrow_mut()
+                .push(format!("drop:callback free={free}"));
+        }
+    }
+
+    fn detached_fixture(name: &str) -> (Ustr, Rc<UnsafeCell<TestActor>>, Trace) {
+        dispatch::clear().unwrap();
+        clear_actor_registry();
+        let id = Ustr::from(name);
+        let allocation = register_actor(TestActor { id, value: 0 });
+        (id, allocation, Trace::default())
+    }
+
+    fn commit_detached(id: Ustr, callback: TracedCallback) {
+        reserve_actor_detached::<TestActor, _>(id, 0)
+            .unwrap()
+            .commit(callback);
+    }
+
+    #[rstest]
+    fn detached_delivery_releases_access_before_each_invocation_and_destructor() {
+        let (id, allocation, trace) = detached_fixture("detached-release");
+        commit_detached(id, TracedCallback::new(2, &allocation, &trace));
+
+        let result = dispatch::drain(8);
+
+        assert_eq!(
+            result,
+            Ok(DrainResult {
+                status: DrainStatus::Empty,
+                delivered: 1,
+            })
+        );
+        assert_eq!(
+            *trace.borrow(),
+            [
+                "prepare:0 free=false current=true",
+                "invoke:1 free=true",
+                "current=true",
+                "drop:1 free=true",
+                "prepare:1 free=false current=true",
+                "invoke:2 free=true",
+                "current=true",
+                "drop:2 free=true",
+                "prepare:2 free=false current=true",
+                "drop:callback free=true",
+            ]
+        );
+        assert_eq!(get_actor_unchecked::<TestActor>(&id).value, 3);
+        dispatch::clear().unwrap();
+    }
+
+    #[rstest]
+    #[case::removal(|id: Ustr, _: &Rc<UnsafeCell<TestActor>>| deregister_actor(&id))]
+    #[case::replacement(|id: Ustr, _: &Rc<UnsafeCell<TestActor>>| {
+        register_actor(TestActor { id, value: 0 });
+    })]
+    #[case::same_allocation(|id: Ustr, allocation: &Rc<UnsafeCell<TestActor>>| {
+        deregister_actor(&id);
+        with_actor_registry(|registry| registry.insert(id, allocation.clone()));
+    })]
+    fn detached_delivery_stops_when_an_invocation_invalidates_the_registration(
+        #[case] invalidate: fn(Ustr, &Rc<UnsafeCell<TestActor>>),
+    ) {
+        let (id, allocation, trace) = detached_fixture("detached-invalidated");
+        let mut callback = TracedCallback::new(2, &allocation, &trace);
+        callback.on_invoke = Box::new(move |_| invalidate(id, &allocation));
+        commit_detached(id, callback);
+
+        let result = dispatch::drain(8);
+
+        assert_eq!(result.unwrap().delivered, 1);
+        assert_eq!(dispatch::failure(), None);
+        assert_eq!(
+            *trace.borrow(),
+            [
+                "prepare:0 free=false current=true",
+                "invoke:1 free=true",
+                "current=false",
+                "drop:1 free=true",
+                "drop:callback free=true",
+            ]
+        );
+        dispatch::clear().unwrap();
+    }
+
+    #[rstest]
+    fn detached_delivery_skips_a_registration_replaced_before_drain() {
+        let (id, allocation, trace) = detached_fixture("detached-stale");
+        commit_detached(id, TracedCallback::new(1, &allocation, &trace));
+        deregister_actor(&id);
+        with_actor_registry(|registry| registry.insert(id, allocation.clone()));
+
+        let result = dispatch::drain(8);
+
+        assert_eq!(result.unwrap().delivered, 1);
+        assert_eq!(*trace.borrow(), ["drop:callback free=true"]);
+        dispatch::clear().unwrap();
+    }
+
+    #[rstest]
+    #[case::registered_allocation(true, false)]
+    #[case::other_allocation(false, true)]
+    fn detached_delivery_reports_a_lifecycle_generation_change(
+        #[case] registered: bool,
+        #[case] current: bool,
+    ) {
+        let (id, allocation, trace) = detached_fixture("detached-lifecycle");
+        let other = Rc::new(UnsafeCell::new(TestActor { id, value: 0 }));
+
+        let address = if registered {
+            Rc::as_ptr(&allocation).cast::<()>()
+        } else {
+            Rc::as_ptr(&other).cast::<()>()
+        };
+
+        let mut callback = TracedCallback::new(1, &allocation, &trace);
+        callback.on_invoke = Box::new(move |_| advance_lifecycle(address));
+        commit_detached(id, callback);
+
+        let result = dispatch::drain(8);
+
+        assert_eq!(result.unwrap().delivered, 1);
+        assert_eq!(
+            *trace.borrow(),
+            [
+                "prepare:0 free=false current=true".to_owned(),
+                "invoke:1 free=true".to_owned(),
+                format!("current={current}"),
+                "drop:1 free=true".to_owned(),
+                format!("prepare:1 free=false current={current}"),
+                "drop:callback free=true".to_owned(),
+            ]
+        );
+        dispatch::clear().unwrap();
+    }
+
+    #[rstest]
+    fn detached_delivery_binds_the_lifecycle_generation_at_admission() {
+        let (id, allocation, trace) = detached_fixture("detached-admission");
+        commit_detached(id, TracedCallback::new(0, &allocation, &trace));
+        advance_lifecycle(Rc::as_ptr(&allocation).cast::<()>());
+        commit_detached(id, TracedCallback::new(0, &allocation, &trace));
+
+        let result = dispatch::drain(8);
+
+        assert_eq!(result.unwrap().delivered, 2);
+        assert_eq!(
+            *trace.borrow(),
+            [
+                "prepare:0 free=false current=false",
+                "drop:callback free=true",
+                "prepare:0 free=false current=true",
+                "drop:callback free=true",
+            ]
+        );
+        dispatch::clear().unwrap();
+    }
+
+    #[rstest]
+    fn detached_delivery_follows_the_allocation_when_the_actor_id_changes() {
+        let (id, allocation, trace) = detached_fixture("detached-renamed");
+        let alias = Ustr::from("detached-renamed-alias");
+        with_actor_registry(|registry| registry.insert(alias, allocation.clone()));
+        commit_detached(id, TracedCallback::new(0, &allocation, &trace));
+        commit_detached(alias, TracedCallback::new(0, &allocation, &trace));
+        get_actor_unchecked::<TestActor>(&id).id = Ustr::from("detached-renamed-other");
+        advance_lifecycle(Rc::as_ptr(&allocation).cast::<()>());
+
+        let result = dispatch::drain(8);
+
+        assert_eq!(result.unwrap().delivered, 2);
+        assert_eq!(
+            *trace.borrow(),
+            [
+                "prepare:0 free=false current=false",
+                "drop:callback free=true",
+                "prepare:0 free=false current=false",
+                "drop:callback free=true",
+            ]
+        );
+        dispatch::clear().unwrap();
+    }
+
+    #[rstest]
+    fn detached_delivery_resumes_at_the_pending_step_after_busy_access() {
+        let (id, allocation, trace) = detached_fixture("detached-busy");
+        let held = Rc::new(RefCell::new(None));
+        let mut callback = TracedCallback::new(2, &allocation, &trace);
+        let holder = held.clone();
+        let target = allocation.clone();
+
+        callback.on_invoke = Box::new(move |step| {
+            if step == 1 {
+                let guard = ActorGuard::<TestActor>::acquire(target.clone()).unwrap();
+                *holder.borrow_mut() = Some(guard);
+            }
+        });
+
+        commit_detached(id, callback);
+        let guard = ActorGuard::<TestActor>::acquire(allocation).unwrap();
+
+        let deferred = dispatch::drain(8);
+        drop(guard);
+        let busy = dispatch::drain(8);
+        let retained = held.borrow_mut().take();
+        drop(retained);
+        let resumed = dispatch::drain(8);
+
+        assert_eq!(
+            deferred,
+            Ok(DrainResult {
+                status: DrainStatus::Deferred,
+                delivered: 0,
+            })
+        );
+        assert_eq!(
+            busy,
+            Ok(DrainResult {
+                status: DrainStatus::Busy,
+                delivered: 0,
+            })
+        );
+        assert_eq!(
+            resumed,
+            Ok(DrainResult {
+                status: DrainStatus::Empty,
+                delivered: 1,
+            })
+        );
+        assert_eq!(dispatch::failure(), None);
+        assert_eq!(
+            *trace.borrow(),
+            [
+                "prepare:0 free=false current=true",
+                "invoke:1 free=true",
+                "current=true",
+                "drop:1 free=false",
+                "prepare:1 free=false current=true",
+                "invoke:2 free=true",
+                "current=true",
+                "drop:2 free=true",
+                "prepare:2 free=false current=true",
+                "drop:callback free=true",
+            ]
+        );
+        dispatch::clear().unwrap();
+    }
+
+    #[rstest]
+    fn detached_invocation_queues_nested_delivery_behind_the_current_callback() {
+        let (id, allocation, trace) = detached_fixture("detached-nested");
+        let nested_trace = Trace::default();
+        let mut callback = TracedCallback::new(1, &allocation, &trace);
+        let nested = nested_trace.clone();
+        callback.on_invoke =
+            Box::new(move |_| commit_detached(id, TracedCallback::new(0, &allocation, &nested)));
+        commit_detached(id, callback);
+
+        let first = dispatch::drain(1);
+        let nested_after_first = nested_trace.borrow().clone();
+        let second = dispatch::drain(1);
+
+        assert_eq!(
+            first,
+            Ok(DrainResult {
+                status: DrainStatus::BudgetExhausted,
+                delivered: 1,
+            })
+        );
+        assert_eq!(
+            *trace.borrow(),
+            [
+                "prepare:0 free=false current=true",
+                "invoke:1 free=true",
+                "current=true",
+                "drop:1 free=true",
+                "prepare:1 free=false current=true",
+                "drop:callback free=true",
+            ]
+        );
+        assert_eq!(nested_after_first, Vec::<String>::new());
+        assert_eq!(
+            second,
+            Ok(DrainResult {
+                status: DrainStatus::Empty,
+                delivered: 1,
+            })
+        );
+        assert_eq!(
+            *nested_trace.borrow(),
+            [
+                "prepare:0 free=false current=true",
+                "drop:callback free=true",
+            ]
+        );
+        dispatch::clear().unwrap();
+    }
+
+    #[rstest]
+    fn detached_delivery_stops_before_the_next_step_when_a_failure_is_latched() {
+        let (id, allocation, trace) = detached_fixture("detached-latched");
+        let mut callback = TracedCallback::new(2, &allocation, &trace);
+        callback.on_invoke = Box::new(|_| dispatch::record_failure(DispatchError::Overflow));
+        commit_detached(id, callback);
+
+        let result = dispatch::drain(8);
+
+        assert_eq!(result, Err(DispatchError::Overflow));
+        assert_eq!(
+            *trace.borrow(),
+            [
+                "prepare:0 free=false current=true",
+                "invoke:1 free=true",
+                "current=false",
+                "drop:1 free=true",
+                "drop:callback free=true",
+            ]
+        );
+        assert!(reserve_actor_detached::<TestActor, TracedCallback>(id, 0).is_none());
+        dispatch::clear().unwrap();
+    }
+
+    #[rstest]
+    fn detached_delivery_destroys_an_invocation_prepared_while_a_failure_is_latched() {
+        let (id, allocation, trace) = detached_fixture("detached-latched-preparation");
+        let mut callback = TracedCallback::new(1, &allocation, &trace);
+        callback.on_prepare = |_| dispatch::record_failure(DispatchError::Overflow);
+        commit_detached(id, callback);
+
+        let result = dispatch::drain(8);
+
+        assert_eq!(result, Err(DispatchError::Overflow));
+        assert_eq!(
+            *trace.borrow(),
+            [
+                "prepare:0 free=false current=true",
+                "drop:1 free=true",
+                "drop:callback free=true",
+            ]
+        );
+        dispatch::clear().unwrap();
+    }
+
+    #[rstest]
+    fn detached_delivery_rejects_wrong_actor_type_before_preparation() {
+        #[derive(Debug)]
+        struct OtherActor;
+
+        impl Actor for OtherActor {
+            fn id(&self) -> Ustr {
+                Ustr::from("detached-wrong-type")
+            }
+
+            fn handle(&mut self, _msg: &dyn Any) {}
+
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        let (_, allocation, trace) = detached_fixture("detached-unregistered");
+        let id = OtherActor.id();
+        register_actor(OtherActor);
+        commit_detached(id, TracedCallback::new(1, &allocation, &trace));
+
+        let result = dispatch::drain(8);
+
+        assert_eq!(result, Err(DispatchError::InvalidDestination));
+        assert_eq!(*trace.borrow(), ["drop:callback free=true"]);
+        dispatch::clear().unwrap();
+    }
+
+    #[rstest]
+    #[case::preparation(true)]
+    #[case::invocation(false)]
+    fn detached_delivery_unwind_releases_access_before_destroying_the_callback(
+        #[case] preparation: bool,
+    ) {
+        let (id, allocation, trace) = detached_fixture("detached-unwind");
+        let mut callback = TracedCallback::new(1, &allocation, &trace);
+        if preparation {
+            callback.on_prepare = |_| panic!("detached preparation failed");
+        } else {
+            callback.on_invoke = Box::new(|_| panic!("detached invocation failed"));
+        }
+
+        commit_detached(id, callback);
+
+        let result = catch_unwind(AssertUnwindSafe(|| dispatch::drain(8)));
+
+        assert!(result.is_err());
+        assert_eq!(dispatch::failure(), Some(DispatchError::DeliveryUnwound));
+
+        let expected: &[&str] = if preparation {
+            &[
+                "prepare:0 free=false current=true",
+                "drop:callback free=true",
+            ]
+        } else {
+            &[
+                "prepare:0 free=false current=true",
+                "invoke:1 free=true",
+                "drop:1 free=true",
+                "drop:callback free=true",
+            ]
+        };
+
+        assert_eq!(*trace.borrow(), expected);
+        assert!(is_free(&allocation));
+        dispatch::clear().unwrap();
+    }
+
+    #[rstest]
+    fn detached_reservation_rejects_a_missing_actor() {
+        dispatch::clear().unwrap();
+        clear_actor_registry();
+
+        let admission =
+            reserve_actor_detached::<TestActor, TracedCallback>(Ustr::from("detached-missing"), 0);
+
+        assert!(admission.is_none());
+        assert!(!dispatch::has_pending());
+    }
+
     #[rstest]
     fn owned_delivery_waits_for_access_and_cancels_same_allocation_registration() {
         super::super::dispatch::clear().unwrap();
@@ -410,14 +1172,14 @@ mod tests {
             super::super::access::ActorGuard::<TestActor>::acquire(allocation.clone()).unwrap();
         reserve_actor::<TestActor, _>(id, 0)
             .unwrap()
-            .commit(23, |actor, value| actor.value = *value);
+            .commit(23, |actor, value, _| actor.value = *value);
         assert_eq!(super::super::dispatch::drain(1).unwrap().delivered, 0);
         drop(guard);
         assert_eq!(super::super::dispatch::drain(1).unwrap().delivered, 1);
         assert_eq!(get_actor_unchecked::<TestActor>(&id).value, 23);
         reserve_actor::<TestActor, _>(id, 0)
             .unwrap()
-            .commit(37, |actor, value| actor.value = *value);
+            .commit(37, |actor, value, _| actor.value = *value);
         deregister_actor(&id);
         with_actor_registry(|registry| registry.insert(id, allocation));
         assert_eq!(super::super::dispatch::drain(1).unwrap().delivered, 1);
@@ -432,11 +1194,13 @@ mod tests {
         let id = Ustr::from("busy-delivery");
         let allocation = register_actor(TestActor { id, value: 11 });
         let registration = with_actor_registry(|registry| registry.actors.borrow()[&id].clone());
+
         let mut delivery = ActorDelivery {
             id,
             registration,
+            generation: 0,
             event: 23,
-            handler: |actor: &mut TestActor, value: &i32| actor.value = *value,
+            handler: |actor: &mut TestActor, value: &i32, _| actor.value = *value,
         };
         let guard = super::super::access::ActorGuard::<TestActor>::acquire(allocation).unwrap();
         let busy = delivery.run();
@@ -472,7 +1236,7 @@ mod tests {
         register_actor(OtherActor);
         reserve_actor::<TestActor, _>(id, 0)
             .unwrap()
-            .commit(23, |_, _| panic!("wrong-type handler must not run"));
+            .commit(23, |_, _, _| panic!("wrong-type handler must not run"));
         let result = super::super::dispatch::drain(1);
         assert_eq!(
             result,
@@ -693,5 +1457,129 @@ mod tests {
         register_actor(actor);
 
         let _guard = get_actor_unchecked::<TestActor>(&id);
+    }
+
+    #[derive(Debug)]
+    struct OtherActor {
+        id: Ustr,
+    }
+
+    impl Actor for OtherActor {
+        fn id(&self) -> Ustr {
+            self.id
+        }
+
+        fn handle(&mut self, _msg: &dyn Any) {}
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    #[rstest]
+    #[case::queued(true)]
+    #[case::synchronous(false)]
+    fn test_actor_entry_step_holds_checked_access_only_under_queued_delivery(#[case] queued: bool) {
+        clear_actor_registry();
+        let id = Ustr::from("entry-actor");
+        register_actor(TestActor { id, value: 3 });
+        let queued_delivery = queued.then(QueuedCallbackScope::enter);
+
+        let entry = ActorEntry::<TestActor>::find(&id).unwrap();
+        deregister_actor(&id);
+
+        let step = entry.step(|actor| {
+            actor.value += 4;
+            (actor.value, is_active())
+        });
+
+        let active_after_step = is_active();
+        drop(queued_delivery);
+
+        assert_eq!(step, Ok((7, queued)));
+        assert!(!active_after_step);
+    }
+
+    #[rstest]
+    fn test_actor_entry_read_allows_a_live_shared_reference() {
+        clear_actor_registry();
+        let id = Ustr::from("read-entry-actor");
+        register_actor(TestActor { id, value: 3 });
+
+        let entry = ActorEntry::<TestActor>::find(&id).unwrap();
+        let holder = get_actor_unchecked::<TestActor>(&id);
+        let shared: &TestActor = &holder;
+        let read = entry.read(|actor| actor.value);
+
+        assert_eq!((read, shared.value), (Ok(3), 3));
+    }
+
+    #[rstest]
+    fn test_actor_entry_read_holds_checked_access_under_queued_delivery() {
+        clear_actor_registry();
+        let id = Ustr::from("checked-read-entry-actor");
+        let allocation = register_actor(TestActor { id, value: 3 });
+        let queued_delivery = QueuedCallbackScope::enter();
+
+        let entry = ActorEntry::<TestActor>::find(&id).unwrap();
+        let free = entry.read(|actor| (actor.value, is_active()));
+        let guard = ActorGuard::<TestActor>::acquire(allocation).unwrap();
+        let busy = entry.read(|actor| actor.value);
+        drop(guard);
+        drop(queued_delivery);
+
+        assert_eq!(free, Ok((3, true)));
+        assert_eq!(busy, Err(ActorAccessError::Busy));
+    }
+
+    #[rstest]
+    fn test_actor_entry_step_reports_a_busy_actor_under_queued_delivery() {
+        clear_actor_registry();
+        let id = Ustr::from("busy-entry-actor");
+        let allocation = register_actor(TestActor { id, value: 3 });
+        let queued_delivery = QueuedCallbackScope::enter();
+
+        let entry = ActorEntry::<TestActor>::find(&id).unwrap();
+        let guard = ActorGuard::<TestActor>::acquire(allocation).unwrap();
+        let mut entered = false;
+        let busy = entry.step(|_| entered = true);
+        drop(guard);
+        let free = entry.step(|actor| actor.value);
+        drop(queued_delivery);
+
+        assert_eq!(busy, Err(ActorAccessError::Busy));
+        assert!(!entered);
+        assert_eq!(free, Ok(3));
+    }
+
+    #[rstest]
+    #[case::queued(true)]
+    #[case::synchronous(false)]
+    fn test_actor_entry_rejects_missing_and_mistyped_actors(#[case] queued: bool) {
+        clear_actor_registry();
+        let id = Ustr::from("typed-entry-actor");
+        register_actor(TestActor { id, value: 3 });
+        let queued_delivery = queued.then(QueuedCallbackScope::enter);
+
+        let missing = ActorEntry::<TestActor>::find(&Ustr::from("absent-entry-actor"));
+        let mistyped = ActorEntry::<OtherActor>::find(&id);
+        let mut entered = false;
+        let step = mistyped
+            .as_ref()
+            .map(|entry| entry.step(|_| entered = true));
+        drop(queued_delivery);
+
+        assert!(missing.is_none());
+        assert!(!entered);
+
+        // Queued delivery inspects the type under checked access, at the first step
+        if queued {
+            assert!(matches!(
+                step,
+                Some(Err(ActorAccessError::WrongType { .. }))
+            ));
+        } else {
+            assert!(step.is_none());
+        }
     }
 }

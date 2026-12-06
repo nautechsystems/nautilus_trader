@@ -84,6 +84,10 @@ Messages that arrive in any other state are logged but not passed to your handle
 responses are not gated this way: an `on_historical_*` handler still runs if its response lands
 after the strategy stops.
 
+During a backtest or live run, the system queues handler calls and delivers them in publication
+order at boundary points. A handler can therefore read cache state that is newer than its event.
+See [Callback Queueing](callback_queueing.md).
+
 #### Stateful actions
 
 Lifecycle state changes trigger these handlers. Recommendations:

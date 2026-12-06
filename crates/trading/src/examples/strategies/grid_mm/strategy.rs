@@ -23,7 +23,7 @@ use nautilus_common::actor::DataActor;
 use nautilus_core::DurationNanos;
 use nautilus_model::{
     data::QuoteTick,
-    enums::{OrderSide, OrderStatus, TimeInForce},
+    enums::{OrderSide, TimeInForce},
     events::{OrderCanceled, OrderExpired, OrderFilled, OrderRejected},
     identifiers::ClientOrderId,
     instruments::{Instrument, InstrumentAny},
@@ -33,7 +33,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 
 use super::{
-    super::{price_change_reaches_threshold, quote_midpoint},
+    super::{is_filled_without_later_cancel, price_change_reaches_threshold, quote_midpoint},
     config::GridMarketMakerConfig,
 };
 use crate::{
@@ -169,7 +169,7 @@ nautilus_strategy!(GridMarketMaker, {
             let cache = self.cache();
             cache
                 .order(&event.client_order_id)
-                .is_some_and(|o| matches!(o.status(), OrderStatus::Filled | OrderStatus::Voided))
+                .is_some_and(|order| is_filled_without_later_cancel(&order, event))
         };
 
         if filled {

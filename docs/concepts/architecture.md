@@ -213,8 +213,8 @@ For quotes, trades, and bars, the engine attempts cache insertion before publica
   back the cache insertion.
 
 A callback can also observe newer cache state than the event it handles, including during synchronous reentry.
-Delivery order does not provide an event-time snapshot, and the [queued dispatch
-requirements](../developer_guide/callback_dispatch.md#maintenance-and-observable-state) do not add one.
+Neither queued nor synchronous delivery provides an event-time snapshot. See
+[Callback Queueing](callback_queueing.md#state-a-handler-reads).
 
 Order book deltas and depth snapshots are published directly, while `BookUpdater` subscriptions maintain book
 state separately.
@@ -477,9 +477,9 @@ Within a node, the core consumes and dispatches messages on a **single thread**.
 - Cache reads and writes.
 
 Serial processing coordinates state changes within the node. Synchronous reentry still has the constraints
-described above. The [queued dispatch requirements](../developer_guide/callback_dispatch.md) define
-publication ordering across nested callbacks. Live inputs and latency can cause behavioral differences from
-backtests. Components consume messages synchronously in a pattern *similar* to the
+described above. During a run, the node queues actor and strategy callbacks and delivers them in
+publication order, including across nested callbacks. See [Callback Queueing](callback_queueing.md).
+Live inputs and latency can cause behavioral differences from backtests. Components consume messages synchronously in a pattern *similar* to the
 [actor model](https://en.wikipedia.org/wiki/Actor_model).
 
 :::note

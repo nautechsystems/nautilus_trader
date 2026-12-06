@@ -106,9 +106,11 @@ log an error for each incompatible payload instead of invoking the Python callba
 
 Python object publication does not send the object to external message-bus storage or transport.
 
-Delivery is **synchronous**. Nested publication finishes before the publishing callback continues. Higher
-subscription priorities run first. Equal priority does not imply subscription insertion order. Use distinct
-priorities when callback order matters, including reproducible backtests.
+Delivery is **synchronous**, also during a run, when the system
+[queues typed handlers](callback_queueing.md). Nested publication finishes before the publishing
+callback continues. Higher subscription priorities run first. Equal priority does not imply
+subscription insertion order. Use distinct priorities when callback order matters, including
+reproducible backtests.
 
 A handler exception is logged, and delivery continues to the remaining handlers. This delivery model does not
 make it safe to re-enter a component that is already executing in the publishing call stack.
@@ -265,9 +267,11 @@ The Signal messaging approach works well when you need:
 - Differentiate between signals in the `on_signal` handler with `signal.name`.
 
 :::warning Signal callback reentry
-Signal publication can synchronously reenter an active actor, directly or through another subscriber,
-causing undefined behavior in Rust and Python-authored actors. **Releasing cache borrows does not make
-actor reentry safe.** Avoid publication cycles that invoke an actor before its current callback returns.
+During a backtest or live run, signal callbacks are [queued](callback_queueing.md) and cannot reenter
+an actor. Under [synchronous delivery](callback_queueing.md#synchronous-delivery), signal publication
+can reenter an active actor, directly or through another subscriber, causing undefined behavior in
+Rust and Python-authored actors. **Releasing cache borrows does not make actor reentry safe.** Avoid
+publication cycles that invoke an actor before its current callback returns.
 :::
 
 #### Quick overview code

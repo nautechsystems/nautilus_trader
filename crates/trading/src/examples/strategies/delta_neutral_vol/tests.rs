@@ -16,11 +16,14 @@
 use std::{cell::RefCell, rc::Rc};
 
 use nautilus_common::{
-    actor::DataActor,
+    actor::{DataActor, drain_callbacks, registry::get_actor_unchecked},
     cache::Cache,
     clock::{Clock, VirtualClock},
     messages::execution::TradingCommand,
-    msgbus::{self, MessagingSwitchboard, stubs::get_typed_into_message_saving_handler},
+    msgbus::{
+        self, MessagingSwitchboard, stubs::get_typed_into_message_saving_handler,
+        switchboard::get_event_order_topic,
+    },
     timer::{TimeEvent, TimeEventCallback},
 };
 use nautilus_core::{UUID4, UnixNanos};
@@ -50,7 +53,7 @@ use rust_decimal_macros::dec;
 use ustr::Ustr;
 
 use super::{DeltaNeutralVol, DeltaNeutralVolConfig};
-use crate::strategy::Strategy;
+use crate::strategy::{Strategy, stubs::run_with_queued_order_events};
 
 fn create_config() -> DeltaNeutralVolConfig {
     DeltaNeutralVolConfig::builder()
@@ -1534,6 +1537,90 @@ fn test_fill_void_preserves_other_fills_on_same_order() {
     assert_eq!(strategy.hedge_position, dec!(3.0));
     assert_eq!(strategy.order_filled_qty[&first.client_order_id], 3.into());
     assert!(!strategy.hedge_pending);
+}
+
+#[rstest]
+fn test_queued_fill_void_before_drain_counts_later_fill_once() {
+    let mut strategy = create_initialized_strategy();
+    register_strategy(&mut strategy);
+    let instrument = InstrumentAny::CryptoPerpetual(hedge_swap_integer_sized());
+    let strategy_id = strategy.strategy_id().unwrap();
+    let cache = strategy.core.cache_rc();
+    let topic = get_event_order_topic(strategy_id);
+    let (actor_id, _queued_delivery) = run_with_queued_order_events(strategy);
+    let first = OrderFilledSpec::builder()
+        .strategy_id(strategy_id)
+        .instrument_id(instrument.id())
+        .client_order_id(ClientOrderId::from("O-PARTIAL-FILLS"))
+        .trade_id(TradeId::from("T-FIRST"))
+        .last_qty(Quantity::from(2))
+        .last_px(Price::from("100.0"))
+        .build();
+    let mut second = first.clone();
+    second.trade_id = TradeId::from("T-SECOND");
+    second.event_id = UUID4::new();
+    second.last_qty = Quantity::from(3);
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .strategy_id(strategy_id)
+        .instrument_id(instrument.id())
+        .client_order_id(first.client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(5))
+        .submit(true)
+        .build();
+    cache
+        .borrow_mut()
+        .add_order(order, None, None, true)
+        .unwrap();
+    let first = OrderEventAny::Filled(first);
+    cache.borrow_mut().update_order(&first).unwrap();
+    msgbus::publish_order_event(topic, &first);
+    let pending_first = drain_callbacks(8);
+    let hedge_position_first = get_actor_unchecked::<DeltaNeutralVol>(&actor_id).hedge_position;
+
+    // The cache holds both cumulative voids of the first fill and the second fill before delivery
+    let OrderEventAny::Filled(fill) = &first else {
+        panic!("Expected OrderFilled");
+    };
+
+    let partial_void = OrderFillVoidedSpec::builder()
+        .strategy_id(strategy_id)
+        .instrument_id(fill.instrument_id)
+        .client_order_id(fill.client_order_id)
+        .trade_id(fill.trade_id)
+        .voided_qty(Quantity::from(1))
+        .last_px(fill.last_px)
+        .build();
+    let mut full_void = partial_void.clone();
+    full_void.event_id = UUID4::new();
+    full_void.correction_id = Ustr::from("CORRECTION-FULL");
+    full_void.voided_qty = fill.last_qty;
+
+    let events = [
+        OrderEventAny::FillVoided(partial_void),
+        OrderEventAny::FillVoided(full_void),
+        OrderEventAny::Filled(second),
+    ];
+
+    for event in &events {
+        cache.borrow_mut().update_order(event).unwrap();
+    }
+
+    for event in &events {
+        msgbus::publish_order_event(topic, event);
+    }
+
+    let pending = drain_callbacks(8);
+
+    let strategy = get_actor_unchecked::<DeltaNeutralVol>(&actor_id);
+    assert_eq!(pending_first, Ok(false));
+    assert_eq!(hedge_position_first, dec!(2.0));
+    assert_eq!(pending, Ok(false));
+    assert_eq!(strategy.hedge_position, dec!(3.0));
+    assert_eq!(
+        strategy.order_filled_qty[&ClientOrderId::from("O-PARTIAL-FILLS")],
+        3.into()
+    );
 }
 
 #[rstest]

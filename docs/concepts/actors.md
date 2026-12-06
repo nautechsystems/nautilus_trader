@@ -750,6 +750,9 @@ Scalar derived sources keep their own catalog inference.
 
 ### Callback handlers
 
+During a backtest or live run, the system queues handler calls and delivers them in publication
+order at boundary points. See [Callback Queueing](callback_queueing.md).
+
 Common data operations map to these handlers:
 
 | Operation                       | Category     | Handler                         | Purpose                                    |

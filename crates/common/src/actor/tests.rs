@@ -15,7 +15,7 @@
 
 use std::{
     any::Any,
-    cell::{RefCell, UnsafeCell},
+    cell::{Cell, RefCell, UnsafeCell},
     collections::BTreeMap,
     num::NonZeroUsize,
     rc::Rc,
@@ -70,13 +70,21 @@ use {
     },
 };
 
-use super::{Actor, DataActor, DataActorCore, DataActorNative, data_actor::DataActorConfig};
+#[cfg(feature = "defi")]
+use super::storage::Payload;
+use super::{
+    Actor, DataActor, DataActorCore, DataActorNative, data_actor::DataActorConfig,
+    indicators::ActorIndicator,
+};
 use crate::{
-    actor::registry::{get_actor, get_actor_unchecked, register_actor},
+    actor::registry::{deregister_actor, get_actor, get_actor_unchecked, register_actor},
     cache::Cache,
     clock::{Clock, VirtualClock},
     component::{Component, ComponentAccessError},
-    logging::{logger::LogGuard, logging_is_initialized},
+    logging::{
+        arm_shutdown_on_error, disarm_shutdown_on_error, logger::LogGuard, logging_is_initialized,
+        take_shutdown_on_error_trigger,
+    },
     messages::{
         data::{
             BarsResponse, BookDeltasResponse, BookDepthResponse, BookResponse, CustomDataResponse,
@@ -271,6 +279,58 @@ fn make_pool_event_set(block: u64) -> (PoolLiquidityUpdate, PoolFeeCollect, Pool
         U256::from(193_u64),
     );
     (liquidity, collect, flash)
+}
+
+#[cfg(feature = "defi")]
+#[rstest]
+fn test_pool_event_payloads_charge_owned_hashes() {
+    fn hash(capacity: usize) -> String {
+        let mut hash = String::with_capacity(capacity);
+        hash.push_str("0x");
+        hash
+    }
+
+    let (chain, dex, instrument_id, pool_identifier) = defi_event_context();
+    let (mut liquidity, mut collect, mut flash) = make_pool_event_set(7);
+
+    let mut swap = PoolSwap::new(
+        chain,
+        dex,
+        instrument_id,
+        pool_identifier,
+        7,
+        String::new(),
+        0,
+        0,
+        UnixNanos::default(),
+        UnixNanos::default(),
+        Address::from([0x12; 20]),
+        Address::from([0x12; 20]),
+        I256::from_str("1000000000000000000").unwrap(),
+        I256::from_str("400000000000000").unwrap(),
+        U160::from(59000000000000_u128),
+        1000000,
+        100,
+    );
+
+    liquidity.transaction_hash = hash(71);
+    liquidity.block_hash = Some(hash(67));
+    collect.transaction_hash = hash(73);
+    collect.block_hash = Some(hash(67));
+    flash.transaction_hash = hash(79);
+    flash.block_hash = Some(hash(67));
+    swap.transaction_hash = hash(83);
+    swap.block_hash = None;
+
+    assert_eq!(
+        [
+            liquidity.heap_bytes(),
+            collect.heap_bytes(),
+            flash.heap_bytes(),
+            swap.heap_bytes(),
+        ],
+        [138, 140, 146, 83]
+    );
 }
 
 #[derive(Debug)]
@@ -7692,13 +7752,13 @@ fn test_signal_publication_orders_reserved_deliveries_after_raw_republication(
 #[rstest]
 #[case::self_publication(false)]
 #[case::nested_fanout(true)]
-#[ignore = "canonical signal callbacks reenter before the current publication completes"]
 fn test_reentrant_signal_publication_preserves_callback_order(
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
     trader_id: TraderId,
     #[case] fanout: bool,
 ) {
+    let _queued_delivery = super::QueuedCallbackScope::enter();
     set_data_cmd_sender(Arc::new(SyncDataCommandSender));
     *get_message_bus().borrow_mut() = MessageBus::default();
     let trace = Rc::new(RefCell::new(Vec::new()));
@@ -7742,6 +7802,383 @@ fn test_reentrant_signal_publication_preserves_callback_order(
     }
 
     assert_eq!(*trace.borrow(), expected);
+}
+
+#[rstest]
+fn test_queued_delivery_runs_route_handlers_at_the_drain(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+    audusd_sim: CurrencyPair,
+) {
+    let actor_id = register_data_actor(clock.clone(), cache, trader_id);
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    actor.start().unwrap();
+    actor.subscribe_quotes(audusd_sim.id, None, None);
+    actor.subscribe_signal("level", None);
+    let _queued_delivery = super::QueuedCallbackScope::enter();
+    let quote = QuoteTick::default();
+
+    msgbus::publish_quote(get_quotes_topic(audusd_sim.id), &quote);
+    actor.publish_signal("level", "high".to_string(), UnixNanos::from(3));
+    clock
+        .borrow_mut()
+        .set_time_alert_ns("alert", UnixNanos::from(101), None, None)
+        .unwrap();
+    let events = clock.borrow_mut().advance_time(UnixNanos::from(101), true);
+    let handlers = clock.borrow().match_handlers(events.clone());
+    for handler in handlers {
+        handler.run();
+    }
+
+    let received_before = (
+        actor.received_quotes.len(),
+        actor.received_signals.len(),
+        actor.received_time_events.len(),
+    );
+
+    drop(actor);
+    let pending = super::drain_callbacks(8);
+
+    let actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    let signals: Vec<&str> = actor
+        .received_signals
+        .iter()
+        .map(|signal| signal.value.as_str())
+        .collect();
+    assert_eq!(received_before, (0, 0, 0));
+    assert_eq!(pending, Ok(false));
+    assert_eq!(super::callback_failure(), None);
+    assert_eq!(actor.received_quotes, [quote]);
+    assert_eq!(signals, ["high"]);
+    assert_eq!(actor.received_time_events, events);
+}
+
+#[rstest]
+fn test_queued_delivery_reserves_nothing_for_a_missing_actor(
+    #[from(test_logging)] _logging: Option<LogGuard>,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+    audusd_sim: CurrencyPair,
+) {
+    let actor_id = register_data_actor(clock, cache, trader_id);
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    actor.start().unwrap();
+    actor.subscribe_quotes(audusd_sim.id, None, None);
+    let _queued_delivery = super::QueuedCallbackScope::enter();
+    deregister_actor(&actor_id);
+    arm_shutdown_on_error(true);
+
+    msgbus::publish_quote(get_quotes_topic(audusd_sim.id), &QuoteTick::default());
+
+    let trigger = take_shutdown_on_error_trigger();
+    disarm_shutdown_on_error();
+    assert_eq!(
+        trigger.unwrap().message,
+        format!("Actor {actor_id} not found for quote handling")
+    );
+    assert!(!super::dispatch::has_pending());
+    assert_eq!(super::callback_failure(), None);
+    assert_eq!(actor.received_quotes, []);
+}
+
+#[rstest]
+fn test_queued_delivery_charges_the_payload_heap(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+) {
+    let actor_id = register_data_actor(clock, cache, trader_id);
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    actor.start().unwrap();
+    actor.subscribe_signal("level", None);
+    let _queued_delivery = super::QueuedCallbackScope::enter();
+    let mut value = String::with_capacity(128 * 1024 * 1024);
+    value.push_str("high");
+
+    actor.publish_signal("level", value, UnixNanos::from(3));
+
+    assert_eq!(
+        super::callback_failure(),
+        Some(super::CallbackDispatchError::Overflow)
+    );
+    assert_eq!(actor.received_signals, []);
+}
+
+#[rstest]
+#[case::admitted_while_stopped(true)]
+#[case::stopped_and_resumed_after_admission(false)]
+fn test_queued_delivery_skips_the_hook_after_a_lifecycle_change(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+    audusd_sim: CurrencyPair,
+    #[case] admitted_while_stopped: bool,
+) {
+    let actor_id = register_data_actor(clock, cache, trader_id);
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    let indicator = Rc::new(QuoteCountingIndicator::default());
+    let stale = QuoteTick::default();
+    actor.start().unwrap();
+    actor.subscribe_quotes(audusd_sim.id, None, None);
+    actor
+        .core_mut()
+        .register_indicator_for_quotes(stale.instrument_id, indicator.clone());
+    let _queued_delivery = super::QueuedCallbackScope::enter();
+    let topic = get_quotes_topic(audusd_sim.id);
+
+    let current = QuoteTick {
+        ts_event: UnixNanos::from(7),
+        ..stale
+    };
+
+    if admitted_while_stopped {
+        actor.stop().unwrap();
+        msgbus::publish_quote(topic, &stale);
+    } else {
+        msgbus::publish_quote(topic, &stale);
+        actor.stop().unwrap();
+    }
+
+    actor.resume().unwrap();
+    drop(actor);
+    let pending_stale = super::drain_callbacks(8);
+    let actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    let received_stale = actor.received_quotes.clone();
+    let updates_stale = indicator.quotes.get();
+    let not_running_stale = actor.not_running();
+    drop(actor);
+    msgbus::publish_quote(topic, &current);
+    let pending_current = super::drain_callbacks(8);
+
+    let actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    assert_eq!(pending_stale, Ok(false));
+    assert_eq!(received_stale, []);
+    assert_eq!(updates_stale, 1);
+    assert!(!not_running_stale);
+    assert_eq!(pending_current, Ok(false));
+    assert_eq!(actor.received_quotes, [current]);
+    assert_eq!(indicator.quotes.get(), 2);
+}
+
+#[rstest]
+fn test_queued_delivery_restores_running_state_when_a_stale_delivery_unwinds(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+    audusd_sim: CurrencyPair,
+) {
+    let actor_id = register_data_actor(clock, cache, trader_id);
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    let quote = QuoteTick::default();
+
+    let indicator = Rc::new(QuoteCountingIndicator {
+        panics: true,
+        ..Default::default()
+    });
+
+    actor.start().unwrap();
+    actor.subscribe_quotes(audusd_sim.id, None, None);
+    actor
+        .core_mut()
+        .register_indicator_for_quotes(quote.instrument_id, indicator);
+    let _queued_delivery = super::QueuedCallbackScope::enter();
+
+    msgbus::publish_quote(get_quotes_topic(audusd_sim.id), &quote);
+    actor.stop().unwrap();
+    actor.resume().unwrap();
+    drop(actor);
+    let unwound =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::drain_callbacks(8)));
+
+    let actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    assert!(unwound.is_err());
+    assert!(actor.is_running());
+}
+
+#[rstest]
+fn test_queued_delivery_runs_a_response_in_publication_order(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+    audusd_sim: CurrencyPair,
+) {
+    let actor_id = register_data_actor(clock, cache, trader_id);
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    actor.start().unwrap();
+    actor.subscribe_quotes(audusd_sim.id, None, None);
+    let (handler, _saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
+    msgbus::register_data_command_endpoint(
+        MessagingSwitchboard::data_engine_queue_execute(),
+        handler,
+    );
+    let root = actor
+        .request_quotes(audusd_sim.id, None, None, None, None, None)
+        .unwrap();
+
+    let [first, historical, second] = [1, 2, 3].map(|ts| QuoteTick {
+        ts_event: UnixNanos::from(ts),
+        ..QuoteTick::default()
+    });
+
+    let payload = QuotesResponse::new(
+        root,
+        ClientId::new("SOURCE"),
+        audusd_sim.id,
+        vec![historical],
+        None,
+        None,
+        UnixNanos::from(47),
+        None,
+    );
+
+    let partial = DataResponseEnvelope::new(DataResponse::Quotes(payload), false, None);
+    let _queued_delivery = super::QueuedCallbackScope::enter();
+
+    msgbus::publish_quote(get_quotes_topic(audusd_sim.id), &first);
+    msgbus::send_response_envelope(&partial);
+    msgbus::publish_quote(get_quotes_topic(audusd_sim.id), &second);
+    msgbus::send_response_envelope(&DataResponseEnvelope::terminal(root, None));
+
+    let received_before = (actor.received_quotes.len(), actor.responses.len());
+    let pending_before = actor.core.is_pending_request(&root);
+    drop(actor);
+    let pending = super::drain_callbacks(8);
+
+    let actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    assert_eq!(received_before, (0, 0));
+    assert!(pending_before);
+    assert_eq!(pending, Ok(false));
+    assert_eq!(super::callback_failure(), None);
+    assert_eq!(actor.received_quotes, [first, historical, second]);
+    assert_eq!(
+        actor.responses,
+        [(root, false, None, 2, true), (root, true, None, 3, false)]
+    );
+    assert!(!actor.core.is_pending_request(&root));
+}
+
+#[rstest]
+fn test_queued_delivery_drops_a_response_for_a_cleared_request(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+    audusd_sim: CurrencyPair,
+) {
+    let actor_id = register_data_actor(clock, cache, trader_id);
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    actor.start().unwrap();
+    let (handler, _saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
+    msgbus::register_data_command_endpoint(
+        MessagingSwitchboard::data_engine_queue_execute(),
+        handler,
+    );
+    let root = actor
+        .request_quotes(audusd_sim.id, None, None, None, None, None)
+        .unwrap();
+
+    let payload = QuotesResponse::new(
+        root,
+        ClientId::new("SOURCE"),
+        audusd_sim.id,
+        vec![QuoteTick::default()],
+        None,
+        None,
+        UnixNanos::from(47),
+        None,
+    );
+
+    let _queued_delivery = super::QueuedCallbackScope::enter();
+
+    msgbus::send_response(&root, &DataResponse::Quotes(payload));
+    actor.stop().unwrap();
+    actor.reset().unwrap();
+    drop(actor);
+    let pending = super::drain_callbacks(8);
+
+    let actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    assert_eq!(pending, Ok(false));
+    assert_eq!(super::callback_failure(), None);
+    assert_eq!(actor.received_quotes, []);
+    assert_eq!(actor.responses, []);
+}
+
+#[rstest]
+#[case::synchronous(false)]
+#[case::queued(true)]
+fn test_response_for_a_missing_actor_logs_its_route(
+    #[case] queued: bool,
+    #[from(test_logging)] _logging: Option<LogGuard>,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+    audusd_sim: CurrencyPair,
+) {
+    let actor_id = register_data_actor(clock, cache, trader_id);
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    actor.start().unwrap();
+    let (handler, _saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
+    msgbus::register_data_command_endpoint(
+        MessagingSwitchboard::data_engine_queue_execute(),
+        handler,
+    );
+    let root = actor
+        .request_quotes(audusd_sim.id, None, None, None, None, None)
+        .unwrap();
+    let _queued_delivery = queued.then(super::QueuedCallbackScope::enter);
+    deregister_actor(&actor_id);
+    arm_shutdown_on_error(true);
+
+    msgbus::send_response_envelope(&DataResponseEnvelope::terminal(root, None));
+
+    let trigger = take_shutdown_on_error_trigger();
+    disarm_shutdown_on_error();
+    assert_eq!(
+        trigger.unwrap().message,
+        format!("Actor {actor_id} not found for response handling")
+    );
+    assert!(!super::dispatch::has_pending());
+    assert_eq!(super::callback_failure(), None);
+    assert_eq!(actor.responses, []);
+}
+
+#[derive(Default)]
+struct QuoteCountingIndicator {
+    quotes: Cell<usize>,
+    panics: bool,
+}
+
+impl ActorIndicator for QuoteCountingIndicator {
+    fn key(&self) -> usize {
+        std::ptr::from_ref(self).addr()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn initialized(&self) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "the unwind test needs a maintenance step that panics"
+    )]
+    fn handle_quote(&self, _quote: &QuoteTick) -> anyhow::Result<()> {
+        assert!(!self.panics, "indicator failure");
+        self.quotes.set(self.quotes.get() + 1);
+        Ok(())
+    }
+
+    fn handle_trade(&self, _trade: &TradeTick) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn handle_bar(&self, _bar: &Bar) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug)]

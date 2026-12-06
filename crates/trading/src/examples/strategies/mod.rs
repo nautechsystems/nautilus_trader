@@ -15,7 +15,13 @@
 
 //! Example trading strategies for backtesting and demonstration.
 
-use nautilus_model::{data::QuoteTick, types::price::ERROR_PRICE};
+use nautilus_model::{
+    data::QuoteTick,
+    enums::OrderStatus,
+    events::{OrderEventAny, OrderFilled},
+    orders::{Order, OrderAny},
+    types::price::ERROR_PRICE,
+};
 use rust_decimal::Decimal;
 
 pub mod composite_market_maker;
@@ -54,4 +60,22 @@ fn price_change_reaches_threshold(change: Decimal, reference: Decimal, bps: u32)
     }
 
     change >= reference * Decimal::new(i64::from(bps), 4)
+}
+
+// A cancel recorded after the fill consumes the self-cancel marker in its own callback
+fn is_filled_without_later_cancel(order: &OrderAny, fill: &OrderFilled) -> bool {
+    if !matches!(order.status(), OrderStatus::Filled | OrderStatus::Voided) {
+        return false;
+    }
+
+    let events = order.events();
+    let position = events.iter().position(
+        |event| matches!(event, OrderEventAny::Filled(event) if event.event_id == fill.event_id),
+    );
+
+    !position.is_some_and(|position| {
+        events[position + 1..]
+            .iter()
+            .any(|event| matches!(event, OrderEventAny::Canceled(_)))
+    })
 }

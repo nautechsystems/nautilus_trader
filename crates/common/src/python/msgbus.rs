@@ -927,11 +927,12 @@ impl PyMessageBusScope {
         *self.bus.borrow_mut() = Weak::new();
     }
 
-    pub(crate) fn clear(&self) {
-        if self.clearing.replace(true) {
-            return;
+    pub(crate) fn clear(self: &Rc<Self>) -> Option<RetiredTopicSubscriptions> {
+        if self.clearing.get() || self.subscriptions.borrow().is_empty() {
+            return None;
         }
 
+        self.clearing.set(true);
         let subscriptions = std::mem::take(&mut *self.subscriptions.borrow_mut());
 
         if let Some(bus) = self.bus.borrow().upgrade() {
@@ -941,9 +942,10 @@ impl PyMessageBusScope {
             }
         }
 
-        // Callable finalizers may re-enter Python; release them after all bookkeeping borrows
-        drop(subscriptions);
-        self.clearing.set(false);
+        Some(RetiredTopicSubscriptions {
+            scope: self.clone(),
+            subscriptions,
+        })
     }
 
     fn active_bus(&self) -> PyResult<Rc<RefCell<MessageBus>>> {
@@ -965,6 +967,20 @@ impl PyMessageBusScope {
         }
 
         Ok(registered)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct RetiredTopicSubscriptions {
+    scope: Rc<PyMessageBusScope>,
+    subscriptions: Vec<ScopedSubscription>,
+}
+
+impl Drop for RetiredTopicSubscriptions {
+    fn drop(&mut self) {
+        // Attach so PyO3 cannot defer finalizers until after the clearing flag resets
+        Python::attach(|_| self.subscriptions.clear());
+        self.scope.clearing.set(false);
     }
 }
 
@@ -1016,7 +1032,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        actor::registry::with_actor_registry,
+        actor::{QueuedCallbackScope, registry::with_actor_registry},
         cache::Cache,
         clock::VirtualClock,
         component::{release_component_subscriptions, with_component_registry},
@@ -1459,9 +1475,12 @@ actor.dispose()
     }
 
     #[rstest]
-    fn test_py_message_bus_scope_failed_disposal_and_finalizer_reentry() {
+    #[case::attached(true)]
+    #[case::detached(false)]
+    fn test_py_message_bus_scope_failed_disposal_and_finalizer_reentry(#[case] attached: bool) {
         Python::initialize();
-        Python::attach(|py| {
+
+        let locals = Python::attach(|py| {
             set_message_bus(Rc::new(RefCell::new(MessageBus::default())));
             let actor = registered_actor(py, "MESSAGE-FINALIZER");
             let locals = PyDict::new(py);
@@ -1483,9 +1502,12 @@ assert seen == [79]
 class Finalizer:
     def __call__(self, value): pass
     def __del__(self):
+        try: access = str(actor.is_faulted())
+        except RuntimeError as e: access = str(e)
         try: actor.subscribe_topic("app.events", handler)
-        except RuntimeError: finalized.append("rejected")
-        else: finalized.append("subscribed")
+        except RuntimeError as e: subscription = str(e)
+        else: subscription = "subscribed"
+        finalized.append((access, subscription))
 actor.subscribe_topic("app.finalize", Finalizer())
 
 "#
@@ -1494,15 +1516,31 @@ actor.subscribe_topic("app.finalize", Finalizer())
                 None,
             )
             .unwrap();
-            release_component_subscriptions(&"MESSAGE-FINALIZER".into()).unwrap();
+            locals.unbind()
+        });
+
+        let release = || release_component_subscriptions(&"MESSAGE-FINALIZER".into());
+        let queued_delivery = QueuedCallbackScope::enter();
+
+        let result = if attached {
+            Python::attach(|_| release())
+        } else {
+            release()
+        };
+
+        drop(queued_delivery);
+        result.unwrap();
+
+        Python::attach(|py| {
+            let locals = locals.bind(py);
             assert_eq!(
                 locals
                     .get_item("finalized")
                     .unwrap()
                     .unwrap()
-                    .extract::<Vec<String>>()
+                    .extract::<Vec<(String, String)>>()
                     .unwrap(),
-                vec!["rejected"]
+                [("True".into(), "Component is releasing subscriptions".into())]
             );
             assert_eq!(get_message_bus().borrow().subscriptions().len(), 0);
             locals.clear();
@@ -1579,7 +1617,7 @@ class Actor(DataActor):
             .unwrap();
         {
             let mut borrowed = actor.borrow_mut();
-            borrowed.set_actor_id(ActorId::from(id));
+            borrowed.set_actor_id(ActorId::from(id)).unwrap();
             borrowed.set_python_instance(actor.as_any()).unwrap();
             borrowed
                 .register(

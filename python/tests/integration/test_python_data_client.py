@@ -21,6 +21,7 @@ import gc
 import subprocess
 import sys
 import threading
+import weakref
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
@@ -34,8 +35,10 @@ from nautilus_trader.config import ExecutionClientConfig
 from nautilus_trader.config import ImportableFactoryConfig
 from nautilus_trader.config import LiveNodeConfig
 from nautilus_trader.infrastructure import RedisCacheConfig
+from nautilus_trader.live import LiveExecutionEngineConfig
 from nautilus_trader.live import LiveNode
 from nautilus_trader.live import LiveNodeBuilder
+from nautilus_trader.live import NodeState
 from nautilus_trader.live.clients import DataClientFactory
 from nautilus_trader.live.clients import ExecutionClient
 from nautilus_trader.live.clients import ExecutionClientFactory
@@ -50,6 +53,8 @@ from nautilus_trader.model import BookType
 from nautilus_trader.model import ClientId
 from nautilus_trader.model import Currency
 from nautilus_trader.model import CurrencyPair
+from nautilus_trader.model import CustomData
+from nautilus_trader.model import DataType
 from nautilus_trader.model import FundingRateUpdate
 from nautilus_trader.model import IndexPriceUpdate
 from nautilus_trader.model import InstrumentClose
@@ -65,6 +70,7 @@ from nautilus_trader.model import OrderBookDelta
 from nautilus_trader.model import OrderBookDeltas
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import OrderStatus
+from nautilus_trader.model import OrderStatusReport
 from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import QuoteTick
@@ -188,7 +194,7 @@ class Consumer(Strategy):
         self.shutdown_system("Quote received")
 
 
-def build_node(factory=Factory, config=None, *, timeout_connection=2) -> object:
+def build_node(factory=Factory, config=None, *, timeout_connection=2, delay_post_stop=0) -> object:
     """
     Build a data-only node using the supplied factory and config.
     """
@@ -197,7 +203,7 @@ def build_node(factory=Factory, config=None, *, timeout_connection=2) -> object:
         .with_reconciliation(False)
         .with_timeout_connection_secs(timeout_connection)
         .with_timeout_portfolio_secs(0)
-        .with_delay_post_stop_secs(0)
+        .with_delay_post_stop_secs(delay_post_stop)
         .with_timeout_disconnection_secs(1)
         .add_data_client(
             "PYTHON",
@@ -760,6 +766,128 @@ async def test_historical_quotes_preserve_request_and_response_correlation(empty
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stop_during_start", "reply_on_disconnect"),
+    [(False, True), (True, True), (True, False)],
+    ids=["running-disconnect", "starting-disconnect", "starting-grace"],
+)
+async def test_shutdown_response_settles_before_followup_request(  # noqa: C901 - Keep client and requester on the same shutdown trace.
+    stop_during_start: bool,
+    reply_on_disconnect: bool,
+) -> None:
+    """
+    Complete a follow-up request according to the client connection state at delivery.
+    """
+    from nautilus_trader.live import QuotesResponse
+
+    client_id = ClientId("PYTHON")
+    trace = []
+
+    class DisconnectClient(Client):
+        async def _request_quotes(self, command):
+            self.request_id = command.request_id
+            trace.append("request")
+
+            if not reply_on_disconnect:
+                self.reply()
+
+            if not stop_during_start:
+                handle.stop()
+
+        async def _disconnect(self):
+            trace.append("disconnect")
+
+            if reply_on_disconnect:
+                self.reply()
+
+        def reply(self):
+            self._handle_response(
+                QuotesResponse(client_id, INSTRUMENT_ID, [], self.request_id, 71),
+            )
+
+    class DisconnectFactory(DataClientFactory):
+        @staticmethod
+        def create(**kwargs: object) -> object:
+            return DisconnectClient(**kwargs, venue=Venue("PYTHON"))
+
+    class FinalConsumer(Strategy):
+        second = None
+
+        def on_start(self):
+            self.first = self.request_quotes(INSTRUMENT_ID, client_id=client_id)
+
+            if stop_during_start:
+                handle.stop()
+
+        def on_historical_quotes(self, quotes):
+            trace.append(("quotes", quotes))
+
+            if self.second is None:
+                self.second = self.request_quotes(INSTRUMENT_ID, client_id=client_id)
+
+        def on_data_response(self, response):
+            trace.append((response.correlation_id, response.completed, response.failure_reason))
+
+    node = build_node(DisconnectFactory, delay_post_stop=1 if stop_during_start else 0)
+    handle = node.handle()
+    consumer = FinalConsumer()
+    node.add_strategy(consumer)
+    async with asyncio.timeout(5):
+        await node.run_async()
+
+    first_response = [("quotes", []), (consumer.first, True, None)]
+
+    if reply_on_disconnect:
+        assert trace == [
+            "request",
+            "disconnect",
+            *first_response,
+            (consumer.second, True, "Data client PYTHON request failed"),
+        ]
+    else:
+        assert trace == [
+            "request",
+            *first_response,
+            "request",
+            ("quotes", []),
+            (consumer.second, True, None),
+            "disconnect",
+        ]
+
+
+@pytest.mark.asyncio
+async def test_failed_trader_start_delivers_buffered_request_rejection() -> None:
+    """
+    Deliver the buffered request rejection before returning the startup error.
+    """
+    trace = []
+
+    class FailingStrategy(Strategy):
+        def on_start(self):
+            self.first = self.request_quotes(INSTRUMENT_ID, client_id=ClientId("PYTHON"))
+            raise ValueError("strategy startup failed after requesting quotes")
+
+        def on_data_response(self, response):
+            trace.append(
+                (
+                    Factory.client.disconnected,
+                    response.correlation_id,
+                    response.completed,
+                    response.failure_reason,
+                ),
+            )
+
+    node = build_node()
+    strategy = FailingStrategy()
+    node.add_strategy(strategy)
+    async with asyncio.timeout(5):
+        with pytest.raises(RuntimeError, match="strategy startup failed after requesting quotes"):
+            await node.run_async()
+
+    assert trace == [(True, strategy.first, True, "Data client PYTHON request failed")]
+
+
+@pytest.mark.asyncio
 async def test_mutating_adapter_book_snapshot_cannot_change_core_cache() -> None:
     """
     Mutating adapter book snapshot cannot change core cache.
@@ -828,6 +956,7 @@ def test_python_execution_client_reconciles_and_fills_through_core(launch) -> No
     requests = []
     commands = []
     fills = []
+    trace = []
     account_id = AccountId("PYTHON-001")
     price = Price.from_str("1.23456")
     quantity = Quantity.from_str("1000")
@@ -839,6 +968,7 @@ def test_python_execution_client_reconciles_and_fills_through_core(launch) -> No
 
     class ClientExecution(ExecutionClient):
         async def _connect(self):
+            trace.append(("exec connect", self.cache.instrument(INSTRUMENT_ID).id))
             self.generate_account_state(
                 balances=[
                     AccountBalance(
@@ -874,6 +1004,7 @@ def test_python_execution_client_reconciles_and_fills_through_core(launch) -> No
             return []
 
         async def _submit_order(self, command):
+            trace.append(("submit", command.instrument_id))
             commands.append(command)
             order = command.order
             self.generate_order_submitted(order)
@@ -911,10 +1042,12 @@ def test_python_execution_client_reconciles_and_fills_through_core(launch) -> No
 
     class ConsumerExecution(Strategy):
         def on_start(self):
+            trace.append(("start", self.cache.instrument(INSTRUMENT_ID).id))
             self.order = self.order_factory.limit(INSTRUMENT_ID, OrderSide.BUY, quantity, price)
             self.submit_order(self.order)
 
         def on_order_filled(self, event):
+            trace.append(("fill", self.cache.order(event.client_order_id).status))
             fills.append(event)
             self.shutdown_system("Python execution fill received")
 
@@ -943,6 +1076,12 @@ def test_python_execution_client_reconciles_and_fills_through_core(launch) -> No
     else:
         node.run()
 
+    assert trace == [
+        ("exec connect", INSTRUMENT_ID),
+        ("start", INSTRUMENT_ID),
+        ("submit", INSTRUMENT_ID),
+        ("fill", OrderStatus.FILLED),
+    ]
     assert client.config is config
     assert client.config.label == "retained-execution-config"
     assert client.disconnected is True
@@ -966,6 +1105,261 @@ def test_python_execution_client_reconciles_and_fills_through_core(launch) -> No
     assert fill.commission == commission
     assert fill.liquidity_side == LiquiditySide.TAKER
     assert node.cache.order(consumer.order.client_order_id).status == OrderStatus.FILLED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "expected_end"),
+    [
+        ("completion", ["order submitted", "report released", "order accepted", "stop requested"]),
+        ("timeout", ["report canceled", "stop requested"]),
+        ("shutdown", ["stop requested", "report canceled"]),
+        ("cancellation", ["task canceled", "report canceled"]),
+        ("abandonment", ["run discarded", "report canceled"]),
+    ],
+    ids=["completion", "timeout", "shutdown", "cancellation", "abandonment"],
+)
+async def test_queued_callbacks_while_order_report_is_pending(  # noqa: C901 - Keep the report and both client callbacks in one scenario.
+    outcome: str,
+    expected_end: list[str],
+) -> None:
+    """
+    Apply a callback-generated command while the execution client waits for a report.
+    """
+    pending = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+    queried = asyncio.Event()
+    submitted = asyncio.Event()
+    accepted = asyncio.Event()
+    venue_order_id = VenueOrderId("REPORT-123")
+    account_id = AccountId("PYTHON-001")
+    trace = []
+
+    class ReportClient(ExecutionClient):
+        async def _connect(self):
+            self.generate_account_state(
+                balances=[
+                    AccountBalance(
+                        Money.from_str("100 USD"),
+                        Money.from_str("0 USD"),
+                        Money.from_str("100 USD"),
+                    ),
+                ],
+                margins=[],
+                reported=True,
+                ts_event=self.clock.timestamp_ns(),
+            )
+
+        async def _disconnect(self):
+            pass
+
+        async def _query_account(self, command):
+            assert command.account_id == account_id
+            trace.append("account queried")
+            queried.set()
+
+        async def _submit_order(self, command):
+            trace.append("order submitted")
+            self.order = command.order
+            self.generate_order_submitted(self.order)
+            submitted.set()
+
+        async def _generate_order_status_reports(self, _command):
+            if pending.is_set():
+                return []
+
+            trace.append("report entered")
+            pending.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                trace.append("report canceled")
+                raise
+            else:
+                trace.append("report released")
+                order = self.order
+                now = self.clock.timestamp_ns()
+
+                return [
+                    OrderStatusReport(
+                        account_id,
+                        order.instrument_id,
+                        venue_order_id,
+                        order.side,
+                        order.order_type,
+                        order.time_in_force,
+                        OrderStatus.ACCEPTED,
+                        order.quantity,
+                        Quantity.from_int(0),
+                        now,
+                        now,
+                        now,
+                        client_order_id=order.client_order_id,
+                        price=order.price,
+                    ),
+                ]
+            finally:
+                finished.set()
+
+    class ReportFactory(ExecutionClientFactory):
+        @staticmethod
+        def create(**kwargs: object) -> object:
+            return ReportClient(
+                **kwargs,
+                venue=Venue("PYTHON"),
+                account_id=account_id,
+                account_type=AccountType.CASH,
+                oms_type=OmsType.NETTING,
+            )
+
+    class QuoteClient(Client):
+        async def _subscribe_quotes(self, command):
+            await pending.wait()
+            await super()._subscribe_quotes(command)
+
+    class QuoteFactory(DataClientFactory):
+        @staticmethod
+        def create(**kwargs: object) -> object:
+            return QuoteClient(**kwargs, venue=Venue("PYTHON"))
+
+    class Recipient(Strategy):
+        def on_start(self):
+            self.subscribe_quotes(INSTRUMENT_ID)
+            self.subscribe_signal("probe")
+
+        def on_quote(self, quote):
+            assert self.cache.quote(INSTRUMENT_ID) == quote
+            trace.append("quote")
+            self.publish_signal("probe", "pending")
+            trace.append("quote returned")
+
+        def on_signal(self, signal):
+            trace.append(f"signal:{signal.value}")
+            self.query_account(account_id, ClientId("PYTHON"))
+
+            if outcome == "completion":
+                self.order = self.order_factory.limit(
+                    INSTRUMENT_ID,
+                    OrderSide.BUY,
+                    Quantity.from_int(1),
+                    Price.from_str("1.12345"),
+                )
+                self.submit_order(self.order)
+
+        def on_data(self, _data):
+            trace.append("payload delivered")
+
+        def on_order_accepted(self, event):
+            assert event.client_order_id == self.order.client_order_id
+            assert event.venue_order_id == venue_order_id
+            trace.append("order accepted")
+            accepted.set()
+
+    node = (
+        LiveNode.builder("REPORT", TraderId("REPORT-001"), Environment.SANDBOX)
+        .with_exec_engine_config(
+            LiveExecutionEngineConfig(
+                reconciliation=False,
+                reconciliation_startup_delay_secs=0,
+                open_check_interval_secs=0.05,
+                open_check_threshold_ms=0,
+            ),
+        )
+        .with_timeout_disconnection_secs(1)
+        .with_timeout_reconciliation_secs(1 if outcome == "timeout" else 5)
+        .with_timeout_portfolio_secs(0)
+        .with_delay_post_stop_secs(0)
+        .add_data_client("PYTHON", QuoteFactory, Config(label="quotes"))
+        .add_exec_client("PYTHON", ReportFactory, ExecutionClientConfig())
+        .build()
+    )
+    recipient = Recipient()
+    node.add_strategy(recipient)
+    handle = node.handle()
+
+    async def finish(task):
+        await queried.wait()
+        assert not finished.is_set()
+
+        if outcome == "completion":
+            await submitted.wait()
+            release.set()
+            await accepted.wait()
+        elif outcome == "cancellation":
+            trace.append("task canceled")
+            task.cancel()
+            return
+        elif outcome == "timeout":
+            await finished.wait()
+        trace.append("stop requested")
+        handle.stop()
+
+    if outcome == "abandonment":
+
+        class Payload:
+            ts_event = 1
+            ts_init = 1
+
+        # Drive the coroutine directly so the test can drop its last reference at suspension
+        run = node.run_async()
+        async with asyncio.timeout(8), asyncio.TaskGroup() as tasks:
+            query = tasks.create_task(queried.wait())
+            try:
+                while not queried.is_set():
+                    wake = run.send(None)
+                    await asyncio.wait((wake, query), return_when=asyncio.FIRST_COMPLETED)
+
+                assert not finished.is_set()
+                assert handle.state == NodeState.RUNNING
+                assert not handle.is_stopping
+                with pytest.raises(RuntimeError, match="run_async"):
+                    _ = node.trader_id
+
+                data_type = DataType("Payload")
+                recipient.subscribe_data(data_type)
+                payload = Payload()
+                retained = weakref.ref(payload)
+                recipient.publish_data(data_type, CustomData(data_type, payload))
+                del payload
+            finally:
+                del run
+
+            trace.append("run discarded")
+            assert handle.is_stopping
+            assert handle.state == NodeState.RUNNING
+            assert node.trader_id == TraderId("REPORT-001")
+            await finished.wait()
+            assert retained() is not None
+            try:
+                node.dispose()
+            except RuntimeError as e:
+                # Abandonment can leave both Python clients connected after their runtimes close
+                if str(e) != (
+                    "Failed to disconnect data clients: Failed to disconnect data clients: PYTHON; "
+                    "failed to disconnect execution clients: Failed to disconnect execution clients: PYTHON; "
+                    "failed while awaiting engine disconnection: disconnect readiness timeout "
+                    "while waiting for engine disconnections"
+                ):
+                    raise
+            assert handle.state == NodeState.STOPPED
+            assert retained() is None
+    else:
+        async with asyncio.timeout(8), asyncio.TaskGroup() as tasks:
+            task = tasks.create_task(node.run_async())
+            tasks.create_task(finish(task))
+
+        assert task.cancelled() == (outcome == "cancellation")
+        assert handle.state == NodeState.STOPPED
+
+    assert trace == [
+        "report entered",
+        "quote",
+        "quote returned",
+        "signal:pending",
+        "account queried",
+        *expected_end,
+    ]
 
 
 @pytest.mark.asyncio

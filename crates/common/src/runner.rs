@@ -34,7 +34,7 @@ use std::{
 use ahash::AHashMap;
 
 use crate::{
-    actor::ChainContext,
+    actor::{ChainContext, callback_failure},
     messages::{data::DataCommand, execution::TradingCommand},
     msgbus::{self, Endpoint, MStr, MessagingSwitchboard},
     timer::{TimeEvent, TimeEventCallback, TimeEventHandler},
@@ -419,17 +419,24 @@ impl DataCommandSender for SyncDataCommandSender {
 
 /// Drains all buffered data commands, dispatching each to the data engine.
 ///
-/// Commands enqueued by handlers stay queued for a subsequent drain.
+/// Commands enqueued by handlers stay queued for a subsequent drain. A latched callback dispatch
+/// failure stops the drain before its next command; undispatched commands stay queued, ahead of
+/// commands enqueued by handlers.
 ///
 /// # Panics
 ///
 /// Panics if a command handler panics; remaining commands in the collected batch are then dropped.
 pub fn drain_data_cmd_queue() {
     DATA_CMD_QUEUE.with(|queue| {
-        DispatchQueue::drain(queue, |commands| {
+        DispatchQueue::drain(queue, |mut commands| {
             let endpoint = MessagingSwitchboard::data_engine_execute();
 
-            for mut queued in commands {
+            while let Some(mut queued) = commands.next() {
+                if callback_failure().is_some() {
+                    requeue_cmds(queue, queued, commands);
+                    return;
+                }
+
                 let command = queued.command.take().expect("queued command is present");
                 queued
                     .context
@@ -712,15 +719,22 @@ impl TradingCommandSender for SyncTradingCommandSender {
 /// Drains all buffered trading commands to their direct endpoints.
 ///
 /// Deferred children run depth-first before the next command in the collected batch.
-/// Commands enqueued by handlers stay queued for a subsequent drain.
+/// Commands enqueued by handlers stay queued for a subsequent drain. A latched callback dispatch
+/// failure stops the drain before its next command, after the current command's children;
+/// undispatched commands stay queued, ahead of commands enqueued by handlers.
 ///
 /// # Panics
 ///
 /// Panics if a command handler panics; pending children and the remaining batch are then dropped.
 pub fn drain_trading_cmd_queue() {
     TRADING_CMD_QUEUE.with(|queue| {
-        DispatchQueue::drain(queue, |commands| {
-            for command in commands {
+        DispatchQueue::drain(queue, |mut commands| {
+            while let Some(command) = commands.next() {
+                if callback_failure().is_some() {
+                    requeue_cmds(queue, command, commands);
+                    return;
+                }
+
                 dispatch_trading_cmd(command, &mut |_| {});
             }
         });
@@ -809,6 +823,15 @@ impl<T> Default for DispatchQueue<T> {
     fn default() -> Self {
         Self::new()
     }
+}
+
+// Returns the undispatched batch ahead of commands that its handlers enqueued
+fn requeue_cmds<T>(queue: &RefCell<DispatchQueue<T>>, next: T, rest: impl Iterator<Item = T>) {
+    let mut queue = queue.borrow_mut();
+    let enqueued = std::mem::take(&mut queue.pending);
+    queue.pending.push(next);
+    queue.pending.extend(rest);
+    queue.pending.extend(enqueued);
 }
 
 #[cfg(feature = "live")]

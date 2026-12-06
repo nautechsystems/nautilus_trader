@@ -1318,10 +1318,10 @@ impl PyLiveNode {
                     && let Some(claims) =
                         extract_external_order_instrument_ids_config_attr(config_obj)?
                 {
-                    py_strategy_ref.set_external_order_instrument_ids(Some(claims));
+                    py_strategy_ref.set_external_order_instrument_ids(Some(claims))?;
                 }
 
-                let claims = py_strategy_ref.external_order_instrument_ids();
+                let claims = py_strategy_ref.external_order_instrument_ids()?;
                 let oms_type = config_obj
                     .as_ref()
                     .and_then(|cfg| cfg.getattr("oms_type").ok())
@@ -1435,7 +1435,7 @@ impl PyLiveNode {
             .kernel_mut()
             .trader
             .borrow_mut()
-            .add_py_execution_algorithm_instance(py_exec_algorithm, &exec_algorithm)
+            .add_py_execution_algorithm_instance(py_exec_algorithm)
             .map_err(to_pyruntime_err)?;
 
         log::info!("Registered Python exec algorithm {exec_algorithm_id}");
@@ -1615,7 +1615,7 @@ impl LiveNode {
             if let Some(config_obj) = config_obj.as_ref()
                 && let Some(claims) = extract_external_order_instrument_ids_config_attr(config_obj)?
             {
-                py_strategy_ref.set_external_order_instrument_ids(Some(claims));
+                py_strategy_ref.set_external_order_instrument_ids(Some(claims))?;
             }
 
             Ok(())
@@ -1631,7 +1631,7 @@ impl LiveNode {
                     .map_err(Into::<PyErr>::into)
                     .map_err(|e| anyhow::anyhow!("Failed to extract PyStrategy: {e}"))?;
 
-                Ok(py_strategy_ref.external_order_instrument_ids())
+                Ok(py_strategy_ref.external_order_instrument_ids()?)
             })
             .map_err(to_pyruntime_err)?;
 
@@ -1709,7 +1709,7 @@ impl LiveNode {
             self.kernel_mut()
                 .trader
                 .borrow_mut()
-                .add_py_execution_algorithm_instance(py_execution_algorithm, &python_exec_algorithm)
+                .add_py_execution_algorithm_instance(py_execution_algorithm)
                 .map_err(to_pyruntime_err)?
         } else {
             // Phase 2: Register the DataActor-backed algorithm through the trader's single Python
@@ -1902,7 +1902,7 @@ fn prepare_python_exec_algorithm(
         }
 
         py_exec_algorithm_ref.set_python_instance(algorithm)?;
-        let actor_id = ActorId::new(py_exec_algorithm_ref.exec_algorithm_id().inner());
+        let actor_id = ActorId::new(py_exec_algorithm_ref.exec_algorithm_id()?.inner());
 
         return Ok((Some(py_exec_algorithm_ref.clone()), actor_id));
     }
@@ -1915,21 +1915,21 @@ fn prepare_python_exec_algorithm(
     // Extract ID from config: prefer exec_algorithm_id, fall back to actor_id
     if let Some(config_obj) = config {
         if let Some(actor_id) = extract_exec_algorithm_actor_id(config_obj)? {
-            py_data_actor_ref.set_actor_id(actor_id);
+            py_data_actor_ref.set_actor_id(actor_id)?;
         }
 
         if let Some(val) = extract_bool_config_attr(config_obj, "log_events") {
-            py_data_actor_ref.set_log_events(val);
+            py_data_actor_ref.set_log_events(val)?;
         }
 
         if let Some(val) = extract_bool_config_attr(config_obj, "log_commands") {
-            py_data_actor_ref.set_log_commands(val);
+            py_data_actor_ref.set_log_commands(val)?;
         }
     }
 
     py_data_actor_ref.set_python_instance(algorithm)?;
 
-    let actor_id = py_data_actor_ref.actor_id();
+    let actor_id = py_data_actor_ref.actor_id()?;
 
     Ok((None, actor_id))
 }
@@ -2781,7 +2781,7 @@ mod tests {
     use async_trait::async_trait;
     use indexmap::IndexMap;
     use nautilus_common::{
-        actor::DataActor,
+        actor::{DataActor, registry::try_get_actor_unchecked},
         cache::{
             CacheConfig, CacheView,
             database::{CacheDatabaseAdapter, CacheDatabaseFactory},
@@ -2801,8 +2801,10 @@ mod tests {
             MessagingSwitchboard, get_message_bus,
         },
         python::{
-            actor::PyDataActor, cache::get_global_cache_database_factory_registry,
-            msgbus::get_global_msgbus_factory_registry, wrappers::get_python_wrapper,
+            actor::{PyDataActor, PyDataActorInner},
+            cache::get_global_cache_database_factory_registry,
+            msgbus::get_global_msgbus_factory_registry,
+            wrappers::get_python_wrapper,
         },
         runner::{TradingCommandMessage, get_trading_cmd_sender},
         testing::{wait_until, wait_until_async},
@@ -2823,7 +2825,10 @@ mod tests {
     use nautilus_testkit::cache::{TestCacheDatabase, TestCacheDatabaseControl};
     use nautilus_trading::{
         ImportableExecutionAlgorithmConfig, ImportableStrategyConfig, nautilus_strategy,
-        python::{algorithm::PyExecutionAlgorithm, strategy::PyStrategy},
+        python::{
+            algorithm::{PyExecutionAlgorithm, PyExecutionAlgorithmInner},
+            strategy::PyStrategy,
+        },
         strategy::{StrategyConfig, StrategyCore},
     };
     use parking_lot::Mutex;
@@ -4982,8 +4987,8 @@ class ClaimsStrategy(Strategy):
             node.py_add_actor(&actor).expect("actor should register");
 
             let actor = actor.extract::<PyRef<PyDataActor>>().unwrap();
-            assert_eq!(actor.actor_id(), actor_id);
-            assert!(actor.is_registered());
+            assert_eq!(actor.actor_id().unwrap(), actor_id);
+            assert!(actor.is_registered().unwrap());
         });
 
         assert_eq!(
@@ -5023,7 +5028,7 @@ class ClaimsStrategy(Strategy):
                 error.to_string(),
                 "RuntimeError: Cannot add actor while node is running, add actors before running the node"
             );
-            assert!(!actor.is_registered());
+            assert!(!actor.is_registered().unwrap());
         });
 
         assert!(
@@ -5166,15 +5171,20 @@ class ClaimsStrategy(Strategy):
         register().unwrap();
         let error = register().unwrap_err();
 
-        let flags = Python::attach(|py| {
-            let wrapper = get_python_wrapper(ExecAlgorithmId::from("HOST-ALGO").into()).unwrap();
+        let flags = Python::attach(|_py| {
+            // The registration retains the wrapper under the algorithm ID
+            get_python_wrapper(ExecAlgorithmId::from("HOST-ALGO").into()).unwrap();
+
             if class == "NativeAlgorithm" {
-                let algorithm = wrapper.extract::<PyRef<PyExecutionAlgorithm>>(py).unwrap();
+                let algorithm =
+                    try_get_actor_unchecked::<PyExecutionAlgorithmInner>(&"HOST-ALGO".into())
+                        .unwrap();
                 let config = DataActor::config(&*algorithm);
                 (config.log_events, config.log_commands)
             } else {
-                let actor = wrapper.extract::<PyRef<PyDataActor>>(py).unwrap();
-                let config = &actor.config;
+                let actor =
+                    try_get_actor_unchecked::<PyDataActorInner>(&"HOST-ALGO".into()).unwrap();
+                let config = DataActor::config(&*actor);
                 (config.log_events, config.log_commands)
             }
         });
@@ -5768,7 +5778,8 @@ class NoConfigActorAlgorithm(ActorAlgorithm):
             let is_registered = conflicting_strategy
                 .extract::<PyRef<PyStrategy>>()
                 .unwrap()
-                .is_registered();
+                .is_registered()
+                .unwrap();
 
             (error, is_registered)
         });
@@ -5869,7 +5880,8 @@ class NoConfigActorAlgorithm(ActorAlgorithm):
             let is_registered = duplicate_strategy
                 .extract::<PyRef<PyStrategy>>()
                 .unwrap()
-                .is_registered();
+                .is_registered()
+                .unwrap();
 
             (error, is_registered)
         });

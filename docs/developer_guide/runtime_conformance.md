@@ -50,27 +50,26 @@ These events carry `reconciliation=true`. The manager retains unacknowledged ord
 
 ## Callback ordering and ownership
 
-Source reviewed at: [16f2163a3cefd5ae212cbddda7dc5253f8fe0bbc](https://github.com/nautechsystems/nautilus_trader/commit/16f2163a3cefd5ae212cbddda7dc5253f8fe0bbc).
+Historical source baseline: [16f2163a3cefd5ae212cbddda7dc5253f8fe0bbc](https://github.com/nautechsystems/nautilus_trader/commit/16f2163a3cefd5ae212cbddda7dc5253f8fe0bbc).
 
 The [callback dispatch contract](callback_dispatch.md) requires publication order across recipients and
 exclusive component access. Private Rust primitives reserve publication order and reject overlapping checked
-access to an allocation. Production callback delivery does not use these primitives. Backtests use the
-boundary drain and callback teardown. Live running loops use bounded drains before selecting another event,
+access to an allocation. Backtests queue canonical callbacks inside `run` and `end`, then restore
+the caller's delivery selection. Live running loops use bounded drains before selecting another event,
 with yielding and stop checks between pending batches.
 
-The runtime owns scheduling at a small set of explicit ownership boundaries. Startup and shutdown paths still
-need ownership and scheduling coverage before activation. This does not require a drain in each lifecycle or
-flush method.
+The live node queues canonical callbacks from startup through shutdown and restores the previous thread
+selection when the run returns, unwinds, or drops.
 
-- **Live startup**: After successful startup, the first running-loop drain is the existing delivery boundary.
+- **Live startup**: After successful startup, the first running-loop drain is the delivery boundary.
 - **Live disposal**: Releases the retained runner after kernel disposal, then attempts callback cleanup.
   External roots can still block clearing.
 - **Standalone lifecycle**: `start`/`stop` has no continuous queued callback delivery schedule and
-  retains its existing synchronous behavior.
+  delivers synchronously. `start` returns an error before any startup step when its
+  thread has queued delivery selected.
 
 The [live lifecycle contract](callback_dispatch.md#live-startup-and-standalone-lifecycle) restricts
-initial queued activation to Rust `run`/`run_with_mode` and Python `run`/`run_async`. Activation must
-reject queued delivery with standalone startup before admitting callbacks. That rejection is not implemented.
+queued delivery to Rust `run`/`run_with_mode` and Python `run`/`run_async`.
 
 - **Implementation**:
 
@@ -80,7 +79,7 @@ reject queued delivery with standalone startup before admitting callbacks. That 
   | [Allocation access](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/actor/access.rs) | `AllocationGuard`.                                   |
   | [Live bounded drain](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/dispatch.rs)      | `drain_callbacks` wrapping `actor::drain_callbacks`. |
   | [Runner](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/runner.rs)                    | `AsyncRunner::run`.                                  |
-  | [Live node](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/node/mod.rs)               | `run_with_mode` and `dispose`.                       |
+  | [Live node](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/node/mod.rs)               | `start`, `run_with_mode`, and `dispose`.             |
 
 - **Representative checks**:
 
@@ -98,15 +97,21 @@ reject queued delivery with standalone startup before admitting callbacks. That 
     diagnostics.
   - `test_dispose_releases_stop_generated_callback_roots` in the live node module checks that disposal
     releases stop-generated rooted messages without delivering them.
-- **Limit**: These checks do not establish production callback ordering or ownership safety. Runtime
-  integration must end enclosing mutable borrows before draining and preserve native, Python, and
+  - `test_start_rejects_queued_delivery_before_startup` in the live node module checks that an idle node
+    rejects standalone startup under queued delivery and stays idle. It also checks that the node can start
+    and stop after synchronous delivery is restored.
+  - `test_run_accepts_queued_delivery` in the live node module checks that `run` and `run_with_mode` deliver
+    a callback under queued delivery and return successfully after a handle stop request.
+  - `test_run_scopes_queued_delivery` checks native strategy access, nested signal order across
+    bounded passes, and restoration after a callback panic.
+- **Limit**: Runtime integration must end enclosing mutable borrows before draining and preserve native, Python, and
   dynamic-backend lifecycle eligibility. Unchecked access stays outside the private allocation guards.
 
-  Before activation, exact callback sequence tests through real native and Python components must establish
+  Exact callback sequence tests through real native and Python components must establish
   deterministic order. This requirement applies to the synchronous core and backtesting. Coverage must include
   nested publication, fan-out, callback-generated commands, same-timestamp work, and continuation across
-  bounded passes. Final counts and balances alone do not prove ordering. See the [activation
-  requirements](callback_dispatch.md#activation-requirements).
+  bounded passes. Final counts and balances alone do not prove ordering. See the [integration
+  requirements](callback_dispatch.md#integration-requirements).
 
 ## Recovery
 
@@ -140,7 +145,8 @@ callback dispatcher separately enforces retained-count, known-storage, and callb
   module checks priority for that channel pair. `event_count_limit_latches_after_exact_capacity`
   and `progress_limit_persists_between_bounded_drains` in the dispatch module check private limits.
 - **Limit**: A polling-order test does not prove bounded latency or progress under sustained load.
-  Private callback limits do not bound live runner queues or total process memory. Production
-  callback activation and live lifecycle ownership coverage remain integration requirements despite
-  the implemented running-loop drains. Queue monitoring supplies operational signals without
+  Private callback limits do not bound live runner queues or total process memory. Running-loop
+  drains alone do not prove callback ordering or live lifecycle ownership coverage: the
+  [integration requirements](callback_dispatch.md#integration-requirements) state the evidence
+  each queued route needs. Queue monitoring supplies operational signals without
   automatically throttling feeds or stopping trading.

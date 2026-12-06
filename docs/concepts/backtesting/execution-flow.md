@@ -61,6 +61,10 @@ sequenceDiagram
 
 The three phases ensure resting orders see the incoming market before newly submitted orders do.
 
+Strategy callbacks run after the operation that published their events completes, not inside it.
+The callbacks for the events of one venue settling pass run after that pass, when the cache holds
+every event of the pass. See [Callback Queueing](../callback_queueing.md).
+
 Timer events use the same settle mechanism, batched by timestamp. All callbacks at timestamp T execute first.
 Then venues settle for T before the clock advances to T+1. A timestamp containing only portfolio snapshot
 timers does not release older latency-deferred commands.

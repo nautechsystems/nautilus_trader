@@ -16,11 +16,14 @@
 use std::{cell::RefCell, rc::Rc};
 
 use nautilus_common::{
-    actor::DataActor,
+    actor::{DataActor, drain_callbacks, registry::get_actor_unchecked},
     cache::Cache,
     clock::{Clock, VirtualClock},
     messages::execution::TradingCommand,
-    msgbus::{self, MessagingSwitchboard, stubs::get_typed_into_message_saving_handler},
+    msgbus::{
+        self, MessagingSwitchboard, stubs::get_typed_into_message_saving_handler,
+        switchboard::get_event_order_topic,
+    },
 };
 use nautilus_model::{
     data::QuoteTick,
@@ -48,7 +51,7 @@ use rust_decimal_macros::dec;
 use ustr::Ustr;
 
 use super::{GridMarketMaker, GridMarketMakerConfig};
-use crate::strategy::Strategy;
+use crate::strategy::{Strategy, stubs::run_with_queued_order_events};
 
 const PRECISION: u8 = 2;
 
@@ -595,6 +598,154 @@ fn test_on_order_filled_clears_self_cancel_marker_when_fill_closes_order_voided(
     strategy.on_order_filled(&remainder);
 
     assert_eq!(order.status(), OrderStatus::Voided);
+    assert!(strategy.pending_self_cancels.is_empty());
+    assert_eq!(strategy.last_quoted_mid, Some(dec!(1000.00)));
+}
+
+#[rstest]
+fn test_on_order_filled_clears_self_cancel_marker_when_cancel_precedes_fill() {
+    let mut strategy = create_cancel_resubmit_strategy();
+    let cache = register_with_cache(&mut strategy);
+    strategy.last_quoted_mid = Some(dec!(1000.00));
+    let order_id = ClientOrderId::from("O-001");
+
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let account_id = AccountId::from("ACC-001");
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(InstrumentId::from("ETHUSDT-PERP.BINANCE"))
+        .client_order_id(order_id)
+        .side(OrderSide::Buy)
+        .price(Price::from("999.00"))
+        .quantity(Quantity::from("0.100"))
+        .build();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+    cache
+        .borrow_mut()
+        .update_order(&TestOrderEventStubs::submitted(&order, account_id))
+        .unwrap();
+    let order = cache
+        .borrow_mut()
+        .update_order(&TestOrderEventStubs::accepted(
+            &order,
+            account_id,
+            VenueOrderId::from("V-001"),
+        ))
+        .unwrap();
+    let canceled = TestOrderEventStubs::canceled(&order, account_id, None);
+    let order = cache.borrow_mut().update_order(&canceled).unwrap();
+    let late = OrderFilledTestBuilder::new(&order, &instrument)
+        .trade_id(TradeId::from("T-001"))
+        .last_qty(Quantity::from("0.100"))
+        .build();
+    cache.borrow_mut().update_order(&late).unwrap();
+
+    let OrderEventAny::Filled(late) = late else {
+        panic!("Expected OrderFilled");
+    };
+
+    // A reopening void returns the canceled, late-filled order to the book
+    let void = OrderFillVoidedSpec::builder()
+        .trader_id(late.trader_id)
+        .strategy_id(late.strategy_id)
+        .instrument_id(late.instrument_id)
+        .client_order_id(order_id)
+        .venue_order_id(late.venue_order_id)
+        .account_id(late.account_id)
+        .trade_id(late.trade_id)
+        .voided_qty(late.last_qty)
+        .order_side(late.order_side)
+        .order_type(late.order_type)
+        .last_px(late.last_px)
+        .currency(late.currency)
+        .liquidity_side(late.liquidity_side)
+        .maybe_position_id(late.position_id)
+        .is_reopened(true)
+        .build();
+    let order = cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::FillVoided(void))
+        .unwrap();
+    let status_reopened = order.status();
+    strategy.pending_self_cancels.insert(order_id);
+    let refill = OrderFilledTestBuilder::new(&order, &instrument)
+        .trade_id(TradeId::from("T-002"))
+        .last_qty(Quantity::from("0.100"))
+        .build();
+    let order = cache.borrow_mut().update_order(&refill).unwrap();
+
+    let OrderEventAny::Filled(refill) = refill else {
+        panic!("Expected OrderFilled");
+    };
+
+    strategy.on_order_filled(&refill);
+
+    assert_eq!(status_reopened, OrderStatus::Accepted);
+    assert_eq!(order.status(), OrderStatus::Filled);
+    assert!(strategy.pending_self_cancels.is_empty());
+    assert_eq!(strategy.last_quoted_mid, Some(dec!(1000.00)));
+}
+
+#[rstest]
+fn test_queued_late_remainder_fill_leaves_self_cancel_marker_to_cancel() {
+    let mut strategy = create_cancel_resubmit_strategy();
+    let cache = register_with_cache(&mut strategy);
+    strategy.last_quoted_mid = Some(dec!(1000.00));
+    let order_id = ClientOrderId::from("O-001");
+    strategy.pending_self_cancels.insert(order_id);
+    let topic = get_event_order_topic(strategy.strategy_id().unwrap());
+    let (actor_id, _queued_delivery) = run_with_queued_order_events(strategy);
+
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let account_id = AccountId::from("ACC-001");
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(InstrumentId::from("ETHUSDT-PERP.BINANCE"))
+        .client_order_id(order_id)
+        .side(OrderSide::Buy)
+        .price(Price::from("999.00"))
+        .quantity(Quantity::from("0.100"))
+        .build();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+    cache
+        .borrow_mut()
+        .update_order(&TestOrderEventStubs::submitted(&order, account_id))
+        .unwrap();
+    let order = cache
+        .borrow_mut()
+        .update_order(&TestOrderEventStubs::accepted(
+            &order,
+            account_id,
+            VenueOrderId::from("V-001"),
+        ))
+        .unwrap();
+
+    // The cache holds the partial fill, self-cancel, and late remainder fill before delivery
+    let partial = OrderFilledTestBuilder::new(&order, &instrument)
+        .trade_id(TradeId::from("T-001"))
+        .last_qty(Quantity::from("0.050"))
+        .build();
+    let order = cache.borrow_mut().update_order(&partial).unwrap();
+    let canceled = TestOrderEventStubs::canceled(&order, account_id, None);
+    let order = cache.borrow_mut().update_order(&canceled).unwrap();
+    let remainder = OrderFilledTestBuilder::new(&order, &instrument)
+        .trade_id(TradeId::from("T-002"))
+        .last_qty(Quantity::from("0.050"))
+        .build();
+    let order = cache.borrow_mut().update_order(&remainder).unwrap();
+    for event in [&partial, &canceled, &remainder] {
+        msgbus::publish_order_event(topic, event);
+    }
+
+    let pending = drain_callbacks(8);
+
+    let strategy = get_actor_unchecked::<GridMarketMaker>(&actor_id);
+    assert_eq!(order.status(), OrderStatus::Filled);
+    assert_eq!(pending, Ok(false));
     assert!(strategy.pending_self_cancels.is_empty());
     assert_eq!(strategy.last_quoted_mid, Some(dec!(1000.00)));
 }

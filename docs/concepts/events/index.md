@@ -22,6 +22,10 @@ use both.
 A strategy passes events to its handlers **only while it is running**. Events that arrive before
 start or after stop are not dispatched.
 
+During a backtest or live run, a handler runs after the engine operation that published its event
+completes, so the cache can already include later events: `on_order_accepted` can find its order
+`FILLED`. See [Callback Queueing](../callback_queueing.md#state-a-handler-reads).
+
 Python data actors do not expose order event callbacks or the raw message bus. Use signals to send
 derived values from a strategy to a data actor. See
 [Actors: order event handling](../actors.md#order-event-handling).

@@ -36,6 +36,7 @@ from strategies.acceptance import DualTimer
 from strategies.acceptance import DualTimerConfig
 
 from nautilus_trader.common import Cache
+from nautilus_trader.common import DataActor
 from nautilus_trader.common import Environment
 from nautilus_trader.infrastructure import RedisCacheConfig
 from nautilus_trader.live import LiveExecutionEngineConfig
@@ -48,6 +49,7 @@ from nautilus_trader.model import OrderStatus
 from nautilus_trader.model import TraderId
 from nautilus_trader.portfolio import Portfolio
 from nautilus_trader.testkit.functions import eventually
+from nautilus_trader.trading import Strategy
 
 
 STOP_TIMEOUT_SECS = 10.0
@@ -107,6 +109,106 @@ async def test_run_async_completes_after_handle_stop() -> None:
     assert handle.state == NodeState.STOPPED
     assert task.done() is True
     assert task.exception() is None
+
+
+@pytest.mark.parametrize("launch", ["owned", "worker", "async"])
+def test_startup_signal_reaches_actor_after_strategy_returns(launch: str) -> None:  # noqa: C901 - Keep both components and their launch thread in the same trace.
+    """
+    Deliver nested startup signals through the native runner and the asyncio driver.
+    """
+    trace = []
+
+    class Receiver(DataActor):
+        def on_start(self):
+            self.subscribe_signal("startup")
+
+        def on_signal(self, signal):
+            trace.append(signal.value)
+            self.publish_signal("response", "reply")
+            trace.append("actor returned")
+
+    class Publisher(Strategy):
+        def on_start(self):
+            self.subscribe_signal("response")
+            self.publish_signal("startup", "ready")
+            trace.append("strategy started")
+
+        def on_signal(self, signal):
+            trace.append(signal.value)
+            self.shutdown_system("reply received")
+
+        def on_stop(self):
+            trace.append("strategy stopped")
+
+    def run():
+        node = build_node("SIGNAL-001")
+        node.add_actor(Receiver())
+        node.add_strategy(Publisher())
+        handle = node.handle()
+
+        def stop_at_deadline():
+            trace.append("deadline expired")
+            handle.stop()
+
+        deadline = threading.Timer(STOP_TIMEOUT_SECS, stop_at_deadline)
+        deadline.start()
+        try:
+            if launch == "async":
+
+                async def hosted():
+                    await node.run_async()
+
+                asyncio.run(hosted())
+            else:
+                node.run()
+
+            assert handle.state == NodeState.STOPPED
+        finally:
+            deadline.cancel()
+            deadline.join()
+            node.dispose()
+
+    if launch == "worker":
+        asyncio.run(asyncio.to_thread(run))
+    else:
+        run()
+
+    assert trace == ["strategy started", "ready", "actor returned", "reply", "strategy stopped"]
+
+
+async def test_host_task_signal_is_delivered_after_publication_returns() -> None:
+    """
+    Deliver a host task's queued signal while an idle node waits for work.
+    """
+    started = asyncio.Event()
+    delivered = asyncio.Event()
+    trace = []
+
+    class Receiver(DataActor):
+        def on_start(self):
+            self.subscribe_signal("host")
+            started.set()
+
+        def on_signal(self, signal):
+            trace.append(signal.value)
+            delivered.set()
+
+    node = build_node("SIGNAL-002")
+    receiver = Receiver()
+    node.add_actor(receiver)
+    handle = node.handle()
+    task = asyncio.create_task(node.run_async())
+    try:
+        async with asyncio.timeout(STOP_TIMEOUT_SECS):
+            await started.wait()
+            receiver.publish_signal("host", "delivered")
+            trace.append("returned")
+            await delivered.wait()
+    finally:
+        await stop_and_await(handle, task)
+
+    assert trace == ["returned", "delivered"]
+    assert handle.state == NodeState.STOPPED
 
 
 async def test_run_async_requires_the_node_and_rejects_a_second_run() -> None:

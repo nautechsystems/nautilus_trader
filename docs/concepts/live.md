@@ -22,6 +22,9 @@ systems outside the process boundary.
   [Command outcomes](execution/policies.md#command-outcomes).
 - **Timing**: Independent inputs can interleave, and the runner does not define one global FIFO
   order. See [Dispatch priority](#dispatch-priority-and-overload-behavior).
+- **Callback delivery**: A backtest delivers every pending callback before simulated time advances.
+  A live node delivers up to 1,024 on each loop turn, so a backlog delays handlers. See
+  [Callback Queueing](callback_queueing.md#backtest-and-live-differences).
 - **Persistence**: Built-in cache backends process writes independently of venue transport, and
   event-store capture does not gate dispatch on durable commit. See
   [Persistence before transport](execution/policies.md#persistence-before-transport).
@@ -376,8 +379,9 @@ exits on that state can miss the entire drain.
 
 Read a snapshot after `LiveNode::run()` or `LiveNode::stop()` returns. A completed sample can
 accompany a shutdown error. Event-store replay can return with `final_drain` at `None`. When the
-live loop detects a callback delivery failure, `run()` finalizes shutdown and returns before the
-final pass, leaving the node `Stopped` with `final_drain` at `None`.
+live loop detects a [callback delivery failure](callback_queueing.md#limits-and-failures), `run()`
+finalizes shutdown and returns before the final pass, leaving the node `Stopped` with `final_drain`
+at `None`.
 
 The node retains the sample until it enters `Starting` and clears it. A `run()` that returns
 before this transition, such as on a cache preparation error, can still expose a previous

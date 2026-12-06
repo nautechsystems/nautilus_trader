@@ -1436,7 +1436,12 @@ pub fn send_response(correlation_id: &UUID4, message: &DataResponse) {
 }
 
 /// Delivers an envelope and removes its correlation handler only on completion.
+///
+/// The tap and the handler run in one publication scope. If called inside another publication,
+/// callbacks queued in this scope run after that publication's pending callbacks. A panic that
+/// unwinds through this call latches a fatal callback dispatch failure.
 pub fn send_response_envelope(message: &DataResponseEnvelope) {
+    let _publication = PublicationScope::enter();
     let correlation_id = message.correlation_id();
     dispatch_tap_response(correlation_id, message);
 

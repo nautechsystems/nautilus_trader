@@ -327,7 +327,7 @@ impl OrderManager {
             return actions;
         }
 
-        // A later fill or terminal event that closed the source handles its contingencies instead
+        // A later event that closed the source handles its contingencies instead
         if order.contingency_type().is_some() && !self.is_closed_by_later_event(&order, &updated) {
             actions.extend(self.handle_contingencies_update(&order));
         }
@@ -785,14 +785,14 @@ impl OrderManager {
             return false;
         };
 
-        events[position + 1..].iter().any(|event| {
-            matches!(
-                event,
-                OrderEventAny::Filled(_)
-                    | OrderEventAny::Canceled(_)
-                    | OrderEventAny::Expired(_)
-                    | OrderEventAny::Rejected(_)
-            )
+        events[position + 1..].iter().any(|event| match event {
+            // A replay of the handled update is the same event, not a later one
+            OrderEventAny::Updated(event) => event.event_id != updated.event_id,
+            OrderEventAny::Filled(_)
+            | OrderEventAny::Canceled(_)
+            | OrderEventAny::Expired(_)
+            | OrderEventAny::Rejected(_) => true,
+            _ => false,
         })
     }
 

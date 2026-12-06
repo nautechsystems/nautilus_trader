@@ -28,11 +28,12 @@ use nautilus_model::{
     },
     enums::{OptionKind, OrderSide, TimeInForce},
     events::{
-        OrderCanceled, OrderDenied, OrderExpired, OrderFillVoided, OrderFilled, OrderRejected,
+        OrderCanceled, OrderDenied, OrderEventAny, OrderExpired, OrderFillVoided, OrderFilled,
+        OrderRejected,
     },
     identifiers::{ClientId, ClientOrderId, InstrumentId},
     instruments::Instrument,
-    orders::Order,
+    orders::{Order, OrderAny},
     types::{Price, Quantity, fixed::MAX_FLOAT_PRECISION},
 };
 use rust_decimal::{Decimal, RoundingStrategy, prelude::ToPrimitive};
@@ -579,9 +580,9 @@ nautilus_strategy!(DeltaNeutralVol, {
                 );
                 return;
             };
-            order.filled_qty()
+            // A fill recorded after this void adds its own quantity when its callback runs
+            order.filled_qty().as_decimal() - later_fill_qty(&order, event)
         };
-        let corrected_qty = corrected_qty.as_decimal();
         let delta = corrected_qty - applied_qty;
         let signed_delta = match event.order_side {
             OrderSide::Buy => delta,
@@ -888,6 +889,24 @@ impl DataActor for DeltaNeutralVol {
         self.entry_attempted = false;
         Ok(())
     }
+}
+
+fn later_fill_qty(order: &OrderAny, voided: &OrderFillVoided) -> Decimal {
+    let events = order.events();
+
+    let Some(position) = events.iter().position(|event| {
+        matches!(event, OrderEventAny::FillVoided(event) if event.event_id == voided.event_id)
+    }) else {
+        return Decimal::ZERO;
+    };
+
+    events[position + 1..]
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some(fill.last_qty.as_decimal()),
+            _ => None,
+        })
+        .sum()
 }
 
 type OptionLeg = (InstrumentId, Price, u64);

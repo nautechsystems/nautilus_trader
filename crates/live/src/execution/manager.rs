@@ -121,6 +121,7 @@ use super::{
     },
     submission::{SubmissionRecoveryExhausted, SubmissionRecoveryPolicy, SubmissionRecoverySource},
 };
+use crate::dispatch::drain_callback_batch;
 
 /// Tag for orders originating from venue (external orders).
 static TAG_VENUE: LazyLock<Ustr> = LazyLock::new(|| Ustr::from("VENUE"));
@@ -752,6 +753,11 @@ impl ExecutionManager {
     /// Publishes raw reports before cache mutation and verifies each historical fill after dispatch.
     /// Returns processed events, external orders for client registration, and diagnostics for
     /// in-scope nonzero venue positions that remain inconsistent with the cache.
+    ///
+    /// Under queued callback delivery, runs one bounded callback pass after each collected report
+    /// and each applied event, so one snapshot cannot exhaust callback storage. Settle pending
+    /// callbacks before the call and hold no cache or engine borrow across it. A callback admitted
+    /// before the call otherwise runs between the steps of a correction.
     pub fn reconcile_execution_mass_status(
         &mut self,
         mass_status: &ExecutionMassStatus,
@@ -1089,6 +1095,8 @@ impl ExecutionManager {
 
                 orders_projected.insert(order.client_order_id(), order);
             }
+
+            Self::drain_step_callbacks();
         }
 
         // Process orphan fills (fills without matching order reports)
@@ -1224,6 +1232,8 @@ impl ExecutionManager {
                 );
                 dropped_fill_groups.push((*venue_order_id, first_fill.instrument_id, fills.len()));
             }
+
+            Self::drain_step_callbacks();
         }
 
         Self::mark_lifecycle_replacements(&mut events, &adjusted_reports.lifecycle_replacements);
@@ -1239,6 +1249,7 @@ impl ExecutionManager {
         for event in &events {
             let OrderEventAny::Filled(fill) = event else {
                 exec_engine.borrow_mut().process(event);
+                Self::drain_step_callbacks();
                 continue;
             };
 
@@ -1312,6 +1323,8 @@ impl ExecutionManager {
                     unapplied_fill_position_ids.insert(venue_position_id);
                 }
             }
+
+            Self::drain_step_callbacks();
         }
 
         let positions_created = self.apply_mass_status_positions(
@@ -1464,6 +1477,7 @@ impl ExecutionManager {
                 for event in position_events {
                     exec_engine.borrow_mut().process(&event);
                     events.push(event);
+                    Self::drain_step_callbacks();
                 }
 
                 positions_created += 1;
@@ -1471,6 +1485,12 @@ impl ExecutionManager {
         }
 
         positions_created
+    }
+
+    // Bounds the callbacks pending within one mass status; the host reports a latched failure.
+    // Call after a step's bookkeeping, with no cache or engine borrow held.
+    fn drain_step_callbacks() {
+        let _ = drain_callback_batch();
     }
 
     fn project_mass_reconciliation_fill(

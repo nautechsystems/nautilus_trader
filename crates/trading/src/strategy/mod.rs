@@ -19,6 +19,9 @@ pub mod binding;
 pub mod config;
 pub mod core;
 
+#[cfg(test)]
+pub(crate) mod stubs;
+
 pub use core::{StrategyCore, StrategyNative};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -27,7 +30,10 @@ pub use api::{OrderApi, PortfolioApi};
 use binding::StrategyBinding;
 pub use config::{ImportableStrategyConfig, StrategyConfig};
 use nautilus_common::{
-    actor::DataActor,
+    actor::{
+        Actor, DataActor,
+        registry::{ActorAccessError, ActorEntry},
+    },
     component::Component,
     enums::ComponentState,
     logging::{CMD, EVT, RECV, SEND},
@@ -51,8 +57,8 @@ use nautilus_model::{
         PositionOpened,
     },
     identifiers::{
-        AccountId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, PositionId, StrategyId,
-        TraderId,
+        AccountId, ActorId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, PositionId,
+        StrategyId, TraderId,
     },
     instruments::Instrument,
     orders::{
@@ -1392,75 +1398,9 @@ pub trait Strategy: DataActor {
     where
         Self: StrategyNative,
     {
-        let state = {
-            let core = StrategyNative::strategy_core_mut(self);
-            let id = &core.actor.actor_id;
-
-            let is_warning = match &event {
-                OrderEventAny::Rejected(event) => {
-                    !event.due_post_only || core.config.log_rejected_due_post_only_as_warning
-                }
-                OrderEventAny::Denied(_)
-                | OrderEventAny::ModifyDenied(_)
-                | OrderEventAny::CancelDenied(_)
-                | OrderEventAny::CancelRejected(_)
-                | OrderEventAny::ModifyRejected(_) => true,
-                _ => false,
-            };
-
-            if is_warning {
-                log::warn!("{id} {RECV}{EVT} {event}");
-            } else if core.actor.config.log_events {
-                log::info!("{id} {RECV}{EVT} {event}");
-            }
-
-            core.actor.state()
-        };
-
-        let client_order_id = event.client_order_id();
-        let cached_order_is_closed = {
-            let core = StrategyNative::strategy_core_mut(self);
-            core.cache_ref()
-                .order(&client_order_id)
-                .map(|order| order.is_closed())
-        };
-        let is_terminal = match &event {
-            OrderEventAny::FillVoided(event) => {
-                cached_order_is_closed.unwrap_or(!event.is_reopened)
-            }
-            OrderEventAny::Filled(_) => cached_order_is_closed.unwrap_or(true),
-            OrderEventAny::Canceled(_)
-            | OrderEventAny::Rejected(_)
-            | OrderEventAny::Expired(_)
-            | OrderEventAny::Denied(_) => true,
-            _ => false,
-        };
-
-        // GTD timer cleanup runs regardless of state so timers do not leak when
-        // terminal events arrive during the post-stop delay.
-        if is_terminal {
-            self.cancel_gtd_expiry(&client_order_id);
-        }
-
-        // Events are logged unconditionally so residual events received after stop
-        // remain observable, but dispatch is gated on the running state.
-        if state != ComponentState::Running {
+        if !maintain_order_event(self, &event, true) {
             return;
         }
-
-        restore_gtd_timer(self, &event);
-
-        let manager_actions = {
-            let core = StrategyNative::strategy_core_mut(self);
-            if core.config.manage_contingent_orders {
-                core.order_manager
-                    .as_mut()
-                    .map_or_else(Vec::new, |manager| manager.handle_event(&event))
-            } else {
-                Vec::new()
-            }
-        };
-        self.dispatch_manager_actions(manager_actions);
 
         match &event {
             OrderEventAny::Initialized(e) => self.on_order_initialized(e.clone()),
@@ -1534,18 +1474,7 @@ pub trait Strategy: DataActor {
     where
         Self: StrategyNative,
     {
-        let state = {
-            let core = StrategyNative::strategy_core_mut(self);
-
-            if core.actor.config.log_events {
-                let id = &core.actor.actor_id;
-                log::info!("{id} {RECV}{EVT} {event:?}");
-            }
-
-            core.actor.state()
-        };
-
-        if state != ComponentState::Running {
+        if !maintain_position_event(self, &event, true) {
             return;
         }
 
@@ -1553,9 +1482,8 @@ pub trait Strategy: DataActor {
             PositionEvent::PositionOpened(e) => self.on_position_opened(e.clone()),
             PositionEvent::PositionChanged(e) => self.on_position_changed(e.clone()),
             PositionEvent::PositionClosed(e) => self.on_position_closed(e.clone()),
-            PositionEvent::PositionAdjusted(_) => {
-                return;
-            }
+            // `maintain_position_event` admits no adjustment
+            PositionEvent::PositionAdjusted(_) => return,
         }
         self.on_position_event(event);
     }
@@ -1781,106 +1709,29 @@ pub trait Strategy: DataActor {
     where
         Self: StrategyNative,
     {
-        let core = StrategyNative::strategy_core_mut(self);
-        let strategy_id = registered_strategy_id(core)?;
-
-        if core.actor.state() != ComponentState::Running {
-            log::warn!("{strategy_id} Cannot market exit: strategy is not running");
+        let Some(orders) = begin_market_exit(self)? else {
             return Ok(());
-        }
-
-        if core.is_exiting {
-            log::warn!("{strategy_id} Market exit called when already in progress");
-            return Ok(());
-        }
-
-        core.is_exiting = true;
-        core.market_exit_attempts = 0;
-        let time_in_force = core.config.market_exit_time_in_force;
-        let reduce_only = core.config.market_exit_reduce_only;
-
-        log::info!("{strategy_id} Initiating market exit...");
+        };
 
         self.on_market_exit();
+        complete_market_exit(self, orders)
+    }
 
-        let core = StrategyNative::strategy_core_mut(self);
-        let cache = core.cache_ref();
-
-        let mut instruments: AHashSet<InstrumentId> = AHashSet::new();
-
-        for client_order_id in cache
-            .iter_client_order_ids_open(None, None, Some(&strategy_id), None)
-            .chain(cache.iter_client_order_ids_inflight(None, None, Some(&strategy_id), None))
-            .chain(cache.iter_client_order_ids_emulated(None, None, Some(&strategy_id), None))
-            .chain(cache.iter_client_order_ids_active_local(None, None, Some(&strategy_id), None))
-        {
-            if let Some(order) = cache.order(&client_order_id) {
-                instruments.insert(order.instrument_id());
-            }
-        }
-
-        for position_id in cache.iter_position_open_ids(None, None, Some(&strategy_id), None) {
-            if let Some(position) = cache.position(&position_id) {
-                instruments.insert(position.instrument_id);
-            }
-        }
-
-        let market_exit_tag = core.market_exit_tag;
-        // Sort so the per-instrument cancel_all_orders/close_all_positions
-        // cascade fires msgbus commands in a deterministic sequence; the
-        // upstream dedup is AHash-backed.
-        let mut instruments: Vec<_> = instruments.into_iter().collect();
-        instruments.sort();
-        drop(cache);
-
-        for instrument_id in instruments {
-            if let Err(e) = self.cancel_all_orders(instrument_id, None, None, true, None) {
-                log::error!("Error canceling orders for {instrument_id}: {e}");
-            }
-
-            if let Err(e) = self.close_all_positions(
-                instrument_id,
-                None,
-                None,
-                Some(vec![market_exit_tag]),
-                Some(time_in_force),
-                Some(reduce_only),
-                None,
-                None,
-            ) {
-                log::error!("Error closing positions for {instrument_id}: {e}");
-            }
-        }
-
-        let core = StrategyNative::strategy_core_mut(self);
-        let interval_ms = core.config.market_exit_interval_ms;
-        let timer_name = core.market_exit_timer_name;
-
-        log::info!("{strategy_id} Setting market exit timer at {interval_ms}ms intervals");
-
-        let Ok(interval_ns) = DurationNanos::try_from_millis(interval_ms) else {
-            core.is_exiting = false;
-            core.market_exit_attempts = 0;
-            anyhow::bail!("Market exit timer interval exceeds the nanosecond range");
-        };
-        let result = core.clock_mut().set_timer_ns(
-            timer_name.as_str(),
-            interval_ns,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
-
-        if let Err(e) = result {
-            // Reset exit state on timer failure (caller handles pending_stop)
-            core.is_exiting = false;
-            core.market_exit_attempts = 0;
-            return Err(e);
-        }
-
-        Ok(())
+    /// Calls [`market_exit`](Self::market_exit) for a synchronous entry.
+    ///
+    /// The provided implementation holds access to the strategy for the whole call. A strategy
+    /// whose hooks run Python must override this to call `on_market_exit` after releasing that
+    /// access.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the strategy cannot be accessed or the market exit cannot be initiated.
+    #[doc(hidden)]
+    fn run_market_exit(entry: &ActorEntry<Self>) -> anyhow::Result<()>
+    where
+        Self: StrategyNative + Actor + Sized,
+    {
+        entry.step(Self::market_exit)?
     }
 
     /// Checks if the market exit is complete and finalizes if so.
@@ -1890,104 +1741,8 @@ pub trait Strategy: DataActor {
     where
         Self: StrategyNative + Component,
     {
-        // Guard against stale timer events after cancel_market_exit
-        if !self.is_exiting() {
-            return;
-        }
-
-        let core = StrategyNative::strategy_core_mut(self);
-        let Some(strategy_id) = core.strategy_id() else {
-            log::error!("Cannot check market exit: strategy_id is not set");
-            return;
-        };
-
-        core.market_exit_attempts += 1;
-        let attempts = core.market_exit_attempts;
-        let max_attempts = core.config.market_exit_max_attempts;
-
-        log::debug!(
-            "{strategy_id} Market exit check triggered (attempt {attempts}/{max_attempts})"
-        );
-
-        if attempts >= max_attempts {
-            let cache = core.cache_ref();
-            let open_orders_count =
-                cache.orders_open_count(None, None, Some(&strategy_id), None, None);
-            let inflight_orders_count =
-                cache.orders_inflight_count(None, None, Some(&strategy_id), None, None);
-            let emulated_orders_count =
-                cache.orders_emulated_count(None, None, Some(&strategy_id), None, None);
-            let local_orders_count =
-                cache.orders_active_local_count(None, None, Some(&strategy_id), None, None);
-            let open_positions_count =
-                cache.positions_open_count(None, None, Some(&strategy_id), None, None);
-
-            drop(cache);
-
-            log::warn!(
-                "{strategy_id} Market exit max attempts ({max_attempts}) reached, \
-                completing with open orders: {open_orders_count}, \
-                inflight orders: {inflight_orders_count}, \
-                emulated orders: {emulated_orders_count}, \
-                active-local orders: {local_orders_count}, \
-                open positions: {open_positions_count}"
-            );
-
+        if market_exit_finished(self) {
             self.finalize_market_exit();
-            return;
-        }
-
-        let cache = core.cache_ref();
-        let has_open_orders = cache.has_orders_open(None, None, Some(&strategy_id), None, None);
-        let has_inflight_orders =
-            cache.has_orders_inflight(None, None, Some(&strategy_id), None, None);
-        let has_emulated_orders =
-            cache.has_orders_emulated(None, None, Some(&strategy_id), None, None);
-        let has_local_orders =
-            cache.has_orders_active_local(None, None, Some(&strategy_id), None, None);
-
-        if has_open_orders || has_inflight_orders || has_emulated_orders || has_local_orders {
-            return;
-        }
-
-        let mut instrument_ids: Vec<_> = cache
-            .positions_open(None, None, Some(&strategy_id), None, None)
-            .iter()
-            .filter_map(|position| {
-                // Keep failed conversions pending so close_all_positions reports the error
-                match closing_qty(core, position.instrument_id, position.quantity) {
-                    Ok(None) => None,
-                    Ok(Some(_)) | Err(_) => Some(position.instrument_id),
-                }
-            })
-            .collect();
-
-        instrument_ids.sort();
-        instrument_ids.dedup();
-
-        let time_in_force = core.config.market_exit_time_in_force;
-        let reduce_only = core.config.market_exit_reduce_only;
-        let market_exit_tag = core.market_exit_tag;
-        drop(cache);
-
-        if instrument_ids.is_empty() {
-            self.finalize_market_exit();
-            return;
-        }
-
-        for instrument_id in instrument_ids {
-            if let Err(e) = self.close_all_positions(
-                instrument_id,
-                None,
-                None,
-                Some(vec![market_exit_tag]),
-                Some(time_in_force),
-                Some(reduce_only),
-                None,
-                None,
-            ) {
-                log::error!("Error re-submitting close orders for {instrument_id}: {e}");
-            }
         }
     }
 
@@ -1999,14 +1754,8 @@ pub trait Strategy: DataActor {
     where
         Self: StrategyNative + Component,
     {
-        let (actor_id, should_stop) = {
-            let core = StrategyNative::strategy_core_mut(self);
-            let actor_id = core.actor_id();
-            let should_stop = core.pending_stop;
-            (actor_id, should_stop)
-        };
-
-        self.cancel_market_exit();
+        let actor_id = StrategyNative::strategy_core(self).actor_id();
+        let should_stop = begin_market_exit_finalize(self);
 
         let hook_result = catch_unwind(AssertUnwindSafe(|| {
             self.post_market_exit();
@@ -2017,10 +1766,9 @@ pub trait Strategy: DataActor {
         }
 
         if should_stop {
-            log::info!("{actor_id} Market exit complete, stopping strategy");
-
+            log_market_exit_stop(actor_id);
             if let Err(e) = Component::stop(self) {
-                log::error!("{actor_id} Failed to stop: {e}");
+                log_market_exit_stop_failure(actor_id, &e);
             }
         }
 
@@ -2071,55 +1819,31 @@ pub trait Strategy: DataActor {
     where
         Self: StrategyNative,
     {
-        let (manage_stop, is_exiting, should_initiate_exit) = {
-            let core = StrategyNative::strategy_core_mut(self);
-            let actor_id = core.actor_id();
-            let manage_stop = core.config.manage_stop;
-            let state = core.actor.state();
-            let pending_stop = core.pending_stop;
-            let is_exiting = core.is_exiting;
-
-            if manage_stop {
-                if state != ComponentState::Running {
-                    return true; // Proceed with stop
-                }
-
-                if pending_stop {
-                    return false; // Already waiting for market exit
-                }
-
-                core.pending_stop = true;
-                let should_initiate_exit = !is_exiting;
-
-                if should_initiate_exit {
-                    log::info!("{actor_id} Initiating market exit before stop");
-                }
-
-                (manage_stop, is_exiting, should_initiate_exit)
-            } else {
-                (manage_stop, is_exiting, false)
+        match begin_stop(self) {
+            StopStep::Proceed => true,
+            StopStep::Defer => false,
+            StopStep::ExitMarket => {
+                let result = self.market_exit();
+                complete_stop(self, result)
             }
-        };
-
-        if manage_stop {
-            if should_initiate_exit && let Err(e) = self.market_exit() {
-                log::warn!("Market exit failed during stop: {e}, proceeding with stop");
-                StrategyNative::strategy_core_mut(self).pending_stop = false;
-                return true;
-            }
-            debug_assert!(
-                self.is_exiting(),
-                "INVARIANT: deferring stop but not exiting"
-            );
-            return false; // Defer stop until market exit completes
         }
+    }
 
-        // manage_stop is false - clean up any active market exit
-        if is_exiting {
-            self.cancel_market_exit();
-        }
-
-        true // Proceed with stop
+    /// Calls [`stop`](Self::stop) for a synchronous entry.
+    ///
+    /// The provided implementation holds access to the strategy for the whole call. A strategy
+    /// whose hooks run Python must override this to call `on_market_exit` after releasing that
+    /// access.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the strategy cannot be accessed.
+    #[doc(hidden)]
+    fn run_stop(entry: &ActorEntry<Self>) -> Result<bool, ActorAccessError>
+    where
+        Self: StrategyNative + Actor + Sized,
+    {
+        entry.step(|strategy| Strategy::stop(strategy))
     }
 
     /// Denies an order by generating an `OrderDenied` event.
@@ -2372,6 +2096,23 @@ pub fn route_time_event<T>(strategy: &mut T, event: &TimeEvent)
 where
     T: Strategy + StrategyNative + Component + ?Sized,
 {
+    match managed_timer(strategy, event) {
+        Some(ManagedTimer::GtdExpiry) => strategy.expire_gtd_order(event.clone()),
+        Some(ManagedTimer::MarketExit) => strategy.check_market_exit(event.clone()),
+        None => {}
+    }
+}
+
+pub(crate) enum ManagedTimer {
+    GtdExpiry,
+    MarketExit,
+}
+
+// Claims `event` when it fires a managed timer and no handler has claimed it
+pub(crate) fn managed_timer<T>(strategy: &mut T, event: &TimeEvent) -> Option<ManagedTimer>
+where
+    T: Strategy + StrategyNative + ?Sized,
+{
     let (gtd_order_id, is_market_exit) = {
         let core = StrategyNative::strategy_core(strategy);
         let gtd_order_id = event
@@ -2384,20 +2125,323 @@ where
     };
 
     if gtd_order_id.is_none() && !is_market_exit {
-        return;
+        return None;
     }
 
     let core = StrategyNative::strategy_core_mut(strategy);
     if core.managed_time_event_last_id == Some(event.event_id) {
-        return;
+        return None;
     }
+
     core.managed_time_event_last_id = Some(event.event_id);
 
     if gtd_order_id.is_some() {
-        strategy.expire_gtd_order(event.clone());
+        Some(ManagedTimer::GtdExpiry)
     } else {
-        strategy.check_market_exit(event.clone());
+        Some(ManagedTimer::MarketExit)
     }
+}
+
+// The time in force and reduce-only flag of the orders that close positions in a market exit
+pub(crate) type ExitOrders = (TimeInForce, bool);
+
+// Returns the exit orders when the exit started, which the hook cannot change;
+// `on_market_exit` and `complete_market_exit` then follow
+pub(crate) fn begin_market_exit<T: Strategy + StrategyNative + ?Sized>(
+    strategy: &mut T,
+) -> anyhow::Result<Option<ExitOrders>> {
+    let core = StrategyNative::strategy_core_mut(strategy);
+    let strategy_id = registered_strategy_id(core)?;
+    if core.actor.state() != ComponentState::Running {
+        log::warn!("{strategy_id} Cannot market exit: strategy is not running");
+        return Ok(None);
+    }
+
+    if core.is_exiting {
+        log::warn!("{strategy_id} Market exit called when already in progress");
+        return Ok(None);
+    }
+
+    core.is_exiting = true;
+    core.market_exit_attempts = 0;
+    let time_in_force = core.config.market_exit_time_in_force;
+    let reduce_only = core.config.market_exit_reduce_only;
+
+    log::info!("{strategy_id} Initiating market exit...");
+
+    Ok(Some((time_in_force, reduce_only)))
+}
+
+pub(crate) fn complete_market_exit<T: Strategy + StrategyNative + ?Sized>(
+    strategy: &mut T,
+    (time_in_force, reduce_only): ExitOrders,
+) -> anyhow::Result<()> {
+    let core = StrategyNative::strategy_core_mut(strategy);
+
+    // The hook can end the exit or stop the strategy
+    if !core.is_exiting {
+        return Ok(());
+    }
+
+    // A stop that the hook deferred has no exit left to complete it
+    if core.actor.state() != ComponentState::Running {
+        strategy.cancel_market_exit();
+        return Ok(());
+    }
+
+    let strategy_id = registered_strategy_id(core)?;
+    let cache = core.cache_ref();
+
+    let mut instruments: AHashSet<InstrumentId> = AHashSet::new();
+
+    for client_order_id in cache
+        .iter_client_order_ids_open(None, None, Some(&strategy_id), None)
+        .chain(cache.iter_client_order_ids_inflight(None, None, Some(&strategy_id), None))
+        .chain(cache.iter_client_order_ids_emulated(None, None, Some(&strategy_id), None))
+        .chain(cache.iter_client_order_ids_active_local(None, None, Some(&strategy_id), None))
+    {
+        if let Some(order) = cache.order(&client_order_id) {
+            instruments.insert(order.instrument_id());
+        }
+    }
+
+    for position_id in cache.iter_position_open_ids(None, None, Some(&strategy_id), None) {
+        if let Some(position) = cache.position(&position_id) {
+            instruments.insert(position.instrument_id);
+        }
+    }
+
+    let market_exit_tag = core.market_exit_tag;
+    // Sort so the per-instrument cancel_all_orders/close_all_positions
+    // cascade fires msgbus commands in a deterministic sequence; the
+    // upstream dedup is AHash-backed.
+    let mut instruments: Vec<_> = instruments.into_iter().collect();
+    instruments.sort();
+    drop(cache);
+
+    for instrument_id in instruments {
+        if let Err(e) = strategy.cancel_all_orders(instrument_id, None, None, true, None) {
+            log::error!("Error canceling orders for {instrument_id}: {e}");
+        }
+
+        if let Err(e) = strategy.close_all_positions(
+            instrument_id,
+            None,
+            None,
+            Some(vec![market_exit_tag]),
+            Some(time_in_force),
+            Some(reduce_only),
+            None,
+            None,
+        ) {
+            log::error!("Error closing positions for {instrument_id}: {e}");
+        }
+    }
+
+    let core = StrategyNative::strategy_core_mut(strategy);
+    let interval_ms = core.config.market_exit_interval_ms;
+    let timer_name = core.market_exit_timer_name;
+
+    log::info!("{strategy_id} Setting market exit timer at {interval_ms}ms intervals");
+
+    // A stop deferred behind the exit has no timer to complete it
+    let Ok(interval_ns) = DurationNanos::try_from_millis(interval_ms) else {
+        strategy.cancel_market_exit();
+        anyhow::bail!("Market exit timer interval exceeds the nanosecond range");
+    };
+
+    let result = core.clock_mut().set_timer_ns(
+        timer_name.as_str(),
+        interval_ns,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    if let Err(e) = result {
+        strategy.cancel_market_exit();
+        return Err(e);
+    }
+
+    Ok(())
+}
+
+// Returns whether the exit is complete; otherwise closes the positions that remain
+pub(crate) fn market_exit_finished<T: Strategy + StrategyNative + ?Sized>(
+    strategy: &mut T,
+) -> bool {
+    // Guard against stale timer events after cancel_market_exit
+    if !strategy.is_exiting() {
+        return false;
+    }
+
+    let core = StrategyNative::strategy_core_mut(strategy);
+
+    let Some(strategy_id) = core.strategy_id() else {
+        log::error!("Cannot check market exit: strategy_id is not set");
+        return false;
+    };
+
+    core.market_exit_attempts += 1;
+    let attempts = core.market_exit_attempts;
+    let max_attempts = core.config.market_exit_max_attempts;
+
+    log::debug!("{strategy_id} Market exit check triggered (attempt {attempts}/{max_attempts})");
+
+    if attempts >= max_attempts {
+        let cache = core.cache_ref();
+        let open_orders_count = cache.orders_open_count(None, None, Some(&strategy_id), None, None);
+        let inflight_orders_count =
+            cache.orders_inflight_count(None, None, Some(&strategy_id), None, None);
+        let emulated_orders_count =
+            cache.orders_emulated_count(None, None, Some(&strategy_id), None, None);
+        let local_orders_count =
+            cache.orders_active_local_count(None, None, Some(&strategy_id), None, None);
+        let open_positions_count =
+            cache.positions_open_count(None, None, Some(&strategy_id), None, None);
+
+        drop(cache);
+
+        log::warn!(
+            "{strategy_id} Market exit max attempts ({max_attempts}) reached, \
+            completing with open orders: {open_orders_count}, \
+            inflight orders: {inflight_orders_count}, \
+            emulated orders: {emulated_orders_count}, \
+            active-local orders: {local_orders_count}, \
+            open positions: {open_positions_count}"
+        );
+
+        return true;
+    }
+
+    let cache = core.cache_ref();
+    let has_open_orders = cache.has_orders_open(None, None, Some(&strategy_id), None, None);
+    let has_inflight_orders = cache.has_orders_inflight(None, None, Some(&strategy_id), None, None);
+    let has_emulated_orders = cache.has_orders_emulated(None, None, Some(&strategy_id), None, None);
+    let has_local_orders =
+        cache.has_orders_active_local(None, None, Some(&strategy_id), None, None);
+
+    if has_open_orders || has_inflight_orders || has_emulated_orders || has_local_orders {
+        return false;
+    }
+
+    let mut instrument_ids: Vec<_> = cache
+        .positions_open(None, None, Some(&strategy_id), None, None)
+        .iter()
+        .filter_map(|position| {
+            // Keep failed conversions pending so close_all_positions reports the error
+            match closing_qty(core, position.instrument_id, position.quantity) {
+                Ok(None) => None,
+                Ok(Some(_)) | Err(_) => Some(position.instrument_id),
+            }
+        })
+        .collect();
+
+    instrument_ids.sort();
+    instrument_ids.dedup();
+
+    let time_in_force = core.config.market_exit_time_in_force;
+    let reduce_only = core.config.market_exit_reduce_only;
+    let market_exit_tag = core.market_exit_tag;
+    drop(cache);
+
+    if instrument_ids.is_empty() {
+        return true;
+    }
+
+    for instrument_id in instrument_ids {
+        if let Err(e) = strategy.close_all_positions(
+            instrument_id,
+            None,
+            None,
+            Some(vec![market_exit_tag]),
+            Some(time_in_force),
+            Some(reduce_only),
+            None,
+            None,
+        ) {
+            log::error!("Error re-submitting close orders for {instrument_id}: {e}");
+        }
+    }
+
+    false
+}
+
+pub(crate) enum StopStep {
+    Proceed,
+    Defer,
+    ExitMarket,
+}
+
+// `ExitMarket` asks for a market exit, whose result goes to `complete_stop`
+pub(crate) fn begin_stop<T: Strategy + StrategyNative + ?Sized>(strategy: &mut T) -> StopStep {
+    let core = StrategyNative::strategy_core_mut(strategy);
+    let actor_id = core.actor_id();
+    if !core.config.manage_stop {
+        // manage_stop is false - clean up any active market exit
+        if core.is_exiting {
+            strategy.cancel_market_exit();
+        }
+
+        return StopStep::Proceed;
+    }
+
+    if core.actor.state() != ComponentState::Running {
+        return StopStep::Proceed;
+    }
+
+    if core.pending_stop {
+        return StopStep::Defer; // Already waiting for market exit
+    }
+
+    core.pending_stop = true;
+    if core.is_exiting {
+        return StopStep::Defer;
+    }
+
+    log::info!("{actor_id} Initiating market exit before stop");
+    StopStep::ExitMarket
+}
+
+// Returns whether to proceed with the stop, or defer it until the market exit completes
+pub(crate) fn complete_stop<T: Strategy + StrategyNative + ?Sized>(
+    strategy: &mut T,
+    result: anyhow::Result<()>,
+) -> bool {
+    let core = StrategyNative::strategy_core_mut(strategy);
+
+    if let Err(e) = result {
+        log::warn!("Market exit failed during stop: {e}, proceeding with stop");
+        core.pending_stop = false;
+        return true;
+    }
+
+    // The exit hook can end the exit, which leaves no exit to wait for, and can complete the stop
+    if !core.is_exiting {
+        core.pending_stop = false;
+        return core.actor.state() != ComponentState::Stopped;
+    }
+
+    false
+}
+
+// Returns whether a stop is pending; the caller runs `post_market_exit`, then that stop
+pub(crate) fn begin_market_exit_finalize<T: Strategy + StrategyNative + ?Sized>(
+    strategy: &mut T,
+) -> bool {
+    let should_stop = StrategyNative::strategy_core(strategy).pending_stop;
+    strategy.cancel_market_exit();
+    should_stop
+}
+
+pub(crate) fn log_market_exit_stop(actor_id: ActorId) {
+    log::info!("{actor_id} Market exit complete, stopping strategy");
+}
+
+pub(crate) fn log_market_exit_stop_failure(actor_id: ActorId, e: &anyhow::Error) {
+    log::error!("{actor_id} Failed to stop: {e}");
 }
 
 pub(super) fn submit_order_native<T>(
@@ -2486,6 +2530,102 @@ where
 
     strategy.set_gtd_expiry(order)?;
     Ok(())
+}
+
+// Returns whether author hooks can run; `current` is false after a lifecycle change since admission
+pub(crate) fn maintain_order_event<T: Strategy + StrategyNative + ?Sized>(
+    strategy: &mut T,
+    event: &OrderEventAny,
+    current: bool,
+) -> bool {
+    let running = {
+        let core = StrategyNative::strategy_core_mut(strategy);
+        let id = &core.actor.actor_id;
+
+        let is_warning = match event {
+            OrderEventAny::Rejected(event) => {
+                !event.due_post_only || core.config.log_rejected_due_post_only_as_warning
+            }
+            OrderEventAny::Denied(_)
+            | OrderEventAny::ModifyDenied(_)
+            | OrderEventAny::CancelDenied(_)
+            | OrderEventAny::CancelRejected(_)
+            | OrderEventAny::ModifyRejected(_) => true,
+            _ => false,
+        };
+
+        if is_warning {
+            log::warn!("{id} {RECV}{EVT} {event}");
+        } else if core.actor.config.log_events {
+            log::info!("{id} {RECV}{EVT} {event}");
+        }
+
+        core.actor.is_running()
+    };
+
+    let client_order_id = event.client_order_id();
+
+    let cached_order_is_closed = {
+        let core = StrategyNative::strategy_core_mut(strategy);
+        core.cache_ref()
+            .order(&client_order_id)
+            .map(|order| order.is_closed())
+    };
+
+    let is_terminal = match event {
+        OrderEventAny::FillVoided(event) => cached_order_is_closed.unwrap_or(!event.is_reopened),
+        OrderEventAny::Filled(_) => cached_order_is_closed.unwrap_or(true),
+        OrderEventAny::Canceled(_)
+        | OrderEventAny::Rejected(_)
+        | OrderEventAny::Expired(_)
+        | OrderEventAny::Denied(_) => true,
+        _ => false,
+    };
+
+    // GTD timer cleanup runs regardless of state so timers do not leak when
+    // terminal events arrive during the post-stop delay.
+    if is_terminal {
+        strategy.cancel_gtd_expiry(&client_order_id);
+    }
+
+    // Events are logged unconditionally so residual events received after stop
+    // remain observable, but dispatch is gated on the running state.
+    if !running || !current {
+        return false;
+    }
+
+    restore_gtd_timer(strategy, event);
+
+    let manager_actions = {
+        let core = StrategyNative::strategy_core_mut(strategy);
+        if core.config.manage_contingent_orders {
+            core.order_manager
+                .as_mut()
+                .map_or_else(Vec::new, |manager| manager.handle_event(event))
+        } else {
+            Vec::new()
+        }
+    };
+
+    strategy.dispatch_manager_actions(manager_actions);
+
+    true
+}
+
+// Returns whether author hooks can run; `current` is false after a lifecycle change since admission
+pub(crate) fn maintain_position_event<T: Strategy + StrategyNative + ?Sized>(
+    strategy: &T,
+    event: &PositionEvent,
+    current: bool,
+) -> bool {
+    let core = StrategyNative::strategy_core(strategy);
+    if core.actor.config.log_events {
+        let id = &core.actor.actor_id;
+        log::info!("{id} {RECV}{EVT} {event:?}");
+    }
+
+    // An adjustment has no author hook
+    current && core.actor.is_running() && !matches!(event, PositionEvent::PositionAdjusted(_))
 }
 
 fn restore_gtd_timer<T: Strategy + StrategyNative + ?Sized>(
@@ -2642,7 +2782,7 @@ mod tests {
 
     use nautilus_common::{
         actor::{
-            DataActor,
+            DataActor, drain_callbacks,
             registry::{deregister_actor, try_get_actor_unchecked},
         },
         cache::{Cache, ORDER_NOT_FOUND},
@@ -2694,7 +2834,7 @@ mod tests {
     use rust_decimal::Decimal;
     use serde_json::Value;
 
-    use super::*;
+    use super::{stubs::run_with_queued_order_events, *};
     use crate::{cache_database::FailNthAddOrderDatabase, nautilus_strategy};
 
     #[derive(Debug)]
@@ -3809,6 +3949,136 @@ mod tests {
             );
             assert_eq!(sibling_status, OrderStatus::Submitted);
         }
+    }
+
+    #[rstest]
+    fn test_queued_amendment_leaves_contingencies_to_later_closing_update() {
+        let mut strategy = TestStrategy::new(StrategyConfig {
+            strategy_id: Some(StrategyId::from("TEST-001")),
+            order_id_tag: Some("001".to_string()),
+            manage_contingent_orders: true,
+            ..Default::default()
+        });
+
+        let trader_id = TraderId::from("TRADER-001");
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+
+        let portfolio = Rc::new(RefCell::new(Portfolio::new(
+            clock.clone(),
+            cache.clone(),
+            None,
+        )));
+
+        strategy
+            .core
+            .register(trader_id, clock, cache.clone(), portfolio)
+            .unwrap();
+        let timeline = strategy.order_event_timeline.clone();
+        let endpoint_timeline = timeline.clone();
+
+        let exec_handler = TypedIntoHandler::from(move |command: TradingCommand| {
+            assert!(matches!(command, TradingCommand::CancelOrder(_)));
+            endpoint_timeline.borrow_mut().push("endpoint");
+        });
+
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            exec_handler,
+        );
+        let strategy_id = strategy.strategy_id().unwrap();
+        let (_, _queued_delivery) = run_with_queued_order_events(strategy);
+        let instrument_id = InstrumentId::from("BTCUSDT.BINANCE");
+        let account_id = AccountId::from("ACCOUNT-001");
+        let parent_id = ClientOrderId::from("O-CONTINGENT-PARENT");
+        let sibling_id = ClientOrderId::from("O-CONTINGENT-SIBLING");
+        let parent = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(trader_id)
+            .strategy_id(strategy_id)
+            .instrument_id(instrument_id)
+            .client_order_id(parent_id)
+            .side(OrderSide::Buy)
+            .price(Price::from("50000.0"))
+            .quantity(Quantity::from(100_000))
+            .contingency_type(ContingencyType::Ouo)
+            .linked_order_ids(vec![parent_id, sibling_id])
+            .submit(true)
+            .build();
+        let sibling = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(trader_id)
+            .strategy_id(strategy_id)
+            .instrument_id(instrument_id)
+            .client_order_id(sibling_id)
+            .side(OrderSide::Sell)
+            .price(Price::from("51000.0"))
+            .quantity(Quantity::from(100_000))
+            .submit(true)
+            .build();
+
+        for (order, venue_order_id, filled_qty) in [
+            (&sibling, VenueOrderId::from("V-SIBLING"), 50_000),
+            (&parent, VenueOrderId::from("V-PARENT"), 40_000),
+        ] {
+            let accepted = TestOrderEventStubs::accepted(order, account_id, venue_order_id);
+            let filled = OrderEventAny::Filled(
+                OrderFilledSpec::builder()
+                    .trader_id(trader_id)
+                    .strategy_id(strategy_id)
+                    .instrument_id(instrument_id)
+                    .client_order_id(order.client_order_id())
+                    .venue_order_id(venue_order_id)
+                    .account_id(account_id)
+                    .trade_id(TradeId::from(venue_order_id.as_str()))
+                    .order_side(order.order_side())
+                    .order_type(order.order_type())
+                    .last_qty(Quantity::from(filled_qty))
+                    .last_px(order.price().unwrap())
+                    .liquidity_side(LiquiditySide::Maker)
+                    .build(),
+            );
+            let mut cache = cache.borrow_mut();
+            cache.add_order(order.clone(), None, None, true).unwrap();
+            cache.update_order(&accepted).unwrap();
+            cache.update_order(&filled).unwrap();
+        }
+
+        // The cache holds the amendment and the closing reconciliation update before delivery
+        for (quantity, reconciliation) in [(80_000, false), (40_000, true)] {
+            let updated = OrderEventAny::Updated(
+                OrderUpdatedSpec::builder()
+                    .trader_id(trader_id)
+                    .strategy_id(strategy_id)
+                    .instrument_id(instrument_id)
+                    .client_order_id(parent_id)
+                    .quantity(Quantity::from(quantity))
+                    .event_id(UUID4::new())
+                    .venue_order_id(VenueOrderId::from("V-PARENT"))
+                    .account_id(account_id)
+                    .reconciliation(reconciliation)
+                    .build(),
+            );
+            cache.borrow_mut().update_order(&updated).unwrap();
+            let topic = msgbus::switchboard::get_event_order_topic(strategy_id);
+            msgbus::publish_order_event(topic, &updated);
+        }
+
+        let pending = drain_callbacks(8);
+
+        let cache = cache.borrow();
+        assert_eq!(pending, Ok(false));
+        assert_eq!(
+            cache.order(&parent_id).unwrap().status(),
+            OrderStatus::Filled
+        );
+        assert_eq!(
+            cache.order(&sibling_id).unwrap().status(),
+            OrderStatus::PendingCancel
+        );
+        // The sibling's pending cancel is the last delivery
+        assert_eq!(
+            timeline.borrow().as_slice(),
+            ["aggregate", "endpoint", "aggregate", "aggregate"]
+        );
     }
 
     #[rstest]
@@ -7135,6 +7405,29 @@ mod tests {
     }
 
     #[rstest]
+    #[case(true)]
+    #[case(false)]
+    fn test_maintain_order_event_restores_gtd_timer_only_in_the_current_lifecycle(
+        #[case] current: bool,
+    ) {
+        let mut strategy = create_gtd_managed_strategy();
+        let _clock = register_gtd_strategy(&mut strategy);
+        start_strategy(&mut strategy);
+        let client_order_id = ClientOrderId::from("O-001");
+        let order = make_accepted_gtd_limit_order(
+            client_order_id.as_str(),
+            UnixNanos::from(2_000_000_000_000_000_000),
+        );
+        add_order_to_cache(&strategy, &order);
+        let event = make_cancel_rejected(client_order_id);
+
+        let eligible = maintain_order_event(&mut strategy, &event, current);
+
+        assert_eq!(eligible, current);
+        assert_eq!(strategy.has_gtd_expiry_timer(&client_order_id), current);
+    }
+
+    #[rstest]
     fn test_handle_cancel_rejected_does_not_restore_missing_order() {
         assert_cancel_rejected_does_not_restore(&IneligibleRestoreCase::MissingOrder);
     }
@@ -7462,6 +7755,8 @@ mod tests {
         core: StrategyCore,
         on_market_exit_called: bool,
         post_market_exit_called: bool,
+        cancels_exit: bool,
+        flips_reduce_only: bool,
     }
 
     impl MarketExitHookTrackingStrategy {
@@ -7470,6 +7765,8 @@ mod tests {
                 core: StrategyCore::new(config),
                 on_market_exit_called: false,
                 post_market_exit_called: false,
+                cancels_exit: false,
+                flips_reduce_only: false,
             }
         }
     }
@@ -7479,6 +7776,15 @@ mod tests {
     nautilus_strategy!(MarketExitHookTrackingStrategy, {
         fn on_market_exit(&mut self) {
             self.on_market_exit_called = true;
+
+            if self.cancels_exit {
+                self.cancel_market_exit();
+            }
+
+            if self.flips_reduce_only {
+                let config = &mut self.core.config;
+                config.market_exit_reduce_only = !config.market_exit_reduce_only;
+            }
         }
 
         fn post_market_exit(&mut self) {
@@ -7513,6 +7819,132 @@ mod tests {
         let _ = strategy.market_exit();
 
         assert!(strategy.on_market_exit_called);
+    }
+
+    #[rstest]
+    #[case::market_exit(false)]
+    #[case::managed_stop(true)]
+    fn test_exit_ends_when_its_hook_cancels_it(#[case] manage_stop: bool) {
+        let config = StrategyConfig {
+            strategy_id: Some(StrategyId::from("TEST-001")),
+            order_id_tag: Some("001".to_string()),
+            manage_stop,
+            ..Default::default()
+        };
+
+        let mut strategy = MarketExitHookTrackingStrategy::new(config);
+        strategy.cancels_exit = true;
+
+        let trader_id = TraderId::from("TRADER-001");
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock
+            .borrow_mut()
+            .register_default_handler(TimeEventCallback::from(|_event: TimeEvent| {}));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+
+        let portfolio = Rc::new(RefCell::new(Portfolio::new(
+            clock.clone(),
+            cache.clone(),
+            None,
+        )));
+
+        strategy
+            .core
+            .register(trader_id, clock.clone(), cache, portfolio)
+            .unwrap();
+        strategy.initialize().unwrap();
+        strategy.start().unwrap();
+
+        // A managed stop starts the exit, then proceeds because no exit remains to wait for
+        let proceeds = if manage_stop {
+            Strategy::stop(&mut strategy)
+        } else {
+            strategy.market_exit().unwrap();
+            true
+        };
+
+        let timer_name = strategy.core.market_exit_timer_name;
+        let has_exit_timer = clock.borrow().timer_names().contains(&timer_name.as_str());
+        assert!(strategy.on_market_exit_called);
+        assert!(proceeds);
+        assert!(!strategy.core.is_exiting);
+        assert!(!strategy.core.pending_stop);
+        assert!(!has_exit_timer);
+    }
+
+    #[rstest]
+    fn test_market_exit_orders_use_the_config_from_before_the_hook() {
+        let config = StrategyConfig {
+            strategy_id: Some(StrategyId::from("TEST-001")),
+            order_id_tag: Some("001".to_string()),
+            ..Default::default()
+        };
+
+        let reduce_only = config.market_exit_reduce_only;
+
+        let mut strategy = MarketExitHookTrackingStrategy::new(config);
+        strategy.flips_reduce_only = true;
+
+        let trader_id = TraderId::from("TRADER-001");
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock
+            .borrow_mut()
+            .register_default_handler(TimeEventCallback::from(|_event: TimeEvent| {}));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+
+        let portfolio = Rc::new(RefCell::new(Portfolio::new(
+            clock.clone(),
+            cache.clone(),
+            None,
+        )));
+
+        strategy
+            .core
+            .register(trader_id, clock, cache.clone(), portfolio)
+            .unwrap();
+        strategy.initialize().unwrap();
+        strategy.start().unwrap();
+
+        let instrument = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+        let fill = OrderFilledSpec::builder()
+            .strategy_id(strategy.core.strategy_id().unwrap())
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("O-EXIT-001"))
+            .position_id(PositionId::from("P-EXIT-001"))
+            .last_qty(Quantity::from(1))
+            .last_px(Price::from("10000.00"))
+            .currency(instrument.quote_currency())
+            .commission(Money::zero(instrument.quote_currency()))
+            .build();
+        let position = Position::new(&instrument, fill);
+        cache
+            .borrow_mut()
+            .add_position(&position, OmsType::Hedging)
+            .unwrap();
+        let (handler, messages): (_, TypedIntoMessageSavingHandler<TradingCommand>) =
+            get_typed_into_message_saving_handler(Some(Ustr::from("RiskEngine.queue_execute")));
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::risk_engine_queue_execute(),
+            handler,
+        );
+
+        strategy.market_exit().unwrap();
+
+        let close_orders: Vec<_> = messages
+            .get_messages()
+            .iter()
+            .filter_map(|message| match message {
+                TradingCommand::SubmitOrder(command) => Some(command.order_init.reduce_only),
+                _ => None,
+            })
+            .collect();
+
+        assert_ne!(strategy.core.config.market_exit_reduce_only, reduce_only);
+        assert_eq!(close_orders, [reduce_only]);
     }
 
     #[rstest]

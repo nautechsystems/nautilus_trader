@@ -128,23 +128,37 @@ impl Indicators {
         self.indicators.clone()
     }
 
+    #[cfg(feature = "python")]
+    pub(crate) fn for_quotes(&self, instrument_id: &InstrumentId) -> Vec<SharedActorIndicator> {
+        self.indicators_for_quotes
+            .get(instrument_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[cfg(feature = "python")]
+    pub(crate) fn for_trades(&self, instrument_id: &InstrumentId) -> Vec<SharedActorIndicator> {
+        self.indicators_for_trades
+            .get(instrument_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[cfg(feature = "python")]
+    pub(crate) fn for_bars(&self, bar: &Bar) -> Vec<SharedActorIndicator> {
+        self.indicators_for_bars
+            .get(&bar.bar_type.id_spec_key())
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Returns whether all registered indicators are initialized.
     ///
     /// # Errors
     ///
     /// Returns an error if a registered indicator cannot report readiness.
     pub fn initialized(&self) -> anyhow::Result<bool> {
-        if self.indicators.is_empty() {
-            return Ok(false);
-        }
-
-        for indicator in &self.indicators {
-            if !indicator.initialized()? {
-                return Ok(false);
-            }
-        }
-
-        Ok(true)
+        all_initialized(&self.indicators)
     }
 
     /// Registers an indicator to receive quote ticks for an instrument.
@@ -310,6 +324,26 @@ fn contains_indicator(
     indicators
         .iter()
         .any(|registered| registered.key() == indicator_key)
+}
+
+/// Returns whether `indicators` is not empty and every indicator in it is initialized.
+///
+/// # Errors
+///
+/// Returns an error if an indicator cannot report readiness.
+#[doc(hidden)]
+pub fn all_initialized(indicators: &[SharedActorIndicator]) -> anyhow::Result<bool> {
+    if indicators.is_empty() {
+        return Ok(false);
+    }
+
+    for indicator in indicators {
+        if !indicator.initialized()? {
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
 }
 
 #[cfg(test)]

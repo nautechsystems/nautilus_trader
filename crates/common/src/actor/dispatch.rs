@@ -13,11 +13,14 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Private callback accounting and causal context; queued actor delivery remains inactive.
+//! Callback accounting, publication order, and causal context for queued delivery.
 
-#![allow(
-    dead_code,
-    reason = "runtime activation requires safe native and Python drain boundaries"
+#![cfg_attr(
+    not(feature = "live"),
+    allow(
+        dead_code,
+        reason = "only the live runner transfers command contexts between threads"
+    )
 )]
 
 use std::{
@@ -31,13 +34,14 @@ use std::{
 use ahash::AHashMap;
 
 const MAX_PENDING: usize = 65_536;
-const MAX_KNOWN_BYTES: usize = 64 * 1024 * 1024;
+const MAX_KNOWN_BYTES: usize = 128 * 1024 * 1024;
 const MAX_CHAIN: usize = 1_048_576;
 const CHAIN_BYTES: usize = size_of::<Chain>() + 2 * size_of::<usize>();
 
 thread_local! {
     static COMMAND_CONTEXTS: RefCell<Option<CommandContexts>> = const { RefCell::new(None) };
     static DISPATCH: RefCell<Dispatcher> = RefCell::new(Dispatcher::default());
+    static QUEUED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// A callback admission, delivery, or boundary failure.
@@ -53,6 +57,8 @@ pub enum DispatchError {
     PublicationUnwound,
     #[error("Callback delivery unwound")]
     DeliveryUnwound,
+    #[error("Callback runtime unwound")]
+    RuntimeUnwound,
     #[error("Callback chain delivery limit exceeded")]
     Runaway,
     #[error("Callback delivery stalled at a safe boundary")]
@@ -322,69 +328,8 @@ pub(super) fn drain(budget: usize) -> Result<DrainResult, DispatchError> {
     })
 }
 
-pub(super) fn retain(bytes: usize) -> Option<RetainedStorage> {
-    DISPATCH
-        .try_with(|state| {
-            let mut state = state.borrow_mut();
-            if state.error.is_some() || state.clearing {
-                return None;
-            }
-
-            let chain = state.chain()?;
-
-            if !state.fits(bytes, state.pending.capacity()) {
-                state.fail(DispatchError::Overflow);
-                return None;
-            }
-
-            let accounting = state.accounting.clone();
-            accounting.count.set(accounting.count.get() + 1);
-            accounting.bytes.set(accounting.bytes.get() + bytes);
-            Some(RetainedStorage {
-                chain,
-                accounting,
-                bytes,
-            })
-        })
-        .ok()
-        .flatten()
-}
-
 pub(super) fn record_failure(error: DispatchError) {
     let _ = DISPATCH.try_with(|state| state.borrow_mut().fail(error));
-}
-
-pub(super) struct RetainedStorage {
-    chain: Rc<Chain>,
-    accounting: Rc<Accounting>,
-    bytes: usize,
-}
-
-impl RetainedStorage {
-    pub(super) fn with_chain<T>(&self, run: impl FnOnce() -> T) -> T {
-        let _scope = ChainScope::enter(Some(self.chain.clone()));
-        run()
-    }
-
-    pub(super) fn grow(&mut self, bytes: usize) -> Option<()> {
-        if bytes == 0 {
-            return Some(());
-        }
-
-        let mut extra = self.with_chain(|| retain(bytes))?;
-        self.bytes += bytes;
-        extra.bytes = 0;
-        Some(())
-    }
-}
-
-impl Drop for RetainedStorage {
-    fn drop(&mut self) {
-        self.accounting.count.set(self.accounting.count.get() - 1);
-        self.accounting
-            .bytes
-            .set(self.accounting.bytes.get() - self.bytes);
-    }
 }
 
 pub(super) fn failure() -> Option<DispatchError> {
@@ -394,6 +339,15 @@ pub(super) fn failure() -> Option<DispatchError> {
         .flatten()
 }
 
+pub(super) fn queued() -> bool {
+    QUEUED.try_with(Cell::get).unwrap_or(false)
+}
+
+pub(super) fn set_queued(queued: bool) {
+    let _ = QUEUED.try_with(|state| state.set(queued));
+}
+
+#[cfg(test)]
 pub(super) fn has_pending() -> bool {
     collect_command_contexts();
 
@@ -784,26 +738,55 @@ impl Drop for ClearScope {
 
 #[cfg(test)]
 mod tests {
-    use nautilus_core::UUID4;
+    use nautilus_core::{UUID4, UnixNanos};
     use nautilus_model::identifiers::InstrumentId;
     use proptest::prelude::*;
     use rstest::rstest;
 
     use super::*;
     use crate::{
-        actor::{callback_failure, clear_callbacks, drain_callbacks},
+        actor::{callback_failure, clear_callbacks, drain_callbacks, fail_callback_runtime},
         messages::{
-            data::{DataCommand, SubscribeCommand, SubscribeQuotes},
+            data::{DataCommand, DataResponseEnvelope, SubscribeCommand, SubscribeQuotes},
             execution::{QueryAccount, TradingCommand},
         },
-        msgbus::{self, MessagingSwitchboard, TypedIntoHandler},
+        msgbus::{self, MessagingSwitchboard, TypedHandler, TypedIntoHandler},
         runner::{
             DataCommandSender, SyncDataCommandSender, SyncTradingCommandSender,
             TradingCommandMessage, TradingCommandSender, capture_trading_cmd, clear_command_queues,
             data_cmd_queue_is_empty, drain_data_cmd_queue, drain_trading_cmd_queue,
             trading_cmd_is_dispatching, trading_cmd_queue_is_empty,
         },
+        timer::{TimeEvent, TimeEventHandler},
     };
+
+    impl ChainContext {
+        fn chain(&self) -> &Rc<Chain> {
+            self.chain.as_ref().expect("test context has a root")
+        }
+    }
+
+    fn rooted_context() -> ChainContext {
+        let _publication = PublicationScope::enter();
+        ChainContext::capture()
+    }
+
+    fn known_bytes() -> usize {
+        DISPATCH.with_borrow(|state| {
+            state.accounting.bytes.get()
+                + state.pending.capacity() * size_of::<((u64, u64), Rc<Slot>)>()
+        })
+    }
+
+    fn reserve_to_byte_limit(remaining: usize) -> Admission<()> {
+        let probe = reserve::<()>(0).unwrap();
+        let heap_bytes = MAX_KNOWN_BYTES - known_bytes() - remaining;
+        drop(probe);
+        assert_eq!(drain(1).unwrap().status, DrainStatus::Empty);
+        let admission = reserve(heap_bytes).unwrap();
+        assert_eq!(known_bytes(), MAX_KNOWN_BYTES - remaining);
+        admission
+    }
 
     fn record(value: &mut (Rc<RefCell<Vec<u32>>>, u32)) -> bool {
         value.0.borrow_mut().push(value.1);
@@ -1158,6 +1141,46 @@ mod tests {
     }
 
     #[rstest]
+    fn response_and_timer_admissions_follow_the_enclosing_publication() {
+        clear().unwrap();
+        *msgbus::get_message_bus().borrow_mut() = msgbus::MessageBus::default();
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let request = UUID4::new();
+        let captured = received.clone();
+        msgbus::register_response_handler(
+            &request,
+            TypedHandler::from(move |_: &DataResponseEnvelope| {
+                reserve(0).unwrap().commit((captured.clone(), 2), record);
+            }),
+        );
+
+        let captured = received.clone();
+        let timer: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
+            reserve(0).unwrap().commit((captured.clone(), 3), record);
+        });
+
+        let event = TimeEvent::new(
+            "alert".into(),
+            UUID4::new(),
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        );
+
+        {
+            let _publication = PublicationScope::enter();
+            msgbus::send_response_envelope(&DataResponseEnvelope::terminal(request, None));
+            TimeEventHandler::new(event, timer.into()).run();
+            reserve(0).unwrap().commit((received.clone(), 1), record);
+        }
+
+        assert!(received.borrow().is_empty());
+        assert_eq!(drain_callbacks(4), Ok(false));
+        assert_eq!(*received.borrow(), [1, 2, 3]);
+        assert_eq!(failure(), None);
+        clear().unwrap();
+    }
+
+    #[rstest]
     fn any_publication_failure_preserves_synchronous_fanout() {
         clear().unwrap();
         *msgbus::get_message_bus().borrow_mut() = msgbus::MessageBus::default();
@@ -1263,7 +1286,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
     #[rstest]
     fn runtime_drain_reports_queued_slots_without_counting_retained_roots() {
         clear_callbacks().unwrap();
-        let retained = retain(17).unwrap();
+        let retained = rooted_context();
         let received = Rc::new(RefCell::new(Vec::new()));
         drop(reserve::<()>(0).unwrap());
         reserve(0).unwrap().commit((received.clone(), 23), record);
@@ -1281,15 +1304,33 @@ bus.subscribe('dispatch.*', raw, priority=100)
     }
 
     #[rstest]
+    fn runtime_unwind_blocks_delivery_while_a_root_delays_cleanup() {
+        clear_callbacks().unwrap();
+        let retained = rooted_context();
+        let received = Rc::new(RefCell::new(Vec::new()));
+        reserve(0).unwrap().commit((received.clone(), 23), record);
+
+        fail_callback_runtime();
+
+        assert_eq!(clear_callbacks(), Err(DispatchError::Active));
+        assert_eq!(drain_callbacks(1), Err(DispatchError::RuntimeUnwound));
+        drop(retained);
+        assert_eq!(clear_callbacks(), Ok(()));
+        assert_eq!(drain_callbacks(1), Ok(false));
+        assert!(received.borrow().is_empty());
+    }
+
+    #[rstest]
     fn runtime_cleanup_releases_command_roots_before_clearing_failure() {
         clear_callbacks().unwrap();
-        let storage = retain(17).unwrap();
-        let chain = Rc::downgrade(&storage.chain);
-        storage.with_chain(|| {
+        let context = rooted_context();
+        let chain = Rc::downgrade(context.chain());
+        context.with_chain(|| {
             SyncDataCommandSender.execute(data_command(1));
             SyncTradingCommandSender.execute(trading_message(2));
         });
-        drop(storage);
+
+        drop(context);
         reserve(0).unwrap().commit((), |()| false);
 
         assert_eq!(drain_callbacks(1), Err(DispatchError::Stalled));
@@ -1306,22 +1347,6 @@ bus.subscribe('dispatch.*', raw, priority=100)
         assert_eq!(clear_callbacks(), Ok(()));
         assert_eq!(callback_failure(), None);
         assert_eq!(drain_callbacks(1), Ok(false));
-    }
-
-    #[rstest]
-    fn retained_storage_growth_releases_exact_charge() {
-        clear().unwrap();
-        let mut storage = retain(17).unwrap();
-        storage.grow(29).unwrap();
-        let retained = DISPATCH
-            .with_borrow(|state| (state.accounting.count.get(), state.accounting.bytes.get()));
-        drop(storage);
-        let released = DISPATCH
-            .with_borrow(|state| (state.accounting.count.get(), state.accounting.bytes.get()));
-        assert_eq!(retained, (1, 46 + CHAIN_BYTES));
-        assert_eq!(released, (0, 0));
-        assert_eq!(failure(), None);
-        clear().unwrap();
     }
 
     #[rstest]
@@ -1470,6 +1495,104 @@ bus.subscribe('dispatch.*', raw, priority=100)
         );
         assert_eq!(*received.borrow(), [11, 12, 21, 22]);
         msgbus::set_message_bus(Rc::new(RefCell::new(MessageBus::default())));
+    }
+
+    proptest! {
+        #[rstest]
+        fn prop_delivery_follows_publication_order_for_every_drain_budget(
+            nodes in prop::collection::vec((any::<u8>(), any::<bool>(), 1_u8..=3), 1..24),
+        ) {
+            std::thread::spawn(move || {
+                let publications: Vec<_> = nodes.iter().enumerate()
+                    .map(|(index, (parent, scoped, recipients))| {
+                        (usize::from(*parent) % (index + 1), *scoped, *recipients)
+                    })
+                    .collect();
+                let total: usize = publications.iter().map(|(_, _, recipients)| usize::from(*recipients)).sum();
+                let mut sequences = Vec::new();
+
+                for budget in [1, 2, 7, total] {
+                    clear().unwrap();
+                    let plan = Rc::new(PublicationPlan {
+                        publications: publications.clone(),
+                        entered: RefCell::new(Vec::new()),
+                        delivered: RefCell::new(Vec::new()),
+                    });
+
+                    for (index, (parent, _, _)) in publications.iter().enumerate() {
+                        if *parent == index {
+                            publish_planned(&plan, index);
+                        }
+                    }
+
+                    let mut remaining = total;
+                    while remaining > 0 {
+                        let result = drain(budget).unwrap();
+                        assert_eq!(result.delivered, budget.min(remaining));
+                        remaining -= result.delivered;
+                        assert_eq!(plan.delivered.borrow().len(), total - remaining);
+                    }
+                    assert_eq!(
+                        drain(budget),
+                        Ok(DrainResult { status: DrainStatus::Empty, delivered: 0 })
+                    );
+
+                    let expected: Vec<_> = plan.entered.borrow().iter()
+                        .flat_map(|publication| {
+                            (0..publications[*publication].2).map(|recipient| (*publication, recipient))
+                        })
+                        .collect();
+                    assert_eq!(plan.entered.borrow().len(), publications.len());
+                    assert_eq!(*plan.delivered.borrow(), expected);
+                    assert_eq!(failure(), None);
+                    sequences.push(plan.delivered.take());
+                }
+
+                for sequence in &sequences[1..] {
+                    assert_eq!(sequence, &sequences[0]);
+                }
+                clear().unwrap();
+            }).join().unwrap();
+        }
+    }
+
+    // A publication tree: each entry is its parent, whether it nests in the parent's scope, and
+    // its recipient count
+    struct PublicationPlan {
+        publications: Vec<(usize, bool, u8)>,
+        entered: RefCell<Vec<usize>>,
+        delivered: RefCell<Vec<(usize, u8)>>,
+    }
+
+    fn publish_planned(plan: &Rc<PublicationPlan>, publication: usize) {
+        let _publication = PublicationScope::enter();
+        plan.entered.borrow_mut().push(publication);
+        for recipient in 0..plan.publications[publication].2 {
+            reserve(0)
+                .unwrap()
+                .commit((plan.clone(), publication, recipient), deliver_planned);
+            if recipient == 0 {
+                publish_planned_children(plan, publication, true);
+            }
+        }
+    }
+
+    fn deliver_planned(value: &mut (Rc<PublicationPlan>, usize, u8)) -> bool {
+        let (plan, publication, recipient) = value;
+        plan.delivered.borrow_mut().push((*publication, *recipient));
+        if *recipient == 0 {
+            publish_planned_children(plan, *publication, false);
+        }
+
+        true
+    }
+
+    fn publish_planned_children(plan: &Rc<PublicationPlan>, parent: usize, scoped: bool) {
+        for (child, (child_parent, child_scoped, _)) in plan.publications.iter().enumerate() {
+            if *child_parent == parent && child != parent && *child_scoped == scoped {
+                publish_planned(plan, child);
+            }
+        }
     }
 
     #[rstest]
@@ -1647,17 +1770,13 @@ bus.subscribe('dispatch.*', raw, priority=100)
     #[case(1)]
     fn boundary_drain_ignores_retained_ownership_without_slots(#[case] budget: usize) {
         clear().unwrap();
-        let storage = retain(17).unwrap();
-        let context = storage.with_chain(ChainContext::capture);
+        let context = rooted_context();
 
         let expected = Ok(DrainResult {
             status: DrainStatus::Empty,
             delivered: 0,
         });
 
-        assert!(has_pending());
-        assert_eq!(drain_at_boundary(budget), expected);
-        drop(storage);
         assert!(has_pending());
         assert_eq!(drain_at_boundary(budget), expected);
         drop(context);
@@ -1906,7 +2025,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
             let _publication = PublicationScope::enter();
             {
                 let _nested = PublicationScope::enter();
-                retain(0).unwrap().chain.delivered.set(MAX_CHAIN - 1);
+                ChainContext::capture().chain().delivered.set(MAX_CHAIN - 1);
             }
 
             reserve(0).unwrap().commit((), |()| true);
@@ -2001,7 +2120,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
         let root = reserve(0).unwrap();
         root.slot.chain.delivered.set(delivered);
         root.commit(continuation.clone(), |continuation| {
-            *continuation.borrow_mut() = Some(retain(17).unwrap());
+            *continuation.borrow_mut() = Some(ChainContext::capture());
             true
         });
 
@@ -2022,13 +2141,12 @@ bus.subscribe('dispatch.*', raw, priority=100)
                 delivered: 1
             })
         );
-        let mut continuation = continuation.borrow_mut().take().unwrap();
-        let chain = Rc::downgrade(&continuation.chain);
-        continuation.grow(29).unwrap();
-        assert_eq!(continuation.chain.delivered.get(), delivered + 1);
+        let continuation = continuation.borrow_mut().take().unwrap();
+        let chain = Rc::downgrade(continuation.chain());
+        assert_eq!(continuation.chain().delivered.get(), delivered + 1);
         assert_eq!(
             DISPATCH.with_borrow(|state| state.accounting.bytes.get()),
-            46 + CHAIN_BYTES
+            CHAIN_BYTES
         );
         let received = Rc::new(RefCell::new(Vec::new()));
         continuation.with_chain(|| {
@@ -2096,29 +2214,31 @@ bus.subscribe('dispatch.*', raw, priority=100)
     #[case(true)]
     fn retained_scope_restores_parent_and_releases_after_failure(#[case] unwind: bool) {
         clear().unwrap();
-        let retained = retain(17).unwrap();
-        let chain = Rc::downgrade(&retained.chain);
-        let accounting = retained.accounting.clone();
+        let retained = rooted_context();
+        let chain = Rc::downgrade(retained.chain());
+        let accounting = retained.chain().accounting.clone();
 
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _publication = PublicationScope::enter();
-            let parent = retain(0).unwrap().chain.clone();
-            retained.with_chain(|| {
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _publication = PublicationScope::enter();
+                let parent = ChainContext::capture();
+                retained.with_chain(|| {
+                    assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(
+                        state.current.as_ref().unwrap(),
+                        retained.chain()
+                    )));
+                    reserve(0).unwrap().commit((), |()| true);
+                });
+
                 assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(
                     state.current.as_ref().unwrap(),
-                    &retained.chain
+                    parent.chain()
                 )));
-                reserve(0).unwrap().commit((), |()| true);
-            });
-
-            assert!(
-                DISPATCH.with_borrow(|state| Rc::ptr_eq(state.current.as_ref().unwrap(), &parent))
-            );
-            retained.with_chain(|| {
-                assert!(!unwind, "retained continuation failed");
-                record_failure(DispatchError::InvalidDestination);
-            });
-        }));
+                retained.with_chain(|| {
+                    assert!(!unwind, "retained continuation failed");
+                    record_failure(DispatchError::InvalidDestination);
+                });
+            }));
 
         assert_eq!(result.is_err(), unwind);
         assert_eq!(
@@ -2136,174 +2256,6 @@ bus.subscribe('dispatch.*', raw, priority=100)
         clear().unwrap();
         assert_eq!(chain.strong_count(), 0);
         assert_eq!(accounting.bytes.get(), 0);
-    }
-
-    #[rstest]
-    fn invocation_work_keeps_callback_root() {
-        clear().unwrap();
-        let root = reserve(0).unwrap();
-        let chain = root.slot.chain.clone();
-        root.slot.chain.delivered.set(MAX_CHAIN - 1);
-        root.commit((), |()| {
-            super::super::invocation::run(
-                |batch| batch.reserve(0).unwrap().commit(()),
-                |()| {
-                    reserve(0)
-                        .unwrap()
-                        .commit((), |()| panic!("invocation must inherit exhausted root"));
-                },
-            );
-
-            true
-        });
-
-        assert_eq!(
-            drain(1),
-            Ok(DrainResult {
-                status: DrainStatus::BudgetExhausted,
-                delivered: 1
-            })
-        );
-        assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(&state.pending[0].1.chain, &chain)));
-        assert_eq!(chain.delivered.get(), MAX_CHAIN);
-        assert_eq!(drain(1), Err(DispatchError::Runaway));
-        drop(chain);
-        clear().unwrap();
-    }
-
-    #[rstest]
-    fn invocation_restores_root_after_preparation_scope_ends() {
-        clear().unwrap();
-        super::super::invocation::run(
-            |batch| {
-                let _publication = PublicationScope::enter();
-                batch.reserve(0).unwrap().commit(());
-                DISPATCH
-                    .with_borrow(|state| state.current.as_ref().unwrap().delivered.set(MAX_CHAIN));
-            },
-            |()| {
-                reserve(0)
-                    .unwrap()
-                    .commit((), |()| panic!("invocation must restore preparation root"));
-            },
-        );
-
-        assert!(DISPATCH.with_borrow(|state| state.current.is_none()));
-        assert_eq!(drain(1), Err(DispatchError::Runaway));
-        clear().unwrap();
-        assert!(!has_pending());
-    }
-
-    #[rstest]
-    fn invocation_batch_keeps_independent_and_continued_roots_separate() {
-        clear().unwrap();
-        let parent = retain(17).unwrap();
-        parent.chain.delivered.set(37);
-        let ingress = ChainContext::independent();
-        let mut roots = Vec::new();
-        let received = Rc::new(RefCell::new(Vec::new()));
-        parent.with_chain(|| {
-            super::super::invocation::run(
-                |batch| {
-                    for value in [11, 23, 31, 47] {
-                        if value == 23 || value == 47 {
-                            ingress.with_chain(|| batch.reserve(0).unwrap().commit(value));
-                        } else {
-                            batch.reserve(0).unwrap().commit(value);
-                        }
-                    }
-                },
-                |value| {
-                    roots.push(ChainContext::capture());
-                    reserve(0)
-                        .unwrap()
-                        .commit((received.clone(), value), record);
-                },
-            );
-
-            assert!(
-                DISPATCH.with_borrow(|state| Rc::ptr_eq(
-                    state.current.as_ref().unwrap(),
-                    &parent.chain,
-                ))
-            );
-        });
-
-        assert_eq!(roots.len(), 4);
-        let chains = roots
-            .iter()
-            .map(|root| root.chain.as_ref().unwrap())
-            .collect::<Vec<_>>();
-        assert!(Rc::ptr_eq(chains[0], &parent.chain));
-        assert!(Rc::ptr_eq(chains[2], &parent.chain));
-        assert!(!Rc::ptr_eq(chains[1], &parent.chain));
-        assert!(!Rc::ptr_eq(chains[3], &parent.chain));
-        assert!(!Rc::ptr_eq(chains[1], chains[3]));
-        assert_eq!(
-            chains
-                .iter()
-                .map(|chain| chain.delivered.get())
-                .collect::<Vec<_>>(),
-            [37, 0, 37, 0]
-        );
-        assert_eq!(
-            drain(4),
-            Ok(DrainResult {
-                status: DrainStatus::Empty,
-                delivered: 4
-            })
-        );
-        assert_eq!(*received.borrow(), [11, 23, 31, 47]);
-        assert_eq!(
-            chains
-                .iter()
-                .map(|chain| chain.delivered.get())
-                .collect::<Vec<_>>(),
-            [39, 1, 39, 1]
-        );
-        drop(chains);
-        drop(roots);
-        drop(parent);
-        assert!(!has_pending());
-        clear().unwrap();
-    }
-
-    #[rstest]
-    fn uninvoked_capture_destruction_preserves_root() {
-        struct Capture(bool);
-
-        impl Drop for Capture {
-            fn drop(&mut self) {
-                if self.0 {
-                    reserve(0)
-                        .unwrap()
-                        .commit((), |()| panic!("exhausted cleanup must not run"));
-                }
-            }
-        }
-
-        clear().unwrap();
-
-        let result = std::panic::catch_unwind(|| {
-            super::super::invocation::run(
-                |batch| {
-                    let _publication = PublicationScope::enter();
-                    batch.reserve(0).unwrap().commit(Capture(false));
-                    batch.reserve(0).unwrap().commit(Capture(true));
-                    DISPATCH.with_borrow(|state| {
-                        state.current.as_ref().unwrap().delivered.set(MAX_CHAIN);
-                    });
-                },
-                |_| panic!("invocation failed"),
-            );
-        });
-
-        assert!(result.is_err());
-        assert_eq!(failure(), None);
-        assert_eq!(DISPATCH.with_borrow(|state| state.pending.len()), 1);
-        assert_eq!(drain(1), Err(DispatchError::Runaway));
-        clear().unwrap();
-        assert!(!has_pending());
     }
 
     #[rstest]
@@ -2365,12 +2317,12 @@ bus.subscribe('dispatch.*', raw, priority=100)
     #[rstest]
     fn byte_boundary_includes_inflight_and_variable_payload_storage() {
         clear().unwrap();
-        let storage = retain(MAX_KNOWN_BYTES - CHAIN_BYTES).unwrap();
+        let admission = reserve_to_byte_limit(0);
         drop(PublicationScope::enter());
         assert_eq!(failure(), None);
         assert!(reserve::<Vec<u8>>(0).is_none());
         assert_eq!(failure(), Some(DispatchError::Overflow));
-        drop(storage);
+        drop(admission);
         clear().unwrap();
         let payload = Vec::<u8>::with_capacity(137);
         let capacity = payload.capacity();
@@ -2529,13 +2481,13 @@ bus.subscribe('dispatch.*', raw, priority=100)
             }),
         );
 
-        let parent = retain(17).unwrap();
+        let parent = rooted_context();
         parent.with_chain(|| {
             drain_data_cmd_queue();
             assert!(
                 DISPATCH.with_borrow(|state| Rc::ptr_eq(
                     state.current.as_ref().unwrap(),
-                    &parent.chain
+                    parent.chain()
                 ))
             );
         });
@@ -2550,11 +2502,11 @@ bus.subscribe('dispatch.*', raw, priority=100)
         let roots = roots.borrow();
         assert_eq!(roots.len(), 2);
         assert!(!Rc::ptr_eq(&roots[0], &roots[1]));
-        assert!(!Rc::ptr_eq(&roots[0], &parent.chain));
-        assert!(!Rc::ptr_eq(&roots[1], &parent.chain));
+        assert!(!Rc::ptr_eq(&roots[0], parent.chain()));
+        assert!(!Rc::ptr_eq(&roots[1], parent.chain()));
         assert_eq!(roots[0].delivered.get(), MAX_CHAIN);
         assert_eq!(roots[1].delivered.get(), 1);
-        assert_eq!(parent.chain.delivered.get(), 0);
+        assert_eq!(parent.chain().delivered.get(), 0);
         assert_eq!(failure(), None);
     }
 
@@ -2613,6 +2565,51 @@ bus.subscribe('dispatch.*', raw, priority=100)
     }
 
     #[rstest]
+    fn data_command_batch_stops_at_latched_failure() {
+        clear().unwrap();
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let observed = received.clone();
+        msgbus::register_data_command_endpoint(
+            msgbus::MessagingSwitchboard::data_engine_execute(),
+            msgbus::TypedIntoHandler::from(move |command| {
+                if command == data_command(1) {
+                    SyncDataCommandSender.execute(data_command(4));
+                    record_failure(DispatchError::Stalled);
+                }
+
+                observed.borrow_mut().push(command);
+            }),
+        );
+
+        for id in [1, 2, 3] {
+            SyncDataCommandSender.execute(data_command(id));
+        }
+
+        drain_data_cmd_queue();
+        let stopped = received.borrow().clone();
+        drain_data_cmd_queue();
+        let latched = received.borrow().clone();
+
+        // Releasing the latch shows the undispatched batch ahead of the command its handler sent
+        DISPATCH.with_borrow_mut(|state| state.error = None);
+        drain_data_cmd_queue();
+
+        assert_eq!(stopped, vec![data_command(1)]);
+        assert_eq!(latched, vec![data_command(1)]);
+        assert_eq!(
+            *received.borrow(),
+            vec![
+                data_command(1),
+                data_command(2),
+                data_command(3),
+                data_command(4)
+            ]
+        );
+        assert!(data_cmd_queue_is_empty());
+        clear().unwrap();
+    }
+
+    #[rstest]
     #[case(1)]
     #[case(2)]
     #[case(3)]
@@ -2649,14 +2646,14 @@ bus.subscribe('dispatch.*', raw, priority=100)
             }),
         );
 
-        let parent = retain(17).unwrap();
+        let parent = rooted_context();
         parent.with_chain(|| {
             let result = std::panic::catch_unwind(drain_data_cmd_queue);
             assert!(result.is_err());
             assert!(
                 DISPATCH.with_borrow(|state| Rc::ptr_eq(
                     state.current.as_ref().unwrap(),
-                    &parent.chain
+                    parent.chain()
                 ))
             );
         });
@@ -2691,8 +2688,8 @@ bus.subscribe('dispatch.*', raw, priority=100)
     #[case(true)]
     fn data_command_context_does_not_reserve_callback_storage(#[case] admit_callback: bool) {
         clear().unwrap();
-        let storage = retain(MAX_KNOWN_BYTES - CHAIN_BYTES).unwrap();
-        let accounting = storage.accounting.clone();
+        let admission = reserve_to_byte_limit(0);
+        let accounting = admission.slot.accounting.clone();
         let received = Rc::new(RefCell::new(Vec::new()));
         let observed = received.clone();
         msgbus::register_data_command_endpoint(
@@ -2706,21 +2703,33 @@ bus.subscribe('dispatch.*', raw, priority=100)
             }),
         );
 
-        storage.with_chain(|| SyncDataCommandSender.execute(data_command(1)));
+        {
+            let _scope = ChainScope::enter(Some(admission.slot.chain.clone()));
+            SyncDataCommandSender.execute(data_command(1));
+        }
+
         SyncDataCommandSender.execute(data_command(2));
         assert_eq!(accounting.contexts.get(), 1);
         assert_eq!(accounting.count.get(), 1);
-        assert_eq!(accounting.bytes.get(), MAX_KNOWN_BYTES);
+        assert_eq!(known_bytes(), MAX_KNOWN_BYTES);
         drain_data_cmd_queue();
 
-        assert_eq!(*received.borrow(), vec![data_command(1), data_command(2)]);
+        // The overflow latched by the first command leaves the second queued
+        let mut dispatched = vec![data_command(1)];
+        if !admit_callback {
+            dispatched.push(data_command(2));
+        }
+
+        assert_eq!(*received.borrow(), dispatched);
+        assert_eq!(data_cmd_queue_is_empty(), !admit_callback);
+        clear_command_queues();
         assert_eq!(accounting.contexts.get(), 0);
         assert_eq!(accounting.count.get(), 1);
-        assert_eq!(accounting.bytes.get(), MAX_KNOWN_BYTES);
+        assert_eq!(known_bytes(), MAX_KNOWN_BYTES);
         assert_eq!(failure(), admit_callback.then_some(DispatchError::Overflow));
-        drop(storage);
-        assert_eq!(accounting.bytes.get(), 0);
+        drop(admission);
         clear().unwrap();
+        assert_eq!(accounting.bytes.get(), 0);
     }
 
     #[rstest]
@@ -2729,8 +2738,8 @@ bus.subscribe('dispatch.*', raw, priority=100)
     #[case(CHAIN_BYTES + 1, false)]
     fn data_command_root_allocation_boundary(#[case] remaining: usize, #[case] overflow: bool) {
         clear().unwrap();
-        let storage = retain(MAX_KNOWN_BYTES - CHAIN_BYTES - remaining).unwrap();
-        let accounting = storage.accounting.clone();
+        let admission = reserve_to_byte_limit(remaining);
+        let accounting = admission.slot.accounting.clone();
         let received = Rc::new(RefCell::new(Vec::new()));
         let observed = received.clone();
         msgbus::register_data_command_endpoint(
@@ -2745,16 +2754,25 @@ bus.subscribe('dispatch.*', raw, priority=100)
         assert_eq!(failure(), overflow.then_some(DispatchError::Overflow));
         assert_eq!(accounting.contexts.get(), usize::from(!overflow));
         assert_eq!(
-            accounting.bytes.get(),
+            known_bytes(),
             MAX_KNOWN_BYTES - remaining + if overflow { 0 } else { CHAIN_BYTES }
         );
         drain_data_cmd_queue();
-        assert_eq!(*received.borrow(), vec![data_command(1)]);
-        assert!(data_cmd_queue_is_empty());
+
+        // An overflow latched by the send leaves the command queued
+        let dispatched = if overflow {
+            Vec::new()
+        } else {
+            vec![data_command(1)]
+        };
+
+        assert_eq!(*received.borrow(), dispatched);
+        assert_eq!(data_cmd_queue_is_empty(), !overflow);
+        clear_command_queues();
         assert_eq!(accounting.contexts.get(), 0);
-        assert_eq!(accounting.bytes.get(), MAX_KNOWN_BYTES - remaining);
+        assert_eq!(known_bytes(), MAX_KNOWN_BYTES - remaining);
         assert_eq!(failure(), overflow.then_some(DispatchError::Overflow));
-        drop(storage);
+        drop(admission);
         clear().unwrap();
         assert_eq!(accounting.bytes.get(), 0);
     }
@@ -2766,10 +2784,10 @@ bus.subscribe('dispatch.*', raw, priority=100)
         clear().unwrap();
         let received = Rc::new(RefCell::new(Vec::new()));
         let observed = received.clone();
-        let outer = retain(17).unwrap();
-        let inner = retain(29).unwrap();
-        let outer_chain = outer.chain.clone();
-        let inner_chain = inner.chain.clone();
+        let outer = rooted_context();
+        let inner = rooted_context();
+        let outer_chain = outer.chain().clone();
+        let inner_chain = inner.chain().clone();
         msgbus::register_data_command_endpoint(
             msgbus::MessagingSwitchboard::data_engine_execute(),
             msgbus::TypedIntoHandler::from(move |command| {
@@ -2841,16 +2859,16 @@ bus.subscribe('dispatch.*', raw, priority=100)
                     assert!(data_cmd_queue_is_empty());
                 }
 
-                let storage = retain(0).unwrap();
-                storage.with_chain(|| {
+                let context = rooted_context();
+                context.with_chain(|| {
                     SyncDataCommandSender.execute(data_command(1));
                     SyncDataCommandSender.execute(data_command(2));
                 });
 
-                assert_eq!(storage.accounting.contexts.get(), 2);
+                assert_eq!(context.chain().accounting.contexts.get(), 3);
                 *observer = Some(Observe {
-                    accounting: storage.accounting.clone(),
-                    root: Rc::downgrade(&storage.chain),
+                    accounting: context.chain().accounting.clone(),
+                    root: Rc::downgrade(context.chain()),
                     result: observed,
                 });
             });
@@ -3027,35 +3045,11 @@ bus.subscribe('dispatch.*', raw, priority=100)
         }
 
         std::thread::spawn(|| {
-            CONTEXT.with_borrow_mut(|context| {
-                let storage = retain(0).unwrap();
-                let captured = storage.with_chain(ChainContext::capture);
-                context.0 = Some((captured, storage.accounting.clone()));
+            CONTEXT.with_borrow_mut(|holder| {
+                let context = rooted_context();
+                let accounting = context.chain().accounting.clone();
+                holder.0 = Some((context, accounting));
             });
-        })
-        .join()
-        .unwrap();
-    }
-
-    #[rstest]
-    fn retained_storage_rejects_growth_after_dispatcher_teardown() {
-        struct Retained(Option<RetainedStorage>);
-
-        impl Drop for Retained {
-            fn drop(&mut self) {
-                let storage = self.0.as_mut().unwrap();
-                assert!(DISPATCH.try_with(|_| ()).is_err());
-                assert_eq!(storage.grow(29), None);
-                assert_eq!(storage.bytes, 17);
-            }
-        }
-
-        thread_local! {
-            static RETAINED: RefCell<Retained> = const { RefCell::new(Retained(None)) };
-        }
-
-        std::thread::spawn(|| {
-            RETAINED.with_borrow_mut(|retained| retained.0 = Some(retain(17).unwrap()));
         })
         .join()
         .unwrap();
@@ -3172,8 +3166,8 @@ bus.subscribe('dispatch.*', raw, priority=100)
     #[rstest]
     fn trading_children_capture_nested_context_and_preserve_depth_first_order() {
         clear().unwrap();
-        let nested = retain(17).unwrap();
-        let nested_chain = nested.chain.clone();
+        let nested = rooted_context();
+        let nested_chain = nested.chain().clone();
         let received = Rc::new(RefCell::new(Vec::new()));
         let roots = Rc::new(RefCell::new(Vec::new()));
 
@@ -3215,7 +3209,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
             assert!(
                 DISPATCH.with_borrow(|state| Rc::ptr_eq(
                     state.current.as_ref().unwrap(),
-                    &nested.chain
+                    nested.chain()
                 ))
             );
         });
@@ -3260,11 +3254,11 @@ bus.subscribe('dispatch.*', raw, priority=100)
     #[case(3)]
     fn trading_command_unwind_releases_children_and_batch(#[case] failing: u8) {
         clear().unwrap();
-        let parent = retain(11).unwrap();
-        let abandoned = retain(23).unwrap();
-        let accounting = parent.accounting.clone();
-        let root = Rc::downgrade(&parent.chain);
-        let abandoned_root = Rc::downgrade(&abandoned.chain);
+        let parent = rooted_context();
+        let abandoned = rooted_context();
+        let accounting = parent.chain().accounting.clone();
+        let root = Rc::downgrade(parent.chain());
+        let abandoned_root = Rc::downgrade(abandoned.chain());
         let child_root = Rc::new(RefCell::new(None::<std::rc::Weak<Chain>>));
         parent.with_chain(|| SyncTradingCommandSender.execute(trading_message(1)));
         abandoned.with_chain(|| SyncTradingCommandSender.execute(trading_message(2)));
@@ -3290,8 +3284,8 @@ bus.subscribe('dispatch.*', raw, priority=100)
                     if id == 1 {
                         capture_trading_cmd(trading_message(3));
                         let _scope = ChainScope::enter(None);
-                        let child = retain(0).unwrap();
-                        *child_chain.borrow_mut() = Some(Rc::downgrade(&child.chain));
+                        let child = rooted_context();
+                        *child_chain.borrow_mut() = Some(Rc::downgrade(child.chain()));
                         child.with_chain(|| capture_trading_cmd(trading_message(4)));
                     }
 
@@ -3306,13 +3300,13 @@ bus.subscribe('dispatch.*', raw, priority=100)
 
         drop(parent);
         drop(abandoned);
-        let enclosing = retain(37).unwrap();
+        let enclosing = rooted_context();
         enclosing.with_chain(|| {
             let error = std::panic::catch_unwind(drain_trading_cmd_queue).unwrap_err();
             assert_eq!(*error.downcast::<&str>().unwrap(), "trading handler failed");
             assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(
                 state.current.as_ref().unwrap(),
-                &enclosing.chain
+                enclosing.chain()
             )));
         });
 
@@ -3323,8 +3317,8 @@ bus.subscribe('dispatch.*', raw, priority=100)
         assert_eq!(abandoned_root.strong_count(), 0);
         assert_eq!(child_root.borrow().as_ref().unwrap().strong_count(), 0);
         assert_eq!(root.strong_count(), 1);
-        assert_eq!(accounting.contexts.get(), 1);
-        assert_eq!(accounting.bytes.get(), 37 + 2 * CHAIN_BYTES);
+        assert_eq!(accounting.contexts.get(), 2);
+        assert_eq!(accounting.bytes.get(), 2 * CHAIN_BYTES);
         assert!(!trading_cmd_is_dispatching());
         assert!(!trading_cmd_queue_is_empty());
         drain_trading_cmd_queue();
@@ -3338,7 +3332,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
         );
         assert!(trading_cmd_queue_is_empty());
         assert_eq!(root.strong_count(), 0);
-        assert_eq!(accounting.contexts.get(), 0);
+        assert_eq!(accounting.contexts.get(), 1);
         assert_eq!(failure(), None);
         drop(enclosing);
         clear().unwrap();
@@ -3350,10 +3344,10 @@ bus.subscribe('dispatch.*', raw, priority=100)
     #[case(true)]
     fn recursive_trading_drain_restores_context_and_capture_frame(#[case] unwind: bool) {
         clear().unwrap();
-        let outer = retain(13).unwrap();
-        let inner = retain(29).unwrap();
-        let outer_chain = outer.chain.clone();
-        let inner_chain = inner.chain.clone();
+        let outer = rooted_context();
+        let inner = rooted_context();
+        let outer_chain = outer.chain().clone();
+        let inner_chain = inner.chain().clone();
         let received = Rc::new(RefCell::new(Vec::new()));
         let observed = received.clone();
         msgbus::register_trading_command_endpoint(
@@ -3400,16 +3394,50 @@ bus.subscribe('dispatch.*', raw, priority=100)
     }
 
     #[rstest]
+    fn trading_command_batch_stops_at_latched_failure() {
+        clear().unwrap();
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let observed = received.clone();
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_execute(),
+            TypedIntoHandler::from(move |command| {
+                let id = command_id(&command);
+                observed.borrow_mut().push(id);
+                if id == 1 {
+                    capture_trading_cmd(trading_message(3));
+                    record_failure(DispatchError::Stalled);
+                    SyncTradingCommandSender.execute(trading_message(7));
+                }
+            }),
+        );
+
+        SyncTradingCommandSender.execute(trading_message(1));
+        SyncTradingCommandSender.execute(trading_message(9));
+        drain_trading_cmd_queue();
+        let stopped = received.borrow().clone();
+        drain_trading_cmd_queue();
+        let latched = received.borrow().clone();
+
+        // Releasing the latch shows the undispatched batch ahead of the command its handler sent
+        DISPATCH.with_borrow_mut(|state| state.error = None);
+        drain_trading_cmd_queue();
+
+        // The deferred child completes its parent command after the failure is latched
+        assert_eq!(stopped, [1, 3]);
+        assert_eq!(latched, [1, 3]);
+        assert_eq!(*received.borrow(), [1, 3, 9, 7]);
+        assert!(trading_cmd_queue_is_empty());
+        clear().unwrap();
+    }
+
+    #[rstest]
     #[case(CHAIN_BYTES - 1, true)]
     #[case(CHAIN_BYTES, false)]
     #[case(CHAIN_BYTES + 1, false)]
-    fn trading_command_root_allocation_does_not_reject_children(
-        #[case] remaining: usize,
-        #[case] overflow: bool,
-    ) {
+    fn trading_command_root_allocation_boundary(#[case] remaining: usize, #[case] overflow: bool) {
         clear().unwrap();
-        let storage = retain(MAX_KNOWN_BYTES - CHAIN_BYTES - remaining).unwrap();
-        let accounting = storage.accounting.clone();
+        let admission = reserve_to_byte_limit(remaining);
+        let accounting = admission.slot.accounting.clone();
         let received = Rc::new(RefCell::new(Vec::new()));
         let observed = received.clone();
         msgbus::register_trading_command_endpoint(
@@ -3433,16 +3461,21 @@ bus.subscribe('dispatch.*', raw, priority=100)
         assert_eq!(accounting.contexts.get(), usize::from(!overflow));
         assert_eq!(accounting.count.get(), 1);
         assert_eq!(
-            accounting.bytes.get(),
+            known_bytes(),
             MAX_KNOWN_BYTES - remaining + if overflow { 0 } else { CHAIN_BYTES }
         );
         drain_trading_cmd_queue();
-        assert_eq!(*received.borrow(), [1, 3, 5]);
+
+        // An overflow latched by the send leaves the command queued
+        let dispatched = if overflow { Vec::new() } else { vec![1, 3, 5] };
+        assert_eq!(*received.borrow(), dispatched);
+        assert_eq!(trading_cmd_queue_is_empty(), !overflow);
+        clear_command_queues();
         assert_eq!(accounting.contexts.get(), 0);
         assert_eq!(accounting.count.get(), 1);
-        assert_eq!(accounting.bytes.get(), MAX_KNOWN_BYTES - remaining);
+        assert_eq!(known_bytes(), MAX_KNOWN_BYTES - remaining);
         assert_eq!(failure(), overflow.then_some(DispatchError::Overflow));
-        drop(storage);
+        drop(admission);
         clear().unwrap();
         assert_eq!(accounting.bytes.get(), 0);
     }
@@ -3453,23 +3486,26 @@ bus.subscribe('dispatch.*', raw, priority=100)
     fn trading_command_admission_ignores_callback_limits(#[case] limit_count: bool) {
         clear().unwrap();
 
-        let storage = retain(if limit_count {
-            0
+        let admission = if limit_count {
+            reserve::<()>(0).unwrap()
         } else {
-            MAX_KNOWN_BYTES - CHAIN_BYTES
-        })
-        .unwrap();
+            reserve_to_byte_limit(0)
+        };
 
-        let units = storage.with_chain(|| {
-            (1..if limit_count { MAX_PENDING } else { 1 })
-                .map(|_| retain(0).unwrap())
-                .collect::<Vec<_>>()
-        });
+        if limit_count {
+            let _scope = ChainScope::enter(Some(admission.slot.chain.clone()));
 
-        let accounting = storage.accounting.clone();
-        let count = accounting.count.get();
+            for _ in 1..MAX_PENDING {
+                drop(reserve::<()>(0).unwrap());
+            }
+        }
+
+        let accounting = admission.slot.accounting.clone();
+
+        let count = if limit_count { MAX_PENDING } else { 1 };
+        assert_eq!(accounting.count.get(), count);
         let bytes = accounting.bytes.get();
-        let root = Rc::downgrade(&storage.chain);
+        let root = Rc::downgrade(&admission.slot.chain);
         let received = Rc::new(RefCell::new(Vec::new()));
         let observed = received.clone();
         msgbus::register_trading_command_endpoint(
@@ -3491,19 +3527,25 @@ bus.subscribe('dispatch.*', raw, priority=100)
             }),
         );
 
-        storage.with_chain(|| SyncTradingCommandSender.execute(trading_message(1)));
+        {
+            let _scope = ChainScope::enter(Some(admission.slot.chain.clone()));
+            SyncTradingCommandSender.execute(trading_message(1));
+        }
+
         drain_trading_cmd_queue();
         assert_eq!(*received.borrow(), [1, 3, 5]);
         assert_eq!(accounting.contexts.get(), 1);
+
+        // The overflow latched by the first command leaves the command it sent queued
         drain_trading_cmd_queue();
-        assert_eq!(*received.borrow(), [1, 3, 5, 7]);
-        assert!(trading_cmd_queue_is_empty());
+        assert_eq!(*received.borrow(), [1, 3, 5]);
+        assert!(!trading_cmd_queue_is_empty());
+        clear_command_queues();
         assert_eq!(accounting.contexts.get(), 0);
         assert_eq!(accounting.count.get(), count);
         assert_eq!(accounting.bytes.get(), bytes);
         assert_eq!(failure(), Some(DispatchError::Overflow));
-        drop(units);
-        drop(storage);
+        drop(admission);
         clear().unwrap();
         assert_eq!(accounting.count.get(), 0);
         assert_eq!(accounting.bytes.get(), 0);
@@ -3535,8 +3577,8 @@ bus.subscribe('dispatch.*', raw, priority=100)
     #[rstest]
     fn trading_and_data_commands_share_originating_root() {
         clear().unwrap();
-        let storage = retain(0).unwrap();
-        let root = storage.chain.clone();
+        let context = rooted_context();
+        let root = context.chain().clone();
         let expected = root.clone();
         msgbus::register_trading_command_endpoint(
             MessagingSwitchboard::exec_engine_execute(),
@@ -3578,8 +3620,8 @@ bus.subscribe('dispatch.*', raw, priority=100)
             }),
         );
 
-        storage.with_chain(|| SyncTradingCommandSender.execute(trading_message(1)));
-        drop(storage);
+        context.with_chain(|| SyncTradingCommandSender.execute(trading_message(1)));
+        drop(context);
         drain_trading_cmd_queue();
         drain_data_cmd_queue();
         drain_trading_cmd_queue();
@@ -3626,16 +3668,16 @@ bus.subscribe('dispatch.*', raw, priority=100)
                     assert!(trading_cmd_queue_is_empty());
                 }
 
-                let storage = retain(0).unwrap();
-                storage.with_chain(|| {
+                let context = rooted_context();
+                context.with_chain(|| {
                     SyncTradingCommandSender.execute(trading_message(1));
                     SyncTradingCommandSender.execute(trading_message(2));
                 });
 
-                assert_eq!(storage.accounting.contexts.get(), 2);
+                assert_eq!(context.chain().accounting.contexts.get(), 3);
                 *observer = Some(Observe {
-                    accounting: storage.accounting.clone(),
-                    root: Rc::downgrade(&storage.chain),
+                    accounting: context.chain().accounting.clone(),
+                    root: Rc::downgrade(context.chain()),
                     result: observed,
                 });
             });
@@ -3709,26 +3751,26 @@ bus.subscribe('dispatch.*', raw, priority=100)
                     if i == *parent { SyncTradingCommandSender.execute(trading_message(i as u8 + 1)); }
                 }
                 assert_eq!(DISPATCH.with_borrow(|state| state.accounting.bytes.get()), 0);
-                let enclosing = retain(17).unwrap();
-                let accounting = enclosing.accounting.clone();
+                let enclosing = rooted_context();
+                let accounting = enclosing.chain().accounting.clone();
                 let mut delivered = 0;
 
                 for (i, (visited, queued, panicked)) in drains.iter().enumerate() {
                     enclosing.with_chain(|| {
                         let result = std::panic::catch_unwind(drain_trading_cmd_queue);
                         assert_eq!(result.err().map(|e| *e.downcast::<&str>().unwrap()), panicked.then_some("trading handler failed"));
-                        assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(state.current.as_ref().unwrap(), &enclosing.chain)));
+                        assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(state.current.as_ref().unwrap(), enclosing.chain())));
                     });
                     assert_eq!(*received.borrow(), *visited);
                     assert_eq!(trading_cmd_queue_is_empty(), *queued == 0);
                     assert!(!trading_cmd_is_dispatching());
                     assert!(DISPATCH.with_borrow(|state| state.current.is_none()));
-                    assert_eq!(accounting.contexts.get(), *queued);
+                    assert_eq!(accounting.contexts.get(), *queued + 1);
                     let remaining = visited.len() - delivered;
                     let count = remaining.min(budgets[i % budgets.len()]);
                     assert_eq!(drain(budgets[i % budgets.len()]), Ok(DrainResult { status: if remaining > count { DrainStatus::BudgetExhausted } else { DrainStatus::Empty }, delivered: count }));
                     delivered += count;
-                    assert_eq!(accounting.count.get(), 1 + visited.len() - delivered);
+                    assert_eq!(accounting.count.get(), visited.len() - delivered);
                 }
                 assert_eq!(drain(usize::MAX), Ok(DrainResult { status: DrainStatus::Empty, delivered: expected.len() - delivered }));
                 let chains = roots.borrow();
@@ -3743,7 +3785,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
                         }
                     }
                 }
-                assert_eq!(enclosing.chain.delivered.get(), 0);
+                assert_eq!(enclosing.chain().delivered.get(), 0);
                 assert_eq!(failure(), None);
                 drop(chains);
                 roots.borrow_mut().clear();
@@ -3759,8 +3801,8 @@ bus.subscribe('dispatch.*', raw, priority=100)
     #[case(true)]
     fn public_trading_dispatch_restores_synchronous_capture_frame(#[case] unwind: bool) {
         clear().unwrap();
-        let storage = retain(7).unwrap();
-        let expected = storage.chain.clone();
+        let context = rooted_context();
+        let expected = context.chain().clone();
         let received = Rc::new(RefCell::new(Vec::new()));
         let observed = received.clone();
         msgbus::register_trading_command_endpoint(
@@ -3808,12 +3850,12 @@ bus.subscribe('dispatch.*', raw, priority=100)
             }),
         );
 
-        storage.with_chain(|| SyncTradingCommandSender.execute(trading_message(1)));
+        context.with_chain(|| SyncTradingCommandSender.execute(trading_message(1)));
         drain_trading_cmd_queue();
         assert_eq!(*received.borrow(), [1, 3]);
         assert!(trading_cmd_queue_is_empty());
         assert!(!trading_cmd_is_dispatching());
-        assert_eq!(storage.accounting.contexts.get(), 0);
+        assert_eq!(context.chain().accounting.contexts.get(), 1);
         assert_eq!(failure(), None);
     }
 
@@ -4036,17 +4078,17 @@ bus.subscribe('dispatch.*', raw, priority=100)
         #[case(true)]
         fn foreign_receiver_drop_releases_on_owner(#[case] closed: bool) {
             clear().unwrap();
-            let storage = retain(0).unwrap();
-            let accounting = storage.accounting.clone();
-            let chain = Rc::downgrade(&storage.chain);
+            let context = rooted_context();
+            let accounting = context.chain().accounting.clone();
+            let chain = Rc::downgrade(context.chain());
             let (tx, rx) = std::sync::mpsc::channel();
             if closed {
                 drop(rx);
-                storage.with_chain(|| {
+                context.with_chain(|| {
                     drop(tx.send(DispatchMessage::new(17_u32, thread::current().id())));
                 });
             } else {
-                storage.with_chain(|| {
+                context.with_chain(|| {
                     tx.send(DispatchMessage::new(17_u32, thread::current().id()))
                         .unwrap();
                 });
@@ -4054,7 +4096,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
                 thread::spawn(move || drop(rx)).join().unwrap();
             }
 
-            drop(storage);
+            drop(context);
             assert!(!has_pending());
             assert_eq!(accounting.contexts.get(), 0);
             assert_eq!(accounting.bytes.get(), 0);
@@ -4068,21 +4110,21 @@ bus.subscribe('dispatch.*', raw, priority=100)
             let owner = thread::current().id();
 
             let message = thread::spawn(move || {
-                let storage = retain(0).unwrap();
-                let message = storage.with_chain(|| DispatchMessage::new(23_u32, owner));
-                assert_eq!(storage.accounting.contexts.get(), 0);
+                let context = rooted_context();
+                let message = context.with_chain(|| DispatchMessage::new(23_u32, owner));
+                assert_eq!(context.chain().accounting.contexts.get(), 1);
                 message
             })
             .join()
             .unwrap();
 
-            let enclosing = retain(0).unwrap();
+            let enclosing = rooted_context();
             enclosing.with_chain(|| {
                 message.dispatch(|command| {
                     assert_eq!(command, 23);
                     assert!(DISPATCH.with_borrow(|state| state.current.is_none()));
                     let next = reserve::<()>(0).unwrap();
-                    assert!(!Rc::ptr_eq(&next.slot.chain, &enclosing.chain));
+                    assert!(!Rc::ptr_eq(&next.slot.chain, enclosing.chain()));
                 });
             });
 
@@ -4093,10 +4135,10 @@ bus.subscribe('dispatch.*', raw, priority=100)
         #[rstest]
         fn foreign_dispatch_panics_and_releases_context() {
             clear().unwrap();
-            let storage = retain(0).unwrap();
-            let accounting = storage.accounting.clone();
+            let context = rooted_context();
+            let accounting = context.chain().accounting.clone();
             let message =
-                storage.with_chain(|| DispatchMessage::new(31_u32, thread::current().id()));
+                context.with_chain(|| DispatchMessage::new(31_u32, thread::current().id()));
             let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let observed = called.clone();
             let result = thread::spawn(move || {
@@ -4104,7 +4146,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
             })
             .join();
             assert!(result.is_err());
-            drop(storage);
+            drop(context);
             assert!(!has_pending());
             assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
             assert_eq!(accounting.contexts.get(), 0);
@@ -4115,9 +4157,9 @@ bus.subscribe('dispatch.*', raw, priority=100)
         fn data_channel_resumes_root_and_nested_send() {
             clear().unwrap();
             let owner = thread::current().id();
-            let root = retain(0).unwrap();
-            let chain = root.chain.clone();
-            let accounting = root.accounting.clone();
+            let root = rooted_context();
+            let chain = root.chain().clone();
+            let accounting = root.chain().accounting.clone();
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             root.with_chain(|| {
                 tx.send(DispatchMessage::new(data_command(3), owner))
@@ -4182,14 +4224,14 @@ bus.subscribe('dispatch.*', raw, priority=100)
                 }
             }
             clear().unwrap();
-            let root = retain(0).unwrap();
-            let accounting = root.accounting.clone();
+            let root = rooted_context();
+            let accounting = root.chain().accounting.clone();
             let dropped = Rc::new(Cell::new(false));
 
             let message = root.with_chain(|| {
                 DispatchMessage::new(
                     Payload {
-                        chain: root.chain.clone(),
+                        chain: root.chain().clone(),
                         dropped: dropped.clone(),
                     },
                     thread::current().id(),
@@ -4222,7 +4264,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
                     collect_command_contexts();
                 }
 
-                let root = retain(0).unwrap();
+                let root = rooted_context();
                 root.with_chain(|| DispatchMessage::new(29_u32, thread::current().id()))
             })
             .join()
@@ -4233,7 +4275,8 @@ bus.subscribe('dispatch.*', raw, priority=100)
 
         #[rstest]
         fn thread_teardown_can_capture_after_command_registry_drops() {
-            struct Retained(Option<RetainedStorage>);
+            struct Retained(Option<ChainContext>);
+
             impl Drop for Retained {
                 fn drop(&mut self) {
                     self.0.as_ref().unwrap().with_chain(|| {
@@ -4246,8 +4289,8 @@ bus.subscribe('dispatch.*', raw, priority=100)
             }
 
             thread::spawn(|| {
-                let storage = retain(0).unwrap();
-                RETAINED.with_borrow_mut(|retained| retained.0 = Some(storage));
+                let context = rooted_context();
+                RETAINED.with_borrow_mut(|retained| retained.0 = Some(context));
                 RETAINED.with_borrow(|retained| {
                     retained
                         .0
@@ -4263,8 +4306,8 @@ bus.subscribe('dispatch.*', raw, priority=100)
         #[rstest]
         fn time_event_dispatch_preserves_root_and_budget() {
             clear().unwrap();
-            let root = retain(0).unwrap();
-            let chain = root.chain.clone();
+            let root = rooted_context();
+            let chain = root.chain().clone();
             chain.delivered.set(37);
             let expected = chain.clone();
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -4281,19 +4324,19 @@ bus.subscribe('dispatch.*', raw, priority=100)
             }));
 
             root.with_chain(|| sender.send(TimeEventMessage::new(event, callback)).unwrap());
-            let enclosing = retain(0).unwrap();
+            let enclosing = rooted_context();
             enclosing.with_chain(|| {
                 assert!(rx.try_recv().unwrap().dispatch(TimeEventMessage::dispatch));
                 DISPATCH.with_borrow(|state| {
                     assert!(Rc::ptr_eq(
                         state.current.as_ref().unwrap(),
-                        &enclosing.chain
+                        enclosing.chain()
                     ));
                 });
             });
 
             assert_eq!(chain.delivered.get(), 37);
-            assert_eq!(root.accounting.contexts.get(), 0);
+            assert_eq!(root.chain().accounting.contexts.get(), 2);
             drop(enclosing);
             drop(root);
             drop(chain);
@@ -4303,16 +4346,16 @@ bus.subscribe('dispatch.*', raw, priority=100)
         #[rstest]
         fn repeated_time_events_start_independent_roots() {
             clear().unwrap();
-            let enclosing = retain(0).unwrap();
-            enclosing.chain.delivered.set(MAX_CHAIN);
+            let enclosing = rooted_context();
+            enclosing.chain().delivered.set(MAX_CHAIN);
             let roots = Rc::new(RefCell::new(Vec::new()));
             let observed = roots.clone();
             let received = Rc::new(RefCell::new(Vec::new()));
             let delivered = received.clone();
 
             let callback = TimeEventCallback::RustLocal(Rc::new(move |event| {
-                let storage = retain(0).unwrap();
-                observed.borrow_mut().push(storage.chain.clone());
+                let context = rooted_context();
+                observed.borrow_mut().push(context.chain().clone());
                 reserve(0)
                     .unwrap()
                     .commit((delivered.clone(), event), |(received, event)| {
@@ -4346,7 +4389,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
                     assert!(message.dispatch(TimeEventMessage::dispatch));
                     assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(
                         state.current.as_ref().unwrap(),
-                        &enclosing.chain,
+                        enclosing.chain(),
                     )));
                 });
 
@@ -4366,12 +4409,12 @@ bus.subscribe('dispatch.*', raw, priority=100)
             assert!(!Rc::ptr_eq(&captured[0], &captured[1]));
 
             for root in captured.iter() {
-                assert!(!Rc::ptr_eq(root, &enclosing.chain));
+                assert!(!Rc::ptr_eq(root, enclosing.chain()));
                 assert_eq!(root.delivered.get(), 1);
             }
 
             assert_eq!(*received.borrow(), expected);
-            assert_eq!(enclosing.chain.delivered.get(), MAX_CHAIN);
+            assert_eq!(enclosing.chain().delivered.get(), MAX_CHAIN);
             assert!(rx.is_empty());
             drop(captured);
             roots.borrow_mut().clear();
@@ -4448,7 +4491,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
             let sender = EventSender::new(tx);
 
             thread::spawn(move || {
-                let foreign = retain(0).unwrap();
+                let foreign = rooted_context();
                 foreign.with_chain(|| sender.send(23_u32).unwrap());
                 drop(foreign);
                 clear().unwrap();
@@ -4456,7 +4499,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
             .join()
             .unwrap();
 
-            let enclosing = retain(0).unwrap();
+            let enclosing = rooted_context();
             enclosing.with_chain(|| {
                 rx.try_recv().unwrap().dispatch(|event| {
                     assert_eq!(event, 23);
@@ -4473,8 +4516,8 @@ bus.subscribe('dispatch.*', raw, priority=100)
         #[case(true)]
         fn event_sender_releases_abandoned_roots(#[case] closed: bool) {
             clear().unwrap();
-            let root = retain(0).unwrap();
-            let accounting = root.accounting.clone();
+            let root = rooted_context();
+            let accounting = root.chain().accounting.clone();
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             let sender = EventSender::new(tx);
 
@@ -4482,17 +4525,17 @@ bus.subscribe('dispatch.*', raw, priority=100)
                 drop(rx);
                 let error = root.with_chain(|| sender.send(29_u32).unwrap_err());
                 assert!(error.0.is_rooted());
-                assert_eq!(accounting.contexts.get(), 1);
+                assert_eq!(accounting.contexts.get(), 2);
                 error.0.dispatch(|event| {
                     assert_eq!(event, 29);
                     assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(
                         state.current.as_ref().unwrap(),
-                        &root.chain
+                        root.chain()
                     )));
                 });
             } else {
                 root.with_chain(|| sender.send(29_u32).unwrap());
-                assert_eq!(accounting.contexts.get(), 1);
+                assert_eq!(accounting.contexts.get(), 2);
 
                 thread::spawn(move || drop(rx)).join().unwrap();
             }
@@ -4508,9 +4551,9 @@ bus.subscribe('dispatch.*', raw, priority=100)
             #[rstest]
             fn prop_mixed_channel_hops_preserve_root(kinds in proptest::collection::vec(proptest::bool::ANY, 1..32)) {
                 clear().unwrap();
-                let root = retain(0).unwrap();
-                let chain = Rc::downgrade(&root.chain);
-                let accounting = root.accounting.clone();
+                let root = rooted_context();
+                let chain = Rc::downgrade(root.chain());
+                let accounting = root.chain().accounting.clone();
                 let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
                 let sender = EventSender::new(event_tx);
                 let owner = thread::current().id();
@@ -4545,8 +4588,8 @@ bus.subscribe('dispatch.*', raw, priority=100)
             fn channel_contexts_restore_and_release(actions in proptest::collection::vec(0_usize..3, 0..64)) {
                 clear().unwrap();
                 let owner = thread::current().id();
-                let roots = [retain(0).unwrap(), retain(0).unwrap()];
-                let accounting = roots[0].accounting.clone();
+                let roots = [rooted_context(), rooted_context()];
+                let accounting = roots[0].chain().accounting.clone();
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
                 for (i, &root) in actions.iter().enumerate() {
@@ -4562,13 +4605,13 @@ bus.subscribe('dispatch.*', raw, priority=100)
                         message.dispatch(|value| {
                             assert_eq!(value, i);
                             let current = DISPATCH.with_borrow(|state| state.current.clone());
-                            if root < 2 { assert!(Rc::ptr_eq(current.as_ref().unwrap(), &roots[root].chain)); }
+                            if root < 2 { assert!(Rc::ptr_eq(current.as_ref().unwrap(), roots[root].chain())); }
                             else { assert!(current.is_none()); }
                         });
-                        assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(state.current.as_ref().unwrap(), &roots[1].chain)));
+                        assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(state.current.as_ref().unwrap(), roots[1].chain())));
                     });
                 }
-                assert_eq!(accounting.contexts.get(), 0);
+                assert_eq!(accounting.contexts.get(), 2);
                 drop(roots);
                 assert_eq!(accounting.bytes.get(), 0);
                 clear().unwrap();
@@ -4588,8 +4631,8 @@ bus.subscribe('dispatch.*', raw, priority=100)
         ) {
             clear().unwrap();
             let owner = thread::current().id();
-            let roots = [retain(0).unwrap(), retain(0).unwrap()];
-            let accounting = roots[0].accounting.clone();
+            let roots = [rooted_context(), rooted_context()];
+            let accounting = roots[0].chain().accounting.clone();
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
             let message = if root < roots.len() {
@@ -4619,7 +4662,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
                 assert_eq!(received, Some(17));
 
                 if root < roots.len() {
-                    assert!(Rc::ptr_eq(current.as_ref().unwrap(), &roots[root].chain));
+                    assert!(Rc::ptr_eq(current.as_ref().unwrap(), roots[root].chain()));
                 } else {
                     assert!(current.is_none());
                 }
@@ -4633,9 +4676,9 @@ bus.subscribe('dispatch.*', raw, priority=100)
 
                 assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(
                     state.current.as_ref().unwrap(),
-                    &roots[1].chain
+                    roots[1].chain()
                 )));
-                assert_eq!(accounting.contexts.get(), 0);
+                assert_eq!(accounting.contexts.get(), 2);
             });
 
             drop(roots);

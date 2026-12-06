@@ -97,7 +97,7 @@ use std::{
 
 use anyhow::Context;
 use nautilus_common::{
-    actor::{self, Actor, DataActor, DataActorNative},
+    actor::{self, Actor, DataActor, DataActorNative, QueuedCallbackScope},
     cache::database::{CacheDatabaseAdapter, CacheDatabaseFactory},
     clients::ExecutionClient,
     component::Component,
@@ -137,7 +137,7 @@ use nautilus_trading::{
 use tabled::{builder::Builder, settings::Style};
 
 use crate::{
-    dispatch::drain_callbacks,
+    dispatch::{drain_callback_batch, drain_callbacks},
     execution::{
         client::LiveExecutionClient,
         manager::{ExecutionManager, ExecutionManagerConfig},
@@ -443,8 +443,17 @@ impl LiveNode {
     ///
     /// # Errors
     ///
-    /// Returns an error if startup fails.
+    /// Returns an error if:
+    /// - This thread has queued callback delivery selected at entry. The check runs before any
+    ///   startup step, because this method runs no event loop to deliver the callbacks.
+    /// - The node is already running.
+    /// - Startup fails.
     pub async fn start(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !actor::callbacks_queued(),
+            "Queued callback delivery is selected but LiveNode::start() does not run an event loop to deliver callbacks; use LiveNode::run()"
+        );
+
         if self.state().is_running() {
             anyhow::bail!("Already running");
         }
@@ -549,12 +558,7 @@ impl LiveNode {
             return Ok(());
         }
 
-        if let Err(e) = self.kernel.start_trader() {
-            return self.abort_after_trader_start_failure(e).await;
-        }
-
-        #[cfg(feature = "plugin")]
-        if let Err(e) = self.plugins.start_controllers() {
+        if let Err(e) = self.start_trader_and_controllers() {
             return self.abort_after_trader_start_failure(e).await;
         }
 
@@ -918,7 +922,8 @@ impl LiveNode {
     ///
     /// # Errors
     ///
-    /// Returns an error if reconciliation fails or times out.
+    /// Returns an error if reconciliation fails or times out, or if a callback dispatch failure
+    /// is latched before a mass status request or when reconciliation ends.
     async fn perform_startup_reconciliation(&mut self) -> anyhow::Result<()> {
         if !self.config.exec_engine.reconciliation {
             log::info!("Startup reconciliation disabled");
@@ -926,7 +931,7 @@ impl LiveNode {
                 .portfolio
                 .borrow_mut()
                 .initialize_wallet_orders()?;
-            return Ok(());
+            return Self::check_startup_callbacks();
         }
 
         log_info!(
@@ -944,6 +949,8 @@ impl LiveNode {
         let start = dst::time::Instant::now();
         let client_ids = self.kernel.exec_engine.borrow().client_ids();
         for client_id in client_ids {
+            Self::check_startup_callbacks()?;
+
             let elapsed = start.elapsed();
             if elapsed >= timeout {
                 anyhow::bail!("Startup reconciliation timeout reached");
@@ -1008,7 +1015,15 @@ impl LiveNode {
             color = LogColor::Blue
         );
 
-        Ok(())
+        Self::check_startup_callbacks()
+    }
+
+    // A callback failure latched during startup must stop startup before the trader starts
+    fn check_startup_callbacks() -> anyhow::Result<()> {
+        match actor::callback_failure() {
+            Some(e) => Err(e.into()),
+            None => Ok(()),
+        }
     }
 
     fn reconcile_startup_mass_status(
@@ -1021,6 +1036,9 @@ impl LiveNode {
             client_id,
             color = LogColor::Blue
         );
+
+        // Callbacks admitted before this mass status must not run inside its corrections
+        while drain_callback_batch()? {}
 
         let result = self
             .exec_manager
@@ -1128,6 +1146,7 @@ impl LiveNode {
         // Replay returns to the caller without running a signal-handling event loop
         let owns_signals = mode.owns_signals() && !self.kernel.is_event_store_replay_configured();
         let stop_signal = wait_for_stop_signal(owns_signals, self.handle.clone());
+        let _delivery = QueuedCallbackScope::enter();
         self.run_loop(stop_signal, owns_signals).await
     }
 
@@ -1211,7 +1230,11 @@ impl LiveNode {
                     .abort_startup("External message bus ingress failed to start")
                     .await;
 
-                Self::drain_receivers(&mut receivers, deferred_exec_events.into_iter());
+                let Ok(()) =
+                    Self::drain_receivers(&mut receivers, deferred_exec_events.into_iter(), || {
+                        Ok::<_, std::convert::Infallible>(())
+                    });
+
                 log::info!("Event loop stopped");
 
                 if let Err(finalize_err) = result {
@@ -1367,19 +1390,11 @@ impl LiveNode {
             return self.abort_run_startup(reason, &mut receivers).await;
         }
 
-        if let Err(e) = self.kernel.start_trader() {
-            let result = self.abort_after_trader_start_failure(e).await;
-            Self::drain_channels(&mut receivers);
+        if let Err(e) = self.start_trader_and_controllers() {
+            let stop_result = self.abort_after_trader_start_failure(e).await;
+            let dispatch = Self::drain_final_channels(&mut receivers);
             log::info!("Event loop stopped");
-            return result;
-        }
-
-        #[cfg(feature = "plugin")]
-        if let Err(e) = self.plugins.start_controllers() {
-            let result = self.abort_after_trader_start_failure(e).await;
-            Self::drain_channels(&mut receivers);
-            log::info!("Event loop stopped");
-            return result;
+            return Self::shutdown_result(dispatch, stop_result);
         }
 
         self.process_system_events(startup_system_events);
@@ -1579,7 +1594,6 @@ impl LiveNode {
                 }, if self.state() == NodeState::ShuttingDown => {
                     break Ok(());
                 }
-                () = std::future::ready(()), if callbacks_pending => {},
                 () = std::future::ready(()), if matches!(
                     order_report_task,
                     Some(OrderReportTask::Pending { exec_events_remaining: 0, .. })
@@ -1854,6 +1868,7 @@ impl LiveNode {
                         metrics_start,
                     );
                 }
+                () = std::future::ready(()), if callbacks_pending => {},
             }
 
             dispatches_since_yield += 1;
@@ -1867,6 +1882,8 @@ impl LiveNode {
             log::debug!("Processed {residual_events} residual events during shutdown");
         }
 
+        self.stop_strategies_after_dispatch_failure();
+
         let exec_events_queued = receivers.exec_evt.len();
         self.cancel_report_tasks(
             order_report_task,
@@ -1879,23 +1896,31 @@ impl LiveNode {
         let _ = self.kernel.cache().borrow().check_residuals();
 
         let stop_result = self.finalize_stop().await;
-        if let Err(e) = dispatch_result {
-            if let Err(stop_err) = stop_result {
-                log::error!("Failed to finalize node after callback failure: {stop_err}");
-                // Python converts the outer display message, so preserve both diagnostics there.
-                let diagnostic = format!("{e}; {stop_err}");
-                return Err(anyhow::Error::new(e).context(diagnostic));
-            }
 
-            return Err(e.into());
-        }
+        let final_dispatch =
+            dispatch_result.and_then(|()| Self::drain_final_channels(&mut receivers));
 
-        // Handle events that arrived during finalize_stop
-        Self::drain_channels(&mut receivers);
+        // Disconnection and the final pass can latch a failure after the clients disconnect
+        self.stop_strategies_after_dispatch_failure();
 
         log::info!("Event loop stopped");
+        Self::shutdown_result(final_dispatch, stop_result)
+    }
 
-        stop_result
+    fn shutdown_result(
+        dispatch: Result<(), actor::CallbackDispatchError>,
+        stop: anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        match (dispatch, stop) {
+            (Ok(()), result) => result,
+            (Err(e), Ok(())) => Err(e.into()),
+            (Err(e), Err(stop_error)) => {
+                // Python converts the outer display message, so preserve both diagnostics there.
+                let diagnostic = format!("{e}; {stop_error}");
+                log::error!("{diagnostic}");
+                Err(anyhow::Error::new(e).context(diagnostic))
+            }
+        }
     }
 
     fn publish_queue_state_transitions(&self, transitions: &[QueueStateTransition]) {
@@ -2059,6 +2084,7 @@ impl LiveNode {
             if events.len() == 1 { "" } else { "s" }
         );
 
+        // A batch finishes after a latched callback failure: its events can complete one correction
         for event in events {
             self.exec_manager
                 .record_local_activity(event.client_order_id());
@@ -2073,6 +2099,9 @@ impl LiveNode {
             if let OrderEventAny::Filled(fill) = event {
                 self.exec_manager.commit_recent_fill_if_applied(fill);
             }
+
+            // Later passes continue pending delivery, and the running loop reports a failure
+            let _ = drain_callback_batch();
         }
 
         self.publish_submission_recovery_exhaustions();
@@ -2247,6 +2276,13 @@ impl LiveNode {
         }
     }
 
+    fn start_trader_and_controllers(&mut self) -> anyhow::Result<()> {
+        self.kernel.start_trader()?;
+        #[cfg(feature = "plugin")]
+        self.plugins.start_controllers()?;
+        Ok(())
+    }
+
     async fn finish_startup_trader(
         &mut self,
         receivers: Option<&mut RunnerReceivers<'_>>,
@@ -2366,22 +2402,25 @@ impl LiveNode {
 
         let trader_stop_result = self.kernel.stop_trader_after_start_failure();
         let deadline = self.post_stop_deadline();
-        let residual_events = match receivers.as_mut() {
+        let residual_result = match receivers.as_mut() {
             Some(receivers) => self.process_receivers_until(deadline, receivers).await,
-            None => self.process_runner_until(deadline).await,
+            None => Ok(self.process_runner_until(deadline).await),
         };
 
-        if residual_events > 0 {
+        if let Ok(residual_events) = residual_result
+            && residual_events > 0
+        {
             log::debug!("Processed {residual_events} residual events during shutdown");
         }
 
         let finalize_result = self.finalize_stop().await;
 
-        if let Some(receivers) = receivers {
-            Self::drain_channels(receivers);
+        let final_dispatch = if let Some(receivers) = receivers {
+            residual_result.and_then(|_| Self::drain_final_channels(receivers))
         } else {
             self.drain_runner_pending();
-        }
+            Ok(())
+        };
 
         let mut errors = Vec::new();
         if let Err(e) = controller_stop_result {
@@ -2396,57 +2435,59 @@ impl LiveNode {
             errors.push(format!("Failed to finalize startup abort: {e}"));
         }
 
-        if errors.is_empty() {
+        let stop_result = if errors.is_empty() {
             Ok(())
         } else {
-            anyhow::bail!("{}", errors.join("; "))
-        }
+            Err(anyhow::anyhow!("{}", errors.join("; ")))
+        };
+
+        Self::shutdown_result(final_dispatch, stop_result)
     }
 
     async fn process_receivers_until(
         &mut self,
         deadline: dst::time::Instant,
         receivers: &mut RunnerReceivers<'_>,
-    ) -> usize {
+    ) -> Result<usize, actor::CallbackDispatchError> {
         let mut processed = 0;
+        let mut settle_callbacks = true;
 
         loop {
             tokio::select! {
                 biased;
 
                 () = dst::time::sleep_until(deadline) => break,
+                () = std::future::ready(()), if settle_callbacks => {
+                    settle_callbacks = drain_callbacks().await?;
+                    continue;
+                }
                 Some(message) = receivers.time_evt.recv() => {
                     let _ = AsyncRunner::handle_time_event(message);
-                    processed += 1;
                 }
                 Some(event) = receivers.system_evt.recv() => {
                     event.dispatch(|event| self.process_system_event(event));
-                    processed += 1;
                 }
                 Some(command) = receivers.system_cmd.recv() => {
                     command.dispatch(|command| self.process_system_command(command));
-                    processed += 1;
                 }
                 Some(event) = receivers.exec_evt.recv() => {
                     event.dispatch(|event| self.process_exec_event(event));
-                    processed += 1;
                 }
                 Some(command) = receivers.exec_cmd.recv() => {
                     self.process_exec_command(command);
-                    processed += 1;
                 }
                 Some(event) = receivers.data_evt.recv() => {
                     AsyncRunner::dispatch_data_event(event);
-                    processed += 1;
                 }
                 Some(command) = receivers.data_cmd.recv() => {
                     AsyncRunner::handle_data_command(command);
-                    processed += 1;
                 }
             }
+            processed += 1;
+            settle_callbacks = true;
         }
 
-        processed
+        Ok(processed)
     }
 
     async fn abort_after_trader_start_failure(
@@ -2483,6 +2524,17 @@ impl LiveNode {
         self.kernel.stop_trader();
         self.shutdown_deadline = Some(self.post_stop_deadline());
         self.handle.set_shutting_down();
+    }
+
+    // A stop deferred behind a market exit cannot complete after a fatal dispatch failure
+    fn stop_strategies_after_dispatch_failure(&self) {
+        if actor::callback_failure().is_none() || !self.kernel.trader.borrow().is_stopped() {
+            return;
+        }
+
+        if let Err(e) = self.kernel.trader.borrow_mut().stop_components() {
+            log::error!("Failed to stop components after callback dispatch failure: {e}");
+        }
     }
 
     fn post_stop_deadline(&self) -> dst::time::Instant {
@@ -2574,15 +2626,28 @@ impl LiveNode {
         }
     }
 
-    fn drain_channels(receivers: &mut RunnerReceivers<'_>) {
-        Self::drain_receivers(receivers, std::iter::empty());
+    fn drain_final_channels(
+        receivers: &mut RunnerReceivers<'_>,
+    ) -> Result<(), actor::CallbackDispatchError> {
+        Self::drain_receivers(receivers, std::iter::empty(), || {
+            while drain_callback_batch()? {}
+            Ok(())
+        })
     }
 
-    fn drain_receivers(
+    fn drain_channels(receivers: &mut RunnerReceivers<'_>) {
+        let Ok(()) = Self::drain_receivers(receivers, std::iter::empty(), || {
+            Ok::<_, std::convert::Infallible>(())
+        });
+    }
+
+    fn drain_receivers<E>(
         receivers: &mut RunnerReceivers<'_>,
         deferred_exec_events: impl ExactSizeIterator<Item = DispatchMessage<ExecutionEvent>>,
-    ) {
+        mut settle: impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
         let metrics = receivers.metrics;
+        settle()?;
         let pending = receivers.time_evt.len()
             + receivers.system_evt.len()
             + receivers.system_cmd.len()
@@ -2594,58 +2659,54 @@ impl LiveNode {
         metrics.record_final_drain(pending, 0, false);
         log::debug!("Draining shutdown queues ({pending} events initially pending)");
 
-        let mut drained = 0;
-
-        let log_progress = |processed: usize| {
-            if processed.is_multiple_of(10_000) {
-                metrics.record_final_drain(pending, processed, false);
-                log::debug!("Processed {processed} events during shutdown drain");
+        let mut drained = 0_usize;
+        let mut after_message = || {
+            drained += 1;
+            if drained.is_multiple_of(10_000) {
+                metrics.record_final_drain(pending, drained, false);
+                log::debug!("Processed {drained} events during shutdown drain");
             }
+
+            settle()
         };
 
         while let Ok(handler) = receivers.time_evt.try_recv() {
             let _ = AsyncRunner::handle_time_event(handler);
-            drained += 1;
-            log_progress(drained);
+            after_message()?;
         }
 
         while receivers.system_evt.try_recv().is_ok() {
-            drained += 1;
-            log_progress(drained);
+            after_message()?;
         }
 
         while receivers.system_cmd.try_recv().is_ok() {
-            drained += 1;
-            log_progress(drained);
+            after_message()?;
         }
 
         while let Ok(evt) = receivers.data_evt.try_recv() {
             AsyncRunner::dispatch_data_event(evt);
-            drained += 1;
-            log_progress(drained);
+            after_message()?;
         }
 
         while let Ok(cmd) = receivers.data_cmd.try_recv() {
             AsyncRunner::handle_data_command(cmd);
-            drained += 1;
-            log_progress(drained);
+            after_message()?;
         }
 
         let queued_exec_events = std::iter::from_fn(|| receivers.exec_evt.try_recv().ok());
         for evt in deferred_exec_events.chain(queued_exec_events) {
             AsyncRunner::dispatch_exec_event(evt);
-            drained += 1;
-            log_progress(drained);
+            after_message()?;
         }
 
         while let Ok(cmd) = receivers.exec_cmd.try_recv() {
             AsyncRunner::handle_trading_command(cmd);
-            drained += 1;
-            log_progress(drained);
+            after_message()?;
         }
 
         metrics.record_final_drain(pending, drained, true);
         log::debug!("Drained {drained} remaining events during shutdown");
+        Ok(())
     }
 
     fn observe_exec_event_before_dispatch(
@@ -3631,9 +3692,14 @@ mod tests {
     };
     use nautilus_common::{
         actor::{
-            self, CallbackDispatchError, DataActor, DataActorCore, data_actor::DataActorConfig,
+            self, CallbackDispatchError, DataActor, DataActorCore,
+            data_actor::DataActorConfig,
+            registry::{
+                ActorAccessError, ActorEntry, DetachedCallback, register_actor,
+                reserve_actor_detached,
+            },
         },
-        cache::Cache,
+        cache::{Cache, CacheConfig},
         clock::Clock,
         enums::SerializationEncoding,
         live::{
@@ -3655,12 +3721,15 @@ mod tests {
         msgbus::{
             self, BusMessage, BusPayloadType, MessageBusConfig, MessagingSwitchboard,
             ShareableMessageHandler, TypedHandler, TypedIntoHandler,
+            switchboard::get_event_order_topic,
         },
         nautilus_actor,
         runner::{SyncTradingCommandSender, TradingCommandSender},
+        signal::Signal,
         timer::{TimeEvent, TimeEventCallback},
     };
     use nautilus_core::{Params, UUID4, UnixNanos};
+    use nautilus_data::engine::DataEngine;
     use nautilus_execution::{
         engine::{ExecutionEngine, SnapshotAnchorer, stubs::StubExecutionClient},
         reconciliation::{RECONCILIATION_ORDER_TAG, create_inferred_fill_for_qty},
@@ -3699,6 +3768,7 @@ mod tests {
         types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
     };
     use nautilus_system::{KernelEventStore, RegisteredComponents, event_store::EventStoreConfig};
+    use nautilus_testkit::cache::TestCacheDatabaseControl;
     use nautilus_trading::{
         nautilus_strategy,
         strategy::{config::StrategyConfig, core::StrategyCore},
@@ -4026,6 +4096,7 @@ mod tests {
     struct FailingTimerActor {
         core: DataActorCore,
         received: Rc<RefCell<Vec<u64>>>,
+        stop_on_start: Option<LiveNodeHandle>,
     }
 
     nautilus_actor!(FailingTimerActor);
@@ -4037,7 +4108,7 @@ mod tests {
                 let callback = TimeEventCallback::RustLocal(Rc::new(move |_| {
                     received.borrow_mut().push(timestamp);
                     if timestamp == 17 {
-                        crate::dispatch::tests::latch_callback_failure();
+                        latch_publication_failure();
                     }
                 }));
 
@@ -4052,6 +4123,10 @@ mod tests {
                 ));
             }
 
+            if let Some(handle) = &self.stop_on_start {
+                handle.stop();
+            }
+
             Ok(())
         }
     }
@@ -4060,6 +4135,7 @@ mod tests {
     #[tokio::test]
     async fn test_callback_failure_stops_later_live_events(
         #[values(false, true)] incomplete_submission: bool,
+        #[values(false, true)] stop_on_start: bool,
     ) {
         actor::clear_callbacks().unwrap();
 
@@ -4073,7 +4149,7 @@ mod tests {
             timeout_reconciliation: Duration::ZERO,
             timeout_portfolio: Duration::ZERO,
             timeout_disconnection: Duration::ZERO,
-            delay_post_stop: Duration::ZERO,
+            delay_post_stop: Duration::from_secs(1),
             ..Default::default()
         };
 
@@ -4096,13 +4172,14 @@ mod tests {
                 ..Default::default()
             }),
             received: received.clone(),
+            stop_on_start: stop_on_start.then(|| node.handle()),
         })
         .unwrap();
 
         let result = node.run_with_mode(NodeRunMode::Hosted).await;
 
         let error = result.unwrap_err();
-        assert!(error.to_string().contains("Callback delivery unwound"));
+        assert!(error.to_string().contains("Callback publication unwound"));
 
         if incomplete_submission {
             assert!(error.to_string().contains("O-CALLBACK-UNRESOLVED"));
@@ -4116,15 +4193,209 @@ mod tests {
 
         assert_eq!(
             error.downcast_ref::<CallbackDispatchError>(),
-            Some(&CallbackDispatchError::DeliveryUnwound)
+            Some(&CallbackDispatchError::PublicationUnwound)
         );
         assert_eq!(*received.borrow(), [17]);
         assert_eq!(state, NodeState::Stopped);
         assert_eq!(final_drain, None);
         assert!(trader_stopped);
-        assert_eq!(failure, Some(CallbackDispatchError::DeliveryUnwound));
+        assert_eq!(failure, Some(CallbackDispatchError::PublicationUnwound));
         assert_eq!(actor::callback_failure(), None);
         assert_eq!(actor::clear_callbacks(), Ok(()));
+    }
+
+    const TURN_ACTOR_ID: &str = "TURN-ACTOR";
+    const TURN_FAILURE_TOPIC: &str = "turn.failure";
+
+    #[derive(Debug)]
+    struct TurnActor;
+
+    impl Actor for TurnActor {
+        fn id(&self) -> Ustr {
+            Ustr::from(TURN_ACTOR_ID)
+        }
+
+        fn handle(&mut self, _msg: &dyn Any) {}
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    // Stands in for a queued author callback and records what it observes when delivered
+    struct TurnCallback {
+        observe: Option<Box<dyn FnOnce() -> String>>,
+        trace: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl DetachedCallback<TurnActor> for TurnCallback {
+        type Invocation = Box<dyn FnOnce() -> String>;
+
+        fn prepare(&mut self, _actor: &mut TurnActor, _current: bool) -> Option<Self::Invocation> {
+            self.observe.take()
+        }
+
+        fn invoke(&mut self, observe: Self::Invocation, _is_current: impl Fn() -> bool) {
+            self.trace.borrow_mut().push(observe());
+        }
+    }
+
+    fn queue_turn_callback(
+        trace: &Rc<RefCell<Vec<String>>>,
+        observe: impl FnOnce() -> String + 'static,
+    ) {
+        reserve_actor_detached::<TurnActor, TurnCallback>(Ustr::from(TURN_ACTOR_ID), 0)
+            .expect("callback admission")
+            .commit(TurnCallback {
+                observe: Some(Box::new(observe)),
+                trace: trace.clone(),
+            });
+    }
+
+    // Latches a callback dispatch failure from inside a subscriber
+    fn latch_publication_failure() {
+        msgbus::subscribe_any(
+            TURN_FAILURE_TOPIC.into(),
+            ShareableMessageHandler::from_any(|_: &dyn Any| panic!("simulated subscriber failure")),
+            None,
+        );
+        let result =
+            std::panic::catch_unwind(|| msgbus::publish_any(TURN_FAILURE_TOPIC.into(), &0));
+
+        assert!(result.is_err());
+        assert_eq!(
+            actor::callback_failure(),
+            Some(CallbackDispatchError::PublicationUnwound)
+        );
+    }
+
+    // Returns a node with a cached external order and that order's first two events
+    fn reconciliation_turn_fixture(name: &str) -> (LiveNode, OrderAny, [OrderEventAny; 2]) {
+        actor::clear_callbacks().unwrap();
+        let (node, _, _) = position_fill_test_fixture(name, Quantity::from("1.0"));
+        let account_id = AccountId::from("TEST-001");
+        let instrument = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
+        node.kernel
+            .cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .strategy_id(StrategyId::external())
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("O-TURN"))
+            .quantity(Quantity::from("1.000000"))
+            .tags(vec![Ustr::from(RECONCILIATION_ORDER_TAG)])
+            .build();
+        node.kernel
+            .cache
+            .borrow_mut()
+            .add_order(
+                order.clone(),
+                None,
+                Some(ClientId::from("POSITION-FILLS")),
+                false,
+            )
+            .unwrap();
+        let submitted = TestOrderEventStubs::submitted(&order, account_id);
+        let accepted =
+            TestOrderEventStubs::accepted(&order, account_id, VenueOrderId::from("V-TURN"));
+        (node, order, [submitted, accepted])
+    }
+
+    fn order_status(node: &LiveNode, order: &OrderAny) -> OrderStatus {
+        node.kernel
+            .cache
+            .borrow()
+            .order(&order.client_order_id())
+            .unwrap()
+            .status()
+    }
+
+    #[rstest]
+    #[case::one_callback_per_event(1, 4)]
+    #[case::one_bounded_batch_per_event(1025, 2050)]
+    fn test_reconciliation_events_deliver_callbacks_before_the_next_event(
+        #[case] callbacks_per_event: usize,
+        #[case] traced_by_turns: usize,
+    ) {
+        let (mut node, order, events) = reconciliation_turn_fixture("ReconciliationTurnNode");
+        register_actor(TurnActor);
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let observed = trace.clone();
+        let cache = node.kernel.cache.clone();
+        msgbus::subscribe_order_events(
+            get_event_order_topic(order.strategy_id()).into(),
+            TypedHandler::from(move |event: &OrderEventAny| {
+                let kind = format!("{:?}", event.event_type());
+                observed.borrow_mut().push(format!("published {kind}"));
+
+                for _ in 0..callbacks_per_event {
+                    let cache = cache.clone();
+                    let kind = kind.clone();
+                    let client_order_id = event.client_order_id();
+                    queue_turn_callback(&observed, move || {
+                        let status = cache.borrow().order(&client_order_id).unwrap().status();
+                        format!("delivered {kind} with order {status}")
+                    });
+                }
+            }),
+            None,
+        );
+
+        node.process_reconciliation_events(&events);
+        let traced = trace.borrow().len();
+        let pending = actor::drain_callbacks(usize::MAX);
+        node.dispose();
+
+        // Each turn delivers one batch of 1,024; the rest stays queued for the running loop
+        let before_accepted = callbacks_per_event.min(1024);
+        let mut expected = vec!["published Submitted"];
+        expected.extend(vec![
+            "delivered Submitted with order SUBMITTED";
+            before_accepted
+        ]);
+        expected.push("published Accepted");
+        expected.extend(vec![
+            "delivered Submitted with order ACCEPTED";
+            callbacks_per_event - before_accepted
+        ]);
+        expected.extend(vec![
+            "delivered Accepted with order ACCEPTED";
+            callbacks_per_event
+        ]);
+        assert_eq!(*trace.borrow(), expected);
+        assert_eq!(traced, traced_by_turns);
+        assert_eq!(pending, Ok(false));
+    }
+
+    #[rstest]
+    fn test_reconciliation_batch_finishes_after_a_latched_failure() {
+        let (mut node, order, events) = reconciliation_turn_fixture("ReconciliationFailureNode");
+        let published = Rc::new(RefCell::new(Vec::new()));
+        let observed = published.clone();
+        msgbus::subscribe_order_events(
+            get_event_order_topic(order.strategy_id()).into(),
+            TypedHandler::from(move |event: &OrderEventAny| {
+                observed
+                    .borrow_mut()
+                    .push(format!("{:?}", event.event_type()));
+
+                if matches!(event, OrderEventAny::Submitted(_)) {
+                    latch_publication_failure();
+                }
+            }),
+            None,
+        );
+
+        node.process_reconciliation_events(&events);
+        let failure = actor::callback_failure();
+        let status = order_status(&node, &order);
+        node.dispose();
+
+        assert_eq!(failure, Some(CallbackDispatchError::PublicationUnwound));
+        assert_eq!(*published.borrow(), ["Submitted", "Accepted"]);
+        assert_eq!(status, OrderStatus::Accepted);
     }
 
     #[rstest]
@@ -4692,11 +4963,15 @@ mod tests {
         assert_eq!(requests.load(Ordering::SeqCst), 1);
     }
 
-    #[rstest]
-    #[tokio::test]
-    async fn test_start_publishes_socket_change_after_actor_subscribes() {
+    fn startup_socket_node(
+        trader_id: &str,
+    ) -> (
+        LiveNode,
+        Rc<RefCell<Vec<SocketStateChanged>>>,
+        SocketStateChange,
+    ) {
         let config = LiveNodeConfig {
-            trader_id: TraderId::from("SOCKET-STARTUP-001"),
+            trader_id: TraderId::from(trader_id),
             exec_engine: crate::config::LiveExecutionEngineConfig {
                 reconciliation: false,
                 ..Default::default()
@@ -4726,6 +5001,14 @@ mod tests {
             .send(SystemEvent::SocketState(change))
             .unwrap();
 
+        (node, received, change)
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_start_publishes_socket_change_after_actor_subscribes() {
+        let (mut node, received, change) = startup_socket_node("SOCKET-STARTUP-001");
+
         node.start().await.unwrap();
 
         {
@@ -4742,6 +5025,224 @@ mod tests {
         }
 
         node.stop().await.unwrap();
+        node.dispose();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_start_rejects_queued_delivery_before_startup(
+        #[values(false, true)] restart: bool,
+    ) {
+        let (mut node, received, _) = startup_socket_node("QUEUED-START-001");
+
+        node.cache_database_factory = Some(Box::new(StartupCacheFactory));
+        let queued_delivery = actor::QueuedCallbackScope::enter();
+        let error = node.start().await.unwrap_err();
+        assert!(node.has_pending_cache_database());
+        let rejected_state = node.state();
+        let stop_error = node.stop().await.unwrap_err();
+        drop(queued_delivery);
+
+        if restart {
+            node.start().await.unwrap();
+            let queued_delivery = actor::QueuedCallbackScope::enter();
+            let running_error = node.start().await.unwrap_err();
+            drop(queued_delivery);
+            assert_eq!(running_error.to_string(), error.to_string());
+            node.stop().await.unwrap();
+        }
+
+        node.dispose();
+
+        assert_eq!(
+            error.to_string(),
+            "Queued callback delivery is selected but LiveNode::start() does not run an event loop to deliver callbacks; use LiveNode::run()"
+        );
+        assert_eq!(rejected_state, NodeState::Idle);
+        assert_eq!(stop_error.to_string(), "Not running");
+        assert_eq!(received.borrow().len(), usize::from(restart));
+        assert_eq!(node.state(), NodeState::Stopped);
+    }
+
+    #[derive(Debug)]
+    struct StartupCacheFactory;
+
+    #[async_trait::async_trait]
+    impl CacheDatabaseFactory for StartupCacheFactory {
+        async fn create(
+            &self,
+            _: TraderId,
+            _: UUID4,
+            _: CacheConfig,
+        ) -> anyhow::Result<Box<dyn CacheDatabaseAdapter>> {
+            let (database, _) = TestCacheDatabaseControl::create();
+            Ok(Box::new(database))
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_run_accepts_queued_delivery(#[values(false, true)] hosted: bool) {
+        let (mut node, received, _) = startup_socket_node("QUEUED-RUN-001");
+        let handle = node.handle();
+        let stop = async {
+            while !handle.is_running() {
+                tokio::task::yield_now().await;
+            }
+
+            handle.stop();
+        };
+
+        let run = async {
+            if hosted {
+                node.run_with_mode(NodeRunMode::Hosted).await
+            } else {
+                node.run().await
+            }
+        };
+
+        let queued_delivery = actor::QueuedCallbackScope::enter();
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(run, stop) })
+                .await
+                .expect("queued run and handle stop should finish");
+        result.unwrap();
+        assert!(actor::callbacks_queued());
+
+        assert_eq!(node.state(), NodeState::Stopped);
+        assert_eq!(received.borrow().len(), 1);
+
+        node.dispose();
+        drop(queued_delivery);
+    }
+
+    #[derive(Debug)]
+    struct SocketSignalStrategy {
+        core: StrategyCore,
+        data_engine: Rc<RefCell<DataEngine>>,
+        exec_engine: Rc<RefCell<ExecutionEngine>>,
+        trace: Rc<RefCell<Vec<String>>>,
+        panic_on_socket: bool,
+    }
+
+    nautilus_strategy!(SocketSignalStrategy);
+
+    impl DataActor for SocketSignalStrategy {
+        fn on_start(&mut self) -> anyhow::Result<()> {
+            self.record("start");
+            self.subscribe_socket_state(None, None, None);
+            self.subscribe_signal("socket", None);
+            Ok(())
+        }
+
+        #[expect(
+            clippy::panic_in_result_fn,
+            reason = "the unwind case requires a panic inside the socket hook"
+        )]
+        fn on_socket_state(&mut self, event: &SocketStateChanged) -> anyhow::Result<()> {
+            self.record("socket");
+            assert!(!self.panic_on_socket, "socket hook panic");
+
+            for ordinal in 0..1025 {
+                self.publish_signal("socket", ordinal.to_string(), event.ts_event);
+            }
+
+            self.record("socket returned");
+            Ok(())
+        }
+
+        fn on_signal(&mut self, signal: &Signal) -> anyhow::Result<()> {
+            self.record(&signal.value);
+            if signal.value == "1024" {
+                self.shutdown_system(None);
+                self.record("shutdown requested");
+            }
+
+            Ok(())
+        }
+
+        #[expect(
+            clippy::panic_in_result_fn,
+            reason = "disposal logs hook errors, so a failed assertion must panic"
+        )]
+        fn on_stop(&mut self) -> anyhow::Result<()> {
+            if self.panic_on_socket {
+                // Disposal stops the trader after the run has unwound
+                assert!(!actor::callbacks_queued());
+            } else {
+                self.record("stop");
+            }
+
+            Ok(())
+        }
+    }
+
+    impl SocketSignalStrategy {
+        fn record(&self, value: &str) {
+            let entry = ActorEntry::<Self>::find(&self.actor_id().inner()).unwrap();
+            assert_eq!(entry.read(|_| ()), Err(ActorAccessError::Busy));
+            assert!(self.data_engine.try_borrow_mut().is_ok());
+            assert!(self.exec_engine.try_borrow_mut().is_ok());
+            assert!(self.cache_rc().try_borrow_mut().is_ok());
+            self.trace.borrow_mut().push(value.to_owned());
+        }
+    }
+
+    #[rstest]
+    #[case::owned(false, false)]
+    #[case::hosted(true, false)]
+    #[case::unwind(true, true)]
+    #[tokio::test]
+    async fn test_run_scopes_queued_delivery(#[case] hosted: bool, #[case] panic_on_socket: bool) {
+        use std::panic::AssertUnwindSafe;
+
+        use futures_util::FutureExt;
+
+        let (mut node, received, _) = startup_socket_node("QUEUED-RUN-001");
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        node.add_strategy(SocketSignalStrategy {
+            core: StrategyCore::new(StrategyConfig::default()),
+            data_engine: node.kernel.data_engine.clone(),
+            exec_engine: node.kernel.exec_engine.clone(),
+            trace: trace.clone(),
+            panic_on_socket,
+        })
+        .unwrap();
+
+        assert!(!actor::callbacks_queued());
+
+        let run = async {
+            if hosted {
+                node.run_with_mode(NodeRunMode::Hosted).await
+            } else {
+                node.run().await
+            }
+        };
+
+        let result =
+            tokio::time::timeout(Duration::from_secs(5), AssertUnwindSafe(run).catch_unwind())
+                .await
+                .expect("socket signal should stop the node");
+        assert!(!actor::callbacks_queued());
+
+        if panic_on_socket {
+            let panic = result.unwrap_err();
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"socket hook panic"));
+            assert_eq!(*trace.borrow(), ["start", "socket"]);
+        } else {
+            result.unwrap().unwrap();
+            assert_eq!(node.state(), NodeState::Stopped);
+            assert_eq!(received.borrow().len(), 1);
+            let mut expected = vec![
+                "start".to_owned(),
+                "socket".to_owned(),
+                "socket returned".to_owned(),
+            ];
+            expected.extend((0..1025).map(|ordinal| ordinal.to_string()));
+            expected.extend(["shutdown requested".to_owned(), "stop".to_owned()]);
+            assert_eq!(*trace.borrow(), expected);
+        }
+
         node.dispose();
     }
 
@@ -9242,6 +9743,79 @@ mod tests {
         let status = node.await_engines_connected(deadline).await;
 
         assert_eq!(status, EngineConnectionStatus::ShutdownRequested);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_run_polls_ready_timer_between_callback_batches() {
+        let (mut node, _, _) = startup_socket_node("BATCH-001");
+        let handle = node.handle();
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        register_actor(TurnActor);
+
+        let driver = async {
+            while !handle.is_running() {
+                tokio::task::yield_now().await;
+            }
+
+            let queued = trace.clone();
+
+            let publish = TimeEventCallback::RustLocal(Rc::new(move |_| {
+                for ordinal in 0..1025 {
+                    queue_turn_callback(&queued, move || ordinal.to_string());
+                }
+            }));
+
+            let observed = trace.clone();
+            let stop = TimeEventCallback::RustLocal(Rc::new(move |_| {
+                observed.borrow_mut().push("timer".to_string());
+                handle.stop();
+            }));
+
+            let sender = nautilus_common::runner::get_time_event_sender();
+
+            for callback in [publish, stop] {
+                let event = TimeEvent::new("ready".into(), UUID4::new(), 0.into(), 0.into());
+                sender.send(TimeEventMessage::new(event, callback));
+            }
+        };
+
+        let (result, ()) = tokio::join!(node.run_with_mode(NodeRunMode::Hosted), driver);
+        result.unwrap();
+        let mut expected: Vec<_> = (0..1025).map(|ordinal| ordinal.to_string()).collect();
+        expected.insert(1024, "timer".to_string());
+        assert_eq!(*trace.borrow(), expected);
+        node.dispose();
+    }
+
+    #[rstest]
+    fn test_final_callback_settles_before_first_buffered_timer() {
+        let runner = AsyncRunner::new();
+        runner.bind_senders();
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        register_actor(TurnActor);
+        queue_turn_callback(&trace, || "callback".to_string());
+        let observed = trace.clone();
+        let timer = TimeEventCallback::RustLocal(Rc::new(move |_| {
+            observed.borrow_mut().push("timer".to_string());
+        }));
+
+        let event = TimeEvent::new("drain".into(), UUID4::new(), 0.into(), 0.into());
+        nautilus_common::runner::get_time_event_sender().send(TimeEventMessage::new(event, timer));
+
+        let mut channels = runner.take_channels();
+        LiveNode::drain_final_channels(&mut RunnerReceivers {
+            time_evt: &mut channels.time_evt_rx,
+            system_evt: &mut channels.system_evt_rx,
+            system_cmd: &mut channels.system_cmd_rx,
+            exec_evt: &mut channels.exec_evt_rx,
+            exec_cmd: &mut channels.exec_cmd_rx,
+            data_evt: &mut channels.data_evt_rx,
+            data_cmd: &mut channels.data_cmd_rx,
+            metrics: &RunnerMetrics::default(),
+        })
+        .unwrap();
+
+        assert_eq!(*trace.borrow(), ["callback", "timer"]);
     }
 
     #[rstest]
@@ -14006,6 +14580,7 @@ mod tests {
 
                 let error = node.run_with_mode(NodeRunMode::Hosted).await.unwrap_err();
 
+                assert!(!actor::callbacks_queued());
                 assert_eq!(
                     error.to_string(),
                     "invalid LiveNodeConfig.timeout_connection: duration exceeds the monotonic deadline range"
@@ -14170,7 +14745,7 @@ mod tests {
             (client, started, completed)
         }
 
-        #[derive(Debug)]
+        #[derive(Debug, Default)]
         struct ShutdownClient {
             connected: bool,
             retain: bool,
@@ -14507,6 +15082,97 @@ mod tests {
         }
 
         #[rstest]
+        #[tokio::test(start_paused = true)]
+        async fn test_final_callback_settles_in_channel_order(#[values(false, true)] fatal: bool) {
+            const FIRST_BATCH: usize = 1024;
+
+            let client = ShutdownClient::default();
+            let disconnect_event = client.disconnect_event.clone();
+            let account_id = client.account_id();
+            let (mut node, order) =
+                shutdown_node(SubmissionRecoveryPolicy::RetainUnresolved, client, false);
+            let venue_order_id = VenueOrderId::from("V-SHUTDOWN");
+            *disconnect_event.borrow_mut() = Some(TestOrderEventStubs::accepted(
+                &order,
+                account_id,
+                venue_order_id,
+            ));
+            let canceled = TestOrderEventStubs::canceled(&order, account_id, Some(venue_order_id));
+            let exec_engine = node.kernel.exec_engine.clone();
+            let cache = node.kernel.cache.clone();
+            let trace = Rc::new(RefCell::new(Vec::<String>::new()));
+            let observed = trace.clone();
+
+            register_actor(TurnActor);
+            msgbus::subscribe_order_events(
+                get_event_order_topic(order.strategy_id()).into(),
+                TypedHandler::from(move |event: &OrderEventAny| {
+                    observed
+                        .borrow_mut()
+                        .push(format!("{:?}", event.event_type()));
+
+                    if matches!(event, OrderEventAny::Accepted(_)) {
+                        for ordinal in 0..FIRST_BATCH {
+                            queue_turn_callback(&observed, move || ordinal.to_string());
+                        }
+
+                        let canceled = canceled.clone();
+                        let exec_engine = exec_engine.clone();
+                        let cache = cache.clone();
+                        queue_turn_callback(&observed, move || {
+                            assert!(exec_engine.try_borrow_mut().is_ok());
+                            assert!(cache.try_borrow_mut().is_ok());
+                            get_data_event_sender().send(stub_data_event()).unwrap();
+                            get_exec_event_sender()
+                                .send(ExecutionEvent::Order(canceled))
+                                .unwrap();
+
+                            if fatal {
+                                latch_publication_failure();
+                            }
+
+                            "callback".to_string()
+                        });
+                    }
+                }),
+                None,
+            );
+
+            let handle = node.handle();
+            let stop = async {
+                while !handle.is_running() {
+                    tokio::task::yield_now().await;
+                }
+
+                handle.stop();
+            };
+
+            let (result, ()) = tokio::join!(node.run_with_mode(NodeRunMode::Hosted), stop);
+
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("Submission recovery incomplete at shutdown"));
+            assert_eq!(error.contains("Callback publication unwound"), fatal);
+            assert_eq!(node.kernel.data_engine().data_count(), 0);
+
+            let mut expected = vec!["Accepted".to_string()];
+            expected.extend((0..FIRST_BATCH).map(|ordinal| ordinal.to_string()));
+            expected.push("callback".to_string());
+
+            if fatal {
+                assert_eq!(
+                    actor::callback_failure(),
+                    Some(CallbackDispatchError::PublicationUnwound)
+                );
+            } else {
+                expected.push("Canceled".to_string());
+                assert_eq!(actor::callback_failure(), None);
+            }
+
+            assert_eq!(*trace.borrow(), expected);
+            node.dispose();
+        }
+
+        #[rstest]
         #[tokio::test]
         async fn test_submission_shutdown_late_fill_completes_managed_exit(
             #[values(false, true)] hosted: bool,
@@ -14609,6 +15275,188 @@ mod tests {
             node.dispose();
         }
 
+        #[derive(Debug)]
+        struct ManagedStopStrategy {
+            core: StrategyCore,
+            trace: Rc<RefCell<Vec<&'static str>>>,
+            exit_started: Rc<tokio::sync::Notify>,
+            disconnect_event: Rc<RefCell<Option<OrderEventAny>>>,
+        }
+
+        impl DataActor for ManagedStopStrategy {
+            fn on_stop(&mut self) -> anyhow::Result<()> {
+                // The client takes its disconnect event when it disconnects
+                self.trace
+                    .borrow_mut()
+                    .push(if self.disconnect_event.borrow().is_some() {
+                        "stop"
+                    } else {
+                        "stop after disconnect"
+                    });
+
+                Ok(())
+            }
+        }
+
+        nautilus_strategy!(ManagedStopStrategy, {
+            fn on_market_exit(&mut self) {
+                self.trace.borrow_mut().push("market_exit");
+                self.exit_started.notify_one();
+            }
+
+            fn post_market_exit(&mut self) {
+                self.trace.borrow_mut().push("post_market_exit");
+            }
+
+            fn on_order_accepted(&mut self, _event: OrderAccepted) {
+                self.trace.borrow_mut().push("order_accepted");
+            }
+        });
+
+        #[rstest]
+        #[tokio::test(start_paused = true)]
+        async fn test_callback_failure_stops_managed_strategies(
+            #[values("running", "exiting", "final_pass")] failure_point: &str,
+        ) {
+            let client = ShutdownClient::default();
+            let disconnect_event = client.disconnect_event.clone();
+            let account_id = client.account_id();
+            let client_id = client.client_id();
+            let (mut node, order) =
+                shutdown_node(SubmissionRecoveryPolicy::ResolveLocally, client, true);
+
+            *disconnect_event.borrow_mut() =
+                Some(TestOrderEventStubs::canceled(&order, account_id, None));
+
+            if failure_point == "final_pass" {
+                msgbus::subscribe_order_events(
+                    get_event_order_topic(order.strategy_id()).into(),
+                    TypedHandler::from(|event: &OrderEventAny| {
+                        if matches!(event, OrderEventAny::Canceled(_)) {
+                            latch_publication_failure();
+                        }
+                    }),
+                    None,
+                );
+            }
+
+            let strategy_id = StrategyId::from("MANAGED-002");
+            let trace = Rc::new(RefCell::new(Vec::new()));
+            let exit_started = Rc::new(tokio::sync::Notify::new());
+            node.add_strategy(ManagedStopStrategy {
+                core: StrategyCore::new(StrategyConfig {
+                    strategy_id: Some(strategy_id),
+                    manage_stop: true,
+                    manage_gtd_expiry: true,
+                    market_exit_interval_ms: 5,
+                    market_exit_max_attempts: 100,
+                    ..Default::default()
+                }),
+                trace: trace.clone(),
+                exit_started: exit_started.clone(),
+                disconnect_event,
+            })
+            .unwrap();
+
+            // An open GTD order arms the expiry timer at start and keeps the market exit pending
+            let expire_time =
+                UnixNanos::from(node.kernel.generate_timestamp_ns().as_u64() + 3_600_000_000_000);
+            let gtd_order = OrderTestBuilder::new(OrderType::Limit)
+                .trader_id(node.trader_id())
+                .strategy_id(strategy_id)
+                .client_order_id(ClientOrderId::from("O-MANAGED-GTD"))
+                .instrument_id(order.instrument_id())
+                .quantity(Quantity::from("1.000"))
+                .price(Price::from("90.00"))
+                .time_in_force(TimeInForce::Gtd)
+                .expire_time(expire_time)
+                .build();
+            let accepted = TestOrderEventStubs::accepted(
+                &gtd_order,
+                account_id,
+                VenueOrderId::from("V-MANAGED-GTD"),
+            );
+
+            {
+                let mut cache = node.kernel.cache.borrow_mut();
+                cache
+                    .add_order(gtd_order.clone(), None, Some(client_id), false)
+                    .unwrap();
+                cache
+                    .update_order(&TestOrderEventStubs::submitted(&gtd_order, account_id))
+                    .unwrap();
+                cache.update_order(&accepted).unwrap();
+            }
+
+            let handle = node.handle();
+            let fail = async {
+                while !handle.is_running() {
+                    tokio::task::yield_now().await;
+                }
+
+                if failure_point != "running" {
+                    handle.stop();
+                    exit_started.notified().await;
+                }
+
+                if failure_point == "exiting" {
+                    latch_publication_failure();
+                    // Wakes the loop so that its next drain reports the failure
+                    get_data_event_sender().send(stub_data_event()).unwrap();
+                } else if failure_point == "running" {
+                    latch_publication_failure();
+                }
+            };
+
+            let (result, ()) = tokio::join!(node.run_with_mode(NodeRunMode::Hosted), fail);
+
+            let error = result.unwrap_err();
+            let trace_after_run = trace.borrow().clone();
+            let topic = get_event_order_topic(strategy_id);
+            msgbus::publish_order_event(topic, &accepted);
+            let entry = ActorEntry::<ManagedStopStrategy>::find(&strategy_id.inner()).unwrap();
+
+            let (is_exiting, has_gtd_timer, timer_names) = entry
+                .step(|strategy| {
+                    (
+                        strategy.is_exiting(),
+                        strategy.has_gtd_expiry_timer(&gtd_order.client_order_id()),
+                        strategy.clock().timer_names(),
+                    )
+                })
+                .unwrap();
+
+            let strategy_states = [
+                component_state(&order.strategy_id().inner()).unwrap(),
+                component_state(&strategy_id.inner()).unwrap(),
+            ];
+
+            let failure = actor::callback_failure();
+            node.dispose();
+
+            assert_eq!(error.to_string(), "Callback publication unwound");
+            assert_eq!(
+                error.downcast_ref::<CallbackDispatchError>(),
+                Some(&CallbackDispatchError::PublicationUnwound)
+            );
+            assert_eq!(failure, Some(CallbackDispatchError::PublicationUnwound));
+            assert_eq!(node.state(), NodeState::Stopped);
+            assert_eq!(strategy_states, [ComponentState::Stopped; 2]);
+            assert!(!is_exiting);
+            assert!(!has_gtd_timer);
+            assert_eq!(timer_names, Vec::<String>::new());
+            assert_eq!(
+                trace_after_run,
+                match failure_point {
+                    "running" => vec!["stop"],
+                    "exiting" => vec!["market_exit", "stop"],
+                    _ => vec!["market_exit", "stop after disconnect"],
+                }
+            );
+            assert_eq!(*trace.borrow(), trace_after_run);
+            assert_eq!(actor::clear_callbacks(), Ok(()));
+        }
+
         #[cfg(feature = "python")]
         #[derive(Debug)]
         struct FailingStopActor {
@@ -14622,7 +15470,7 @@ mod tests {
         impl DataActor for FailingStopActor {
             fn on_stop(&mut self) -> anyhow::Result<()> {
                 let callback = TimeEventCallback::RustLocal(Rc::new(move |_| {
-                    crate::dispatch::tests::latch_callback_failure();
+                    super::latch_publication_failure();
                 }));
 
                 nautilus_common::runner::get_time_event_sender().send(TimeEventMessage::new(
@@ -14723,7 +15571,7 @@ async def exercise():
             error = error.__cause__
         incomplete = [e for e in causes if "Submission recovery incomplete at shutdown" in str(e)]
         assert bool(incomplete) == retain, repr(causes)
-        callbacks = [e for e in causes if "Callback delivery unwound" in str(e)]
+        callbacks = [e for e in causes if "Callback publication unwound" in str(e)]
         assert bool(callbacks) == callback_failure, repr(causes)
         if retain:
             assert "O-SHUTDOWN" in str(incomplete[0])

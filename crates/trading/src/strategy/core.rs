@@ -422,6 +422,13 @@ impl StrategyCore {
         self.pending_stop = false;
         self.market_exit_attempts = 0;
     }
+
+    /// Cancels every strategy-managed good-till-date expiry and releases its order ID.
+    pub fn cancel_gtd_expiries(&mut self) {
+        for timer_name in std::mem::take(&mut self.gtd_timers).into_values() {
+            self.clock_mut().cancel_timer(timer_name.as_str());
+        }
+    }
 }
 
 impl DataActorNative for StrategyCore {

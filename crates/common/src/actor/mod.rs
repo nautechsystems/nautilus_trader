@@ -21,7 +21,7 @@
 
 #![allow(unsafe_code)]
 
-use std::{any::Any, fmt::Debug};
+use std::{any::Any, fmt::Debug, marker::PhantomData, rc::Rc};
 
 use ustr::Ustr;
 
@@ -31,9 +31,9 @@ pub mod data_actor;
 pub mod indicators;
 pub mod registry;
 
-mod access;
+pub(crate) mod access;
+
 mod dispatch;
-mod invocation;
 mod requests;
 mod storage;
 
@@ -49,6 +49,8 @@ pub(crate) use dispatch::{ChainContext, PublicationScope};
 pub(crate) use dispatch::{SendChainContext, collect_command_contexts};
 #[cfg(feature = "python")]
 pub(crate) use requests::ResponseScope;
+#[doc(hidden)]
+pub use storage::Payload as CallbackPayload;
 
 pub use crate::component::Component;
 
@@ -71,11 +73,62 @@ pub fn drain_callbacks(budget: usize) -> Result<bool, CallbackDispatchError> {
     Ok(result.status == dispatch::DrainStatus::BudgetExhausted)
 }
 
+/// Selects queued delivery of canonical actor callbacks on this thread until dropped.
+///
+/// Synchronous delivery is the default. A runtime that selects queued delivery must drain
+/// callbacks at its completed-operation boundaries. Queued delivery holds checked access to a
+/// native actor for the whole handler. For a Python component, it holds checked access only to
+/// prepare each hook, and releases it before the hook runs.
+///
+/// Enter and drop the scope only while no callbacks are pending. A synchronous delivery made
+/// after the change would overtake work queued before it. Dropping the scope restores the
+/// owning thread's previous selection.
+#[doc(hidden)]
+#[derive(Debug)]
+#[must_use]
+pub struct QueuedCallbackScope {
+    previously_queued: bool,
+    owning_thread: PhantomData<Rc<()>>,
+}
+
+impl QueuedCallbackScope {
+    /// Selects queued delivery on this thread until the scope ends.
+    pub fn enter() -> Self {
+        let previously_queued = callbacks_queued();
+        dispatch::set_queued(true);
+
+        Self {
+            previously_queued,
+            owning_thread: PhantomData,
+        }
+    }
+}
+
+impl Drop for QueuedCallbackScope {
+    fn drop(&mut self) {
+        dispatch::set_queued(self.previously_queued);
+    }
+}
+
+/// Returns whether queued delivery of canonical actor callbacks is selected on this thread.
+#[doc(hidden)]
+#[must_use]
+pub fn callbacks_queued() -> bool {
+    dispatch::queued()
+}
+
 /// Returns the first fatal callback dispatch error on this thread.
 #[doc(hidden)]
 #[must_use]
 pub fn callback_failure() -> Option<CallbackDispatchError> {
     dispatch::failure()
+}
+
+/// Stops callback admission and delivery when a panic escapes a runtime operation.
+/// An earlier failure stays latched until teardown releases the pending work.
+#[doc(hidden)]
+pub fn fail_callback_runtime() {
+    dispatch::record_failure(CallbackDispatchError::RuntimeUnwound);
 }
 
 /// Releases queued callback captures and resets dispatch accounting at a safe boundary.

@@ -4699,7 +4699,9 @@ fn test_handle_ouo_partial_fill_resizes_open_sibling() {
 }
 
 #[rstest]
-fn test_handle_ouo_update_after_source_filled_leaves_sibling_to_fill_event() {
+fn test_handle_ouo_update_after_source_filled_leaves_sibling_to_fill_event(
+    #[values(false, true)] replayed: bool,
+) {
     let (clock, cache) = create_test_components();
     let mut manager = OrderManager::new(clock, cache.clone(), false);
     let instrument = InstrumentAny::CurrencyPair(audusd_sim());
@@ -4742,6 +4744,10 @@ fn test_handle_ouo_update_after_source_filled_leaves_sibling_to_fill_event() {
         "T-OUO",
         Quantity::from(100_000),
     );
+
+    if replayed {
+        cache.borrow_mut().update_order(&updated).unwrap();
+    }
 
     let update_actions = manager.handle_event(&updated);
     let fill_actions = manager.handle_event(&filled);
@@ -4840,6 +4846,95 @@ fn test_handle_ouo_reconciliation_update_closing_source_cancels_sibling() {
     assert_eq!(status, OrderStatus::Filled);
     assert!(matches!(
         actions.as_slice(),
+        [OrderManagerAction::CancelLocal(order)] if order.client_order_id() == sibling_id
+    ));
+}
+
+#[rstest]
+#[case::amendment_then_closing_update(false)]
+#[case::closing_update_replayed(true)]
+fn test_handle_ouo_update_before_reconciliation_update_closing_source_leaves_sibling(
+    #[case] replayed: bool,
+) {
+    let (clock, cache) = create_test_components();
+    let mut manager = OrderManager::new(clock, cache.clone(), false);
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let parent_id = ClientOrderId::from("O-PARENT");
+    let sibling_id = ClientOrderId::from("O-SIBLING");
+    let parent = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .client_order_id(parent_id)
+        .side(OrderSide::Buy)
+        .price(Price::from("1.00000"))
+        .quantity(Quantity::from(100_000))
+        .contingency_type(ContingencyType::Ouo)
+        .linked_order_ids(vec![parent_id, sibling_id])
+        .submit(true)
+        .build();
+    let sibling = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .client_order_id(sibling_id)
+        .side(OrderSide::Sell)
+        .price(Price::from("1.00100"))
+        .quantity(Quantity::from(100_000))
+        .submit(true)
+        .build();
+    cache
+        .borrow_mut()
+        .add_order(parent.clone(), None, None, false)
+        .unwrap();
+    cache
+        .borrow_mut()
+        .add_order(sibling.clone(), None, None, false)
+        .unwrap();
+    apply_accepted(&cache, &sibling, "V-SIBLING");
+    apply_accepted(&cache, &parent, "V-PARENT");
+    apply_fill(
+        &cache,
+        &sibling,
+        &instrument,
+        "T-SIBLING",
+        Quantity::from(50_000),
+    );
+    apply_fill(
+        &cache,
+        &parent,
+        &instrument,
+        "T-PARENT",
+        Quantity::from(40_000),
+    );
+
+    // Both updates reach the manager only after a reconciliation update has closed the source
+    let [amended, closing] = [(80_000, false), (40_000, true)].map(|(quantity, reconciliation)| {
+        OrderEventAny::Updated(
+            OrderUpdatedSpec::builder()
+                .trader_id(parent.trader_id())
+                .strategy_id(parent.strategy_id())
+                .instrument_id(parent.instrument_id())
+                .client_order_id(parent_id)
+                .quantity(Quantity::from(quantity))
+                .event_id(UUID4::new())
+                .venue_order_id(VenueOrderId::from("V-PARENT"))
+                .account_id(AccountId::from("ACCOUNT-001"))
+                .reconciliation(reconciliation)
+                .build(),
+        )
+    });
+
+    let first = if replayed { closing.clone() } else { amended };
+    for event in [&first, &closing] {
+        cache.borrow_mut().update_order(event).unwrap();
+    }
+
+    let status = cache.borrow().order(&parent_id).unwrap().status();
+
+    let first_actions = manager.handle_event(&first);
+    let closing_actions = manager.handle_event(&closing);
+
+    assert_eq!(status, OrderStatus::Filled);
+    assert_eq!(first_actions.is_empty(), !replayed);
+    assert!(matches!(
+        closing_actions.as_slice(),
         [OrderManagerAction::CancelLocal(order)] if order.client_order_id() == sibling_id
     ));
 }

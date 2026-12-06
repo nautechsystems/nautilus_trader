@@ -15,20 +15,40 @@
 
 //! Python bindings for execution algorithms.
 
-use std::{cell::UnsafeCell, collections::HashMap, fmt::Debug, rc::Rc};
+use std::{
+    cell::{RefCell, UnsafeCell},
+    collections::HashMap,
+    fmt::Debug,
+    rc::Rc,
+};
 
 use jiff::Timestamp;
 use nautilus_common::{
-    actor::{DataActor, DataActorNative, data_actor::DataActorCore},
-    component::Component,
+    actor::{
+        Actor, CallbackPayload, DataActor, DataActorNative,
+        data_actor::{DataActorCore, publish_custom_data},
+        registry::{ActorEntry, FacadeMut, FacadeRef, with_actor_registry},
+    },
+    cache::Cache,
+    clock::Clock,
+    component::{Component, DetachedHook, Lifecycle, run_lifecycle, with_component_registry},
     enums::ComponentState,
-    messages::system::{QueueStateChanged, SocketStateChanged},
+    messages::{
+        execution::TradingCommand,
+        system::{QueueStateChanged, SocketStateChanged},
+    },
     python::{
         cache::PyCache,
         clock::PyClock,
+        delivery::{HookOwner, call_data_hook, queue},
+        entry::{
+            call_on_order, call_order_list_hooks, direct_call_error, failure, lifecycle_hook,
+            lifecycle_hook_name,
+        },
         logging::{PyLogger, format_exception},
-        wrappers::get_python_message_bus,
+        wrappers::{get_python_message_bus, retain_python_wrapper},
     },
+    reject_direct_hooks,
     runner::SystemChannel,
     signal::Signal,
     timer::TimeEvent,
@@ -49,36 +69,73 @@ use nautilus_model::{
     },
     identifiers::{ActorId, ClientId, ExecAlgorithmId, PositionId, TraderId},
     orders::{LimitOrder, MarketOrder, MarketToLimitOrder, Order, OrderAny, OrderList},
-    python::{events::order::order_event_to_pyobject, orders::pyobject_to_order_any},
+    python::orders::pyobject_to_order_any,
     types::{Price, Quantity},
 };
-use nautilus_portfolio::python::PyPortfolio;
+use nautilus_portfolio::{portfolio::Portfolio, python::PyPortfolio};
 use pyo3::{
-    IntoPyObjectExt,
     prelude::*,
-    types::{PyDict, PyList, PyWeakrefReference},
+    types::{PyDict, PyWeakrefReference},
 };
 use ustr::Ustr;
 
-use crate::algorithm::{
-    EmulatedOrderSubmissionError, ExecutionAlgorithm, ExecutionAlgorithmConfig,
-    ExecutionAlgorithmCore, ExecutionAlgorithmNative, ImportableExecutionAlgorithmConfig,
+use crate::{
+    algorithm::{
+        EmulatedOrderSubmissionError, ExecutionAlgorithm, ExecutionAlgorithmConfig,
+        ExecutionAlgorithmCore, ExecutionAlgorithmNative, ImportableExecutionAlgorithmConfig,
+        Primary, begin_execute, maintain_order_event, maintain_position_event,
+    },
+    python::delivery::{Backend, Callback, Event, call_aggregate_hook, call_specific_hook},
 };
 
 /// Inner state of `PyExecutionAlgorithm`, shared by the Python and Rust registries.
 pub struct PyExecutionAlgorithmInner {
     core: ExecutionAlgorithmCore,
-    py_self: Option<Py<PyWeakrefReference>>,
+    py_self: Option<Rc<Py<PyWeakrefReference>>>,
     config: Option<Py<PyAny>>,
     logger: PyLogger,
 }
 
 impl PyExecutionAlgorithmInner {
-    // The trader owns the wrapper for as long as the algorithm stays registered, so a collected
-    // wrapper propagates as an error rather than a skipped callback.
-    fn python_instance(&self) -> PyResult<Option<Py<PyAny>>> {
-        upgrade_py_weakref(self.py_self.as_ref(), &self.core.exec_algorithm_id)
+    // Calls the hook for `primary` after releasing access, so the hook can use the algorithm
+    fn call_primary_hook(entry: &ActorEntry<Self>, primary: Primary) -> anyhow::Result<()> {
+        let calls = entry.step(|algo| (algo.hook("on_order"), algo.hook("on_order_list")))?;
+
+        let (Some(order_call), Some(list_call)) = calls else {
+            return Ok(());
+        };
+
+        match primary {
+            Primary::Order(order) => call_on_order(order_call, order),
+            Primary::List(order_list, orders) => {
+                let overridden = list_call.clone().invoke(
+                    |py, instance, name| overrides(py, instance, name).map(Ok),
+                    |e| Err(failure("override lookup", &e)),
+                )?;
+
+                call_order_list_hooks(&order_call, list_call, order_list, orders, overridden)
+            }
+        }
     }
+
+    fn dispatch_on_order(&self, order: OrderAny) -> PyResult<()> {
+        if let Some(py_self) = self.python_instance()? {
+            Python::attach(|py| {
+                let py_order = nautilus_model::python::orders::order_any_to_pyobject(py, order)?;
+                py_self.call_method1(py, "on_order", (py_order,))
+            })?;
+        }
+
+        Ok(())
+    }
+}
+
+fn overrides(py: Python<'_>, instance: &Py<PyAny>, method_name: &str) -> PyResult<bool> {
+    let instance_type = instance.bind(py).get_type();
+    let instance_method = instance_type.getattr(method_name)?;
+    let base_method = py.get_type::<PyExecutionAlgorithm>().getattr(method_name)?;
+
+    Ok(!instance_method.is(&base_method))
 }
 
 impl Debug for PyExecutionAlgorithmInner {
@@ -112,27 +169,53 @@ pub struct PyExecutionAlgorithm {
 
 impl Debug for PyExecutionAlgorithm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct(stringify!(PyExecutionAlgorithm))
-            .field("inner", &self.inner())
-            .finish()
+        let mut debug = f.debug_struct(stringify!(PyExecutionAlgorithm));
+        match self.inner() {
+            Ok(inner) => debug.field("inner", &*inner).finish(),
+            Err(_) => debug.finish_non_exhaustive(),
+        }
     }
 }
 
 impl PyExecutionAlgorithm {
+    /// Returns shared access to the inner algorithm state, which ends when the guard drops.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the algorithm is busy under queued delivery.
     #[inline]
     #[allow(unsafe_code)]
-    pub(crate) fn inner(&self) -> &PyExecutionAlgorithmInner {
-        // SAFETY: `PyExecutionAlgorithm` is `unsendable` so access is single-threaded, and
-        // callers never hold a mutable and shared reference simultaneously.
-        unsafe { &*self.inner.get() }
+    pub(crate) fn inner(&self) -> PyResult<FacadeRef<'_, PyExecutionAlgorithmInner>> {
+        // SAFETY: `PyExecutionAlgorithm` is `unsendable` so access is single-threaded. Under synchronous
+        // delivery, callers must exclude overlapping access to this inner allocation, including
+        // access through registry callbacks and wrapper clones.
+        unsafe { FacadeRef::acquire(&self.inner, FACADE_RESOURCE) }.map_err(to_pyruntime_err)
     }
 
+    /// Returns exclusive access to the inner algorithm state, which ends when the guard drops.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the algorithm is busy under queued delivery.
     #[inline]
-    #[allow(unsafe_code, clippy::mut_from_ref)]
-    pub(crate) fn inner_mut(&self) -> &mut PyExecutionAlgorithmInner {
-        // SAFETY: `PyExecutionAlgorithm` is `unsendable` so access is single-threaded, and
-        // callers never hold a mutable and shared reference simultaneously.
-        unsafe { &mut *self.inner.get() }
+    #[allow(unsafe_code)]
+    pub(crate) fn inner_mut(&self) -> PyResult<FacadeMut<'_, PyExecutionAlgorithmInner>> {
+        // SAFETY: `PyExecutionAlgorithm` is `unsendable` so access is single-threaded. Under synchronous
+        // delivery, callers must exclude overlapping access to this inner allocation, including
+        // access through registry callbacks and wrapper clones.
+        unsafe { FacadeMut::acquire(&self.inner, FACADE_RESOURCE) }.map_err(to_pyruntime_err)
+    }
+
+    // Releases the PyO3 receiver first, so the lifecycle hook can use this algorithm
+    #[allow(unsafe_code)]
+    fn lifecycle(slf: PyRef<'_, Self>, operation: Lifecycle) -> PyResult<()> {
+        let component: Rc<UnsafeCell<dyn Component>> = slf.inner.clone();
+        drop(slf);
+
+        // SAFETY: `PyExecutionAlgorithm` is `unsendable` so access is single-threaded. Callers
+        // must exclude overlapping access to this inner allocation, including access through
+        // registry callbacks and wrapper clones.
+        unsafe { run_lifecycle(&component, operation) }.map_err(to_pyruntime_err)
     }
 }
 
@@ -140,6 +223,13 @@ impl PyExecutionAlgorithm {
     /// Creates a new `PyExecutionAlgorithm` instance.
     #[must_use]
     pub fn new(config: Option<ExecutionAlgorithmConfig>) -> Self {
+        Self::with_retained_config(config, None)
+    }
+
+    fn with_retained_config(
+        config: Option<ExecutionAlgorithmConfig>,
+        retained: Option<Py<PyAny>>,
+    ) -> Self {
         let mut config = config.unwrap_or_default();
         if config.exec_algorithm_id.is_none() {
             config.exec_algorithm_id = Some(ExecAlgorithmId::new(stringify!(ExecutionAlgorithm)));
@@ -151,7 +241,7 @@ impl PyExecutionAlgorithm {
         let inner = PyExecutionAlgorithmInner {
             core,
             py_self: None,
-            config: None,
+            config: retained,
             logger,
         };
 
@@ -169,157 +259,147 @@ impl PyExecutionAlgorithm {
     ///
     /// Returns an error if `py_obj` cannot be weakly referenced.
     pub fn set_python_instance(&mut self, py_obj: &Bound<'_, PyAny>) -> PyResult<()> {
-        self.inner_mut().py_self = Some(PyWeakrefReference::new(py_obj)?.unbind());
+        let py_self = PyWeakrefReference::new(py_obj)?.unbind();
+        self.inner_mut()?.py_self = Some(Rc::new(py_self));
         Ok(())
     }
 
     /// Stores the original Python config object passed at construction.
-    pub fn set_config(&mut self, config: Option<Py<PyAny>>) {
-        self.inner_mut().config = config;
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the algorithm is busy under queued delivery.
+    pub fn set_config(&mut self, config: Option<Py<PyAny>>) -> PyResult<()> {
+        self.inner_mut()?.config = config;
+        Ok(())
     }
 
     /// Updates the runtime execution algorithm ID before registration.
-    pub fn set_exec_algorithm_id(&mut self, exec_algorithm_id: ExecAlgorithmId) {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the algorithm is busy under queued delivery.
+    pub fn set_exec_algorithm_id(&mut self, exec_algorithm_id: ExecAlgorithmId) -> PyResult<()> {
         let actor_id = ActorId::new(exec_algorithm_id.inner());
-        let inner = self.inner_mut();
+        let mut inner = self.inner_mut()?;
 
         inner.core.config.exec_algorithm_id = Some(exec_algorithm_id);
         inner.core.exec_algorithm_id = exec_algorithm_id;
         inner.core.actor.actor_id = actor_id;
         inner.core.actor.config.actor_id = Some(actor_id);
         inner.logger = PyLogger::new(inner.core.actor.actor_id.as_str());
+        Ok(())
     }
 
     /// Updates the runtime `log_events` setting.
-    pub fn set_log_events(&mut self, log_events: bool) {
-        let inner = self.inner_mut();
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the algorithm is busy under queued delivery.
+    pub fn set_log_events(&mut self, log_events: bool) -> PyResult<()> {
+        let mut inner = self.inner_mut()?;
         inner.core.config.log_events = log_events;
         inner.core.actor.config.log_events = log_events;
+        Ok(())
     }
 
     /// Updates the runtime `log_commands` setting.
-    pub fn set_log_commands(&mut self, log_commands: bool) {
-        let inner = self.inner_mut();
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the algorithm is busy under queued delivery.
+    pub fn set_log_commands(&mut self, log_commands: bool) -> PyResult<()> {
+        let mut inner = self.inner_mut()?;
         inner.core.config.log_commands = log_commands;
         inner.core.actor.config.log_commands = log_commands;
+        Ok(())
     }
 
     /// Updates the runtime `use_hyphens_in_client_order_ids` setting.
-    pub fn set_use_hyphens_in_client_order_ids(&mut self, use_hyphens: Option<bool>) {
-        self.inner_mut().core.config.use_hyphens_in_client_order_ids = use_hyphens;
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the algorithm is busy under queued delivery.
+    pub fn set_use_hyphens_in_client_order_ids(
+        &mut self,
+        use_hyphens: Option<bool>,
+    ) -> PyResult<()> {
+        self.inner_mut()?
+            .core
+            .config
+            .use_hyphens_in_client_order_ids = use_hyphens;
+        Ok(())
     }
 
     /// Returns the execution algorithm ID.
-    #[must_use]
-    pub fn exec_algorithm_id(&self) -> ExecAlgorithmId {
-        self.inner().core.exec_algorithm_id
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the algorithm is busy under queued delivery.
+    pub fn exec_algorithm_id(&self) -> PyResult<ExecAlgorithmId> {
+        Ok(self.inner()?.core.exec_algorithm_id)
     }
 
-    fn dispatch_no_args(&self, method_name: &str) -> PyResult<()> {
-        if let Some(py_self) = self.inner().python_instance()? {
-            Python::attach(|py| py_self.call_method0(py, method_name))?;
-        }
+    /// Registers the execution algorithm with a trader and initializes it.
+    ///
+    /// Registration binds the component clock, cache, and portfolio and installs the default
+    /// time-event handler. Call [`Self::register_in_global_registries`] next so that registry
+    /// lookups can reach the algorithm.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The algorithm is already registered.
+    /// - The algorithm cannot transition to `Ready`.
+    pub fn register(
+        &mut self,
+        trader_id: TraderId,
+        clock: Rc<RefCell<dyn Clock>>,
+        cache: Rc<RefCell<Cache>>,
+        portfolio: Rc<RefCell<Portfolio>>,
+    ) -> anyhow::Result<()> {
+        let mut inner = self.inner_mut()?;
+        Component::register(&mut *inner, trader_id, clock, cache)?;
+        inner.core.set_portfolio(portfolio);
         Ok(())
     }
 
-    fn dispatch_time_event(&self, event: &TimeEvent) -> PyResult<()> {
-        if let Some(py_self) = self.inner().python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_time_event", (event.clone().into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
+    /// Registers this execution algorithm in the global component, actor, and wrapper registries.
+    ///
+    /// The component and actor registries hold the shared inner state, not this wrapper, so
+    /// registry lookups and every clone of this wrapper reach one allocation. The wrapper registry
+    /// retains the Python object, which the inner state only weakly references.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - No Python wrapper is attached.
+    /// - The attached Python wrapper has already been collected.
+    ///
+    /// Nothing is registered in either case.
+    pub fn register_in_global_registries(&self) -> PyResult<()> {
+        let inner = self.inner()?;
+        let component_id = Component::component_id(&*inner);
+        let actor_id = Actor::id(&*inner);
 
-    fn dispatch_on_signal(&self, signal: &Signal) -> PyResult<()> {
-        if let Some(py_self) = self.inner().python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_signal", (signal.clone().into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
+        let Some(wrapper) = inner.python_instance()? else {
+            return Err(to_pyruntime_err(format!(
+                "Cannot register execution algorithm {actor_id} without a Python wrapper, call `set_python_instance` first"
+            )));
+        };
 
-    fn dispatch_on_queue_state(&self, event: &QueueStateChanged) -> PyResult<()> {
-        if let Some(py_self) = self.inner().python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_queue_state", (event.clone().into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
+        let inner_ref: Rc<UnsafeCell<PyExecutionAlgorithmInner>> = self.inner.clone();
 
-    fn dispatch_on_socket_state(&self, event: &SocketStateChanged) -> PyResult<()> {
-        if let Some(py_self) = self.inner().python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_socket_state", (event.clone().into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
+        let component_trait_ref: Rc<UnsafeCell<dyn Component>> = inner_ref.clone();
+        with_component_registry(|registry| {
+            registry.insert(component_id.inner(), component_trait_ref);
+        });
 
-    fn dispatch_on_order(&self, order: OrderAny) -> PyResult<()> {
-        if let Some(py_self) = self.inner().python_instance()? {
-            Python::attach(|py| {
-                let py_order = nautilus_model::python::orders::order_any_to_pyobject(py, order)?;
-                py_self.call_method1(py, "on_order", (py_order,))
-            })?;
-        }
-        Ok(())
-    }
+        let actor_trait_ref: Rc<UnsafeCell<dyn Actor>> = inner_ref;
+        with_actor_registry(|registry| registry.insert(actor_id, actor_trait_ref));
 
-    fn dispatch_on_order_list(&self, order_list: OrderList, orders: Vec<OrderAny>) -> PyResult<()> {
-        if let Some(py_self) = self.inner().python_instance()? {
-            Python::attach(|py| -> PyResult<()> {
-                let py_order_list = order_list.into_py_any(py)?;
-                let py_orders: Vec<_> = orders
-                    .into_iter()
-                    .map(|order| nautilus_model::python::orders::order_any_to_pyobject(py, order))
-                    .collect::<PyResult<Vec<_>>>()?;
-                let py_orders = PyList::new(py, py_orders)?;
-                py_self.call_method1(py, "on_order_list", (py_order_list, py_orders))?;
-                Ok(())
-            })?;
-        }
-        Ok(())
-    }
+        retain_python_wrapper(component_id, wrapper, inner.core.actor.message_bus());
 
-    fn has_python_override(&self, method_name: &str) -> PyResult<bool> {
-        Python::attach(|py| -> PyResult<bool> {
-            let Some(py_self) = self.inner().python_instance()? else {
-                return Ok(false);
-            };
-
-            let instance_type = py_self.bind(py).get_type();
-            let instance_method = instance_type.getattr(method_name)?;
-            let base_method = py.get_type::<Self>().getattr(method_name)?;
-
-            Ok(!instance_method.is(&base_method))
-        })
-    }
-
-    fn dispatch_order_event(&self, method_name: &str, event: OrderEventAny) -> PyResult<()> {
-        if let Some(py_self) = self.inner().python_instance()? {
-            Python::attach(|py| {
-                let py_event = order_event_to_pyobject(py, event)?;
-                py_self.call_method1(py, method_name, (py_event,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_position_event(&self, method_name: &str, event: PositionEvent) -> PyResult<()> {
-        if let Some(py_self) = self.inner().python_instance()? {
-            Python::attach(|py| {
-                let py_event = match event {
-                    PositionEvent::PositionOpened(event) => event.into_py_any(py)?,
-                    PositionEvent::PositionChanged(event) => event.into_py_any(py)?,
-                    PositionEvent::PositionClosed(event) => event.into_py_any(py)?,
-                    PositionEvent::PositionAdjusted(event) => event.into_py_any(py)?,
-                };
-                py_self.call_method1(py, method_name, (py_event,))
-            })?;
-        }
         Ok(())
     }
 
@@ -334,7 +414,7 @@ impl PyExecutionAlgorithm {
         quantity: Quantity,
         reduce_primary: bool,
     ) -> PyResult<OrderAny> {
-        if !self.inner().core.actor.is_registered() {
+        if !self.inner()?.core.actor.is_registered() {
             return Err(to_pyruntime_err(
                 "ExecutionAlgorithm must be registered before spawning orders",
             ));
@@ -342,7 +422,8 @@ impl PyExecutionAlgorithm {
 
         let primary = pyobject_to_order_any(py, primary)?;
         let cached_primary = {
-            let cache = self.inner().core.actor.cache_ref();
+            let inner = self.inner()?;
+            let cache = inner.core.actor.cache_ref();
             cache
                 .order(&primary.client_order_id())
                 .map(|order| order.clone())
@@ -377,27 +458,27 @@ impl PyExecutionAlgorithm {
     }
 }
 
-impl DataActorNative for PyExecutionAlgorithm {
+impl DataActorNative for PyExecutionAlgorithmInner {
     fn core(&self) -> &DataActorCore {
-        DataActorNative::core(&self.inner().core)
+        DataActorNative::core(&self.core)
     }
 
     fn core_mut(&mut self) -> &mut DataActorCore {
-        DataActorNative::core_mut(&mut self.inner_mut().core)
+        DataActorNative::core_mut(&mut self.core)
     }
 }
 
-impl ExecutionAlgorithmNative for PyExecutionAlgorithm {
+impl ExecutionAlgorithmNative for PyExecutionAlgorithmInner {
     fn exec_algorithm_core(&self) -> &ExecutionAlgorithmCore {
-        &self.inner().core
+        &self.core
     }
 
     fn exec_algorithm_core_mut(&mut self) -> &mut ExecutionAlgorithmCore {
-        &mut self.inner_mut().core
+        &mut self.core
     }
 }
 
-impl ExecutionAlgorithm for PyExecutionAlgorithm {
+impl ExecutionAlgorithm for PyExecutionAlgorithmInner {
     fn on_order(&mut self, order: OrderAny) -> anyhow::Result<()> {
         self.dispatch_on_order(order)
             .map_err(|e| anyhow::anyhow!("Python on_order failed:\n{}", format_exception(&e)))
@@ -405,27 +486,21 @@ impl ExecutionAlgorithm for PyExecutionAlgorithm {
 
     fn on_order_list(
         &mut self,
-        order_list: OrderList,
-        orders: Vec<OrderAny>,
+        _order_list: OrderList,
+        _orders: Vec<OrderAny>,
     ) -> anyhow::Result<()> {
-        if self.has_python_override("on_order_list").map_err(|e| {
-            anyhow::anyhow!("Python override lookup failed:\n{}", format_exception(&e))
-        })? {
-            return self
-                .dispatch_on_order_list(order_list, orders)
-                .map_err(|e| {
-                    anyhow::anyhow!("Python on_order_list failed:\n{}", format_exception(&e))
-                });
-        }
+        Err(direct_call_error("on_order_list"))
+    }
 
-        for order in orders {
-            self.on_order(order)?;
+    fn run_execute(entry: &ActorEntry<Self>, command: TradingCommand) -> anyhow::Result<()> {
+        match entry.step(|algo| begin_execute(algo, command))?? {
+            Some(primary) => Self::call_primary_hook(entry, primary),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     fn on_start(&mut self) -> anyhow::Result<()> {
-        log::info!("Starting {}", self.exec_algorithm_id());
+        log::info!("Starting {}", self.core.exec_algorithm_id);
         Ok(())
     }
 
@@ -435,7 +510,7 @@ impl ExecutionAlgorithm for PyExecutionAlgorithm {
 
     fn on_reset(&mut self) -> anyhow::Result<()> {
         self.unsubscribe_all_strategy_events();
-        self.inner_mut().core.reset();
+        self.core.reset();
         Ok(())
     }
 
@@ -444,257 +519,165 @@ impl ExecutionAlgorithm for PyExecutionAlgorithm {
     }
 
     fn on_order_initialized(&mut self, event: OrderInitialized) {
-        let result =
-            self.dispatch_order_event("on_order_initialized", OrderEventAny::Initialized(event));
-        self.inner()
-            .logger
-            .log_callback_error("on_order_initialized", result);
+        call_specific_hook(self, Event::Order(OrderEventAny::Initialized(event)));
     }
 
     fn on_order_denied(&mut self, event: OrderDenied) {
-        let result = self.dispatch_order_event("on_order_denied", OrderEventAny::Denied(event));
-        self.inner()
-            .logger
-            .log_callback_error("on_order_denied", result);
+        call_specific_hook(self, Event::Order(OrderEventAny::Denied(event)));
     }
 
     fn on_order_emulated(&mut self, event: OrderEmulated) {
-        let result = self.dispatch_order_event("on_order_emulated", OrderEventAny::Emulated(event));
-        self.inner()
-            .logger
-            .log_callback_error("on_order_emulated", result);
+        call_specific_hook(self, Event::Order(OrderEventAny::Emulated(event)));
     }
 
     fn on_order_released(&mut self, event: OrderReleased) {
-        let result = self.dispatch_order_event("on_order_released", OrderEventAny::Released(event));
-        self.inner()
-            .logger
-            .log_callback_error("on_order_released", result);
+        call_specific_hook(self, Event::Order(OrderEventAny::Released(event)));
     }
 
     fn on_order_submitted(&mut self, event: OrderSubmitted) {
-        let result =
-            self.dispatch_order_event("on_order_submitted", OrderEventAny::Submitted(event));
-        self.inner()
-            .logger
-            .log_callback_error("on_order_submitted", result);
+        call_specific_hook(self, Event::Order(OrderEventAny::Submitted(event)));
     }
 
     fn on_order_rejected(&mut self, event: OrderRejected) {
-        let result = self.dispatch_order_event("on_order_rejected", OrderEventAny::Rejected(event));
-        self.inner()
-            .logger
-            .log_callback_error("on_order_rejected", result);
+        call_specific_hook(self, Event::Order(OrderEventAny::Rejected(event)));
     }
 
     fn on_order_accepted(&mut self, event: OrderAccepted) {
-        let result = self.dispatch_order_event("on_order_accepted", OrderEventAny::Accepted(event));
-        self.inner()
-            .logger
-            .log_callback_error("on_order_accepted", result);
+        call_specific_hook(self, Event::Order(OrderEventAny::Accepted(event)));
     }
 
     fn on_algo_order_canceled(&mut self, event: OrderCanceled) {
-        let result = self.dispatch_order_event("on_order_canceled", OrderEventAny::Canceled(event));
-        self.inner()
-            .logger
-            .log_callback_error("on_order_canceled", result);
+        call_specific_hook(self, Event::Order(OrderEventAny::Canceled(event)));
     }
 
     fn on_order_expired(&mut self, event: OrderExpired) {
-        let result = self.dispatch_order_event("on_order_expired", OrderEventAny::Expired(event));
-        self.inner()
-            .logger
-            .log_callback_error("on_order_expired", result);
+        call_specific_hook(self, Event::Order(OrderEventAny::Expired(event)));
     }
 
     fn on_order_triggered(&mut self, event: OrderTriggered) {
-        let result =
-            self.dispatch_order_event("on_order_triggered", OrderEventAny::Triggered(event));
-        self.inner()
-            .logger
-            .log_callback_error("on_order_triggered", result);
+        call_specific_hook(self, Event::Order(OrderEventAny::Triggered(event)));
     }
 
     fn on_order_pending_update(&mut self, event: OrderPendingUpdate) {
-        let result = self.dispatch_order_event(
-            "on_order_pending_update",
-            OrderEventAny::PendingUpdate(event),
-        );
-        self.inner()
-            .logger
-            .log_callback_error("on_order_pending_update", result);
+        call_specific_hook(self, Event::Order(OrderEventAny::PendingUpdate(event)));
     }
 
     fn on_order_pending_cancel(&mut self, event: OrderPendingCancel) {
-        let result = self.dispatch_order_event(
-            "on_order_pending_cancel",
-            OrderEventAny::PendingCancel(event),
-        );
-        self.inner()
-            .logger
-            .log_callback_error("on_order_pending_cancel", result);
+        call_specific_hook(self, Event::Order(OrderEventAny::PendingCancel(event)));
     }
 
     fn on_order_modify_denied(&mut self, event: OrderModifyDenied) {
-        let result =
-            self.dispatch_order_event("on_order_modify_denied", OrderEventAny::ModifyDenied(event));
-        self.inner()
-            .logger
-            .log_callback_error("on_order_modify_denied", result);
+        call_specific_hook(self, Event::Order(OrderEventAny::ModifyDenied(event)));
     }
 
     fn on_order_modify_rejected(&mut self, event: OrderModifyRejected) {
-        let result = self.dispatch_order_event(
-            "on_order_modify_rejected",
-            OrderEventAny::ModifyRejected(event),
-        );
-        self.inner()
-            .logger
-            .log_callback_error("on_order_modify_rejected", result);
+        call_specific_hook(self, Event::Order(OrderEventAny::ModifyRejected(event)));
     }
 
     fn on_order_cancel_denied(&mut self, event: OrderCancelDenied) {
-        let result =
-            self.dispatch_order_event("on_order_cancel_denied", OrderEventAny::CancelDenied(event));
-        self.inner()
-            .logger
-            .log_callback_error("on_order_cancel_denied", result);
+        call_specific_hook(self, Event::Order(OrderEventAny::CancelDenied(event)));
     }
 
     fn on_order_cancel_rejected(&mut self, event: OrderCancelRejected) {
-        let result = self.dispatch_order_event(
-            "on_order_cancel_rejected",
-            OrderEventAny::CancelRejected(event),
-        );
-        self.inner()
-            .logger
-            .log_callback_error("on_order_cancel_rejected", result);
+        call_specific_hook(self, Event::Order(OrderEventAny::CancelRejected(event)));
     }
 
     fn on_order_updated(&mut self, event: OrderUpdated) {
-        let result = self.dispatch_order_event("on_order_updated", OrderEventAny::Updated(event));
-        self.inner()
-            .logger
-            .log_callback_error("on_order_updated", result);
+        call_specific_hook(self, Event::Order(OrderEventAny::Updated(event)));
     }
 
     fn on_algo_order_filled(&mut self, event: OrderFilled) {
-        let result = self.dispatch_order_event("on_order_filled", OrderEventAny::Filled(event));
-        self.inner()
-            .logger
-            .log_callback_error("on_order_filled", result);
+        call_specific_hook(self, Event::Order(OrderEventAny::Filled(event)));
     }
 
     fn on_order_fill_voided(&mut self, event: &OrderFillVoided) {
-        let result = self.dispatch_order_event(
-            "on_order_fill_voided",
-            OrderEventAny::FillVoided(event.clone()),
-        );
-        self.inner()
-            .logger
-            .log_callback_error("on_order_fill_voided", result);
+        call_specific_hook(self, Event::Order(OrderEventAny::FillVoided(event.clone())));
     }
 
     fn on_order_event(&mut self, event: OrderEventAny) {
-        let result = self.dispatch_order_event("on_order_event", event);
-        self.inner()
-            .logger
-            .log_callback_error("on_order_event", result);
+        call_aggregate_hook(self, Event::Order(event));
     }
 
     fn on_position_opened(&mut self, event: PositionOpened) {
-        let result = self
-            .dispatch_position_event("on_position_opened", PositionEvent::PositionOpened(event));
-        self.inner()
-            .logger
-            .log_callback_error("on_position_opened", result);
+        call_specific_hook(self, Event::Position(PositionEvent::PositionOpened(event)));
     }
 
     fn on_position_changed(&mut self, event: PositionChanged) {
-        let result = self
-            .dispatch_position_event("on_position_changed", PositionEvent::PositionChanged(event));
-        self.inner()
-            .logger
-            .log_callback_error("on_position_changed", result);
+        call_specific_hook(self, Event::Position(PositionEvent::PositionChanged(event)));
     }
 
     fn on_position_closed(&mut self, event: PositionClosed) {
-        let result = self
-            .dispatch_position_event("on_position_closed", PositionEvent::PositionClosed(event));
-        self.inner()
-            .logger
-            .log_callback_error("on_position_closed", result);
+        call_specific_hook(self, Event::Position(PositionEvent::PositionClosed(event)));
     }
 
     fn on_position_event(&mut self, event: PositionEvent) {
-        let result = self.dispatch_position_event("on_position_event", event);
-        self.inner()
-            .logger
-            .log_callback_error("on_position_event", result);
+        call_aggregate_hook(self, Event::Position(event));
     }
 }
 
-impl DataActor for PyExecutionAlgorithm {
-    fn on_start(&mut self) -> anyhow::Result<()> {
-        ExecutionAlgorithm::on_start(self)?;
-        self.dispatch_no_args("on_start")
-            .map_err(|e| anyhow::anyhow!("Python on_start failed:\n{}", format_exception(&e)))
+impl DataActor for PyExecutionAlgorithmInner {
+    fn queue<E: CallbackPayload>(actor_id: Ustr, event: &E, _handler: fn(&mut Self, &E)) -> bool {
+        queue::<Self, Callback, E>(actor_id, event, Callback::new)
     }
 
-    fn on_stop(&mut self) -> anyhow::Result<()> {
-        ExecutionAlgorithm::on_stop(self)?;
-        self.dispatch_no_args("on_stop")
-            .map_err(|e| anyhow::anyhow!("Python on_stop failed:\n{}", format_exception(&e)))
+    fn detached_hook(&mut self, operation: Lifecycle) -> Option<DetachedHook> {
+        let result = match operation {
+            Lifecycle::Start => ExecutionAlgorithm::on_start(self),
+            Lifecycle::Stop => ExecutionAlgorithm::on_stop(self),
+            Lifecycle::Resume => ExecutionAlgorithm::on_resume(self),
+            Lifecycle::Reset => ExecutionAlgorithm::on_reset(self),
+            Lifecycle::Degrade | Lifecycle::Fault | Lifecycle::Dispose => Ok(()),
+        };
+
+        let call = self.hook(lifecycle_hook_name(operation));
+        Some(lifecycle_hook(result, call))
     }
 
-    fn on_resume(&mut self) -> anyhow::Result<()> {
-        ExecutionAlgorithm::on_resume(self)?;
-        self.dispatch_no_args("on_resume")
-            .map_err(|e| anyhow::anyhow!("Python on_resume failed:\n{}", format_exception(&e)))
-    }
-
-    fn on_reset(&mut self) -> anyhow::Result<()> {
-        ExecutionAlgorithm::on_reset(self)?;
-        self.dispatch_no_args("on_reset")
-            .map_err(|e| anyhow::anyhow!("Python on_reset failed:\n{}", format_exception(&e)))
-    }
-
-    fn on_dispose(&mut self) -> anyhow::Result<()> {
-        self.dispatch_no_args("on_dispose")
-            .map_err(|e| anyhow::anyhow!("Python on_dispose failed:\n{}", format_exception(&e)))
-    }
-
-    fn on_degrade(&mut self) -> anyhow::Result<()> {
-        self.dispatch_no_args("on_degrade")
-            .map_err(|e| anyhow::anyhow!("Python on_degrade failed:\n{}", format_exception(&e)))
-    }
-
-    fn on_fault(&mut self) -> anyhow::Result<()> {
-        self.dispatch_no_args("on_fault")
-            .map_err(|e| anyhow::anyhow!("Python on_fault failed:\n{}", format_exception(&e)))
-    }
+    reject_direct_hooks!(
+        on_start, on_stop, on_resume, on_degrade, on_fault, on_reset, on_dispose
+    );
 
     fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
         ExecutionAlgorithm::on_time_event(self, event)?;
-        self.dispatch_time_event(event)
-            .map_err(|e| anyhow::anyhow!("Python on_time_event failed:\n{}", format_exception(&e)))
+        call_data_hook(self.python_instance(), event)
     }
 
     fn on_signal(&mut self, signal: &Signal) -> anyhow::Result<()> {
-        self.dispatch_on_signal(signal)
-            .map_err(|e| anyhow::anyhow!("Python on_signal failed:\n{}", format_exception(&e)))
+        call_data_hook(self.python_instance(), signal)
     }
 
     fn on_queue_state(&mut self, event: &QueueStateChanged) -> anyhow::Result<()> {
-        self.dispatch_on_queue_state(event)
-            .map_err(|e| anyhow::anyhow!("Python on_queue_state failed:\n{}", format_exception(&e)))
+        call_data_hook(self.python_instance(), event)
     }
 
     fn on_socket_state(&mut self, event: &SocketStateChanged) -> anyhow::Result<()> {
-        self.dispatch_on_socket_state(event).map_err(|e| {
-            anyhow::anyhow!("Python on_socket_state failed:\n{}", format_exception(&e))
-        })
+        call_data_hook(self.python_instance(), event)
+    }
+}
+
+impl HookOwner for PyExecutionAlgorithmInner {
+    fn instance(&self) -> Option<Rc<Py<PyWeakrefReference>>> {
+        self.py_self.clone()
+    }
+}
+
+impl Backend for PyExecutionAlgorithmInner {
+    fn logger(&self) -> &PyLogger {
+        &self.logger
+    }
+
+    // The trader owns the wrapper for as long as the algorithm stays registered, so a collected
+    // wrapper propagates as an error rather than a skipped callback.
+    fn python_instance(&self) -> PyResult<Option<Py<PyAny>>> {
+        upgrade_py_weakref(self.py_self.as_deref(), &self.core.exec_algorithm_id)
+    }
+
+    fn maintain_order_event(&mut self, event: &OrderEventAny, current: bool) -> bool {
+        maintain_order_event(self, event, current)
+    }
+
+    fn maintain_position_event(&mut self, event: &PositionEvent, current: bool) -> bool {
+        maintain_position_event(self, event, current)
     }
 }
 
@@ -712,28 +695,26 @@ impl PyExecutionAlgorithm {
         let algorithm_config = config
             .as_ref()
             .and_then(|obj| Python::attach(|py| obj.extract::<ExecutionAlgorithmConfig>(py).ok()));
-        let mut algorithm = Self::new(algorithm_config);
-        algorithm.set_config(config);
-        algorithm
+        Self::with_retained_config(algorithm_config, config)
     }
 
     /// Captures the Python self reference for Rust→Python event dispatch.
     #[pyo3(signature = (config=None))]
     fn __init__(slf: &Bound<'_, Self>, config: Option<Py<PyAny>>) -> PyResult<()> {
         let retained_config = if config.is_none() {
-            Python::attach(|py| {
-                slf.borrow()
-                    .inner()
-                    .config
-                    .as_ref()
-                    .map(|config| config.clone_ref(py))
-            })
+            slf.borrow()
+                .inner()?
+                .config
+                .as_ref()
+                .map(|config| config.clone_ref(slf.py()))
         } else {
             None
         };
+
         let has_configured_id = if let Some(config) = config.as_ref().or(retained_config.as_ref()) {
+            // An access conflict stays a `RuntimeError`; any other failure is an invalid config
             Python::attach(|py| slf.borrow_mut().configure_from_py_config(config.bind(py)))
-                .map_err(to_pyvalue_err)?
+                .map_err(|e| e.downcast::<PyErr>().unwrap_or_else(to_pyvalue_err))?
         } else {
             false
         };
@@ -743,35 +724,36 @@ impl PyExecutionAlgorithm {
             let type_name = py_type.name()?;
             let exec_algorithm_id =
                 ExecAlgorithmId::new_checked(type_name.to_str()?).map_err(to_pyvalue_err)?;
-            slf.borrow_mut().set_exec_algorithm_id(exec_algorithm_id);
+            slf.borrow_mut().set_exec_algorithm_id(exec_algorithm_id)?;
         }
         let mut borrowed = slf.borrow_mut();
         borrowed.set_python_instance(slf.as_any())?;
         if config.is_some() {
-            borrowed.set_config(config);
+            borrowed.set_config(config)?;
         }
         Ok(())
     }
 
     #[getter]
     #[pyo3(name = "trader_id")]
-    fn py_trader_id(&self) -> Option<TraderId> {
-        self.inner().core.actor.trader_id()
+    fn py_trader_id(&self) -> PyResult<Option<TraderId>> {
+        Ok(self.inner()?.core.actor.trader_id())
     }
 
     #[getter]
     #[pyo3(name = "exec_algorithm_id")]
-    fn py_exec_algorithm_id(&self) -> ExecAlgorithmId {
+    fn py_exec_algorithm_id(&self) -> PyResult<ExecAlgorithmId> {
         self.exec_algorithm_id()
     }
 
     #[getter]
     #[pyo3(name = "config")]
-    fn py_config(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.inner()
+    fn py_config(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        Ok(self
+            .inner()?
             .config
             .as_ref()
-            .map(|config| config.clone_ref(py))
+            .map(|config| config.clone_ref(py)))
     }
 
     /// Returns an importable configuration for this execution algorithm.
@@ -781,12 +763,19 @@ impl PyExecutionAlgorithm {
         py: Python<'_>,
     ) -> PyResult<ImportableExecutionAlgorithmConfig> {
         let py_self = self
-            .inner()
+            .inner()?
             .python_instance()?
             .ok_or_else(|| to_pyruntime_err("Python execution algorithm instance is not set"))?;
         let exec_algorithm_path = py_type_path(py_self.bind(py))?;
 
-        let Some(config) = self.inner().config.as_ref() else {
+        // The config is read through Python, so the access ends first
+        let config = self
+            .inner()?
+            .config
+            .as_ref()
+            .map(|config| config.clone_ref(py));
+
+        let Some(config) = config else {
             return Ok(ImportableExecutionAlgorithmConfig {
                 exec_algorithm_path,
                 config_path: String::new(),
@@ -804,29 +793,29 @@ impl PyExecutionAlgorithm {
 
     #[getter]
     #[pyo3(name = "clock")]
-    fn py_clock(&self) -> Option<PyClock> {
-        self.inner()
-            .core
-            .actor
+    fn py_clock(&self) -> PyResult<Option<PyClock>> {
+        let inner = self.inner()?;
+        let actor = &inner.core.actor;
+        Ok(actor
             .is_registered()
-            .then(|| PyClock::from_rc(self.inner().core.actor.clock_rc()))
+            .then(|| PyClock::from_rc(actor.clock_rc())))
     }
 
     #[getter]
     #[pyo3(name = "cache")]
-    fn py_cache(&self) -> Option<PyCache> {
-        self.inner()
-            .core
-            .actor
+    fn py_cache(&self) -> PyResult<Option<PyCache>> {
+        let inner = self.inner()?;
+        let actor = &inner.core.actor;
+        Ok(actor
             .is_registered()
-            .then(|| PyCache::from_rc(self.inner().core.actor.cache_rc()))
+            .then(|| PyCache::from_rc(actor.cache_rc())))
     }
 
     #[getter]
     #[pyo3(name = "portfolio")]
     fn py_portfolio(&self) -> PyResult<PyPortfolio> {
-        if self.inner().core.actor.is_registered() {
-            Ok(PyPortfolio::from_rc(self.portfolio_rc()))
+        if self.inner()?.core.actor.is_registered() {
+            Ok(PyPortfolio::from_rc(self.inner()?.portfolio_rc()))
         } else {
             Err(to_pyruntime_err(
                 "ExecutionAlgorithm must be registered with a trader before accessing portfolio",
@@ -836,104 +825,93 @@ impl PyExecutionAlgorithm {
 
     #[getter]
     #[pyo3(name = "log")]
-    fn py_log(&self) -> PyLogger {
-        self.inner().logger.clone()
+    fn py_log(&self) -> PyResult<PyLogger> {
+        Ok(self.inner()?.logger.clone())
     }
 
     #[getter]
     #[pyo3(name = "state")]
-    fn py_state(&self) -> ComponentState {
-        self.inner().core.actor.state()
+    fn py_state(&self) -> PyResult<ComponentState> {
+        Ok(self.inner()?.core.actor.state())
     }
 
     #[pyo3(name = "is_registered")]
-    fn py_is_registered(&self) -> bool {
-        self.inner().core.actor.is_registered()
+    fn py_is_registered(&self) -> PyResult<bool> {
+        Ok(self.inner()?.core.actor.is_registered())
     }
 
     #[pyo3(name = "is_ready")]
-    fn py_is_ready(&self) -> bool {
-        Component::is_ready(self)
+    fn py_is_ready(&self) -> PyResult<bool> {
+        Ok(Component::is_ready(&*self.inner()?))
     }
 
     #[pyo3(name = "is_running")]
-    fn py_is_running(&self) -> bool {
-        Component::is_running(self)
+    fn py_is_running(&self) -> PyResult<bool> {
+        Ok(Component::is_running(&*self.inner()?))
     }
 
     #[pyo3(name = "is_stopped")]
-    fn py_is_stopped(&self) -> bool {
-        Component::is_stopped(self)
+    fn py_is_stopped(&self) -> PyResult<bool> {
+        Ok(Component::is_stopped(&*self.inner()?))
     }
 
     #[pyo3(name = "is_disposed")]
-    fn py_is_disposed(&self) -> bool {
-        Component::is_disposed(self)
+    fn py_is_disposed(&self) -> PyResult<bool> {
+        Ok(Component::is_disposed(&*self.inner()?))
     }
 
     #[pyo3(name = "is_degraded")]
-    fn py_is_degraded(&self) -> bool {
-        Component::is_degraded(self)
+    fn py_is_degraded(&self) -> PyResult<bool> {
+        Ok(Component::is_degraded(&*self.inner()?))
     }
 
     #[pyo3(name = "is_faulted")]
-    fn py_is_faulted(&self) -> bool {
-        Component::is_faulted(self)
+    fn py_is_faulted(&self) -> PyResult<bool> {
+        Ok(Component::is_faulted(&*self.inner()?))
     }
 
     #[pyo3(name = "start")]
     fn py_start(slf: PyRef<'_, Self>) -> PyResult<()> {
-        let mut exec_algorithm = slf.clone();
-        drop(slf);
-        Component::start(&mut exec_algorithm).map_err(to_pyruntime_err)
+        Self::lifecycle(slf, Lifecycle::Start)
     }
 
     #[pyo3(name = "stop")]
     fn py_stop(slf: PyRef<'_, Self>) -> PyResult<()> {
-        let mut exec_algorithm = slf.clone();
-        drop(slf);
-        Component::stop(&mut exec_algorithm).map_err(to_pyruntime_err)
+        Self::lifecycle(slf, Lifecycle::Stop)
     }
 
     #[pyo3(name = "resume")]
     fn py_resume(slf: PyRef<'_, Self>) -> PyResult<()> {
-        let mut exec_algorithm = slf.clone();
-        drop(slf);
-        Component::resume(&mut exec_algorithm).map_err(to_pyruntime_err)
+        Self::lifecycle(slf, Lifecycle::Resume)
     }
 
     #[pyo3(name = "reset")]
     fn py_reset(slf: PyRef<'_, Self>) -> PyResult<()> {
-        let mut exec_algorithm = slf.clone();
-        drop(slf);
-        Component::reset(&mut exec_algorithm).map_err(to_pyruntime_err)
+        Self::lifecycle(slf, Lifecycle::Reset)
     }
 
     #[pyo3(name = "dispose")]
     fn py_dispose(slf: PyRef<'_, Self>) -> PyResult<()> {
-        let mut exec_algorithm = slf.clone();
-        drop(slf);
-        Component::dispose(&mut exec_algorithm).map_err(to_pyruntime_err)
+        Self::lifecycle(slf, Lifecycle::Dispose)
     }
 
     #[pyo3(name = "degrade")]
     fn py_degrade(slf: PyRef<'_, Self>) -> PyResult<()> {
-        let mut exec_algorithm = slf.clone();
-        drop(slf);
-        Component::degrade(&mut exec_algorithm).map_err(to_pyruntime_err)
+        Self::lifecycle(slf, Lifecycle::Degrade)
     }
 
     #[pyo3(name = "fault")]
     fn py_fault(slf: PyRef<'_, Self>) -> PyResult<()> {
-        let mut exec_algorithm = slf.clone();
-        drop(slf);
-        Component::fault(&mut exec_algorithm).map_err(to_pyruntime_err)
+        Self::lifecycle(slf, Lifecycle::Fault)
     }
 
     #[pyo3(name = "publish_data")]
     fn py_publish_data(&self, data_type: &DataType, data: &CustomData) -> PyResult<()> {
         self.ensure_registered_for_data()?;
-        DataActor::publish_data(self, data_type, data);
+
+        // The publication runs with access released, so a synchronous subscriber can use this
+        // component
+        publish_custom_data(data_type, data);
         Ok(())
     }
 
@@ -952,7 +930,12 @@ impl PyExecutionAlgorithm {
     ) -> PyResult<()> {
         self.ensure_registered_for_data()?;
         let value_str: String = value.bind(py).str()?.extract()?;
-        DataActor::publish_signal(self, name, value_str, UnixNanos::from(ts_event));
+        let ts_event = UnixNanos::from(ts_event);
+        let data = self.inner()?.core().signal_data(name, value_str, ts_event);
+
+        // The publication runs with access released, so a synchronous subscriber can use this
+        // component
+        publish_custom_data(&data.data_type, &data);
         Ok(())
     }
 
@@ -960,7 +943,7 @@ impl PyExecutionAlgorithm {
     #[pyo3(signature = (name="", priority=None))]
     fn py_subscribe_signal(&mut self, name: &str, priority: Option<u32>) -> PyResult<()> {
         self.ensure_registered()?;
-        DataActor::subscribe_signal(self, name, priority);
+        DataActor::subscribe_signal(&mut *self.inner_mut()?, name, priority);
         Ok(())
     }
 
@@ -972,7 +955,7 @@ impl PyExecutionAlgorithm {
         priority: Option<u32>,
     ) -> PyResult<()> {
         self.ensure_registered()?;
-        DataActor::subscribe_queue_state(self, channel, priority);
+        DataActor::subscribe_queue_state(&mut *self.inner_mut()?, channel, priority);
         Ok(())
     }
 
@@ -985,7 +968,7 @@ impl PyExecutionAlgorithm {
         priority: Option<u32>,
     ) -> PyResult<()> {
         self.ensure_registered()?;
-        DataActor::subscribe_socket_state(self, client_id, endpoint, priority);
+        DataActor::subscribe_socket_state(&mut *self.inner_mut()?, client_id, endpoint, priority);
         Ok(())
     }
 
@@ -993,7 +976,7 @@ impl PyExecutionAlgorithm {
     #[pyo3(signature = (name=""))]
     fn py_unsubscribe_signal(&mut self, name: &str) -> PyResult<()> {
         self.ensure_registered()?;
-        DataActor::unsubscribe_signal(self, name);
+        DataActor::unsubscribe_signal(&mut *self.inner_mut()?, name);
         Ok(())
     }
 
@@ -1001,7 +984,7 @@ impl PyExecutionAlgorithm {
     #[pyo3(signature = (channel=None))]
     fn py_unsubscribe_queue_state(&mut self, channel: Option<SystemChannel>) -> PyResult<()> {
         self.ensure_registered()?;
-        DataActor::unsubscribe_queue_state(self, channel);
+        DataActor::unsubscribe_queue_state(&mut *self.inner_mut()?, channel);
         Ok(())
     }
 
@@ -1013,7 +996,7 @@ impl PyExecutionAlgorithm {
         endpoint: Option<&str>,
     ) -> PyResult<()> {
         self.ensure_registered()?;
-        DataActor::unsubscribe_socket_state(self, client_id, endpoint);
+        DataActor::unsubscribe_socket_state(&mut *self.inner_mut()?, client_id, endpoint);
         Ok(())
     }
 
@@ -1093,7 +1076,7 @@ impl PyExecutionAlgorithm {
     ) -> PyResult<MarketOrder> {
         let mut primary = self.primary_order_for_spawn(py, primary, quantity, reduce_primary)?;
         ExecutionAlgorithm::spawn_market(
-            self,
+            &mut *self.inner_mut()?,
             &mut primary,
             quantity,
             time_in_force,
@@ -1136,7 +1119,7 @@ impl PyExecutionAlgorithm {
     ) -> PyResult<LimitOrder> {
         let mut primary = self.primary_order_for_spawn(py, primary, quantity, reduce_primary)?;
         ExecutionAlgorithm::spawn_limit(
-            self,
+            &mut *self.inner_mut()?,
             &mut primary,
             quantity,
             price,
@@ -1180,7 +1163,7 @@ impl PyExecutionAlgorithm {
     ) -> PyResult<MarketToLimitOrder> {
         let mut primary = self.primary_order_for_spawn(py, primary, quantity, reduce_primary)?;
         ExecutionAlgorithm::spawn_market_to_limit(
-            self,
+            &mut *self.inner_mut()?,
             &mut primary,
             quantity,
             time_in_force,
@@ -1197,7 +1180,8 @@ impl PyExecutionAlgorithm {
     #[pyo3(name = "deny_order")]
     fn py_deny_order(&mut self, py: Python<'_>, order: Py<PyAny>, reason: &str) -> PyResult<()> {
         let order = pyobject_to_order_any(py, order)?;
-        ExecutionAlgorithm::deny_order(self, &order, Ustr::from(reason)).map_err(to_pyruntime_err)
+        ExecutionAlgorithm::deny_order(&mut *self.inner_mut()?, &order, Ustr::from(reason))
+            .map_err(to_pyruntime_err)
     }
 
     #[pyo3(name = "submit_order")]
@@ -1211,13 +1195,14 @@ impl PyExecutionAlgorithm {
     ) -> PyResult<()> {
         let order = pyobject_to_order_any(py, order)?;
         let order = self.resolve_order(order)?;
-        ExecutionAlgorithm::submit_order(self, order, position_id, client_id).map_err(|e| {
-            if e.downcast_ref::<EmulatedOrderSubmissionError>().is_some() {
-                to_pyvalue_err(e)
-            } else {
-                to_pyruntime_err(e)
-            }
-        })
+        ExecutionAlgorithm::submit_order(&mut *self.inner_mut()?, order, position_id, client_id)
+            .map_err(|e| {
+                if e.downcast_ref::<EmulatedOrderSubmissionError>().is_some() {
+                    to_pyvalue_err(e)
+                } else {
+                    to_pyruntime_err(e)
+                }
+            })
     }
 
     #[pyo3(name = "modify_order")]
@@ -1234,7 +1219,7 @@ impl PyExecutionAlgorithm {
         let order = pyobject_to_order_any(py, order)?;
         let mut order = self.resolve_order(order)?;
         ExecutionAlgorithm::modify_order(
-            self,
+            &mut *self.inner_mut()?,
             &mut order,
             quantity,
             price,
@@ -1256,8 +1241,14 @@ impl PyExecutionAlgorithm {
     ) -> PyResult<()> {
         let order = pyobject_to_order_any(py, order)?;
         let mut order = self.resolve_order(order)?;
-        ExecutionAlgorithm::modify_order_in_place(self, &mut order, quantity, price, trigger_price)
-            .map_err(to_pyruntime_err)
+        ExecutionAlgorithm::modify_order_in_place(
+            &mut *self.inner_mut()?,
+            &mut order,
+            quantity,
+            price,
+            trigger_price,
+        )
+        .map_err(to_pyruntime_err)
     }
 
     #[pyo3(name = "cancel_order")]
@@ -1270,7 +1261,8 @@ impl PyExecutionAlgorithm {
     ) -> PyResult<()> {
         let order = pyobject_to_order_any(py, order)?;
         let mut order = self.resolve_order(order)?;
-        ExecutionAlgorithm::cancel_order(self, &mut order, client_id).map_err(to_pyruntime_err)
+        ExecutionAlgorithm::cancel_order(&mut *self.inner_mut()?, &mut order, client_id)
+            .map_err(to_pyruntime_err)
     }
 
     #[allow(unused_variables, clippy::needless_pass_by_value)]
@@ -1415,7 +1407,8 @@ impl PyExecutionAlgorithm {
     ///
     /// # Errors
     ///
-    /// Returns an error if an ID has an unsupported type or invalid value.
+    /// Returns an error if an ID has an unsupported type or invalid value, or if the algorithm
+    /// is busy under queued delivery.
     pub fn configure_from_py_config(&mut self, config: &Bound<'_, PyAny>) -> anyhow::Result<bool> {
         let id = config
             .getattr("exec_algorithm_id")
@@ -1432,7 +1425,8 @@ impl PyExecutionAlgorithm {
             } else {
                 anyhow::bail!("Invalid `exec_algorithm_id`/`actor_id` type");
             };
-            self.set_exec_algorithm_id(exec_algorithm_id);
+
+            self.set_exec_algorithm_id(exec_algorithm_id)?;
             true
         } else {
             false
@@ -1441,19 +1435,19 @@ impl PyExecutionAlgorithm {
         if let Ok(log_events) = config.getattr("log_events")
             && let Ok(log_events) = log_events.extract::<bool>()
         {
-            self.set_log_events(log_events);
+            self.set_log_events(log_events)?;
         }
 
         if let Ok(log_commands) = config.getattr("log_commands")
             && let Ok(log_commands) = log_commands.extract::<bool>()
         {
-            self.set_log_commands(log_commands);
+            self.set_log_commands(log_commands)?;
         }
 
         if let Ok(use_hyphens) = config.getattr("use_hyphens_in_client_order_ids")
             && let Ok(use_hyphens) = use_hyphens.extract::<Option<bool>>()
         {
-            self.set_use_hyphens_in_client_order_ids(use_hyphens);
+            self.set_use_hyphens_in_client_order_ids(use_hyphens)?;
         }
 
         Ok(has_id)
@@ -1461,6 +1455,7 @@ impl PyExecutionAlgorithm {
 
     fn resolve_order(&self, order: OrderAny) -> PyResult<OrderAny> {
         let cached = self
+            .inner()?
             .try_cache_ref()
             .map_err(to_pyruntime_err)?
             .order_owned(&order.client_order_id());
@@ -1468,7 +1463,7 @@ impl PyExecutionAlgorithm {
     }
 
     fn ensure_registered_for_data(&self) -> PyResult<()> {
-        if self.inner().core.actor.is_registered() {
+        if self.inner()?.core.actor.is_registered() {
             Ok(())
         } else {
             Err(to_pyruntime_err(
@@ -1478,7 +1473,7 @@ impl PyExecutionAlgorithm {
     }
 
     fn ensure_registered(&self) -> PyResult<()> {
-        if self.inner().core.actor.is_registered() {
+        if self.inner()?.core.actor.is_registered() {
             Ok(())
         } else {
             Err(to_pyruntime_err(
@@ -1673,13 +1668,22 @@ fn py_dict_to_json(config: &Bound<'_, PyDict>) -> PyResult<HashMap<String, serde
     }
 }
 
+const FACADE_RESOURCE: &str = "Python execution algorithm";
+
 #[cfg(test)]
 mod tests {
     use std::{cell::RefCell, rc::Rc};
 
     use nautilus_common::{
+        actor::{
+            QueuedCallbackScope, callback_failure, clear_callbacks,
+            data_actor::deliver,
+            drain_callbacks,
+            registry::{deregister_actor, get_actor},
+        },
         cache::Cache,
         clock::{Clock, VirtualClock},
+        component::{component_state, get_component},
         logging::{
             arm_shutdown_on_error, disarm_shutdown_on_error, init_logging, logger::LoggerConfig,
             take_shutdown_on_error_trigger, writer::FileWriterConfig,
@@ -1691,7 +1695,7 @@ mod tests {
             },
         },
         msgbus::{
-            self, MessageBus, MessagingSwitchboard, get_message_bus,
+            self, MessageBus, MessagingSwitchboard, ShareableMessageHandler, get_message_bus,
             stubs::{TypedIntoMessageSavingHandler, get_typed_into_message_saving_handler},
             switchboard::get_signal_topic,
         },
@@ -1699,6 +1703,7 @@ mod tests {
     };
     use nautilus_core::{UUID4, UnixNanos};
     use nautilus_model::{
+        data::{CustomData, stubs::stub_custom_data},
         enums::{OrderSide, OrderStatus, OrderType, TriggerType},
         events::order::spec::{OrderFillVoidedSpec, OrderFilledSpec},
         identifiers::{
@@ -1706,14 +1711,14 @@ mod tests {
             TraderId, Venue, VenueOrderId,
         },
         instruments::{InstrumentAny, stubs::audusd_sim},
-        orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
+        orders::{OrderList, OrderTestBuilder, stubs::TestOrderEventStubs},
         position::Position,
         types::{Price, Quantity},
     };
     use pyo3::{
         IntoPyObjectExt,
         ffi::c_str,
-        types::{PyList, PyWeakrefMethods, PyWeakrefReference},
+        types::{PyCFunction, PyList, PyWeakrefMethods, PyWeakrefReference},
     };
     use rstest::{fixture, rstest};
     use ustr::Ustr;
@@ -1730,8 +1735,13 @@ mod tests {
             let mut algorithm = PyExecutionAlgorithm::new(None);
             let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
             let cache = Rc::new(RefCell::new(Cache::default()));
-            Component::register(&mut algorithm, TraderId::from("TRADER-001"), clock, cache)
-                .unwrap();
+            Component::register(
+                &mut *algorithm.inner_mut().unwrap(),
+                TraderId::from("TRADER-001"),
+                clock,
+                cache,
+            )
+            .unwrap();
 
             let client_order_id = ClientOrderId::from("O-EMULATED-SUBMISSION");
             let emulated_order = OrderTestBuilder::new(OrderType::Limit)
@@ -1822,7 +1832,7 @@ class QueueStateTracker:
         Python::attach(|py| algorithm.set_python_instance(tracker.bind(py))).unwrap();
         let event = sample_queue_state_changed();
 
-        DataActor::on_queue_state(&mut algorithm, &event).unwrap();
+        DataActor::on_queue_state(&mut *algorithm.inner_mut().unwrap(), &event).unwrap();
 
         let received = Python::attach(|py| {
             tracker
@@ -1862,7 +1872,7 @@ class SocketStateTracker:
         Python::attach(|py| algorithm.set_python_instance(tracker.bind(py))).unwrap();
         let event = sample_socket_state_changed();
 
-        DataActor::on_socket_state(&mut algorithm, &event).unwrap();
+        DataActor::on_socket_state(&mut *algorithm.inner_mut().unwrap(), &event).unwrap();
 
         let received = Python::attach(|py| {
             tracker
@@ -1881,7 +1891,13 @@ class SocketStateTracker:
         let mut algorithm = PyExecutionAlgorithm::new(None);
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::default()));
-        Component::register(&mut algorithm, TraderId::from("TRADER-001"), clock, cache).unwrap();
+        Component::register(
+            &mut *algorithm.inner_mut().unwrap(),
+            TraderId::from("TRADER-001"),
+            clock,
+            cache,
+        )
+        .unwrap();
 
         algorithm.py_subscribe_signal("risk", Some(50)).unwrap();
 
@@ -1907,7 +1923,13 @@ class SocketStateTracker:
         let mut algorithm = PyExecutionAlgorithm::new(None);
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::default()));
-        Component::register(&mut algorithm, TraderId::from("TRADER-001"), clock, cache).unwrap();
+        Component::register(
+            &mut *algorithm.inner_mut().unwrap(),
+            TraderId::from("TRADER-001"),
+            clock,
+            cache,
+        )
+        .unwrap();
 
         algorithm
             .py_subscribe_queue_state(channel, Some(50))
@@ -1949,7 +1971,13 @@ class SocketStateTracker:
         let mut algorithm = PyExecutionAlgorithm::new(None);
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::default()));
-        Component::register(&mut algorithm, TraderId::from("TRADER-001"), clock, cache).unwrap();
+        Component::register(
+            &mut *algorithm.inner_mut().unwrap(),
+            TraderId::from("TRADER-001"),
+            clock,
+            cache,
+        )
+        .unwrap();
 
         algorithm
             .py_subscribe_socket_state(client_id, endpoint, Some(50))
@@ -2040,7 +2068,9 @@ class OrderListTracker:
             0.into(),
         );
 
-        ExecutionAlgorithm::on_order_list(&mut algorithm, order_list, vec![first, second]).unwrap();
+        let entry = ActorEntry::new(algorithm.inner);
+        let primary = Primary::List(order_list, vec![first, second]);
+        PyExecutionAlgorithmInner::call_primary_hook(&entry, primary).unwrap();
 
         let observations = Python::attach(|py| {
             tracker
@@ -2139,92 +2169,113 @@ class OrderListTracker:
 
             match method {
                 "on_order_initialized" => ExecutionAlgorithm::on_order_initialized(
-                    &mut algorithm,
+                    &mut *algorithm.inner_mut().unwrap(),
                     OrderInitialized::default(),
                 ),
                 "on_order_denied" => {
-                    ExecutionAlgorithm::on_order_denied(&mut algorithm, OrderDenied::default());
+                    ExecutionAlgorithm::on_order_denied(
+                        &mut *algorithm.inner_mut().unwrap(),
+                        OrderDenied::default(),
+                    );
                 }
                 "on_order_emulated" => {
-                    ExecutionAlgorithm::on_order_emulated(&mut algorithm, OrderEmulated::default());
+                    ExecutionAlgorithm::on_order_emulated(
+                        &mut *algorithm.inner_mut().unwrap(),
+                        OrderEmulated::default(),
+                    );
                 }
                 "on_order_released" => {
-                    ExecutionAlgorithm::on_order_released(&mut algorithm, OrderReleased::default());
+                    ExecutionAlgorithm::on_order_released(
+                        &mut *algorithm.inner_mut().unwrap(),
+                        OrderReleased::default(),
+                    );
                 }
                 "on_order_submitted" => ExecutionAlgorithm::on_order_submitted(
-                    &mut algorithm,
+                    &mut *algorithm.inner_mut().unwrap(),
                     OrderSubmitted::default(),
                 ),
                 "on_order_rejected" => {
-                    ExecutionAlgorithm::on_order_rejected(&mut algorithm, OrderRejected::default());
+                    ExecutionAlgorithm::on_order_rejected(
+                        &mut *algorithm.inner_mut().unwrap(),
+                        OrderRejected::default(),
+                    );
                 }
                 "on_order_accepted" => {
-                    ExecutionAlgorithm::on_order_accepted(&mut algorithm, OrderAccepted::default());
+                    ExecutionAlgorithm::on_order_accepted(
+                        &mut *algorithm.inner_mut().unwrap(),
+                        OrderAccepted::default(),
+                    );
                 }
                 "on_order_canceled" => ExecutionAlgorithm::on_algo_order_canceled(
-                    &mut algorithm,
+                    &mut *algorithm.inner_mut().unwrap(),
                     OrderCanceled::default(),
                 ),
                 "on_order_expired" => {
-                    ExecutionAlgorithm::on_order_expired(&mut algorithm, OrderExpired::default());
+                    ExecutionAlgorithm::on_order_expired(
+                        &mut *algorithm.inner_mut().unwrap(),
+                        OrderExpired::default(),
+                    );
                 }
                 "on_order_triggered" => ExecutionAlgorithm::on_order_triggered(
-                    &mut algorithm,
+                    &mut *algorithm.inner_mut().unwrap(),
                     OrderTriggered::default(),
                 ),
                 "on_order_pending_update" => ExecutionAlgorithm::on_order_pending_update(
-                    &mut algorithm,
+                    &mut *algorithm.inner_mut().unwrap(),
                     OrderPendingUpdate::default(),
                 ),
                 "on_order_pending_cancel" => ExecutionAlgorithm::on_order_pending_cancel(
-                    &mut algorithm,
+                    &mut *algorithm.inner_mut().unwrap(),
                     OrderPendingCancel::default(),
                 ),
                 "on_order_modify_denied" => ExecutionAlgorithm::on_order_modify_denied(
-                    &mut algorithm,
+                    &mut *algorithm.inner_mut().unwrap(),
                     OrderModifyDenied::default(),
                 ),
                 "on_order_modify_rejected" => ExecutionAlgorithm::on_order_modify_rejected(
-                    &mut algorithm,
+                    &mut *algorithm.inner_mut().unwrap(),
                     OrderModifyRejected::default(),
                 ),
                 "on_order_cancel_denied" => ExecutionAlgorithm::on_order_cancel_denied(
-                    &mut algorithm,
+                    &mut *algorithm.inner_mut().unwrap(),
                     OrderCancelDenied::default(),
                 ),
                 "on_order_cancel_rejected" => ExecutionAlgorithm::on_order_cancel_rejected(
-                    &mut algorithm,
+                    &mut *algorithm.inner_mut().unwrap(),
                     OrderCancelRejected::default(),
                 ),
                 "on_order_updated" => {
-                    ExecutionAlgorithm::on_order_updated(&mut algorithm, OrderUpdated::default());
+                    ExecutionAlgorithm::on_order_updated(
+                        &mut *algorithm.inner_mut().unwrap(),
+                        OrderUpdated::default(),
+                    );
                 }
                 "on_order_filled" => ExecutionAlgorithm::on_algo_order_filled(
-                    &mut algorithm,
+                    &mut *algorithm.inner_mut().unwrap(),
                     OrderFilledSpec::builder().build(),
                 ),
                 "on_order_fill_voided" => ExecutionAlgorithm::on_order_fill_voided(
-                    &mut algorithm,
+                    &mut *algorithm.inner_mut().unwrap(),
                     &OrderFillVoidedSpec::builder().build(),
                 ),
                 "on_order_event" => ExecutionAlgorithm::on_order_event(
-                    &mut algorithm,
+                    &mut *algorithm.inner_mut().unwrap(),
                     OrderEventAny::Accepted(OrderAccepted::default()),
                 ),
                 "on_position_opened" => ExecutionAlgorithm::on_position_opened(
-                    &mut algorithm,
+                    &mut *algorithm.inner_mut().unwrap(),
                     PositionOpened::create(&position, &fill, UUID4::new(), UnixNanos::default()),
                 ),
                 "on_position_changed" => ExecutionAlgorithm::on_position_changed(
-                    &mut algorithm,
+                    &mut *algorithm.inner_mut().unwrap(),
                     PositionChanged::create(&position, &fill, UUID4::new(), UnixNanos::default()),
                 ),
                 "on_position_closed" => ExecutionAlgorithm::on_position_closed(
-                    &mut algorithm,
+                    &mut *algorithm.inner_mut().unwrap(),
                     PositionClosed::create(&position, &fill, UUID4::new(), UnixNanos::default()),
                 ),
                 "on_position_event" => ExecutionAlgorithm::on_position_event(
-                    &mut algorithm,
+                    &mut *algorithm.inner_mut().unwrap(),
                     PositionEvent::PositionOpened(PositionOpened::create(
                         &position,
                         &fill,
@@ -2249,7 +2300,7 @@ class OrderListTracker:
                 let trigger = trigger.expect("Python callback failure must request shutdown");
                 assert_eq!(
                     trigger.component.as_str(),
-                    algorithm.inner().core.actor.actor_id.as_str()
+                    algorithm.inner().unwrap().core.actor.actor_id.as_str()
                 );
                 assert!(
                     trigger
@@ -2282,7 +2333,9 @@ class OrderListTracker:
                 UnixNanos::from(10),
                 UnixNanos::from(11),
             );
-            let error = DataActor::on_time_event(&mut algorithm, &event).unwrap_err();
+
+            let error =
+                DataActor::on_time_event(&mut *algorithm.inner_mut().unwrap(), &event).unwrap_err();
             let message = error.to_string();
             let calls = tracker
                 .getattr(py, "calls")
@@ -2294,6 +2347,113 @@ class OrderListTracker:
             assert!(message.contains("Python on_time_event failed:"));
             assert!(message.contains("in callback"));
             assert!(message.contains("RuntimeError: algorithm callback failure"));
+        });
+    }
+
+    #[rstest]
+    #[case::current(false, &["on_order_rejected", "on_order_event"])]
+    #[case::after_stop_and_resume(true, &[])]
+    fn test_detached_order_event_runs_spawn_accounting_in_every_lifecycle(
+        #[case] stale: bool,
+        #[case] expected: &[&str],
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            clear_callbacks().unwrap();
+            *get_message_bus().borrow_mut() = MessageBus::default();
+            let recorder = py
+                .eval(
+                    c_str!(
+                        "type('Recorder', (), {'__getattr__': lambda self, name: \
+                         (lambda *args: self.calls.append(name))})()"
+                    ),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let calls = PyList::empty(py);
+            recorder.setattr("calls", &calls).unwrap();
+            let mut algorithm = PyExecutionAlgorithm::new(None);
+            algorithm.set_python_instance(&recorder).unwrap();
+            let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+            let cache = Rc::new(RefCell::new(Cache::default()));
+            Component::register(
+                &mut *algorithm.inner_mut().unwrap(),
+                TraderId::from("TRADER-001"),
+                clock,
+                cache.clone(),
+            )
+            .unwrap();
+            algorithm.register_in_global_registries().unwrap();
+            let facade = Bound::new(py, algorithm.clone()).unwrap();
+            facade.call_method0("start").unwrap();
+            let child_id = ClientOrderId::from("O-CHILD-001");
+            let primary_id = ClientOrderId::from("O-PRIMARY-001");
+            let child = OrderTestBuilder::new(OrderType::Market)
+                .client_order_id(child_id)
+                .instrument_id(InstrumentId::from("AUD/USD.SIM"))
+                .quantity(Quantity::from(1))
+                .exec_algorithm_id(algorithm.exec_algorithm_id().unwrap())
+                .exec_spawn_id(primary_id)
+                .build();
+            cache
+                .borrow_mut()
+                .add_order(child, None, None, false)
+                .unwrap();
+            algorithm
+                .inner_mut()
+                .unwrap()
+                .core
+                .track_pending_spawn_reduction(child_id, primary_id, Quantity::from(1), false);
+
+            let rejected = OrderEventAny::Rejected(OrderRejected {
+                client_order_id: child_id,
+                ..Default::default()
+            });
+
+            let queued_delivery = QueuedCallbackScope::enter();
+
+            let delivered = deliver(
+                algorithm.exec_algorithm_id().unwrap().inner(),
+                &rejected,
+                |algo: &mut PyExecutionAlgorithmInner, event| {
+                    algo.handle_order_event(event.clone());
+                },
+            );
+
+            if stale {
+                facade.call_method0("stop").unwrap();
+                facade.call_method0("resume").unwrap();
+            }
+
+            let admitted = algorithm.inner().unwrap().core.spawn_reduction(child_id);
+            let pending = drain_callbacks(8);
+            drop(queued_delivery);
+
+            let order_calls: Vec<String> = calls
+                .extract::<Vec<String>>()
+                .unwrap()
+                .into_iter()
+                .filter(|name| name.starts_with("on_order"))
+                .collect();
+            let admitted = admitted.expect("the reduction stays tracked until the drain");
+            assert!(delivered);
+            assert_eq!(admitted.primary_id, primary_id);
+            assert_eq!(admitted.deducted_qty, Quantity::from(1));
+            assert!(!admitted.spawn_was_quote_quantity);
+            assert_eq!(admitted.restored_qty, None);
+            assert_eq!(pending, Ok(false));
+            assert_eq!(callback_failure(), None);
+            assert!(
+                algorithm
+                    .inner()
+                    .unwrap()
+                    .core
+                    .spawn_reduction(child_id)
+                    .is_none()
+            );
+            assert_eq!(order_calls, expected);
+            clear_callbacks().unwrap();
         });
     }
 
@@ -2492,7 +2652,7 @@ class CallbackAlgorithm:
     ) {
         Python::initialize();
         Python::attach(|py| {
-            let cache = registered_algorithm.cache_rc();
+            let cache = registered_algorithm.inner().unwrap().cache_rc();
             let (handler, messages): (_, TypedIntoMessageSavingHandler<TradingCommand>) =
                 get_typed_into_message_saving_handler(None);
             msgbus::register_trading_command_endpoint(
@@ -2618,7 +2778,7 @@ class CallbackAlgorithm:
         #[values(OrderStatus::Canceled, OrderStatus::PendingCancel)] status: OrderStatus,
     ) {
         Python::attach(|py| {
-            let cache = registered_algorithm.cache_rc();
+            let cache = registered_algorithm.inner().unwrap().cache_rc();
             let order = OrderTestBuilder::new(OrderType::Limit)
                 .trader_id(TraderId::from("TRADER-001"))
                 .strategy_id(StrategyId::from("S-STATUS-001"))
@@ -2698,7 +2858,7 @@ class CallbackAlgorithm:
         #[values(true, false)] in_cache: bool,
     ) {
         Python::attach(|py| {
-            let cache = registered_algorithm.cache_rc();
+            let cache = registered_algorithm.inner().unwrap().cache_rc();
             let (handler, messages): (_, TypedIntoMessageSavingHandler<TradingCommand>) =
                 get_typed_into_message_saving_handler(None);
             msgbus::register_trading_command_endpoint(
@@ -2795,14 +2955,96 @@ class CallbackAlgorithm:
         });
     }
 
+    #[rstest]
+    #[case("on_start")]
+    #[case("on_stop")]
+    #[case("on_resume")]
+    #[case("on_degrade")]
+    #[case("on_fault")]
+    #[case("on_reset")]
+    #[case("on_dispose")]
+    #[case("on_order_list")]
+    fn test_direct_trait_call_rejects_its_python_hook(
+        mut registered_algorithm: PyExecutionAlgorithm,
+        #[case] hook: &str,
+    ) {
+        Python::attach(|py| {
+            py.run(
+                c_str!(
+                    r"
+class HookTracker:
+    def __init__(self):
+        self.calls = []
+
+    def __getattr__(self, name):
+        def hook(*args):
+            self.calls.append(name)
+        return hook
+"
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+            let tracker = py.eval(c_str!("HookTracker()"), None, None).unwrap();
+            registered_algorithm.set_python_instance(&tracker).unwrap();
+
+            let mut inner = registered_algorithm.inner_mut().unwrap();
+            let result = match hook {
+                "on_start" => DataActor::on_start(&mut *inner),
+                "on_stop" => DataActor::on_stop(&mut *inner),
+                "on_resume" => DataActor::on_resume(&mut *inner),
+                "on_degrade" => DataActor::on_degrade(&mut *inner),
+                "on_fault" => DataActor::on_fault(&mut *inner),
+                "on_reset" => DataActor::on_reset(&mut *inner),
+                "on_dispose" => DataActor::on_dispose(&mut *inner),
+                "on_order_list" => {
+                    let order = OrderTestBuilder::new(OrderType::Market)
+                        .instrument_id(InstrumentId::from("BTC/USDT.BINANCE"))
+                        .quantity(Quantity::from("1.0"))
+                        .build();
+
+                    let order_list = OrderList::new(
+                        OrderListId::from("OL-DIRECT-001"),
+                        order.instrument_id(),
+                        order.strategy_id(),
+                        vec![order.client_order_id()],
+                        0.into(),
+                    );
+
+                    ExecutionAlgorithm::on_order_list(&mut *inner, order_list, vec![order])
+                }
+                _ => unreachable!("unhandled hook: {hook}"),
+            };
+
+            drop(inner);
+            let calls = tracker.getattr("calls").unwrap();
+
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                direct_call_error(hook).to_string()
+            );
+            assert_eq!(
+                calls.extract::<Vec<String>>().unwrap(),
+                Vec::<String>::new()
+            );
+        });
+    }
+
     #[fixture]
     fn registered_algorithm() -> PyExecutionAlgorithm {
         Python::initialize();
         *get_message_bus().borrow_mut() = MessageBus::default();
-        let mut algorithm = PyExecutionAlgorithm::new(None);
+        let algorithm = PyExecutionAlgorithm::new(None);
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::default()));
-        Component::register(&mut algorithm, TraderId::from("TRADER-001"), clock, cache).unwrap();
+        Component::register(
+            &mut *algorithm.inner_mut().unwrap(),
+            TraderId::from("TRADER-001"),
+            clock,
+            cache,
+        )
+        .unwrap();
         algorithm
     }
 
@@ -2819,11 +3061,11 @@ class CallbackAlgorithm:
         )
         .unwrap();
         Python::attach(|py| {
-            let mut algorithm = PyExecutionAlgorithm::new(None);
+            let algorithm = PyExecutionAlgorithm::new(None);
             let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
             let cache = Rc::new(RefCell::new(Cache::default()));
             Component::register(
-                &mut algorithm,
+                &mut *algorithm.inner_mut().unwrap(),
                 TraderId::from("TRADER-001"),
                 clock,
                 cache.clone(),
@@ -2879,5 +3121,394 @@ class CallbackAlgorithm:
                 "RuntimeError: ExecutionAlgorithm.execute is invoked by the v2 runtime endpoint"
             );
         });
+    }
+
+    #[rstest]
+    fn test_register_in_global_registries_shares_facade_allocation_across_wrapper_clones() {
+        Python::initialize();
+        Python::attach(|py| {
+            let instance = py.get_type::<PyExecutionAlgorithm>().call0().unwrap();
+            let facade = instance
+                .extract::<PyRef<'_, PyExecutionAlgorithm>>()
+                .unwrap();
+            let mut registered = facade.clone();
+
+            // The trader registers a clone of the Python object's wrapper
+            register_with_trader(&mut registered);
+            registered.register_in_global_registries().unwrap();
+
+            let id = registered.exec_algorithm_id().unwrap().inner();
+            let facade_address = Rc::as_ptr(&facade.inner).cast::<()>();
+            assert_eq!(
+                Rc::as_ptr(&get_actor(&id).unwrap()).cast::<()>(),
+                facade_address
+            );
+            assert_eq!(
+                Rc::as_ptr(&get_component(&id).unwrap()).cast::<()>(),
+                facade_address
+            );
+        });
+    }
+
+    #[rstest]
+    #[case::queued(true)]
+    #[case::synchronous(false)]
+    fn test_wrapper_clone_entries_reject_a_held_allocation_under_queued_delivery(
+        #[case] queued: bool,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let (registered, id) = create_registered_wrapper(py);
+
+            // The trader holds a clone of the wrapper, which shares the registered allocation
+            let clone = Bound::new(py, registered).unwrap();
+            let entry = ActorEntry::<PyExecutionAlgorithmInner>::find(&id).unwrap();
+            let config = PyDict::new(py);
+            config.set_item("exec_algorithm_id", id.as_str()).unwrap();
+            let config = py
+                .import("types")
+                .unwrap()
+                .getattr("SimpleNamespace")
+                .unwrap()
+                .call((), Some(&config))
+                .unwrap();
+
+            let queued_delivery = queued.then(QueuedCallbackScope::enter);
+
+            let call = || {
+                let read = clone
+                    .call_method0("is_ready")
+                    .map(|value| value.extract::<bool>().unwrap())
+                    .map_err(|e| e.to_string());
+                let write = clone
+                    .borrow_mut()
+                    .set_log_events(false)
+                    .map_err(|e| e.to_string());
+                let result = clone
+                    .call_method0("start")
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+                let init = clone
+                    .call_method1("__init__", (&config,))
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+                (read, write, result, init)
+            };
+
+            // Only a checked step can be held across the calls without aliasing its reference
+            let (read, write, result, init) = if queued {
+                entry.step(|_| call()).unwrap()
+            } else {
+                call()
+            };
+
+            drop(queued_delivery);
+
+            let state = component_state(&id).unwrap();
+            let log_events = clone.borrow().inner().unwrap().core.config.log_events;
+
+            // A rejected write leaves the flag at its default
+            assert_eq!(log_events, queued);
+
+            if queued {
+                let subject = "Python execution algorithm";
+                let read_error = read_conflict(subject, "a method call");
+                let write_error = write_conflict(subject, "a method call");
+                let start_error = write_conflict("component", "start");
+                assert_eq!(result, Err(format!("RuntimeError: {start_error}")));
+                assert_eq!(read, Err(format!("RuntimeError: {read_error}")));
+                assert_eq!(state, ComponentState::Ready);
+                assert_eq!(write, Err(format!("RuntimeError: {write_error}")));
+                assert_eq!(init, Err(format!("RuntimeError: {write_error}")));
+            } else {
+                assert_eq!(read, Ok(true));
+                assert_eq!(write, Ok(()));
+                assert_eq!(result, Ok(()));
+                assert_eq!(init, Ok(()));
+                assert_eq!(state, ComponentState::Running);
+            }
+        });
+    }
+
+    #[rstest]
+    fn test_publications_run_with_algorithm_access_released() {
+        Python::initialize();
+        Python::attach(|py| {
+            *get_message_bus().borrow_mut() = MessageBus::default();
+            let (registered, id) = create_registered_wrapper(py);
+            let clone = Bound::new(py, registered.clone()).unwrap();
+            let entry = ActorEntry::<PyExecutionAlgorithmInner>::find(&id).unwrap();
+            let data = stub_custom_data(1, 42, None, None);
+
+            // A synchronous subscriber runs inside the publication
+            let access = Rc::new(RefCell::new(Vec::new()));
+            let seen = access.clone();
+
+            let handler = ShareableMessageHandler::from_typed(move |_: &CustomData| {
+                let access = if entry.read(|_| ()).is_ok() {
+                    "free"
+                } else {
+                    "busy"
+                };
+
+                seen.borrow_mut().push(access);
+            });
+
+            msgbus::subscribe_any("data.*".into(), handler, None);
+
+            let queued_delivery = QueuedCallbackScope::enter();
+            let published = registered.py_publish_data(&data.data_type, &data);
+            let signalled = clone.call_method1("publish_signal", ("alpha", 1));
+            drop(queued_delivery);
+
+            published.unwrap();
+            signalled.unwrap();
+            assert_eq!(*access.borrow(), ["free", "free"]);
+        });
+    }
+
+    // Registers a Python execution algorithm wrapper as the trader does
+    fn create_registered_wrapper(py: Python<'_>) -> (PyExecutionAlgorithm, Ustr) {
+        let instance = py.get_type::<PyExecutionAlgorithm>().call0().unwrap();
+        let mut registered = instance
+            .extract::<PyRef<'_, PyExecutionAlgorithm>>()
+            .unwrap()
+            .clone();
+        register_with_trader(&mut registered);
+        registered.register_in_global_registries().unwrap();
+        let id = registered.exec_algorithm_id().unwrap().inner();
+
+        (registered, id)
+    }
+
+    fn read_conflict(subject: &str, operation: &str) -> String {
+        format!(
+            "Cannot read {subject} during {operation}: it is already mutably borrowed. Release \
+             the existing borrow before accessing it again; callback reentry can cause this \
+             conflict"
+        )
+    }
+
+    fn write_conflict(subject: &str, operation: &str) -> String {
+        format!(
+            "Cannot modify {subject} during {operation}: it is already borrowed. Release \
+             existing borrows before accessing it mutably; callback reentry can cause this conflict"
+        )
+    }
+
+    #[rstest]
+    fn test_register_in_global_registries_rejects_missing_python_wrapper() {
+        Python::initialize();
+        Python::attach(|_py| {
+            let mut algorithm = PyExecutionAlgorithm::new(Some(ExecutionAlgorithmConfig {
+                exec_algorithm_id: Some(ExecAlgorithmId::from("UNWRAPPED-ALGO")),
+                ..Default::default()
+            }));
+
+            register_with_trader(&mut algorithm);
+
+            let error = algorithm
+                .register_in_global_registries()
+                .expect_err("registering without a Python wrapper must fail");
+
+            assert_eq!(
+                error.to_string(),
+                "RuntimeError: Cannot register execution algorithm UNWRAPPED-ALGO without a Python wrapper, call `set_python_instance` first"
+            );
+            assert!(get_component(&Ustr::from("UNWRAPPED-ALGO")).is_none());
+            assert!(get_actor(&Ustr::from("UNWRAPPED-ALGO")).is_none());
+        });
+    }
+
+    #[rstest]
+    #[case::order("OrderAlgorithm", false, &["on_order O-PRIMARY-001 access=free"], None)]
+    #[case::list_fanout("OrderAlgorithm", true, &[
+        "on_order O-PRIMARY-001 access=free",
+        "on_order O-PRIMARY-002 access=free",
+    ], None)]
+    #[case::list_override("ListAlgorithm", true, &["on_order_list 2 access=free"], None)]
+    #[case::order_hook_fails(
+        "FailingOrderAlgorithm",
+        false,
+        &[],
+        Some(
+            "Python on_order failed:\n\
+             Traceback (most recent call last):\n  \
+             File \"<string>\", line 12, in on_order\n\
+             RuntimeError: order hook failure\n"
+        ),
+    )]
+    fn test_primary_hooks_run_without_algorithm_access(
+        #[case] class: &str,
+        #[case] list: bool,
+        #[case] expected: &[&str],
+        #[case] failure: Option<&str>,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let namespace = PyDict::new(py);
+            namespace
+                .set_item("ExecutionAlgorithm", py.get_type::<PyExecutionAlgorithm>())
+                .unwrap();
+            py.run(
+                c_str!(
+                    r#"
+class OrderAlgorithm(ExecutionAlgorithm):
+    def on_order(self, order):
+        self.events.append(f"on_order {order.client_order_id} access={self.probe()}")
+
+class ListAlgorithm(OrderAlgorithm):
+    def on_order_list(self, order_list, orders):
+        self.events.append(f"on_order_list {len(orders)} access={self.probe()}")
+
+class FailingOrderAlgorithm(ExecutionAlgorithm):
+    def on_order(self, order):
+        raise RuntimeError("order hook failure")
+"#
+                ),
+                Some(&namespace),
+                None,
+            )
+            .unwrap();
+            let class = namespace.get_item(class).unwrap().unwrap();
+            let instance = class.call0().unwrap();
+
+            let id = Ustr::from("PRIMARY-HOOK-ALGO");
+            let allocation: Rc<UnsafeCell<dyn Actor>> = instance
+                .cast::<PyExecutionAlgorithm>()
+                .unwrap()
+                .borrow()
+                .inner
+                .clone();
+            with_actor_registry(|registry| registry.insert(id, allocation));
+
+            // Reports whether a step of a synchronous entry can access the algorithm
+            let probe = PyCFunction::new_closure(py, None, None, move |_, _| {
+                let entry = ActorEntry::<PyExecutionAlgorithmInner>::find(&id);
+                match entry.map(|entry| entry.step(|_| ())) {
+                    Some(Ok(())) => "free",
+                    _ => "busy",
+                }
+            })
+            .unwrap();
+
+            instance.setattr("events", PyList::empty(py)).unwrap();
+            instance.setattr("probe", probe).unwrap();
+
+            let instrument_id = InstrumentId::from("BTC/USDT.BINANCE");
+            let strategy_id = StrategyId::from("STRAT-PRIMARY");
+            let first = OrderTestBuilder::new(OrderType::Market)
+                .strategy_id(strategy_id)
+                .instrument_id(instrument_id)
+                .client_order_id(ClientOrderId::from("O-PRIMARY-001"))
+                .quantity(Quantity::from("1.0"))
+                .build();
+            let second = OrderTestBuilder::new(OrderType::Market)
+                .strategy_id(strategy_id)
+                .instrument_id(instrument_id)
+                .client_order_id(ClientOrderId::from("O-PRIMARY-002"))
+                .quantity(Quantity::from("2.0"))
+                .build();
+
+            let primary = if list {
+                let order_list = OrderList::new(
+                    OrderListId::from("OL-PRIMARY-001"),
+                    instrument_id,
+                    strategy_id,
+                    vec![first.client_order_id(), second.client_order_id()],
+                    0.into(),
+                );
+
+                Primary::List(order_list, vec![first, second])
+            } else {
+                Primary::Order(first)
+            };
+
+            let queued_delivery = QueuedCallbackScope::enter();
+            let entry = ActorEntry::<PyExecutionAlgorithmInner>::find(&id).unwrap();
+            let result = PyExecutionAlgorithmInner::call_primary_hook(&entry, primary);
+            drop(queued_delivery);
+            deregister_actor(&id);
+
+            let events = instance.getattr("events").unwrap();
+            let error = result.err().map(|e| e.to_string());
+            assert_eq!(events.extract::<Vec<String>>().unwrap(), expected);
+            assert_eq!(error.as_deref(), failure);
+        });
+    }
+
+    #[rstest]
+    fn test_facade_lifecycle_releases_its_receiver_before_the_hook_runs() {
+        Python::initialize();
+        Python::attach(|py| {
+            let namespace = PyDict::new(py);
+            namespace
+                .set_item("ExecutionAlgorithm", py.get_type::<PyExecutionAlgorithm>())
+                .unwrap();
+            py.run(
+                c_str!(
+                    r#"
+class ReceiverAlgorithm(ExecutionAlgorithm):
+    def on_start(self):
+        self.receivers.append(f"on_start {self.receiver(self)}")
+
+    def on_stop(self):
+        self.receivers.append(f"on_stop {self.receiver(self)}")
+"#
+                ),
+                Some(&namespace),
+                None,
+            )
+            .unwrap();
+            let class = namespace.get_item("ReceiverAlgorithm").unwrap().unwrap();
+            let instance = class.call0().unwrap();
+            register_with_trader(
+                &mut instance
+                    .cast::<PyExecutionAlgorithm>()
+                    .unwrap()
+                    .borrow_mut(),
+            );
+
+            // Reports whether a call on the Python algorithm still holds its PyO3 receiver
+            let receiver = PyCFunction::new_closure(py, None, None, |args, _| {
+                let algorithm = args.get_item(0).unwrap();
+                match algorithm
+                    .cast::<PyExecutionAlgorithm>()
+                    .unwrap()
+                    .try_borrow_mut()
+                {
+                    Ok(_) => "free",
+                    Err(_) => "held",
+                }
+            })
+            .unwrap();
+
+            instance.setattr("receivers", PyList::empty(py)).unwrap();
+            instance.setattr("receiver", receiver).unwrap();
+
+            instance.call_method0("start").unwrap();
+            instance.call_method0("stop").unwrap();
+
+            let receivers = instance.getattr("receivers").unwrap();
+            assert_eq!(
+                receivers.extract::<Vec<String>>().unwrap(),
+                ["on_start free", "on_stop free"]
+            );
+        });
+    }
+
+    fn register_with_trader(algorithm: &mut PyExecutionAlgorithm) {
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+
+        let portfolio = Rc::new(RefCell::new(Portfolio::new(
+            clock.clone(),
+            cache.clone(),
+            None,
+        )));
+
+        algorithm
+            .register(TraderId::from("TRADER-001"), clock, cache, portfolio)
+            .unwrap();
     }
 }

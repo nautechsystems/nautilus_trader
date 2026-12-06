@@ -18,15 +18,20 @@ use nautilus_common::{
     live::dst,
 };
 
-const CALLBACK_DRAIN_BUDGET: usize = 64;
+const CALLBACK_DRAIN_BUDGET: usize = 1024;
 
 pub(crate) async fn drain_callbacks() -> Result<bool, CallbackDispatchError> {
-    let pending = actor::drain_callbacks(CALLBACK_DRAIN_BUDGET)?;
+    let pending = drain_callback_batch()?;
     if pending {
         dst::task::yield_now().await;
     }
 
     Ok(pending)
+}
+
+// Callers must release engine, client, and cache borrows first
+pub(crate) fn drain_callback_batch() -> Result<bool, CallbackDispatchError> {
+    actor::drain_callbacks(CALLBACK_DRAIN_BUDGET)
 }
 
 #[cfg(test)]

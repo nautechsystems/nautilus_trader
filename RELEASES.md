@@ -15,6 +15,11 @@ Released on TBD (UTC).
 
 ### Breaking Changes
 
+- Changed backtest and live runs to queue actor, strategy, and execution algorithm callbacks; calls return before them
+- Changed handlers to read a cache that can hold later events; use the event payload for what the event did
+- Changed `Trader::add_py_execution_algorithm_instance` to drop `wrapper`; call `set_python_instance` first
+- Changed `PyExecutionAlgorithm` actor and algorithm traits to `PyExecutionAlgorithmInner`; use it in trait bounds
+- Changed Python components to reject most direct Rust lifecycle, state, market exit, and order list calls; use `Trader`
 - Removed Architect AX `AxInstrument.state`; use `delisted_at` for delisting and `InstrumentStatus` for trading state
 - Changed Architect AX `AxPosition` and `AxPerSymbolRisk` to require `signed_cost_basis`; `signed_notional` is optional
 - Changed blockchain `HyperSyncClient::current_block` to return `Result`. Handle height lookup errors
@@ -113,6 +118,7 @@ Released on TBD (UTC).
 
 ### Documentation Updates
 
+- Added the Callback Queueing guide for handler order, observable state, limits, and failures
 - Clarified pre-fill and activation checks for bracket orders in the execution test specification
 - Clarified Deribit recovery behavior for multiple non-grouped book channels on one instrument
 - Clarified Deribit order modification and cancellation behavior during speed bumps

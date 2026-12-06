@@ -19,6 +19,7 @@ use std::{
     any::Any,
     cell::RefCell,
     fmt::Debug,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     rc::{Rc, Weak},
     sync::Arc,
 };
@@ -27,7 +28,7 @@ use ahash::{AHashMap, AHashSet};
 use indexmap::IndexMap;
 use nautilus_analysis::{PortfolioStatistics, analyzer::PortfolioAnalyzer};
 use nautilus_common::{
-    actor::{self, CallbackDispatchError, DataActor, DataActorNative},
+    actor::{self, CallbackDispatchError, DataActor, DataActorNative, QueuedCallbackScope},
     cache::Cache,
     clients::ExecutionClient,
     clock::{Clock, VirtualClock},
@@ -38,6 +39,7 @@ use nautilus_common::{
         logging_clock_set_realtime_mode, logging_clock_set_static_mode,
         logging_clock_set_static_time,
     },
+    msgbus::{self, MessagingSwitchboard},
     runner::{
         SyncDataCommandSender, SyncTradingCommandSender, clear_command_queues,
         data_cmd_queue_is_empty, drain_data_cmd_queue, drain_trading_cmd_queue,
@@ -117,6 +119,7 @@ pub struct BacktestEngine {
     sorted: bool,
     iteration: usize,
     force_stop: bool,
+    panicked: bool,
     last_ns: UnixNanos,
     last_module_ns: Option<UnixNanos>,
     last_liquidation_ns: Option<UnixNanos>,
@@ -194,6 +197,7 @@ impl BacktestEngine {
             sorted: true,
             iteration: 0,
             force_stop: false,
+            panicked: false,
             last_ns: UnixNanos::default(),
             last_module_ns: None,
             last_liquidation_ns: None,
@@ -744,8 +748,42 @@ impl BacktestEngine {
     /// Callback dispatch failures abort the run and stop the trader and engines, including when
     /// a failure is already latched before entry. An account rejecting a fill's balance update,
     /// such as a cash balance going negative without borrowing, also aborts the run.
-    /// Unsupported liquidation precision aborts the run and requires a reset.
+    /// Unsupported liquidation precision aborts the run and requires a reset. If a native panic
+    /// escapes replay or finalization, the engine discards pending callbacks and propagates the
+    /// panic. Later calls to `run` or `end` return an error until a successful reset.
     pub fn run(
+        &mut self,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
+        run_config_id: Option<String>,
+        streaming: bool,
+    ) -> anyhow::Result<()> {
+        self.with_queued_callbacks(|engine| engine.run_batch(start, end, run_config_id, streaming))
+    }
+
+    fn with_queued_callbacks(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        if self.panicked {
+            return Err(CallbackDispatchError::RuntimeUnwound.into());
+        }
+
+        let _delivery = QueuedCallbackScope::enter();
+
+        match catch_unwind(AssertUnwindSafe(|| operation(self))) {
+            Ok(result) => result,
+            Err(panic) => {
+                self.panicked = true;
+                logging_clock_set_realtime_mode();
+                actor::fail_callback_runtime();
+                self.discard_run_work();
+                resume_unwind(panic);
+            }
+        }
+    }
+
+    fn run_batch(
         &mut self,
         start: Option<UnixNanos>,
         end: Option<UnixNanos>,
@@ -785,6 +823,8 @@ impl BacktestEngine {
                     .any(|exchange| exchange.borrow().has_callback_error())
             {
                 self.abort_run();
+            } else {
+                return Err(self.settle_error_callbacks(e));
             }
             return Err(match callback_error {
                 Some(callback_error) if !e.is::<CallbackDispatchError>() => {
@@ -802,7 +842,7 @@ impl BacktestEngine {
         // Streaming batches retain commands deferred by other instruments,
         // and end() performs the unrestricted drain after all batches are loaded.
         if !streaming || self.force_stop || self.kernel.is_shutdown_requested() {
-            self.end()?;
+            self.finish_run()?;
         }
 
         Ok(())
@@ -831,6 +871,7 @@ impl BacktestEngine {
 
             if self.kernel.is_event_store_replay() {
                 self.log_pre_run();
+                Self::drain_callbacks()?;
                 return Ok(());
             }
 
@@ -839,7 +880,12 @@ impl BacktestEngine {
 
         self.log_run();
         self.replay_data(start_ns, end_ns, streaming)?;
-        self.finish_replay(end_ns, streaming)
+        self.finish_replay(end_ns, streaming)?;
+        if streaming {
+            Self::drain_callbacks()?;
+        }
+
+        Ok(())
     }
 
     fn validate_run_data(&self) -> anyhow::Result<()> {
@@ -1078,6 +1124,9 @@ impl BacktestEngine {
 
         self.data_iterator.advance();
 
+        // Deliver the row's callbacks before queued commands and venue settlement
+        Self::drain_callbacks()?;
+
         // Drain deferred commands, then process exchange queues
         self.drain_command_queues()?;
         self.settle_venues(ts_init, settlement_scope)?;
@@ -1186,15 +1235,26 @@ impl BacktestEngine {
     fn abort_run(&mut self) {
         self.force_stop = true;
         self.accumulator.clear();
+        let failed_before_stop = actor::callback_failure().is_some();
         self.kernel.stop_trader();
+
+        // A stop hook can latch a failure after another strategy has already deferred its stop
+        if let Some(failure) = actor::callback_failure() {
+            if !failed_before_stop {
+                log::error!("Callback dispatch failed while aborting backtest: {failure}");
+            }
+
+            if self.kernel.trader.borrow().is_stopped()
+                && let Err(e) = self.kernel.trader.borrow_mut().stop_components()
+            {
+                log::error!("Failed to stop components while aborting backtest: {e}");
+            }
+        }
+
         self.kernel.data_engine.borrow_mut().stop();
         self.kernel.risk_engine.borrow_mut().stop();
         self.kernel.exec_engine.borrow_mut().stop();
-        clear_command_queues();
-
-        if let Err(e) = actor::clear_callbacks() {
-            log::error!("Failed to clear callback dispatch while aborting backtest: {e}");
-        }
+        self.discard_run_work();
 
         if self.liquidation_error.is_some()
             && let Err(e) = self.kernel.close_streaming_writer()
@@ -1207,6 +1267,19 @@ impl BacktestEngine {
         logging_clock_set_realtime_mode();
     }
 
+    fn discard_run_work(&self) {
+        clear_command_queues();
+
+        // Order events buffered by the aborted run must not reach a later settlement
+        for client in &self.exec_clients {
+            client.discard_queued_events();
+        }
+
+        if let Err(e) = actor::clear_callbacks() {
+            log::error!("Failed to clear callback dispatch while discarding backtest work: {e}");
+        }
+    }
+
     /// Manually ends the backtest.
     ///
     /// # Errors
@@ -1217,23 +1290,39 @@ impl BacktestEngine {
     /// used in liquidation or portfolio analysis exceeds the supported float precision. Callback
     /// errors, balance rejections, and unsupported liquidation precision trigger abort cleanup.
     pub fn end(&mut self) -> anyhow::Result<()> {
+        self.with_queued_callbacks(Self::finish_run)
+    }
+
+    fn finish_run(&mut self) -> anyhow::Result<()> {
         if let Some(error) = &self.liquidation_error {
             anyhow::bail!("{error}");
         }
 
-        let result = self.end_impl();
-        if let Err(e) = &result
-            && (e.is::<CallbackDispatchError>()
+        self.end_impl().map_err(|e| {
+            if e.is::<CallbackDispatchError>()
                 || self.liquidation_error.is_some()
                 || self.kernel.portfolio.borrow().balance_error().is_some()
                 || self
                     .venues
                     .values()
-                    .any(|exchange| exchange.borrow().has_callback_error()))
-        {
+                    .any(|exchange| exchange.borrow().has_callback_error())
+            {
+                self.abort_run();
+                e
+            } else {
+                self.settle_error_callbacks(e)
+            }
+        })
+    }
+
+    fn settle_error_callbacks(&mut self, error: anyhow::Error) -> anyhow::Error {
+        if let Err(dispatch_error) = Self::drain_callbacks() {
             self.abort_run();
+            let message = format!("Callback dispatch failed: {dispatch_error}; {error:#}");
+            return error.context(message);
         }
-        result
+
+        error
     }
 
     fn end_impl(&mut self) -> anyhow::Result<()> {
@@ -1310,6 +1399,7 @@ impl BacktestEngine {
             .venues
             .values()
             .try_for_each(|exchange| exchange.borrow().log_diagnostics());
+        let callback_result = callback_result.and_then(|()| self.drain_command_queues());
         self.kernel.portfolio.borrow_mut().finalize_equity_curve();
 
         // Stop engines
@@ -1451,10 +1541,25 @@ impl BacktestEngine {
         result = result.and(actor::clear_callbacks().map_err(Into::into));
 
         log::info!("Reset");
+
+        if result.is_ok() {
+            self.panicked = false;
+        }
+
         result
     }
 
     fn stop_for_reset(&mut self) -> anyhow::Result<()> {
+        if self.panicked {
+            let result = self.stop_panicked_trader();
+
+            for clock in self.collect_all_clocks().iter() {
+                clock.borrow_mut().cancel_timers();
+            }
+
+            return result;
+        }
+
         let mut result = Ok(());
         if self.kernel.trader.borrow().is_running() {
             result = self.end();
@@ -1509,6 +1614,14 @@ impl BacktestEngine {
         }
 
         result
+    }
+
+    fn stop_panicked_trader(&mut self) -> anyhow::Result<()> {
+        actor::fail_callback_runtime();
+        let stop_result = self.kernel.stop_trader_after_start_failure();
+        // Cancel managed exits and stop components that an interrupted or deferred stop left running
+        let residual_result = self.kernel.trader.borrow_mut().stop_components();
+        stop_result.and(residual_result)
     }
 
     /// Sort the engine's internal data stream by timestamp.
@@ -1569,6 +1682,13 @@ impl BacktestEngine {
         self.replay_observer = None;
         self.clear_data();
         self.accumulator.clear();
+
+        if self.panicked
+            && let Err(e) = self.stop_panicked_trader()
+        {
+            log::error!("Failed to stop remaining backtest components during disposal: {e}");
+        }
+
         self.kernel.dispose();
         clear_command_queues();
 
@@ -1756,7 +1876,7 @@ impl BacktestEngine {
     }
 
     fn canonical_run_outcome(&self, balance_error: bool) -> CanonicalRunOutcome {
-        if self.funding_error.is_some() || balance_error {
+        if self.panicked || self.funding_error.is_some() || balance_error {
             CanonicalRunOutcome::Failed
         } else if self.run_finished.is_none() {
             CanonicalRunOutcome::Incomplete
@@ -2352,6 +2472,9 @@ impl BacktestEngine {
                 let mut exchange = self.venues[venue_id].borrow_mut();
                 exchange.process_for_scope(ts_now, settlement_scope);
             }
+
+            // Deliver each venue pass's callbacks before the commands queued during it
+            Self::drain_callbacks()?;
             self.drain_command_queues()?;
 
             for venue_id in &active_venues {
@@ -2359,6 +2482,8 @@ impl BacktestEngine {
                     .borrow_mut()
                     .iterate_matching_engines(ts_now);
             }
+
+            Self::drain_callbacks()?;
 
             // Drain again so fill-triggered commands (e.g. hedge orders
             // from on_order_filled) are visible to has_pending_commands
@@ -2440,10 +2565,28 @@ impl BacktestEngine {
         Ok(())
     }
 
-    fn drain_exec_client_events(&self) {
-        for client in &self.exec_clients {
-            client.drain_queued_events();
+    // Sends each buffered order event, then delivers its callbacks before the next event
+    fn drain_exec_client_events(&self) -> Result<(), CallbackDispatchError> {
+        if let Some(e) = actor::callback_failure() {
+            return Err(e);
         }
+
+        let endpoint = MessagingSwitchboard::exec_engine_process();
+
+        for client in &self.exec_clients {
+            client.try_drain_queued_events(|event| {
+                msgbus::send_order_event(endpoint, event);
+                Self::drain_callbacks()
+            })?;
+        }
+
+        Ok(())
+    }
+
+    // Callers must release engine, venue, and cache borrows first; commands stay queued
+    fn drain_callbacks() -> Result<(), CallbackDispatchError> {
+        while actor::drain_callbacks(CALLBACK_DRAIN_BUDGET)? {}
+        Ok(())
     }
 
     fn drain_command_queues(&self) -> anyhow::Result<()> {
@@ -2454,11 +2597,12 @@ impl BacktestEngine {
         // Drain trading commands, exec client events, data commands, and callbacks
         // until all queues settle. Handles cascading re-entrancy
         // (e.g. strategy submits order from on_order_filled).
+        // The command drains stop at a latched callback failure, which the event drain reports
         loop {
             drain_trading_cmd_queue();
             drain_data_cmd_queue();
             self.check_exchange_errors()?;
-            self.drain_exec_client_events();
+            self.drain_exec_client_events()?;
             self.check_balance_error()?;
 
             let callbacks_pending = actor::drain_callbacks(CALLBACK_DRAIN_BUDGET)?;
@@ -2834,23 +2978,28 @@ mod tests {
     use indexmap::IndexMap;
     use nautilus_common::{
         actor::{
-            DataActor, DataActorCore, data_actor::DataActorConfig,
-            registry::try_get_actor_unchecked,
+            Actor, DataActor, DataActorCore,
+            data_actor::DataActorConfig,
+            registry::{
+                DetachedCallback, register_actor, reserve_actor_detached, try_get_actor_unchecked,
+            },
         },
         component::{register_component_actor, reset_component},
         enums::Environment,
         messages::{
-            data::{DataCommand, UnsubscribeCommand},
+            data::{DataCommand, UnsubscribeCommand, UnsubscribeQuotes},
             execution::{
-                BatchModifyOrders, CancelAllOrders, ModifyOrder, SubmitOrder, TradingCommand,
+                BatchModifyOrders, CancelAllOrders, ModifyOrder, QueryAccount, SubmitOrder,
+                TradingCommand,
             },
         },
         msgbus::{
-            self, MessagingSwitchboard, TypedHandler,
+            self, MessagingSwitchboard, ShareableMessageHandler, TypedHandler, TypedIntoHandler,
             stubs::{TypedIntoMessageSavingHandler, get_typed_into_message_saving_handler},
-            switchboard::get_event_order_topic,
+            switchboard::{get_event_order_topic, get_quotes_topic},
         },
         nautilus_actor,
+        runner::{DataCommandSender, TradingCommandMessage, TradingCommandSender},
     };
     #[cfg(feature = "streaming")]
     use nautilus_execution::matching_engine::config::OrderPriorityResetPolicy;
@@ -3618,6 +3767,448 @@ mod tests {
 
     fn send_execution_command(command: TradingCommand) {
         msgbus::send_trading_command(MessagingSwitchboard::exec_engine_execute(), command);
+    }
+
+    const TURN_ACTOR_ID: &str = "TURN-ACTOR";
+    const TURN_COMMAND_ENDPOINT: &str = "TurnCommand.execute";
+    const TURN_FAILURE_TOPIC: &str = "turn.failure";
+
+    #[derive(Debug)]
+    struct TurnActor;
+
+    impl Actor for TurnActor {
+        fn id(&self) -> Ustr {
+            Ustr::from(TURN_ACTOR_ID)
+        }
+
+        fn handle(&mut self, _msg: &dyn Any) {}
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    // Stands in for a queued author callback and records what it observes when delivered
+    struct TurnCallback {
+        observe: Option<Box<dyn FnOnce() -> String>>,
+        trace: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl DetachedCallback<TurnActor> for TurnCallback {
+        type Invocation = Box<dyn FnOnce() -> String>;
+
+        fn prepare(&mut self, _actor: &mut TurnActor, _current: bool) -> Option<Self::Invocation> {
+            self.observe.take()
+        }
+
+        fn invoke(&mut self, observe: Self::Invocation, _is_current: impl Fn() -> bool) {
+            self.trace.borrow_mut().push(observe());
+        }
+    }
+
+    fn queue_turn_callback(
+        trace: &Rc<RefCell<Vec<String>>>,
+        observe: impl FnOnce() -> String + 'static,
+    ) {
+        reserve_actor_detached::<TurnActor, TurnCallback>(Ustr::from(TURN_ACTOR_ID), 0)
+            .expect("callback admission")
+            .commit(TurnCallback {
+                observe: Some(Box::new(observe)),
+                trace: trace.clone(),
+            });
+    }
+
+    fn register_turn_actor_and_command(trace: &Rc<RefCell<Vec<String>>>) {
+        register_actor(TurnActor);
+        let trace = trace.clone();
+        msgbus::register_trading_command_endpoint(
+            TURN_COMMAND_ENDPOINT.into(),
+            TypedIntoHandler::from(move |_: TradingCommand| {
+                trace.borrow_mut().push("command".to_string());
+            }),
+        );
+    }
+
+    // Queues a trading command the way a synchronous subscriber does during an operation
+    fn send_turn_command() {
+        let command = TradingCommand::QueryAccount(QueryAccount::new(
+            TraderId::from("TRADER-001"),
+            None,
+            AccountId::from("BINANCE-001"),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ));
+        let message = TradingCommandMessage::new(TURN_COMMAND_ENDPOINT.into(), command);
+        SyncTradingCommandSender.execute(message);
+    }
+
+    // For each order event publication, records it, sends a command, and queues a callback
+    fn trace_order_events(
+        engine: &BacktestEngine,
+        strategy_id: StrategyId,
+        trace: &Rc<RefCell<Vec<String>>>,
+    ) {
+        register_turn_actor_and_command(trace);
+        let cache = engine.kernel.cache.clone();
+        let trace = trace.clone();
+        msgbus::subscribe_order_events(
+            get_event_order_topic(strategy_id).into(),
+            TypedHandler::from(move |event: &OrderEventAny| {
+                let kind = format!("{:?}", event.event_type());
+                trace.borrow_mut().push(format!("published {kind}"));
+                send_turn_command();
+                let cache = cache.clone();
+                let client_order_id = event.client_order_id();
+                queue_turn_callback(&trace, move || {
+                    let status = cache.borrow().order(&client_order_id).unwrap().status();
+                    format!("delivered {kind} with order {status}")
+                });
+            }),
+            None,
+        );
+    }
+
+    // Latches a callback dispatch failure from inside a subscriber or command handler
+    fn latch_publication_failure() {
+        msgbus::subscribe_any(
+            TURN_FAILURE_TOPIC.into(),
+            ShareableMessageHandler::from_any(|_: &dyn Any| panic!("simulated subscriber failure")),
+            None,
+        );
+        let result =
+            std::panic::catch_unwind(|| msgbus::publish_any(TURN_FAILURE_TOPIC.into(), &0));
+
+        assert!(result.is_err());
+        assert_eq!(
+            actor::callback_failure(),
+            Some(CallbackDispatchError::PublicationUnwound)
+        );
+    }
+
+    fn limit_order(engine: &BacktestEngine, instrument: &CryptoPerpetual, id: &str) -> OrderAny {
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(engine.trader_id())
+            .instrument_id(instrument.id)
+            .client_order_id(ClientOrderId::from(id))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.000"))
+            .price(Price::from("1001.00"))
+            .build();
+        engine
+            .kernel
+            .cache
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(ClientId::from("BINANCE")), false)
+            .unwrap();
+        order
+    }
+
+    fn submit_order(order: &OrderAny) {
+        send_execution_command(TradingCommand::SubmitOrder(SubmitOrder::new(
+            order.trader_id(),
+            Some(ClientId::from("BINANCE")),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            order.init_event().clone(),
+            order.exec_algorithm_id(),
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        )));
+    }
+
+    #[rstest]
+    fn test_buffered_order_events_deliver_callbacks_before_the_next_event(
+        crypto_perpetual_ethusdt: CryptoPerpetual,
+    ) {
+        let engine = create_immediate_engine(&crypto_perpetual_ethusdt);
+        let order = limit_order(&engine, &crypto_perpetual_ethusdt, "O-TURN-BUFFERED");
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        trace_order_events(&engine, order.strategy_id(), &trace);
+
+        submit_order(&order);
+        engine.drain_command_queues().unwrap();
+
+        assert_eq!(
+            *trace.borrow(),
+            [
+                "published Submitted",
+                "delivered Submitted with order SUBMITTED",
+                "published Accepted",
+                "delivered Accepted with order ACCEPTED",
+                "command",
+                "command",
+            ]
+        );
+    }
+
+    #[rstest]
+    #[case::one_pass(1)]
+    #[case::two_passes(CALLBACK_DRAIN_BUDGET + 1)]
+    fn test_replay_row_delivers_callbacks_before_queued_commands(
+        crypto_perpetual_ethusdt: CryptoPerpetual,
+        #[case] callbacks: usize,
+    ) {
+        let mut engine = create_engine();
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+        engine.add_instrument(&instrument).unwrap();
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        register_turn_actor_and_command(&trace);
+        let observed = trace.clone();
+        msgbus::subscribe_quotes(
+            get_quotes_topic(instrument.id()).into(),
+            TypedHandler::from(move |_: &QuoteTick| {
+                observed.borrow_mut().push("published quote".to_string());
+                send_turn_command();
+
+                for _ in 0..callbacks {
+                    queue_turn_callback(&observed, || "delivered quote".to_string());
+                }
+            }),
+            None,
+        );
+
+        let quote = QuoteTick::new(
+            instrument.id(),
+            Price::from("1000.00"),
+            Price::from("1001.00"),
+            Quantity::from("1.000"),
+            Quantity::from("1.000"),
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        );
+
+        engine
+            .add_data(vec![Data::Quote(quote)], None, true, true)
+            .unwrap();
+
+        engine.run(None, None, None, false).unwrap();
+
+        let mut expected = vec!["published quote"];
+        expected.extend(vec!["delivered quote"; callbacks]);
+        expected.push("command");
+        assert_eq!(*trace.borrow(), expected);
+    }
+
+    // A marketable order is accepted and filled in the command pass.
+    // An expiring order is accepted in the command pass and expired in the matching pass.
+    #[rstest]
+    #[case::marketable(
+        false,
+        &[
+            "published Submitted",
+            "delivered Submitted with order SUBMITTED",
+            "command",
+            "published Accepted",
+            "published Filled",
+            "delivered Accepted with order FILLED",
+            "delivered Filled with order FILLED",
+            "command",
+            "command",
+        ]
+    )]
+    #[case::expiring(
+        true,
+        &[
+            "published Submitted",
+            "delivered Submitted with order SUBMITTED",
+            "command",
+            "published Accepted",
+            "delivered Accepted with order ACCEPTED",
+            "command",
+            "published Expired",
+            "delivered Expired with order EXPIRED",
+            "command",
+        ]
+    )]
+    fn test_venue_passes_deliver_callbacks_before_queued_commands(
+        crypto_perpetual_ethusdt: CryptoPerpetual,
+        #[case] expiring: bool,
+        #[case] expected: &[&str],
+    ) {
+        let engine = create_engine_with_message_queue(&crypto_perpetual_ethusdt, true);
+
+        let quote = QuoteTick::new(
+            crypto_perpetual_ethusdt.id,
+            Price::from("1000.00"),
+            Price::from("1001.00"),
+            Quantity::from("1.000"),
+            Quantity::from("1.000"),
+            UnixNanos::default(),
+            UnixNanos::default(),
+        );
+
+        msgbus::send_quote(
+            format!(
+                "SimulatedExchange.process_new_quote.{}",
+                crypto_perpetual_ethusdt.id.venue
+            )
+            .into(),
+            &quote,
+        );
+
+        let order = if expiring {
+            let order = OrderTestBuilder::new(OrderType::Limit)
+                .trader_id(engine.trader_id())
+                .instrument_id(crypto_perpetual_ethusdt.id)
+                .client_order_id(ClientOrderId::from("O-TURN-EXPIRING"))
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from("1.000"))
+                .price(Price::from("999.00"))
+                .time_in_force(TimeInForce::Gtd)
+                .expire_time(UnixNanos::from(1))
+                .build();
+            engine
+                .kernel
+                .cache
+                .borrow_mut()
+                .add_order(order.clone(), None, Some(ClientId::from("BINANCE")), false)
+                .unwrap();
+            order
+        } else {
+            limit_order(&engine, &crypto_perpetual_ethusdt, "O-TURN-MARKETABLE")
+        };
+
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        trace_order_events(&engine, order.strategy_id(), &trace);
+
+        submit_order(&order);
+        engine
+            .settle_venues(UnixNanos::from(1), SettlementScope::All)
+            .unwrap();
+
+        assert_eq!(*trace.borrow(), expected);
+    }
+
+    #[rstest]
+    fn test_buffered_order_event_failure_stops_the_next_event(
+        crypto_perpetual_ethusdt: CryptoPerpetual,
+    ) {
+        let engine = create_immediate_engine(&crypto_perpetual_ethusdt);
+        let order = limit_order(&engine, &crypto_perpetual_ethusdt, "O-TURN-FAILURE");
+        let published = Rc::new(RefCell::new(Vec::new()));
+        let observed = published.clone();
+        msgbus::subscribe_order_events(
+            get_event_order_topic(order.strategy_id()).into(),
+            TypedHandler::from(move |event: &OrderEventAny| {
+                observed
+                    .borrow_mut()
+                    .push(format!("{:?}", event.event_type()));
+                latch_publication_failure();
+            }),
+            None,
+        );
+
+        submit_order(&order);
+        let error = engine.drain_command_queues().unwrap_err();
+        let status = engine
+            .kernel
+            .cache
+            .borrow()
+            .order(&order.client_order_id())
+            .unwrap()
+            .status();
+        actor::clear_callbacks().unwrap();
+
+        assert_eq!(
+            error.downcast_ref::<CallbackDispatchError>(),
+            Some(&CallbackDispatchError::PublicationUnwound)
+        );
+        assert_eq!(*published.borrow(), ["Submitted"]);
+        assert_eq!(status, OrderStatus::Submitted);
+    }
+
+    #[rstest]
+    fn test_command_failure_stops_later_commands_and_buffered_events(
+        crypto_perpetual_ethusdt: CryptoPerpetual,
+    ) {
+        let engine = create_immediate_engine(&crypto_perpetual_ethusdt);
+        let order = limit_order(&engine, &crypto_perpetual_ethusdt, "O-TURN-COMMAND");
+        let data_command_count = engine.kernel.data_engine.borrow().command_count();
+        let dispatched = Rc::new(Cell::new(0));
+        let count = dispatched.clone();
+        msgbus::register_trading_command_endpoint(
+            TURN_COMMAND_ENDPOINT.into(),
+            TypedIntoHandler::from(move |_: TradingCommand| {
+                count.set(count.get() + 1);
+                latch_publication_failure();
+            }),
+        );
+
+        submit_order(&order);
+        send_turn_command();
+        send_turn_command();
+        SyncDataCommandSender.execute(DataCommand::Unsubscribe(UnsubscribeCommand::Quotes(
+            UnsubscribeQuotes::new(
+                crypto_perpetual_ethusdt.id,
+                Some(ClientId::from("BINANCE")),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ),
+        )));
+        let error = engine.drain_command_queues().unwrap_err();
+        let status = engine
+            .kernel
+            .cache
+            .borrow()
+            .order(&order.client_order_id())
+            .unwrap()
+            .status();
+        let trading_queue_empty = trading_cmd_queue_is_empty();
+        let data_queue_empty = data_cmd_queue_is_empty();
+        clear_command_queues();
+        actor::clear_callbacks().unwrap();
+
+        assert_eq!(
+            error.downcast_ref::<CallbackDispatchError>(),
+            Some(&CallbackDispatchError::PublicationUnwound)
+        );
+        assert_eq!(dispatched.get(), 1);
+        assert!(!trading_queue_empty);
+        assert!(!data_queue_empty);
+        assert_eq!(
+            engine.kernel.data_engine.borrow().command_count(),
+            data_command_count
+        );
+        assert_eq!(status, OrderStatus::Initialized);
+    }
+
+    #[rstest]
+    fn test_abort_discards_buffered_order_events(crypto_perpetual_ethusdt: CryptoPerpetual) {
+        let mut engine = create_immediate_engine(&crypto_perpetual_ethusdt);
+        let order = limit_order(&engine, &crypto_perpetual_ethusdt, "O-TURN-ABORT");
+        msgbus::register_trading_command_endpoint(
+            TURN_COMMAND_ENDPOINT.into(),
+            TypedIntoHandler::from(|_: TradingCommand| latch_publication_failure()),
+        );
+
+        submit_order(&order);
+        send_turn_command();
+        let error = engine.drain_command_queues().unwrap_err();
+        engine.abort_run();
+        let end_result = engine.end();
+        let status = engine
+            .kernel
+            .cache
+            .borrow()
+            .order(&order.client_order_id())
+            .unwrap()
+            .status();
+
+        assert_eq!(
+            error.downcast_ref::<CallbackDispatchError>(),
+            Some(&CallbackDispatchError::PublicationUnwound)
+        );
+        assert!(end_result.is_ok(), "{end_result:?}");
+        assert_eq!(status, OrderStatus::Initialized);
     }
 
     #[rstest]
@@ -5888,6 +6479,29 @@ mod tests {
     }
 
     #[rstest]
+    fn test_startup_settles_callbacks_and_defers_their_trading_commands() {
+        let mut engine = create_engine();
+        let clocks = engine.collect_all_clocks();
+        engine
+            .initialize_run(UnixNanos::from(1), None, &clocks)
+            .unwrap();
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        register_turn_actor_and_command(&trace);
+        queue_turn_callback(&trace, || {
+            send_turn_command();
+            "startup callback".to_string()
+        });
+
+        engine.start_trader().unwrap();
+        assert_eq!(trace.borrow().as_slice(), ["startup callback"]);
+        assert!(!trading_cmd_queue_is_empty());
+
+        engine.drain_command_queues().unwrap();
+        assert_eq!(trace.borrow().as_slice(), ["startup callback", "command"]);
+        engine.end().unwrap();
+    }
+
+    #[rstest]
     fn test_run_impl_event_store_replay_skips_trader_start() {
         let mut engine = create_engine_with_replay_store(false);
 
@@ -5932,6 +6546,61 @@ mod tests {
         engine
             .run(Some(0.into()), Some(1.into()), None, false)
             .unwrap();
+    }
+
+    #[rstest]
+    #[case::end(false)]
+    #[case::abort(true)]
+    fn test_callback_failure_during_trader_stop_ends_pending_exit(#[case] abort: bool) {
+        let (mut engine, strategy_id) = create_engine_with_strategy(true);
+        engine
+            .run(
+                Some(UnixNanos::from(0)),
+                Some(UnixNanos::from(1)),
+                None,
+                true,
+            )
+            .unwrap();
+        let initialized = Rc::new(Cell::new(0));
+        let count = initialized.clone();
+        msgbus::subscribe_order_events(
+            get_event_order_topic(strategy_id).into(),
+            TypedHandler::from(move |event: &OrderEventAny| {
+                if matches!(event, OrderEventAny::Initialized(_)) {
+                    count.set(count.get() + 1);
+                    latch_publication_failure();
+                }
+            }),
+            None,
+        );
+
+        if abort {
+            engine.abort_run();
+        } else {
+            let error = engine.end().unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<CallbackDispatchError>(),
+                Some(&CallbackDispatchError::PublicationUnwound)
+            );
+        }
+
+        assert_eq!(initialized.get(), 1);
+        assert!(engine.kernel.trader.borrow().is_stopped());
+        assert_eq!(
+            component_state(&strategy_id.inner()).unwrap(),
+            ComponentState::Stopped
+        );
+        assert_eq!(actor::callback_failure(), None);
+
+        {
+            let cache = engine.kernel.cache.borrow();
+            let positions = cache.positions_open_refs(None, None, Some(&strategy_id), None, None);
+            assert_eq!(positions.len(), 1);
+            assert_eq!(positions[0].quantity, Quantity::from("1.000"));
+        }
+
+        engine.reset().unwrap();
+        engine.dispose();
     }
 
     #[rstest]

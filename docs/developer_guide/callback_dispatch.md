@@ -1,13 +1,12 @@
 # Callback Dispatch Contract
 
-This page defines the ownership, ordering, and progress requirements for queued actor and strategy
-callbacks. The [design principles](design_principles.md#queued-callback-dispatch-requirements) explain
-the policy.
+This page is the implementation contract for the queued callbacks of user components: actors,
+strategies, and execution algorithms. It defines the ownership, ordering, and progress requirements
+that the runtimes and the dispatch machinery uphold.
+The [design principles](design_principles.md#queued-callback-dispatch-requirements) explain the policy.
 
-:::warning Ahead of `develop`
-This page describes queued delivery as the runtime integration implements it. On `develop`, no
-runtime selects queued delivery yet, and canonical callbacks run synchronously.
-:::
+For the behavior that authors of these components rely on, see
+[Callback Queueing](../concepts/callback_queueing.md).
 
 :::info Delivery by runtime
 A backtest queues canonical callbacks during `BacktestEngine.run()` and `end()`. Between streaming
@@ -21,9 +20,9 @@ Read this page by purpose:
   runtime drains its queue.
 - **Normative contract**: [Ordering](#ordering-and-reentrancy), observable state, bounded progress,
   and [drain boundary design](#drain-boundary-design) define the requirements for queued delivery.
-- **Current implementation**: [Implementation limits](#implementation-limits) and
-  [runtime integration](#runtime-integration) distinguish what each runtime delivers from the
-  remaining gaps.
+- **Implementation**: [Implementation limits](#implementation-limits) and
+  [runtime integration](#runtime-integration) state what each runtime delivers and where each
+  guarantee ends.
   [Runtime Conformance Contract](runtime_conformance.md) maps source and representative checks.
 - **Private implementation details**: [Dispatch primitives](#private-dispatch-primitives), command
   transports, and storage accounting describe how the machinery enforces those requirements.
@@ -74,7 +73,9 @@ drain as follows:
   execution-client order event, and each timer handler. [Backtests](#backtests) states what settles
   before simulated time advances.
 - **Live run**: `LiveNode` selects queued delivery for Rust `run` and `run_with_mode` and Python `run`
-  and `run_async`. The loop runs one bounded pass per iteration and after each reconciliation event,
+  and `run_async`. Startup reconciliation settles pending callbacks before each mass status and runs
+  one bounded pass after each reconciliation step. See [startup reconciliation](#startup-reconciliation).
+  The loop runs one bounded pass per iteration and after each reconciliation event,
   and yields while callbacks are pending. After client disconnection, a final pass settles callbacks
   before the first buffered message and after each message. See
   [live running loops](#live-running-loops).
@@ -84,9 +85,11 @@ drain as follows:
 - **Other callers**: Between streaming backtest batches and outside a run, the selection of the
   calling thread applies.
 - **Fatal failure**: The dispatcher keeps the first fatal failure and delivers no further callbacks.
-  After a latched failure, backtest abort cleanup stops the active strategies. When a running-loop
-  drain reports the failure, a live node shuts down and skips residual events and the final pass. A
-  failure during the final pass ends that pass. See [failure cleanup](#failure-cleanup).
+  After a latched failure, backtest abort cleanup and live shutdown stop the active strategies. A
+  failure latched by the end of startup reconciliation stops live startup before the trader
+  starts. When a running-loop drain reports the failure, a live node shuts down and skips residual
+  events and the final pass. A failure during the final pass ends that pass. See
+  [failure cleanup](#failure-cleanup).
 
 ## Worked callback sequence
 
@@ -153,7 +156,7 @@ budget. Sending from a foreign thread or an unrelated task does not inherit R au
 | ----------------------------------------------------- | --------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
 | Actor delivery                                        | Ordered-delivery primitives. [Queue-capable routes](#private-dispatch-primitives) | Queued during backtest runs, backtest finalization, and live node runs  |
 | [Root propagation](#callback-roots-and-budgets)       | Causal roots through retained work and command/event channels                     | Owner-thread ancestry. Independent scheduled firings                    |
-| [Drain safety](#draining-and-progress)                | Backtest and live running-loop boundaries                                         | Standalone live startup and stop use synchronous delivery               |
+| [Drain safety](#draining-and-progress)                | Backtest, live startup reconciliation, and live running-loop boundaries           | Standalone live startup and stop use synchronous delivery               |
 | [Progress budgets](#callback-roots-and-budgets)       | Completed callback deliveries charged per root                                    | No bound on callback duration or command-only loops                     |
 | [Memory accounting](#storage-limits)                  | Retained-unit and known-storage limits                                            | Not a total-process memory cap. No user configuration                   |
 | [Failure handling](#failure-cleanup)                  | Unwind restoration and guarded teardown                                           | Fatal errors stop all roots. No rollback of completed effects           |
@@ -168,10 +171,19 @@ message-bus subscriber publishes another message, causing nested delivery before
 finishes. This can happen on one thread. It does not require parallel execution.
 :::
 
-Within one runtime thread, canonical actor and strategy callbacks must preserve **publication order**
-across components and topics. The rule applies equally to idle and active components. A nested
-publication must not overtake an earlier publication's pending deliveries, including all recipients
-of the earlier publication. Independent nodes have no shared global ordering guarantee.
+Within one runtime thread, canonical actor, strategy, and execution algorithm callbacks must preserve
+**publication order** across components and topics. The rule applies equally to idle and active
+components. A nested publication must not overtake an earlier publication's pending deliveries,
+including all recipients of the earlier publication. Independent nodes have no shared global ordering
+guarantee.
+
+Publication order does not fix the order among the recipients of one publication. That order follows
+message bus subscriber order: priority, then pattern, then handler ID. Most data subscriptions of
+actors and strategies use the default priority and a generated handler ID, which differs between
+runs. The order among their callbacks for one publication is therefore unspecified and can differ
+between runs, which can change what those recipients publish next. The determinism requirements in
+this contract apply to the order of publications: for a given sequence of publications, queued
+callbacks preserve that sequence.
 
 Callbacks require **exclusive access** to their component and a delivery boundary at which enclosing
 mutable runtime borrows have ended. Native and Python components must follow the same ordering
@@ -232,23 +244,51 @@ For example, a venue can accept and fill a marketable limit order in one matchin
 order's `OrderInitialized`, applies `OrderReleased`, and then publishes the release. Both callbacks can
 find the order `Released` if it has not advanced again before they run.
 
-Use the event payload, and the order's event history when needed, to determine what happened at that
-event. For a decision about what to do now, check the current status or predicate that the action
-requires. Do not infer what an event did from the cached state: a fill callback can find the order
-closed by a later cancel. These rules also apply to framework maintenance that runs with the event.
+[Callback Queueing](../concepts/callback_queueing.md#state-a-handler-reads) states these rules for
+authors. Framework maintenance that runs with the event follows the same rules:
 
-A callback that refreshes tracked state from the cache must count a later, undelivered event once.
-Either leave that event out for its own callback to apply, or apply it now so that its own callback
-finds no difference left.
+- **What happened**: Use the event payload, and the order's event history when needed, to determine
+  what happened at that event. Do not infer it from the cached state: a fill callback can find the
+  order closed by a later cancel.
+- **What to do now**: Check the current status or predicate that the action requires.
+- **Tracked state**: Code that refreshes tracked state from the cache must count a later, undelivered
+  event once. Either leave that event out for its own callback to apply, or apply it now so that its
+  own callback finds no difference left.
 
 Author callbacks require eligibility at **both event arrival and delivery**. Stop, reset, or retirement
 must not carry old callbacks into a new registration or [lifecycle](../concepts/actors.md#lifecycle) generation.
+
+#### Why delivery provides no event-time snapshot
+
+A callback waits until the operation that produced its event has completed. One operation can apply several
+events: two fills in one simulated matching pass, a fill and its position event, or a received batch of cancel
+confirmations. The cache holds all of them before the first callback runs. To read an intermediate state from
+the cache itself, a callback would have to run between those steps, inside the operation. That is the
+reentrancy that ordered delivery removes.
+
+The alternative is to preserve or reconstruct a separate view of the cache for each event. The design rejects
+it for three reasons:
+
+- **Scope**: A callback can read any cache entry, so a copy of the state that one event changed is not
+  sufficient. A view must cover the whole cache for as long as a callback for it is pending.
+- **Cost**: Preserving that history costs storage and work, in backtest and live.
+- **Stale decisions**: A callback that reads an earlier state can decide on a premise that no longer holds.
+  For example, it finds an order open and tries to cancel it after the order has filled.
+
+The event payload carries the facts of its own event: a fill carries its `last_qty` and `last_px`, and
+`PositionOpened` and `PositionChanged` carry the position quantity after their fill. When a callback runs, the
+operation that produced its event has finished applying its cache updates. Live trading has the same relation
+to the venue, whose state can advance beyond the latest report that the node has received.
+
+Synchronous delivery does not provide an exact view for each event either. In a fan-out, a later subscriber
+can see synchronous changes that an earlier subscriber made.
 
 ## Bounded progress
 
 A **drain** processes queued callbacks in order, attempting delivery when permitted. Pending callbacks
 participate in the runtime's drain condition. Live execution uses bounded drain batches and yields
-between them. A [reconciliation batch and the final shutdown drain](#live-running-loops) run their
+between them. [Startup reconciliation](#startup-reconciliation) and a
+[reconciliation batch and the final shutdown drain](#live-running-loops) run their
 callback batches without yielding. Backtests finish pending work before advancing simulated time.
 Runaway callback chains produce an explicit fault.
 
@@ -267,7 +307,7 @@ Each boundary must identify:
 
 - Which component, engine, and cache borrows have ended.
 - Which callbacks may run next.
-- Which existing lifecycle path handles failure.
+- Which lifecycle path handles failure.
 
 Keep shutdown and ownership cleanup under that lifecycle owner. Callback dispatch must not introduce
 a parallel lifecycle or recovery state machine. On failure, stop further dispatch, preserve the error,
@@ -294,7 +334,8 @@ that [runtime integration](#runtime-integration) describes. Each turn delivers i
 
 - **Backtest turn**: Repeats passes until no callback remains. Commands stay queued throughout the turn.
 - **Live turn**: Runs one pass. While the loop runs, a later turn or the next loop drain delivers the
-  remaining callbacks.
+  remaining callbacks. The settlement before a startup mass status repeats passes until no callback
+  remains.
 
 **Backtest**:
 
@@ -307,6 +348,8 @@ that [runtime integration](#runtime-integration) describes. Each turn delivers i
 
 - After each event in `LiveNode::process_reconciliation_events`, once submission confirmation and any
   applicable fill-deduplication bookkeeping finish.
+- Before `LiveNode` reconciles each startup mass status, and after each step of that reconciliation.
+  [Startup reconciliation](#startup-reconciliation) lists the steps.
 
 Do not deliver callbacks at these points:
 
@@ -333,20 +376,20 @@ the repetition around that operation. Prefer these small runtime-specific loops 
 scheduler with runtime modes, lifecycle state, or policy objects. Share more code only when doing
 so removes duplication without adding those mechanisms.
 
-The boundary map separates existing integration and ownership rules from the evidence that queued
-delivery requires at each boundary. The last column states test requirements, not completed validation.
+The boundary map gives, for each boundary, how the runtime integrates it, which ownership it retains
+and releases, and the sequences that its tests must assert.
 
-| Runtime and boundary            | Existing integration                                                                    | Retained ownership and release                                                       | Required evidence                                                                                           |
+| Runtime and boundary            | Integration                                                                             | Retained ownership and release                                                       | Required test evidence                                                                                      |
 | ------------------------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------- |
 | Backtest startup                | Settles data commands and callbacks. Leaves trading commands queued                     | Startup engine borrows end before settlement                                         | Startup callback sequence before the first input. Trading commands remain queued                            |
 | Backtest event settlement       | `drain_command_queues` after engine work and each timer handler                         | Enclosing engine and venue borrows end before settlement                             | Callback-generated commands settle before the next timer or time advance                                    |
 | Backtest normal stop            | Settles due work, stops trader, settles stop-generated commands, then stops engines     | Trader and engine borrows end before callback delivery                               | Exact stop-generated command and callback sequence                                                          |
 | Backtest failure and teardown   | Abort cleanup and guarded callback clearing                                             | Owned synchronous work releases before captures are cleared                          | Fatal-abort discard and rejection while external roots remain                                               |
-| Live startup                    | First running-loop drain after successful startup                                       | Connection and mass-status futures retain borrows until completion or cancellation   | Instruments precede execution connection. Native and Python callbacks run after enclosing borrows end       |
+| Live startup                    | Settles before each mass status and after each step, then the first running-loop drain  | Connection and mass-status futures retain borrows until completion or cancellation   | Instruments precede execution connection. Native and Python callbacks run after enclosing borrows end       |
 | Live event settlement           | Bounded running-loop passes with yield and stop checks                                  | Synchronous event-handler borrows end before the next drain                          | Exact callback sequence, batch continuation, stop eligibility, and unchanged channel-only scheduling        |
 | Live report requests            | Serializes report families. Commands use shared client access. Instrument updates defer | Shared client borrows span loop iterations and end before deferred instruments flush | Hold a report pending while exercising the real callback route. Prove access safety and subsequent progress |
 | Live normal stop                | Residual deadline and final buffered dispatch. Standalone runner retains channels       | Report futures drop before deferred-instrument flush and client disconnection        | Pending-report completion, timeout, and shutdown cancellation preserve ordering                             |
-| Live fatal failure and disposal | Existing shutdown handles failure. Disposal clears without delivery                     | Kernel disposal precedes retained-runner release and guarded clearing                | Stop-generated work is discarded. External roots still reject clearing                                      |
+| Live fatal failure and disposal | Node shutdown handles failure. Disposal clears without delivery                         | Kernel disposal precedes retained-runner release and guarded clearing                | Stop-generated work is discarded. External roots still reject clearing                                      |
 | Live hosted-run abandonment     | Dropping the run future can leave shutdown incomplete                                   | Report futures drop before the node returns. Later disposal attempts cleanup         | Distinguish awaited cancellation from abandonment. Verify capture release and guarded cleanup               |
 
 Live ownership is implemented by the [execution-client facade](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/execution/client.rs),
@@ -388,31 +431,92 @@ before subscription commands are handled.
 
 After successful live startup, `run_with_mode` reaches its first running-loop drain after trader
 start, plug-in start, and startup system dispatch, before selecting another channel message. Use
-that existing boundary unless an identified producer and ordering requirement establish a need for
-an earlier drain.
+that boundary unless an identified producer and ordering requirement establish a need for
+an earlier drain. [Startup reconciliation](#startup-reconciliation) has that need: one mass status
+can publish more events than the [storage limits](#storage-limits) admit.
 
 Connection futures hold mutable engine borrows across their awaits. The mass-status request during
 startup reconciliation holds a shared execution-client borrow across its await. Their completion alone
 does not justify another drain site. Replay and startup failures take separate exits and require their
 own ownership proof.
 
-No callback turn runs during client connection or startup reconciliation. Callbacks admitted there
-stay queued and count toward the [storage limits](#storage-limits).
-[Live running loops](#live-running-loops) states where each startup exit settles them.
+No callback turn runs during client connection. Callbacks admitted there stay queued and count toward
+the [storage limits](#storage-limits). Startup reconciliation settles them before it reconciles a mass
+status. If reconciliation is disabled or no client returns a mass status, they stay queued until the
+first running-loop drain. [Live running loops](#live-running-loops) states where each other startup
+exit settles them.
 
-A startup reservation that exceeds a limit latches an overflow. The overflow does not itself stop
-startup. If startup otherwise succeeds, the trader starts and the first running-loop drain returns
-the failure.
+#### Startup reconciliation
+
+`LiveNode` reconciles the mass status of each execution client in one synchronous call. The
+mass-status request has completed and released its client borrow. The node runs callback turns at
+these boundaries, where it holds no cache, engine, or client borrow:
+
+- **Before each mass status**: The node repeats passes until no callback remains. A callback admitted
+  before reconciliation therefore runs before the first correction, not between the steps of one.
+- **After each step**: `ExecutionManager::reconcile_execution_mass_status` runs one bounded pass after:
+  - Each order report it collects. An external order publishes `OrderInitialized` in this step.
+  - Each group of fills that has no order report.
+  - Each order event it applies, once the fill-deduplication bookkeeping of that event finishes.
+  - Each event of a position correction.
+
+The node does not yield or poll stop signals between these passes. Raw report publication runs no
+pass: no canonical handler can subscribe to the raw report topics.
+
+Pending callbacks stay bounded for any number of reports. Before the trader starts, the strategy that
+owns an order is the only canonical subscriber to its order and position events. A step therefore
+admits at most a few callbacks, an order event and the position events of a fill, and one pass
+delivers more than that. If a step admits more than one pass delivers, the remainder runs after
+later steps. The bound does not cover a raw subscriber that publishes to a canonical route for each
+report: those callbacks stay queued until the first pass after raw report publication.
+
+The trader starts after reconciliation, so these callbacks reach components that have not started:
+
+- **Order and position events**: The provided handlers run only their maintenance. A strategy cancels
+  the GTD expiry timer of an order that a terminal event closes, and an execution algorithm updates
+  the spawn accounting of its orders. No author hook runs. A callback still pending when the trader
+  starts also skips its hooks, because its component changed lifecycle state after admission.
+- **Historical responses**: A response follows the state of its request. The hooks of a request issued
+  before the run can run in the settlement before a mass status. Under synchronous delivery they run
+  when the node handles the buffered response, which also precedes reconciliation.
+- **Python actor timer**: `on_time_event` runs in every component state. A timer that fires during
+  connection calls the hook in the settlement before the first mass status. If the node reconciles
+  no mass status, the callback stays queued until the trader starts, and the lifecycle change then
+  suppresses the hook.
+- **Overridden `handle_*` methods**: The override decides its own eligibility. An override on an order
+  or position route runs between the steps of a correction, when the cache holds orders whose
+  collected events are not yet applied.
+
+On callback failure, the node stops startup before the trader starts:
+
+- **Latched during a mass status**: Reconciliation finishes that mass status, because a partial
+  correction cannot be replayed. Its remaining passes deliver nothing.
+- **Before each mass status request**: The node checks the fatal latch and requests no further
+  mass status.
+- **Before the next mass status**: The settlement returns the failure, including a non-latching
+  `Active` error, and the node does not reconcile that mass status.
+- **End of startup reconciliation**: The node checks the fatal latch before the trader starts. The
+  check also runs when reconciliation is disabled or no client returns a mass status, so a failure
+  latched during connection stops startup.
+- **After the check**: A failure that state loading or a start hook latches does not stop the trader
+  start. During a run, the first running-loop drain reports it and the node shuts down.
+
+`run` and `run_with_mode` return the failure after the node aborts startup and disconnects the
+clients. Standalone `start` makes the same check. Its synchronous delivery queues no callback, so the
+settlement and the passes do nothing.
+
+The [live-node tests](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/tests/integration/node.rs) assert these sequences, and that a
+mass status of 65,537 external orders starts the trader with no latched failure.
 
 #### Standalone lifecycle restrictions
 
 Standalone calls to `LiveNode::start` and `stop` do not run a continuous event loop. `start` returns with the
-runner retained. Stop or abort processes the runner's pending messages. This path stays supported as a
-building block for tests and embedding, with its existing synchronous callbacks. A lone drain in
+runner retained. Stop or abort processes the runner's pending messages. This path is a building block
+for tests and embedding, and its callbacks are synchronous. A lone drain in
 `finish_startup_trader` cannot provide queued callback continuation.
 
 `LiveNode` selects queued delivery only in Rust `run`/`run_with_mode` and Python `run`/`run_async`,
-which own the node's event loop. Queued delivery through standalone `start`/`stop` is deferred. This
+which own the node's event loop. Standalone `start`/`stop` deliver synchronously. This
 restriction concerns standalone startup, not a stop request through the handle of a node running its
 event loop.
 
@@ -481,15 +585,17 @@ intact. Disposal can be retried after the blocking ownership is released. Verify
 Boundary changes require exact sequence assertions for:
 
 - Backtest startup data commands and callbacks before the first input, with trading commands queued.
-- Live instrument processing before execution connection, plus any ordering required by an activated route.
+- Live instrument processing before execution connection, plus any ordering that a queued route requires.
+- Live startup reconciliation: a callback admitted before a mass status runs before its first
+  correction, and the callbacks of each step run before the next step publishes.
 - Same-timestamp timers and callback-generated commands before the next timer or time advance.
 - Continuation across bounded passes, live stop eligibility, and unchanged channel-only scheduling.
 - Normal stop-generated work versus fatal-abort discard, plus cleanup rejection while roots remain.
 - Rejection of queued delivery with standalone live startup before callback admission, while
   preserving synchronous standalone behavior and handle-driven shutdown of a running node.
 
-Exercise activated routes through real native and Python components. Private dispatcher tests alone
-do not establish that runtime borrows end at the selected boundary.
+Exercise queued routes through real native and Python components. Private dispatcher tests alone
+do not prove that runtime borrows end at the selected boundary.
 
 The [native](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/backtest/tests/integration/backtest_engine.rs) and
 [Python](https://github.com/nautechsystems/nautilus_trader/blob/develop/python/tests/unit/backtest/test_backtest_engine_custom_data.py) backtests
@@ -505,7 +611,7 @@ after the fill hook returns and the strategy receives `PositionOpened`.
 
 #### Access enforcement
 
-For each activated route, reserve through the existing admission mechanism and acquire checked component
+For each queued route, reserve through the shared admission mechanism and acquire checked component
 access for invocation, at the [shared enforcement points](#shared-enforcement-points). Identify each
 engine, client, and cache access the callback can reach: the actor allocation guard does not protect those
 separate borrows or unchecked handles. The implementation must establish compatible access before invoking
@@ -531,7 +637,7 @@ conflicting borrows end. Preserve publication order and report-future progress i
 not turn a busy head at a declared safe drain boundary into an unbounded retry. The [fatal stalled-delivery
 rule](#draining-and-progress) still applies.
 
-Existing [live-node tests](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/tests/integration/node.rs) cover report serialization,
+The [live-node tests](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/tests/integration/node.rs) cover report serialization,
 deferred instrument updates, and timeout and shutdown cleanup.
 
 The [hosted Python test](https://github.com/nautechsystems/nautilus_trader/blob/develop/python/tests/integration/test_python_data_client.py) holds an order
@@ -580,8 +686,9 @@ portfolio keeps the rejection.
 
 Dispatch errors propagate out of backtest execution and trigger abort cleanup. After a fatal dispatch
 failure, cleanup cancels active market exits, including any still waiting for a timer after the trader
-stopped. It stops active strategies immediately and calls `on_stop`. Cleanup skips `on_market_exit` and
-`post_market_exit`. Open simulated positions remain in the cache for inspection.
+stopped, and logs an error for each one. It cancels strategy GTD expiry timers, stops active strategies
+immediately, and calls `on_stop`. Cleanup skips `on_market_exit` and `post_market_exit`. Open simulated
+positions remain in the cache for inspection.
 
 Failed trader startup also stops the engines and discards pending synchronous commands. Abort
 (`abort_run`), reset, and disposal release synchronous command batches before clearing callback
@@ -600,15 +707,27 @@ required maintenance, and hooks that require a running component skip the event.
 On callback failure:
 
 - **Standalone runner**: Return the error without closing channels or discarding their messages.
-- **Live node**: Trigger existing shutdown and skip both the residual event window and final buffered
+- **Live node**: Trigger node shutdown and skip both the residual event window and final buffered
   dispatch. Discard pending channel messages, including commands queued by stop callbacks, when the
   receivers drop.
 
 Both paths retain the fatal callback latch. They do not clear callback ownership.
 
-The [backtest abort stop](#backtests) has no live counterpart. A strategy whose stop waits for a
-market exit needs queued deliveries to complete that exit. After a fatal failure, the strategy can
-stay running when the node has stopped.
+After a latched failure, a live node applies the [backtest abort stop](#backtests) to its strategies.
+A strategy whose stop waits for a market exit needs queued deliveries to complete that exit, so the
+node does not wait for one:
+
+- **Failure before shutdown**: The trader stop starts no market exit and stops each strategy at once.
+- **Failure during a market exit**: The node stops the strategies again before it disconnects the
+  clients.
+- **Failure during disconnection or the final pass**: The node stops the strategies after the final
+  pass, with the clients disconnected.
+
+The stop does not complete an interrupted market exit or confirm its cancel and close requests, so
+orders and positions can remain open at the venue.
+
+A loop drain that exits on a non-latching `Active` error does not trigger this stop. A strategy whose
+stop waits for a market exit can then stay running when the node has stopped.
 
 Reconciliation event processing runs one bounded pass after each event, once the event's submission
 confirmation and fill-deduplication bookkeeping finish. A reconciliation batch is one loop operation:
@@ -621,12 +740,12 @@ reports the failure. This work still runs:
 
 - **Reconciliation events**: The rest of the batch. A batch can hold one correction, such as the
   acceptance and fill of a synthetic order, and a partial correction cannot be replayed.
-- **Execution events ahead of a report**: The rest of the drain. The node reconciles the report against
-  these events, so a skipped real fill could be replaced by an inferred fill.
 - **Other work in the iteration**: Inflight order queries, authoritative fill reports, report
   reconciliation, synthetic position reconciliation, and recovery-exhaustion and queue-state publications.
 
 A reconciliation pass that returns an error, including a non-latching `Active`, does not end the batch.
+[Startup reconciliation](#startup-reconciliation) applies the same rules within one mass status, then
+stops startup on a latched failure.
 
 During `run_with_mode`, the node can still reconcile carried reports and receive messages during
 client disconnection after the last running-loop drain. Once shutdown releases the client and engine
@@ -656,19 +775,20 @@ Live report futures can retain shared client borrows across loop iterations. A l
 establish safety for callbacks that require mutable client access. A route with such callbacks must
 account for those retained borrows.
 
-### Activation requirements
+### Integration requirements
 
-Runtime integration for queued delivery must:
+These requirements govern each runtime that selects queued delivery. A change that adds a canonical
+route, moves a boundary, or selects queued delivery in another runtime must keep them:
 
 - Deliver callbacks at the [completed-operation boundaries](#completed-operation-boundaries) and nowhere
   inside an operation.
-- Activate canonical routes together whenever synchronous delivery on one could overtake a pending
+- Queue canonical routes together whenever synchronous delivery on one could overtake a pending
   delivery on another. This includes ordered publications from a common producer, such as an order fill
   followed by its position events, as well as nested publications.
-- Preserve the [independent ingress boundaries](#sender-types-and-ingress) when activating additional callback routes or
+- Preserve the [independent ingress boundaries](#sender-types-and-ingress) when adding callback routes or
   introducing reusable invocation storage.
-- Complete live lifecycle drain boundaries and ownership coverage outside terminal disposal.
-- Establish native and Python ownership safety for every activated callback route.
+- Cover each live lifecycle phase outside terminal disposal with a drain boundary and an ownership owner.
+- Establish native and Python ownership safety for every queued callback route.
 - Validate queued callbacks through complete backtest and live runtime lifecycles.
 - Prove deterministic callback sequences through native and Python components in the synchronous core and
   backtests. Include nested publication, fan-out, callback-generated commands, same-timestamp work, and
@@ -676,7 +796,7 @@ Runtime integration for queued delivery must:
 
 Public trading messages and their direct `dispatch()` path carry no callback context across threads. The
 synchronous queue owns its contexts privately. Live command channels use the envelopes described below.
-Runtime drains alone do not establish complete live lifecycle integration or backend parity.
+Runtime drains alone prove neither live lifecycle integration nor backend parity.
 
 ### Shared enforcement points
 
@@ -768,15 +888,15 @@ These [synchronous entries](#synchronous-entries) access the component in steps:
 - The lifecycle, state, and subscription-release functions of the component registry.
 - The lifecycle, persistence, market-exit, and `request_join` methods of the Python facades.
 
-`set_callbacks_queued(true)` affects every wired route on the calling thread, including the subscriptions
+Selecting queued delivery affects every wired route on the calling thread, including the subscriptions
 of Python components. On an event route, a Python actor, strategy, or execution algorithm queues its
 [detached driver](#detached-delivery) and does not run the route handler. A runtime must
 finish or discard pending work before resuming synchronous publication. Otherwise a new delivery
 can overtake work queued before the change. `clear_callbacks` does not reset the selection.
 
 A runtime that selects queued delivery needs native and Python ownership support at its boundaries.
-The primitives and runtime drains alone do not establish runtime ownership safety. They do not
-establish native, direct, and dynamic callback parity.
+The primitives and runtime drains alone prove neither runtime ownership safety nor native, direct,
+and dynamic callback parity.
 
 ### Publication and admission
 
@@ -981,8 +1101,7 @@ Python hook runs after a step ends, so it can use the component.
   The [Redis-backed live node test](https://github.com/nautechsystems/nautilus_trader/blob/develop/python/tests/integration/test_live_node_cache.py) exercises
   trader-driven save and load during a node run. Each component reads
   its trader ID during save. On a fresh node, each writes its restored token through its cache facade
-  during load and reads it back at startup. The case that preselects queued delivery before the run uses
-  `maturin build -- --cfg test`.
+  during load and reads it back at startup.
 - **Market exit**: The first step checks that the exit can start and marks it active. `on_market_exit`
   then runs. After the hook, the entry sends the cancel and close requests and sets the exit timer only
   if the exit is still active and the strategy is still running. If the hook left the strategy in
@@ -1107,8 +1226,8 @@ Destructors must not panic during an existing unwind.
 ### Component access conflicts
 
 [ComponentAccessError](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/component.rs) describes the resource and attempted
-operation when checked component-state access fails. These diagnostics already apply to synchronous paths.
-They do not imply queued delivery is active. A conflict can result from callback reentry or from an ordinary
+operation when checked component-state access fails. These diagnostics also apply to synchronous paths.
+They do not imply that queued delivery is selected. A conflict can result from callback reentry or from an ordinary
 borrow held too long. The message does not identify the holder or its call stack.
 
 | Variant         | Message prefix                                                              | Meaning and action                                                                |
@@ -1255,7 +1374,7 @@ Envelopes retain ancestry through startup buffers, runner polling, and shutdown 
 capture their own active roots and retain depth-first order. On the node's polled command path, the
 execution observer runs before each matching endpoint dispatch, including children. Processing an
 unrooted envelope starts an independent, lazy root scope.
-This does not activate queued callbacks or drain them automatically.
+This does not select queued delivery or drain callbacks automatically.
 
 Startup buffering preserves each event's root when splitting execution batches into individual orders.
 Independent batches remain independent until dispatch. Reports still drain before buffered order events,
@@ -1276,7 +1395,7 @@ System events and commands retain their envelopes through startup buffering, pol
 delivery restores the envelope context before resolving and invoking the callback. Timer registration does not
 capture a root: scheduled firings enter independently, and reusing a callback does not share budgets between
 firings. A time event sent synchronously from an active callback scope inherits that scope instead. Callback
-leases, cancellation, and cleanup retain their existing behavior. Callback transport does not itself consume
+leases, cancellation, and cleanup do not depend on the envelope context. Callback transport does not itself consume
 the delivery budget.
 
 ### Standalone senders
@@ -1345,8 +1464,8 @@ arbitrary owned fields.
 ## Backend compatibility
 
 Private allocation guards reject overlapping checked access. **Unchecked access and enclosing
-engine/cache borrows remain outside those guards.** Native, Python, and dynamic-backend parity is
-not established.
+engine/cache borrows remain outside those guards.** The contract does not guarantee parity between
+native, Python, and dynamic backends.
 
 Direct and dynamic backends must preserve the same callback ordering, exclusive component access,
 and lifecycle eligibility requirements. Facade effects remain synchronous. The

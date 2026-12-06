@@ -29,6 +29,10 @@ pub mod cache;
 pub mod clock;
 pub mod commands;
 pub mod custom;
+#[doc(hidden)]
+pub mod delivery;
+#[doc(hidden)]
+pub mod entry;
 pub mod enums;
 pub mod factory;
 pub mod fifo;

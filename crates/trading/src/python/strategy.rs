@@ -29,13 +29,14 @@ use indexmap::IndexMap;
 use jiff::Timestamp;
 use nautilus_common::{
     actor::{
-        Actor, DataActor, DataActorNative,
-        data_actor::DataActorCore,
-        registry::{try_get_actor_unchecked, with_actor_registry},
+        Actor, CallbackPayload, DataActor, DataActorNative,
+        data_actor::{DataActorCore, deliver, publish_custom_data},
+        indicators::all_initialized,
+        registry::{ActorAccessError, ActorEntry, FacadeMut, FacadeRef, with_actor_registry},
     },
     cache::Cache,
     clock::Clock,
-    component::{Component, with_component_registry},
+    component::{Component, DetachedHook, Lifecycle, run_lifecycle, with_component_registry},
     enums::ComponentState,
     messages::{
         data::{
@@ -50,12 +51,18 @@ use nautilus_common::{
         cache::PyCache,
         clock::PyClock,
         config_error_to_pyvalue_err,
+        delivery::{DataEvent, HookOwner, call_data_hook, queue},
+        entry::{
+            direct_call_error, lifecycle_hook, lifecycle_hook_name, load_state, load_state_pydict,
+            save_state, save_state_pydict,
+        },
         indicators::{registered_python_indicators, wrap_python_indicator},
         logging::{PyLogger, format_exception},
         order_factory::PyOrderFactory,
-        response::PyDataResponse,
+        response::{PyDataResponse, request_handler, request_join_actor_id, response_handler},
         wrappers::{get_python_message_bus, retain_python_wrapper},
     },
+    reject_direct_hooks,
     runner::SystemChannel,
     signal::Signal,
     timer::{TimeEvent, TimeEventCallback},
@@ -90,8 +97,8 @@ use nautilus_model::{
     orders::{Order, OrderAny},
     position::Position,
     python::{
-        data::option_chain::PyStrikeRange, events::order::order_event_to_pyobject,
-        instruments::instrument_any_to_pyobject, orders::pyobject_to_order_any,
+        data::option_chain::PyStrikeRange, instruments::instrument_any_to_pyobject,
+        orders::pyobject_to_order_any,
     },
     types::{Price, Quantity},
 };
@@ -99,13 +106,21 @@ use nautilus_portfolio::{portfolio::Portfolio, python::PyPortfolio};
 use pyo3::{
     IntoPyObjectExt,
     prelude::*,
-    types::{PyBytes, PyDict, PyList, PySet, PyWeakrefReference},
+    types::{PyDict, PyList, PySet, PyWeakrefReference},
 };
 use ustr::Ustr;
 
-use crate::strategy::{
-    BatchModifyOrder, ImportableStrategyConfig, Strategy, StrategyConfig, StrategyCore,
-    StrategyNative, route_time_event,
+use crate::{
+    python::delivery::{
+        Backend, Callback, Event, Maintenance, call_aggregate_hook, call_logged, call_specific_hook,
+    },
+    strategy::{
+        BatchModifyOrder, ImportableStrategyConfig, ManagedTimer, StopStep, Strategy,
+        StrategyConfig, StrategyCore, StrategyNative, begin_market_exit,
+        begin_market_exit_finalize, begin_stop, complete_market_exit, complete_stop,
+        maintain_order_event, maintain_position_event, managed_timer, market_exit_finished,
+        route_time_event,
+    },
 };
 
 #[pyo3::pymethods]
@@ -316,7 +331,7 @@ impl ImportableStrategyConfig {
 /// Inner state of `PyStrategy`, shared between Python wrapper and Rust registries.
 pub struct PyStrategyInner {
     core: StrategyCore,
-    py_self: Option<Py<PyWeakrefReference>>,
+    py_self: Option<Rc<Py<PyWeakrefReference>>>,
     config: Option<Py<PyAny>>,
     clock: PyClock,
     logger: PyLogger,
@@ -342,81 +357,9 @@ impl Debug for PyStrategyInner {
     reason = "dispatch methods share receiver shape with mutable DataActor hooks"
 )]
 impl PyStrategyInner {
-    fn dispatch_on_start(&self) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| py_self.call_method0(py, "on_start"))?;
-        }
-        Ok(())
-    }
-
     fn dispatch_on_stop(&self) -> PyResult<()> {
         if let Some(py_self) = self.python_instance()? {
             Python::attach(|py| py_self.call_method0(py, "on_stop"))?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_resume(&self) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| py_self.call_method0(py, "on_resume"))?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_reset(&self) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| py_self.call_method0(py, "on_reset"))?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_dispose(&self) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| py_self.call_method0(py, "on_dispose"))?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_degrade(&self) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| py_self.call_method0(py, "on_degrade"))?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_fault(&self) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| py_self.call_method0(py, "on_fault"))?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_save(&self) -> PyResult<IndexMap<String, Vec<u8>>> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                let py_state = py_self.call_method0(py, "on_save")?;
-                let py_state: &Bound<'_, PyDict> = py_state.cast_bound::<PyDict>(py)?;
-                pydict_to_state(py_state)
-            })
-        } else {
-            Ok(IndexMap::new())
-        }
-    }
-
-    fn dispatch_on_load(&self, state: &IndexMap<String, Vec<u8>>) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| -> PyResult<()> {
-                let py_state = state_to_pydict(py, state)?;
-                py_self.call_method1(py, "on_load", (py_state,))?;
-                Ok(())
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_market_exit(&self) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| py_self.call_method0(py, "on_market_exit"))?;
         }
         Ok(())
     }
@@ -428,244 +371,6 @@ impl PyStrategyInner {
         Ok(())
     }
 
-    fn dispatch_on_time_event(&self, event: &TimeEvent) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_time_event", (event.clone().into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_order_initialized(&self, event: OrderInitialized) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_order_initialized", (event.into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_order_event(&self, event: OrderEventAny) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                let py_event = order_event_to_pyobject(py, event)?;
-                py_self.call_method1(py, "on_order_event", (py_event,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_order_denied(&self, event: OrderDenied) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_order_denied", (event.into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_order_emulated(&self, event: OrderEmulated) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_order_emulated", (event.into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_order_released(&self, event: OrderReleased) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_order_released", (event.into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_order_submitted(&self, event: OrderSubmitted) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_order_submitted", (event.into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_order_rejected(&self, event: OrderRejected) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_order_rejected", (event.into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_order_accepted(&self, event: OrderAccepted) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_order_accepted", (event.into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_order_expired(&self, event: OrderExpired) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_order_expired", (event.into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_order_triggered(&self, event: OrderTriggered) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_order_triggered", (event.into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_order_pending_update(&self, event: OrderPendingUpdate) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_order_pending_update", (event.into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_order_pending_cancel(&self, event: OrderPendingCancel) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_order_pending_cancel", (event.into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_order_modify_denied(&self, event: OrderModifyDenied) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_order_modify_denied", (event.into_py_any(py)?,))
-            })?;
-        }
-
-        Ok(())
-    }
-
-    fn dispatch_on_order_modify_rejected(&self, event: OrderModifyRejected) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_order_modify_rejected", (event.into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_order_cancel_denied(&self, event: OrderCancelDenied) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_order_cancel_denied", (event.into_py_any(py)?,))
-            })?;
-        }
-
-        Ok(())
-    }
-
-    fn dispatch_on_order_cancel_rejected(&self, event: OrderCancelRejected) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_order_cancel_rejected", (event.into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_order_updated(&self, event: &OrderUpdated) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_order_updated", ((*event).into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_order_canceled(&self, event: OrderCanceled) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_order_canceled", (event.into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_order_filled(&self, event: &OrderFilled) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_order_filled", (event.clone().into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_order_fill_voided(&self, event: &OrderFillVoided) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(
-                    py,
-                    "on_order_fill_voided",
-                    (event.clone().into_py_any(py)?,),
-                )
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_position_opened(&self, event: PositionOpened) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_position_opened", (event.into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_position_event(&self, event: PositionEvent) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                let py_event = match event {
-                    PositionEvent::PositionOpened(event) => event.into_py_any(py)?,
-                    PositionEvent::PositionChanged(event) => event.into_py_any(py)?,
-                    PositionEvent::PositionClosed(event) => event.into_py_any(py)?,
-                    PositionEvent::PositionAdjusted(event) => event.into_py_any(py)?,
-                };
-                py_self.call_method1(py, "on_position_event", (py_event,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_position_changed(&self, event: PositionChanged) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_position_changed", (event.into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_position_closed(&self, event: PositionClosed) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_position_closed", (event.into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
     fn dispatch_on_data(&mut self, data: Py<PyAny>) -> PyResult<()> {
         if let Some(py_self) = self.python_instance()? {
             Python::attach(|py| py_self.call_method1(py, "on_data", (data,)))?;
@@ -673,147 +378,9 @@ impl PyStrategyInner {
         Ok(())
     }
 
-    fn dispatch_on_signal(&mut self, signal: &Signal) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_signal", (signal.clone().into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_queue_state(&mut self, event: &QueueStateChanged) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_queue_state", (event.clone().into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_socket_state(&mut self, event: &SocketStateChanged) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_socket_state", (event.clone().into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
     fn dispatch_on_instrument(&mut self, instrument: Py<PyAny>) -> PyResult<()> {
         if let Some(py_self) = self.python_instance()? {
             Python::attach(|py| py_self.call_method1(py, "on_instrument", (instrument,)))?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_quote(&mut self, quote: QuoteTick) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| py_self.call_method1(py, "on_quote", (quote.into_py_any(py)?,)))?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_trade(&mut self, trade: TradeTick) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| py_self.call_method1(py, "on_trade", (trade.into_py_any(py)?,)))?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_bar(&mut self, bar: Bar) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| py_self.call_method1(py, "on_bar", (bar.into_py_any(py)?,)))?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_book_deltas(&mut self, deltas: &OrderBookDeltas) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_book_deltas", (deltas.clone().into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_book_depth(&mut self, depth: &OrderBookDepth) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_book_depth", (depth.clone().into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_book(&mut self, book: &OrderBook) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_book", (book.clone().into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_mark_price(&mut self, mark_price: MarkPriceUpdate) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_mark_price", (mark_price.into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_index_price(&mut self, index_price: IndexPriceUpdate) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_index_price", (index_price.into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_funding_rate(&mut self, funding_rate: FundingRateUpdate) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_funding_rate", (funding_rate.into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_instrument_status(&mut self, data: InstrumentStatus) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_instrument_status", (data.into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_instrument_close(&mut self, update: InstrumentClose) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_instrument_close", (update.into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_option_greeks(&mut self, greeks: OptionGreeks) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_option_greeks", (greeks.into_py_any(py)?,))
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dispatch_on_option_chain(&mut self, slice: &OptionChainSlice) -> PyResult<()> {
-        if let Some(py_self) = self.python_instance()? {
-            Python::attach(|py| {
-                py_self.call_method1(py, "on_option_chain", (slice.clone().into_py_any(py)?,))
-            })?;
         }
         Ok(())
     }
@@ -937,15 +504,6 @@ impl PyStrategyInner {
         }
         Ok(())
     }
-
-    // The trader owns the wrapper for as long as the strategy stays registered, so a collected
-    // wrapper propagates as an error rather than a skipped callback.
-    fn python_instance(&self) -> PyResult<Option<Py<PyAny>>> {
-        upgrade_py_weakref(
-            self.py_self.as_ref(),
-            &DataActorNative::core(&self.core).actor_id,
-        )
-    }
 }
 
 impl Deref for PyStrategyInner {
@@ -987,222 +545,195 @@ impl Strategy for PyStrategyInner {
         self.core.config.external_order_instrument_ids.clone()
     }
 
-    fn on_market_exit(&mut self) {
-        self.logger
-            .log_callback_error("on_market_exit", self.dispatch_on_market_exit());
-    }
-
     fn post_market_exit(&mut self) {
         self.logger
             .log_callback_error("post_market_exit", self.dispatch_post_market_exit());
     }
 
+    fn market_exit(&mut self) -> anyhow::Result<()> {
+        Err(direct_call_error("on_market_exit"))
+    }
+
+    fn run_market_exit(entry: &ActorEntry<Self>) -> anyhow::Result<()> {
+        let prepared = entry.step(|strategy| {
+            begin_market_exit(strategy).map(|started| {
+                started.map(|orders| {
+                    let call = strategy.hook("on_market_exit");
+                    (orders, call, strategy.logger.clone())
+                })
+            })
+        })??;
+
+        let Some((orders, call, logger)) = prepared else {
+            return Ok(());
+        };
+
+        if let Some(call) = call {
+            call_logged(call, &logger, || true);
+        }
+
+        entry.step(|strategy| complete_market_exit(strategy, orders))?
+    }
+
+    fn run_stop(entry: &ActorEntry<Self>) -> Result<bool, ActorAccessError> {
+        match entry.step(begin_stop)? {
+            StopStep::Proceed => Ok(true),
+            StopStep::Defer => Ok(false),
+            StopStep::ExitMarket => {
+                let result = Self::run_market_exit(entry);
+                entry.step(|strategy| complete_stop(strategy, result))
+            }
+        }
+    }
+
     fn on_order_initialized(&mut self, event: OrderInitialized) {
-        self.logger.log_callback_error(
-            "on_order_initialized",
-            self.dispatch_on_order_initialized(event),
-        );
+        call_specific_hook(self, Event::Order(OrderEventAny::Initialized(event)));
     }
 
     fn on_order_event(&mut self, event: OrderEventAny) {
-        self.logger
-            .log_callback_error("on_order_event", self.dispatch_on_order_event(event));
+        call_aggregate_hook(self, Event::Order(event));
     }
 
     fn on_order_denied(&mut self, event: OrderDenied) {
-        self.logger
-            .log_callback_error("on_order_denied", self.dispatch_on_order_denied(event));
+        call_specific_hook(self, Event::Order(OrderEventAny::Denied(event)));
     }
 
     fn on_order_emulated(&mut self, event: OrderEmulated) {
-        self.logger
-            .log_callback_error("on_order_emulated", self.dispatch_on_order_emulated(event));
+        call_specific_hook(self, Event::Order(OrderEventAny::Emulated(event)));
     }
 
     fn on_order_released(&mut self, event: OrderReleased) {
-        self.logger
-            .log_callback_error("on_order_released", self.dispatch_on_order_released(event));
+        call_specific_hook(self, Event::Order(OrderEventAny::Released(event)));
     }
 
     fn on_order_submitted(&mut self, event: OrderSubmitted) {
-        self.logger.log_callback_error(
-            "on_order_submitted",
-            self.dispatch_on_order_submitted(event),
-        );
+        call_specific_hook(self, Event::Order(OrderEventAny::Submitted(event)));
     }
 
     fn on_order_rejected(&mut self, event: OrderRejected) {
-        self.logger
-            .log_callback_error("on_order_rejected", self.dispatch_on_order_rejected(event));
+        call_specific_hook(self, Event::Order(OrderEventAny::Rejected(event)));
     }
 
     fn on_order_accepted(&mut self, event: OrderAccepted) {
-        self.logger
-            .log_callback_error("on_order_accepted", self.dispatch_on_order_accepted(event));
+        call_specific_hook(self, Event::Order(OrderEventAny::Accepted(event)));
     }
 
     fn on_order_expired(&mut self, event: OrderExpired) {
-        self.logger
-            .log_callback_error("on_order_expired", self.dispatch_on_order_expired(event));
+        call_specific_hook(self, Event::Order(OrderEventAny::Expired(event)));
     }
 
     fn on_order_triggered(&mut self, event: OrderTriggered) {
-        self.logger.log_callback_error(
-            "on_order_triggered",
-            self.dispatch_on_order_triggered(event),
-        );
+        call_specific_hook(self, Event::Order(OrderEventAny::Triggered(event)));
     }
 
     fn on_order_pending_update(&mut self, event: OrderPendingUpdate) {
-        self.logger.log_callback_error(
-            "on_order_pending_update",
-            self.dispatch_on_order_pending_update(event),
-        );
+        call_specific_hook(self, Event::Order(OrderEventAny::PendingUpdate(event)));
     }
 
     fn on_order_pending_cancel(&mut self, event: OrderPendingCancel) {
-        self.logger.log_callback_error(
-            "on_order_pending_cancel",
-            self.dispatch_on_order_pending_cancel(event),
-        );
+        call_specific_hook(self, Event::Order(OrderEventAny::PendingCancel(event)));
     }
 
     fn on_order_modify_denied(&mut self, event: OrderModifyDenied) {
-        self.logger.log_callback_error(
-            "on_order_modify_denied",
-            self.dispatch_on_order_modify_denied(event),
-        );
+        call_specific_hook(self, Event::Order(OrderEventAny::ModifyDenied(event)));
     }
 
     fn on_order_modify_rejected(&mut self, event: OrderModifyRejected) {
-        self.logger.log_callback_error(
-            "on_order_modify_rejected",
-            self.dispatch_on_order_modify_rejected(event),
-        );
+        call_specific_hook(self, Event::Order(OrderEventAny::ModifyRejected(event)));
     }
 
     fn on_order_cancel_denied(&mut self, event: OrderCancelDenied) {
-        self.logger.log_callback_error(
-            "on_order_cancel_denied",
-            self.dispatch_on_order_cancel_denied(event),
-        );
+        call_specific_hook(self, Event::Order(OrderEventAny::CancelDenied(event)));
     }
 
     fn on_order_cancel_rejected(&mut self, event: OrderCancelRejected) {
-        self.logger.log_callback_error(
-            "on_order_cancel_rejected",
-            self.dispatch_on_order_cancel_rejected(event),
-        );
+        call_specific_hook(self, Event::Order(OrderEventAny::CancelRejected(event)));
     }
 
     fn on_order_updated(&mut self, event: OrderUpdated) {
-        self.logger
-            .log_callback_error("on_order_updated", self.dispatch_on_order_updated(&event));
+        call_specific_hook(self, Event::Order(OrderEventAny::Updated(event)));
     }
 
     fn on_order_canceled(&mut self, event: &OrderCanceled) {
-        self.logger
-            .log_callback_error("on_order_canceled", self.dispatch_on_order_canceled(*event));
+        call_specific_hook(self, Event::Order(OrderEventAny::Canceled(*event)));
     }
 
     fn on_order_filled(&mut self, event: &OrderFilled) {
-        self.logger
-            .log_callback_error("on_order_filled", self.dispatch_on_order_filled(event));
+        call_specific_hook(self, Event::Order(OrderEventAny::Filled(event.clone())));
     }
 
     fn on_order_fill_voided(&mut self, event: &OrderFillVoided) {
-        self.logger.log_callback_error(
-            "on_order_fill_voided",
-            self.dispatch_on_order_fill_voided(event),
-        );
+        call_specific_hook(self, Event::Order(OrderEventAny::FillVoided(event.clone())));
     }
 
     fn on_position_opened(&mut self, event: PositionOpened) {
-        self.logger.log_callback_error(
-            "on_position_opened",
-            self.dispatch_on_position_opened(event),
-        );
+        call_specific_hook(self, Event::Position(PositionEvent::PositionOpened(event)));
     }
 
     fn on_position_event(&mut self, event: PositionEvent) {
-        self.logger
-            .log_callback_error("on_position_event", self.dispatch_on_position_event(event));
+        call_aggregate_hook(self, Event::Position(event));
     }
 
     fn on_position_changed(&mut self, event: PositionChanged) {
-        self.logger.log_callback_error(
-            "on_position_changed",
-            self.dispatch_on_position_changed(event),
-        );
+        call_specific_hook(self, Event::Position(PositionEvent::PositionChanged(event)));
     }
 
     fn on_position_closed(&mut self, event: PositionClosed) {
-        self.logger.log_callback_error(
-            "on_position_closed",
-            self.dispatch_on_position_closed(event),
-        );
+        call_specific_hook(self, Event::Position(PositionEvent::PositionClosed(event)));
     }
 }
 
 impl DataActor for PyStrategyInner {
     fn response_handler(&self) -> TypedHandler<DataResponseEnvelope> {
-        nautilus_common::python::response::response_handler(
-            self.core().actor_id().inner(),
-            Self::python_instance,
-            None,
-        )
+        response_handler::<Self>(self.core().actor_id().inner(), None)
     }
 
-    fn on_start(&mut self) -> anyhow::Result<()> {
-        Strategy::on_start(self)?;
-        self.dispatch_on_start()
-            .map_err(|e| anyhow::anyhow!("Python on_start failed:\n{}", format_exception(&e)))
+    fn queue<E: CallbackPayload>(actor_id: Ustr, event: &E, _handler: fn(&mut Self, &E)) -> bool {
+        queue::<Self, Callback, E>(actor_id, event, Callback::new)
     }
 
+    fn detached_hook(&mut self, operation: Lifecycle) -> Option<DetachedHook> {
+        let result = match operation {
+            Lifecycle::Start => Strategy::on_start(self),
+            _ => Ok(()),
+        };
+
+        let call = self.hook(lifecycle_hook_name(operation));
+        Some(lifecycle_hook(result, call))
+    }
+
+    fn save_state(entry: &ActorEntry<Self>) -> anyhow::Result<IndexMap<String, Vec<u8>>> {
+        save_state(entry)
+    }
+
+    fn load_state(
+        entry: &ActorEntry<Self>,
+        state: IndexMap<String, Vec<u8>>,
+    ) -> anyhow::Result<()> {
+        load_state(entry, &state)
+    }
+
+    // Under synchronous delivery the market-exit timer stops the strategy with `Component::stop`
     fn on_stop(&mut self) -> anyhow::Result<()> {
         self.dispatch_on_stop()
             .map_err(|e| anyhow::anyhow!("Python on_stop failed:\n{}", format_exception(&e)))
     }
 
-    fn on_resume(&mut self) -> anyhow::Result<()> {
-        self.dispatch_on_resume()
-            .map_err(|e| anyhow::anyhow!("Python on_resume failed:\n{}", format_exception(&e)))
-    }
-
-    fn on_reset(&mut self) -> anyhow::Result<()> {
-        self.dispatch_on_reset()
-            .map_err(|e| anyhow::anyhow!("Python on_reset failed:\n{}", format_exception(&e)))
-    }
-
-    fn on_dispose(&mut self) -> anyhow::Result<()> {
-        self.dispatch_on_dispose()
-            .map_err(|e| anyhow::anyhow!("Python on_dispose failed:\n{}", format_exception(&e)))
-    }
-
-    fn on_degrade(&mut self) -> anyhow::Result<()> {
-        self.dispatch_on_degrade()
-            .map_err(|e| anyhow::anyhow!("Python on_degrade failed:\n{}", format_exception(&e)))
-    }
-
-    fn on_fault(&mut self) -> anyhow::Result<()> {
-        self.dispatch_on_fault()
-            .map_err(|e| anyhow::anyhow!("Python on_fault failed:\n{}", format_exception(&e)))
-    }
+    reject_direct_hooks!(
+        on_start, on_resume, on_degrade, on_fault, on_reset, on_dispose
+    );
 
     fn on_save(&self) -> anyhow::Result<IndexMap<String, Vec<u8>>> {
-        self.dispatch_on_save()
-            .map_err(|e| anyhow::anyhow!("Python on_save failed:\n{}", format_exception(&e)))
+        Err(direct_call_error("on_save"))
     }
 
-    fn on_load(&mut self, state: IndexMap<String, Vec<u8>>) -> anyhow::Result<()> {
-        self.dispatch_on_load(&state)
-            .map_err(|e| anyhow::anyhow!("Python on_load failed:\n{}", format_exception(&e)))
+    fn on_load(&mut self, _state: IndexMap<String, Vec<u8>>) -> anyhow::Result<()> {
+        Err(direct_call_error("on_load"))
     }
 
     fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
         route_time_event(self, event);
-        self.dispatch_on_time_event(event)
-            .map_err(|e| anyhow::anyhow!("Python on_time_event failed:\n{}", format_exception(&e)))
+        call_data_hook(self.python_instance(), event)
     }
 
     #[allow(unused_variables)]
@@ -1215,19 +746,15 @@ impl DataActor for PyStrategyInner {
     }
 
     fn on_signal(&mut self, signal: &Signal) -> anyhow::Result<()> {
-        self.dispatch_on_signal(signal)
-            .map_err(|e| anyhow::anyhow!("Python on_signal failed:\n{}", format_exception(&e)))
+        call_data_hook(self.python_instance(), signal)
     }
 
     fn on_queue_state(&mut self, event: &QueueStateChanged) -> anyhow::Result<()> {
-        self.dispatch_on_queue_state(event)
-            .map_err(|e| anyhow::anyhow!("Python on_queue_state failed:\n{}", format_exception(&e)))
+        call_data_hook(self.python_instance(), event)
     }
 
     fn on_socket_state(&mut self, event: &SocketStateChanged) -> anyhow::Result<()> {
-        self.dispatch_on_socket_state(event).map_err(|e| {
-            anyhow::anyhow!("Python on_socket_state failed:\n{}", format_exception(&e))
-        })
+        call_data_hook(self.python_instance(), event)
     }
 
     fn on_instrument(&mut self, instrument: &InstrumentAny) -> anyhow::Result<()> {
@@ -1241,79 +768,55 @@ impl DataActor for PyStrategyInner {
     }
 
     fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
-        self.dispatch_on_quote(*quote)
-            .map_err(|e| anyhow::anyhow!("Python on_quote failed:\n{}", format_exception(&e)))
+        call_data_hook(self.python_instance(), quote)
     }
 
     fn on_trade(&mut self, tick: &TradeTick) -> anyhow::Result<()> {
-        self.dispatch_on_trade(*tick)
-            .map_err(|e| anyhow::anyhow!("Python on_trade failed:\n{}", format_exception(&e)))
+        call_data_hook(self.python_instance(), tick)
     }
 
     fn on_bar(&mut self, bar: &Bar) -> anyhow::Result<()> {
-        self.dispatch_on_bar(*bar)
-            .map_err(|e| anyhow::anyhow!("Python on_bar failed:\n{}", format_exception(&e)))
+        call_data_hook(self.python_instance(), bar)
     }
 
     fn on_book_deltas(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
-        self.dispatch_on_book_deltas(deltas)
-            .map_err(|e| anyhow::anyhow!("Python on_book_deltas failed:\n{}", format_exception(&e)))
+        call_data_hook(self.python_instance(), deltas)
     }
 
     fn on_book_depth(&mut self, depth: &OrderBookDepth) -> anyhow::Result<()> {
-        self.dispatch_on_book_depth(depth)
-            .map_err(|e| anyhow::anyhow!("Python on_book_depth failed:\n{}", format_exception(&e)))
+        call_data_hook(self.python_instance(), depth)
     }
 
     fn on_book(&mut self, order_book: &OrderBook) -> anyhow::Result<()> {
-        self.dispatch_on_book(order_book)
-            .map_err(|e| anyhow::anyhow!("Python on_book failed:\n{}", format_exception(&e)))
+        call_data_hook(self.python_instance(), order_book)
     }
 
     fn on_mark_price(&mut self, mark_price: &MarkPriceUpdate) -> anyhow::Result<()> {
-        self.dispatch_on_mark_price(*mark_price)
-            .map_err(|e| anyhow::anyhow!("Python on_mark_price failed:\n{}", format_exception(&e)))
+        call_data_hook(self.python_instance(), mark_price)
     }
 
     fn on_index_price(&mut self, index_price: &IndexPriceUpdate) -> anyhow::Result<()> {
-        self.dispatch_on_index_price(*index_price)
-            .map_err(|e| anyhow::anyhow!("Python on_index_price failed:\n{}", format_exception(&e)))
+        call_data_hook(self.python_instance(), index_price)
     }
 
     fn on_funding_rate(&mut self, funding_rate: &FundingRateUpdate) -> anyhow::Result<()> {
-        self.dispatch_on_funding_rate(*funding_rate).map_err(|e| {
-            anyhow::anyhow!("Python on_funding_rate failed:\n{}", format_exception(&e))
-        })
+        call_data_hook(self.python_instance(), funding_rate)
     }
 
     fn on_instrument_status(&mut self, data: &InstrumentStatus) -> anyhow::Result<()> {
-        self.dispatch_on_instrument_status(*data).map_err(|e| {
-            anyhow::anyhow!(
-                "Python on_instrument_status failed:\n{}",
-                format_exception(&e)
-            )
-        })
+        call_data_hook(self.python_instance(), data)
     }
 
     fn on_instrument_close(&mut self, update: &InstrumentClose) -> anyhow::Result<()> {
-        self.dispatch_on_instrument_close(*update).map_err(|e| {
-            anyhow::anyhow!(
-                "Python on_instrument_close failed:\n{}",
-                format_exception(&e)
-            )
-        })
+        call_data_hook(self.python_instance(), update)
     }
 
     fn on_option_greeks(&mut self, greeks: &OptionGreeks) -> anyhow::Result<()> {
-        self.dispatch_on_option_greeks(*greeks).map_err(|e| {
-            anyhow::anyhow!("Python on_option_greeks failed:\n{}", format_exception(&e))
-        })
+        call_data_hook(self.python_instance(), greeks)
     }
 
     fn on_option_chain(&mut self, slice: &OptionChainSlice) -> anyhow::Result<()> {
-        self.dispatch_on_option_chain(slice).map_err(|e| {
-            anyhow::anyhow!("Python on_option_chain failed:\n{}", format_exception(&e))
-        })
+        call_data_hook(self.python_instance(), slice)
     }
 
     fn on_historical_data(&mut self, data: &dyn Any) -> anyhow::Result<()> {
@@ -1422,20 +925,50 @@ impl DataActor for PyStrategyInner {
     }
 }
 
-fn state_to_pydict(py: Python<'_>, state: &IndexMap<String, Vec<u8>>) -> PyResult<Py<PyDict>> {
-    let py_state = PyDict::new(py);
-    for (key, value) in state {
-        py_state.set_item(key, PyBytes::new(py, value))?;
+impl HookOwner for PyStrategyInner {
+    fn instance(&self) -> Option<Rc<Py<PyWeakrefReference>>> {
+        self.py_self.clone()
     }
-    Ok(py_state.unbind())
 }
 
-fn pydict_to_state(state: &Bound<'_, PyDict>) -> PyResult<IndexMap<String, Vec<u8>>> {
-    let mut rust_state = IndexMap::with_capacity(state.len());
-    for (key, value) in state.iter() {
-        rust_state.insert(key.extract()?, value.extract()?);
+impl Backend for PyStrategyInner {
+    fn logger(&self) -> &PyLogger {
+        &self.logger
     }
-    Ok(rust_state)
+
+    // The trader owns the wrapper for as long as the strategy stays registered, so a collected
+    // wrapper propagates as an error rather than a skipped callback.
+    fn python_instance(&self) -> PyResult<Option<Py<PyAny>>> {
+        upgrade_py_weakref(
+            self.py_self.as_deref(),
+            &DataActorNative::core(&self.core).actor_id,
+        )
+    }
+
+    fn maintain_data_event(&mut self, event: &DataEvent) -> Maintenance {
+        let DataEvent::Time(event) = event else {
+            return Maintenance::None;
+        };
+
+        match managed_timer(self, event) {
+            Some(ManagedTimer::GtdExpiry) => self.expire_gtd_order(event.clone()),
+            Some(ManagedTimer::MarketExit) if market_exit_finished(self) => {
+                let stop = begin_market_exit_finalize(self);
+                return Maintenance::MarketExit { stop };
+            }
+            Some(ManagedTimer::MarketExit) | None => {}
+        }
+
+        Maintenance::Done
+    }
+
+    fn maintain_order_event(&mut self, event: &OrderEventAny, current: bool) -> bool {
+        maintain_order_event(self, event, current)
+    }
+
+    fn maintain_position_event(&mut self, event: &PositionEvent, current: bool) -> bool {
+        maintain_position_event(self, event, current)
+    }
 }
 
 /// Python-facing wrapper for Strategy.
@@ -1454,27 +987,76 @@ pub struct PyStrategy {
 
 impl Debug for PyStrategy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct(stringify!(PyStrategy))
-            .field("inner", &self.inner())
-            .finish()
+        let mut debug = f.debug_struct(stringify!(PyStrategy));
+        match self.inner() {
+            Ok(inner) => debug.field("inner", &*inner).finish(),
+            Err(_) => debug.finish_non_exhaustive(),
+        }
     }
 }
 
 impl PyStrategy {
+    /// Returns shared access to the inner strategy state, which ends when the guard drops.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the strategy is busy under queued delivery.
     #[inline]
     #[allow(unsafe_code)]
-    pub(crate) fn inner(&self) -> &PyStrategyInner {
-        // SAFETY: `PyStrategy` is `unsendable` so access is single-threaded, and
-        // callers never hold a mutable and shared reference simultaneously.
-        unsafe { &*self.inner.get() }
+    pub(crate) fn inner(&self) -> PyResult<FacadeRef<'_, PyStrategyInner>> {
+        // SAFETY: `PyStrategy` is `unsendable` so access is single-threaded. Under synchronous
+        // delivery, callers must exclude overlapping access to this inner allocation, including
+        // access through registry callbacks and wrapper clones.
+        unsafe { FacadeRef::acquire(&self.inner, FACADE_RESOURCE) }.map_err(to_pyruntime_err)
     }
 
+    /// Returns exclusive access to the inner strategy state, which ends when the guard drops.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the strategy is busy under queued delivery.
     #[inline]
-    #[allow(unsafe_code, clippy::mut_from_ref)]
-    pub(crate) fn inner_mut(&self) -> &mut PyStrategyInner {
-        // SAFETY: `PyStrategy` is `unsendable` so access is single-threaded, and
-        // callers never hold a mutable and shared reference simultaneously.
-        unsafe { &mut *self.inner.get() }
+    #[allow(unsafe_code)]
+    pub(crate) fn inner_mut(&self) -> PyResult<FacadeMut<'_, PyStrategyInner>> {
+        // SAFETY: `PyStrategy` is `unsendable` so access is single-threaded. Under synchronous
+        // delivery, callers must exclude overlapping access to this inner allocation, including
+        // access through registry callbacks and wrapper clones.
+        unsafe { FacadeMut::acquire(&self.inner, FACADE_RESOURCE) }.map_err(to_pyruntime_err)
+    }
+
+    fn component(&self) -> Rc<UnsafeCell<dyn Component>> {
+        self.inner.clone()
+    }
+
+    fn entry(&self) -> ActorEntry<PyStrategyInner> {
+        ActorEntry::new(self.inner.clone())
+    }
+
+    // Takes the PyO3 receiver exclusively, as a mutating call does, then releases it so the
+    // lifecycle hook can use this strategy
+    fn lifecycle(slf: PyRefMut<'_, Self>, operation: Lifecycle) -> PyResult<()> {
+        let component = slf.component();
+        drop(slf);
+        Self::run(&component, operation)
+    }
+
+    #[allow(unsafe_code)]
+    fn run(component: &Rc<UnsafeCell<dyn Component>>, operation: Lifecycle) -> PyResult<()> {
+        // SAFETY: `PyStrategy` is `unsendable` so access is single-threaded. Callers must
+        // exclude overlapping access to this inner allocation, including access through registry
+        // callbacks and wrapper clones.
+        unsafe { run_lifecycle(component, operation) }.map_err(to_pyruntime_err)
+    }
+
+    fn stop(
+        entry: &ActorEntry<PyStrategyInner>,
+        component: &Rc<UnsafeCell<dyn Component>>,
+    ) -> PyResult<()> {
+        if PyStrategyInner::run_stop(entry).map_err(to_pyruntime_err)? {
+            Self::run(component, Lifecycle::Stop)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -1524,7 +1106,7 @@ impl PyStrategy {
     ///
     /// Returns an error if `py_obj` cannot be weakly referenced.
     pub fn set_python_instance(&mut self, py_obj: &Bound<'_, PyAny>) -> PyResult<()> {
-        self.inner_mut().py_self = Some(PyWeakrefReference::new(py_obj)?.unbind());
+        self.inner_mut()?.py_self = Some(Rc::new(PyWeakrefReference::new(py_obj)?.unbind()));
         Ok(())
     }
 
@@ -1532,32 +1114,50 @@ impl PyStrategy {
     ///
     /// Retained so the constructed instance exposes `.config` and instance-based registration can
     /// source strategy ID, order ID tag, and logging flags from the same single config object.
-    pub fn set_config(&mut self, config: Option<Py<PyAny>>) {
-        self.inner_mut().config = config;
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the strategy is busy under queued delivery.
+    pub fn set_config(&mut self, config: Option<Py<PyAny>>) -> PyResult<()> {
+        self.inner_mut()?.config = config;
+        Ok(())
     }
 
     /// Updates the configured external order instrument IDs before registration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the strategy is busy under queued delivery.
     pub fn set_external_order_instrument_ids(
         &mut self,
         external_order_instrument_ids: Option<Vec<InstrumentId>>,
-    ) {
-        self.inner_mut().core.config.external_order_instrument_ids = external_order_instrument_ids;
+    ) -> PyResult<()> {
+        self.inner_mut()?.core.config.external_order_instrument_ids = external_order_instrument_ids;
+        Ok(())
     }
 
     /// Returns the configured external order instrument IDs.
-    #[must_use]
-    pub fn external_order_instrument_ids(&self) -> Option<Vec<InstrumentId>> {
-        self.inner().external_order_instrument_ids()
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the strategy is busy under queued delivery.
+    pub fn external_order_instrument_ids(&self) -> PyResult<Option<Vec<InstrumentId>>> {
+        Ok(self.inner()?.external_order_instrument_ids())
     }
 
     /// Updates the runtime component identity used until a strategy ID is assigned.
     ///
     /// Must only be called before registration. See `PyDataActor::set_actor_id`.
-    pub fn set_actor_id(&mut self, actor_id: ActorId) {
-        let inner = self.inner_mut();
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the strategy is busy under queued delivery.
+    pub fn set_actor_id(&mut self, actor_id: ActorId) -> PyResult<()> {
+        let mut inner = self.inner_mut()?;
         inner.core.actor.config.actor_id = Some(actor_id);
         inner.core.actor.actor_id = actor_id;
         inner.logger = PyLogger::new(actor_id.as_str());
+        Ok(())
     }
 
     /// Updates the runtime strategy ID.
@@ -1569,7 +1169,7 @@ impl PyStrategy {
     /// Returns an error if composing the current order ID tag into `strategy_id` does not
     /// produce a valid `StrategyId`.
     pub fn set_strategy_id(&mut self, strategy_id: StrategyId) -> anyhow::Result<()> {
-        let inner = self.inner_mut();
+        let mut inner = self.inner_mut()?;
         inner.core.change_id(strategy_id)?;
         inner.logger = PyLogger::new(inner.core.actor.actor_id.as_str());
         Ok(())
@@ -1582,49 +1182,71 @@ impl PyStrategy {
     /// Returns an error if `order_id_tag` contains the '-' strategy ID separator, or if
     /// composing it into the current strategy ID does not produce a valid `StrategyId`.
     pub fn set_order_id_tag(&mut self, order_id_tag: &str) -> anyhow::Result<()> {
-        let inner = self.inner_mut();
+        let mut inner = self.inner_mut()?;
         inner.core.change_order_id_tag(order_id_tag)?;
         inner.logger = PyLogger::new(inner.core.actor.actor_id.as_str());
         Ok(())
     }
 
     /// Updates the runtime `log_events` setting.
-    pub fn set_log_events(&mut self, log_events: bool) {
-        let inner = self.inner_mut();
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the strategy is busy under queued delivery.
+    pub fn set_log_events(&mut self, log_events: bool) -> PyResult<()> {
+        let mut inner = self.inner_mut()?;
         inner.core.actor.config.log_events = log_events;
+        Ok(())
     }
 
     /// Updates the runtime `log_commands` setting.
-    pub fn set_log_commands(&mut self, log_commands: bool) {
-        let inner = self.inner_mut();
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the strategy is busy under queued delivery.
+    pub fn set_log_commands(&mut self, log_commands: bool) -> PyResult<()> {
+        let mut inner = self.inner_mut()?;
         inner.core.actor.config.log_commands = log_commands;
+        Ok(())
     }
 
     /// Returns the strategy ID.
     ///
     /// Until registration assigns an order ID tag, an unconfigured strategy reports the
     /// class-derived ID with the unassigned tag, such as `MyStrategy-None`.
-    #[must_use]
-    pub fn strategy_id(&self) -> StrategyId {
-        StrategyId::new(self.inner().core.actor.actor_id.inner())
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the strategy is busy under queued delivery.
+    pub fn strategy_id(&self) -> PyResult<StrategyId> {
+        Ok(StrategyId::new(self.inner()?.core.actor.actor_id.inner()))
     }
 
     /// Returns the strategy ID once configured or assigned, otherwise `None`.
-    #[must_use]
-    pub fn configured_strategy_id(&self) -> Option<StrategyId> {
-        self.inner().core.strategy_id()
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the strategy is busy under queued delivery.
+    pub fn configured_strategy_id(&self) -> PyResult<Option<StrategyId>> {
+        Ok(self.inner()?.core.strategy_id())
     }
 
     /// Returns the runtime order ID tag.
-    #[must_use]
-    pub fn order_id_tag(&self) -> Option<String> {
-        self.inner().core.order_id_tag().map(str::to_string)
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the strategy is busy under queued delivery.
+    pub fn order_id_tag(&self) -> PyResult<Option<String>> {
+        Ok(self.inner()?.core.order_id_tag().map(str::to_string))
     }
 
     /// Returns a value indicating whether the strategy has been registered with a trader.
-    #[must_use]
-    pub fn is_registered(&self) -> bool {
-        self.inner().core.actor.is_registered()
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the strategy is busy under queued delivery.
+    pub fn is_registered(&self) -> PyResult<bool> {
+        Ok(self.inner()?.core.actor.is_registered())
     }
 
     /// Register the strategy with a trader.
@@ -1639,23 +1261,21 @@ impl PyStrategy {
         cache: Rc<RefCell<Cache>>,
         portfolio: Rc<RefCell<Portfolio>>,
     ) -> anyhow::Result<()> {
-        let inner = self.inner_mut();
+        let mut inner = self.inner_mut()?;
         inner.core.register(trader_id, clock, cache, portfolio)?;
 
         inner.clock = PyClock::from_rc(inner.core.actor.clock_rc());
 
         let actor_id = inner.core.actor.actor_id.inner();
         let callback = TimeEventCallback::from(move |event: TimeEvent| {
-            if let Some(mut strategy) = try_get_actor_unchecked::<PyStrategyInner>(&actor_id) {
-                strategy.handle_time_event(&event);
-            } else {
+            if !deliver(actor_id, &event, PyStrategyInner::handle_time_event) {
                 log::error!("Strategy {actor_id} not found for time event handling");
             }
         });
 
         inner.clock.inner_mut().register_default_handler(callback);
 
-        Component::initialize(inner)
+        Component::initialize(&mut *inner)
     }
 
     /// Registers this strategy in the global component, actor, and wrapper registries.
@@ -1668,9 +1288,9 @@ impl PyStrategy {
     /// Returns an error if no Python wrapper is attached, or if the attached wrapper has already
     /// been collected. Nothing is registered in that case.
     pub fn register_in_global_registries(&self) -> PyResult<()> {
-        let inner = self.inner();
-        let component_id = Component::component_id(inner);
-        let actor_id = Actor::id(inner);
+        let inner = self.inner()?;
+        let component_id = Component::component_id(&*inner);
+        let actor_id = Actor::id(&*inner);
 
         let Some(wrapper) = inner.python_instance()? else {
             return Err(to_pyruntime_err(format!(
@@ -1719,7 +1339,7 @@ impl PyStrategy {
             .as_ref()
             .and_then(|obj| Python::attach(|py| obj.extract::<StrategyConfig>(py).ok()));
         let mut strategy = Self::new_checked(strategy_config).map_err(to_pyvalue_err)?;
-        strategy.set_config(config);
+        strategy.set_config(config)?;
         Ok(strategy)
     }
 
@@ -1729,17 +1349,18 @@ impl PyStrategy {
         {
             let mut borrowed = slf.borrow_mut();
             borrowed.set_python_instance(slf.as_any())?;
+
             // `__new__` retained the config; only a forwarded config overrides it
             if config.is_some() {
-                borrowed.set_config(config);
+                borrowed.set_config(config)?;
             }
         }
 
-        if !has_configured_strategy_id(slf) {
+        if !has_configured_strategy_id(slf)? {
             let py_type = slf.get_type();
             let type_name = py_type.name()?;
             let actor_id = class_derived_actor_id(slf, type_name.to_str()?)?;
-            slf.borrow_mut().set_actor_id(actor_id);
+            slf.borrow_mut().set_actor_id(actor_id)?;
         }
 
         Ok(())
@@ -1747,29 +1368,30 @@ impl PyStrategy {
 
     #[getter]
     #[pyo3(name = "trader_id")]
-    fn py_trader_id(&self) -> Option<TraderId> {
-        self.inner().core.trader_id()
+    fn py_trader_id(&self) -> PyResult<Option<TraderId>> {
+        Ok(self.inner()?.core.trader_id())
     }
 
     #[getter]
     #[pyo3(name = "strategy_id")]
-    fn py_strategy_id(&self) -> StrategyId {
+    fn py_strategy_id(&self) -> PyResult<StrategyId> {
         self.strategy_id()
     }
 
     #[getter]
     #[pyo3(name = "config")]
-    fn py_config(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.inner()
+    fn py_config(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        Ok(self
+            .inner()?
             .config
             .as_ref()
-            .map(|config| config.clone_ref(py))
+            .map(|config| config.clone_ref(py)))
     }
 
     #[getter]
     #[pyo3(name = "clock")]
     fn py_clock(&self) -> PyResult<PyClock> {
-        let inner = self.inner();
+        let inner = self.inner()?;
         if inner.core.actor.is_registered() {
             Ok(inner.clock.clone())
         } else {
@@ -1782,7 +1404,7 @@ impl PyStrategy {
     #[getter]
     #[pyo3(name = "cache")]
     fn py_cache(&self) -> PyResult<PyCache> {
-        let inner = self.inner();
+        let inner = self.inner()?;
         if inner.core.actor.is_registered() {
             Ok(PyCache::from_rc(inner.core.actor.cache_rc()))
         } else {
@@ -1806,14 +1428,14 @@ impl PyStrategy {
         &mut self,
         instrument_ids: Vec<InstrumentId>,
     ) -> PyResult<()> {
-        Strategy::set_external_order_instrument_ids(self.inner_mut(), instrument_ids)
+        Strategy::set_external_order_instrument_ids(&mut *self.inner_mut()?, instrument_ids)
             .map_err(to_pyruntime_err)
     }
 
     #[getter]
     #[pyo3(name = "portfolio")]
     fn py_portfolio(&self) -> PyResult<PyPortfolio> {
-        let inner = self.inner();
+        let inner = self.inner()?;
         if inner.core.actor.is_registered() {
             Ok(PyPortfolio::from_rc(inner.portfolio_rc()))
         } else {
@@ -1826,7 +1448,7 @@ impl PyStrategy {
     #[getter]
     #[pyo3(name = "order_factory")]
     fn py_order_factory(&self) -> PyResult<PyOrderFactory> {
-        let inner = self.inner();
+        let inner = self.inner()?;
         if inner.core.actor.is_registered() {
             Ok(PyOrderFactory::from_rc(inner.order_factory_rc()))
         } else {
@@ -1838,86 +1460,91 @@ impl PyStrategy {
 
     #[getter]
     #[pyo3(name = "log")]
-    fn py_log(&self) -> PyLogger {
-        self.inner().logger.clone()
+    fn py_log(&self) -> PyResult<PyLogger> {
+        Ok(self.inner()?.logger.clone())
     }
 
     #[pyo3(name = "state")]
-    fn py_state(&self) -> ComponentState {
-        self.inner().core.actor.state()
+    fn py_state(&self) -> PyResult<ComponentState> {
+        Ok(self.inner()?.core.actor.state())
     }
 
     #[pyo3(name = "is_ready")]
-    fn py_is_ready(&self) -> bool {
-        Component::is_ready(self.inner())
+    fn py_is_ready(&self) -> PyResult<bool> {
+        Ok(Component::is_ready(&*self.inner()?))
     }
 
     #[pyo3(name = "is_running")]
-    fn py_is_running(&self) -> bool {
-        Component::is_running(self.inner())
+    fn py_is_running(&self) -> PyResult<bool> {
+        Ok(Component::is_running(&*self.inner()?))
     }
 
     #[pyo3(name = "is_stopped")]
-    fn py_is_stopped(&self) -> bool {
-        Component::is_stopped(self.inner())
+    fn py_is_stopped(&self) -> PyResult<bool> {
+        Ok(Component::is_stopped(&*self.inner()?))
     }
 
     #[pyo3(name = "is_disposed")]
-    fn py_is_disposed(&self) -> bool {
-        Component::is_disposed(self.inner())
+    fn py_is_disposed(&self) -> PyResult<bool> {
+        Ok(Component::is_disposed(&*self.inner()?))
     }
 
     #[pyo3(name = "is_degraded")]
-    fn py_is_degraded(&self) -> bool {
-        Component::is_degraded(self.inner())
+    fn py_is_degraded(&self) -> PyResult<bool> {
+        Ok(Component::is_degraded(&*self.inner()?))
     }
 
     #[pyo3(name = "is_faulted")]
-    fn py_is_faulted(&self) -> bool {
-        Component::is_faulted(self.inner())
+    fn py_is_faulted(&self) -> PyResult<bool> {
+        Ok(Component::is_faulted(&*self.inner()?))
     }
 
     #[pyo3(name = "start")]
-    fn py_start(&mut self) -> PyResult<()> {
-        Component::start(self.inner_mut()).map_err(to_pyruntime_err)
+    fn py_start(slf: PyRefMut<'_, Self>) -> PyResult<()> {
+        Self::lifecycle(slf, Lifecycle::Start)
     }
 
     #[pyo3(name = "stop")]
-    fn py_stop(&mut self) -> PyResult<()> {
-        let inner = self.inner_mut();
-        if Strategy::stop(inner) {
-            Component::stop(inner).map_err(to_pyruntime_err)
-        } else {
-            Ok(())
-        }
+    fn py_stop(slf: PyRefMut<'_, Self>) -> PyResult<()> {
+        let entry = slf.entry();
+        let component = slf.component();
+        drop(slf);
+        Self::stop(&entry, &component)
     }
 
     #[pyo3(name = "market_exit")]
-    fn py_market_exit(&mut self) -> PyResult<()> {
-        Strategy::market_exit(self.inner_mut()).map_err(to_pyruntime_err)
+    fn py_market_exit(slf: PyRefMut<'_, Self>) -> PyResult<()> {
+        let entry = slf.entry();
+        drop(slf);
+        PyStrategyInner::run_market_exit(&entry).map_err(to_pyruntime_err)
     }
 
     #[pyo3(name = "is_exiting")]
-    fn py_is_exiting(&self) -> bool {
-        Strategy::is_exiting(self.inner())
+    fn py_is_exiting(&self) -> PyResult<bool> {
+        Ok(Strategy::is_exiting(&*self.inner()?))
     }
 
     #[pyo3(name = "save")]
-    fn py_save(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
-        let state = DataActor::on_save(self.inner()).map_err(to_pyruntime_err)?;
-        state_to_pydict(py, &state)
+    fn py_save(slf: PyRef<'_, Self>, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let entry = slf.entry();
+        drop(slf);
+        save_state_pydict(&entry, py)
     }
 
     #[pyo3(name = "load")]
-    fn py_load(&mut self, state: &Bound<'_, PyDict>) -> PyResult<()> {
-        let state = pydict_to_state(state)?;
-        DataActor::on_load(self.inner_mut(), state).map_err(to_pyruntime_err)
+    fn py_load(slf: PyRefMut<'_, Self>, state: &Bound<'_, PyDict>) -> PyResult<()> {
+        let entry = slf.entry();
+        drop(slf);
+        load_state_pydict(&entry, state)
     }
 
     #[pyo3(name = "publish_data")]
     fn py_publish_data(&self, data_type: &DataType, data: &CustomData) -> PyResult<()> {
         self.ensure_registered_for_data()?;
-        DataActor::publish_data(self.inner(), data_type, data);
+
+        // The publication runs with access released, so a synchronous subscriber can use this
+        // component
+        publish_custom_data(data_type, data);
         Ok(())
     }
 
@@ -1936,65 +1563,70 @@ impl PyStrategy {
     ) -> PyResult<()> {
         self.ensure_registered_for_data()?;
         let value_str: String = value.bind(py).str()?.extract()?;
-        DataActor::publish_signal(self.inner(), name, value_str, UnixNanos::from(ts_event));
+        let ts_event = UnixNanos::from(ts_event);
+        let data = self.inner()?.core().signal_data(name, value_str, ts_event);
+
+        // The publication runs with access released, so a synchronous subscriber can use this
+        // component
+        publish_custom_data(&data.data_type, &data);
         Ok(())
     }
 
     #[pyo3(name = "add_synthetic")]
     fn py_add_synthetic(&self, synthetic: SyntheticInstrument) -> PyResult<()> {
         self.ensure_registered_for_data()?;
-        DataActor::add_synthetic(self.inner(), synthetic).map_err(to_pyvalue_err)
+        DataActor::add_synthetic(&*self.inner()?, synthetic).map_err(to_pyvalue_err)
     }
 
     #[pyo3(name = "update_synthetic")]
     fn py_update_synthetic(&self, synthetic: SyntheticInstrument) -> PyResult<()> {
         self.ensure_registered_for_data()?;
-        DataActor::update_synthetic(self.inner(), synthetic).map_err(to_pyvalue_err)
+        DataActor::update_synthetic(&*self.inner()?, synthetic).map_err(to_pyvalue_err)
     }
 
     #[pyo3(name = "resume")]
-    fn py_resume(&mut self) -> PyResult<()> {
-        Component::resume(self.inner_mut()).map_err(to_pyruntime_err)
+    fn py_resume(slf: PyRefMut<'_, Self>) -> PyResult<()> {
+        Self::lifecycle(slf, Lifecycle::Resume)
     }
 
     #[pyo3(name = "reset")]
-    fn py_reset(&mut self) -> PyResult<()> {
-        Component::reset(self.inner_mut()).map_err(to_pyruntime_err)
+    fn py_reset(slf: PyRefMut<'_, Self>) -> PyResult<()> {
+        Self::lifecycle(slf, Lifecycle::Reset)
     }
 
     #[pyo3(name = "dispose")]
-    fn py_dispose(&mut self) -> PyResult<()> {
-        Component::dispose(self.inner_mut()).map_err(to_pyruntime_err)
+    fn py_dispose(slf: PyRefMut<'_, Self>) -> PyResult<()> {
+        Self::lifecycle(slf, Lifecycle::Dispose)
     }
 
     #[pyo3(name = "degrade")]
-    fn py_degrade(&mut self) -> PyResult<()> {
-        Component::degrade(self.inner_mut()).map_err(to_pyruntime_err)
+    fn py_degrade(slf: PyRefMut<'_, Self>) -> PyResult<()> {
+        Self::lifecycle(slf, Lifecycle::Degrade)
     }
 
     #[pyo3(name = "fault")]
-    fn py_fault(&mut self) -> PyResult<()> {
-        Component::fault(self.inner_mut()).map_err(to_pyruntime_err)
+    fn py_fault(slf: PyRefMut<'_, Self>) -> PyResult<()> {
+        Self::lifecycle(slf, Lifecycle::Fault)
     }
 
     #[pyo3(name = "shutdown_system")]
     #[pyo3(signature = (reason=None))]
     fn py_shutdown_system(&self, reason: Option<String>) -> PyResult<()> {
-        let inner = self.inner();
+        let inner = self.inner()?;
         if !inner.core.actor.is_registered() {
             return Err(to_pyruntime_err(
                 "Strategy must be registered with a trader before shutting down the system",
             ));
         }
 
-        DataActor::shutdown_system(inner, reason);
+        DataActor::shutdown_system(&*inner, reason);
         Ok(())
     }
 
     #[getter]
     #[pyo3(name = "registered_indicators")]
     fn py_registered_indicators(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        let inner = self.inner();
+        let inner = self.inner()?;
         registered_python_indicators(
             py,
             DataActorNative::core(&inner.core).registered_indicators(),
@@ -2003,10 +1635,14 @@ impl PyStrategy {
 
     #[pyo3(name = "indicators_initialized")]
     fn py_indicators_initialized(&self, _py: Python<'_>) -> PyResult<bool> {
-        let inner = self.inner();
-        DataActorNative::core(&inner.core)
-            .indicators_initialized()
-            .map_err(to_pyruntime_err)
+        // A Python indicator can use this component while it reports readiness, so the access
+        // ends first
+        let indicators = {
+            let inner = self.inner()?;
+            DataActorNative::core(&inner.core).registered_indicators()
+        };
+
+        all_initialized(&indicators).map_err(to_pyruntime_err)
     }
 
     #[pyo3(name = "register_indicator_for_quotes")]
@@ -2015,11 +1651,12 @@ impl PyStrategy {
         py: Python<'_>,
         instrument_id: InstrumentId,
         indicator: Py<PyAny>,
-    ) {
+    ) -> PyResult<()> {
         let indicator = wrap_python_indicator(py, indicator);
-        let inner = self.inner_mut();
+        let mut inner = self.inner_mut()?;
         DataActorNative::core_mut(&mut inner.core)
             .register_indicator_for_quotes(instrument_id, indicator);
+        Ok(())
     }
 
     #[pyo3(name = "register_indicator_for_trades")]
@@ -2028,11 +1665,12 @@ impl PyStrategy {
         py: Python<'_>,
         instrument_id: InstrumentId,
         indicator: Py<PyAny>,
-    ) {
+    ) -> PyResult<()> {
         let indicator = wrap_python_indicator(py, indicator);
-        let inner = self.inner_mut();
+        let mut inner = self.inner_mut()?;
         DataActorNative::core_mut(&mut inner.core)
             .register_indicator_for_trades(instrument_id, indicator);
+        Ok(())
     }
 
     #[pyo3(name = "register_indicator_for_bars")]
@@ -2041,10 +1679,11 @@ impl PyStrategy {
         py: Python<'_>,
         bar_type: BarType,
         indicator: Py<PyAny>,
-    ) {
+    ) -> PyResult<()> {
         let indicator = wrap_python_indicator(py, indicator);
-        let inner = self.inner_mut();
+        let mut inner = self.inner_mut()?;
         DataActorNative::core_mut(&mut inner.core).register_indicator_for_bars(bar_type, indicator);
+        Ok(())
     }
 
     #[pyo3(name = "submit_order")]
@@ -2064,9 +1703,10 @@ impl PyStrategy {
                 None => Ok(None),
             }
         })?;
-        let inner = self.inner_mut();
 
-        Strategy::submit_order(inner, order, position_id, client_id, params_map)
+        let mut inner = self.inner_mut()?;
+
+        Strategy::submit_order(&mut *inner, order, position_id, client_id, params_map)
             .map_err(to_pyruntime_err)
     }
 
@@ -2091,9 +1731,10 @@ impl PyStrategy {
                 None => Ok(None),
             }
         })?;
-        let inner = self.inner_mut();
 
-        Strategy::submit_order_list(inner, orders, position_id, client_id, params_map)
+        let mut inner = self.inner_mut()?;
+
+        Strategy::submit_order_list(&mut *inner, orders, position_id, client_id, params_map)
             .map_err(to_pyruntime_err)
     }
 
@@ -2114,10 +1755,11 @@ impl PyStrategy {
                 None => Ok(None),
             }
         })?;
-        let inner = self.inner_mut();
+
+        let mut inner = self.inner_mut()?;
 
         Strategy::modify_order(
-            inner,
+            &mut *inner,
             client_order_id,
             quantity,
             price,
@@ -2143,7 +1785,7 @@ impl PyStrategy {
             }
         })?;
 
-        Strategy::modify_orders(self.inner_mut(), updates, client_id, params_map)
+        Strategy::modify_orders(&mut *self.inner_mut()?, updates, client_id, params_map)
             .map_err(to_pyruntime_err)
     }
 
@@ -2161,9 +1803,10 @@ impl PyStrategy {
                 None => Ok(None),
             }
         })?;
-        let inner = self.inner_mut();
 
-        Strategy::cancel_order(inner, client_order_id, client_id, params_map)
+        let mut inner = self.inner_mut()?;
+
+        Strategy::cancel_order(&mut *inner, client_order_id, client_id, params_map)
             .map_err(to_pyruntime_err)
     }
 
@@ -2173,7 +1816,7 @@ impl PyStrategy {
     fn py_cancel_gtd_expiry(&mut self, py: Python<'_>, order: Py<PyAny>) -> PyResult<()> {
         let order = pyobject_to_order_any(py, order)?;
 
-        Strategy::cancel_gtd_expiry(self.inner_mut(), &order.client_order_id());
+        Strategy::cancel_gtd_expiry(&mut *self.inner_mut()?, &order.client_order_id());
         Ok(())
     }
 
@@ -2192,8 +1835,13 @@ impl PyStrategy {
             }
         })?;
 
-        Strategy::cancel_orders(self.inner_mut(), client_order_ids, client_id, params_map)
-            .map_err(to_pyruntime_err)
+        Strategy::cancel_orders(
+            &mut *self.inner_mut()?,
+            client_order_ids,
+            client_id,
+            params_map,
+        )
+        .map_err(to_pyruntime_err)
     }
 
     #[pyo3(name = "cancel_all_orders")]
@@ -2213,7 +1861,7 @@ impl PyStrategy {
             }
         })?;
         Strategy::cancel_all_orders(
-            self.inner_mut(),
+            &mut *self.inner_mut()?,
             instrument_id,
             order_side,
             client_id,
@@ -2244,7 +1892,7 @@ impl PyStrategy {
             }
         })?;
         Strategy::close_position(
-            self.inner_mut(),
+            &mut *self.inner_mut()?,
             position,
             client_id,
             tags,
@@ -2278,7 +1926,7 @@ impl PyStrategy {
             }
         })?;
         Strategy::close_all_positions(
-            self.inner_mut(),
+            &mut *self.inner_mut()?,
             instrument_id,
             position_side,
             client_id,
@@ -2304,7 +1952,8 @@ impl PyStrategy {
             Some(dict) => from_pydict(py, &dict)?,
             None => None,
         };
-        Strategy::query_account(self.inner_mut(), account_id, client_id, params_map)
+
+        Strategy::query_account(&mut *self.inner_mut()?, account_id, client_id, params_map)
             .map_err(to_pyruntime_err)
     }
 
@@ -2319,7 +1968,7 @@ impl PyStrategy {
     ) -> PyResult<()> {
         let order = pyobject_to_order_any(py, order)?;
         let order = self
-            .inner()
+            .inner()?
             .try_cache_ref()
             .map_err(to_pyruntime_err)?
             .order_owned(&order.client_order_id())
@@ -2329,7 +1978,8 @@ impl PyStrategy {
             Some(dict) => from_pydict(py, &dict)?,
             None => None,
         };
-        Strategy::query_order(self.inner_mut(), &order, client_id, params_map)
+
+        Strategy::query_order(&mut *self.inner_mut()?, &order, client_id, params_map)
             .map_err(to_pyruntime_err)
     }
 
@@ -2613,7 +2263,8 @@ impl PyStrategy {
                 None => Ok(None),
             }
         })?;
-        DataActor::subscribe_data(self.inner_mut(), data_type, client_id, params_map);
+
+        DataActor::subscribe_data(&mut *self.inner_mut()?, data_type, client_id, params_map);
         Ok(())
     }
 
@@ -2621,7 +2272,7 @@ impl PyStrategy {
     #[pyo3(signature = (name="", priority=None))]
     fn py_subscribe_signal(&mut self, name: &str, priority: Option<u32>) -> PyResult<()> {
         self.ensure_registered()?;
-        DataActor::subscribe_signal(self.inner_mut(), name, priority);
+        DataActor::subscribe_signal(&mut *self.inner_mut()?, name, priority);
         Ok(())
     }
 
@@ -2633,7 +2284,7 @@ impl PyStrategy {
         priority: Option<u32>,
     ) -> PyResult<()> {
         self.ensure_registered()?;
-        DataActor::subscribe_queue_state(self.inner_mut(), channel, priority);
+        DataActor::subscribe_queue_state(&mut *self.inner_mut()?, channel, priority);
         Ok(())
     }
 
@@ -2646,7 +2297,7 @@ impl PyStrategy {
         priority: Option<u32>,
     ) -> PyResult<()> {
         self.ensure_registered()?;
-        DataActor::subscribe_socket_state(self.inner_mut(), client_id, endpoint, priority);
+        DataActor::subscribe_socket_state(&mut *self.inner_mut()?, client_id, endpoint, priority);
         Ok(())
     }
 
@@ -2665,7 +2316,8 @@ impl PyStrategy {
                 None => Ok(None),
             }
         })?;
-        DataActor::subscribe_instruments(self.inner_mut(), venue, client_id, params_map);
+
+        DataActor::subscribe_instruments(&mut *self.inner_mut()?, venue, client_id, params_map);
         Ok(())
     }
 
@@ -2687,7 +2339,7 @@ impl PyStrategy {
         ensure_subscription_routes(
             &instrument_id,
             client_id.as_ref(),
-            &DataActorNative::cache_ref(self.inner()),
+            &DataActorNative::cache_ref(&*self.inner()?),
         )
         .map_err(to_pyvalue_err)?;
 
@@ -2697,7 +2349,13 @@ impl PyStrategy {
                 None => Ok(None),
             }
         })?;
-        DataActor::subscribe_instrument(self.inner_mut(), instrument_id, client_id, params_map);
+
+        DataActor::subscribe_instrument(
+            &mut *self.inner_mut()?,
+            instrument_id,
+            client_id,
+            params_map,
+        );
         Ok(())
     }
 
@@ -2722,7 +2380,7 @@ impl PyStrategy {
         ensure_subscription_routes(
             &instrument_id,
             client_id.as_ref(),
-            &DataActorNative::cache_ref(self.inner()),
+            &DataActorNative::cache_ref(&*self.inner()?),
         )
         .map_err(to_pyvalue_err)?;
 
@@ -2734,7 +2392,7 @@ impl PyStrategy {
         })?;
         let depth = depth.and_then(NonZeroUsize::new);
         DataActor::subscribe_book_deltas(
-            self.inner_mut(),
+            &mut *self.inner_mut()?,
             instrument_id,
             book_type,
             depth,
@@ -2766,7 +2424,7 @@ impl PyStrategy {
         ensure_subscription_routes(
             &instrument_id,
             client_id.as_ref(),
-            &DataActorNative::cache_ref(self.inner()),
+            &DataActorNative::cache_ref(&*self.inner()?),
         )
         .map_err(to_pyvalue_err)?;
 
@@ -2783,7 +2441,7 @@ impl PyStrategy {
             }
         })?;
         DataActor::subscribe_book_depth(
-            self.inner_mut(),
+            &mut *self.inner_mut()?,
             instrument_id,
             book_type,
             depth,
@@ -2818,7 +2476,7 @@ impl PyStrategy {
         ensure_subscription_routes(
             &instrument_id,
             client_id.as_ref(),
-            &DataActorNative::cache_ref(self.inner()),
+            &DataActorNative::cache_ref(&*self.inner()?),
         )
         .map_err(to_pyvalue_err)?;
 
@@ -2830,7 +2488,7 @@ impl PyStrategy {
         })?;
         let depth = depth.and_then(NonZeroUsize::new);
         DataActor::subscribe_book_at_interval(
-            self.inner_mut(),
+            &mut *self.inner_mut()?,
             instrument_id,
             book_type,
             depth,
@@ -2868,10 +2526,15 @@ impl PyStrategy {
             &instrument_ids,
             client_id.as_ref(),
             params_map.as_ref(),
-            &DataActorNative::cache_ref(self.inner()),
+            &DataActorNative::cache_ref(&*self.inner()?),
         )
         .map_err(to_pyvalue_err)?;
-        DataActor::subscribe_quotes(self.inner_mut(), instrument_ids, client_id, params_map);
+        DataActor::subscribe_quotes(
+            &mut *self.inner_mut()?,
+            instrument_ids,
+            client_id,
+            params_map,
+        );
         Ok(())
     }
 
@@ -2898,7 +2561,12 @@ impl PyStrategy {
             }
         })?;
 
-        DataActor::subscribe_trades(self.inner_mut(), instrument_ids, client_id, params_map);
+        DataActor::subscribe_trades(
+            &mut *self.inner_mut()?,
+            instrument_ids,
+            client_id,
+            params_map,
+        );
         Ok(())
     }
 
@@ -2922,7 +2590,7 @@ impl PyStrategy {
             }
         })?;
 
-        DataActor::subscribe_bars(self.inner_mut(), bar_types, client_id, params_map);
+        DataActor::subscribe_bars(&mut *self.inner_mut()?, bar_types, client_id, params_map);
         Ok(())
     }
 
@@ -2948,7 +2616,13 @@ impl PyStrategy {
                 None => Ok(None),
             }
         })?;
-        DataActor::subscribe_mark_prices(self.inner_mut(), instrument_id, client_id, params_map);
+
+        DataActor::subscribe_mark_prices(
+            &mut *self.inner_mut()?,
+            instrument_id,
+            client_id,
+            params_map,
+        );
         Ok(())
     }
 
@@ -2974,7 +2648,13 @@ impl PyStrategy {
                 None => Ok(None),
             }
         })?;
-        DataActor::subscribe_index_prices(self.inner_mut(), instrument_id, client_id, params_map);
+
+        DataActor::subscribe_index_prices(
+            &mut *self.inner_mut()?,
+            instrument_id,
+            client_id,
+            params_map,
+        );
         Ok(())
     }
 
@@ -3000,7 +2680,13 @@ impl PyStrategy {
                 None => Ok(None),
             }
         })?;
-        DataActor::subscribe_funding_rates(self.inner_mut(), instrument_id, client_id, params_map);
+
+        DataActor::subscribe_funding_rates(
+            &mut *self.inner_mut()?,
+            instrument_id,
+            client_id,
+            params_map,
+        );
         Ok(())
     }
 
@@ -3022,7 +2708,7 @@ impl PyStrategy {
         ensure_subscription_routes(
             &instrument_id,
             client_id.as_ref(),
-            &DataActorNative::cache_ref(self.inner()),
+            &DataActorNative::cache_ref(&*self.inner()?),
         )
         .map_err(to_pyvalue_err)?;
 
@@ -3032,7 +2718,13 @@ impl PyStrategy {
                 None => Ok(None),
             }
         })?;
-        DataActor::subscribe_option_greeks(self.inner_mut(), instrument_id, client_id, params_map);
+
+        DataActor::subscribe_option_greeks(
+            &mut *self.inner_mut()?,
+            instrument_id,
+            client_id,
+            params_map,
+        );
         Ok(())
     }
 
@@ -3054,7 +2746,7 @@ impl PyStrategy {
         ensure_subscription_routes(
             &instrument_id,
             client_id.as_ref(),
-            &DataActorNative::cache_ref(self.inner()),
+            &DataActorNative::cache_ref(&*self.inner()?),
         )
         .map_err(to_pyvalue_err)?;
 
@@ -3065,7 +2757,7 @@ impl PyStrategy {
             }
         })?;
         DataActor::subscribe_instrument_status(
-            self.inner_mut(),
+            &mut *self.inner_mut()?,
             instrument_id,
             client_id,
             params_map,
@@ -3091,7 +2783,7 @@ impl PyStrategy {
         ensure_subscription_routes(
             &instrument_id,
             client_id.as_ref(),
-            &DataActorNative::cache_ref(self.inner()),
+            &DataActorNative::cache_ref(&*self.inner()?),
         )
         .map_err(to_pyvalue_err)?;
 
@@ -3102,7 +2794,7 @@ impl PyStrategy {
             }
         })?;
         DataActor::subscribe_instrument_close(
-            self.inner_mut(),
+            &mut *self.inner_mut()?,
             instrument_id,
             client_id,
             params_map,
@@ -3127,7 +2819,7 @@ impl PyStrategy {
             None => None,
         };
         DataActor::subscribe_option_chain(
-            self.inner_mut(),
+            &mut *self.inner_mut()?,
             series_id,
             strike_range.inner,
             snapshot_interval_ms,
@@ -3153,14 +2845,15 @@ impl PyStrategy {
                 None => Ok(None),
             }
         })?;
-        DataActor::unsubscribe_data(self.inner_mut(), data_type, client_id, params_map);
+
+        DataActor::unsubscribe_data(&mut *self.inner_mut()?, data_type, client_id, params_map);
         Ok(())
     }
 
     #[pyo3(name = "unsubscribe_signal")]
     fn py_unsubscribe_signal(&mut self, name: &str) -> PyResult<()> {
         self.ensure_registered()?;
-        DataActor::unsubscribe_signal(self.inner_mut(), name);
+        DataActor::unsubscribe_signal(&mut *self.inner_mut()?, name);
         Ok(())
     }
 
@@ -3168,7 +2861,7 @@ impl PyStrategy {
     #[pyo3(signature = (channel=None))]
     fn py_unsubscribe_queue_state(&mut self, channel: Option<SystemChannel>) -> PyResult<()> {
         self.ensure_registered()?;
-        DataActor::unsubscribe_queue_state(self.inner_mut(), channel);
+        DataActor::unsubscribe_queue_state(&mut *self.inner_mut()?, channel);
         Ok(())
     }
 
@@ -3180,7 +2873,7 @@ impl PyStrategy {
         endpoint: Option<&str>,
     ) -> PyResult<()> {
         self.ensure_registered()?;
-        DataActor::unsubscribe_socket_state(self.inner_mut(), client_id, endpoint);
+        DataActor::unsubscribe_socket_state(&mut *self.inner_mut()?, client_id, endpoint);
         Ok(())
     }
 
@@ -3199,7 +2892,8 @@ impl PyStrategy {
                 None => Ok(None),
             }
         })?;
-        DataActor::unsubscribe_instruments(self.inner_mut(), venue, client_id, params_map);
+
+        DataActor::unsubscribe_instruments(&mut *self.inner_mut()?, venue, client_id, params_map);
         Ok(())
     }
 
@@ -3225,7 +2919,13 @@ impl PyStrategy {
                 None => Ok(None),
             }
         })?;
-        DataActor::unsubscribe_instrument(self.inner_mut(), instrument_id, client_id, params_map);
+
+        DataActor::unsubscribe_instrument(
+            &mut *self.inner_mut()?,
+            instrument_id,
+            client_id,
+            params_map,
+        );
         Ok(())
     }
 
@@ -3251,7 +2951,13 @@ impl PyStrategy {
                 None => Ok(None),
             }
         })?;
-        DataActor::unsubscribe_book_deltas(self.inner_mut(), instrument_id, client_id, params_map);
+
+        DataActor::unsubscribe_book_deltas(
+            &mut *self.inner_mut()?,
+            instrument_id,
+            client_id,
+            params_map,
+        );
         Ok(())
     }
 
@@ -3277,7 +2983,13 @@ impl PyStrategy {
                 None => Ok(None),
             }
         })?;
-        DataActor::unsubscribe_book_depth(self.inner_mut(), instrument_id, client_id, params_map);
+
+        DataActor::unsubscribe_book_depth(
+            &mut *self.inner_mut()?,
+            instrument_id,
+            client_id,
+            params_map,
+        );
         Ok(())
     }
 
@@ -3308,7 +3020,7 @@ impl PyStrategy {
             }
         })?;
         DataActor::unsubscribe_book_at_interval(
-            self.inner_mut(),
+            &mut *self.inner_mut()?,
             instrument_id,
             interval_ms,
             client_id,
@@ -3340,7 +3052,12 @@ impl PyStrategy {
             }
         })?;
 
-        DataActor::unsubscribe_quotes(self.inner_mut(), instrument_ids, client_id, params_map);
+        DataActor::unsubscribe_quotes(
+            &mut *self.inner_mut()?,
+            instrument_ids,
+            client_id,
+            params_map,
+        );
         Ok(())
     }
 
@@ -3367,7 +3084,12 @@ impl PyStrategy {
             }
         })?;
 
-        DataActor::unsubscribe_trades(self.inner_mut(), instrument_ids, client_id, params_map);
+        DataActor::unsubscribe_trades(
+            &mut *self.inner_mut()?,
+            instrument_ids,
+            client_id,
+            params_map,
+        );
         Ok(())
     }
 
@@ -3391,7 +3113,7 @@ impl PyStrategy {
             }
         })?;
 
-        DataActor::unsubscribe_bars(self.inner_mut(), bar_types, client_id, params_map);
+        DataActor::unsubscribe_bars(&mut *self.inner_mut()?, bar_types, client_id, params_map);
         Ok(())
     }
 
@@ -3417,7 +3139,13 @@ impl PyStrategy {
                 None => Ok(None),
             }
         })?;
-        DataActor::unsubscribe_mark_prices(self.inner_mut(), instrument_id, client_id, params_map);
+
+        DataActor::unsubscribe_mark_prices(
+            &mut *self.inner_mut()?,
+            instrument_id,
+            client_id,
+            params_map,
+        );
         Ok(())
     }
 
@@ -3443,7 +3171,13 @@ impl PyStrategy {
                 None => Ok(None),
             }
         })?;
-        DataActor::unsubscribe_index_prices(self.inner_mut(), instrument_id, client_id, params_map);
+
+        DataActor::unsubscribe_index_prices(
+            &mut *self.inner_mut()?,
+            instrument_id,
+            client_id,
+            params_map,
+        );
         Ok(())
     }
 
@@ -3470,7 +3204,7 @@ impl PyStrategy {
             }
         })?;
         DataActor::unsubscribe_funding_rates(
-            self.inner_mut(),
+            &mut *self.inner_mut()?,
             instrument_id,
             client_id,
             params_map,
@@ -3501,7 +3235,7 @@ impl PyStrategy {
             }
         })?;
         DataActor::unsubscribe_option_greeks(
-            self.inner_mut(),
+            &mut *self.inner_mut()?,
             instrument_id,
             client_id,
             params_map,
@@ -3532,7 +3266,7 @@ impl PyStrategy {
             }
         })?;
         DataActor::unsubscribe_instrument_status(
-            self.inner_mut(),
+            &mut *self.inner_mut()?,
             instrument_id,
             client_id,
             params_map,
@@ -3563,7 +3297,7 @@ impl PyStrategy {
             }
         })?;
         DataActor::unsubscribe_instrument_close(
-            self.inner_mut(),
+            &mut *self.inner_mut()?,
             instrument_id,
             client_id,
             params_map,
@@ -3579,7 +3313,7 @@ impl PyStrategy {
         client_id: Option<ClientId>,
     ) -> PyResult<()> {
         self.ensure_registered()?;
-        DataActor::unsubscribe_option_chain(self.inner_mut(), series_id, client_id);
+        DataActor::unsubscribe_option_chain(&mut *self.inner_mut()?, series_id, client_id);
         Ok(())
     }
 
@@ -3611,14 +3345,13 @@ impl PyStrategy {
             }
         })?;
         let limit = limit.and_then(NonZeroUsize::new);
-        let handler = nautilus_common::python::response::request_handler(
+        let handler = request_handler::<PyStrategyInner>(
             py,
-            actor.inner().core().actor_id().inner(),
-            PyStrategyInner::python_instance,
+            actor.inner()?.core().actor_id().inner(),
             callback,
         )?;
         let request_id = DataActorCore::request_data(
-            actor.inner().core(),
+            actor.inner()?.core(),
             data_type,
             client_id,
             start,
@@ -3662,14 +3395,13 @@ impl PyStrategy {
             }
         })?;
 
-        let handler = nautilus_common::python::response::request_handler(
+        let handler = request_handler::<PyStrategyInner>(
             py,
-            actor.inner().core().actor_id().inner(),
-            PyStrategyInner::python_instance,
+            actor.inner()?.core().actor_id().inner(),
             callback,
         )?;
         let request_id = DataActorCore::request_instrument(
-            actor.inner().core(),
+            actor.inner()?.core(),
             instrument_id,
             start,
             end,
@@ -3708,14 +3440,13 @@ impl PyStrategy {
             }
         })?;
 
-        let handler = nautilus_common::python::response::request_handler(
+        let handler = request_handler::<PyStrategyInner>(
             py,
-            actor.inner().core().actor_id().inner(),
-            PyStrategyInner::python_instance,
+            actor.inner()?.core().actor_id().inner(),
             callback,
         )?;
         let request_id = DataActorCore::request_instruments(
-            actor.inner().core(),
+            actor.inner()?.core(),
             venue,
             start,
             end,
@@ -3757,14 +3488,13 @@ impl PyStrategy {
         })?;
         let depth = depth.and_then(NonZeroUsize::new);
 
-        let handler = nautilus_common::python::response::request_handler(
+        let handler = request_handler::<PyStrategyInner>(
             py,
-            actor.inner().core().actor_id().inner(),
-            PyStrategyInner::python_instance,
+            actor.inner()?.core().actor_id().inner(),
             callback,
         )?;
         let request_id = DataActorCore::request_book_snapshot(
-            actor.inner().core(),
+            actor.inner()?.core(),
             instrument_id,
             depth,
             client_id,
@@ -3807,14 +3537,13 @@ impl PyStrategy {
             }
         })?;
         let limit = limit.and_then(NonZeroUsize::new);
-        let handler = nautilus_common::python::response::request_handler(
+        let handler = request_handler::<PyStrategyInner>(
             py,
-            actor.inner().core().actor_id().inner(),
-            PyStrategyInner::python_instance,
+            actor.inner()?.core().actor_id().inner(),
             callback,
         )?;
         let request_id = DataActorCore::request_book_deltas(
-            actor.inner().core(),
+            actor.inner()?.core(),
             instrument_id,
             start,
             end,
@@ -3861,14 +3590,13 @@ impl PyStrategy {
         })?;
         let limit = limit.and_then(NonZeroUsize::new);
         let depth = depth.and_then(NonZeroUsize::new);
-        let handler = nautilus_common::python::response::request_handler(
+        let handler = request_handler::<PyStrategyInner>(
             py,
-            actor.inner().core().actor_id().inner(),
-            PyStrategyInner::python_instance,
+            actor.inner()?.core().actor_id().inner(),
             callback,
         )?;
         let request_id = DataActorCore::request_book_depth(
-            actor.inner().core(),
+            actor.inner()?.core(),
             instrument_id,
             start,
             end,
@@ -3914,14 +3642,13 @@ impl PyStrategy {
             }
         })?;
         let limit = limit.and_then(NonZeroUsize::new);
-        let handler = nautilus_common::python::response::request_handler(
+        let handler = request_handler::<PyStrategyInner>(
             py,
-            actor.inner().core().actor_id().inner(),
-            PyStrategyInner::python_instance,
+            actor.inner()?.core().actor_id().inner(),
             callback,
         )?;
         let request_id = DataActorCore::request_quotes(
-            actor.inner().core(),
+            actor.inner()?.core(),
             instrument_id,
             start,
             end,
@@ -3966,14 +3693,13 @@ impl PyStrategy {
             }
         })?;
         let limit = limit.and_then(NonZeroUsize::new);
-        let handler = nautilus_common::python::response::request_handler(
+        let handler = request_handler::<PyStrategyInner>(
             py,
-            actor.inner().core().actor_id().inner(),
-            PyStrategyInner::python_instance,
+            actor.inner()?.core().actor_id().inner(),
             callback,
         )?;
         let request_id = DataActorCore::request_trades(
-            actor.inner().core(),
+            actor.inner()?.core(),
             instrument_id,
             start,
             end,
@@ -4018,14 +3744,13 @@ impl PyStrategy {
             }
         })?;
         let limit = limit.and_then(NonZeroUsize::new);
-        let handler = nautilus_common::python::response::request_handler(
+        let handler = request_handler::<PyStrategyInner>(
             py,
-            actor.inner().core().actor_id().inner(),
-            PyStrategyInner::python_instance,
+            actor.inner()?.core().actor_id().inner(),
             callback,
         )?;
         let request_id = DataActorCore::request_funding_rates(
-            actor.inner().core(),
+            actor.inner()?.core(),
             instrument_id,
             start,
             end,
@@ -4068,14 +3793,13 @@ impl PyStrategy {
             }
         })?;
         let limit = limit.and_then(NonZeroUsize::new);
-        let handler = nautilus_common::python::response::request_handler(
+        let handler = request_handler::<PyStrategyInner>(
             py,
-            actor.inner().core().actor_id().inner(),
-            PyStrategyInner::python_instance,
+            actor.inner()?.core().actor_id().inner(),
             callback,
         )?;
         let request_id = DataActorCore::request_bars(
-            actor.inner().core(),
+            actor.inner()?.core(),
             bar_type,
             start,
             end,
@@ -4099,11 +3823,11 @@ impl PyStrategy {
         #[gen_stub(override_type(type_repr = "str | core.UUID4 | None", imports = ("nautilus_trader.core",)))]
         request_id: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<String> {
-        let actor_id = {
-            let actor = slf.try_borrow()?;
-            actor.ensure_registered_for_data()?;
-            actor.inner().core().actor_id().inner()
-        };
+        let actor_id = request_join_actor_id(
+            &slf.try_borrow()?.entry(),
+            FACADE_RESOURCE,
+            NOT_REGISTERED_FOR_DATA,
+        )?;
 
         let request_ids = request_ids
             .into_iter()
@@ -4115,7 +3839,6 @@ impl PyStrategy {
         nautilus_common::python::response::request_join::<PyStrategyInner>(
             py,
             actor_id,
-            PyStrategyInner::python_instance,
             request_ids,
             request_id,
             callback,
@@ -4129,25 +3852,25 @@ impl PyStrategy {
         request_id: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
         let id = nautilus_common::python::response::extract_request_id(request_id)?;
-        Ok(self.inner().core().is_pending_request(&id))
+        Ok(self.inner()?.core().is_pending_request(&id))
     }
 
     #[pyo3(name = "has_pending_requests")]
-    fn py_has_pending_requests(&self) -> bool {
-        !self.inner().core().pending_requests().is_empty()
+    fn py_has_pending_requests(&self) -> PyResult<bool> {
+        Ok(!self.inner()?.core().pending_requests().is_empty())
     }
 
     #[pyo3(name = "pending_requests")]
     #[gen_stub(override_return_type(type_repr = "set[str]"))]
     fn py_pending_requests(&self, py: Python<'_>) -> PyResult<Py<PySet>> {
-        let ids = self.inner().core().pending_requests();
+        let ids = self.inner()?.core().pending_requests();
         PySet::new(py, ids.iter().map(ToString::to_string)).map(Bound::unbind)
     }
 
     /// Requests reconnect of one socket endpoint owned by `client_id`.
     #[pyo3(name = "reconnect_socket")]
     fn py_reconnect_socket(&self, client_id: ClientId, endpoint: &str) -> PyResult<()> {
-        DataActor::reconnect_socket(self.inner(), client_id, endpoint).map_err(to_pyruntime_err)
+        DataActor::reconnect_socket(&*self.inner()?, client_id, endpoint).map_err(to_pyruntime_err)
     }
 }
 
@@ -4189,19 +3912,22 @@ impl PyStrategy {
     }
 }
 
+const FACADE_RESOURCE: &str = "Python strategy";
+
+const NOT_REGISTERED_FOR_DATA: &str =
+    "Strategy must be registered before publishing, managing synthetics, or requesting data";
+
 impl PyStrategy {
     fn ensure_registered_for_data(&self) -> PyResult<()> {
-        if self.inner().core.actor.is_registered() {
+        if self.inner()?.core.actor.is_registered() {
             Ok(())
         } else {
-            Err(to_pyruntime_err(
-                "Strategy must be registered before publishing, managing synthetics, or requesting data",
-            ))
+            Err(to_pyruntime_err(NOT_REGISTERED_FOR_DATA))
         }
     }
 
     fn ensure_registered(&self) -> PyResult<()> {
-        if self.inner().core.actor.is_registered() {
+        if self.inner()?.core.actor.is_registered() {
             Ok(())
         } else {
             Err(to_pyruntime_err(
@@ -4217,8 +3943,9 @@ impl PyStrategy {
 /// takes the unassigned tag until registration assigns the next one.
 fn class_derived_actor_id(slf: &Bound<'_, PyStrategy>, class_name: &str) -> PyResult<ActorId> {
     let borrowed = slf.borrow();
-    let order_id_tag = normalize_order_id_tag(borrowed.inner().core.order_id_tag())
-        .unwrap_or(UNASSIGNED_ORDER_ID_TAG);
+    let inner = borrowed.inner()?;
+    let order_id_tag =
+        normalize_order_id_tag(inner.core.order_id_tag()).unwrap_or(UNASSIGNED_ORDER_ID_TAG);
 
     ActorId::new_checked(format!("{class_name}-{order_id_tag}")).map_err(to_pyvalue_err)
 }
@@ -4228,21 +3955,21 @@ fn class_derived_actor_id(slf: &Bound<'_, PyStrategy>, class_name: &str) -> PyRe
 /// The config is read through Python rather than the extracted [`StrategyConfig`] so that a
 /// custom subclass config which cannot be extracted still counts as configuring an ID. The
 /// strategy borrow is released before the attribute lookup, which can run user code.
-fn has_configured_strategy_id(slf: &Bound<'_, PyStrategy>) -> bool {
+fn has_configured_strategy_id(slf: &Bound<'_, PyStrategy>) -> PyResult<bool> {
     let py = slf.py();
     let config = slf
         .borrow()
-        .inner()
+        .inner()?
         .config
         .as_ref()
         .map(|config| config.clone_ref(py));
 
-    config.is_some_and(|config| {
+    Ok(config.is_some_and(|config| {
         config
             .bind(py)
             .getattr("strategy_id")
             .is_ok_and(|strategy_id| !strategy_id.is_none())
-    })
+    }))
 }
 
 fn py_order_list_to_orders(py: Python<'_>, order_list: &Py<PyAny>) -> PyResult<Vec<OrderAny>> {
@@ -4263,6 +3990,7 @@ fn py_order_list_to_orders(py: Python<'_>, order_list: &Py<PyAny>) -> PyResult<V
 #[cfg(test)]
 mod tests {
     use std::{
+        any::Any,
         cell::RefCell,
         collections::{BTreeMap, HashMap},
         num::NonZeroUsize,
@@ -4273,10 +4001,19 @@ mod tests {
 
     use indexmap::IndexMap;
     use nautilus_common::{
-        actor::{DataActor, DataActorNative, registry::actor_exists},
+        actor::{
+            CallbackDispatchError, CallbackPayload, DataActor, DataActorNative,
+            QueuedCallbackScope, callback_failure, clear_callbacks,
+            data_actor::deliver,
+            drain_callbacks,
+            registry::{
+                ActorAccessError, ActorEntry, actor_exists, deregister_actor, get_actor,
+                with_actor_registry,
+            },
+        },
         cache::Cache,
         clock::{Clock, VirtualClock},
-        component::{Component, get_component},
+        component::{Component, Lifecycle, get_component},
         enums::ComponentState,
         live::runner::replace_system_command_sender,
         logging::{
@@ -4286,8 +4023,8 @@ mod tests {
         messages::{
             SystemCommand,
             data::{
-                BarsResponse, DataCommand, QuotesResponse, SubscribeCommand, TradesResponse,
-                UnsubscribeCommand,
+                BarsResponse, DataCommand, DataResponse, QuotesResponse, SubscribeCommand,
+                TradesResponse, UnsubscribeCommand,
             },
             execution::TradingCommand,
             system::{
@@ -4295,10 +4032,10 @@ mod tests {
             },
         },
         msgbus::{
-            self, MessagingSwitchboard,
+            self, MessagingSwitchboard, ShareableMessageHandler,
             stubs::{TypedIntoMessageSavingHandler, get_typed_into_message_saving_handler},
         },
-        python::{cache::PyCache, wrappers::get_python_wrapper},
+        python::{cache::PyCache, entry::direct_call_error, wrappers::get_python_wrapper},
         runner::{SyncDataCommandSender, SystemChannel, set_data_cmd_sender},
         signal::Signal,
         timer::TimeEvent,
@@ -4315,14 +4052,15 @@ mod tests {
         },
         enums::{
             AggressorSide, BookType, GreeksConvention, InstrumentCloseType, MarketStatusAction,
-            OmsType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce,
+            OmsType, OrderSide, OrderStatus, OrderType, PositionAdjustmentType, PositionSide,
+            TimeInForce,
         },
         events::{
             OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
             OrderEmulated, OrderEventAny, OrderExpired, OrderInitialized, OrderModifyDenied,
             OrderModifyRejected, OrderPendingCancel, OrderPendingUpdate, OrderRejected,
-            OrderReleased, OrderSubmitted, OrderTriggered, OrderUpdated, PositionChanged,
-            PositionClosed, PositionEvent, PositionOpened,
+            OrderReleased, OrderSubmitted, OrderTriggered, OrderUpdated, PositionAdjusted,
+            PositionChanged, PositionClosed, PositionEvent, PositionOpened,
             order::spec::{OrderFillVoidedSpec, OrderFilledSpec},
         },
         identifiers::{
@@ -4340,12 +4078,15 @@ mod tests {
     use pyo3::{
         Bound, IntoPyObjectExt, Py, PyAny, PyResult, Python,
         ffi::c_str,
-        types::{PyAnyMethods, PyBytes, PyDict, PyList, PyWeakrefMethods, PyWeakrefReference},
+        types::{
+            PyAnyMethods, PyBytes, PyCFunction, PyDict, PyList, PyWeakrefMethods,
+            PyWeakrefReference,
+        },
     };
     use serde_json::Value;
     use ustr::Ustr;
 
-    use super::PyStrategy;
+    use super::{PyStrategy, PyStrategyInner, load_state_pydict, save_state_pydict};
     use crate::strategy::{Strategy, StrategyConfig};
 
     const TRACKING_STRATEGY_CODE: &std::ffi::CStr = c_str!(
@@ -5070,7 +4811,7 @@ class IndicatorEventStrategy:
             let client_id = ClientId::from("ROUTED");
             let (_instance, strategy) = create_registered_tracking_strategy(py);
             if external {
-                DataActorNative::cache_rc(strategy.inner())
+                DataActorNative::cache_rc(&*strategy.inner().unwrap())
                     .borrow_mut()
                     .add_external_data_client(client_id);
             }
@@ -5240,6 +4981,53 @@ class IndicatorEventStrategy:
     }
 
     #[rstest::rstest]
+    fn test_register_in_global_registries_shares_facade_allocation() {
+        pyo3::Python::initialize();
+
+        Python::attach(|py| {
+            let instance = Bound::new(
+                py,
+                PyStrategy::new(Some(StrategyConfig {
+                    strategy_id: Some(StrategyId::from("Identity-001")),
+                    ..Default::default()
+                })),
+            )
+            .unwrap();
+
+            let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+            let cache = Rc::new(RefCell::new(Cache::new(None, None)));
+
+            let portfolio = Rc::new(RefCell::new(Portfolio::new(
+                clock.clone(),
+                cache.clone(),
+                None,
+            )));
+
+            // Mirrors the trader's Python strategy registration on the Python object's own wrapper
+            {
+                let mut facade = instance.borrow_mut();
+                facade.set_python_instance(instance.as_any()).unwrap();
+                facade
+                    .register(TraderId::from("TRADER-001"), clock, cache, portfolio)
+                    .unwrap();
+            }
+
+            instance.borrow().register_in_global_registries().unwrap();
+
+            let id = Ustr::from("Identity-001");
+            let facade_address = Rc::as_ptr(&instance.borrow().inner).cast::<()>();
+            assert_eq!(
+                Rc::as_ptr(&get_actor(&id).unwrap()).cast::<()>(),
+                facade_address
+            );
+            assert_eq!(
+                Rc::as_ptr(&get_component(&id).unwrap()).cast::<()>(),
+                facade_address
+            );
+        });
+    }
+
+    #[rstest::rstest]
     fn test_register_in_global_registries_retains_python_wrapper() {
         pyo3::Python::initialize();
 
@@ -5277,26 +5065,18 @@ class IndicatorEventStrategy:
                 }),
             );
             rust_strategy.register_in_global_registries().unwrap();
-            Component::start(rust_strategy.inner_mut()).unwrap();
+            PyStrategy::run(&rust_strategy.component(), Lifecycle::Start).unwrap();
 
             let running_client_order_id = ClientOrderId::from("O-RUNNING-001");
-            let running_timer_name = format!("GTD-EXPIRY:{running_client_order_id}");
-            let clock = DataActorNative::clock_rc(rust_strategy.inner());
-            clock
-                .borrow_mut()
-                .set_time_alert_ns(&running_timer_name, UnixNanos::from(1), None, None)
-                .unwrap();
-            rust_strategy
-                .inner_mut()
-                .core
-                .gtd_timers
-                .insert(running_client_order_id, Ustr::from(&running_timer_name));
+            let clock = DataActorNative::clock_rc(&*rust_strategy.inner().unwrap());
+            arm_gtd_timer(&rust_strategy, running_client_order_id, UnixNanos::from(1));
             let running_dispatched = dispatch_time_events(&clock, UnixNanos::from(1));
 
             assert_eq!(running_dispatched, 1);
             assert!(
                 !rust_strategy
                     .inner_mut()
+                    .unwrap()
                     .has_gtd_expiry_timer(&running_client_order_id)
             );
             assert_eq!(
@@ -5305,28 +5085,20 @@ class IndicatorEventStrategy:
             );
 
             let client_order_id = ClientOrderId::from("O-STOPPED-001");
-            let timer_name = format!("GTD-EXPIRY:{client_order_id}");
-            clock
-                .borrow_mut()
-                .set_time_alert_ns(&timer_name, UnixNanos::from(2), None, None)
-                .unwrap();
-            rust_strategy
-                .inner_mut()
-                .core
-                .gtd_timers
-                .insert(client_order_id, Ustr::from(&timer_name));
-            Component::stop(rust_strategy.inner_mut()).unwrap();
+            arm_gtd_timer(&rust_strategy, client_order_id, UnixNanos::from(2));
+            PyStrategy::run(&rust_strategy.component(), Lifecycle::Stop).unwrap();
 
             let stopped_dispatched = dispatch_time_events(&clock, UnixNanos::from(2));
 
             assert_eq!(stopped_dispatched, 1);
             assert_eq!(
-                Component::state(rust_strategy.inner()),
+                Component::state(&*rust_strategy.inner().unwrap()),
                 ComponentState::Stopped
             );
             assert!(
                 rust_strategy
                     .inner_mut()
+                    .unwrap()
                     .has_gtd_expiry_timer(&client_order_id)
             );
             assert_eq!(
@@ -5398,7 +5170,10 @@ class IndicatorEventStrategy:
             ..Default::default()
         }));
 
-        assert_eq!(strategy.external_order_instrument_ids(), Some(claims));
+        assert_eq!(
+            strategy.external_order_instrument_ids().unwrap(),
+            Some(claims)
+        );
     }
 
     #[rstest::rstest]
@@ -5450,7 +5225,7 @@ class IndicatorEventStrategy:
 
             let strategy = PyStrategy::py_new(Some(config_obj)).unwrap();
 
-            assert_eq!(strategy.order_id_tag(), Some("001".to_string()));
+            assert_eq!(strategy.order_id_tag().unwrap(), Some("001".to_string()));
         });
     }
 
@@ -5568,17 +5343,15 @@ class IndicatorEventStrategy:
             );
             assert!(!rust_strategy.py_indicators_initialized(py).unwrap());
 
-            rust_strategy.py_register_indicator_for_quotes(
-                py,
-                instrument_id,
-                indicator.clone_ref(py),
-            );
-            rust_strategy.py_register_indicator_for_trades(
-                py,
-                instrument_id,
-                indicator.clone_ref(py),
-            );
-            rust_strategy.py_register_indicator_for_bars(py, bar_type, indicator.clone_ref(py));
+            rust_strategy
+                .py_register_indicator_for_quotes(py, instrument_id, indicator.clone_ref(py))
+                .unwrap();
+            rust_strategy
+                .py_register_indicator_for_trades(py, instrument_id, indicator.clone_ref(py))
+                .unwrap();
+            rust_strategy
+                .py_register_indicator_for_bars(py, bar_type, indicator.clone_ref(py))
+                .unwrap();
 
             let registered = rust_strategy.py_registered_indicators(py).unwrap();
             let registered = registered.bind(py);
@@ -5620,7 +5393,7 @@ class IndicatorEventStrategy:
             rust_strategy
                 .register(TraderId::from("TRADER-001"), clock, cache, portfolio)
                 .unwrap();
-            Component::start(rust_strategy.inner_mut()).unwrap();
+            PyStrategy::run(&rust_strategy.component(), Lifecycle::Start).unwrap();
 
             let quote = sample_quote();
             let trade = sample_trade();
@@ -5631,25 +5404,19 @@ class IndicatorEventStrategy:
             ))
             .unwrap();
 
-            rust_strategy.py_register_indicator_for_quotes(
-                py,
-                quote.instrument_id,
-                indicator.clone_ref(py),
-            );
-            rust_strategy.py_register_indicator_for_trades(
-                py,
-                trade.instrument_id,
-                indicator.clone_ref(py),
-            );
-            rust_strategy.py_register_indicator_for_bars(
-                py,
-                external_bar_type,
-                indicator.clone_ref(py),
-            );
+            rust_strategy
+                .py_register_indicator_for_quotes(py, quote.instrument_id, indicator.clone_ref(py))
+                .unwrap();
+            rust_strategy
+                .py_register_indicator_for_trades(py, trade.instrument_id, indicator.clone_ref(py))
+                .unwrap();
+            rust_strategy
+                .py_register_indicator_for_bars(py, external_bar_type, indicator.clone_ref(py))
+                .unwrap();
 
-            DataActor::handle_quote(rust_strategy.inner_mut(), &quote);
-            DataActor::handle_trade(rust_strategy.inner_mut(), &trade);
-            DataActor::handle_bar(rust_strategy.inner_mut(), &bar);
+            DataActor::handle_quote(&mut *rust_strategy.inner_mut().unwrap(), &quote);
+            DataActor::handle_trade(&mut *rust_strategy.inner_mut().unwrap(), &trade);
+            DataActor::handle_bar(&mut *rust_strategy.inner_mut().unwrap(), &bar);
 
             let events = events.extract::<Vec<String>>().unwrap();
 
@@ -5683,17 +5450,15 @@ class IndicatorEventStrategy:
             let trades = vec![trade];
             let bars = vec![bar];
 
-            rust_strategy.py_register_indicator_for_quotes(
-                py,
-                quote.instrument_id,
-                indicator.clone_ref(py),
-            );
-            rust_strategy.py_register_indicator_for_trades(
-                py,
-                trade.instrument_id,
-                indicator.clone_ref(py),
-            );
-            rust_strategy.py_register_indicator_for_bars(py, bar.bar_type, indicator.clone_ref(py));
+            rust_strategy
+                .py_register_indicator_for_quotes(py, quote.instrument_id, indicator.clone_ref(py))
+                .unwrap();
+            rust_strategy
+                .py_register_indicator_for_trades(py, trade.instrument_id, indicator.clone_ref(py))
+                .unwrap();
+            rust_strategy
+                .py_register_indicator_for_bars(py, bar.bar_type, indicator.clone_ref(py))
+                .unwrap();
 
             let client_id = ClientId::new("TEST");
             let quotes_response = QuotesResponse::new(
@@ -5727,9 +5492,18 @@ class IndicatorEventStrategy:
                 None,
             );
 
-            DataActor::handle_quotes_response(rust_strategy.inner_mut(), &quotes_response);
-            DataActor::handle_trades_response(rust_strategy.inner_mut(), &trades_response);
-            DataActor::handle_bars_response(rust_strategy.inner_mut(), &bars_response);
+            DataActor::handle_quotes_response(
+                &mut *rust_strategy.inner_mut().unwrap(),
+                &quotes_response,
+            );
+            DataActor::handle_trades_response(
+                &mut *rust_strategy.inner_mut().unwrap(),
+                &trades_response,
+            );
+            DataActor::handle_bars_response(
+                &mut *rust_strategy.inner_mut().unwrap(),
+                &bars_response,
+            );
 
             assert_eq!(python_indicator_call_count(&indicator, py, "quote"), 1);
             assert_eq!(python_indicator_call_count(&indicator, py, "trade"), 1);
@@ -5785,7 +5559,7 @@ class IndicatorEventStrategy:
             let trigger = trigger.expect("Python callback failure must request shutdown");
             assert_eq!(
                 trigger.component.as_str(),
-                rust_strategy.inner().core.actor.actor_id.as_str()
+                rust_strategy.inner().unwrap().core.actor.actor_id.as_str()
             );
             assert!(
                 trigger
@@ -5817,9 +5591,9 @@ class IndicatorEventStrategy:
         Python::attach(|py| {
             let (tracker, strategy) = create_registered_tracking_strategy(py);
             strategy.register_in_global_registries().unwrap();
-            Component::start(strategy.inner_mut()).unwrap();
+            PyStrategy::run(&strategy.component(), Lifecycle::Start).unwrap();
             tracker.setattr(py, "raise_on", "on_time_event").unwrap();
-            let clock = DataActorNative::clock_rc(strategy.inner());
+            let clock = DataActorNative::clock_rc(&*strategy.inner().unwrap());
             clock
                 .borrow_mut()
                 .set_time_alert_ns("CALLBACK", UnixNanos::from(10), None, None)
@@ -5831,7 +5605,10 @@ class IndicatorEventStrategy:
 
             assert_eq!(dispatched, 1);
             assert_eq!(python_method_call_count(&tracker, py, "on_time_event"), 1);
-            assert_eq!(Component::state(strategy.inner()), ComponentState::Running);
+            assert_eq!(
+                Component::state(&*strategy.inner().unwrap()),
+                ComponentState::Running
+            );
 
             if shutdown {
                 let trigger = trigger.expect("strategy timer exception must request shutdown");
@@ -5850,7 +5627,8 @@ class IndicatorEventStrategy:
         Python::attach(|py| {
             let (tracker, strategy) = create_registered_tracking_strategy(py);
             tracker.setattr(py, "raise_on", "on_bar").unwrap();
-            let error = DataActor::on_bar(strategy.inner_mut(), &sample_bar()).unwrap_err();
+            let error =
+                DataActor::on_bar(&mut *strategy.inner_mut().unwrap(), &sample_bar()).unwrap_err();
             let message = error.to_string();
 
             assert_eq!(python_method_call_count(&tracker, py, "on_bar"), 1);
@@ -5873,8 +5651,13 @@ class IndicatorEventStrategy:
         Python::attach(|py| {
             assert_python_callback(py, method_name, raises, shutdown, |strategy| {
                 match method_name {
-                    "on_market_exit" => Strategy::on_market_exit(strategy.inner_mut()),
-                    "post_market_exit" => Strategy::post_market_exit(strategy.inner_mut()),
+                    "on_market_exit" => {
+                        PyStrategy::run(&strategy.component(), Lifecycle::Start)?;
+                        PyStrategyInner::run_market_exit(&strategy.entry())?;
+                    }
+                    "post_market_exit" => {
+                        Strategy::post_market_exit(&mut *strategy.inner_mut().unwrap());
+                    }
                     _ => unreachable!(),
                 }
 
@@ -5884,25 +5667,26 @@ class IndicatorEventStrategy:
     }
 
     #[rstest::rstest]
-    #[case("on_start")]
-    #[case("on_stop")]
-    #[case("on_resume")]
-    #[case("on_reset")]
-    #[case("on_dispose")]
-    #[case("on_degrade")]
-    #[case("on_fault")]
-    fn test_python_dispatch_lifecycle_matrix(#[case] method_name: &str) {
+    #[case("on_start", &[Lifecycle::Start])]
+    #[case("on_stop", &[Lifecycle::Start, Lifecycle::Stop])]
+    #[case("on_resume", &[Lifecycle::Start, Lifecycle::Stop, Lifecycle::Resume])]
+    #[case("on_reset", &[Lifecycle::Reset])]
+    #[case("on_dispose", &[Lifecycle::Dispose])]
+    #[case("on_degrade", &[Lifecycle::Start, Lifecycle::Degrade])]
+    #[case("on_fault", &[Lifecycle::Start, Lifecycle::Fault])]
+    fn test_python_dispatch_lifecycle_matrix(
+        #[case] method_name: &str,
+        #[case] operations: &[Lifecycle],
+    ) {
         pyo3::Python::initialize();
         Python::attach(|py| {
-            assert_python_dispatch(py, method_name, |rust_strategy| match method_name {
-                "on_start" => DataActor::on_start(rust_strategy.inner_mut()),
-                "on_stop" => DataActor::on_stop(rust_strategy.inner_mut()),
-                "on_resume" => DataActor::on_resume(rust_strategy.inner_mut()),
-                "on_reset" => DataActor::on_reset(rust_strategy.inner_mut()),
-                "on_dispose" => DataActor::on_dispose(rust_strategy.inner_mut()),
-                "on_degrade" => DataActor::on_degrade(rust_strategy.inner_mut()),
-                "on_fault" => DataActor::on_fault(rust_strategy.inner_mut()),
-                _ => unreachable!("unhandled lifecycle case: {method_name}"),
+            assert_python_dispatch(py, method_name, |rust_strategy| {
+                let component = rust_strategy.component();
+                for operation in operations {
+                    PyStrategy::run(&component, *operation)?;
+                }
+
+                Ok(())
             });
         });
     }
@@ -5915,7 +5699,7 @@ class IndicatorEventStrategy:
         Python::attach(|py| {
             assert_python_dispatch(py, method_name, |rust_strategy| match method_name {
                 "on_save" => {
-                    let state = DataActor::on_save(rust_strategy.inner()).unwrap();
+                    let state = PyStrategyInner::save_state(&rust_strategy.entry()).unwrap();
                     assert_eq!(
                         state.get("strategy").map(Vec::as_slice),
                         Some(b"saved".as_slice())
@@ -5925,7 +5709,7 @@ class IndicatorEventStrategy:
                 "on_load" => {
                     let mut state = IndexMap::new();
                     state.insert("strategy".to_string(), b"loaded".to_vec());
-                    DataActor::on_load(rust_strategy.inner_mut(), state)
+                    PyStrategyInner::load_state(&rust_strategy.entry(), state)
                 }
                 _ => unreachable!("unhandled persistence case: {method_name}"),
             });
@@ -5933,12 +5717,55 @@ class IndicatorEventStrategy:
     }
 
     #[rstest::rstest]
+    #[case("on_start", &[])]
+    #[case("on_resume", &[Lifecycle::Start, Lifecycle::Stop])]
+    #[case("on_degrade", &[Lifecycle::Start])]
+    #[case("on_fault", &[Lifecycle::Start])]
+    #[case("on_reset", &[])]
+    #[case("on_dispose", &[])]
+    #[case("on_save", &[])]
+    #[case("on_load", &[])]
+    #[case("on_market_exit", &[Lifecycle::Start])]
+    fn test_direct_trait_call_rejects_its_python_hook(
+        #[case] hook: &str,
+        #[case] setup: &[Lifecycle],
+    ) {
+        pyo3::Python::initialize();
+        Python::attach(|py| {
+            let (tracker, strategy) = create_registered_tracking_strategy(py);
+            let component = strategy.component();
+            for operation in setup {
+                PyStrategy::run(&component, *operation).unwrap();
+            }
+
+            let mut inner = strategy.inner_mut().unwrap();
+            let error = match hook {
+                "on_start" => Component::start(&mut *inner).unwrap_err(),
+                "on_resume" => Component::resume(&mut *inner).unwrap_err(),
+                "on_degrade" => Component::degrade(&mut *inner).unwrap_err(),
+                "on_fault" => Component::fault(&mut *inner).unwrap_err(),
+                "on_reset" => Component::reset(&mut *inner).unwrap_err(),
+                "on_dispose" => Component::dispose(&mut *inner).unwrap_err(),
+                "on_save" => DataActor::on_save(&*inner).unwrap_err(),
+                "on_load" => DataActor::on_load(&mut *inner, IndexMap::new()).unwrap_err(),
+                "on_market_exit" => Strategy::market_exit(&mut *inner).unwrap_err(),
+                _ => unreachable!("unhandled hook: {hook}"),
+            };
+
+            drop(inner);
+
+            assert_eq!(error.to_string(), direct_call_error(hook).to_string());
+            assert_eq!(python_method_call_count(&tracker, py, hook), 0);
+        });
+    }
+
+    #[rstest::rstest]
     fn test_python_persistence_methods_convert_state() {
         pyo3::Python::initialize();
         Python::attach(|py| {
-            let (py_strategy, mut rust_strategy) = create_registered_tracking_strategy(py);
+            let (py_strategy, rust_strategy) = create_registered_tracking_strategy(py);
 
-            let saved = rust_strategy.py_save(py).unwrap();
+            let saved = save_state_pydict(&rust_strategy.entry(), py).unwrap();
             let saved_state = saved
                 .bind(py)
                 .extract::<HashMap<String, Vec<u8>>>()
@@ -5953,7 +5780,7 @@ class IndicatorEventStrategy:
                 .set_item("strategy", PyBytes::new(py, b"loaded-from-python"))
                 .unwrap();
 
-            rust_strategy.py_load(&load_state).unwrap();
+            load_state_pydict(&rust_strategy.entry(), &load_state).unwrap();
 
             let loaded_state = python_last_loaded_state(&py_strategy, py).unwrap();
             assert_eq!(
@@ -5964,7 +5791,7 @@ class IndicatorEventStrategy:
     }
 
     #[rstest::rstest]
-    fn test_python_publish_data_and_signal_reach_msgbus() {
+    fn test_python_publish_data_and_signal_reach_msgbus(#[values(false, true)] queued: bool) {
         use nautilus_common::msgbus::{
             MStr, MessageBus, Pattern, get_message_bus, switchboard::get_custom_topic,
             typed_handler::ShareableMessageHandler,
@@ -5977,6 +5804,25 @@ class IndicatorEventStrategy:
         Python::attach(|py| {
             let (_, rust_strategy) = create_registered_tracking_strategy(py);
             let data = sample_data();
+            let rust_strategy = Rc::new(rust_strategy);
+            let probe = Rc::clone(&rust_strategy);
+
+            // A synchronous subscriber runs inside the publication
+            let access = Rc::new(RefCell::new(Vec::new()));
+            let seen = access.clone();
+
+            let access_handler = ShareableMessageHandler::from_typed(move |_: &CustomData| {
+                let access = if probe.inner().is_ok() {
+                    "free"
+                } else {
+                    "busy"
+                };
+
+                seen.borrow_mut().push(access);
+            });
+
+            let data_pattern: MStr<Pattern> = "data.*".to_string().into();
+            msgbus::subscribe_any(data_pattern, access_handler, None);
 
             let received_data: Rc<RefCell<Vec<CustomData>>> = Rc::new(RefCell::new(Vec::new()));
             let received_data_clone = received_data.clone();
@@ -5995,14 +5841,16 @@ class IndicatorEventStrategy:
             let signal_pattern: MStr<Pattern> = "data.Signal*".to_string().into();
             msgbus::subscribe_any(signal_pattern, signal_handler, None);
 
-            rust_strategy
-                .py_publish_data(&data.data_type, &data)
-                .unwrap();
-
+            let queued_delivery = queued.then(QueuedCallbackScope::enter);
+            let published = rust_strategy.py_publish_data(&data.data_type, &data);
             let value: Py<PyAny> = 2.0_f64.into_py_any_unwrap(py);
-            rust_strategy
-                .py_publish_signal(py, "risk", value, 1_700_000_000_000_000_000)
-                .unwrap();
+            let signalled =
+                rust_strategy.py_publish_signal(py, "risk", value, 1_700_000_000_000_000_000);
+            drop(queued_delivery);
+
+            published.unwrap();
+            signalled.unwrap();
+            assert_eq!(*access.borrow(), ["free", "free"]);
 
             let received_data = received_data.borrow();
             assert_eq!(received_data.len(), 1);
@@ -6061,7 +5909,9 @@ class IndicatorEventStrategy:
                 .unwrap();
             rust_strategy.py_update_synthetic(updated).unwrap();
 
-            let cache = DataActor::cache(rust_strategy.inner());
+            let inner = rust_strategy.inner().unwrap();
+
+            let cache = DataActor::cache(&*inner);
             let stored = cache.synthetic(&synthetic_id).unwrap();
             assert_eq!(stored.formula, updated_formula);
         });
@@ -6214,15 +6064,16 @@ class IndicatorEventStrategy:
                 manage_stop: false,
                 ..Default::default()
             };
-            let (py_strategy, mut rust_strategy) =
+
+            let (py_strategy, rust_strategy) =
                 create_registered_tracking_strategy_with_config(py, Some(config));
 
-            rust_strategy.py_start().unwrap();
-            rust_strategy.py_stop().unwrap();
+            PyStrategy::run(&rust_strategy.component(), Lifecycle::Start).unwrap();
+            PyStrategy::stop(&rust_strategy.entry(), &rust_strategy.component()).unwrap();
 
-            assert!(rust_strategy.py_is_stopped());
-            assert!(!rust_strategy.inner().core.pending_stop);
-            assert!(!rust_strategy.inner().core.is_exiting);
+            assert!(rust_strategy.py_is_stopped().unwrap());
+            assert!(!rust_strategy.inner().unwrap().core.pending_stop);
+            assert!(!rust_strategy.inner().unwrap().core.is_exiting);
             assert_eq!(python_method_call_count(&py_strategy, py, "on_stop"), 1);
         });
     }
@@ -6237,15 +6088,16 @@ class IndicatorEventStrategy:
                 manage_stop: true,
                 ..Default::default()
             };
-            let (py_strategy, mut rust_strategy) =
+
+            let (py_strategy, rust_strategy) =
                 create_registered_tracking_strategy_with_config(py, Some(config));
 
-            rust_strategy.py_start().unwrap();
-            rust_strategy.py_stop().unwrap();
+            PyStrategy::run(&rust_strategy.component(), Lifecycle::Start).unwrap();
+            PyStrategy::stop(&rust_strategy.entry(), &rust_strategy.component()).unwrap();
 
-            assert!(rust_strategy.py_is_running());
-            assert!(rust_strategy.inner().core.pending_stop);
-            assert!(rust_strategy.inner().core.is_exiting);
+            assert!(rust_strategy.py_is_running().unwrap());
+            assert!(rust_strategy.inner().unwrap().core.pending_stop);
+            assert!(rust_strategy.inner().unwrap().core.is_exiting);
             assert_eq!(python_method_call_count(&py_strategy, py, "on_stop"), 0);
         });
     }
@@ -6254,23 +6106,23 @@ class IndicatorEventStrategy:
     fn test_python_market_exit_methods_update_state_and_dispatch_hooks() {
         pyo3::Python::initialize();
         Python::attach(|py| {
-            let (py_strategy, mut rust_strategy) = create_registered_tracking_strategy(py);
+            let (py_strategy, rust_strategy) = create_registered_tracking_strategy(py);
 
-            rust_strategy.py_start().unwrap();
+            PyStrategy::run(&rust_strategy.component(), Lifecycle::Start).unwrap();
 
-            assert!(!rust_strategy.py_is_exiting());
+            assert!(!rust_strategy.py_is_exiting().unwrap());
 
-            rust_strategy.py_market_exit().unwrap();
+            PyStrategyInner::run_market_exit(&rust_strategy.entry()).unwrap();
 
-            assert!(rust_strategy.py_is_exiting());
+            assert!(rust_strategy.py_is_exiting().unwrap());
             assert_eq!(
                 python_method_call_count(&py_strategy, py, "on_market_exit"),
                 1
             );
 
-            rust_strategy.inner_mut().finalize_market_exit();
+            rust_strategy.inner_mut().unwrap().finalize_market_exit();
 
-            assert!(!rust_strategy.py_is_exiting());
+            assert!(!rust_strategy.py_is_exiting().unwrap());
             assert_eq!(
                 python_method_call_count(&py_strategy, py, "post_market_exit"),
                 1
@@ -6292,7 +6144,7 @@ class IndicatorEventStrategy:
                 risk_handler,
             );
 
-            let strategy_id = rust_strategy.strategy_id();
+            let strategy_id = rust_strategy.strategy_id().unwrap();
             let client_order_id1 = ClientOrderId::from("O-PYO3-LIST-001");
             let client_order_id2 = ClientOrderId::from("O-PYO3-LIST-002");
             let orders = vec![
@@ -6318,7 +6170,9 @@ class IndicatorEventStrategy:
                 .py_submit_order_list(py, order_list, None, None, Some(params.unbind()))
                 .unwrap();
 
-            let cache = DataActor::cache(rust_strategy.inner());
+            let inner = rust_strategy.inner().unwrap();
+
+            let cache = DataActor::cache(&*inner);
             let cached_order1 = cache.order(&client_order_id1).unwrap();
             let cached_order2 = cache.order(&client_order_id2).unwrap();
             let order_list_id = cached_order1.order_list_id().unwrap();
@@ -6330,8 +6184,7 @@ class IndicatorEventStrategy:
                 &[client_order_id1, client_order_id2]
             );
 
-            let py_cache =
-                Py::new(py, PyCache::from_rc(rust_strategy.inner().core.cache_rc())).unwrap();
+            let py_cache = Py::new(py, PyCache::from_rc(inner.core.cache_rc())).unwrap();
             let py_order_list = py_cache
                 .bind(py)
                 .call_method1("order_list", (order_list_id,))
@@ -6385,13 +6238,13 @@ class IndicatorEventStrategy:
 
             let position_id = PositionId::from("P-PYO3-CLOSE-GTD");
             let position = sample_open_position(
-                strategy.strategy_id(),
+                strategy.strategy_id().unwrap(),
                 position_id,
                 ClientOrderId::from("O-PYO3-CLOSE-GTD"),
             );
             let instrument = sample_instrument();
             let instrument_id = instrument.id;
-            let cache = strategy.inner().core.cache_rc();
+            let cache = strategy.inner().unwrap().core.cache_rc();
 
             {
                 let mut cache = cache.borrow_mut();
@@ -6464,12 +6317,13 @@ class IndicatorEventStrategy:
 
             let position_id = PositionId::from("P-PYO3-CLOSE-001");
             let position = sample_open_position(
-                rust_strategy.strategy_id(),
+                rust_strategy.strategy_id().unwrap(),
                 position_id,
                 ClientOrderId::from("O-PYO3-CLOSE-001"),
             );
             rust_strategy
                 .inner()
+                .unwrap()
                 .core
                 .cache_rc()
                 .borrow_mut()
@@ -6522,16 +6376,16 @@ class IndicatorEventStrategy:
             let position_id1 = PositionId::from("P-PYO3-CLOSE-ALL-001");
             let position_id2 = PositionId::from("P-PYO3-CLOSE-ALL-002");
             let position1 = sample_open_position(
-                rust_strategy.strategy_id(),
+                rust_strategy.strategy_id().unwrap(),
                 position_id1,
                 ClientOrderId::from("O-PYO3-CLOSE-ALL-001"),
             );
             let position2 = sample_open_position(
-                rust_strategy.strategy_id(),
+                rust_strategy.strategy_id().unwrap(),
                 position_id2,
                 ClientOrderId::from("O-PYO3-CLOSE-ALL-002"),
             );
-            let cache = rust_strategy.inner().core.cache_rc();
+            let cache = rust_strategy.inner().unwrap().core.cache_rc();
 
             {
                 let mut cache = cache.borrow_mut();
@@ -6595,7 +6449,7 @@ class IndicatorEventStrategy:
         pyo3::Python::initialize();
         Python::attach(|py| {
             let (_, mut rust_strategy) = create_registered_tracking_strategy(py);
-            let strategy_id = rust_strategy.strategy_id();
+            let strategy_id = rust_strategy.strategy_id().unwrap();
             let client_order_id = ClientOrderId::from("O-PYO3-GTD-001");
             let timer_name = format!("GTD-EXPIRY:{client_order_id}");
             let order = OrderTestBuilder::new(OrderType::Limit)
@@ -6611,13 +6465,15 @@ class IndicatorEventStrategy:
             let py_order = order_any_to_pyobject(py, order).unwrap();
 
             {
-                let mut clock = rust_strategy.inner_mut().core.clock_mut();
+                let mut inner = rust_strategy.inner_mut().unwrap();
+                let mut clock = inner.core.clock_mut();
                 clock
                     .set_time_alert_ns(&timer_name, UnixNanos::from(1), None, None)
                     .unwrap();
             }
             rust_strategy
                 .inner_mut()
+                .unwrap()
                 .core
                 .gtd_timers
                 .insert(client_order_id, Ustr::from(&timer_name));
@@ -6628,6 +6484,7 @@ class IndicatorEventStrategy:
 
             let clock_timer_exists = rust_strategy
                 .inner_mut()
+                .unwrap()
                 .core
                 .clock_mut()
                 .timer_names()
@@ -6636,6 +6493,7 @@ class IndicatorEventStrategy:
             assert!(
                 !rust_strategy
                     .inner_mut()
+                    .unwrap()
                     .has_gtd_expiry_timer(&client_order_id)
             );
             assert!(!clock_timer_exists);
@@ -6677,120 +6535,153 @@ class IndicatorEventStrategy:
             assert_python_dispatch(py, method_name, |rust_strategy| match method_name {
                 "on_time_event" => {
                     let event = sample_time_event();
-                    DataActor::on_time_event(rust_strategy.inner_mut(), &event)
+                    DataActor::on_time_event(&mut *rust_strategy.inner_mut().unwrap(), &event)
                 }
                 "on_data" => {
                     let data = sample_data();
-                    rust_strategy.inner_mut().on_data(&data)
+                    rust_strategy.inner_mut().unwrap().on_data(&data)
                 }
                 "on_signal" => {
                     let signal = sample_signal();
-                    rust_strategy.inner_mut().on_signal(&signal)
+                    rust_strategy.inner_mut().unwrap().on_signal(&signal)
                 }
                 "on_queue_state" => {
                     let event = sample_queue_state_changed();
-                    rust_strategy.inner_mut().on_queue_state(&event)
+                    rust_strategy.inner_mut().unwrap().on_queue_state(&event)
                 }
                 "on_socket_state" => {
                     let event = sample_socket_state_changed();
-                    rust_strategy.inner_mut().on_socket_state(&event)
+                    rust_strategy.inner_mut().unwrap().on_socket_state(&event)
                 }
                 "on_instrument" => {
                     let instrument = InstrumentAny::CurrencyPair(sample_instrument());
-                    rust_strategy.inner_mut().on_instrument(&instrument)
+                    rust_strategy
+                        .inner_mut()
+                        .unwrap()
+                        .on_instrument(&instrument)
                 }
                 "on_quote" => {
                     let quote = sample_quote();
-                    rust_strategy.inner_mut().on_quote(&quote)
+                    rust_strategy.inner_mut().unwrap().on_quote(&quote)
                 }
                 "on_trade" => {
                     let trade = sample_trade();
-                    rust_strategy.inner_mut().on_trade(&trade)
+                    rust_strategy.inner_mut().unwrap().on_trade(&trade)
                 }
                 "on_bar" => {
                     let bar = sample_bar();
-                    rust_strategy.inner_mut().on_bar(&bar)
+                    rust_strategy.inner_mut().unwrap().on_bar(&bar)
                 }
                 "on_book_deltas" => {
                     let deltas = sample_book_deltas();
-                    rust_strategy.inner_mut().on_book_deltas(&deltas)
+                    rust_strategy.inner_mut().unwrap().on_book_deltas(&deltas)
                 }
                 "on_book_depth" => {
                     let depth = sample_book_depth();
-                    rust_strategy.inner_mut().on_book_depth(&depth)
+                    rust_strategy.inner_mut().unwrap().on_book_depth(&depth)
                 }
                 "on_book" => {
                     let book = sample_book();
-                    rust_strategy.inner_mut().on_book(&book)
+                    rust_strategy.inner_mut().unwrap().on_book(&book)
                 }
                 "on_mark_price" => {
                     let mark_price = sample_mark_price();
-                    rust_strategy.inner_mut().on_mark_price(&mark_price)
+                    rust_strategy
+                        .inner_mut()
+                        .unwrap()
+                        .on_mark_price(&mark_price)
                 }
                 "on_index_price" => {
                     let index_price = sample_index_price();
-                    rust_strategy.inner_mut().on_index_price(&index_price)
+                    rust_strategy
+                        .inner_mut()
+                        .unwrap()
+                        .on_index_price(&index_price)
                 }
                 "on_funding_rate" => {
                     let funding_rate = sample_funding_rate();
-                    rust_strategy.inner_mut().on_funding_rate(&funding_rate)
+                    rust_strategy
+                        .inner_mut()
+                        .unwrap()
+                        .on_funding_rate(&funding_rate)
                 }
                 "on_instrument_status" => {
                     let status = sample_instrument_status();
-                    rust_strategy.inner_mut().on_instrument_status(&status)
+                    rust_strategy
+                        .inner_mut()
+                        .unwrap()
+                        .on_instrument_status(&status)
                 }
                 "on_instrument_close" => {
                     let close = sample_instrument_close();
-                    rust_strategy.inner_mut().on_instrument_close(&close)
+                    rust_strategy
+                        .inner_mut()
+                        .unwrap()
+                        .on_instrument_close(&close)
                 }
                 "on_option_greeks" => {
                     let greeks = sample_option_greeks();
-                    DataActor::on_option_greeks(rust_strategy.inner_mut(), &greeks)
+                    DataActor::on_option_greeks(&mut *rust_strategy.inner_mut().unwrap(), &greeks)
                 }
                 "on_option_chain" => {
                     let slice = sample_option_chain();
-                    DataActor::on_option_chain(rust_strategy.inner_mut(), &slice)
+                    DataActor::on_option_chain(&mut *rust_strategy.inner_mut().unwrap(), &slice)
                 }
                 "on_historical_data" => {
                     let data = sample_data();
-                    rust_strategy.inner_mut().on_historical_data(&data)
+                    rust_strategy.inner_mut().unwrap().on_historical_data(&data)
                 }
                 "on_historical_book_deltas" => {
                     let deltas = sample_book_deltas().deltas;
-                    rust_strategy.inner_mut().on_historical_book_deltas(&deltas)
+                    rust_strategy
+                        .inner_mut()
+                        .unwrap()
+                        .on_historical_book_deltas(&deltas)
                 }
                 "on_historical_book_depth" => {
                     let depths = vec![sample_book_depth()];
-                    rust_strategy.inner_mut().on_historical_book_depth(&depths)
+                    rust_strategy
+                        .inner_mut()
+                        .unwrap()
+                        .on_historical_book_depth(&depths)
                 }
                 "on_historical_quotes" => {
                     let quotes = vec![sample_quote()];
-                    rust_strategy.inner_mut().on_historical_quotes(&quotes)
+                    rust_strategy
+                        .inner_mut()
+                        .unwrap()
+                        .on_historical_quotes(&quotes)
                 }
                 "on_historical_trades" => {
                     let trades = vec![sample_trade()];
-                    rust_strategy.inner_mut().on_historical_trades(&trades)
+                    rust_strategy
+                        .inner_mut()
+                        .unwrap()
+                        .on_historical_trades(&trades)
                 }
                 "on_historical_funding_rates" => {
                     let funding_rates = vec![sample_funding_rate()];
                     rust_strategy
                         .inner_mut()
+                        .unwrap()
                         .on_historical_funding_rates(&funding_rates)
                 }
                 "on_historical_bars" => {
                     let bars = vec![sample_bar()];
-                    rust_strategy.inner_mut().on_historical_bars(&bars)
+                    rust_strategy.inner_mut().unwrap().on_historical_bars(&bars)
                 }
                 "on_historical_mark_prices" => {
                     let mark_prices = vec![sample_mark_price()];
                     rust_strategy
                         .inner_mut()
+                        .unwrap()
                         .on_historical_mark_prices(&mark_prices)
                 }
                 "on_historical_index_prices" => {
                     let index_prices = vec![sample_index_price()];
                     rust_strategy
                         .inner_mut()
+                        .unwrap()
                         .on_historical_index_prices(&index_prices)
                 }
                 _ => unreachable!("unhandled data callback case: {method_name}"),
@@ -6804,8 +6695,12 @@ class IndicatorEventStrategy:
 
         Python::attach(|py| {
             let scalar = stub_custom_data(3, 126, None, None);
+
             let py_strategy = assert_python_dispatch(py, "on_historical_data", |rust_strategy| {
-                rust_strategy.inner_mut().on_historical_data(&scalar)
+                rust_strategy
+                    .inner_mut()
+                    .unwrap()
+                    .on_historical_data(&scalar)
             });
             let actual_scalar = py_strategy
                 .call_method1(py, "last_call_args", ("on_historical_data",))
@@ -6822,8 +6717,12 @@ class IndicatorEventStrategy:
                 stub_custom_data(1, 42, None, None),
                 stub_custom_data(2, 84, None, None),
             ];
+
             let py_strategy = assert_python_dispatch(py, "on_historical_data", |rust_strategy| {
-                rust_strategy.inner_mut().on_historical_data(&expected)
+                rust_strategy
+                    .inner_mut()
+                    .unwrap()
+                    .on_historical_data(&expected)
             });
             let actual = py_strategy
                 .call_method1(py, "last_call_args", ("on_historical_data",))
@@ -6848,6 +6747,7 @@ class IndicatorEventStrategy:
                 assert_python_dispatch(py, "on_historical_book_deltas", |rust_strategy| {
                     rust_strategy
                         .inner_mut()
+                        .unwrap()
                         .on_historical_book_deltas(&expected)
                 });
             let actual = py_strategy
@@ -6878,6 +6778,7 @@ class IndicatorEventStrategy:
                 assert_python_dispatch(py, "on_historical_book_depth", |rust_strategy| {
                     rust_strategy
                         .inner_mut()
+                        .unwrap()
                         .on_historical_book_depth(&expected)
                 });
             let actual = py_strategy
@@ -6925,136 +6826,142 @@ class IndicatorEventStrategy:
                 match method_name {
                     "on_order_initialized" => {
                         Strategy::on_order_initialized(
-                            rust_strategy.inner_mut(),
+                            &mut *rust_strategy.inner_mut().unwrap(),
                             OrderInitialized::default(),
                         );
                         Ok(())
                     }
                     "on_order_event" => {
                         Strategy::on_order_event(
-                            rust_strategy.inner_mut(),
+                            &mut *rust_strategy.inner_mut().unwrap(),
                             OrderEventAny::Accepted(OrderAccepted::default()),
                         );
                         Ok(())
                     }
                     "on_order_denied" => {
                         Strategy::on_order_denied(
-                            rust_strategy.inner_mut(),
+                            &mut *rust_strategy.inner_mut().unwrap(),
                             OrderDenied::default(),
                         );
                         Ok(())
                     }
                     "on_order_emulated" => {
                         Strategy::on_order_emulated(
-                            rust_strategy.inner_mut(),
+                            &mut *rust_strategy.inner_mut().unwrap(),
                             OrderEmulated::default(),
                         );
                         Ok(())
                     }
                     "on_order_released" => {
                         Strategy::on_order_released(
-                            rust_strategy.inner_mut(),
+                            &mut *rust_strategy.inner_mut().unwrap(),
                             OrderReleased::default(),
                         );
                         Ok(())
                     }
                     "on_order_submitted" => {
                         Strategy::on_order_submitted(
-                            rust_strategy.inner_mut(),
+                            &mut *rust_strategy.inner_mut().unwrap(),
                             OrderSubmitted::default(),
                         );
                         Ok(())
                     }
                     "on_order_rejected" => {
                         Strategy::on_order_rejected(
-                            rust_strategy.inner_mut(),
+                            &mut *rust_strategy.inner_mut().unwrap(),
                             OrderRejected::default(),
                         );
                         Ok(())
                     }
                     "on_order_accepted" => {
                         Strategy::on_order_accepted(
-                            rust_strategy.inner_mut(),
+                            &mut *rust_strategy.inner_mut().unwrap(),
                             OrderAccepted::default(),
                         );
                         Ok(())
                     }
                     "on_order_expired" => {
                         Strategy::on_order_expired(
-                            rust_strategy.inner_mut(),
+                            &mut *rust_strategy.inner_mut().unwrap(),
                             OrderExpired::default(),
                         );
                         Ok(())
                     }
                     "on_order_triggered" => {
                         Strategy::on_order_triggered(
-                            rust_strategy.inner_mut(),
+                            &mut *rust_strategy.inner_mut().unwrap(),
                             OrderTriggered::default(),
                         );
                         Ok(())
                     }
                     "on_order_pending_update" => {
                         Strategy::on_order_pending_update(
-                            rust_strategy.inner_mut(),
+                            &mut *rust_strategy.inner_mut().unwrap(),
                             OrderPendingUpdate::default(),
                         );
                         Ok(())
                     }
                     "on_order_pending_cancel" => {
                         Strategy::on_order_pending_cancel(
-                            rust_strategy.inner_mut(),
+                            &mut *rust_strategy.inner_mut().unwrap(),
                             OrderPendingCancel::default(),
                         );
                         Ok(())
                     }
                     "on_order_modify_denied" => {
                         Strategy::on_order_modify_denied(
-                            rust_strategy.inner_mut(),
+                            &mut *rust_strategy.inner_mut().unwrap(),
                             OrderModifyDenied::default(),
                         );
                         Ok(())
                     }
                     "on_order_modify_rejected" => {
                         Strategy::on_order_modify_rejected(
-                            rust_strategy.inner_mut(),
+                            &mut *rust_strategy.inner_mut().unwrap(),
                             OrderModifyRejected::default(),
                         );
                         Ok(())
                     }
                     "on_order_cancel_denied" => {
                         Strategy::on_order_cancel_denied(
-                            rust_strategy.inner_mut(),
+                            &mut *rust_strategy.inner_mut().unwrap(),
                             OrderCancelDenied::default(),
                         );
                         Ok(())
                     }
                     "on_order_cancel_rejected" => {
                         Strategy::on_order_cancel_rejected(
-                            rust_strategy.inner_mut(),
+                            &mut *rust_strategy.inner_mut().unwrap(),
                             OrderCancelRejected::default(),
                         );
                         Ok(())
                     }
                     "on_order_updated" => {
                         Strategy::on_order_updated(
-                            rust_strategy.inner_mut(),
+                            &mut *rust_strategy.inner_mut().unwrap(),
                             OrderUpdated::default(),
                         );
                         Ok(())
                     }
                     "on_order_canceled" => {
                         let event = OrderCanceled::default();
-                        Strategy::on_order_canceled(rust_strategy.inner_mut(), &event);
+                        Strategy::on_order_canceled(
+                            &mut *rust_strategy.inner_mut().unwrap(),
+                            &event,
+                        );
                         Ok(())
                     }
                     "on_order_filled" => {
                         let event = OrderFilledSpec::builder().build();
-                        Strategy::on_order_filled(rust_strategy.inner_mut(), &event);
+                        Strategy::on_order_filled(&mut *rust_strategy.inner_mut().unwrap(), &event);
                         Ok(())
                     }
                     "on_order_fill_voided" => {
                         let event = OrderFillVoidedSpec::builder().build();
-                        Strategy::on_order_fill_voided(rust_strategy.inner_mut(), &event);
+                        Strategy::on_order_fill_voided(
+                            &mut *rust_strategy.inner_mut().unwrap(),
+                            &event,
+                        );
                         Ok(())
                     }
                     _ => unreachable!("unhandled order callback case: {method_name}"),
@@ -7073,12 +6980,15 @@ class IndicatorEventStrategy:
         Python::initialize();
         Python::attach(|py| {
             let tracker = assert_python_callback(py, method_name, true, shutdown, |strategy| {
-                Component::start(strategy.inner_mut()).unwrap();
+                PyStrategy::run(&strategy.component(), Lifecycle::Start).unwrap();
                 Strategy::handle_order_event(
-                    strategy.inner_mut(),
+                    &mut *strategy.inner_mut().unwrap(),
                     OrderEventAny::Filled(OrderFilledSpec::builder().build()),
                 );
-                assert_eq!(Component::state(strategy.inner()), ComponentState::Running);
+                assert_eq!(
+                    Component::state(&*strategy.inner().unwrap()),
+                    ComponentState::Running
+                );
                 Ok(())
             });
 
@@ -7093,11 +7003,11 @@ class IndicatorEventStrategy:
     fn test_python_handle_order_event_dispatches_specific_and_aggregate_callbacks() {
         pyo3::Python::initialize();
         Python::attach(|py| {
-            let (py_strategy, mut rust_strategy) = create_registered_tracking_strategy(py);
+            let (py_strategy, rust_strategy) = create_registered_tracking_strategy(py);
 
-            rust_strategy.py_start().unwrap();
+            PyStrategy::run(&rust_strategy.component(), Lifecycle::Start).unwrap();
             Strategy::handle_order_event(
-                rust_strategy.inner_mut(),
+                &mut *rust_strategy.inner_mut().unwrap(),
                 OrderEventAny::Accepted(OrderAccepted::default()),
             );
 
@@ -7133,28 +7043,28 @@ class IndicatorEventStrategy:
                 match method_name {
                     "on_position_event" => {
                         Strategy::on_position_event(
-                            rust_strategy.inner_mut(),
+                            &mut *rust_strategy.inner_mut().unwrap(),
                             PositionEvent::PositionOpened(sample_position_opened()),
                         );
                         Ok(())
                     }
                     "on_position_opened" => {
                         Strategy::on_position_opened(
-                            rust_strategy.inner_mut(),
+                            &mut *rust_strategy.inner_mut().unwrap(),
                             sample_position_opened(),
                         );
                         Ok(())
                     }
                     "on_position_changed" => {
                         Strategy::on_position_changed(
-                            rust_strategy.inner_mut(),
+                            &mut *rust_strategy.inner_mut().unwrap(),
                             sample_position_changed(),
                         );
                         Ok(())
                     }
                     "on_position_closed" => {
                         Strategy::on_position_closed(
-                            rust_strategy.inner_mut(),
+                            &mut *rust_strategy.inner_mut().unwrap(),
                             sample_position_closed(),
                         );
                         Ok(())
@@ -7169,11 +7079,11 @@ class IndicatorEventStrategy:
     fn test_python_handle_position_event_dispatches_specific_and_aggregate_callbacks() {
         pyo3::Python::initialize();
         Python::attach(|py| {
-            let (py_strategy, mut rust_strategy) = create_registered_tracking_strategy(py);
+            let (py_strategy, rust_strategy) = create_registered_tracking_strategy(py);
 
-            rust_strategy.py_start().unwrap();
+            PyStrategy::run(&rust_strategy.component(), Lifecycle::Start).unwrap();
             Strategy::handle_position_event(
-                rust_strategy.inner_mut(),
+                &mut *rust_strategy.inner_mut().unwrap(),
                 PositionEvent::PositionOpened(sample_position_opened()),
             );
 
@@ -7386,7 +7296,7 @@ class IndicatorEventStrategy:
         Python::initialize();
         Python::attach(|py| {
             let (_, strategy) = create_registered_tracking_strategy(py);
-            let cache = strategy.inner().core.cache_rc();
+            let cache = strategy.inner().unwrap().core.cache_rc();
             let (handler, messages): (_, TypedIntoMessageSavingHandler<TradingCommand>) =
                 get_typed_into_message_saving_handler(None);
             msgbus::register_trading_command_endpoint(
@@ -7395,7 +7305,7 @@ class IndicatorEventStrategy:
             );
             let order = OrderTestBuilder::new(OrderType::Limit)
                 .trader_id(TraderId::from("TRADER-001"))
-                .strategy_id(strategy.strategy_id())
+                .strategy_id(strategy.strategy_id().unwrap())
                 .instrument_id(InstrumentId::from("AUD/USD.SIM"))
                 .client_order_id(ClientOrderId::from("O-QUERY-REFRESH-001"))
                 .quantity(Quantity::from(123))
@@ -7460,8 +7370,8 @@ class IndicatorEventStrategy:
         .unwrap();
         Python::attach(|py| {
             let (_, strategy) = create_registered_tracking_strategy(py);
-            let strategy_id = strategy.strategy_id();
-            let cache = strategy.inner().core.cache_rc();
+            let strategy_id = strategy.strategy_id().unwrap();
+            let cache = strategy.inner().unwrap().core.cache_rc();
             let instance = Py::new(py, strategy).unwrap();
             let client_order_id = ClientOrderId::from("O-NO-CHANGE-001");
             let order = OrderTestBuilder::new(OrderType::Limit)
@@ -7512,9 +7422,10 @@ class IndicatorEventStrategy:
         Python::attach(|py| {
             let (_, strategy) = create_registered_tracking_strategy(py);
             let client_order_id = ClientOrderId::from("O-LIST-DUPLICATE-001");
-            let cache = strategy.inner().core.cache_rc();
+            let cache = strategy.inner().unwrap().core.cache_rc();
             let order =
-                sample_python_market_order(py, strategy.strategy_id(), client_order_id).unwrap();
+                sample_python_market_order(py, strategy.strategy_id().unwrap(), client_order_id)
+                    .unwrap();
 
             let orders = if duplicate_ids {
                 vec![order.clone_ref(py), order]
@@ -7618,8 +7529,8 @@ class CommandStrategy(Strategy):
                     )
                     .unwrap();
                 strategy.register_in_global_registries().unwrap();
-                Component::start(strategy.inner_mut()).unwrap();
-                strategy_id = strategy.strategy_id();
+                PyStrategy::run(&strategy.component(), Lifecycle::Start).unwrap();
+                strategy_id = strategy.strategy_id().unwrap();
             }
 
             let actor_id = strategy_id.inner();
@@ -7713,5 +7624,1200 @@ class CommandStrategy(Strategy):
                 _ => unreachable!(),
             }
         });
+    }
+
+    fn queue<E: CallbackPayload>(actor_id: Ustr, event: &E, handler: fn(&mut PyStrategyInner, &E)) {
+        let queued_delivery = QueuedCallbackScope::enter();
+        let delivered = deliver(actor_id, event, handler);
+        drop(queued_delivery);
+
+        assert!(delivered);
+    }
+
+    fn commit_detached_order_event(actor_id: Ustr, event: &OrderEventAny) {
+        queue(actor_id, event, |strategy, event| {
+            strategy.handle_order_event(event.clone());
+        });
+    }
+
+    #[rstest::rstest]
+    #[case(
+        OrderEventAny::Initialized(OrderInitialized::default()),
+        "on_order_initialized"
+    )]
+    #[case(OrderEventAny::Denied(OrderDenied::default()), "on_order_denied")]
+    #[case(OrderEventAny::Emulated(OrderEmulated::default()), "on_order_emulated")]
+    #[case(OrderEventAny::Released(OrderReleased::default()), "on_order_released")]
+    #[case(
+        OrderEventAny::Submitted(OrderSubmitted::default()),
+        "on_order_submitted"
+    )]
+    #[case(OrderEventAny::Rejected(OrderRejected::default()), "on_order_rejected")]
+    #[case(OrderEventAny::Accepted(OrderAccepted::default()), "on_order_accepted")]
+    #[case(OrderEventAny::Canceled(OrderCanceled::default()), "on_order_canceled")]
+    #[case(OrderEventAny::Expired(OrderExpired::default()), "on_order_expired")]
+    #[case(
+        OrderEventAny::Triggered(OrderTriggered::default()),
+        "on_order_triggered"
+    )]
+    #[case(
+        OrderEventAny::PendingUpdate(OrderPendingUpdate::default()),
+        "on_order_pending_update"
+    )]
+    #[case(
+        OrderEventAny::PendingCancel(OrderPendingCancel::default()),
+        "on_order_pending_cancel"
+    )]
+    #[case(
+        OrderEventAny::ModifyDenied(OrderModifyDenied::default()),
+        "on_order_modify_denied"
+    )]
+    #[case(
+        OrderEventAny::ModifyRejected(OrderModifyRejected::default()),
+        "on_order_modify_rejected"
+    )]
+    #[case(
+        OrderEventAny::CancelDenied(OrderCancelDenied::default()),
+        "on_order_cancel_denied"
+    )]
+    #[case(
+        OrderEventAny::CancelRejected(OrderCancelRejected::default()),
+        "on_order_cancel_rejected"
+    )]
+    #[case(OrderEventAny::Updated(OrderUpdated::default()), "on_order_updated")]
+    #[case(OrderEventAny::Filled(OrderFilledSpec::builder().build()), "on_order_filled")]
+    #[case(
+        OrderEventAny::FillVoided(OrderFillVoidedSpec::builder().build()),
+        "on_order_fill_voided"
+    )]
+    fn test_detached_order_event_runs_specific_then_aggregate_hook(
+        #[case] event: OrderEventAny,
+        #[case] hook: &str,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            clear_callbacks().unwrap();
+            let (py_strategy, rust_strategy) = create_registered_tracking_strategy(py);
+            rust_strategy.register_in_global_registries().unwrap();
+            PyStrategy::run(&rust_strategy.component(), Lifecycle::Start).unwrap();
+            commit_detached_order_event(rust_strategy.strategy_id().unwrap().inner(), &event);
+
+            let pending = drain_callbacks(8);
+
+            assert_eq!(
+                python_method_call_names(&py_strategy, py),
+                ["on_start", hook, "on_order_event"]
+            );
+            assert_drained_and_clear(pending);
+        });
+    }
+
+    fn sample_position_adjusted() -> PositionAdjusted {
+        PositionAdjusted::new(
+            TraderId::from("TRADER-001"),
+            StrategyId::from("TEST-001"),
+            InstrumentId::from("AUD/USD.SIM"),
+            PositionId::from("P-001"),
+            AccountId::from("SIM-001"),
+            PositionAdjustmentType::Funding,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+        )
+    }
+
+    #[rstest::rstest]
+    #[case::opened(
+        PositionEvent::PositionOpened(sample_position_opened()),
+        &["on_start", "on_position_opened", "on_position_event"]
+    )]
+    #[case::changed(
+        PositionEvent::PositionChanged(sample_position_changed()),
+        &["on_start", "on_position_changed", "on_position_event"]
+    )]
+    #[case::closed(
+        PositionEvent::PositionClosed(sample_position_closed()),
+        &["on_start", "on_position_closed", "on_position_event"]
+    )]
+    #[case::adjusted(PositionEvent::PositionAdjusted(sample_position_adjusted()), &["on_start"])]
+    fn test_detached_position_event_runs_specific_then_aggregate_hook(
+        #[case] event: PositionEvent,
+        #[case] expected: &[&str],
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            clear_callbacks().unwrap();
+            let (py_strategy, rust_strategy) = create_registered_tracking_strategy(py);
+            rust_strategy.register_in_global_registries().unwrap();
+            PyStrategy::run(&rust_strategy.component(), Lifecycle::Start).unwrap();
+            queue(
+                rust_strategy.strategy_id().unwrap().inner(),
+                &event,
+                |strategy, event| strategy.handle_position_event(event.clone()),
+            );
+            let admitted = python_method_call_names(&py_strategy, py);
+
+            let pending = drain_callbacks(8);
+
+            assert_eq!(admitted, ["on_start"]);
+            assert_eq!(python_method_call_names(&py_strategy, py), expected);
+            assert_drained_and_clear(pending);
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::current(false, false, 1)]
+    #[case::after_stop_and_resume(true, true, 0)]
+    fn test_detached_time_event_expires_a_gtd_timer_before_the_hook(
+        #[case] stale: bool,
+        #[case] timer_remains: bool,
+        #[case] expected_hooks: i32,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            clear_callbacks().unwrap();
+
+            let (py_strategy, rust_strategy) = create_registered_tracking_strategy_with_config(
+                py,
+                Some(StrategyConfig {
+                    strategy_id: Some(StrategyId::from("QueuedTimer-001")),
+                    manage_gtd_expiry: true,
+                    ..Default::default()
+                }),
+            );
+
+            rust_strategy.register_in_global_registries().unwrap();
+            PyStrategy::run(&rust_strategy.component(), Lifecycle::Start).unwrap();
+            let client_order_id = ClientOrderId::from("O-QUEUED-001");
+            let clock = DataActorNative::clock_rc(&*rust_strategy.inner().unwrap());
+            arm_gtd_timer(&rust_strategy, client_order_id, UnixNanos::from(1));
+
+            let queued_delivery = QueuedCallbackScope::enter();
+            let dispatched = dispatch_time_events(&clock, UnixNanos::from(1));
+            let admitted_hooks = python_method_call_count(&py_strategy, py, "on_time_event");
+            let admitted_timer = rust_strategy
+                .inner_mut()
+                .unwrap()
+                .has_gtd_expiry_timer(&client_order_id);
+
+            if stale {
+                PyStrategy::run(&rust_strategy.component(), Lifecycle::Stop).unwrap();
+                PyStrategy::run(&rust_strategy.component(), Lifecycle::Resume).unwrap();
+            }
+
+            let pending = drain_callbacks(8);
+            drop(queued_delivery);
+
+            assert_eq!(dispatched, 1);
+            assert_eq!(admitted_hooks, 0);
+            assert!(admitted_timer);
+            assert_eq!(
+                rust_strategy
+                    .inner_mut()
+                    .unwrap()
+                    .has_gtd_expiry_timer(&client_order_id),
+                timer_remains
+            );
+            assert_eq!(
+                python_method_call_count(&py_strategy, py, "on_time_event"),
+                expected_hooks
+            );
+            assert_drained_and_clear(pending);
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::current(false, 1)]
+    #[case::after_stop_and_resume(true, 0)]
+    fn test_detached_terminal_order_event_cancels_the_gtd_timer_in_every_lifecycle(
+        #[case] stale: bool,
+        #[case] expected_hooks: i32,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            clear_callbacks().unwrap();
+
+            let (py_strategy, rust_strategy) = create_registered_tracking_strategy_with_config(
+                py,
+                Some(StrategyConfig {
+                    strategy_id: Some(StrategyId::from("QueuedTerminal-001")),
+                    manage_gtd_expiry: true,
+                    ..Default::default()
+                }),
+            );
+
+            rust_strategy.register_in_global_registries().unwrap();
+            PyStrategy::run(&rust_strategy.component(), Lifecycle::Start).unwrap();
+            let client_order_id = ClientOrderId::from("O-QUEUED-002");
+            arm_gtd_timer(&rust_strategy, client_order_id, UnixNanos::from(1));
+
+            let rejected = OrderEventAny::Rejected(OrderRejected {
+                client_order_id,
+                ..Default::default()
+            });
+
+            commit_detached_order_event(rust_strategy.strategy_id().unwrap().inner(), &rejected);
+            if stale {
+                PyStrategy::run(&rust_strategy.component(), Lifecycle::Stop).unwrap();
+                PyStrategy::run(&rust_strategy.component(), Lifecycle::Resume).unwrap();
+            }
+
+            let admitted_timer = rust_strategy
+                .inner_mut()
+                .unwrap()
+                .has_gtd_expiry_timer(&client_order_id);
+            let pending = drain_callbacks(8);
+
+            assert!(admitted_timer);
+            assert!(
+                !rust_strategy
+                    .inner_mut()
+                    .unwrap()
+                    .has_gtd_expiry_timer(&client_order_id)
+            );
+            assert_eq!(
+                python_method_call_count(&py_strategy, py, "on_order_rejected"),
+                expected_hooks
+            );
+            assert_eq!(
+                python_method_call_count(&py_strategy, py, "on_order_event"),
+                expected_hooks
+            );
+            assert_drained_and_clear(pending);
+        });
+    }
+
+    const DETACHED_STRATEGY_CODE: &std::ffi::CStr = c_str!(
+        r#"
+class Finalized:
+    def __init__(self, strategy, hook):
+        self.strategy = strategy
+        self.hook = hook
+
+    def __del__(self):
+        self.strategy.events.append(f"finalized {self.hook} running={self.strategy.is_running()}")
+
+class StoppingError(RuntimeError):
+    def __init__(self, strategy):
+        self.strategy = strategy
+
+    def __del__(self):
+        self.strategy.events.append("error finalized")
+        self.strategy.stop()
+
+class DetachedStrategy(Strategy):
+    def on_start(self):
+        pass
+
+    def on_stop(self):
+        pass
+
+    def on_resume(self):
+        pass
+
+    def on_order_accepted(self, event):
+        self.events.append("specific")
+        self.cache
+        self.register_indicator_for_quotes(event.instrument_id, object())
+        if self.action == "stop":
+            self.stop()
+        elif self.action == "stop_and_resume":
+            self.stop()
+            self.resume()
+        elif self.action == "retire":
+            self.retire()
+        elif self.action == "raise":
+            raise RuntimeError("specific hook failure")
+        elif self.action == "raise_stopper":
+            raise StoppingError(self)
+        return Finalized(self, "specific")
+
+    def post_market_exit(self):
+        self.events.append("post_market_exit")
+        if self.action == "stop_and_resume":
+            self.stop()
+            self.resume()
+
+    def on_time_event(self, event):
+        self.events.append("time_event")
+
+    def on_order_event(self, event):
+        self.events.append("aggregate")
+        self.cache
+        self.register_indicator_for_quotes(event.instrument_id, object())
+        return Finalized(self, "aggregate")
+"#
+    );
+
+    fn create_detached_strategy<'py>(py: Python<'py>, action: &str) -> (Bound<'py, PyAny>, Ustr) {
+        let namespace = PyDict::new(py);
+        namespace
+            .set_item("Strategy", py.get_type::<PyStrategy>())
+            .unwrap();
+        py.run(DETACHED_STRATEGY_CODE, Some(&namespace), None)
+            .unwrap();
+        let instance = namespace
+            .get_item("DetachedStrategy")
+            .unwrap()
+            .call0()
+            .unwrap();
+
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+
+        let portfolio = Rc::new(RefCell::new(Portfolio::new(
+            clock.clone(),
+            cache.clone(),
+            None,
+        )));
+
+        let actor_id = {
+            let mut strategy = instance.cast::<PyStrategy>().unwrap().borrow_mut();
+            strategy
+                .register(TraderId::from("TRADER-001"), clock, cache, portfolio)
+                .unwrap();
+            strategy.register_in_global_registries().unwrap();
+            strategy.strategy_id().unwrap().inner()
+        };
+
+        let retire =
+            PyCFunction::new_closure(py, None, None, move |_, _| deregister_actor(&actor_id))
+                .unwrap();
+        instance.setattr("events", PyList::empty(py)).unwrap();
+        instance.setattr("action", action).unwrap();
+        instance.setattr("retire", retire).unwrap();
+        instance.call_method0("start").unwrap();
+
+        (instance, actor_id)
+    }
+
+    #[rstest::rstest]
+    #[case::delivered("none", &[
+        "specific",
+        "finalized specific running=True",
+        "aggregate",
+        "finalized aggregate running=True",
+    ])]
+    #[case::specific_raises("raise", &[
+        "specific",
+        "aggregate",
+        "finalized aggregate running=True",
+    ])]
+    #[case::specific_stops("stop", &["specific", "finalized specific running=False"])]
+    #[case::specific_stops_and_resumes("stop_and_resume", &[
+        "specific",
+        "finalized specific running=True",
+    ])]
+    #[case::specific_retires("retire", &["specific", "finalized specific running=True"])]
+    fn test_detached_order_event_revalidates_before_the_aggregate_hook(
+        #[case] action: &str,
+        #[case] expected: &[&str],
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            clear_callbacks().unwrap();
+            let (instance, actor_id) = create_detached_strategy(py, action);
+            commit_detached_order_event(
+                actor_id,
+                &OrderEventAny::Accepted(OrderAccepted::default()),
+            );
+
+            let pending = drain_callbacks(8);
+
+            assert_eq!(recorded_events(&instance), expected);
+            assert_drained_and_clear(pending);
+        });
+    }
+
+    #[rstest::rstest]
+    fn test_detached_order_event_releases_a_hook_error_before_the_aggregate_hook() {
+        Python::initialize();
+        Python::attach(|py| {
+            clear_callbacks().unwrap();
+            let (instance, actor_id) = create_detached_strategy(py, "raise_stopper");
+            commit_detached_order_event(
+                actor_id,
+                &OrderEventAny::Accepted(OrderAccepted::default()),
+            );
+
+            // A drain entered while detached defers any release that outlives its attachment
+            let pending = py.detach(|| drain_callbacks(8));
+
+            assert_eq!(recorded_events(&instance), ["specific", "error finalized"]);
+            assert_drained_and_clear(pending);
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::unchanged("none", &["post_market_exit", "time_event"])]
+    #[case::stopped_and_resumed("stop_and_resume", &["post_market_exit"])]
+    fn test_detached_market_exit_timer_rechecks_the_lifecycle_before_the_time_event_hook(
+        #[case] action: &str,
+        #[case] expected: &[&str],
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            clear_callbacks().unwrap();
+            let (instance, _actor_id) = create_detached_strategy(py, action);
+            let strategy = instance.cast::<PyStrategy>().unwrap();
+            let clock = arm_market_exit_timer(&strategy.borrow(), false);
+
+            let queued_delivery = QueuedCallbackScope::enter();
+            let dispatched = dispatch_time_events(&clock, UnixNanos::from(1));
+            let pending = drain_callbacks(8);
+            drop(queued_delivery);
+
+            assert_eq!(dispatched, 1);
+            assert!(
+                instance
+                    .call_method0("is_running")
+                    .unwrap()
+                    .is_truthy()
+                    .unwrap()
+            );
+            assert_eq!(recorded_events(&instance), expected);
+            assert_drained_and_clear(pending);
+        });
+    }
+
+    #[rstest::rstest]
+    fn test_detached_order_event_arriving_while_stopped_runs_no_hooks() {
+        Python::initialize();
+        Python::attach(|py| {
+            clear_callbacks().unwrap();
+            let (instance, actor_id) = create_detached_strategy(py, "none");
+            instance.call_method0("stop").unwrap();
+            commit_detached_order_event(
+                actor_id,
+                &OrderEventAny::Accepted(OrderAccepted::default()),
+            );
+            instance.call_method0("resume").unwrap();
+
+            let pending = drain_callbacks(8);
+
+            assert!(
+                instance
+                    .call_method0("is_running")
+                    .unwrap()
+                    .is_truthy()
+                    .unwrap()
+            );
+            assert_eq!(recorded_events(&instance), Vec::<String>::new());
+            assert_drained_and_clear(pending);
+        });
+    }
+
+    #[rstest::rstest]
+    fn test_detached_order_event_hooks_fail_while_the_receiver_is_mutably_borrowed() {
+        Python::initialize();
+        Python::attach(|py| {
+            clear_callbacks().unwrap();
+            let (instance, actor_id) = create_detached_strategy(py, "none");
+            commit_detached_order_event(
+                actor_id,
+                &OrderEventAny::Accepted(OrderAccepted::default()),
+            );
+
+            let receiver = instance.cast::<PyStrategy>().unwrap().borrow_mut();
+            let pending = drain_callbacks(8);
+            drop(receiver);
+
+            assert_eq!(recorded_events(&instance), ["specific", "aggregate"]);
+            assert_drained_and_clear(pending);
+        });
+    }
+
+    const ENTRY_STRATEGY_CODE: &std::ffi::CStr = c_str!(
+        r#"
+class EntryStrategy(Strategy):
+    def __getattribute__(self, name):
+        value = super().__getattribute__(name)
+        if name == "post_market_exit" and self.action == "reregister_during_lookup":
+            self.record("lookup")
+            self.reregister()
+        return value
+
+    def record(self, hook):
+        self.events.append(f"{hook} access={self.probe()} exiting={self.is_exiting()}")
+        self.receivers.append(self.receiver(self))
+
+    def on_start(self):
+        self.record("on_start")
+
+    def on_stop(self):
+        self.record("on_stop")
+        if self.action == "fail_stop":
+            raise RuntimeError("stop hook failure")
+        if self.action == "latch_stop":
+            self.latch()
+
+    def on_save(self):
+        self.record("on_save")
+        return {}
+
+    def on_load(self, state):
+        self.record("on_load")
+
+    def on_historical_quotes(self, quotes):
+        self.record("on_historical_quotes")
+
+    def on_data_response(self, response):
+        self.record("on_data_response")
+
+    def on_time_event(self, event):
+        # Recorded before any strategy access, which fails if the hook runs under access
+        self.events.append("on_time_event called")
+        self.record("on_time_event")
+
+    def on_market_exit(self):
+        self.record("on_market_exit")
+        if self.action == "stop":
+            self.stop()
+        if self.action == "degrade":
+            self.degrade()
+        if self.action in ("defer_stop", "defer_stop_degrade"):
+            self.stop()
+        if self.action == "defer_stop_degrade":
+            self.degrade()
+        if self.action == "degrade_stop":
+            self.degrade()
+            self.stop()
+
+    def post_market_exit(self):
+        self.record("post_market_exit")
+        if self.action == "latch_post":
+            self.latch()
+        if self.action in ("stop", "resume"):
+            self.stop()
+        if self.action == "resume":
+            self.resume()
+        if self.action == "post_degrade":
+            self.degrade()
+        if self.action == "reregister":
+            self.reregister()
+"#
+    );
+
+    fn create_entry_strategy<'py>(py: Python<'py>, action: &str) -> (Bound<'py, PyAny>, Ustr) {
+        let namespace = PyDict::new(py);
+        namespace
+            .set_item("Strategy", py.get_type::<PyStrategy>())
+            .unwrap();
+        py.run(ENTRY_STRATEGY_CODE, Some(&namespace), None).unwrap();
+        let instance = namespace
+            .get_item("EntryStrategy")
+            .unwrap()
+            .call0()
+            .unwrap();
+
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+
+        let portfolio = Rc::new(RefCell::new(Portfolio::new(
+            clock.clone(),
+            cache.clone(),
+            None,
+        )));
+
+        let actor_id = {
+            let mut strategy = instance.cast::<PyStrategy>().unwrap().borrow_mut();
+            strategy
+                .register(TraderId::from("TRADER-001"), clock, cache, portfolio)
+                .unwrap();
+            strategy.register_in_global_registries().unwrap();
+            strategy.strategy_id().unwrap().inner()
+        };
+
+        // Reports whether a step of a synchronous entry can access the strategy
+        let probe = PyCFunction::new_closure(py, None, None, move |_, _| {
+            let entry = ActorEntry::<PyStrategyInner>::find(&actor_id);
+            match entry.map(|entry| entry.step(|_| ())) {
+                Some(Ok(())) => "free",
+                Some(Err(ActorAccessError::Busy)) => "busy",
+                _ => "unavailable",
+            }
+        })
+        .unwrap();
+
+        // Reports whether a call on the Python strategy still holds its PyO3 receiver
+        let receiver = PyCFunction::new_closure(py, None, None, |args, _| {
+            let strategy = args.get_item(0).unwrap();
+            match strategy.cast::<PyStrategy>().unwrap().try_borrow_mut() {
+                Ok(_) => "free",
+                Err(_) => "held",
+            }
+        })
+        .unwrap();
+
+        instance.setattr("events", PyList::empty(py)).unwrap();
+        instance.setattr("receivers", PyList::empty(py)).unwrap();
+        instance.setattr("action", action).unwrap();
+        instance.setattr("probe", probe).unwrap();
+        instance.setattr("receiver", receiver).unwrap();
+        instance.call_method0("start").unwrap();
+
+        (instance, actor_id)
+    }
+
+    fn entry_strategy_state(instance: &Bound<'_, PyAny>) -> (ComponentState, bool, bool) {
+        let strategy = instance.cast::<PyStrategy>().unwrap().borrow();
+        let inner = strategy.inner().unwrap();
+        let timer_name = inner.core.market_exit_timer_name;
+        let clock = DataActorNative::clock_rc(&*inner);
+        let has_exit_timer = clock.borrow().timer_names().contains(&timer_name.as_str());
+
+        (
+            Component::state(&*inner),
+            inner.core.is_exiting,
+            has_exit_timer,
+        )
+    }
+
+    #[rstest::rstest]
+    #[case::continues_queued("none", true, (ComponentState::Running, true, true), &[
+        "on_start access=free exiting=False",
+        "on_market_exit access=free exiting=True",
+    ])]
+    #[case::continues_synchronous("none", false, (ComponentState::Running, true, true), &[
+        "on_start access=free exiting=False",
+        "on_market_exit access=free exiting=True",
+    ])]
+    #[case::ends_when_hook_stops("stop", true, (ComponentState::Stopped, false, false), &[
+        "on_start access=free exiting=False",
+        "on_market_exit access=free exiting=True",
+        "on_stop access=free exiting=False",
+    ])]
+    #[case::ends_when_hook_degrades("degrade", true, (ComponentState::Degraded, false, false), &[
+        "on_start access=free exiting=False",
+        "on_market_exit access=free exiting=True",
+    ])]
+    fn test_market_exit_entry_runs_its_hook_without_strategy_access(
+        #[case] action: &str,
+        #[case] queued: bool,
+        #[case] state: (ComponentState, bool, bool),
+        #[case] expected: &[&str],
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let (instance, actor_id) = create_entry_strategy(py, action);
+            let queued_delivery = queued.then(QueuedCallbackScope::enter);
+
+            let entry = ActorEntry::<PyStrategyInner>::find(&actor_id).unwrap();
+            let result = PyStrategyInner::run_market_exit(&entry);
+            drop(queued_delivery);
+
+            result.unwrap();
+            assert_eq!(recorded_events(&instance), expected);
+            assert_eq!(entry_strategy_state(&instance), state);
+        });
+    }
+
+    fn manage_stop(instance: &Bound<'_, PyAny>) {
+        let strategy = instance.cast::<PyStrategy>().unwrap().borrow();
+        strategy.inner_mut().unwrap().core.config.manage_stop = true;
+    }
+
+    #[rstest::rstest]
+    #[case::hook_leaves_running("defer_stop_degrade", 100, 0, ComponentState::Degraded, None)]
+    #[case::timer_interval_overflows(
+        "defer_stop",
+        u64::MAX,
+        0,
+        ComponentState::Running,
+        Some("Market exit timer interval exceeds the nanosecond range")
+    )]
+    #[case::timer_registration_fails(
+        "defer_stop",
+        100,
+        u64::MAX,
+        ComponentState::Running,
+        Some(
+            "Timer 'MARKET_EXIT_CHECK:EntryStrategy-None' first event time exceeds UnixNanos range"
+        )
+    )]
+    fn test_market_exit_entry_drops_a_deferred_stop_when_the_exit_ends_early(
+        #[case] action: &str,
+        #[case] interval_ms: u64,
+        #[case] time_ns: u64,
+        #[case] state: ComponentState,
+        #[case] failure: Option<&str>,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let (instance, actor_id) = create_entry_strategy(py, action);
+            manage_stop(&instance);
+            let strategy = instance.cast::<PyStrategy>().unwrap().borrow();
+            strategy
+                .inner_mut()
+                .unwrap()
+                .core
+                .config
+                .market_exit_interval_ms = interval_ms;
+            let clock = DataActorNative::clock_rc(&*strategy.inner().unwrap());
+            drop(strategy);
+            dispatch_time_events(&clock, UnixNanos::from(time_ns));
+
+            let entry = ActorEntry::<PyStrategyInner>::find(&actor_id).unwrap();
+            let result = PyStrategyInner::run_market_exit(&entry);
+
+            let strategy = instance.cast::<PyStrategy>().unwrap().borrow();
+            let pending_stop = strategy.inner().unwrap().core.pending_stop;
+            drop(strategy);
+            let error = result.err().map(|e| e.to_string());
+            assert_eq!(error.as_deref(), failure);
+            assert!(!pending_stop);
+            assert_eq!(entry_strategy_state(&instance), (state, false, false));
+        });
+    }
+
+    #[rstest::rstest]
+    fn test_managed_stop_does_not_repeat_a_stop_that_its_exit_hook_completed() {
+        Python::initialize();
+        Python::attach(|py| {
+            let (instance, _actor_id) = create_entry_strategy(py, "degrade_stop");
+            manage_stop(&instance);
+
+            let result = instance.call_method0("stop");
+
+            result.unwrap();
+            assert_eq!(
+                recorded_events(&instance),
+                [
+                    "on_start access=free exiting=False",
+                    "on_market_exit access=free exiting=True",
+                    "on_stop access=free exiting=True",
+                ]
+            );
+            assert_eq!(
+                entry_strategy_state(&instance),
+                (ComponentState::Stopped, false, false)
+            );
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::queued(true)]
+    #[case::synchronous(false)]
+    fn test_facade_entries_reject_a_held_allocation_under_queued_delivery(#[case] queued: bool) {
+        Python::initialize();
+        Python::attach(|py| {
+            let (instance, id) = create_entry_strategy(py, "none");
+            let entry = ActorEntry::<PyStrategyInner>::find(&id).unwrap();
+            let unknown = UUID4::new().to_string();
+
+            let queued_delivery = queued.then(QueuedCallbackScope::enter);
+
+            let call = || {
+                let read = instance
+                    .call_method0("is_running")
+                    .map(|value| value.extract::<bool>().unwrap())
+                    .map_err(|e| e.to_string());
+                let write = instance
+                    .cast::<PyStrategy>()
+                    .unwrap()
+                    .borrow_mut()
+                    .set_log_events(false)
+                    .map_err(|e| e.to_string());
+                let join = instance
+                    .call_method1("request_join", (vec![unknown.clone()],))
+                    .unwrap_err()
+                    .to_string();
+                let result = instance
+                    .call_method0("degrade")
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+                (read, write, join, result)
+            };
+
+            // Only a checked step can be held across the calls without aliasing its reference
+            let (read, write, join, result) = if queued {
+                entry.step(|_| call()).unwrap()
+            } else {
+                call()
+            };
+
+            drop(queued_delivery);
+
+            let (state, _, _) = entry_strategy_state(&instance);
+            let facade = instance.cast::<PyStrategy>().unwrap().borrow();
+            let log_events = facade.inner().unwrap().core.actor.config.log_events;
+
+            // A rejected write leaves the flag at its default
+            assert_eq!(log_events, queued);
+
+            if queued {
+                let subject = "Python strategy";
+                let read_error = read_conflict(subject, "a method call");
+                let write_error = write_conflict(subject, "a method call");
+                let join_error = read_conflict(subject, "request_join");
+                let degrade_error = write_conflict("component", "degrade");
+                assert_eq!(read, Err(format!("RuntimeError: {read_error}")));
+                assert_eq!(write, Err(format!("RuntimeError: {write_error}")));
+                assert_eq!(join, format!("RuntimeError: {join_error}"));
+                assert_eq!(result, Err(format!("RuntimeError: {degrade_error}")));
+                assert_eq!(state, ComponentState::Running);
+            } else {
+                assert_eq!(read, Ok(true));
+                assert_eq!(write, Ok(()));
+                assert_eq!(join, format!("ValueError: Unknown request ID: {unknown}"));
+                assert_eq!(result, Ok(()));
+                assert_eq!(state, ComponentState::Degraded);
+            }
+        });
+    }
+
+    #[rstest::rstest]
+    fn test_indicator_readiness_runs_with_strategy_access_released() {
+        Python::initialize();
+        Python::attach(|py| {
+            let (instance, _id) = create_entry_strategy(py, "none");
+            let namespace = PyDict::new(py);
+            py.run(
+                c_str!(
+                    r#"
+class OwnerIndicator:
+    def __init__(self, owner):
+        self.owner = owner
+
+    @property
+    def initialized(self):
+        return self.owner.is_running()
+"#
+                ),
+                Some(&namespace),
+                None,
+            )
+            .unwrap();
+
+            // The readiness of this indicator calls a getter of the strategy that owns it
+            let indicator = namespace
+                .get_item("OwnerIndicator")
+                .unwrap()
+                .call1((&instance,))
+                .unwrap()
+                .unbind();
+            instance
+                .cast::<PyStrategy>()
+                .unwrap()
+                .borrow_mut()
+                .py_register_indicator_for_quotes(py, InstrumentId::from("AUD/USD.SIM"), indicator)
+                .unwrap();
+
+            let queued_delivery = QueuedCallbackScope::enter();
+            let ready = instance
+                .call_method0("indicators_initialized")
+                .map(|value| value.extract::<bool>().unwrap())
+                .map_err(|e| e.to_string());
+            drop(queued_delivery);
+
+            assert_eq!(ready, Ok(true));
+        });
+    }
+
+    #[rstest::rstest]
+    fn test_facade_entries_reject_a_call_under_a_held_receiver() {
+        Python::initialize();
+        Python::attach(|py| {
+            let (instance, _actor_id) = create_entry_strategy(py, "none");
+            let state = PyDict::new(py);
+
+            // A facade method that publishes holds the receiver while a subscriber runs
+            let held = instance.cast::<PyStrategy>().unwrap().borrow();
+            let mut errors: Vec<String> = [
+                "start",
+                "stop",
+                "market_exit",
+                "resume",
+                "reset",
+                "dispose",
+                "degrade",
+                "fault",
+            ]
+            .into_iter()
+            .map(|method| instance.call_method0(method).unwrap_err().to_string())
+            .collect();
+            errors.push(
+                instance
+                    .call_method1("load", (state,))
+                    .unwrap_err()
+                    .to_string(),
+            );
+            drop(held);
+
+            assert_eq!(errors, ["RuntimeError: Already borrowed"; 9]);
+            assert_eq!(
+                recorded_events(&instance),
+                ["on_start access=free exiting=False"]
+            );
+            assert_eq!(
+                entry_strategy_state(&instance),
+                (ComponentState::Running, false, false)
+            );
+        });
+    }
+
+    #[rstest::rstest]
+    fn test_facade_calls_release_their_receiver_before_the_hook_runs() {
+        Python::initialize();
+        Python::attach(|py| {
+            let (instance, _actor_id) = create_entry_strategy(py, "none");
+
+            instance.call_method0("save").unwrap();
+            instance.call_method1("load", (PyDict::new(py),)).unwrap();
+            instance.call_method0("market_exit").unwrap();
+            instance.call_method0("stop").unwrap();
+
+            let receivers = instance.getattr("receivers").unwrap();
+            assert_eq!(
+                recorded_events(&instance),
+                [
+                    "on_start access=free exiting=False",
+                    "on_save access=free exiting=False",
+                    "on_load access=free exiting=False",
+                    "on_market_exit access=free exiting=True",
+                    "on_stop access=free exiting=False",
+                ]
+            );
+            assert_eq!(receivers.extract::<Vec<String>>().unwrap(), ["free"; 5]);
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::stops("none", None, ComponentState::Stopped, &[
+        "on_start access=free exiting=False",
+        "post_market_exit access=free exiting=False",
+        "on_stop access=free exiting=False",
+    ])]
+    #[case::hook_stops_first("stop", None, ComponentState::Stopped, &[
+        "on_start access=free exiting=False",
+        "post_market_exit access=free exiting=False",
+        "on_stop access=free exiting=False",
+    ])]
+    #[case::stop_hook_fails("fail_stop", None, ComponentState::Stopping, &[
+        "on_start access=free exiting=False",
+        "post_market_exit access=free exiting=False",
+        "on_stop access=free exiting=False",
+    ])]
+    // Only the hand-set pending stop lets this unmanaged strategy stop and resume in the hook
+    #[case::hook_resumes("resume", None, ComponentState::Stopped, &[
+        "on_start access=free exiting=False",
+        "post_market_exit access=free exiting=False",
+        "on_stop access=free exiting=False",
+        "on_stop access=free exiting=False",
+    ])]
+    #[case::hook_degrades("post_degrade", None, ComponentState::Stopped, &[
+        "on_start access=free exiting=False",
+        "post_market_exit access=free exiting=False",
+        "on_stop access=free exiting=False",
+    ])]
+    #[case::hook_reregisters("reregister", None, ComponentState::Running, &[
+        "on_start access=free exiting=False",
+        "post_market_exit access=free exiting=False",
+    ])]
+    #[case::lookup_reregisters("reregister_during_lookup", None, ComponentState::Running, &[
+        "on_start access=free exiting=False",
+        "lookup access=free exiting=False",
+    ])]
+    #[case::post_market_exit_latches_a_failure(
+        "latch_post",
+        Some(CallbackDispatchError::PublicationUnwound),
+        ComponentState::Running,
+        &[
+            "on_start access=free exiting=False",
+            "post_market_exit access=free exiting=False",
+        ]
+    )]
+    #[case::on_stop_latches_a_failure(
+        "latch_stop",
+        Some(CallbackDispatchError::PublicationUnwound),
+        ComponentState::Stopped,
+        &[
+            "on_start access=free exiting=False",
+            "post_market_exit access=free exiting=False",
+            "on_stop access=free exiting=False",
+        ]
+    )]
+    fn test_detached_market_exit_timer_runs_the_pending_stop_without_strategy_access(
+        #[case] action: &str,
+        #[case] failure: Option<CallbackDispatchError>,
+        #[case] state: ComponentState,
+        #[case] expected: &[&str],
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            clear_callbacks().unwrap();
+            let (instance, actor_id) = create_entry_strategy(py, action);
+            if matches!(action, "reregister" | "reregister_during_lookup") {
+                let reregister = PyCFunction::new_closure(py, None, None, move |_, _| {
+                    with_actor_registry(|registry| {
+                        let allocation = registry.remove(&actor_id).unwrap();
+                        registry.insert(actor_id, allocation);
+                    });
+                })
+                .unwrap();
+
+                instance.setattr("reregister", reregister).unwrap();
+            }
+
+            // Latches a fatal dispatch failure, as a publication that unwinds does
+            let latch = PyCFunction::new_closure(py, None, None, |_, _| {
+                msgbus::subscribe_any(
+                    "test.stop-hook-failure".into(),
+                    ShareableMessageHandler::from_any(|_: &dyn Any| {
+                        panic!("simulated subscriber failure")
+                    }),
+                    None,
+                );
+
+                std::panic::catch_unwind(|| {
+                    msgbus::publish_any("test.stop-hook-failure".into(), &0);
+                })
+                .is_err()
+            })
+            .unwrap();
+
+            instance.setattr("latch", latch).unwrap();
+            let strategy = instance.cast::<PyStrategy>().unwrap();
+            let clock = arm_market_exit_timer(&strategy.borrow(), true);
+
+            let queued_delivery = QueuedCallbackScope::enter();
+            let dispatched = dispatch_time_events(&clock, UnixNanos::from(1));
+            let (admitted, _, _) = entry_strategy_state(&instance);
+            let pending = drain_callbacks(8);
+            drop(queued_delivery);
+
+            let latched = callback_failure();
+            clear_callbacks().unwrap();
+            assert_eq!(dispatched, 1);
+            assert_eq!(admitted, ComponentState::Running);
+            assert_eq!(pending, failure.map_or(Ok(false), Err));
+            assert_eq!(latched, failure);
+            assert_eq!(recorded_events(&instance), expected);
+            assert_eq!(entry_strategy_state(&instance), (state, false, false));
+        });
+    }
+
+    #[rstest::rstest]
+    fn test_queued_response_runs_python_without_strategy_access() {
+        Python::initialize();
+        Python::attach(|py| {
+            clear_callbacks().unwrap();
+            set_data_cmd_sender(Arc::new(SyncDataCommandSender));
+            let (instance, _actor_id) = create_entry_strategy(py, "none");
+            let (handler, _saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
+            msgbus::register_data_command_endpoint(
+                MessagingSwitchboard::data_engine_queue_execute(),
+                handler,
+            );
+            let quote = QuoteTick::default();
+            let root: UUID4 = instance
+                .call_method1("request_quotes", (quote.instrument_id,))
+                .unwrap()
+                .extract::<String>()
+                .unwrap()
+                .parse()
+                .unwrap();
+
+            let payload = QuotesResponse::new(
+                root,
+                ClientId::new("SOURCE"),
+                quote.instrument_id,
+                vec![quote],
+                None,
+                None,
+                UnixNanos::from(47),
+                None,
+            );
+
+            let payload = DataResponse::Quotes(payload);
+
+            let queued_delivery = QueuedCallbackScope::enter();
+            msgbus::send_response(&root, &payload);
+            let queued = recorded_events(&instance);
+            let pending = drain_callbacks(8);
+            drop(queued_delivery);
+
+            assert_eq!(queued, ["on_start access=free exiting=False"]);
+            assert_eq!(
+                recorded_events(&instance),
+                [
+                    "on_start access=free exiting=False",
+                    "on_historical_quotes access=free exiting=False",
+                    "on_data_response access=free exiting=False",
+                ]
+            );
+            assert_drained_and_clear(pending);
+        });
+    }
+
+    // Asserts that the drain emptied the queue without a failure, then resets the queue
+    fn assert_drained_and_clear(pending: Result<bool, CallbackDispatchError>) {
+        assert_eq!(pending, Ok(false));
+        assert_eq!(callback_failure(), None);
+        clear_callbacks().unwrap();
+    }
+
+    fn recorded_events(instance: &Bound<'_, PyAny>) -> Vec<String> {
+        let events = instance.getattr("events").unwrap();
+        events.extract().unwrap()
+    }
+
+    // Marks the strategy as exiting and sets its market exit timer to fire at 1 ns
+    fn arm_market_exit_timer(strategy: &PyStrategy, pending_stop: bool) -> Rc<RefCell<dyn Clock>> {
+        let (timer_name, clock) = {
+            let mut inner = strategy.inner_mut().unwrap();
+            inner.core.is_exiting = true;
+            inner.core.pending_stop = pending_stop;
+
+            (
+                inner.core.market_exit_timer_name,
+                DataActorNative::clock_rc(&*inner),
+            )
+        };
+
+        clock
+            .borrow_mut()
+            .set_time_alert_ns(&timer_name, UnixNanos::from(1), None, None)
+            .unwrap();
+
+        clock
+    }
+
+    // Sets a GTD expiry timer on the strategy clock and tracks it for the order
+    fn arm_gtd_timer(
+        strategy: &PyStrategy,
+        client_order_id: ClientOrderId,
+        alert_time_ns: UnixNanos,
+    ) {
+        let timer_name = format!("GTD-EXPIRY:{client_order_id}");
+        let clock = DataActorNative::clock_rc(&*strategy.inner().unwrap());
+        clock
+            .borrow_mut()
+            .set_time_alert_ns(&timer_name, alert_time_ns, None, None)
+            .unwrap();
+        strategy
+            .inner_mut()
+            .unwrap()
+            .core
+            .gtd_timers
+            .insert(client_order_id, Ustr::from(&timer_name));
+    }
+
+    fn read_conflict(subject: &str, operation: &str) -> String {
+        format!(
+            "Cannot read {subject} during {operation}: it is already mutably borrowed. Release \
+             the existing borrow before accessing it again; callback reentry can cause this \
+             conflict"
+        )
+    }
+
+    fn write_conflict(subject: &str, operation: &str) -> String {
+        format!(
+            "Cannot modify {subject} during {operation}: it is already borrowed. Release \
+             existing borrows before accessing it mutably; callback reentry can cause this conflict"
+        )
     }
 }
