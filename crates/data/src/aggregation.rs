@@ -2112,6 +2112,13 @@ impl TimeBarAggregator {
         }
     }
 
+    /// Moves the historical clock to `ts_init` as an update would, without applying one.
+    ///
+    /// Builds the bars that an input at `ts_init` closes, for an input already counted.
+    pub(crate) fn skip_update(&mut self, ts_init: UnixNanos) {
+        self.advance_historical_time(ts_init, self.is_left_open);
+    }
+
     /// Sets historical events (called by data engine after advancing clock)
     pub fn set_historical_events_internal(&mut self, events: Vec<TimeEvent>) {
         self.historical_events = events;

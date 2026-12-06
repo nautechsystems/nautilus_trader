@@ -3078,29 +3078,49 @@ fn test_request_trades_with_bar_types_param_sets_up_aggregation_through_streamin
 const TRADE_HISTORY: &[(u64, u64, &str)] = &[(1_000, 1_000, "trade-1"), (2_000, 2_000, "trade-2")];
 
 #[rstest]
-#[case::live_copy_of_history_end(TRADE_HISTORY, &[(2_000, 2_500, "trade-2")], &[1_000, 2_000])]
-#[case::live_copy_of_earlier_history(TRADE_HISTORY, &[(1_000, 2_500, "trade-1")], &[1_000, 2_000])]
-#[case::distinct_trade_at_history_end(TRADE_HISTORY, &[(2_000, 2_500, "trade-3")], &[1_000, 2_000, 2_500])]
-#[case::late_print_before_history_end(TRADE_HISTORY, &[(1_500, 2_500, "trade-0")], &[1_000, 2_000, 2_500])]
+#[case::live_copy_of_history_end("1-TICK", TRADE_HISTORY, &[(2_000, 2_500, "trade-2")], &[(1_000, 1_000), (2_000, 1_000)])]
+#[case::live_copy_of_earlier_history("1-TICK", TRADE_HISTORY, &[(1_000, 2_500, "trade-1")], &[(1_000, 1_000), (2_000, 1_000)])]
+#[case::distinct_trade_at_history_end(
+    "1-TICK",
+    TRADE_HISTORY,
+    &[(2_000, 2_500, "trade-3")],
+    &[(1_000, 1_000), (2_000, 1_000), (2_500, 1_000)],
+)]
+#[case::late_print_before_history_end(
+    "1-TICK",
+    TRADE_HISTORY,
+    &[(1_500, 2_500, "trade-0")],
+    &[(1_000, 1_000), (2_000, 1_000), (2_500, 1_000)],
+)]
 // The aggregator skips the history's trade-2 as stale, so its live copy is the one counted
 #[case::live_copy_of_stale_history(
+    "1-TICK",
     &[(1_000, 1_000, "trade-1"), (3_000, 3_000, "trade-3"), (2_000, 2_000, "trade-2")],
     &[(2_000, 3_500, "trade-2")],
-    &[1_000, 3_000, 3_500],
+    &[(1_000, 1_000), (3_000, 1_000), (3_500, 1_000)],
+)]
+// The bar opens at the history's first trade, and the copy of its second trade is the only update
+// past the close.
+#[case::live_copies_in_time_bar(
+    "1-SECOND",
+    &[(500_000_000, 500_000_000, "trade-1"), (1_000_000_000, 1_000_000_000, "trade-2")],
+    &[(500_000_000, 1_200_000_000, "trade-1"), (1_000_000_000, 1_700_000_000, "trade-2")],
+    &[(1_500_000_000, 2_000)],
 )]
 fn test_update_subscriptions_request_aggregator_skips_live_copies_of_counted_history(
+    #[case] bar_spec: &str,
     #[case] history: &[(u64, u64, &str)],
     #[case] live: &[(u64, u64, &str)],
-    #[case] expected_bar_times: &[u64],
+    #[case] expected_bars: &[(u64, u64)],
     audusd_sim: CurrencyPair,
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
-    venue: Venue,
 ) {
     let _ = stub_msgbus;
     let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
     let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
     let instrument_id = audusd_sim.id;
+    let venue = instrument_id.venue;
     cache
         .borrow_mut()
         .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
@@ -3117,7 +3137,7 @@ fn test_update_subscriptions_request_aggregator_skips_live_copies_of_counted_his
         &mut data_engine,
     );
 
-    let bar_type = BarType::from(format!("{instrument_id}-1-TICK-LAST-INTERNAL").as_str());
+    let bar_type = BarType::from(format!("{instrument_id}-{bar_spec}-LAST-INTERNAL").as_str());
     let request_id = UUID4::new();
     let params: Params = serde_json::from_value(json!({
         "bar_types": [bar_type.to_string()],
@@ -3177,15 +3197,19 @@ fn test_update_subscriptions_request_aggregator_skips_live_copies_of_counted_his
         Some(params),
     )));
 
-    let mut bar_times: Vec<u64> = cache
+    let mut bars: Vec<(u64, Quantity)> = cache
         .borrow()
         .bars(&bar_type)
         .unwrap_or_default()
         .iter()
-        .map(|bar| bar.ts_event.as_u64())
+        .map(|bar| (bar.ts_event.as_u64(), bar.volume))
         .collect();
-    bar_times.reverse();
-    assert_eq!(bar_times, expected_bar_times);
+    bars.reverse();
+    let expected_bars: Vec<(u64, Quantity)> = expected_bars
+        .iter()
+        .map(|(ts_event, volume)| (*ts_event, Quantity::from(*volume)))
+        .collect();
+    assert_eq!(bars, expected_bars);
 }
 
 #[rstest]
@@ -3616,4 +3640,110 @@ fn test_update_subscriptions_request_composite_skips_live_copies_of_counted_hist
         .collect();
     bar_times.reverse();
     assert_eq!(bar_times, expected_bar_times);
+}
+
+#[rstest]
+fn test_update_subscriptions_request_composite_holds_live_trades_of_plain_subscription(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let instrument = equity_aapl();
+    let instrument_id = instrument.id();
+    let venue = instrument_id.venue;
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::Equity(instrument))
+        .unwrap();
+    let mut data_engine = DataEngine::new(clock, Rc::clone(&cache), None);
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        Rc::clone(&cache),
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+
+    // The request warms the bar type from source bars, the subscription feeds it trades
+    let source_type = BarType::from("AAPL.XNAS-1-MINUTE-LAST-EXTERNAL");
+    let composite = BarType::from("AAPL.XNAS-2-TICK-LAST-INTERNAL@1-MINUTE-EXTERNAL");
+    let request_id = UUID4::new();
+    let params: Params = serde_json::from_value(json!({
+        "bar_types": [composite.to_string()],
+        "update_subscriptions": true,
+    }))
+    .unwrap();
+    data_engine
+        .execute_request(RequestCommand::Bars(RequestBars::new(
+            source_type,
+            None,
+            None,
+            None,
+            Some(client_id),
+            request_id,
+            UnixNanos::default(),
+            Some(params.clone()),
+        )))
+        .unwrap();
+    data_engine
+        .execute_subscribe(SubscribeCommand::Bars(SubscribeBars::new(
+            composite.standard(),
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        )))
+        .unwrap();
+
+    let source_bar = |minute: u64| {
+        Bar::new(
+            source_type,
+            Price::from("100.00"),
+            Price::from("101.00"),
+            Price::from("99.00"),
+            Price::from("100.50"),
+            Quantity::from("10"),
+            UnixNanos::from(minute * MINUTE),
+            UnixNanos::from(minute * MINUTE),
+        )
+    };
+
+    for minute in [5, 6] {
+        data_engine.process_data(Data::Trade(TradeTick::new(
+            instrument_id,
+            Price::from("100.00"),
+            Quantity::from("1"),
+            AggressorSide::Buy,
+            TradeId::new(format!("trade-{minute}")),
+            UnixNanos::from(minute * MINUTE),
+            UnixNanos::from(minute * MINUTE),
+        )));
+    }
+    data_engine.response(DataResponse::Bars(BarsResponse::new(
+        request_id,
+        client_id,
+        source_type,
+        vec![source_bar(1), source_bar(2), source_bar(3), source_bar(4)],
+        None,
+        None,
+        UnixNanos::from(10 * MINUTE),
+        Some(params),
+    )));
+
+    let mut bar_times: Vec<u64> = cache
+        .borrow()
+        .bars(&composite.standard())
+        .unwrap_or_default()
+        .iter()
+        .map(|bar| bar.ts_event.as_u64())
+        .collect();
+    bar_times.reverse();
+    assert_eq!(bar_times, [2 * MINUTE, 4 * MINUTE, 6 * MINUTE]);
 }

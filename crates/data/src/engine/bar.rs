@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::fmt::Debug;
+use std::{collections::hash_map::Entry, fmt::Debug, mem::discriminant};
 
 use anyhow::Context;
 use jiff::tz::TimeZone;
@@ -36,7 +36,7 @@ use super::{
     UnsubscribeCommand, UnsubscribeQuotes, UnsubscribeTrades, ValueBarAggregator,
     ValueImbalanceBarAggregator, ValueRunsBarAggregator, VolumeBarAggregator,
     VolumeImbalanceBarAggregator, VolumeRunsBarAggregator,
-    handlers::{WarmupBuffer, WarmupData},
+    handlers::{Released, WarmupBuffer, WarmupData},
     log_error_on_cache_insert, process_engine_bar, request_bar_aggregation_from_params,
     request_params,
     requests::time_zone_from_params,
@@ -333,12 +333,9 @@ impl DataEngine {
                 continue;
             }
 
-            self.update_request_bar_aggregator_with_history(
-                *bar_type,
-                aggregator_request_id,
-                &quote,
-                |aggregator| aggregator.handle_quote(quote),
-            );
+            self.update_request_bar_aggregator(*bar_type, aggregator_request_id, |aggregator| {
+                aggregator.handle_quote(quote);
+            });
         }
     }
 
@@ -391,9 +388,6 @@ impl DataEngine {
         }
     }
 
-    /// Updates the request aggregator for `bar_type` with historical `item`, and records `item`
-    /// for its warm-up when the aggregator counted it, so only a live copy of a counted input
-    /// is dropped.
     fn update_request_bar_aggregator_with_history<T, F>(
         &self,
         bar_type: BarType,
@@ -832,9 +826,18 @@ impl DataEngine {
         let mut subscriptions = Vec::new();
 
         let bar_type_std = bar_type.standard();
-        let warmup = defer
-            .then(|| self.bar_aggregator_warmups.get(&key))
-            .flatten();
+        let warmup = defer.then(|| {
+            let warmup = BarAggregatorWarmup::new(bar_type);
+
+            // A request that warms this bar type from other data, such as source bars, holds none
+            // of the data this subscription delivers.
+            match self.bar_aggregator_warmups.entry(key) {
+                Entry::Occupied(held) if discriminant(held.get()) == discriminant(&warmup) => {
+                    &*held.into_mut()
+                }
+                entry => &*entry.insert_entry(warmup).into_mut(),
+            }
+        });
 
         if bar_type.is_composite() {
             let topic = switchboard::get_bars_topic(bar_type.composite());
@@ -1211,7 +1214,8 @@ fn sources_before_dependents(bar_types: &[BarType]) -> Vec<BarType> {
 /// The live data a bar aggregator holds while it replays a request's history, and the record of
 /// that history that drops the held copies.
 ///
-/// A request with `update_subscriptions` creates it, and it lives until the request completes.
+/// A request with `update_subscriptions` creates it, a subscription that delivers other data
+/// replaces it, and it lives until the request completes.
 #[derive(Debug)]
 pub(super) enum BarAggregatorWarmup {
     Bar(WarmupBuffer<Bar>),
@@ -1244,18 +1248,36 @@ impl BarAggregatorWarmup {
     /// arrival order.
     pub(super) fn release(&self, aggregator: &mut dyn BarAggregator) {
         match self {
-            Self::Bar(buffer) => buffer
-                .release()
-                .into_iter()
-                .for_each(|bar| aggregator.handle_bar(bar)),
-            Self::Trade(buffer) => buffer
-                .release()
-                .into_iter()
-                .for_each(|trade| aggregator.handle_trade(trade)),
-            Self::Quote(buffer) => buffer
-                .release()
-                .into_iter()
-                .for_each(|quote| aggregator.handle_quote(quote)),
+            Self::Bar(buffer) => replay(buffer, aggregator, |aggregator, bar| {
+                aggregator.handle_bar(bar);
+            }),
+            Self::Trade(buffer) => replay(buffer, aggregator, |aggregator, trade| {
+                aggregator.handle_trade(trade);
+            }),
+            Self::Quote(buffer) => replay(buffer, aggregator, |aggregator, quote| {
+                aggregator.handle_quote(quote);
+            }),
+        }
+    }
+}
+
+/// Feeds `aggregator` the data `buffer` held, and moves a time bar aggregator's clock over each
+/// skipped copy, so the bars the copy would have closed still close.
+fn replay<T: WarmupData>(
+    buffer: &WarmupBuffer<T>,
+    aggregator: &mut dyn BarAggregator,
+    handle: impl Fn(&mut dyn BarAggregator, T),
+) {
+    for released in buffer.release() {
+        match released {
+            Released::Replay(item) => handle(aggregator, item),
+            Released::Skip(ts_init) => {
+                if let Some(aggregator) =
+                    aggregator.as_any_mut().downcast_mut::<TimeBarAggregator>()
+                {
+                    aggregator.skip_update(ts_init);
+                }
+            }
         }
     }
 }
