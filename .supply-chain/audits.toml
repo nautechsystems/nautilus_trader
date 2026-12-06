@@ -2735,6 +2735,12 @@ notes = "Caches existing x86 feature checks and shares the CRC reduction across 
 
 [[audits.crossbeam-deque]]
 who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-run"
+version = "0.8.8"
+notes = "Reviewed the checksum-verified published crate for use through the workspace tooling graph. The library implements in-memory worker and injector queues using atomics and epoch reclamation. The build script reads Cargo target and sanitizer settings and emits cfg directives. No filesystem, network, or process access."
+
+[[audits.crossbeam-deque]]
+who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
 delta = "0.8.7 -> 0.8.8"
 notes = "Reviewed the published crate delta. Widens counters on 32-bit targets with 64-bit atomics; ring indices remain masked before pointer indexing. Reviews capacity calculations, atomic ordering, and buffer reclamation changes."
@@ -5774,6 +5780,12 @@ criteria = "safe-to-deploy"
 delta = "4.6.0 -> 5.0.0"
 notes = "Reviews table guard lifetimes, key ranges, standard-library backend selection, byte-range locks, and optional-type encoding."
 
+[[audits.redb]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "5.0.0 -> 5.0.1"
+notes = "Reviewed the checksum-verified published delta. Read-only opens honor the existing integrity option, compaction continues below large pages that cannot move, and mutable values can be reinserted when they outgrow their leaf. Reviewed commit checksum and allocator fast paths. No new dependencies, build-script changes, or unsafe code."
+
 [[audits.redis]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -6030,6 +6042,12 @@ who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
 delta = "0.23.45 -> 0.23.46"
 notes = "Reviewed the published source and manifest delta. Fixes RUSTSEC-2026-0346 through RUSTSEC-2026-0349 by limiting Brotli decompression, omitting session secrets from Debug, delaying key-exchange hints until handshake confirmation, and rejecting ECH before releasing buffered application data. Also tightens TLS record limits, key updates, HPKE nonce sequencing, handshake validation, decompression input consumption, and I/O error handling, and corrects cache capacity. No new dependencies, unsafe code, build-script changes, process execution, filesystem access, or network destinations."
+
+[[audits.rustls]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.23.46 -> 0.23.48"
+notes = "Reviewed the checksum-verified published delta. Checks TLS 1.3 early-data and QUIC handshake boundaries, validates QUIC ticket limits and initial suites, and surfaces exhausted record keys. The AWS-LC provider prefers X25519MLKEM768, then P-384. No new runtime dependencies, build-script changes, or unsafe code."
 
 [[audits.rustls-native-certs]]
 who = "Nautech Systems <info@nautechsystems.io>"

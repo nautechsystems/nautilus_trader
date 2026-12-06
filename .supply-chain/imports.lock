@@ -2188,6 +2188,13 @@ with some minor changes to improve safety and readability.
 """
 aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
 
+[[audits.mozilla.audits.prost]]
+who = "Simon Chopin <schopin@mozilla.com>"
+criteria = "safe-to-deploy"
+delta = "0.13.5 -> 0.14.6"
+notes = "MSRV bump, doc, API work around error handling, new tests. No new unsafe code or imports."
+aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
+
 [[audits.mozilla.audits.prost-derive]]
 who = "Jan-Erik Rediger <jrediger@mozilla.com>"
 criteria = "safe-to-deploy"
@@ -2210,6 +2217,13 @@ This is mostly code cleanup and using higher-level functions from
 itertools/std. There were also a few tests added, which is an improvement over
 having none at all.
 """
+aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
+
+[[audits.mozilla.audits.prost-derive]]
+who = "Simon Chopin <schopin@mozilla.com>"
+criteria = "safe-to-deploy"
+delta = "0.13.5 -> 0.14.6"
+notes = "Most of the diff is noise due to namespace path resolution consolidation work. Little change to generated code beyond complying with the new prost error API."
 aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
 
 [[audits.mozilla.audits.quinn-udp]]

@@ -110,12 +110,15 @@ Released on TBD (UTC).
 - Upgraded `blake3` crate to v1.8.9
 - Upgraded `bollard` crate to v0.22.0
 - Upgraded `http` crate to v1.6.0
+- Upgraded `redb` crate to v5.0.1
 - Upgraded `rstest` crate to v0.29.1
+- Upgraded `rustls` crate to v0.23.48
 - Upgraded `sysinfo` crate to v0.40.5
 - Upgraded `toml` crate to v1.2.3
 - Upgraded `plotly` package to v7.2.0
 - Upgraded `polars` package (dev) to v2.2.0
-- Upgraded `ty` package (dev) to v0.0.112
+- Upgraded `ty` package (dev) to v0.0.113
+- Upgraded `uvicorn` package (test) to v0.55.0
 
 ### Documentation Updates
 

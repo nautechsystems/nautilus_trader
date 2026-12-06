@@ -783,10 +783,6 @@ criteria = "safe-to-deploy"
 version = "0.4.4"
 criteria = "safe-to-run"
 
-[[exemptions.crossbeam-deque]]
-version = "0.8.7"
-criteria = "safe-to-deploy"
-
 [[exemptions.crossbeam-queue]]
 version = "0.3.13"
 criteria = "safe-to-deploy"
@@ -1753,20 +1749,12 @@ criteria = "safe-to-deploy"
 version = "0.8.0"
 criteria = "safe-to-deploy"
 
-[[exemptions.prost]]
-version = "0.14.4"
-criteria = "safe-to-deploy"
-
 [[exemptions.prost-build]]
 version = "0.13.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.prost-derive]]
 version = "0.8.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.prost-derive]]
-version = "0.14.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.prost-types]]

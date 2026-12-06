@@ -240,7 +240,7 @@ rand = { version = "0.10.4", default-features = false, features = [
   "std",
   "thread_rng",
 ] }
-redb = { version = "5.0.0", default-features = false, features = ["std"] }
+redb = { version = "5.0.1", default-features = false, features = ["std"] }
 redis = { version = "1.8.3", default-features = false, features = [
   "connection-manager",
   "sentinel",
@@ -259,7 +259,7 @@ rmp-serde = "1.3.1"
 ruint = { version = "1.21.1", default-features = false }
 rust_decimal = { version = "1.43.0", features = ["serde-with-float"] }
 rust_decimal_macros = "1.40.0"
-rustls = { version = "0.23.46", default-features = false, features = [
+rustls = { version = "0.23.48", default-features = false, features = [
   "aws-lc-rs",
   "logging",
   "std",
@@ -412,10 +412,6 @@ store = { path = '.supply-chain' }
 [workspace.metadata.cooldown]
 days = 3
 trusted-base = "origin/develop"
-
-# Remove this exception after 2026-12-05 16:29:14 UTC (upstream yanked 0.2.18)
-[workspace.metadata.cooldown.allow]
-pin-project-lite = "0.2.19"
 
 # -----------------------------------------------------------------------------
 # Profiles
