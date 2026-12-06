@@ -1086,6 +1086,47 @@ Use `DatabentoDataClientConfig` with `DatabentoDataClientFactory`. The current
 [Python example](https://github.com/nautechsystems/nautilus_trader/blob/develop/examples/live/databento/data_tester.py)
 shows the complete `LiveNode.builder(...)` configuration.
 
+Historical requests fail on HTTP redirects. If `historical_base_url` points to a reverse proxy,
+configure the proxy to answer requests directly over HTTPS.
+
+### SSH forwarding for Live connections
+
+The [Databento Live Raw API](https://databento.com/docs/api-live?lang=raw) uses plain TCP. Its
+challenge-response verifies the client. The Live protocol provides no gateway identity check or
+stream integrity protection.
+
+For a factory-backed data client, set `live_gateway_addr` to a loopback SSH forward. Run the
+client and forward on a trusted host where only trusted processes can bind the forward's port.
+Use a trusted relay with [private connectivity to Databento](https://databento.com/docs/architecture/dedicated-connectivity-guide).
+Use `PermitOpen` in the relay's `sshd_config` to limit the account's local TCP forwards to the
+dataset's gateway host and port. Block public egress for Databento Live traffic from both hosts.
+Databento cloud interconnects can fall back to public routing when the private route fails.
+
+For a `GLBX.MDP3` forward, put the independently verified key for `relay.example.net` in
+`./relay_known_hosts`. The command below uses that file.
+
+```bash
+ssh -F none -NT \
+  -o StrictHostKeyChecking=yes \
+  -o UserKnownHostsFile=./relay_known_hosts \
+  -o GlobalKnownHostsFile=none \
+  -o UpdateHostKeys=no \
+  -o ExitOnForwardFailure=yes \
+  -L 127.0.0.1:13100:glbx-mdp3.lsg.databento.com:13000 feed@relay.example.net
+```
+
+Before starting the forward or the adapter, confirm that `127.0.0.1:13100` is unused. Run the
+command with `UserKnownHostsFile` pointing to a separate file that contains a mismatched relay key.
+Confirm that SSH reports a host-key verification failure and the local port stays closed. Then
+start the forward with the verified key and check that it carries no traffic to Databento when
+the private route is unavailable.
+
+Set `live_gateway_addr="127.0.0.1:13100"` on the client for `GLBX.MDP3`. The setting applies to
+all subscriptions on that client, so configure one data client per forwarded dataset.
+
+Keep SSH running independently of the adapter. On disconnect, the adapter
+[retries the same address](#reconnection-strategy).
+
 ### Connection stability
 
 The live client reconnects automatically on:

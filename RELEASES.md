@@ -38,6 +38,7 @@ Released on TBD (UTC).
 
 - Fixed Redis ingress accepting account updates from writers without authority over the target account
 - Fixed Architect AX exposing session tokens in authentication errors and logs
+- Fixed Databento Historical requests following redirects. Use a `historical_base_url` that answers requests directly
 
 ### Fixes
 
@@ -123,6 +124,7 @@ Released on TBD (UTC).
 - Clarified Deribit recovery behavior for multiple non-grouped book channels on one instrument
 - Clarified Deribit order modification and cancellation behavior during speed bumps
 - Updated the Kalshi data tester examples to request definitions for the configured demo markets
+- Documented authenticated SSH forwarding for Databento Live connections
 
 ### Deprecations
 

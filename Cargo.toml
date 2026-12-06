@@ -349,6 +349,7 @@ databento = { version = "0.65.0" }
 dydx-proto = { version = "0.4.0", default-features = false }
 fallible-streaming-iterator = "0.1.9"
 ibapi = "=5.0.0"
+reqwest = { version = "0.13.5", default-features = false }
 ryu = "1.0.23"
 serde_repr = "0.1.21"
 time = { version = "0.3.55", default-features = false, features = [

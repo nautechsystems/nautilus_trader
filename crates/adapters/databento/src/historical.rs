@@ -30,6 +30,7 @@ use nautilus_model::{
     identifiers::{InstrumentId, Symbol, Venue, futures::FuturesYearDigits},
     instruments::{Instrument, InstrumentAny},
 };
+use reqwest::{ClientBuilder, Url, redirect::Policy};
 
 use crate::{
     common::{Credential, get_date_time_range, ohlcv_schema_from_aggregation},
@@ -107,19 +108,12 @@ impl DatabentoHistoricalClient {
         clock: &'static AtomicTime,
         use_exchange_as_venue: bool,
     ) -> anyhow::Result<Self> {
-        let client = databento::HistoricalClient::builder()
-            .user_agent_extension(NAUTILUS_USER_AGENT.into())
-            .key(credential.api_key())
-            .map_err(|e| anyhow::anyhow!("Failed to create client builder: {e}"))?
-            .build()
-            .map_err(|e| anyhow::anyhow!("Failed to build client: {e}"))?;
-
-        Self::from_client(
+        Self::build(
             credential,
             publishers_filepath,
             clock,
             use_exchange_as_venue,
-            client,
+            None,
         )
     }
 
@@ -152,32 +146,42 @@ impl DatabentoHistoricalClient {
         use_exchange_as_venue: bool,
         base_url: &str,
     ) -> anyhow::Result<Self> {
-        let client = databento::HistoricalClient::builder()
+        let base_url = base_url.parse().map_err(|e| {
+            anyhow::anyhow!("Failed to parse Databento Historical API base URL: {e}")
+        })?;
+
+        Self::build(
+            credential,
+            publishers_filepath,
+            clock,
+            use_exchange_as_venue,
+            Some(base_url),
+        )
+    }
+
+    fn build(
+        credential: Credential,
+        publishers_filepath: PathBuf,
+        clock: &'static AtomicTime,
+        use_exchange_as_venue: bool,
+        base_url: Option<Url>,
+    ) -> anyhow::Result<Self> {
+        let mut builder = databento::HistoricalClient::builder()
             .user_agent_extension(NAUTILUS_USER_AGENT.into())
-            .base_url(base_url.parse().map_err(|e| {
-                anyhow::anyhow!("Failed to parse Databento Historical API base URL: {e}")
-            })?)
+            .http_client_builder(ClientBuilder::new().redirect(Policy::custom(|attempt| {
+                attempt.error("Databento Historical API redirects are disabled")
+            })));
+
+        if let Some(base_url) = base_url {
+            builder = builder.base_url(base_url);
+        }
+
+        let client = builder
             .key(credential.api_key())
             .map_err(|e| anyhow::anyhow!("Failed to create client builder: {e}"))?
             .build()
             .map_err(|e| anyhow::anyhow!("Failed to build client: {e}"))?;
 
-        Self::from_client(
-            credential,
-            publishers_filepath,
-            clock,
-            use_exchange_as_venue,
-            client,
-        )
-    }
-
-    fn from_client(
-        credential: Credential,
-        publishers_filepath: PathBuf,
-        clock: &'static AtomicTime,
-        use_exchange_as_venue: bool,
-        client: databento::HistoricalClient,
-    ) -> anyhow::Result<Self> {
         let file_content = fs::read_to_string(publishers_filepath)?;
         let publishers_vec: Vec<DatabentoPublisher> = serde_json::from_str(&file_content)?;
 
@@ -1119,7 +1123,10 @@ impl DatabentoHistoricalClient {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::c_char;
+    use std::{
+        ffi::c_char, io::ErrorKind, net::TcpListener as StdTcpListener, process::Command,
+        time::Duration,
+    };
 
     use databento::dbn::{
         MappingInterval, SymbolMapping, decode::DecodeRecord, encode::EncodeRecord,
@@ -1129,11 +1136,13 @@ mod tests {
     use rstest::{fixture, rstest};
     use time::macros::date;
     use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
+        io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
         net::TcpListener,
     };
 
     use super::*;
+
+    const REDIRECT_TEST_ORIGIN: &str = "NAUTILUS_TEST_DATABENTO_HISTORICAL_ORIGIN";
 
     fn test_api_key() -> String {
         "test-000000000000000000000000000".to_string()
@@ -1188,18 +1197,7 @@ mod tests {
 
     async fn serve_response(listener: TcpListener, body: Vec<u8>) {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let mut request = Vec::new();
-        let mut buffer = [0_u8; 1024];
-        loop {
-            let read = stream.read(&mut buffer).await.unwrap();
-            if read == 0 {
-                break;
-            }
-            request.extend_from_slice(&buffer[..read]);
-            if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                break;
-            }
-        }
+        let _ = read_headers(&mut stream).await;
 
         let headers = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1237,6 +1235,211 @@ mod tests {
             err_msg.contains("Failed to parse Databento Historical API base URL"),
             "unexpected error message: {err_msg}",
         );
+    }
+
+    #[rstest]
+    #[case("302 Found")]
+    #[case("307 Temporary Redirect")]
+    #[tokio::test]
+    async fn test_custom_historical_rejects_redirect(#[case] status: &str) {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let location = format!("http://{}/", origin.local_addr().unwrap());
+        let destination = redirect_destination();
+        let mut child = redirect_client_command();
+        child.env(REDIRECT_TEST_ORIGIN, location);
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                async {
+                    let (stream, _) = origin.accept().await.unwrap();
+                    serve_redirect(stream, status, &destination).await;
+                },
+                run_redirect_client(child),
+            );
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            destination.accept().unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+    }
+
+    // The Linux certificate verifier can load isolated roots from SSL_CERT_FILE
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_default_historical_rejects_redirect() {
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let destination = redirect_destination();
+        let gateway = "hist.databento.com";
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec![gateway.to_string()]).unwrap();
+        let roots = tempfile::NamedTempFile::new().unwrap();
+        fs::write(roots.path(), cert.pem()).unwrap();
+        let identity = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
+        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], identity.into())
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+
+        let mut child = redirect_client_command();
+        child
+            .env(REDIRECT_TEST_ORIGIN, "")
+            .env(
+                "HTTPS_PROXY",
+                format!("http://{}", proxy.local_addr().unwrap()),
+            )
+            .env("SSL_CERT_FILE", roots.path())
+            .env_remove("SSL_CERT_DIR");
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(run_redirect_client(child), async {
+                let (mut stream, _) = proxy.accept().await.unwrap();
+                let request = read_headers(&mut stream).await;
+                assert!(request.starts_with(&format!("CONNECT {gateway}:443 HTTP/1.1\r\n")));
+                stream
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .unwrap();
+                let stream = acceptor.accept(stream).await.unwrap();
+                serve_redirect(stream, "302 Found", &destination).await;
+            },);
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            destination.accept().unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+    }
+
+    #[ignore = "runs only in the Historical redirect test subprocess"]
+    #[tokio::test]
+    async fn historical_redirect_client() {
+        let Ok(base_url) = std::env::var(REDIRECT_TEST_ORIGIN) else {
+            return;
+        };
+
+        let client = if base_url.is_empty() {
+            assert!(
+                std::env::var("HTTPS_PROXY")
+                    .is_ok_and(|proxy| proxy.starts_with("http://127.0.0.1:"))
+            );
+            historical_client()
+        } else {
+            DatabentoHistoricalClient::new_with_base_url(
+                Credential::new(test_api_key()),
+                publishers_path(),
+                get_atomic_clock_realtime(),
+                false,
+                &base_url,
+            )
+            .unwrap()
+        };
+
+        assert_redirect_error(&client).await;
+    }
+
+    fn redirect_client_command() -> Command {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+
+        // Reqwest disables environment proxies under CGI
+        child
+            .args([
+                "--exact",
+                "historical::tests::historical_redirect_client",
+                "--ignored",
+            ])
+            .env_remove("REQUEST_METHOD")
+            .env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("no_proxy")
+            .env("NO_PROXY", "127.0.0.1");
+        child
+    }
+
+    async fn run_redirect_client(mut child: Command) {
+        let output = tokio::task::spawn_blocking(move || child.output().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    fn redirect_destination() -> StdTcpListener {
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        listener
+    }
+
+    async fn assert_redirect_error(client: &DatabentoHistoricalClient) {
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.get_dataset_range("GLBX.MDP3"),
+        )
+        .await
+        .expect("Historical request timed out")
+        .expect_err("Historical request accepted a redirect");
+        assert!(
+            error
+                .to_string()
+                .contains("Databento Historical API redirects are disabled"),
+            "{error}",
+        );
+    }
+
+    async fn serve_redirect(
+        mut stream: impl AsyncRead + AsyncWrite + Unpin,
+        status: &str,
+        destination: &StdTcpListener,
+    ) {
+        let request = read_headers(&mut stream).await;
+        assert!(
+            request
+                .starts_with("GET /v0/metadata.get_dataset_range?dataset=GLBX.MDP3 HTTP/1.1\r\n")
+        );
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("\r\nauthorization: basic ")
+        );
+        let user_agent = request
+            .lines()
+            .filter_map(|line| line.split_once(": "))
+            .find_map(|(name, value)| name.eq_ignore_ascii_case("user-agent").then_some(value))
+            .expect("Historical request includes a user-agent");
+        assert!(user_agent.starts_with("Databento/"));
+        assert!(user_agent.ends_with(NAUTILUS_USER_AGENT));
+        let response = format!(
+            "HTTP/1.1 {status}\r\nLocation: http://{}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            destination.local_addr().unwrap(),
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+    }
+
+    async fn read_headers(stream: &mut (impl AsyncRead + Unpin)) -> String {
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(b"\r\n\r\n") {
+            bytes.push(stream.read_u8().await.unwrap());
+        }
+
+        String::from_utf8(bytes).unwrap()
     }
 
     #[rstest]
