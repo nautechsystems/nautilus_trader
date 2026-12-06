@@ -25,7 +25,7 @@ use nautilus_model::{
     enums::{
         AggressorSide, BookAction, OrderSide, OrderStatus, OrderType, RecordFlag, TriggerType,
     },
-    identifiers::{AccountId, ClientOrderId, TradeId},
+    identifiers::AccountId,
     instruments::{Instrument, any::InstrumentAny},
     reports::{FillReport, OrderStatusReport},
     types::{Money, Price, Quantity},
@@ -38,7 +38,10 @@ use super::messages::{
 };
 use crate::common::{
     enums::KrakenOrderSide,
-    parse::{fee_currency, parse_futures_order_type_time_in_force, parse_venue_order_id},
+    parse::{
+        echoed_client_order_id, fee_currency, parse_futures_order_type_time_in_force,
+        parse_trade_id, parse_venue_order_id,
+    },
 };
 
 fn millis_to_nanos(millis: i64) -> UnixNanos {
@@ -98,10 +101,10 @@ pub fn parse_futures_ws_trade_tick(
         KrakenOrderSide::Sell => AggressorSide::Sell,
     };
 
-    let trade_id = trade
-        .uid
-        .as_deref()
-        .map_or_else(|| TradeId::new(trade.seq.to_string()), TradeId::new);
+    let trade_id = match trade.uid.as_deref() {
+        Some(uid) => parse_trade_id(uid, "futures trade")?,
+        None => parse_trade_id(&trade.seq.to_string(), "futures trade seq")?,
+    };
 
     let ts_event = millis_to_nanos(trade.time);
 
@@ -277,7 +280,7 @@ pub fn parse_futures_ws_order_status_report(
     let mut report = OrderStatusReport {
         account_id,
         instrument_id: instrument.id(),
-        client_order_id: order.cli_ord_id.as_ref().map(ClientOrderId::new),
+        client_order_id: echoed_client_order_id(order.cli_ord_id.as_deref()),
         venue_order_id,
         order_side: order_side.into(),
         order_type,
@@ -367,7 +370,7 @@ pub fn parse_futures_ws_fill_report(
         &fill.order_id,
         format_args!("futures fill {}", fill.fill_id),
     )?;
-    let trade_id = TradeId::new(&fill.fill_id);
+    let trade_id = parse_trade_id(&fill.fill_id, "futures fill")?;
     let order_side = if fill.buy {
         OrderSide::Buy
     } else {
@@ -391,11 +394,7 @@ pub fn parse_futures_ws_fill_report(
 
     let ts_event = millis_to_nanos(fill.time);
 
-    let client_order_id = fill
-        .cli_ord_id
-        .as_ref()
-        .filter(|s| !s.is_empty())
-        .map(ClientOrderId::new);
+    let client_order_id = echoed_client_order_id(fill.cli_ord_id.as_deref());
 
     Ok(FillReport::new(
         account_id,
@@ -535,6 +534,24 @@ mod tests {
         assert_eq!(tick.price, Price::from("34969.5"));
         assert_eq!(tick.size, Quantity::from("15000.0"));
         assert_eq!(tick.aggressor_side, AggressorSide::Sell);
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::whitespace("   ")]
+    #[case::non_ascii("bad-\u{e9}")]
+    #[case::too_long("1234567890123456789012345678901234567")]
+    fn test_parse_futures_ws_trade_tick_fails_on_an_invalid_uid(#[case] uid: &str) {
+        let json = include_str!("../../../test_data/ws_futures_trade.json");
+        let mut trade: KrakenFuturesTradeData = serde_json::from_str(json).unwrap();
+        trade.uid = Some(uid.to_string());
+
+        let error = parse_futures_ws_trade_tick(&trade, &create_mock_perp(), TS).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("Invalid trade_id '{uid}' in Kraken futures trade")
+        );
     }
 
     fn assert_snapshot_delta_flags(instrument_id: InstrumentId, deltas: Vec<OrderBookDelta>) {
@@ -716,6 +733,90 @@ mod tests {
                 fill.fill_id
             )
         );
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::whitespace("   ")]
+    #[case::non_ascii("bad-\u{e9}")]
+    #[case::too_long("1234567890123456789012345678901234567")]
+    fn test_parse_futures_ws_fill_report_fails_on_an_invalid_trade_id(#[case] fill_id: &str) {
+        let json = include_str!("../../../test_data/ws_futures_fills_delta.json");
+        let fills_delta: super::super::messages::KrakenFuturesFillsDelta =
+            serde_json::from_str(json).unwrap();
+        let mut fill = fills_delta.fills[0].clone();
+        fill.fill_id = fill_id.to_string();
+
+        let error = parse_futures_ws_fill_report(
+            &fill,
+            &create_mock_perp(),
+            AccountId::from("KRAKEN-001"),
+            TS,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("Invalid trade_id '{fill_id}' in Kraken futures fill")
+        );
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::whitespace("   ")]
+    #[case::non_ascii("bad-\u{e9}")]
+    fn test_parse_futures_ws_order_status_report_ignores_invalid_cli_ord_id(
+        #[case] cli_ord_id: &str,
+    ) {
+        let order = KrakenFuturesOpenOrder {
+            instrument: ustr::Ustr::from("PI_XBTUSD"),
+            time: 1_700_000_000_000,
+            last_update_time: 1_700_000_000_100,
+            qty: dec!(1000),
+            filled: Decimal::ZERO,
+            limit_price: Some(dec!(35000)),
+            stop_price: None,
+            order_type: KrakenFuturesOrderType::Limit,
+            order_id: "ord-123".to_string(),
+            cli_ord_id: Some(cli_ord_id.to_string()),
+            direction: 0,
+            reduce_only: false,
+            trigger_signal: None,
+        };
+
+        let report = parse_futures_ws_order_status_report(
+            &order,
+            false,
+            None,
+            &create_mock_perp(),
+            AccountId::from("KRAKEN-001"),
+            TS,
+        )
+        .unwrap();
+
+        assert_eq!(report.client_order_id, None);
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::whitespace("   ")]
+    #[case::non_ascii("bad-\u{e9}")]
+    fn test_parse_futures_ws_fill_report_ignores_invalid_cli_ord_id(#[case] cli_ord_id: &str) {
+        let json = include_str!("../../../test_data/ws_futures_fills_delta.json");
+        let fills_delta: super::super::messages::KrakenFuturesFillsDelta =
+            serde_json::from_str(json).unwrap();
+        let mut fill = fills_delta.fills[0].clone();
+        fill.cli_ord_id = Some(cli_ord_id.to_string());
+
+        let report = parse_futures_ws_fill_report(
+            &fill,
+            &create_mock_perp(),
+            AccountId::from("KRAKEN-001"),
+            TS,
+        )
+        .unwrap();
+
+        assert_eq!(report.client_order_id, None);
     }
 
     #[rstest]

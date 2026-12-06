@@ -749,6 +749,16 @@ pub(crate) fn parse_venue_order_id(
         .with_context(|| format!("Invalid order_id '{order_id}' in Kraken {payload}"))
 }
 
+/// Parses a trade ID received from Kraken, naming `payload` in the error.
+///
+/// # Errors
+///
+/// Returns an error if `trade_id` is empty, blank, not ASCII, or exceeds 36 bytes.
+pub(crate) fn parse_trade_id(trade_id: &str, payload: impl Display) -> anyhow::Result<TradeId> {
+    TradeId::new_checked(trade_id)
+        .with_context(|| format!("Invalid trade_id '{trade_id}' in Kraken {payload}"))
+}
+
 /// Parses a Kraken spot order into a Nautilus `OrderStatusReport`.
 ///
 /// # Errors
@@ -969,7 +979,7 @@ fn compute_avg_px(order: &SpotOrder) -> Option<Decimal> {
 /// # Errors
 ///
 /// Returns an error if:
-/// - Order ID, quantities, or prices cannot be parsed.
+/// - Order ID, trade ID, quantities, or prices cannot be parsed.
 pub fn parse_fill_report(
     trade_id: &str,
     trade: &SpotTrade,
@@ -979,7 +989,7 @@ pub fn parse_fill_report(
 ) -> anyhow::Result<FillReport> {
     let instrument_id = instrument.id();
     let venue_order_id = parse_venue_order_id(&trade.ordertxid, "spot trade")?;
-    let trade_id_obj = TradeId::new(trade_id);
+    let trade_id_obj = parse_trade_id(trade_id, "spot trade")?;
 
     let order_side = trade.trade_type.into();
 
@@ -1212,10 +1222,10 @@ pub fn parse_futures_order_event_status_report(
     })
 }
 
-/// The client order ID a futures response echoes, if it carries a valid one. An empty or invalid
+/// The client order ID a venue response echoes, if it carries a valid one. An empty or invalid
 /// echo, which another tool on the account may have sent, names no order rather than failing the
 /// read.
-fn echoed_client_order_id(echoed: Option<&str>) -> Option<ClientOrderId> {
+pub(crate) fn echoed_client_order_id(echoed: Option<&str>) -> Option<ClientOrderId> {
     echoed
         .filter(|id| !id.is_empty())
         .and_then(|id| ClientOrderId::new_checked(id).ok())
@@ -1369,7 +1379,7 @@ fn parse_futures_order_event_status(
 ///
 /// # Errors
 ///
-/// Returns an error if order ID, quantities, or prices cannot be parsed.
+/// Returns an error if order ID, trade ID, quantities, or prices cannot be parsed.
 pub fn parse_futures_fill_report(
     fill: &FuturesFill,
     instrument: &InstrumentAny,
@@ -1378,7 +1388,7 @@ pub fn parse_futures_fill_report(
 ) -> anyhow::Result<FillReport> {
     let instrument_id = instrument.id();
     let venue_order_id = parse_venue_order_id(&fill.order_id, "futures fill")?;
-    let trade_id = TradeId::new(&fill.fill_id);
+    let trade_id = parse_trade_id(&fill.fill_id, "futures fill")?;
 
     let order_side = fill.side.into();
 
@@ -2587,6 +2597,28 @@ mod tests {
     }
 
     #[rstest]
+    fn test_parse_trade_id_returns_a_valid_id() {
+        assert_eq!(
+            parse_trade_id("TGBB7L-HT5LX-J3BZ4A", "spot trade").unwrap(),
+            TradeId::new("TGBB7L-HT5LX-J3BZ4A")
+        );
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::whitespace("   ")]
+    #[case::non_ascii("\u{e9}")]
+    #[case::too_long("1234567890123456789012345678901234567")]
+    fn test_parse_trade_id_fails_on_an_invalid_id(#[case] trade_id: &str) {
+        let error = parse_trade_id(trade_id, "futures fill").unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("Invalid trade_id '{trade_id}' in Kraken futures fill")
+        );
+    }
+
+    #[rstest]
     fn test_parse_order_status_report_fails_on_an_invalid_order_id() {
         let order = spot_order_rows("http_open_orders_conditional.json")
             .swap_remove("OCAP08-LIMIT-000008")
@@ -2628,6 +2660,29 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "Invalid order_id '' in Kraken spot trade"
+        );
+    }
+
+    #[rstest]
+    fn test_parse_fill_report_fails_on_an_invalid_trade_id() {
+        let json = load_test_json("http_trades_history.json");
+        let wrapper: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let trades: IndexMap<String, SpotTrade> =
+            serde_json::from_value(wrapper["result"]["trades"].clone()).unwrap();
+        let (_, trade) = trades.first().unwrap();
+
+        let error = parse_fill_report(
+            "",
+            trade,
+            &usdc_eur_instrument(),
+            AccountId::new("KRAKEN-001"),
+            TS,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Invalid trade_id '' in Kraken spot trade"
         );
     }
 
@@ -2724,6 +2779,23 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "Invalid order_id '' in Kraken futures fill"
+        );
+    }
+
+    #[rstest]
+    fn test_parse_futures_fill_report_fails_on_an_invalid_trade_id() {
+        let json = load_test_json("http_futures_fills.json");
+        let mut response: FuturesFillsResponse = serde_json::from_str(&json).unwrap();
+        let mut fill = response.fills.swap_remove(0);
+        fill.fill_id = String::new();
+
+        let error =
+            parse_futures_fill_report(&fill, &create_mock_perp(), AccountId::new("KRAKEN-001"), TS)
+                .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Invalid trade_id '' in Kraken futures fill"
         );
     }
 

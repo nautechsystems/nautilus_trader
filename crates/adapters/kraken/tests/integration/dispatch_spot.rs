@@ -1584,3 +1584,43 @@ fn test_spot_tracked_amended_carries_static_trigger(
     };
     assert_eq!(updated.trigger_price, Some(Price::from("69000.0")));
 }
+
+#[rstest]
+fn test_spot_execution_ignores_empty_symbol() {
+    let (emitter, mut rx) = test_emitter();
+    let state = Arc::new(WsDispatchState::new());
+    let raw: serde_json::Value = serde_json::from_str(include_str!(
+        "../../test_data/ws_executions_pending_new_doc_example.json"
+    ))
+    .unwrap();
+    let mut exec: KrakenWsExecutionData = serde_json::from_value(raw["data"][0].clone()).unwrap();
+    exec.symbol = Some(String::new());
+
+    dispatch::spot::execution(
+        &exec,
+        &state,
+        &emitter,
+        &instruments_with(make_spot_pair()),
+        &empty_string_map(),
+        &empty_decimal_map(),
+        account_id(),
+        UnixNanos::default(),
+    );
+
+    assert!(drain_events(&mut rx).is_empty());
+}
+
+#[rstest]
+fn test_spot_execution_ignores_invalid_cl_ord_id() {
+    let exec = make_spot_execution(
+        KrakenExecType::New,
+        Some("bad-\u{e9}"),
+        "v-spot-bad-cid",
+        None,
+    );
+
+    let events = dispatch_spot_frames(&[exec], &WsDispatchState::new(), &make_spot_pair());
+
+    let (report, _) = single_report(&events[0]);
+    assert_eq!(report.client_order_id, None);
+}

@@ -65,7 +65,7 @@ use parking_lot::Mutex;
 use rust_decimal::Decimal;
 use spot::SpotOrderShape;
 
-use crate::common::enums::KrakenOrderType;
+use crate::common::{enums::KrakenOrderType, parse::echoed_client_order_id};
 
 const DEDUP_CAPACITY: usize = 10_000;
 
@@ -867,16 +867,17 @@ impl WsDispatchState {
 /// echoed in that form; the truncation map, populated when such an order is
 /// submitted, lets the WebSocket consumer recover the original id. Falls back
 /// to constructing a fresh `ClientOrderId` from the echoed string when no
-/// mapping exists (the order is then treated as external by downstream lookup).
+/// mapping exists (the order is then treated as external by downstream lookup),
+/// or returns `None` when the echoed string is empty or not valid ASCII.
 pub(crate) fn resolve_client_order_id(
     truncated: &str,
     truncated_id_map: &Arc<AtomicMap<String, ClientOrderId>>,
-) -> ClientOrderId {
+) -> Option<ClientOrderId> {
     truncated_id_map
         .load()
         .get(truncated)
         .copied()
-        .unwrap_or_else(|| ClientOrderId::new(truncated))
+        .or_else(|| echoed_client_order_id(Some(truncated)))
 }
 
 /// Synthesizes and emits an `OrderAccepted` event when one has not yet been
@@ -1581,13 +1582,25 @@ mod tests {
         map.insert("trunc-id".to_string(), full);
 
         let resolved = resolve_client_order_id("trunc-id", &map);
-        assert_eq!(resolved, full);
+        assert_eq!(resolved, Some(full));
     }
 
     #[rstest]
     fn test_resolve_client_order_id_falls_back_to_input() {
         let map: Arc<AtomicMap<String, ClientOrderId>> = Arc::new(AtomicMap::new());
         let resolved = resolve_client_order_id("unknown", &map);
-        assert_eq!(resolved.as_str(), "unknown");
+        assert_eq!(
+            resolved.as_ref().map(ClientOrderId::as_str),
+            Some("unknown")
+        );
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::blank("   ")]
+    #[case::non_ascii("invalid-\u{00e9}")]
+    fn test_resolve_client_order_id_returns_none_on_invalid_input(#[case] input: &str) {
+        let map: Arc<AtomicMap<String, ClientOrderId>> = Arc::new(AtomicMap::new());
+        assert_eq!(resolve_client_order_id(input, &map), None);
     }
 }

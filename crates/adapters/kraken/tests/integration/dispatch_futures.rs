@@ -2434,3 +2434,109 @@ fn test_futures_partial_removal_without_client_id_is_skipped() {
         "unresolved partial-fill removal must not emit a terminal report"
     );
 }
+
+fn make_futures_perpetual_for(raw_symbol: &str) -> InstrumentAny {
+    InstrumentAny::CryptoPerpetual(
+        CryptoPerpetual::builder()
+            .instrument_id(InstrumentId::from(format!("{raw_symbol}.KRAKEN").as_str()))
+            .raw_symbol(Symbol::from(raw_symbol))
+            .base_currency(Currency::ETH())
+            .quote_currency(Currency::USD())
+            .settlement_currency(Currency::USD())
+            .is_inverse(false)
+            .price_precision(1)
+            .size_precision(4)
+            .price_increment(Price::from("0.1"))
+            .size_increment(Quantity::from("0.0001"))
+            .ts_event(UnixNanos::default())
+            .ts_init(UnixNanos::default())
+            .build()
+            .unwrap(),
+    )
+}
+
+#[rstest]
+fn test_futures_fills_delta_drops_fill_with_invalid_fill_id() {
+    let (emitter, mut rx) = test_emitter();
+    let state = Arc::new(WsDispatchState::new());
+    let json = include_str!("../../test_data/ws_futures_fills_delta.json");
+    let mut fills_delta: KrakenFuturesFillsDelta = serde_json::from_str(json).unwrap();
+    fills_delta.fills[0].fill_id = String::new();
+
+    dispatch::futures::fills_delta(
+        &fills_delta,
+        &state,
+        &emitter,
+        &instruments_with(make_futures_perpetual_for("PF_ETHUSD")),
+        &empty_string_map(),
+        &empty_string_map(),
+        account_id(),
+        UnixNanos::default(),
+    );
+
+    assert!(drain_events(&mut rx).is_empty());
+}
+
+#[rstest]
+fn test_futures_open_orders_delta_ignores_invalid_cli_ord_id() {
+    let (emitter, mut rx) = test_emitter();
+    let state = Arc::new(WsDispatchState::new());
+    let json = include_str!("../../test_data/ws_futures_open_orders_delta.json");
+    let mut delta: KrakenFuturesOpenOrdersDelta = serde_json::from_str(json).unwrap();
+    delta.order.cli_ord_id = Some("bad-\u{e9}".to_string());
+
+    dispatch::futures::open_orders_delta(
+        &delta,
+        &state,
+        &emitter,
+        &instruments_with(make_futures_perpetual_for("PI_XBTUSD")),
+        &empty_string_map(),
+        &empty_instrument_id_map(),
+        &empty_string_map(),
+        &empty_quantity_map(),
+        account_id(),
+        UnixNanos::default(),
+    );
+
+    let events = drain_events(&mut rx);
+    assert_eq!(events.len(), 1);
+    let ExecutionEvent::Report(ExecutionReport::Order(report)) = &events[0] else {
+        panic!("expected external OrderStatusReport, received {events:?}");
+    };
+    assert_eq!(report.client_order_id, None);
+}
+
+#[rstest]
+fn test_futures_open_orders_cancel_ignores_invalid_cli_ord_id() {
+    let (emitter, mut rx) = test_emitter();
+    let state = Arc::new(WsDispatchState::new());
+    let order_instrument_map = empty_instrument_id_map();
+    order_instrument_map.insert(
+        "v-bad-cancel".to_string(),
+        InstrumentId::from(FUTURES_INSTRUMENT_ID),
+    );
+    let venue_order_qty = empty_quantity_map();
+    venue_order_qty.insert("v-bad-cancel".to_string(), Quantity::from("1.0000"));
+    let cancel =
+        make_open_orders_cancel(Some("user_requested"), Some("bad-\u{e9}"), "v-bad-cancel");
+
+    dispatch::futures::open_orders_cancel(
+        &cancel,
+        &state,
+        &emitter,
+        &empty_string_map(),
+        &order_instrument_map,
+        &empty_string_map(),
+        &venue_order_qty,
+        account_id(),
+        UnixNanos::default(),
+    );
+
+    let events = drain_events(&mut rx);
+    assert_eq!(events.len(), 1);
+    let ExecutionEvent::Report(ExecutionReport::Order(report)) = &events[0] else {
+        panic!("expected external OrderStatusReport, received {events:?}");
+    };
+    assert_eq!(report.client_order_id, None);
+    assert_eq!(report.order_status, OrderStatus::Canceled);
+}
