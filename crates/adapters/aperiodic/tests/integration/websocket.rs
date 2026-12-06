@@ -1441,7 +1441,7 @@ async fn reconnect_merges_parquet_before_buffered_live_rows() {
     let (listener, addr) = listener().await;
     let (history, base_url) = history::peer(18081).await;
     let (objects, object_url) = history::peer(18082).await;
-    let (mut client, mut events) = configured_client(addr, Some(format!("{base_url}/api/v1")));
+    let (mut client, mut events) = configured_client(addr, format!("{base_url}/api/v1"));
     client.connect().await.unwrap();
     client.subscribe(subscription(OHLCV)).unwrap();
     let mut socket = accept(&listener).await;
@@ -1850,7 +1850,7 @@ fn test_failed_sessions_exhaust_reconnect_budget(#[case] acknowledge: bool) {
             }
         });
 
-        let (mut client, mut events) = configured_client(addr, Some(format!("{base_url}/api/v1")));
+        let (mut client, mut events) = configured_client(addr, format!("{base_url}/api/v1"));
         client.connect().await.unwrap();
         client.subscribe(subscription(OHLCV)).unwrap();
         let mut last_id = String::new();
@@ -1966,16 +1966,17 @@ async fn listener() -> (TcpListener, std::net::SocketAddr) {
 }
 
 fn client(addr: std::net::SocketAddr) -> (AperiodicDataClient, Events) {
-    configured_client(addr, None)
+    // Reconnect can request REST history even when a test only drives WebSocket frames
+    configured_client(addr, "http://127.0.0.1:1/api/v1".into())
 }
 
 fn configured_client(
     addr: std::net::SocketAddr,
-    base_url_http: Option<String>,
+    base_url_http: String,
 ) -> (AperiodicDataClient, Events) {
     let (sender, events) = tokio::sync::mpsc::unbounded_channel();
     let config = AperiodicDataClientConfig::builder()
-        .maybe_base_url_http(base_url_http)
+        .base_url_http(base_url_http)
         .base_url_ws(format!("ws://{addr}/v1/stream"))
         .api_key(SecretString::from("local-stream-key"))
         .publish_instrument(false)
