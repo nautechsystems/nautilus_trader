@@ -909,6 +909,8 @@ local policy resolutions from venue-reported outcomes.
 
 ### Order consistency checks
 
+#### Bulk order reports
+
 An open-order check queries all execution clients before running their deferred report processing.
 Each client stays busy until that work finishes or its reports are discarded; other report requests to
 that client fail as already running.
@@ -917,10 +919,12 @@ The timeout starts when the check starts and uses `timeout_reconciliation`
 (`timeout_reconciliation_secs` in Python). The node accepts the batch only before the deadline.
 A batch ready exactly at the deadline is discarded.
 
-Once the batch is accepted, deferred adapter processing and report application run synchronously,
-without another deadline check or cancellation point. Slow processing does not discard accepted reports.
+Once the batch is accepted, deferred adapter processing runs synchronously and can cross the collection
+deadline.
 Discarding a batch or targeted response skips deferred adapter work; it cannot undo state changes an adapter
 makes during collection.
+
+#### Targeted order and fill queries
 
 Targeted follow-up queries use one timeout budget starting when their task starts. For each order, the node
 tries available responsible clients in order and stops at the first matching status. It queries any required
@@ -929,12 +933,20 @@ deferred processing or disposal. A companion fill query releases that client bef
 
 The node accepts each status or fill response only before the original deadline, then runs deferred
 processing.
-A response ready exactly at the deadline is discarded. Accepted results stay under node ownership until
-reconciliation, including after fill timeout, fill error, cancellation, or normal shutdown. Slow processing
-cannot discard accepted results. A canceled or expired status with unaccounted fills stays deferred until
-those fills arrive. Clients requiring authoritative fills defer any status with unaccounted fills.
+A response ready exactly at the deadline is discarded. The node retains accepted results after a fill
+timeout, fill error, or cancellation. A canceled or expired status with unaccounted fills stays deferred
+until those fills arrive. Clients requiring authoritative fills defer any status with unaccounted fills.
 A timed out or canceled task does not resolve orders as missing. Fatal callback failure
 stops further dispatch and discards the retained results.
+
+#### Report application and shutdown
+
+After the open-order batch or targeted follow-up queries finish, the node dispatches the execution events
+already queued before applying the results. Later arrivals are dispatched after the results.
+When `delay_post_stop` expires, the node discards any unapplied open-order results. It applies retained
+targeted results that include an order report only when it has dispatched the preceding execution events.
+
+#### Order status outcomes
 
 The table below applies when cache state differs from venue state. A missing open-order report does not by
 itself prove a pending modify or cancel outcome. Thus, these checks leave those states unresolved until

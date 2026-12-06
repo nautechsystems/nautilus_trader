@@ -140,7 +140,7 @@ use crate::{
     dispatch::drain_callbacks,
     execution::{
         client::LiveExecutionClient,
-        manager::{ExecutionManager, ExecutionManagerConfig, TargetedOrderQuery},
+        manager::{ExecutionManager, ExecutionManagerConfig},
     },
     runner::{AsyncRunner, AsyncRunnerChannels, PendingRunnerEvent},
     socket::{SocketReconnectLookup, SocketReconnectRegistry},
@@ -167,9 +167,8 @@ pub use metrics::{
 };
 use queue::{QueueMonitor, QueueStateTransition};
 use reconciliation::{
-    OpenOrderReportCollection, OpenOrderReportTask, PositionFillReportResult, PositionReportTask,
-    PositionReportTaskResult, ReconciliationCheckIntervals, ReconciliationCheckState,
-    ReportTaskOutcome, TargetedOrderReportTask,
+    OrderReportTask, PositionFillReportResult, PositionReportTask, PositionReportTaskResult,
+    ReconciliationCheckIntervals, ReconciliationCheckState, ReportTaskOutcome,
 };
 use state::{EngineConnectionStatus, RunningTransition};
 pub use state::{LiveNodeHandle, NodeRunMode, NodeState};
@@ -1519,8 +1518,7 @@ impl LiveNode {
 
         // Running phase: runs until shutdown deadline expires
         let mut residual_events = 0_usize;
-        let mut open_order_report_task: Option<OpenOrderReportTask> = None;
-        let mut targeted_order_report_task: Option<TargetedOrderReportTask> = None;
+        let mut order_report_task = None;
         let mut position_report_task: Option<PositionReportTask> = None;
 
         let metrics_start = dst::time::Instant::now();
@@ -1574,6 +1572,7 @@ impl LiveNode {
                 }
                 () = async {
                     match shutdown_deadline {
+                        Some(deadline) if dst::time::Instant::now() >= deadline => {}
                         Some(deadline) => dst::time::sleep_until(deadline).await,
                         None => std::future::pending::<()>().await,
                     }
@@ -1581,73 +1580,29 @@ impl LiveNode {
                     break Ok(());
                 }
                 () = std::future::ready(()), if callbacks_pending => {},
-                result = async {
-                    match open_order_report_task.as_mut() {
-                        Some(task) => task.future.as_mut().await,
-                        None => std::future::pending::<ReportTaskOutcome<OpenOrderReportCollection>>().await,
-                    }
-                }, if open_order_report_task.is_some() => {
+                () = std::future::ready(()), if matches!(
+                    order_report_task,
+                    Some(OrderReportTask::Pending { exec_events_remaining: 0, .. })
+                ) => {
                     let maintenance_start = dst::time::Instant::now();
 
-                    drop(open_order_report_task.take());
-
-                    match result {
-                        ReportTaskOutcome::Completed(result) => {
-                            let result = result.finish();
-                            self.drain_exec_events_before_reconciliation(receivers.exec_evt);
-                            let client_refs = self
-                                .exec_clients
-                                .iter()
-                                .map(|client| client as &dyn ExecutionClient)
-                                .collect::<Vec<_>>();
-                            let reconciliation = self.exec_manager.reconcile_open_order_reports(
-                                &result.check,
-                                result.reports,
-                                &result.queried_clients,
-                                &result.failed_clients,
-                                &client_refs,
-                            );
-                            self.process_reconciliation_events(&reconciliation.events);
-                            if !reconciliation.targeted_queries.is_empty() {
-                                if is_shutting_down {
-                                    let planned_client_order_ids = reconciliation
-                                        .targeted_queries
-                                        .iter()
-                                        .map(TargetedOrderQuery::client_order_id)
-                                        .collect::<Vec<_>>();
-                                    self.cleanup_cancelled_report_tasks(
-                                        &planned_client_order_ids,
-                                    );
-                                } else {
-                                    targeted_order_report_task = Some(
-                                        self.start_targeted_order_report_check(
-                                            reconciliation.targeted_queries,
-                                        ),
-                                    );
-                                }
-                            }
-                        }
-                        ReportTaskOutcome::TimedOut => {
-                            log::warn!(
-                                "Open-order report collection expired after {:?}",
-                                self.config.timeout_reconciliation,
-                            );
-                        }
+                    if let Some(OrderReportTask::Pending { result, .. }) = order_report_task.take() {
+                        order_report_task = self.apply_order_report_result(result, is_shutting_down);
                     }
                     record_runner_maintenance(&metrics, maintenance_start, metrics_start);
                 }
-                result = async {
-                    match targeted_order_report_task.as_mut() {
-                        Some(task) => task.future.as_mut().await,
-                        None => std::future::pending::<ReportTaskOutcome<()>>().await,
-                    }
-                }, if targeted_order_report_task.is_some() => {
-                    let maintenance_start = dst::time::Instant::now();
-
-                    if let Some(task) = targeted_order_report_task.take() {
-                        self.drain_exec_events_before_reconciliation(receivers.exec_evt);
-                        self.complete_targeted_order_report_check(task, &result);
-                    }
+                (result, maintenance_start) = OrderReportTask::collect(
+                    &mut order_report_task,
+                    self.config.timeout_reconciliation,
+                ), if matches!(
+                    order_report_task,
+                    Some(OrderReportTask::Open(_) | OrderReportTask::Targeted(_))
+                ) => {
+                    // Include execution events emitted by report continuations in the prefix
+                    order_report_task = result.map(|result| OrderReportTask::Pending {
+                        result,
+                        exec_events_remaining: receivers.exec_evt.len(),
+                    });
                     record_runner_maintenance(&metrics, maintenance_start, metrics_start);
                 }
                 result = async {
@@ -1716,8 +1671,7 @@ impl LiveNode {
                             last_inflight_check: &mut last_inflight_check,
                             last_open_check: &mut last_open_check,
                             last_position_check: &mut last_position_check,
-                            open_order_report_task: &mut open_order_report_task,
-                            targeted_order_report_task: &mut targeted_order_report_task,
+                            order_report_task: &mut order_report_task,
                             position_report_task: &mut position_report_task,
                         };
 
@@ -1812,6 +1766,11 @@ impl LiveNode {
                     }
 
                     evt.dispatch(|evt| self.process_exec_event(evt));
+                    if let Some(OrderReportTask::Pending { exec_events_remaining, .. }) =
+                        order_report_task.as_mut()
+                    {
+                        *exec_events_remaining -= 1;
+                    }
                     record_runner_dispatch(
                         &metrics,
                         SystemChannel::ExecEvents,
@@ -1908,10 +1867,11 @@ impl LiveNode {
             log::debug!("Processed {residual_events} residual events during shutdown");
         }
 
+        let exec_events_queued = receivers.exec_evt.len();
         self.cancel_report_tasks(
-            &mut open_order_report_task,
-            &mut targeted_order_report_task,
+            order_report_task,
             &mut position_report_task,
+            exec_events_queued,
             dispatch_result.is_ok(),
         );
 
@@ -2084,15 +2044,6 @@ impl LiveNode {
             && !external_ingress.is_closed()
         {
             external_ingress.close();
-        }
-    }
-
-    fn drain_exec_events_before_reconciliation(
-        &mut self,
-        exec_evt_rx: &mut tokio::sync::mpsc::UnboundedReceiver<DispatchMessage<ExecutionEvent>>,
-    ) {
-        while let Ok(event) = exec_evt_rx.try_recv() {
-            event.dispatch(|event| self.process_exec_event(event));
         }
     }
 
@@ -3770,7 +3721,7 @@ mod tests {
     use crate::{
         execution::{
             client::LiveExecutionClient,
-            manager::{PositionFillReportQuery, ReportClientCoverage, SourcedOrderStatusReport},
+            manager::{PositionFillReportQuery, ReportClientCoverage},
             submission::{
                 SubmissionRecoveryExhausted, SubmissionRecoveryPolicy, SubmissionRecoverySource,
             },
@@ -5188,106 +5139,6 @@ mod tests {
 
         assert!(fill.reconciliation);
         assert!(is_recent_fill(&node, &fill));
-    }
-
-    #[rstest]
-    fn test_drain_exec_events_before_reconciliation_applies_real_fill_first() {
-        let (mut node, fill_event, instrument) = recent_fill_test_fixture("DeferredFillNode");
-
-        let OrderEventAny::Filled(fill) = fill_event else {
-            unreachable!();
-        };
-
-        let account_id = fill.account_id;
-        let venue_order_id = fill.venue_order_id;
-        let client_id = ClientId::from("TEST-EVIDENCE");
-        node.kernel
-            .exec_engine
-            .borrow_mut()
-            .register_client(Box::new(StubExecutionClient::new(
-                client_id,
-                account_id,
-                instrument.id().venue,
-                OmsType::Netting,
-                None,
-            )))
-            .unwrap();
-
-        let report = FillReport::new(
-            account_id,
-            instrument.id(),
-            venue_order_id,
-            fill.trade_id,
-            fill.order_side,
-            fill.last_qty,
-            fill.last_px,
-            fill.commission.unwrap(),
-            fill.liquidity_side,
-            Some(fill.client_order_id),
-            None,
-            fill.ts_event,
-            fill.ts_init,
-            None,
-        );
-
-        let (exec_evt_tx, mut exec_evt_rx) =
-            tokio::sync::mpsc::unbounded_channel::<DispatchMessage<ExecutionEvent>>();
-        exec_evt_tx
-            .send(ExecutionEvent::Report(ExecutionReport::Fill(Box::new(report))).into())
-            .unwrap();
-
-        node.drain_exec_events_before_reconciliation(&mut exec_evt_rx);
-
-        assert!(exec_evt_rx.try_recv().is_err());
-        let order = node
-            .kernel
-            .cache
-            .borrow()
-            .order_owned(&fill.client_order_id)
-            .unwrap();
-        assert_eq!(order.filled_qty(), fill.last_qty);
-        assert_eq!(order.trade_ids(), &[&fill.trade_id]);
-
-        let report = OrderStatusReport::new(
-            account_id,
-            instrument.id(),
-            Some(fill.client_order_id),
-            venue_order_id,
-            OrderSide::Buy.into(),
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            OrderStatus::PartiallyFilled,
-            Quantity::from("10.0"),
-            fill.last_qty,
-            UnixNanos::from(1_000),
-            UnixNanos::from(1_000),
-            UnixNanos::from(1_000),
-            None,
-        )
-        .with_avg_px(dec!(100.0));
-        let engine = node.kernel.exec_engine.borrow();
-        let clients = engine.get_all_clients();
-        let check = node
-            .exec_manager
-            .prepare_open_order_report_check(UUID4::new(), &clients);
-        let reconciliation = node.exec_manager.reconcile_open_order_reports(
-            &check,
-            vec![SourcedOrderStatusReport { client_id, report }],
-            &IndexSet::new(),
-            &IndexSet::new(),
-            &clients,
-        );
-        drop(engine);
-        node.process_reconciliation_events(&reconciliation.events);
-
-        let order = node
-            .kernel
-            .cache
-            .borrow()
-            .order_owned(&fill.client_order_id)
-            .unwrap();
-        assert_eq!(order.filled_qty(), fill.last_qty);
-        assert_eq!(order.trade_ids(), &[&fill.trade_id]);
     }
 
     #[rstest]
@@ -7954,8 +7805,7 @@ mod tests {
         let mut last_inflight_check = dst::time::Instant::now();
         let mut last_open_check = last_inflight_check;
         let mut last_position_check = last_inflight_check;
-        let mut open_order_report_task = None;
-        let mut targeted_order_report_task = None;
+        let mut order_report_task = None;
         let mut position_report_task = None;
 
         for check in 1..=3 {
@@ -7971,8 +7821,7 @@ mod tests {
                     last_inflight_check: &mut last_inflight_check,
                     last_open_check: &mut last_open_check,
                     last_position_check: &mut last_position_check,
-                    open_order_report_task: &mut open_order_report_task,
-                    targeted_order_report_task: &mut targeted_order_report_task,
+                    order_report_task: &mut order_report_task,
                     position_report_task: &mut position_report_task,
                 },
             );
@@ -8492,8 +8341,7 @@ mod tests {
         let mut last_inflight_check = last;
         let mut last_open_check = last;
         let mut last_position_check = last;
-        let mut open_order_report_task = None;
-        let mut targeted_order_report_task = None;
+        let mut order_report_task = None;
         let mut position_report_task = None;
 
         node.run_reconciliation_checks(
@@ -8507,8 +8355,7 @@ mod tests {
                 last_inflight_check: &mut last_inflight_check,
                 last_open_check: &mut last_open_check,
                 last_position_check: &mut last_position_check,
-                open_order_report_task: &mut open_order_report_task,
-                targeted_order_report_task: &mut targeted_order_report_task,
+                order_report_task: &mut order_report_task,
                 position_report_task: &mut position_report_task,
             },
         );
@@ -8516,8 +8363,7 @@ mod tests {
         let commands = trading_commands.borrow();
 
         assert!(commands.is_empty());
-        assert!(open_order_report_task.is_none());
-        assert!(targeted_order_report_task.is_none());
+        assert!(order_report_task.is_none());
         assert!(position_report_task.is_none());
 
         ExecutionEngine::register_msgbus_handlers(&node.kernel.exec_engine);
@@ -8556,8 +8402,7 @@ mod tests {
         let mut last_inflight = last;
         let mut last_open = last;
         let mut last_position = last;
-        let mut open_task = None;
-        let mut targeted_task = None;
+        let mut order_report_task = None;
         let mut position_task = None;
 
         node.run_reconciliation_checks(
@@ -8579,8 +8424,7 @@ mod tests {
                 last_inflight_check: &mut last_inflight,
                 last_open_check: &mut last_open,
                 last_position_check: &mut last_position,
-                open_order_report_task: &mut open_task,
-                targeted_order_report_task: &mut targeted_task,
+                order_report_task: &mut order_report_task,
                 position_report_task: &mut position_task,
             },
         );
@@ -8594,10 +8438,14 @@ mod tests {
 
             let result = result.finish();
             assert!(result.reports.is_empty());
-            assert!(open_task.is_none());
+            assert!(order_report_task.is_none());
             (result.queried_clients, result.failed_clients)
         } else {
-            let ReportTaskOutcome::Completed(result) = open_task.unwrap().future.await else {
+            let Some(OrderReportTask::Open(future)) = order_report_task else {
+                panic!("expected an open-order task");
+            };
+
+            let ReportTaskOutcome::Completed(result) = future.await else {
                 panic!("order collection should complete despite one client failure");
             };
 
@@ -8610,7 +8458,6 @@ mod tests {
 
         assert_eq!(queried_clients, IndexSet::from([failed_id, healthy_id]));
         assert_eq!(failed_clients, IndexSet::from([failed_id]));
-        assert!(targeted_task.is_none());
     }
 
     #[rstest]
@@ -8629,8 +8476,7 @@ mod tests {
         let mut last_inflight = last;
         let mut last_open = last;
         let mut last_position = last;
-        let mut open_task = None;
-        let mut targeted_task = None;
+        let mut order_report_task = None;
         let mut position_task = None;
 
         node.run_reconciliation_checks(
@@ -8656,8 +8502,7 @@ mod tests {
                 last_inflight_check: &mut last_inflight,
                 last_open_check: &mut last_open,
                 last_position_check: &mut last_position,
-                open_order_report_task: &mut open_task,
-                targeted_order_report_task: &mut targeted_task,
+                order_report_task: &mut order_report_task,
                 position_report_task: &mut position_task,
             },
         );
@@ -8666,9 +8511,81 @@ mod tests {
             (last_inflight, last_open, last_position),
             (last, last, last)
         );
-        assert!(open_task.is_none());
-        assert!(targeted_task.is_none());
+        assert!(order_report_task.is_none());
         assert!(position_task.is_none());
+    }
+
+    #[rstest]
+    #[cfg_attr(
+        not(all(feature = "simulation", madsim)),
+        tokio::test(start_paused = true)
+    )]
+    #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+    async fn test_reconciliation_defers_inflight_timeout_until_execution_prefix_dispatches() {
+        let config = crate::config::LiveExecutionEngineConfig {
+            inflight_check_threshold_ms: 0,
+            inflight_check_retries: 1,
+            submission_recovery_policy: SubmissionRecoveryPolicy::ResolveLocally,
+            ..Default::default()
+        };
+
+        let (mut node, order, _) = venue_evidence_node_with_config(config, OrderType::Limit, true);
+        let id = order.client_order_id();
+        let last = dst::time::Instant::now();
+        let mut last_inflight = last;
+        let mut last_open = last;
+        let mut last_position = last;
+
+        let result = reconciliation::OrderReportResult::Targeted {
+            planned_client_order_ids: Vec::new(),
+            results: Vec::new(),
+        };
+
+        let mut order_report_task = Some(OrderReportTask::Pending {
+            result,
+            exec_events_remaining: 1,
+        });
+
+        let mut position_report_task = None;
+        advance_clock(Duration::from_millis(1)).await;
+
+        node.run_reconciliation_checks(
+            dst::time::Instant::now(),
+            ReconciliationCheckIntervals {
+                inflight: Duration::from_millis(1),
+                open: Duration::ZERO,
+                position: Duration::ZERO,
+            },
+            &mut ReconciliationCheckState {
+                last_inflight_check: &mut last_inflight,
+                last_open_check: &mut last_open,
+                last_position_check: &mut last_position,
+                order_report_task: &mut order_report_task,
+                position_report_task: &mut position_report_task,
+            },
+        );
+
+        let acceptance = TestOrderEventStubs::accepted(
+            &order,
+            AccountId::from("TEST-001"),
+            VenueOrderId::from("V-VENUE-EVIDENCE"),
+        );
+        node.process_exec_event(ExecutionEvent::Order(acceptance));
+
+        let order = node.kernel.cache.borrow().order_owned(&id).unwrap();
+        let events = order
+            .events()
+            .into_iter()
+            .map(OrderEventAny::event_type)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            events,
+            [
+                OrderEventType::Initialized,
+                OrderEventType::Submitted,
+                OrderEventType::Accepted,
+            ],
+        );
     }
 
     fn insert_accepted_limit_order_in_node(
@@ -8715,6 +8632,11 @@ mod tests {
         };
 
         let node = LiveNode::build(name.to_string(), Some(config)).unwrap();
+        let (fill, instrument) = insert_recent_fill_order(&node);
+        (node, fill, instrument)
+    }
+
+    fn insert_recent_fill_order(node: &LiveNode) -> (OrderEventAny, InstrumentAny) {
         let account_id = AccountId::from("TEST-001");
         let client_id = ClientId::from("TEST-RECENT-FILL");
         let client_order_id = ClientOrderId::from("O-RECENT-FILL");
@@ -8726,7 +8648,7 @@ mod tests {
             .add_instrument(instrument.clone())
             .unwrap();
         insert_accepted_limit_order_in_node(
-            &node,
+            node,
             account_id,
             client_id,
             instrument.id(),
@@ -8752,7 +8674,7 @@ mod tests {
             Some(account_id),
         );
 
-        (node, fill, instrument)
+        (fill, instrument)
     }
 
     fn apply_inferred_position_fill(node: &mut LiveNode, fill_report: &FillReport) {
@@ -12879,6 +12801,388 @@ mod tests {
         use super::*;
         use crate::config::LiveExecutionEngineConfig;
 
+        #[cfg(not(madsim))]
+        enum PrefixReportSource {
+            Open,
+            Targeted,
+            TargetedCollecting,
+            TargetedWorker,
+        }
+
+        #[cfg(not(madsim))]
+        #[rstest]
+        #[case::open(PrefixReportSource::Open, None, "99.0")]
+        #[case::targeted(PrefixReportSource::Targeted, None, "99.0")]
+        #[case::targeted_worker(PrefixReportSource::TargetedWorker, None, "99.0")]
+        #[case::stop_open(PrefixReportSource::Open, Some(Duration::ZERO), "100.0")]
+        #[case::stop_targeted(PrefixReportSource::Targeted, Some(Duration::ZERO), "100.0")]
+        #[case::stop_targeted_collecting(
+            PrefixReportSource::TargetedCollecting,
+            Some(Duration::ZERO),
+            "100.0"
+        )]
+        #[case::grace_expires_in_final_dispatch(
+            PrefixReportSource::Open,
+            Some(Duration::from_millis(2)),
+            "100.0"
+        )]
+        #[case::targeted_grace_expires_in_final_dispatch(
+            PrefixReportSource::Targeted,
+            Some(Duration::from_millis(2)),
+            "99.0"
+        )]
+        #[tokio::test(start_paused = true)]
+        async fn test_order_reconciliation_dispatches_execution_prefix(
+            #[case] source: PrefixReportSource,
+            #[case] stop_delay: Option<Duration>,
+            #[case] expected_price: &str,
+        ) {
+            let worker = matches!(source, PrefixReportSource::TargetedWorker);
+            if worker {
+                tokio::time::resume();
+            }
+
+            let grace_period = stop_delay.unwrap_or_default();
+
+            let config = LiveNodeConfig {
+                exec_engine: LiveExecutionEngineConfig {
+                    reconciliation: false,
+                    inflight_check_interval_ms: 0,
+                    open_check_interval_secs: Some(0.1),
+                    open_check_lookback_mins: None,
+                    open_check_threshold_ms: 0,
+                    open_check_missing_retries: 1,
+                    max_single_order_queries_per_cycle: 2,
+                    single_order_query_delay_ms: 0,
+                    ..Default::default()
+                },
+                delay_post_stop: grace_period,
+                ..Default::default()
+            };
+
+            let mut node = LiveNode::build("OrderReportPrefix".to_string(), Some(config)).unwrap();
+            let (fill, instrument) = insert_recent_fill_order(&node);
+
+            let OrderEventAny::Filled(fill) = fill else {
+                unreachable!();
+            };
+
+            let balance = AccountBalance::new(
+                Money::from("1000000 USDT"),
+                Money::zero(Currency::USDT()),
+                Money::from("1000000 USDT"),
+            );
+
+            let account = AccountAny::Margin(MarginAccount::new(
+                AccountState::new(
+                    fill.account_id,
+                    AccountType::Margin,
+                    vec![balance],
+                    Vec::new(),
+                    true,
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    UnixNanos::default(),
+                    Some(Currency::USDT()),
+                ),
+                true,
+            ));
+            node.kernel.cache.borrow_mut().add_account(account).unwrap();
+
+            let client_id = ClientId::from("TEST-RECENT-FILL");
+            let client_order_id = fill.client_order_id;
+            let pending_order_id = matches!(source, PrefixReportSource::TargetedCollecting)
+                .then(|| ClientOrderId::from("O-WAITING"));
+
+            if let Some(pending_order_id) = pending_order_id {
+                insert_accepted_limit_order_in_node(
+                    &node,
+                    fill.account_id,
+                    client_id,
+                    instrument.id(),
+                    pending_order_id,
+                    VenueOrderId::from("V-WAITING"),
+                );
+            }
+
+            let trade_id = fill.trade_id;
+            let filled_qty = fill.last_qty;
+            let original_price = Price::from("100.0");
+            let reported_price = Price::from("99.0");
+            let report = OrderStatusReport::new(
+                fill.account_id,
+                instrument.id(),
+                Some(client_order_id),
+                fill.venue_order_id,
+                Some(fill.order_side),
+                OrderType::Limit,
+                TimeInForce::Gtc,
+                OrderStatus::PartiallyFilled,
+                Quantity::from("10.0"),
+                filled_qty,
+                fill.ts_init,
+                fill.ts_init,
+                fill.ts_init,
+                None,
+            )
+            .with_price(reported_price)
+            .with_avg_px(fill.last_px.as_decimal());
+
+            let fill = FillReport::new(
+                fill.account_id,
+                instrument.id(),
+                fill.venue_order_id,
+                trade_id,
+                fill.order_side,
+                filled_qty,
+                fill.last_px,
+                fill.commission.unwrap(),
+                fill.liquidity_side,
+                Some(client_order_id),
+                None,
+                fill.ts_event,
+                fill.ts_init,
+                None,
+            );
+
+            let (account_events, fill_index) = if grace_period.is_zero() {
+                (DISPATCHES_PER_YIELD, DISPATCHES_PER_YIELD)
+            } else {
+                (3, 2)
+            };
+
+            let mut events = (0..account_events)
+                .map(prefix_account_event)
+                .collect::<Vec<_>>();
+            let fill_event = ExecutionEvent::Report(ExecutionReport::Fill(Box::new(fill)));
+            events.insert(fill_index, fill_event);
+
+            let client = LiveExecutionClient::new(Box::new(PrefixReportClient {
+                client_id,
+                report,
+                targeted: !matches!(source, PrefixReportSource::Open),
+                worker,
+                pending_order_id,
+                connected: false,
+                events: RefCell::new(events),
+            }));
+
+            node.kernel
+                .exec_engine
+                .borrow_mut()
+                .register_client(Box::new(client.clone()))
+                .unwrap();
+            node.exec_clients.push(client);
+
+            let cache = node.kernel.cache();
+            let observations = Rc::new(RefCell::new(Vec::new()));
+            let (send_stop, stop_signal) = tokio::sync::oneshot::channel();
+            let send_stop = Cell::new(Some(send_stop));
+
+            let stop_in_prefix = stop_delay.is_some();
+            let stop_index = stop_delay.map_or(account_events, |_| 0);
+
+            let handle = node.handle();
+            let observed = Rc::clone(&observations);
+            msgbus::register_account_state_endpoint(
+                MessagingSwitchboard::portfolio_update_account(),
+                TypedHandler::from(move |event: &AccountState| {
+                    let index = usize::try_from(event.ts_event.as_u64()).unwrap();
+                    let order = cache.borrow().order_owned(&client_order_id).unwrap();
+                    observed.borrow_mut().push((index, order, handle.state()));
+                    if index == 0 {
+                        let event = prefix_account_event(account_events);
+                        get_exec_event_sender().send(event).unwrap();
+                    }
+
+                    if index == stop_index {
+                        send_stop.take().unwrap().send(()).unwrap();
+                    }
+
+                    if !grace_period.is_zero() && index == account_events - 1 {
+                        // Advance the clock inside the handler before Tokio can service its timers
+                        let _ = tokio::time::advance(grace_period).now_or_never();
+                    }
+                }),
+            );
+
+            let run = node.run_loop(async { stop_signal.await.unwrap() }, false);
+            tokio::time::timeout(Duration::from_secs(5), run)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let expected_price = Price::from(expected_price);
+
+            let observed = observations.borrow();
+            assert_eq!(
+                observed.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+                (0..=account_events).collect::<Vec<_>>(),
+            );
+            assert!(
+                observed[..account_events]
+                    .iter()
+                    .all(|entry| entry.1.price() == Some(original_price))
+            );
+            let (_, late_order, late_state) = &observed[account_events];
+            assert_eq!(late_order.price(), Some(expected_price));
+            assert_eq!(late_order.filled_qty(), filled_qty);
+            assert_eq!(late_order.trade_ids(), &[&trade_id]);
+
+            if !grace_period.is_zero() {
+                assert_eq!(observed[account_events - 1].2, NodeState::ShuttingDown);
+                assert_eq!(*late_state, NodeState::Stopped);
+            } else if stop_in_prefix {
+                assert_eq!(observed[1].2, NodeState::Stopped);
+            }
+
+            let order = node
+                .kernel
+                .cache
+                .borrow()
+                .order_owned(&client_order_id)
+                .unwrap();
+            assert_eq!(order.filled_qty(), filled_qty);
+            assert_eq!(order.trade_ids(), &[&trade_id]);
+            assert_eq!(order.price(), Some(expected_price));
+            assert_eq!(node.state(), NodeState::Stopped);
+        }
+
+        #[cfg(not(madsim))]
+        fn prefix_account_event(index: usize) -> ExecutionEvent {
+            let ExecutionEvent::Account(mut event) = stub_account_event() else {
+                unreachable!();
+            };
+
+            event.ts_event = UnixNanos::from(index as u64);
+            ExecutionEvent::Account(event)
+        }
+
+        #[cfg(not(madsim))]
+        struct PrefixReportClient {
+            client_id: ClientId,
+            report: OrderStatusReport,
+            targeted: bool,
+            worker: bool,
+            pending_order_id: Option<ClientOrderId>,
+            connected: bool,
+            events: RefCell<Vec<ExecutionEvent>>,
+        }
+
+        #[cfg(not(madsim))]
+        #[async_trait::async_trait(?Send)]
+        impl ExecutionClient for PrefixReportClient {
+            fn client_id(&self) -> ClientId {
+                self.client_id
+            }
+
+            fn account_id(&self) -> AccountId {
+                self.report.account_id
+            }
+
+            fn venue(&self) -> Venue {
+                self.report.instrument_id.venue
+            }
+
+            fn oms_type(&self) -> OmsType {
+                OmsType::Netting
+            }
+
+            fn is_connected(&self) -> bool {
+                self.connected
+            }
+
+            async fn connect(&mut self) -> anyhow::Result<()> {
+                self.connected = true;
+                Ok(())
+            }
+
+            async fn disconnect(&mut self) -> anyhow::Result<()> {
+                self.connected = false;
+                Ok(())
+            }
+
+            fn get_account(&self) -> Option<AccountAny> {
+                None
+            }
+
+            fn start(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn stop(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn generate_account_state(
+                &self,
+                _: Vec<AccountBalance>,
+                _: Vec<MarginBalance>,
+                _: bool,
+                _: UnixNanos,
+                _: Option<Params>,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            async fn generate_order_status_reports(
+                &self,
+                _: &GenerateOrderStatusReports,
+            ) -> anyhow::Result<Vec<OrderStatusReport>> {
+                if self.targeted {
+                    return Ok(Vec::new());
+                }
+
+                emit_prefix_events(self.events.take());
+                Ok(vec![self.report.clone()])
+            }
+
+            async fn generate_order_status_report(
+                &self,
+                command: &GenerateOrderStatusReport,
+            ) -> anyhow::Result<Option<OrderStatusReport>> {
+                assert!(self.targeted);
+
+                if self.pending_order_id.is_some()
+                    && self.pending_order_id == command.client_order_id
+                {
+                    return std::future::pending().await;
+                }
+
+                assert_eq!(command.client_order_id, self.report.client_order_id);
+                emit_prefix_events(self.events.take());
+                Ok(Some(self.report.clone()))
+            }
+
+            fn generate_order_status_report_task(
+                &self,
+                command: &GenerateOrderStatusReport,
+            ) -> Option<ExecutionReportTask<Option<OrderStatusReport>>> {
+                if !self.worker {
+                    return None;
+                }
+
+                assert_eq!(command.client_order_id, self.report.client_order_id);
+                let report = self.report.clone();
+                let events = self.events.take();
+                Some(ExecutionReportTask::new(
+                    async move { Ok(Some(report)) },
+                    move |report| {
+                        emit_prefix_events(events);
+                        Ok(report)
+                    },
+                ))
+            }
+        }
+
+        #[cfg(not(madsim))]
+        fn emit_prefix_events(events: Vec<ExecutionEvent>) {
+            let sender = get_exec_event_sender();
+            for event in events {
+                sender.send(event).unwrap();
+            }
+        }
+
         #[rstest]
         #[case::before(-1)]
         #[case::exact(0)]
@@ -12913,7 +13217,7 @@ mod tests {
             let (mut task, deadline) = start_bulk_report_check(&mut node);
 
             while !second_started.get() {
-                assert!(task.future.as_mut().now_or_never().is_none());
+                assert!(task.as_mut().now_or_never().is_none());
                 tokio::task::yield_now().await;
             }
 
@@ -12932,7 +13236,7 @@ mod tests {
             tokio::time::advance(remaining).await;
             assert_eq!(dst::time::Instant::now(), boundary);
             release.notify_one();
-            let outcome = task.future.await;
+            let outcome = task.await;
             if offset_ns < 0 {
                 let ReportTaskOutcome::Completed(collection) = outcome else {
                     panic!("batch before deadline is accepted")
@@ -12993,7 +13297,7 @@ mod tests {
 
             let (task, _) = start_bulk_report_check(&mut node);
 
-            let ReportTaskOutcome::Completed(collection) = task.future.await else {
+            let ReportTaskOutcome::Completed(collection) = task.await else {
                 panic!("collection is accepted")
             };
 
@@ -13117,7 +13421,9 @@ mod tests {
                     let mut task = node.start_targeted_order_report_check(result.targeted_queries);
                     let outcome = task.future.as_mut().await;
                     assert!(matches!(outcome, ReportTaskOutcome::TimedOut));
-                    node.complete_targeted_order_report_check(task, &outcome);
+                    let result = task.complete(&outcome, node.config.timeout_reconciliation);
+                    drop(task);
+                    assert!(node.apply_order_report_result(result, false).is_none());
                     assert_eq!(
                         node.exec_manager.recon_check_retry_count(&client_order_id),
                         0
@@ -13142,14 +13448,13 @@ mod tests {
 
         fn start_bulk_report_check(
             node: &mut LiveNode,
-        ) -> (OpenOrderReportTask, dst::time::Instant) {
+        ) -> (reconciliation::OpenOrderReportFuture, dst::time::Instant) {
             let deadline = dst::time::Instant::now() + node.config.timeout_reconciliation;
             let now = dst::time::Instant::now();
             let mut last_inflight = now;
             let mut last_open = now.checked_sub(Duration::from_secs(1)).unwrap();
             let mut last_position = now;
-            let mut open_task = None;
-            let mut targeted_task = None;
+            let mut order_report_task = None;
             let mut position_task = None;
             node.run_reconciliation_checks(
                 now,
@@ -13162,13 +13467,16 @@ mod tests {
                     last_inflight_check: &mut last_inflight,
                     last_open_check: &mut last_open,
                     last_position_check: &mut last_position,
-                    open_order_report_task: &mut open_task,
-                    targeted_order_report_task: &mut targeted_task,
+                    order_report_task: &mut order_report_task,
                     position_report_task: &mut position_task,
                 },
             );
 
-            (open_task.unwrap(), deadline)
+            let Some(OrderReportTask::Open(future)) = order_report_task else {
+                panic!("expected an open-order task");
+            };
+
+            (future, deadline)
         }
 
         fn deadline_order_report(index: usize) -> OrderStatusReport {
