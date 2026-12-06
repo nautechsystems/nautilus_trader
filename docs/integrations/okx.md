@@ -1981,8 +1981,9 @@ See [USD to USDC spot migration](#usd-to-usdc-spot-migration) for `spot_trade_qu
 ### HTTP retries
 
 `http_timeout_secs` bounds each attempt. The total retry budget, including requests and backoff, is
-`max(180, http_timeout_secs)` seconds. The budget can end before `max_retries` is reached. Order
-submissions, algo amendments and cancels, and spread cancels send once.
+`max(180, http_timeout_secs)` seconds. The budget can end before `max_retries` is reached. The HTTP
+client sends order submissions, amendments, algo cancels, and spread cancels once. Regular HTTP
+cancels can retry. The transport can resend requests that HTTP/2 reports as unprocessed.
 
 `retry_delay_initial_ms` must be positive, and `retry_delay_max_ms` must be at least the initial delay
 and fit the supported backoff duration. These constraints also apply when `max_retries=0`.
