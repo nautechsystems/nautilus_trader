@@ -214,30 +214,22 @@ fn process_mass_status_for_reconciliation_inner(
             last_zero_crossing_ts,
             current_lifecycle_fills: _,
         } => {
-            // Working orders and orders with current fills keep their earlier trades as
-            // order-only: those trades settle the order without changing the current position.
-            fill_map.retain(|id, fills| {
-                if fills
+            // Drop orders filled entirely before the current lifecycle. A spanning order keeps
+            // its earlier fills as order-only: they settle its filled quantity, not the position
+            fill_map.retain(|_, fills| {
+                if !fills
                     .iter()
-                    .all(|f| f.ts_event.as_u64() <= last_zero_crossing_ts)
+                    .any(|f| f.ts_event.as_u64() > last_zero_crossing_ts)
                 {
-                    if !order_map.get(id).is_some_and(|order| {
-                        order.account_id == account_id
-                            && (order.order_status.is_open() || order.order_status.is_inflight())
-                    }) {
-                        return false;
-                    }
-
-                    fills.retain(|fill| fill.account_id == account_id);
+                    return false;
                 }
-
                 order_only_fill_keys.extend(
                     fills
                         .iter()
                         .filter(|f| f.ts_event.as_u64() <= last_zero_crossing_ts)
                         .map(|f| (f.account_id, f.instrument_id, f.trade_id)),
                 );
-                !fills.is_empty()
+                true
             });
 
             // Keep only orders that have fills or are still working
@@ -858,10 +850,19 @@ fn extract_fills_for_instrument(
         }
     }
 
+    let recovers_pending_cancel_fills = order_map.values().any(|order| {
+        order.account_id == mass_status.account_id
+            && order.order_status == OrderStatus::PendingCancel
+    });
+
     // Extract fills
     for (venue_order_id, fill_reports) in mass_status.fill_reports() {
         for fill in fill_reports {
             if fill.instrument_id == instrument_id {
+                if recovers_pending_cancel_fills && fill.account_id != mass_status.account_id {
+                    continue;
+                }
+
                 if fill.last_qty.is_zero() {
                     log::warn!("Skipping zero-quantity fill report: {fill}");
                     continue;

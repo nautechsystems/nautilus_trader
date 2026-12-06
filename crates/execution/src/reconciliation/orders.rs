@@ -70,7 +70,7 @@ pub fn generate_reconciliation_order_events(
         report,
         instrument,
         ts_now,
-        (report.order_status == OrderStatus::Voided).then_some(&[][..]),
+        report.order_status == OrderStatus::Voided,
         None,
     )
 }
@@ -80,7 +80,8 @@ pub fn generate_reconciliation_order_events(
 /// Unlike [`generate_reconciliation_order_events`], a material decrease in cumulative filled
 /// quantity is treated as evidence that previously applied fills were voided. The caller establishes
 /// snapshot freshness and applies any companion fills before generating corrections. A snapshot can
-/// correct retained fills even when it contains no new trades.
+/// correct retained fills even when it contains no new trades. `PendingCancel` reports defer fill
+/// decreases until the venue confirms a subsequent status.
 #[must_use]
 pub fn generate_reconciliation_order_snapshot_events(
     order: &OrderAny,
@@ -88,11 +89,15 @@ pub fn generate_reconciliation_order_snapshot_events(
     instrument: Option<&InstrumentAny>,
     ts_now: UnixNanos,
 ) -> Vec<OrderEventAny> {
-    generate_reconciliation_order_events_inner(order, report, instrument, ts_now, Some(&[]), None)
+    generate_reconciliation_order_snapshot_events_with_commission(
+        order, report, instrument, ts_now, None,
+    )
 }
 
 /// Generates reconciliation events for an authoritative venue snapshot with an inferred-fill
 /// commission supplied by the responsible execution client.
+///
+/// Uses the same fill correction rules as [`generate_reconciliation_order_snapshot_events`].
 #[must_use]
 pub fn generate_reconciliation_order_snapshot_events_with_commission(
     order: &OrderAny,
@@ -101,33 +106,12 @@ pub fn generate_reconciliation_order_snapshot_events_with_commission(
     ts_now: UnixNanos,
     commission: Option<Money>,
 ) -> Vec<OrderEventAny> {
-    generate_reconciliation_order_snapshot_events_with_fills(
-        order,
-        report,
-        instrument,
-        ts_now,
-        commission,
-        &[],
-    )
-}
-
-/// Generates snapshot events after the caller applies the accompanying venue fills.
-/// A pending cancellation can lag those fills, so its cumulative quantity cannot void them.
-#[must_use]
-pub fn generate_reconciliation_order_snapshot_events_with_fills(
-    order: &OrderAny,
-    report: &OrderStatusReport,
-    instrument: Option<&InstrumentAny>,
-    ts_now: UnixNanos,
-    commission: Option<Money>,
-    fills: &[&FillReport],
-) -> Vec<OrderEventAny> {
     generate_reconciliation_order_events_inner(
         order,
         report,
         instrument,
         ts_now,
-        Some(fills),
+        report.order_status != OrderStatus::PendingCancel,
         commission,
     )
 }
@@ -137,7 +121,7 @@ fn generate_reconciliation_order_events_inner(
     report: &OrderStatusReport,
     instrument: Option<&InstrumentAny>,
     ts_now: UnixNanos,
-    snapshot_fills: Option<&[&FillReport]>,
+    allow_fill_decrease: bool,
     commission: Option<Money>,
 ) -> Vec<OrderEventAny> {
     if is_superseded_terminal_report(order, report) {
@@ -146,7 +130,7 @@ fn generate_reconciliation_order_events_inner(
     }
 
     if has_material_fill_decrease(order, report) {
-        let Some(fills) = snapshot_fills else {
+        if !allow_fill_decrease {
             log::warn!(
                 "Ignoring fill decrease without explicit void evidence for {}: cached={}, venue={}",
                 order.client_order_id(),
@@ -154,10 +138,10 @@ fn generate_reconciliation_order_events_inner(
                 report.filled_qty,
             );
             return reconcile_fill_decrease_terminal(order, report, instrument, ts_now);
-        };
+        }
 
         let mut working = order.clone();
-        let mut events = create_reconciliation_fill_voids(&working, report, ts_now, fills);
+        let mut events = create_reconciliation_fill_voids(&working, report, ts_now);
         if events.is_empty() {
             return reconcile_fill_decrease_terminal(order, report, instrument, ts_now);
         }
@@ -583,8 +567,7 @@ pub fn generate_external_order_status_events_with_commission(
     ));
 
     match report.order_status {
-        // A venue-side cancel in progress confirms this external order was accepted.
-        // No local cancel command was submitted during reconciliation.
+        // A pending venue cancel establishes acceptance without a local cancel command
         OrderStatus::Accepted | OrderStatus::Triggered | OrderStatus::PendingCancel => {
             vec![accepted]
         }
@@ -684,10 +667,8 @@ fn create_reconciliation_fill_voids(
     order: &OrderAny,
     report: &OrderStatusReport,
     ts_now: UnixNanos,
-    fills: &[&FillReport],
 ) -> Vec<OrderEventAny> {
     let mut remaining = order.filled_qty() - report.filled_qty;
-    let mut confirmed = Quantity::zero(remaining.precision);
     let order_events = order.events();
     let mut corrections = Vec::new();
 
@@ -717,26 +698,6 @@ fn create_reconciliation_fill_voids(
         );
         let effective = fill.last_qty - prior_qty;
         if effective.is_zero() {
-            continue;
-        }
-
-        if report.order_status == OrderStatus::PendingCancel
-            && fill.account_id == report.account_id
-            && fill.instrument_id == report.instrument_id
-            && fill.venue_order_id == report.venue_order_id
-            && fills.iter().any(|trade| {
-                trade.trade_id == fill.trade_id
-                    && trade.venue_order_id == fill.venue_order_id
-                    && trade.account_id == fill.account_id
-                    && trade.instrument_id == fill.instrument_id
-                    && trade
-                        .client_order_id
-                        .is_none_or(|id| id == fill.client_order_id)
-                    && trade.order_side == fill.order_side
-                    && trade.last_qty == fill.last_qty
-            })
-        {
-            confirmed = confirmed + effective;
             continue;
         }
 
@@ -779,8 +740,7 @@ fn create_reconciliation_fill_voids(
         remaining = remaining - removed;
     }
 
-    // A pending cancellation can be behind the trades in the same snapshot.
-    if !remaining.is_zero() && report.filled_qty + remaining > confirmed {
+    if !remaining.is_zero() {
         log::warn!(
             "Cannot reconcile fill decrease for {}: {} is outside retained fill history",
             order.client_order_id(),

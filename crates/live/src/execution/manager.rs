@@ -67,7 +67,7 @@ use nautilus_execution::{
         create_reconciliation_triggered, fill_precedes_snapshot_reconciled_position,
         generate_external_order_status_events_with_commission,
         generate_reconciliation_order_pre_fill_events,
-        generate_reconciliation_order_snapshot_events_with_fills,
+        generate_reconciliation_order_snapshot_events_with_commission,
         incremental_inferred_fill_price_and_liquidity, inferred_fill_price_and_liquidity,
         initialize_external_order_price, inverse_reconciliation_price_ceiling,
         mark_lifecycle_replacement_fill, position_prices_match, preserve_order_amendment,
@@ -824,6 +824,17 @@ impl ExecutionManager {
             order_venue_ids.as_ref(),
             &mut adjusted_reports,
         );
+        let bounded_order_only_ids = self.order_only_ids(
+            mass_status,
+            &adjusted_reports.orders,
+            &adjusted_reports.fills,
+        );
+        self.defer_pending_cancel_history(
+            &mut adjusted_reports,
+            order_venue_ids.as_ref(),
+            &retained_fill_state,
+            &bounded_order_only_ids,
+        );
         let AdjustedReports {
             orders: adjusted_order_reports,
             fills: adjusted_fill_reports,
@@ -831,9 +842,6 @@ impl ExecutionManager {
             order_only_fill_keys,
             ..
         } = &adjusted_reports;
-
-        let bounded_order_only_ids =
-            self.order_only_ids(mass_status, adjusted_order_reports, adjusted_fill_reports);
 
         let mut events = Vec::new();
         let mut external_orders = Vec::new();
@@ -893,6 +901,18 @@ impl ExecutionManager {
                                 .unwrap_or(order)
                         })
                 });
+
+            if report.order_status == OrderStatus::PendingCancel
+                && order
+                    .as_ref()
+                    .and_then(|order| order.account_id())
+                    .is_some_and(|account_id| account_id != report.account_id)
+            {
+                log::warn!(
+                    "Skipping pending cancel for a cached order from another account: {report}"
+                );
+                continue;
+            }
 
             let order_client = order
                 .as_ref()
@@ -962,7 +982,10 @@ impl ExecutionManager {
 
                 let order_fills: Vec<&FillReport> = fill_reports
                     .get(&report.venue_order_id)
-                    .map_or_default(|f| f.iter().collect());
+                    .into_iter()
+                    .flatten()
+                    .filter(|fill| pending_cancel_fill_matches_account(report, fill))
+                    .collect();
                 let engine_ref = exec_engine.borrow();
                 let commission_client = engine_ref.get_client(&mass_status.client_id);
 
@@ -1009,6 +1032,7 @@ impl ExecutionManager {
                     .iter()
                     .filter_map(|id| fill_reports.get(id))
                     .flatten()
+                    .filter(|fill| pending_cancel_fill_matches_account(report, fill))
                     .collect();
                 let engine_ref = exec_engine.borrow();
                 let commission_client = engine_ref.get_client(&mass_status.client_id);
@@ -4846,8 +4870,8 @@ impl ExecutionManager {
             None
         };
 
-        for event in generate_reconciliation_order_snapshot_events_with_fills(
-            &working, report, instrument, ts_now, commission, fills,
+        for event in generate_reconciliation_order_snapshot_events_with_commission(
+            &working, report, instrument, ts_now, commission,
         ) {
             if let Err(e) = working.apply(event.clone()) {
                 log::warn!(
@@ -5422,6 +5446,95 @@ impl ExecutionManager {
         adjusted
     }
 
+    fn defer_pending_cancel_history(
+        &self,
+        adjusted: &mut AdjustedReports,
+        order_venue_ids: Option<&IndexMap<ClientOrderId, Vec<VenueOrderId>>>,
+        retained: &RetainedFillState,
+        bounded_order_only_ids: &IndexSet<VenueOrderId>,
+    ) {
+        let cache = self.cache.borrow();
+
+        for report in adjusted
+            .orders
+            .values()
+            .filter(|report| report.order_status == OrderStatus::PendingCancel)
+        {
+            let venue_order_ids = report.client_order_id.and_then(|client_order_id| {
+                order_venue_ids.and_then(|histories| histories.get(&client_order_id))
+            });
+
+            if venue_order_ids.is_some_and(|ids| ids.last() != Some(&report.venue_order_id)) {
+                continue;
+            }
+
+            let lifecycle_start = Self::pending_cancel_lifecycle_start(&cache, report, retained);
+
+            // A later void needs position history to reverse a trade booked during recovery
+            for id in
+                venue_order_ids.map_or(std::slice::from_ref(&report.venue_order_id), Vec::as_slice)
+            {
+                if let Some(fills) = adjusted.fills.get_mut(id) {
+                    fills.retain(|fill| {
+                        !adjusted.order_only_ids.contains(id)
+                            && !bounded_order_only_ids.contains(id)
+                            && !adjusted.order_only_fill_keys.contains(&(
+                                fill.account_id,
+                                fill.instrument_id,
+                                fill.trade_id,
+                            ))
+                            && (fill.venue_position_id.is_some()
+                                || lifecycle_start.is_none_or(|start| fill.ts_event >= start))
+                    });
+                }
+            }
+        }
+    }
+
+    fn pending_cancel_lifecycle_start(
+        cache: &Cache,
+        report: &OrderStatusReport,
+        retained: &RetainedFillState,
+    ) -> Option<UnixNanos> {
+        if report.venue_position_id.is_some() {
+            return None;
+        }
+
+        let claim = cache.external_order_claim(&report.instrument_id);
+
+        let order = report
+            .client_order_id
+            .and_then(|id| cache.order_ref(&id))
+            .or_else(|| {
+                cache
+                    .client_order_id(&report.venue_order_id)
+                    .and_then(|id| cache.order_ref(id))
+            });
+
+        let strategy = order
+            .as_ref()
+            .map(|order| order.strategy_id())
+            .or(claim)
+            .unwrap_or_else(StrategyId::external);
+
+        let lifecycle_start = |strategy| {
+            retained
+                .netting_lifecycle_starts
+                .get(&(report.account_id, report.instrument_id, strategy))
+                .copied()
+        };
+
+        lifecycle_start(strategy).or_else(|| {
+            if claim == Some(strategy)
+                && order.is_none_or(|order| order.init_event().reconciliation)
+            {
+                lifecycle_start(StrategyId::external())
+            } else {
+                None
+            }
+        })
+    }
+
     fn applied_fill_key(&self, fill: &OrderFilled) -> Option<FillKey> {
         if fill.last_qty.is_zero() {
             return None;
@@ -5588,6 +5701,10 @@ fn inverse_accumulation_has_opposing_legs<'a>(
                     != cached_signed_qty.is_sign_negative()
             })
     })
+}
+
+fn pending_cancel_fill_matches_account(report: &OrderStatusReport, fill: &FillReport) -> bool {
+    report.order_status != OrderStatus::PendingCancel || fill.account_id == report.account_id
 }
 
 fn same_side_accumulation(cached_signed_qty: Decimal, venue_signed_qty: Decimal) -> bool {
