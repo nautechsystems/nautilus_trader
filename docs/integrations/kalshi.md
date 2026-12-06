@@ -141,7 +141,8 @@ limitation. *Not currently implemented* identifies an adapter limitation.
   Set `subaccount` to a value in `[0, 63]`; the default `0` selects the primary account.
   Direct membership does not use a futures commission merchant (FCM).
 - **Restricted keys**: Set `subaccount` to the key's locked subaccount. Requests naming another
-  subaccount fail. These keys use conservative Basic [token budgets](#token-budgets). See
+  subaccount fail. These keys can set `quota_tier_override` or use conservative Basic
+  [token budgets](#token-budgets) through automatic discovery. See
   [Kalshi subaccounts](https://docs.kalshi.com/getting_started/subaccounts).
 - **Shard resources**: Each shard has its own matching engine and collateral.
 - **Shard identity**: The market's `exchange_index` identifies its shard; the ticker does not. The
@@ -1229,9 +1230,17 @@ cached orders. Keep clients active until their positions settle.
   tokens per second, capacity 200, cost 50 per request, and one balance request per second. Writes
   remain disabled until limits and costs load; restricted keys load Basic limits as described below.
 - **Restricted-key limits**: When `/account/limits` returns Kalshi's explicit subaccount-restriction
-  denial, the adapter uses Basic read and write limits: 200 and 100 tokens per second, respectively,
+  denial during discovery, the adapter uses Basic read and write limits: 200 and 100 tokens per second, respectively,
   with one second of capacity and one balance request per second. Endpoint costs must still load
   successfully.
+- **Explicit tier**: For a key whose Predictions tier is known, set
+  `KalshiExecutionClientConfig(quota_tier_override="advanced")` (or `"basic"`).
+  Advanced read and write buckets each refill at 300 tokens per second and hold 900 tokens.
+  Basic reads refill at 200 and hold 600 tokens. Basic writes refill at 100 and hold 100.
+  The override skips automatic limits discovery. Endpoint costs, balance limits, and
+  preemptive throttling still apply. Use the tier granted to the account to avoid venue 429s.
+  Transports sharing the quota owner use the same override. To restore discovery, clear the
+  option and restart the process.
 - **Balance bucket**: Basic and Advanced tiers allow one balance read per second; higher known tiers
   allow five.
 - **Batch cost**: Cost scales per item, and the full chunk must fit before transmission.
@@ -1279,20 +1288,21 @@ cached orders. Keep clients active until their positions settle.
 
 ### Execution client configuration options
 
-| Option              | Default      | Description                                                                                 |
-| ------------------- | ------------ | ------------------------------------------------------------------------------------------- |
-| `environment`       | `Production` | Select production or demo endpoints and credential variables.                               |
-| `account_id`        | `KALSHI-001` | Nautilus account ID; use a distinct value for each subaccount and shard client.             |
-| `subaccount`        | `0`          | Direct subaccount in `[0, 63]`; must equal a restricted key's subaccount.                   |
-| `exchange_index`    | `0`          | Exchange shard for orders, reports, and collateral.                                         |
-| `api_key_id`        | `None`       | API key ID; must be paired with `private_key`.                                              |
-| `private_key`       | `None`       | PEM private-key text; must be paired with `api_key_id`.                                     |
-| `base_url_http`     | `None`       | Optional REST URL override.                                                                 |
-| `base_url_ws`       | `None`       | Optional WebSocket URL override.                                                            |
-| `proxy_url`         | `None`       | Optional explicit HTTP or HTTPS proxy.                                                      |
-| `http_timeout_secs` | `60`         | REST attempt timeout in seconds.                                                            |
-| `ws_timeout_secs`   | `30`         | WebSocket connection, subscription-restoration, bootstrap, and account-observation timeout. |
-| `transport_backend` | `Sockudo`    | Required WebSocket backend; `Tungstenite` is rejected.                                      |
+| Option                | Default      | Description                                                                                 |
+| --------------------- | ------------ | ------------------------------------------------------------------------------------------- |
+| `environment`         | `Production` | Select production or demo endpoints and credential variables.                               |
+| `account_id`          | `KALSHI-001` | Nautilus account ID; use a distinct value for each subaccount and shard client.             |
+| `subaccount`          | `0`          | Direct subaccount in `[0, 63]`; must equal a restricted key's subaccount.                   |
+| `exchange_index`      | `0`          | Exchange shard for orders, reports, and collateral.                                         |
+| `quota_tier_override` | `None`       | Set `basic` or `advanced` to skip limits discovery. `None` uses automatic discovery.        |
+| `api_key_id`          | `None`       | API key ID; must be paired with `private_key`.                                              |
+| `private_key`         | `None`       | PEM private-key text; must be paired with `api_key_id`.                                     |
+| `base_url_http`       | `None`       | Optional REST URL override.                                                                 |
+| `base_url_ws`         | `None`       | Optional WebSocket URL override.                                                            |
+| `proxy_url`           | `None`       | Optional explicit HTTP or HTTPS proxy.                                                      |
+| `http_timeout_secs`   | `60`         | REST attempt timeout in seconds.                                                            |
+| `ws_timeout_secs`     | `30`         | WebSocket connection, subscription-restoration, bootstrap, and account-observation timeout. |
+| `transport_backend`   | `Sockudo`    | Required WebSocket backend; `Tungstenite` is rejected.                                      |
 
 ### Shared validation
 

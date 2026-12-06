@@ -275,6 +275,7 @@ mod tests {
             ws_timeout_secs: 43,
             exchange_index: 3,
             subaccount: 7,
+            quota_tier_override: None,
             transport_backend: TransportBackend::Sockudo,
         }
     }
