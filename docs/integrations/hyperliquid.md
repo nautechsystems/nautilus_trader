@@ -1569,8 +1569,8 @@ Direct recovery would require tracking retired venue order IDs or draining fills
 
 ## Order submission timing
 
-Enable `NAUTILUS_LOG="stdout=Debug;HyperliquidOrderTiming=Debug"` for timing records
-with the logger's nanosecond timestamps and common live clock.
+Use `with_logging(LoggerConfig::from_spec("stdout=Debug;HyperliquidOrderTiming=Debug")?)`
+on the Rust node builder. Records use the logger's nanosecond timestamps and common live clock.
 
 `Order correlation` maps `cloid` to `client_order_id` for each `websocket_client_id`.
 Join `Order built` and batch legs by `cloid`, then subsequent stages by `post_id` on that client.
