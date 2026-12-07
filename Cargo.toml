@@ -271,7 +271,7 @@ serde = { version = "1.0.229", default-features = false, features = [
   "std",
   "rc",
 ] }
-serde_json = { version = "1.0.154", default-features = false, features = [
+serde_json = { version = "1.0.157", default-features = false, features = [
   "raw_value",
   "std",
 ] }
@@ -412,6 +412,10 @@ store = { path = '.supply-chain' }
 [workspace.metadata.cooldown]
 days = 3
 trusted-base = "origin/develop"
+
+# Remove this exception after 2026-12-10 03:08:15 UTC (RUSTSEC-2026-0649 and RUSTSEC-2026-0650)
+[workspace.metadata.cooldown.allow]
+serde_json = "1.0.157"
 
 # -----------------------------------------------------------------------------
 # Profiles

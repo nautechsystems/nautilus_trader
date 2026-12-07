@@ -207,7 +207,6 @@ impl<'de> Visitor<'de> for OptionalDecimalVisitor {
 fn json_token_text(raw: &RawValue) -> serde_json::Result<Cow<'_, str>> {
     let text = raw.get();
     if text.starts_with('"') {
-        // Generic deserializers can supply RawValue text without lexical validation.
         if let Some(contents) = text
             .strip_prefix('"')
             .and_then(|text| text.strip_suffix('"'))
@@ -997,7 +996,7 @@ mod tests {
         Deserialize, Serialize,
         de::{Visitor, value::Error as ValueError},
     };
-    use serde_json::json;
+    use serde_json::{json, value::RawValue};
     use ustr::Ustr;
 
     use super::{
@@ -1039,15 +1038,14 @@ mod tests {
     #[case("\"1\0\"")]
     #[case("\"1\n\"")]
     fn test_json_decimal_rejects_malformed_raw_strings(#[case] raw: &str) {
-        // A generic deserializer can supply RawValue text without serde_json's lexical validation.
-        let expected = serde_json::from_str::<String>(raw).unwrap_err().to_string();
-
         let deserializer = serde::de::value::MapDeserializer::<_, ValueError>::new(
             [("$serde_json::private::RawValue", raw)].into_iter(),
         );
 
+        let expected = Box::<RawValue>::deserialize(deserializer.clone()).unwrap_err();
+
         let error = decimal::deserialize_json(deserializer).unwrap_err();
-        assert_eq!(error.to_string(), expected);
+        assert_eq!(error, expected);
     }
 
     #[rstest]

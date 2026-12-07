@@ -6175,6 +6175,12 @@ criteria = "safe-to-deploy"
 delta = "1.0.151 -> 1.0.154"
 notes = "Reviewed the published parser, raw-value, numeric, and ordered-map changes. Invalid UTF-8 errors retain checked indexing, negative zero is preserved, and std builds retain the standard randomized map hasher. No new filesystem or process access."
 
+[[audits.serde_json]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "1.0.154 -> 1.0.157"
+notes = "Reviewed the published crate delta. RawValue deserialization from generic maps validates JSON and rejects nested RawValue markers using an iterative parser. Value display buffers complete UTF-8 writes. The build script generates two private module files under OUT_DIR. Runtime dependencies and features are unchanged."
+
 [[audits.serde_spanned]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"

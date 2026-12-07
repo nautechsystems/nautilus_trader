@@ -43,6 +43,7 @@ Released on TBD (UTC).
 - Fixed Aperiodic history downloads accepting signed URLs for untrusted hosts
 - Fixed Architect AX exposing session tokens in authentication errors and logs
 - Fixed Databento Historical requests following redirects. Use a `historical_base_url` that answers requests directly
+- Fixed invalid raw JSON acceptance and stack overflow in `serde_json` (RUSTSEC-2026-0649, RUSTSEC-2026-0650)
 
 ### Fixes
 
@@ -118,6 +119,7 @@ Released on TBD (UTC).
 - Upgraded `redb` crate to v5.0.1
 - Upgraded `rstest` crate to v0.29.1
 - Upgraded `rustls` crate to v0.23.48
+- Upgraded `serde_json` crate to v1.0.157
 - Upgraded `sysinfo` crate to v0.40.5
 - Upgraded `toml` crate to v1.2.3
 - Upgraded `plotly` package to v7.2.0
