@@ -1865,7 +1865,7 @@ fn update_open_order(
 }
 
 pub(super) fn upsert_execution_lookup(
-    shared_token_instruments: &AtomicMap<Ustr, InstrumentAny>,
+    shared_token_instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     neg_risk_index: &AtomicMap<InstrumentId, bool>,
     instrument: &InstrumentAny,
 ) {
@@ -1877,7 +1877,7 @@ pub(super) fn upsert_execution_lookup(
 }
 
 fn upsert_execution_lookups(
-    shared_token_instruments: &AtomicMap<Ustr, InstrumentAny>,
+    shared_token_instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     neg_risk_index: &AtomicMap<InstrumentId, bool>,
     instruments: &[InstrumentAny],
 ) {
@@ -1887,7 +1887,10 @@ fn upsert_execution_lookups(
 
     shared_token_instruments.rcu(|cache| {
         for instrument in instruments {
-            cache.insert(instrument.raw_symbol().inner(), instrument.clone());
+            cache.insert(
+                instrument.raw_symbol().inner(),
+                Arc::new(instrument.clone()),
+            );
         }
     });
 
@@ -1906,7 +1909,7 @@ fn upsert_execution_lookups(
 }
 
 fn remove_execution_lookup(
-    shared_token_instruments: &AtomicMap<Ustr, InstrumentAny>,
+    shared_token_instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     neg_risk_index: &AtomicMap<InstrumentId, bool>,
     instrument: &InstrumentAny,
 ) {
@@ -1917,7 +1920,7 @@ fn remove_execution_lookup(
 fn sync_execution_lookup_for_instrument(
     core: &ExecutionClientCore,
     clock: &'static AtomicTime,
-    shared_token_instruments: &AtomicMap<Ustr, InstrumentAny>,
+    shared_token_instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     neg_risk_index: &AtomicMap<InstrumentId, bool>,
     instrument_id: InstrumentId,
 ) {
@@ -2945,6 +2948,30 @@ mod tests {
     }
 
     #[rstest]
+    fn instrument_update_shares_other_lookup_values() {
+        let (mut client, _cache) = test_client();
+        let first = test_binary_option("0xSHARED_FIRST", false, false);
+        let second = test_binary_option("0xSHARED_SECOND", false, false);
+        client.flush_pending_instruments();
+        client.on_instrument(first.clone());
+        client.on_instrument(second.clone());
+        let second_token = second.raw_symbol().inner();
+        let before = client
+            .shared_token_instruments
+            .get_cloned(&second_token)
+            .unwrap();
+
+        client.on_instrument(test_binary_option("0xSHARED_FIRST", false, true));
+
+        let after = client
+            .shared_token_instruments
+            .get_cloned(&second_token)
+            .unwrap();
+        assert!(Arc::ptr_eq(&before, &after));
+        assert_eq!(client.neg_risk_index.get_cloned(&first.id()), Some(true));
+    }
+
+    #[rstest]
     fn on_instrument_update_upserts_expired_execution_lookup_state() {
         let (mut client, _cache) = test_client();
         let expired = test_binary_option("0xEXPIRED_ONLY", true, true);
@@ -3072,8 +3099,11 @@ mod tests {
 
         let token = Ustr::from(expired.raw_symbol().as_str());
         assert_eq!(
-            client.shared_token_instruments.get_cloned(&token),
-            retain.then_some(expired.clone())
+            client
+                .shared_token_instruments
+                .get_cloned(&token)
+                .as_deref(),
+            retain.then_some(&expired)
         );
         assert_eq!(
             client.neg_risk_index.get_cloned(&expired.id()),
@@ -3136,8 +3166,11 @@ mod tests {
 
         let token = Ustr::from(expired.raw_symbol().as_str());
         assert_eq!(
-            client.shared_token_instruments.get_cloned(&token),
-            retain.then_some(expired.clone())
+            client
+                .shared_token_instruments
+                .get_cloned(&token)
+                .as_deref(),
+            retain.then_some(&expired)
         );
         assert_eq!(
             client.neg_risk_index.get_cloned(&expired.id()),

@@ -116,7 +116,7 @@ pub struct PolymarketExecutionClient {
     void_observer: Option<TypedHandler<OrderEventAny>>,
     decline_observer: Option<TypedHandler<OrderEventAny>>,
     instrument_subscription: Option<InstrumentSubscription>,
-    shared_token_instruments: Arc<AtomicMap<Ustr, InstrumentAny>>,
+    shared_token_instruments: Arc<AtomicMap<Ustr, Arc<InstrumentAny>>>,
     neg_risk_index: Arc<AtomicMap<InstrumentId, bool>>,
     instruments_pending: Rc<RefCell<Option<Vec<InstrumentAny>>>>,
     pending_submits: PendingSubmitTracker,
@@ -332,7 +332,7 @@ impl PolymarketExecutionClient {
     }
 
     fn apply_instrument(
-        shared_token_instruments: &AtomicMap<Ustr, InstrumentAny>,
+        shared_token_instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
         neg_risk_index: &AtomicMap<InstrumentId, bool>,
         instruments_pending: &RefCell<Option<Vec<InstrumentAny>>>,
         instrument: InstrumentAny,

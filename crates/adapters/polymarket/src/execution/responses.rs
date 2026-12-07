@@ -1597,7 +1597,7 @@ mod tests {
         ws_order.size_matched = "7.999990".to_string();
         ws_order.associate_trades = Some(vec![trade.id.clone()]);
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(asset_id, instrument);
+        token_instruments.insert(asset_id, Arc::new(instrument));
         let tracker = Arc::new(OrderFillTrackerMap::new());
         let settlement = SettlementRegistry::new(account_id);
         settlement.mark_live();
@@ -1750,7 +1750,7 @@ mod tests {
         let pending_submits = PendingSubmitTracker::default();
         let token_instruments = AtomicMap::new();
         let mut replacement: PolymarketUserOrder = load("ws_user_order_placement.json");
-        token_instruments.insert(replacement.asset_id, instrument.clone());
+        token_instruments.insert(replacement.asset_id, Arc::new(instrument.clone()));
         replacement.id = new_id.to_string();
         replacement.side = PolymarketOrderSide::from(order_side);
         replacement.original_size = leg_qty.to_string();
@@ -2595,7 +2595,7 @@ mod tests {
         trade.status = status;
 
         let instruments = AtomicMap::new();
-        instruments.insert(trade.asset_id, instrument);
+        instruments.insert(trade.asset_id, Arc::new(instrument));
         let ctx = crate::execution::reconciliation::FillContext {
             signer_type: crate::common::enums::PolymarketSignerType::Owner,
             account_id: AccountId::from("POLY-001"),
@@ -2642,7 +2642,7 @@ mod tests {
         let configured_address = trade.maker_orders[0].maker_address.clone();
         let target_venue_order_id = VenueOrderId::from(trade.maker_orders[0].order_id.as_str());
         let instruments = AtomicMap::new();
-        instruments.insert(trade.asset_id, instrument);
+        instruments.insert(trade.asset_id, Arc::new(instrument));
 
         let ctx = crate::execution::reconciliation::FillContext {
             signer_type: crate::common::enums::PolymarketSignerType::Owner,
@@ -2695,7 +2695,7 @@ mod tests {
         let expected_venue_order_id = VenueOrderId::from(trade.maker_orders[0].order_id.as_str());
 
         let instruments = AtomicMap::new();
-        instruments.insert(trade.asset_id, instrument);
+        instruments.insert(trade.asset_id, Arc::new(instrument));
         let ctx = crate::execution::reconciliation::FillContext {
             signer_type: crate::common::enums::PolymarketSignerType::Owner,
             account_id: AccountId::from("POLY-001"),
@@ -2784,7 +2784,7 @@ mod tests {
         trade.trader_side = PolymarketLiquiditySide::Maker;
 
         let instruments = AtomicMap::new();
-        instruments.insert(trade.asset_id, instrument);
+        instruments.insert(trade.asset_id, Arc::new(instrument));
         // Neither the address nor the API key matches any maker order, so the
         // whole confirmed trade is dropped; the drop must be observable.
         let ctx = crate::execution::reconciliation::FillContext {
@@ -2835,7 +2835,7 @@ mod tests {
         let configured_address = maker.maker_orders[0].maker_address.clone();
 
         let instruments = AtomicMap::new();
-        instruments.insert(taker.asset_id, instrument);
+        instruments.insert(taker.asset_id, Arc::new(instrument));
         let ctx = crate::execution::reconciliation::FillContext {
             signer_type: crate::common::enums::PolymarketSignerType::Owner,
             account_id: AccountId::from("POLY-001"),
@@ -2898,8 +2898,8 @@ mod tests {
         trade.maker_orders[1].outcome = PolymarketOutcome::no();
 
         let instruments = AtomicMap::new();
-        instruments.insert(trade.asset_id, instrument);
-        instruments.insert(other_token, other_instrument);
+        instruments.insert(trade.asset_id, Arc::new(instrument));
+        instruments.insert(other_token, Arc::new(other_instrument));
 
         let ctx = crate::execution::reconciliation::FillContext {
             signer_type: crate::common::enums::PolymarketSignerType::Owner,
@@ -2957,7 +2957,7 @@ mod tests {
         trade.match_time = "not-a-timestamp".to_string();
         bind_instrument_to_trade(&mut instrument, &trade);
         let instruments = AtomicMap::new();
-        instruments.insert(trade.asset_id, instrument);
+        instruments.insert(trade.asset_id, Arc::new(instrument));
 
         let ctx = crate::execution::reconciliation::FillContext {
             signer_type: crate::common::enums::PolymarketSignerType::Owner,
@@ -3040,7 +3040,7 @@ mod tests {
         );
 
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(ws_order.asset_id, instrument);
+        token_instruments.insert(ws_order.asset_id, Arc::new(instrument));
         let mut state = WsDispatchState::default();
         let ctx = WsDispatchContext {
             signer_type: crate::common::enums::PolymarketSignerType::Owner,
@@ -3830,7 +3830,7 @@ mod tests {
         let mut instrument = instrument;
         bind_instrument_to_user_trade(&mut instrument, &trade);
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(asset_id, instrument);
+        token_instruments.insert(asset_id, Arc::new(instrument));
         settlement.begin_session();
         settlement.note_order_submitted(venue_order_id);
 
@@ -3946,7 +3946,7 @@ mod tests {
         let mut instrument = instrument;
         bind_instrument_to_user_trade(&mut instrument, &trade);
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(asset_id, instrument);
+        token_instruments.insert(asset_id, Arc::new(instrument));
         // A connected client notes the expected venue order ID before the submit request leaves
         settlement.begin_session();
         settlement.note_order_submitted(venue_order_id);
@@ -4089,7 +4089,7 @@ mod tests {
 
         // Step 1: the WS cancel arrives BEFORE the submit response and buffers (order unregistered)
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(cancel_order.asset_id, instrument);
+        token_instruments.insert(cancel_order.asset_id, Arc::new(instrument));
         let ctx = WsDispatchContext {
             signer_type: crate::common::enums::PolymarketSignerType::Owner,
             token_instruments: &token_instruments,
@@ -4216,7 +4216,7 @@ mod tests {
         let mut instrument = instrument;
         bind_instrument_to_user_trade(&mut instrument, &trade);
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(asset_id, instrument);
+        token_instruments.insert(asset_id, Arc::new(instrument));
         // A connected client notes the expected venue order ID before the submit request leaves
         settlement.begin_session();
         settlement.note_order_submitted(venue_order_id);

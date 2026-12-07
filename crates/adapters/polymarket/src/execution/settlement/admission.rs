@@ -20,7 +20,7 @@
 //! of the local clock. Failed evidence admits complete owned-leg identity without fill economics.
 //! Status-only order or position reports cannot construct fill economics through this boundary.
 
-use std::fmt::Display;
+use std::{fmt::Display, sync::Arc};
 
 use anyhow::Context;
 use nautilus_core::{
@@ -85,7 +85,7 @@ pub(crate) struct AdmissionContext<'a> {
     pub user_address: &'a str,
     pub api_key: &'a str,
     pub pusd: Currency,
-    pub instruments: &'a AtomicMap<Ustr, InstrumentAny>,
+    pub instruments: &'a AtomicMap<Ustr, Arc<InstrumentAny>>,
     pub fee_bases: Option<&'a dyn TakerFeeBasisLookup>,
 }
 
@@ -534,7 +534,7 @@ fn validate_taker_matches(
             )?;
             // Counterparty executions are historical evidence on both transports
             let price_precision = maker_instrument
-                .as_ref()
+                .as_deref()
                 .unwrap_or(instrument)
                 .price_precision();
             validate_historical_price_evidence(
@@ -822,11 +822,11 @@ mod tests {
         filters::{InstrumentFilter, PredicateFilter},
     };
 
-    fn instruments() -> AtomicMap<Ustr, InstrumentAny> {
+    fn instruments() -> AtomicMap<Ustr, Arc<InstrumentAny>> {
         instruments_with_protocol("v1")
     }
 
-    fn instruments_with_protocol(version: &str) -> AtomicMap<Ustr, InstrumentAny> {
+    fn instruments_with_protocol(version: &str) -> AtomicMap<Ustr, Arc<InstrumentAny>> {
         let instruments = AtomicMap::new();
 
         for (token, outcome) in [("1000", "No"), ("1001", "Yes")] {
@@ -853,13 +853,16 @@ mod tests {
                 .ts_init(UnixNanos::default())
                 .build()
                 .unwrap();
-            instruments.insert(Ustr::from(token), InstrumentAny::BinaryOption(binary));
+            instruments.insert(
+                Ustr::from(token),
+                Arc::new(InstrumentAny::BinaryOption(binary)),
+            );
         }
 
         instruments
     }
 
-    fn context(instruments: &AtomicMap<Ustr, InstrumentAny>) -> AdmissionContext<'_> {
+    fn context(instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>) -> AdmissionContext<'_> {
         AdmissionContext {
             signer_type: PolymarketSignerType::Owner,
             user_address: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
@@ -1332,7 +1335,8 @@ mod tests {
     #[rstest]
     fn taker_rejects_counterparty_from_another_condition() {
         let instruments = instruments();
-        let mut instrument = instruments.get_cloned(&Ustr::from("1001")).unwrap();
+        let mut instrument =
+            Arc::unwrap_or_clone(instruments.get_cloned(&Ustr::from("1001")).unwrap());
 
         let InstrumentAny::BinaryOption(binary) = &mut instrument else {
             unreachable!();
@@ -1341,7 +1345,7 @@ mod tests {
         binary.info = Some(
             from_value(json!({"condition_id": "other-condition", "market_version": "v1"})).unwrap(),
         );
-        instruments.insert(Ustr::from("1001"), instrument);
+        instruments.insert(Ustr::from("1001"), Arc::new(instrument));
         let trade = multilevel_trade(true, false);
 
         let error = admit_trade_evidence(TradeEvidence::Stream(&trade), &context(&instruments))
