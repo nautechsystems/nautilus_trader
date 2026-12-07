@@ -1974,9 +1974,16 @@ impl DataClient for InteractiveBrokersDataClient {
 
         // Check if instrument is a CurrencyPair (IB doesn't support trades for CurrencyPair)
         if matches!(instrument, InstrumentAny::CurrencyPair(_)) {
-            tracing::error!(
+            let reason = format!(
                 "Interactive Brokers does not support trades for CurrencyPair instruments: {instrument_id}"
             );
+
+            if let Err(e) = self
+                .data_sender
+                .send(request_failure(cmd.request_id, reason))
+            {
+                tracing::error!("Failed to send trades request failure: {e}");
+            }
             return Ok(());
         }
 
@@ -2210,9 +2217,16 @@ impl DataClient for InteractiveBrokersDataClient {
 
         // Validate bar spec (only time-aggregated bars are supported)
         if !bar_type.spec().is_time_aggregated() {
-            tracing::error!(
+            let reason = format!(
                 "Cannot request {bar_type} bars: only time bars are aggregated by Interactive Brokers"
             );
+
+            if let Err(e) = self
+                .data_sender
+                .send(request_failure(cmd.request_id, reason))
+            {
+                tracing::error!("Failed to send bars request failure: {e}");
+            }
             return Ok(());
         }
 
@@ -3993,6 +4007,78 @@ mod tests {
             .map(InstrumentId::from)
             .collect();
         assert_eq!(ids, expected);
+    }
+
+    #[rstest]
+    #[case::trades_of_a_currency_pair(
+        "Interactive Brokers does not support trades for CurrencyPair instruments: USD/JPY.IDEALPRO",
+        |client: &InteractiveBrokersDataClient, request_id| {
+            client.request_trades(RequestTrades::new(
+                InstrumentId::from("USD/JPY.IDEALPRO"),
+                None,
+                None,
+                None,
+                None,
+                request_id,
+                UnixNanos::default(),
+                None,
+            ))
+        },
+    )]
+    #[case::bars_not_aggregated_by_time(
+        "Cannot request AAPL.XNAS-100-TICK-LAST-EXTERNAL bars: only time bars are aggregated by Interactive Brokers",
+        |client: &InteractiveBrokersDataClient, request_id| {
+            client.request_bars(RequestBars::new(
+                BarType::from("AAPL.XNAS-100-TICK-LAST-EXTERNAL"),
+                None,
+                None,
+                None,
+                None,
+                request_id,
+                UnixNanos::default(),
+                None,
+            ))
+        },
+    )]
+    #[tokio::test]
+    async fn test_refused_request_fails_its_request(
+        #[case] expected_reason: &str,
+        #[case] request: fn(&InteractiveBrokersDataClient, UUID4) -> anyhow::Result<()>,
+    ) {
+        use nautilus_model::instruments::stubs::{equity_aapl, usdjpy_idealpro};
+
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        nautilus_common::live::runner::replace_data_event_sender(sender);
+        let config = InteractiveBrokersDataClientConfig::default();
+        let provider = Arc::new(
+            InteractiveBrokersInstrumentProvider::new(config.instrument_provider.clone()).unwrap(),
+        );
+        provider.insert_test_instrument(equity_aapl().into(), 265_598, 1);
+        provider.insert_test_instrument(usdjpy_idealpro().into(), 1_234, 1);
+        let mut client =
+            InteractiveBrokersDataClient::new(*IB_CLIENT_ID, config, provider).unwrap();
+        let mut exchanges: Vec<IbExchange> =
+            serde_json::from_str(include_str!("../../test_data/option_chain_responses.json"))
+                .unwrap();
+        exchanges.truncate(1);
+        let (ib, done_tx, server) = instrument_replay_connection(exchanges).await;
+        client.ib_client = Some(ib);
+
+        let request_id = UUID4::new();
+        request(&client, request_id).unwrap();
+        let event = receiver.try_recv();
+        client.ib_client.as_ref().unwrap().disconnect().await;
+        done_tx.send(()).unwrap();
+        server.await.unwrap();
+
+        match event {
+            Ok(DataEvent::RequestFailed(failure)) => {
+                assert_eq!(failure.request_id, request_id);
+                assert_eq!(failure.reason, expected_reason);
+                assert!(failure.response.is_none());
+            }
+            other => panic!("expected a failed request, was {other:?}"),
+        }
     }
 
     #[rstest]
