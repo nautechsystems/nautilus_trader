@@ -698,3 +698,7 @@ Use of this software is subject to the [Disclaimer](https://nautilustrader.io/le
 
 ![nautechsystems](https://github.com/nautechsystems/nautilus_trader/raw/develop/assets/ns-logo.png "nautechsystems")
 <img src="https://github.com/nautechsystems/nautilus_trader/raw/develop/assets/ferris.png" alt="Ferris" width="128">
+
+## Related MCP resources
+
+- [Kraken Crypto Orderbook MCP](https://mcpstamp.com/free-servers/kraken-crypto-orderbook-mcp/) provides zero-key access to live Kraken order book depth, ticker spreads, and recent crypto trades for MCP clients.
