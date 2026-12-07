@@ -244,6 +244,7 @@ impl PolymarketExecutionClient {
             };
 
             let submission = match submitter.sign_market_order_plan(
+                order.client_order_id(),
                 &token_id,
                 side,
                 time_in_force,
@@ -743,6 +744,7 @@ impl PolymarketExecutionClient {
             .expect("validated limit order must have a price");
 
         let request = LimitOrderSubmitRequest {
+            client_order_id: order.client_order_id(),
             token_id: instrument.raw_symbol().to_string(),
             side: order.order_side(),
             price,
@@ -1378,6 +1380,7 @@ impl PolymarketExecutionClient {
             }
 
             let request = LimitOrderSubmitRequest {
+                client_order_id: order.client_order_id(),
                 token_id,
                 side: order.order_side(),
                 price,

@@ -73,8 +73,8 @@ use super::{
 use crate::{
     common::{
         enums::{
-            PolymarketOrderSide, PolymarketOrderStatus, PolymarketOrderType, PolymarketSignerType,
-            PolymarketTradeStatus,
+            PolymarketEventType, PolymarketOrderSide, PolymarketOrderStatus, PolymarketOrderType,
+            PolymarketSignerType, PolymarketTradeStatus,
         },
         parse::parse_decimal_exact,
     },
@@ -82,7 +82,7 @@ use crate::{
         context::OrderContextRegistry,
         fill_tracker::{BufferedFill, FillCorrectionMetadata, OrderFillTrackerMap},
         get_pusd_currency, is_post_only_crossing,
-        parse::parse_order_status_report,
+        parse::{parse_order_status_report, parse_timestamp},
         pending::PendingSubmitTracker,
         reconciliation::admit_selected_trade,
         settlement::{
@@ -663,7 +663,8 @@ fn dispatch_order_update(
         }
     };
 
-    let ts_event = parse_timestamp_ms(&order.timestamp).unwrap_or_else(|_| ctx.clock.get_time_ns());
+    let venue_timestamp = parse_timestamp_ms(&order.timestamp).ok();
+    let ts_event = venue_timestamp.unwrap_or_else(|| ctx.clock.get_time_ns());
     let venue_order_id = VenueOrderId::from(order.id.as_str());
 
     let ts_init = ctx.clock.get_time_ns();
@@ -709,6 +710,21 @@ fn dispatch_order_update(
     });
 
     report.client_order_id = local_client_order_id;
+
+    if order.event_type == PolymarketEventType::Placement
+        && matches!(
+            report.order_status,
+            OrderStatus::Accepted | OrderStatus::PartiallyFilled | OrderStatus::Filled
+        )
+        && venue_timestamp.is_some_and(|timestamp| !timestamp.is_zero())
+    {
+        log::debug!(target: "PolymarketOrderTiming",
+            client_order_id = local_client_order_id.as_ref().map(ClientOrderId::as_str),
+            venue_order_id = venue_order_id.as_str(),
+            venue_timestamp_source = "user_order.timestamp (PLACEMENT)",
+            venue_timestamp_raw = order.timestamp.as_str(); "Venue accepted"
+        );
+    }
     let (is_accepted, mut buffered_fills) = take_status_update_fills(&report, ctx);
 
     buffered_fills.splice(0..0, promoted_fills);
@@ -1078,6 +1094,22 @@ fn dispatch_trade_update(
             }
         };
 
+    if log::log_enabled!(target: "PolymarketOrderTiming", log::Level::Debug)
+        && admitted.has_economics()
+        && parse_timestamp(&trade.match_time).is_some_and(|timestamp| !timestamp.is_zero())
+    {
+        for leg in &admitted.legs {
+            let client_order_id = ctx.pending_submits.client_order_id(&leg.venue_order_id);
+            log::debug!(target: "PolymarketOrderTiming",
+                client_order_id = client_order_id.as_ref().map(ClientOrderId::as_str),
+                venue_order_id = leg.venue_order_id.as_str(),
+                trade_id = leg.trade_id.as_str(),
+                trade_status:display = trade.status,
+                venue_timestamp_raw = trade.match_time.as_str(),
+                venue_timestamp_source = "user_trade.match_time"; "Venue matched"
+            );
+        }
+    }
     let actions = ctx.settlement.admit_stream_trade(&admitted);
     execute_settlement_actions(actions, trade_fill_info(trade).as_ref(), ctx, state);
 

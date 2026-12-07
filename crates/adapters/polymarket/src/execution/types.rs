@@ -19,7 +19,7 @@ use nautilus_core::UnixNanos;
 use nautilus_live::execution::failure::CommandFailure;
 use nautilus_model::{
     enums::{OrderSide, TimeInForce},
-    identifiers::VenueOrderId,
+    identifiers::{ClientOrderId, VenueOrderId},
     orders::OrderAny,
     types::{Price, Quantity},
 };
@@ -43,6 +43,7 @@ pub(crate) fn classify_http_command_failure(error: &Error) -> CommandFailure {
 
 #[derive(Clone, Debug)]
 pub(crate) struct LimitOrderSubmitRequest {
+    pub(crate) client_order_id: ClientOrderId,
     pub(crate) token_id: String,
     pub(crate) side: OrderSide,
     pub(crate) price: Price,

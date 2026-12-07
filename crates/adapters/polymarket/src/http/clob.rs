@@ -284,6 +284,7 @@ impl PolymarketClobHttpClient {
         path: &'static str,
         body_bytes: Vec<u8>,
         cost: u32,
+        orders: &[PostOrderBody<'_>],
         guard: impl Fn() -> Result<()>,
     ) -> Result<T> {
         self.send_trading(
@@ -294,6 +295,7 @@ impl PolymarketClobHttpClient {
             cost,
             |_| 0,
             guard,
+            orders,
         )
         .await
     }
@@ -312,6 +314,7 @@ impl PolymarketClobHttpClient {
             cost,
             |_| 0,
             || Ok(()),
+            &[],
         )
         .await
     }
@@ -329,6 +332,7 @@ impl PolymarketClobHttpClient {
             1,
             canceled_count,
             || Ok(()),
+            &[],
         )
         .await
     }
@@ -346,7 +350,17 @@ impl PolymarketClobHttpClient {
         cost: u32,
         post_response_cost: impl FnOnce(&T) -> u32,
         guard: impl Fn() -> Result<()>,
+        orders: &[PostOrderBody<'_>],
     ) -> Result<T> {
+        let http_attempt_id = self.clock.get_time_ns().as_u64();
+
+        for (leg_index, entry) in orders.iter().enumerate() {
+            log::debug!(target: "PolymarketOrderTiming",
+                http_attempt_id = http_attempt_id, leg_index = leg_index,
+                order_nonce = entry.order.timestamp.as_str(), order_salt = entry.order.salt;
+                "HTTP attempt"
+            );
+        }
         guard()?;
         self.rate_limiter.acquire(path, bucket, cost).await?;
 
@@ -358,11 +372,31 @@ impl PolymarketClobHttpClient {
         let headers = Some(self.auth_headers(method.as_str(), path, body_str));
         let url = self.url(path);
         guard()?;
+
+        if !orders.is_empty() {
+            log::debug!(target: "PolymarketOrderTiming",
+                http_attempt_id = http_attempt_id; "HTTP dispatch"
+            );
+        }
         let response = self
             .client
             .request(method, url, None, headers, body_bytes, None, None)
             .await
-            .map_err(Error::from_http_client)?;
+            .map_err(Error::from_http_client);
+
+        if !orders.is_empty() {
+            log::debug!(target: "PolymarketOrderTiming",
+                http_attempt_id = http_attempt_id,
+                http_status = response.as_ref().ok().map(|response| response.status.as_u16()),
+                outcome = match &response {
+                    Ok(_) => "response",
+                    Err(Error::Timeout) => "timeout",
+                    Err(_) => "error",
+                };
+                "HTTP result"
+            );
+        }
+        let response = response?;
         let rate_limit_headers = RateLimitHeaders::parse(&response.headers);
 
         if response.status.is_success() {
@@ -614,7 +648,8 @@ impl PolymarketClobHttpClient {
             post_only,
         };
         let body_bytes = serde_json::to_vec(&body).map_err(Error::Serde)?;
-        self.send_post(PATH_POST_ORDER, body_bytes, 1, guard).await
+        self.send_post(PATH_POST_ORDER, body_bytes, 1, &[body], guard)
+            .await
     }
 
     /// Submits a batch of signed orders to the exchange.
@@ -644,7 +679,7 @@ impl PolymarketClobHttpClient {
             .collect();
         let body_bytes = serde_json::to_vec(&entries).map_err(Error::Serde)?;
         let cost = batch_cost(PATH_POST_ORDERS, entries.len())?;
-        self.send_post(PATH_POST_ORDERS, body_bytes, cost, guard)
+        self.send_post(PATH_POST_ORDERS, body_bytes, cost, &entries, guard)
             .await
     }
 

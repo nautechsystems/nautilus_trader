@@ -33,7 +33,7 @@ use anyhow::Context;
 use nautilus_model::{
     enums::{OrderSide, TimeInForce},
     events::OrderDeniedReason,
-    identifiers::VenueOrderId,
+    identifiers::{ClientOrderId, VenueOrderId},
     types::{Price, Quantity},
 };
 use nautilus_network::retry::{RetryConfig, RetryError, RetryManager};
@@ -201,6 +201,7 @@ impl OrderSubmitter {
     /// can fill at the signed cap, not the multi-level book walk total.
     pub(super) fn sign_market_order_plan(
         &self,
+        client_order_id: ClientOrderId,
         token_id: &str,
         side: OrderSide,
         time_in_force: TimeInForce,
@@ -219,6 +220,7 @@ impl OrderSubmitter {
                 plan.signed_amount,
                 signing_context,
                 plan.tick_decimals,
+                Some(client_order_id),
             )
             .map_err(|e| anyhow::anyhow!("Failed to build market order: {e}"))?;
 
@@ -518,6 +520,7 @@ impl OrderSubmitter {
                 request.expire_time,
                 request.signing_context,
                 request.tick_decimals,
+                Some(request.client_order_id),
             )
         } else {
             self.order_builder.build_limit_order_with_context(
@@ -529,6 +532,7 @@ impl OrderSubmitter {
                 request.expire_time,
                 request.signing_context,
                 request.tick_decimals,
+                Some(request.client_order_id),
             )
         }
         .map_err(|e| anyhow::anyhow!("{e}"))?;

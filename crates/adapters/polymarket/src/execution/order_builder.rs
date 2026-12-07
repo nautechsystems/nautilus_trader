@@ -33,7 +33,7 @@ use nautilus_core::{UnixNanos, string::secret::SecretString, time::get_atomic_cl
 use nautilus_model::{
     enums::{OrderSide, OrderType, TimeInForce},
     events::OrderDeniedReason,
-    identifiers::VenueOrderId,
+    identifiers::{ClientOrderId, VenueOrderId},
     orders::{Order, OrderAny},
     types::Price,
 };
@@ -139,6 +139,7 @@ impl PolymarketOrderBuilder {
             expiration,
             OrderSigningContext::ctf(neg_risk),
             tick_decimals,
+            None,
         )
     }
 
@@ -153,6 +154,7 @@ impl PolymarketOrderBuilder {
         expiration: Option<UnixNanos>,
         context: OrderSigningContext,
         tick_decimals: u32,
+        client_order_id: Option<ClientOrderId>,
     ) -> anyhow::Result<PolymarketOrder> {
         let (maker_amount, taker_amount) =
             limit_order_maker_taker_amounts(side, price, quantity, order_type, tick_decimals)
@@ -164,6 +166,7 @@ impl PolymarketOrderBuilder {
             taker_amount,
             expiration,
             context,
+            client_order_id,
         )
     }
 
@@ -172,6 +175,7 @@ impl PolymarketOrderBuilder {
     /// `amount` is the pUSD collateral to spend. The signed maker amount is the collateral after
     /// venue-required cent quantization, and the taker amount is the share quantity derived from
     /// that exact signed amount.
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn build_limit_order_from_collateral(
         &self,
         token_id: &str,
@@ -180,6 +184,7 @@ impl PolymarketOrderBuilder {
         expiration: Option<UnixNanos>,
         context: OrderSigningContext,
         tick_decimals: u32,
+        client_order_id: Option<ClientOrderId>,
     ) -> anyhow::Result<PolymarketOrder> {
         anyhow::ensure!(
             price > Decimal::ZERO,
@@ -211,6 +216,7 @@ impl PolymarketOrderBuilder {
             taker_amount,
             expiration,
             context,
+            client_order_id,
         )
     }
 
@@ -237,9 +243,11 @@ impl PolymarketOrderBuilder {
             amount,
             OrderSigningContext::ctf(neg_risk),
             tick_decimals,
+            None,
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn build_market_order_with_context(
         &self,
         token_id: &str,
@@ -248,6 +256,7 @@ impl PolymarketOrderBuilder {
         amount: Decimal,
         context: OrderSigningContext,
         tick_decimals: u32,
+        client_order_id: Option<ClientOrderId>,
     ) -> anyhow::Result<PolymarketOrder> {
         if side == PolymarketOrderSide::Buy && amount.trunc_with_scale(LOT_SIZE_SCALE).is_zero() {
             anyhow::bail!(
@@ -262,7 +271,15 @@ impl PolymarketOrderBuilder {
             validate_buy_price_rounding(price, maker_amount, taker_amount)
                 .map_err(anyhow::Error::msg)?;
         }
-        self.build_and_sign(token_id, side, maker_amount, taker_amount, None, context)
+        self.build_and_sign(
+            token_id,
+            side,
+            maker_amount,
+            taker_amount,
+            None,
+            context,
+            client_order_id,
+        )
     }
 
     /// Computes the Polymarket order ID for a signed CLOB V2 order.
@@ -454,6 +471,7 @@ impl PolymarketOrderBuilder {
         Ok(price)
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn build_and_sign(
         &self,
         token_id: &str,
@@ -462,6 +480,7 @@ impl PolymarketOrderBuilder {
         taker_amount: Decimal,
         expiration: Option<UnixNanos>,
         context: OrderSigningContext,
+        client_order_id: Option<ClientOrderId>,
     ) -> anyhow::Result<PolymarketOrder> {
         let salt = generate_salt();
         let timestamp_ms = self.next_timestamp_ms();
@@ -482,11 +501,21 @@ impl PolymarketOrderBuilder {
             signature: SecretString::default(),
         };
 
+        log::debug!(target: "PolymarketOrderTiming",
+            client_order_id = client_order_id.as_ref().map(ClientOrderId::as_str),
+            order_nonce = poly_order.timestamp.as_str(), order_salt = salt;
+            "Order built"
+        );
         let signature = self
             .order_signer
             .sign_order_with_context(&poly_order, context)
             .map_err(|e| anyhow::anyhow!("EIP-712 signing failed: {e}"))?;
         poly_order.signature = SecretString::from(signature);
+
+        log::debug!(target: "PolymarketOrderTiming",
+            order_nonce = poly_order.timestamp.as_str(), order_salt = salt;
+            "Order signed"
+        );
 
         Ok(poly_order)
     }
@@ -1276,6 +1305,7 @@ mod tests {
                 expiration,
                 context,
                 2,
+                None,
             )
             .unwrap();
         let collateral_order = builder
@@ -1286,6 +1316,7 @@ mod tests {
                 expiration,
                 context,
                 2,
+                None,
             )
             .unwrap();
 
@@ -1375,6 +1406,7 @@ mod tests {
                 None,
                 OrderSigningContext::ctf(false),
                 tick_decimals,
+                None,
             )
             .unwrap();
 
@@ -1408,6 +1440,7 @@ mod tests {
                 None,
                 OrderSigningContext::ctf(false),
                 tick_decimals,
+                None,
             )
             .unwrap_err();
 
