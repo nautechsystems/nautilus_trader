@@ -801,6 +801,11 @@ combo order, so startup reconciliation restores those orders even when the node 
 itself. Startup fill reports hold each combo order's combo-level fills. Its leg executions are left out, and
 the leg positions reconcile from IB's position reports.
 
+During startup reconciliation, the adapter logs a warning and skips a completed order whose
+contract it cannot resolve. The adapter marks the mass status incomplete if the order completed
+within the lookback window or its completion time is unknown. An unresolved open order still
+causes an error, as does an unresolved contract in a standalone order status request.
+
 ### Price magnifier
 
 IB prices some contracts in a sub-unit of their currency, such as CBOT grains in cents and LSE

@@ -7023,6 +7023,36 @@ fn reconcile_startup_snapshot(
         .unresolved_positions
 }
 
+#[rstest]
+#[case::all_orders_reported(false, true)]
+#[case::completed_order_skipped(true, false)]
+fn test_startup_report_window_reflects_skipped_completed_orders(
+    #[case] skipped_completed_orders_in_window: bool,
+    #[case] complete: bool,
+) {
+    let (client, _, _) = create_test_execution_client();
+    let start = Some(UnixNanos::new(1));
+
+    let orders = OrderEvidence {
+        reports: Vec::new(),
+        open_order_ids: AHashSet::new(),
+        skipped_completed_orders_in_window,
+    };
+
+    let mass_status = client
+        .assemble_mass_status(
+            UnixNanos::new(2),
+            start,
+            orders,
+            FillEvidence::default(),
+            Vec::new(),
+        )
+        .unwrap();
+
+    assert_eq!(mass_status.lookback_start(), start);
+    assert_eq!(mass_status.reports_complete(), complete);
+}
+
 // The commission gap defers a terminal order. A working order would leave untracked exposure
 // if its report were dropped, so the snapshot must fail.
 #[rstest]
@@ -7173,6 +7203,7 @@ fn test_startup_reconciles_order_with_missing_commission(
     let order_evidence = OrderEvidence {
         reports: order_reports,
         open_order_ids,
+        skipped_completed_orders_in_window: false,
     };
 
     let mass_status = client.assemble_mass_status(
@@ -7284,6 +7315,7 @@ fn test_startup_proceeds_on_flat_account_with_execution_missing_commission() {
     let order_evidence = OrderEvidence {
         reports: order_reports,
         open_order_ids: AHashSet::new(),
+        skipped_completed_orders_in_window: false,
     };
 
     let mass_status = client
@@ -7393,6 +7425,7 @@ fn test_startup_covers_each_leg_of_a_deferred_combo() {
     let order_evidence = OrderEvidence {
         reports: vec![order],
         open_order_ids: AHashSet::new(),
+        skipped_completed_orders_in_window: false,
     };
 
     let mass_status = client

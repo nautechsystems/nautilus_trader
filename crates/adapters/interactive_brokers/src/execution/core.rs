@@ -1532,7 +1532,7 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
 
         let report_client = self.report_client()?;
         let (order_evidence, fill_evidence, position_reports) = tokio::try_join!(
-            report_client.generate_order_evidence(&order_cmd),
+            report_client.generate_mass_order_evidence(&order_cmd),
             report_client.generate_fill_evidence(fill_cmd),
             self.generate_position_status_reports(&position_cmd),
         )?;
@@ -2361,6 +2361,7 @@ impl InteractiveBrokersExecutionClient {
         let OrderEvidence {
             reports: mut order_reports,
             open_order_ids,
+            skipped_completed_orders_in_window,
         } = order_evidence;
         let deferred_orders = fill_evidence.orders_missing_commission();
         if !deferred_orders.is_empty() {
@@ -2406,12 +2407,16 @@ impl InteractiveBrokersExecutionClient {
             ts_now,
             Some(UUID4::new()),
         );
+
         // IB `reqExecutions` and completed orders are session-scoped, so without a
         // configured lookback the actual venue bound is unknown and the report set
-        // cannot be claimed complete. Nor can it when an order was deferred.
+        // cannot be claimed complete. Deferred orders and skipped completed orders
+        // inside the lookback also make it incomplete.
         mass_status.set_report_window(
             start,
-            start.is_some() && fill_evidence.missing_commissions.is_empty(),
+            start.is_some()
+                && fill_evidence.missing_commissions.is_empty()
+                && !skipped_completed_orders_in_window,
         );
 
         parse::fill_missing_avg_px(&mut order_reports, &fill_evidence.reports);
