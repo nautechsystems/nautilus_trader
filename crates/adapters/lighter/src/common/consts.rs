@@ -96,8 +96,7 @@ pub const LIGHTER_ERROR_CODE_WS_SUBSCRIBE_FAILED: u64 = 30_012;
 pub const LIGHTER_ERROR_CODE_TX_RANGE: std::ops::Range<u64> = 21_000..22_000;
 
 /// `OrderRejected` reason prefix for a create whose `sendTx` outcome was unknown and whose
-/// transaction Lighter's nonce rules prove was never applied: another transaction was applied at
-/// its nonce, or its `ExpiredAt` passed with the nonce still unconsumed.
+/// transaction was never applied: the venue confirmed another transaction's create at its nonce.
 pub const LIGHTER_CREATE_NOT_APPLIED: &str = "Lighter create not applied";
 
 /// Public docs anchor for integrator approval.
