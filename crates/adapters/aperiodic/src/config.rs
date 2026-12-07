@@ -23,7 +23,7 @@ use url::{Host, Url};
 
 pub(crate) const API_KEY_HEADER: &str = "X-API-KEY";
 const API_KEY_ENV: &str = "APERIODIC_API_KEY";
-const REST_URL: &str = "https://aperiodic.io/api/v1";
+pub(crate) const REST_URL: &str = "https://aperiodic.io/api/v1";
 const WS_URL: &str = "wss://stream.aperiodic.io/v1/stream";
 
 /// Configuration for Aperiodic live data and history.

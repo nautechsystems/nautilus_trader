@@ -420,11 +420,18 @@ Pass the same config to a standalone loader for REST access.
 | `publish_instrument`    | `true`                                | Publishes the definition and serves instrument requests.    |
 
 Use `https://` and `wss://` for remote Aperiodic endpoints. For local test peers, plain HTTP and
-WebSocket connections require a literal loopback IP, such as `127.0.0.1` or `[::1]`. The
-authenticated HTTP client bypasses system proxy settings for loopback HTTP. It validates its
-endpoint at construction. The WebSocket validates its endpoint when it first opens. See
-[configuration](../concepts/configuration.md) for node options and the
-[crate README](../../crates/adapters/aperiodic/README.md) for build flags.
+WebSocket connections require a literal loopback IP, such as `127.0.0.1` or `[::1]`.
+
+`base_url_http` determines which signed download URLs the adapter accepts.
+
+- **Production REST origin**. Downloads must use HTTPS on port 443 and a subdomain of `aperiodic.io`.
+- **Custom remote REST origin**. Downloads must use the same scheme, host, and port as the REST base.
+- **Loopback REST base**. Downloads must use the same literal IP. The scheme and port may differ.
+  Both REST and download requests bypass system proxies.
+
+The data client and loader validate the REST base at construction. The WebSocket client validates
+its endpoint when it first connects. See [configuration](../concepts/configuration.md)
+for node options and the [crate README](../../crates/adapters/aperiodic/README.md) for build flags.
 
 ## Aperiodic documentation
 
