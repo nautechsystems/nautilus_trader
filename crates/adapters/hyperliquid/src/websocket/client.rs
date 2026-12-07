@@ -737,7 +737,9 @@ impl HyperliquidWebSocketClient {
     ) -> Result<HyperliquidExchangeResponse, PostRequestError> {
         let post_id = self.post_ids.next();
 
-        if let HyperliquidExchangeAction::Order { orders, .. } = action {
+        if log::log_enabled!(target: "HyperliquidOrderTiming", log::Level::Debug)
+            && let HyperliquidExchangeAction::Order { orders, .. } = action
+        {
             for (leg_index, order) in orders.iter().enumerate() {
                 log::debug!(target: "HyperliquidOrderTiming",
                     websocket_client_id = self.client_id, post_id = post_id, leg_index = leg_index,
@@ -767,7 +769,7 @@ impl HyperliquidWebSocketClient {
                 );
             })?;
 
-        let result = match response.response {
+        match response.response {
             PostResponsePayload::Action { payload } => {
                 let parsed = self
                     .parse_post_action_payload(&payload)
@@ -781,16 +783,14 @@ impl HyperliquidWebSocketClient {
             PostResponsePayload::Info { payload } => Err(PostRequestError::AfterDispatch(
                 HyperliquidError::decode(self.post_decode_context(&payload, "unexpected_info")),
             )),
-        };
-
-        if result.is_err() {
+        }
+        .inspect_err(|e| {
             log::debug!(target: "HyperliquidOrderTiming",
                 websocket_client_id = self.client_id, post_id = post_id,
-                outcome = if matches!(result, Err(PostRequestError::Rejected { .. })) { "rejected" } else { "error" };
+                outcome = if matches!(e, PostRequestError::Rejected { .. }) { "rejected" } else { "error" };
                 "Post response error"
             );
-        }
-        result
+        })
     }
 
     /// Submit an order through the Hyperliquid WebSocket post API.

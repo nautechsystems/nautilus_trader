@@ -478,20 +478,20 @@ impl FeedHandler {
                                                         websocket_client_id = websocket_client_id, post_id = id;
                                                         "WS dispatch"
                                                     );
-                                                    let result = client
+                                                    client
                                                         .send_text_on_connection(
                                                             payload,
                                                             Some(std::slice::from_ref(&rate_key)),
                                                             connection_epoch,
                                                         )
-                                                        .await;
-
-                                                    log::debug!(target: "HyperliquidOrderTiming",
-                                                        websocket_client_id = websocket_client_id, post_id = id,
-                                                        outcome = if result.is_ok() { "written" } else { "error" };
-                                                        "WS write result"
-                                                    );
-                                                    result.map_err(PostSendError::Transport)
+                                                        .await
+                                                        .inspect(|()| {
+                                                            log::debug!(target: "HyperliquidOrderTiming",
+                                                                websocket_client_id = websocket_client_id, post_id = id;
+                                                                "WS written"
+                                                            );
+                                                        })
+                                                        .map_err(PostSendError::Transport)
                                                 }
                                             },
                                         )
@@ -1239,14 +1239,14 @@ impl FeedHandler {
                             }
                         }
 
-                        if report.order_status == OrderStatus::Accepted
-                            && order_update.status_timestamp != 0
+                        if log::log_enabled!(target: "HyperliquidOrderTiming", log::Level::Debug)
+                            && report.order_status == OrderStatus::Accepted
                         {
                             log::debug!(target: "HyperliquidOrderTiming",
                                 client_order_id = report.client_order_id.as_ref().map(|id| id.as_str()),
                                 venue_order_id = report.venue_order_id.as_str(),
                                 venue_timestamp_source = "orderUpdates.statusTimestamp",
-                                venue_timestamp_raw = order_update.status_timestamp;
+                                venue_timestamp_raw = (order_update.status_timestamp != 0).then_some(order_update.status_timestamp);
                                 "Venue accepted"
                             );
                         }
@@ -1304,14 +1304,12 @@ impl FeedHandler {
                             }
                         }
 
-                        if fill.time != 0 {
-                            log::debug!(target: "HyperliquidOrderTiming",
-                                client_order_id = report.client_order_id.as_ref().map(|id| id.as_str()),
-                                venue_order_id = report.venue_order_id.as_str(), trade_id = report.trade_id.as_str(),
-                                venue_timestamp_source = "user_fill.time", venue_timestamp_raw = fill.time;
-                                "Venue matched"
-                            );
-                        }
+                        log::debug!(target: "HyperliquidOrderTiming",
+                            client_order_id = report.client_order_id.as_ref().map(|id| id.as_str()),
+                            venue_order_id = report.venue_order_id.as_str(), trade_id = report.trade_id.as_str(),
+                            venue_timestamp_source = "user_fill.time", venue_timestamp_raw = (fill.time != 0).then_some(fill.time);
+                            "Venue matched"
+                        );
                         exec_reports.push(ExecutionReport::Fill(report));
                     }
                     Err(_) => {

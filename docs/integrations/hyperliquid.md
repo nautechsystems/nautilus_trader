@@ -1569,19 +1569,17 @@ Direct recovery would require tracking retired venue order IDs or draining fills
 
 ## Order submission timing
 
-Enable `HyperliquidOrderTiming=Debug` with a debug-enabled output, for example
-`NAUTILUS_LOG="stdout=Debug;HyperliquidOrderTiming=Debug"`. Records use the logger's
-nanosecond timestamps and common live clock.
+Enable `NAUTILUS_LOG="stdout=Debug;HyperliquidOrderTiming=Debug"` for timing records
+with the logger's nanosecond timestamps and common live clock.
 
 `Order correlation` maps `cloid` to `client_order_id` for each `websocket_client_id`.
 Join `Order built` and batch legs by `cloid`, then subsequent stages by `post_id` on that client.
-`WS dispatch` marks each WebSocket client call. `WS write result` records when the handler
-observes the local write result. `WS response` marks routing the decoded reply.
-Send retries share the post ID.
+`WS dispatch` marks each WebSocket client call. `WS written` marks the handler observing a
+successful local write. `WS response` marks routing the decoded reply. Send retries share the post ID.
 
 Venue records join by `client_order_id` or `venue_order_id` and retain `venue_timestamp_source`
 and `venue_timestamp_raw`. Both `orderUpdates.statusTimestamp` and `user_fill.time` are
-milliseconds. Absent stages have no timestamp. Existing order and fill events provide lifecycle correlation.
+milliseconds. Unavailable venue times are empty. Existing order and fill events provide lifecycle correlation.
 
 ## Order books
 
