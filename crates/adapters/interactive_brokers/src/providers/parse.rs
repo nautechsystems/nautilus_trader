@@ -95,7 +95,7 @@ pub(crate) fn trim_last_trade_date(contract: &mut ibapi::contracts::Contract) ->
     }
 
     let expiry = &contract.last_trade_date_or_contract_month;
-    let (date, time_and_zone) = if let Some((date, time)) = expiry.split_once('-') {
+    let (date, time_and_zone) = if let Some((date, time)) = split_utc_expiry(expiry) {
         (date.to_string(), format!("{time} UTC"))
     } else {
         let mut parts = expiry.split_whitespace();
@@ -109,6 +109,13 @@ pub(crate) fn trim_last_trade_date(contract: &mut ibapi::contracts::Contract) ->
     contract.last_trade_date_or_contract_month = date;
 
     Some(time_and_zone)
+}
+
+// Splits IB's "UTC format" `YYYYMMDD-hh:mm:ss` at the dash right after the date, so a dash in a
+// zone name (`Etc/GMT-4`) is never taken for it
+fn split_utc_expiry(expiry: &str) -> Option<(&str, &str)> {
+    let (date, time) = expiry.split_once('-')?;
+    (date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit())).then_some((date, time))
 }
 
 /// Convert timestamp string to `UnixNanos`.
@@ -172,7 +179,7 @@ pub fn expiry_timestring_to_unix_nanos(
         };
 
         (date, time, contract_timezone)
-    } else if let Some((date, time)) = expiry.split_once('-') {
+    } else if let Some((date, time)) = split_utc_expiry(expiry) {
         (date, time.to_string(), "UTC")
     } else {
         let mut parts = expiry.split_whitespace();
@@ -849,6 +856,37 @@ mod tests {
         let instrument = parse_ib_contract_to_instrument(&details, instrument_id).unwrap();
 
         let expected = "2026-12-14T15:16:00Z".parse::<jiff::Timestamp>().unwrap();
+        assert_eq!(
+            instrument.expiration_ns().unwrap().as_u64(),
+            u64::try_from(expected.as_nanosecond()).unwrap()
+        );
+        assert_eq!(instrument.expiration_ns(), unsplit.expiration_ns());
+        let InstrumentAny::FuturesContract(future) = instrument else {
+            panic!("expected futures contract");
+        };
+        let info = future.info.unwrap();
+        assert_eq!(
+            info.get("contract")
+                .and_then(|contract| contract.get("lastTradeDateOrContractMonth")),
+            Some(&serde_json::Value::from("20261214"))
+        );
+    }
+
+    #[rstest]
+    #[case::no_contract_timezone("")]
+    #[case::other_contract_timezone("US/Central")]
+    fn test_parse_future_keeps_dashed_zone_before_and_after_split(#[case] time_zone_id: &str) {
+        let instrument_id = InstrumentId::from("ESZ6.CME");
+        let mut details = es_future_details("20261214 15:16:00 Etc/GMT-4");
+        details.time_zone_id = time_zone_id.to_string();
+        let unsplit = parse_ib_contract_to_instrument(&details, instrument_id).unwrap();
+
+        split_last_trade_date(&mut details);
+        let instrument = parse_ib_contract_to_instrument(&details, instrument_id).unwrap();
+
+        assert_eq!(details.last_trade_time, "15:16:00 Etc/GMT-4");
+        // Etc/GMT-4 is UTC+4 (POSIX sign)
+        let expected = "2026-12-14T11:16:00Z".parse::<jiff::Timestamp>().unwrap();
         assert_eq!(
             instrument.expiration_ns().unwrap().as_u64(),
             u64::try_from(expected.as_nanosecond()).unwrap()
