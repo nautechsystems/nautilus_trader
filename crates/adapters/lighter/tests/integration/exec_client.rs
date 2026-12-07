@@ -256,6 +256,7 @@ struct TestServerState {
     next_nonce_requested: tokio::sync::broadcast::Sender<i64>,
     next_nonce_response_ready: tokio::sync::broadcast::Sender<i64>,
     next_nonce_response_delay_ms: Arc<AtomicU64>,
+    next_nonce_response_gate: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
     send_tx_completed: tokio::sync::broadcast::Sender<()>,
     inbox_tx: tokio::sync::broadcast::Sender<String>,
     close_after_next_frame: Arc<AtomicBool>,
@@ -325,6 +326,7 @@ impl Default for TestServerState {
             next_nonce_requested,
             next_nonce_response_ready,
             next_nonce_response_delay_ms: Arc::new(AtomicU64::new(0)),
+            next_nonce_response_gate: Arc::new(tokio::sync::Mutex::new(None)),
             send_tx_completed,
             inbox_tx,
             close_after_next_frame: Arc::new(AtomicBool::new(false)),
@@ -380,7 +382,12 @@ async fn account(State(state): State<Arc<TestServerState>>) -> Response {
 async fn next_nonce(State(state): State<Arc<TestServerState>>) -> Response {
     // Tests can advance the venue baseline independently of acknowledgements
     let nonce = state.next_nonce.load(Ordering::Acquire);
+    let gate = state.next_nonce_response_gate.lock().await.take();
     let _ = state.next_nonce_requested.send(nonce);
+
+    if let Some(gate) = gate {
+        gate.await.expect("test released nextNonce response");
+    }
     let delay_ms = state.next_nonce_response_delay_ms.load(Ordering::Acquire);
     if delay_ms > 0 {
         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -4018,6 +4025,92 @@ async fn test_expired_unanswered_create_settles_by_next_nonce(
             pending.kind.creates().next().unwrap().1,
             pending.nonce,
         ));
+    }
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_account_order_event_wins_unapplied_create_expiry_race() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    let order = make_limit_order(
+        "O-EXPIRED-CREATE-RACE",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    let cloid = order.client_order_id();
+    cache_order(&cache, order.clone());
+    client.submit_order(submit_command(&order)).expect("submit");
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(event)) if event.client_order_id == cloid,
+    ));
+
+    let (pending, context) = take_acknowledged_order_probe(&client, &state, 1).await;
+    let mut probe = AckedOrderProbe::from_pending(&pending).unwrap();
+    probe.connection_epoch = None;
+    let now = client.clock.get_time_ns();
+    let window_ns = (DEFAULT_TX_EXPIRY_MS as u64 + UNAPPLIED_CREATE_EXPIRY_MARGIN_MS) * 1_000_000;
+    probe.submitted_at = UnixNanos::from(now.as_u64() - window_ns - 1_000_000_000);
+    let deadline = unapplied_create_deadline(&probe, now);
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let mut requests = state.next_nonce_requested.subscribe();
+    *state.next_nonce_response_gate.lock().await = Some(gate);
+    state.next_nonce.store(probe.nonce, Ordering::Release);
+
+    let venue_order_id = "281476929510501";
+    let deliver_order_update = async {
+        let nonce = tokio::time::timeout(Duration::from_secs(2), requests.recv())
+            .await
+            .expect("probe requested nextNonce")
+            .expect("nextNonce request notification");
+        assert_eq!(nonce, probe.nonce);
+
+        // An order update wins while the earlier nextNonce snapshot is still in flight
+        state.push_frame(&json!({
+            "type": "update/account_all_orders",
+            "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+            "orders": {"0": [account_all_orders_open_entry(
+                probe.client_order_index,
+                venue_order_id,
+                &probe.client_order_index.to_string(),
+                probe.nonce,
+            )]},
+        }));
+        assert!(matches!(
+            next_order_event(&mut rx, Duration::from_secs(2)).await,
+            Some(OrderEventAny::Accepted(event))
+                if event.client_order_id == cloid
+                    && event.venue_order_id == VenueOrderId::from(venue_order_id),
+        ));
+        release.send(()).expect("probe still waiting for nextNonce");
+    };
+
+    let (settled, ()) = tokio::join!(
+        check_unapplied_create(&probe, &context, deadline),
+        deliver_order_update,
+    );
+    assert!(settled.expect("expiry probe completed"));
+    assert_eq!(
+        client.dispatch.lookup_venue_order_id(&cloid),
+        Some(VenueOrderId::from(venue_order_id)),
+    );
+
+    while let Ok(event) = rx.try_recv() {
+        assert!(
+            !matches!(event, ExecutionEvent::Order(OrderEventAny::Rejected(rejected))
+                if rejected.client_order_id == cloid),
+            "a stale nextNonce response must not reject a confirmed create",
+        );
     }
 
     client.disconnect().await.expect("disconnect");
