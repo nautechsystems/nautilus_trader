@@ -754,7 +754,7 @@ impl HyperliquidWebSocketClient {
             for (leg_index, order) in orders.iter().enumerate() {
                 log::debug!(target: "HyperliquidOrderTiming",
                     websocket_client_id = self.client_id, post_id = post_id, leg_index = leg_index,
-                    cloid = order.cloid.map(|cloid| cloid.to_hex()).as_deref(); "Order built"
+                    cloid = order.cloid.as_ref().map(log::kv::Value::from_display); "Order built"
                 );
             }
         }

@@ -1577,9 +1577,9 @@ Join `Order built` and batch legs by `cloid`, then subsequent stages by `post_id
 `WS dispatch` marks each WebSocket client call. `WS written` marks the handler observing a
 successful local write. `WS response` marks routing the decoded reply. Send retries share the post ID.
 
-Venue records join by `client_order_id` or `venue_order_id` and retain `venue_timestamp_source`
-and `venue_timestamp_raw`. Both `orderUpdates.statusTimestamp` and `user_fill.time` are
-milliseconds. Unavailable venue times are empty. Existing order and fill events provide lifecycle correlation.
+Venue updates include `order_status`. Venue and fill records retain `venue_timestamp_source`
+and `venue_timestamp_raw` from `orderUpdates.statusTimestamp` and `user_fill.time` in milliseconds.
+Join existing events by `client_order_id` or `venue_order_id`. Unavailable venue times are empty.
 
 ## Order books
 

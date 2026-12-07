@@ -30,7 +30,6 @@ use nautilus_core::{AtomicTime, Params, nanos::UnixNanos, time::get_atomic_clock
 use nautilus_live::book::snapshot::SnapshotGate;
 use nautilus_model::{
     data::{Bar, BarType, CustomData, Data, DataType},
-    enums::OrderStatus,
     identifiers::{AccountId, InstrumentId},
     instruments::{Instrument, InstrumentAny},
     types::Price,
@@ -1239,15 +1238,13 @@ impl FeedHandler {
                             }
                         }
 
-                        if log::log_enabled!(target: "HyperliquidOrderTiming", log::Level::Debug)
-                            && report.order_status == OrderStatus::Accepted
-                        {
+                        if log::log_enabled!(target: "HyperliquidOrderTiming", log::Level::Debug) {
                             log::debug!(target: "HyperliquidOrderTiming",
                                 client_order_id = report.client_order_id.as_ref().map(|id| id.as_str()),
-                                venue_order_id = report.venue_order_id.as_str(),
+                                venue_order_id = report.venue_order_id.as_str(), order_status = report.order_status.as_ref(),
                                 venue_timestamp_source = "orderUpdates.statusTimestamp",
                                 venue_timestamp_raw = (order_update.status_timestamp != 0).then_some(order_update.status_timestamp);
-                                "Venue accepted"
+                                "Venue order update"
                             );
                         }
                         exec_reports.push(ExecutionReport::Order(report));
