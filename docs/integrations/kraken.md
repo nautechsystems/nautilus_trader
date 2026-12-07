@@ -818,6 +818,12 @@ order ID, so if a submitted order's stream frames are lost too and no open check
 before the in-flight retries run out, `SubmissionRecoveryPolicy::ResolveLocally` closes it locally, even while the venue
 holds it. The default `SubmissionRecoveryPolicy::RetainUnresolved` instead leaves it unresolved for later venue evidence.
 
+A trade or fill ID that is empty, blank, not ASCII, or longer than 36 characters is handled like an unrepresentable
+venue order ID: a report row carrying one counts as unparsable, and a stream fill or public trade carrying one is
+dropped. A client order ID echo that is not a valid ID, which another tool on the account may send, names no order, so
+the order is identified by its venue order ID alone. A frame naming an empty or blank symbol finds no instrument, as
+one naming an unknown symbol does.
+
 `query_order` reads open orders only, so it emits no report for an order the venue has closed. Under
 `RetainUnresolved`, a cancel or modify timeout restores the prior order status. When periodic open-order checks
 are enabled, bulk history in full-history mode or a targeted status query in open-only mode can recover the
