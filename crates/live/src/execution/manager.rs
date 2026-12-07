@@ -2407,13 +2407,26 @@ impl ExecutionManager {
         order: &OrderAny,
         clients: &[&dyn ExecutionClient],
     ) -> ReportClientCoverage {
-        if let Some(client_id) = self.cache.borrow().client_id(&order.client_order_id()) {
-            return ReportClientCoverage::Resolved(IndexSet::from([*client_id]));
+        let instrument_id = order.instrument_id();
+        let owner = self
+            .cache
+            .borrow()
+            .client_id(&order.client_order_id())
+            .copied();
+
+        if let Some(client_id) = owner {
+            let client_ids = IndexSet::from([client_id]);
+            if clients.iter().any(|client| {
+                client.client_id() == client_id
+                    && !client.supports_order_status_query(instrument_id)
+            }) {
+                return ReportClientCoverage::Unavailable(client_ids);
+            }
+
+            return ReportClientCoverage::Resolved(client_ids);
         }
 
-        let client_ids =
-            responsible_client_ids(order.account_id(), order.instrument_id().venue, clients);
-
+        let client_ids = responsible_client_ids(order.account_id(), instrument_id.venue, clients);
         if client_ids.is_empty() {
             ReportClientCoverage::Unresolved
         } else {
@@ -2639,15 +2652,18 @@ impl ExecutionManager {
                 {
                     responsible_clients
                 }
-                _ => {
-                    if self.order_coverage_warnings.insert(client_order_id) {
-                        log::warn!(
-                            "Skipping order reconciliation for {client_order_id}: responsible execution client coverage is unresolved"
-                        );
-                    }
+                coverage if self.order_coverage_warnings.insert(client_order_id) => {
+                    let reason = match coverage {
+                        Some(ReportClientCoverage::Unavailable(_)) => {
+                            "cached execution client excludes the instrument from targeted status queries"
+                        }
+                        _ => "responsible execution client coverage is unresolved",
+                    };
 
+                    log::warn!("Skipping order reconciliation for {client_order_id}: {reason}");
                     continue;
                 }
+                _ => continue,
             };
 
             let missing_clients = responsible_clients

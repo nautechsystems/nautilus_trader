@@ -15557,7 +15557,7 @@ async fn test_execution_product_scope_preserves_cached_perp_order_across_checks(
             events.is_empty(),
             "targeted check emitted events in cycle {cycle}"
         );
-        assert_eq!(manager.recon_check_retry_count(&client_order_id), cycle);
+        assert_eq!(manager.recon_check_retry_count(&client_order_id), 0);
 
         let queries = manager.check_open_order_queries();
         let [TradingCommand::QueryOrder(query)] = queries.as_slice() else {
@@ -15576,6 +15576,10 @@ async fn test_execution_product_scope_preserves_cached_perp_order_across_checks(
         let cached = cache.order(&client_order_id).unwrap();
         assert_eq!(cached.status(), OrderStatus::Accepted, "cycle {cycle}");
         assert_eq!(cached.venue_order_id(), Some(venue_order_id));
+        assert_eq!(
+            cache.client_id(&client_order_id),
+            Some(&*HYPERLIQUID_CLIENT_ID)
+        );
     }
 
     let requests = state.info_requests.lock().await;

@@ -171,6 +171,17 @@ pub trait ExecutionClient {
         self.venue() == venue
     }
 
+    /// Returns whether this client supports targeted order status queries for the instrument.
+    ///
+    /// Defaults to `true`. When `false`, periodic open-order checks skip missing-order retries
+    /// and targeted status queries for orders this client owns on the instrument. The node
+    /// still requests bulk reports.
+    ///
+    /// Overrides must match the instrument scope of [`Self::generate_order_status_report`].
+    fn supports_order_status_query(&self, _instrument_id: InstrumentId) -> bool {
+        true
+    }
+
     /// Returns whether a bulk position status report request provides complete coverage for the
     /// given instrument, so that an absent report is evidence the position is flat.
     fn provides_bulk_position_coverage(&self, _instrument_id: InstrumentId) -> bool {

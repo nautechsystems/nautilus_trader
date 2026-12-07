@@ -417,6 +417,12 @@ impl ExecutionClient for LiveExecutionClient {
         self.client.borrow().handles_order_venue(venue)
     }
 
+    fn supports_order_status_query(&self, instrument_id: InstrumentId) -> bool {
+        self.client
+            .borrow()
+            .supports_order_status_query(instrument_id)
+    }
+
     fn provides_bulk_position_coverage(&self, instrument_id: InstrumentId) -> bool {
         self.client
             .borrow()

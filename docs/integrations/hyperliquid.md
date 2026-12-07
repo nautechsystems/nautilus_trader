@@ -231,11 +231,10 @@ their terminal status, or retain a client that covers Perp. Excluded orders can 
 venue while the narrowed client rejects their cancellation requests and ignores their execution reports.
 
 When reusing a cache with a narrower scope, set `reconciliation_instrument_ids` to match the
-instruments this node manages. This setting only limits reconciliation checks. Excluded orders retain
-their cached status when absent from scoped reports. In either open-order check mode or the fallback
-single-order query path, the execution manager can repeatedly query out-of-scope orders and consume the
-per-cycle query budget. A generic order-report coverage contract is tracked separately in
-[issue #5569](https://github.com/nautechsystems/nautilus_trader/issues/5569).
+instruments this node manages. This setting only limits reconciliation checks. In periodic open-order
+checks, orders absent from bulk reports retain their status when their cached owner excludes the
+instrument. These orders use no missing-order retries or targeted query budget. Coverage for other
+query paths is tracked in [issue #5569](https://github.com/nautechsystems/nautilus_trader/issues/5569).
 
 Use a single execution client configured with all required products for an account. Complementary
 Spot-only and Perp-only clients for the same account do not establish independent reconciliation

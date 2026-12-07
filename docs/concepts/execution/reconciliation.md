@@ -939,6 +939,10 @@ until those fills arrive. Clients requiring authoritative fills defer any status
 A timed out or canceled task does not resolve orders as missing. Fatal callback failure
 stops further dispatch and discards the retained results.
 
+An order absent from bulk reports keeps its cached status and owner if that client excludes the
+instrument from targeted status queries. The miss counts toward neither
+`open_check_missing_retries` nor `max_single_order_queries_per_cycle`.
+
 #### Report application and shutdown
 
 After the open-order batch or targeted follow-up queries finish, the node dispatches the execution events

@@ -3999,6 +3999,10 @@ mod tests {
 
     #[async_trait::async_trait(?Send)]
     impl ExecutionClient for OrderReportClient {
+        fn supports_order_status_query(&self, instrument_id: InstrumentId) -> bool {
+            instrument_id == self.report.instrument_id
+        }
+
         fn is_connected(&self) -> bool {
             true
         }
@@ -4056,8 +4060,13 @@ mod tests {
 
         async fn generate_order_status_report(
             &self,
-            _command: &GenerateOrderStatusReport,
+            command: &GenerateOrderStatusReport,
         ) -> anyhow::Result<Option<OrderStatusReport>> {
+            if command.instrument_id != Some(self.report.instrument_id) {
+                self.queries.borrow_mut().push("excluded targeted");
+                anyhow::bail!("Instrument outside execution product scope");
+            }
+
             self.queries.borrow_mut().push("targeted");
             Ok(Some(self.report.clone()))
         }
@@ -13457,7 +13466,7 @@ mod tests {
         use futures_util::FutureExt;
         use nautilus_common::clients::ExecutionReportTask;
 
-        use super::*;
+        use super::{reconciliation::OrderReportResult, *};
         use crate::config::LiveExecutionEngineConfig;
 
         #[cfg(not(madsim))]
@@ -14103,6 +14112,160 @@ mod tests {
                 expected
             );
             node.dispose();
+        }
+
+        #[rstest]
+        #[case::bulk_missing(false, OrderStatus::Accepted)]
+        #[case::sibling_report(true, OrderStatus::Canceled)]
+        #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+        #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+        async fn test_periodic_order_queries_respect_cached_owner_scope(
+            #[case] sibling_reports: bool,
+            #[case] excluded_status: OrderStatus,
+            #[values(false, true)] open_only: bool,
+        ) {
+            let config = LiveNodeConfig {
+                exec_engine: LiveExecutionEngineConfig {
+                    open_check_open_only: open_only,
+                    open_check_lookback_mins: None,
+                    open_check_threshold_ms: 0,
+                    open_check_missing_retries: 2,
+                    max_single_order_queries_per_cycle: 1,
+                    single_order_query_delay_ms: 0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            let mut node = LiveNode::build("ScopedOrderQuery".to_string(), Some(config)).unwrap();
+            let account_id = AccountId::from("TEST-001");
+            let owner = ClientId::from("BINANCE");
+            let spot = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
+            let perp = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+            let excluded = ClientOrderId::from("O-A-PERP");
+            let covered = ClientOrderId::from("O-B-SPOT");
+            let spot_venue_id = VenueOrderId::from("V-SPOT");
+            let perp_venue_id = VenueOrderId::from("V-PERP");
+            let queries = Rc::new(RefCell::new(Vec::new()));
+            let sibling_queries = Rc::new(RefCell::new(Vec::new()));
+            let report = OrderStatusReport::new(
+                account_id,
+                spot.id(),
+                Some(covered),
+                spot_venue_id,
+                Some(OrderSide::Buy),
+                OrderType::Limit,
+                TimeInForce::Gtc,
+                OrderStatus::Canceled,
+                Quantity::from("10.0"),
+                Quantity::zero(6),
+                UnixNanos::from(11),
+                UnixNanos::from(22),
+                UnixNanos::from(33),
+                None,
+            )
+            .with_price(Price::from("100.0"));
+
+            let sibling_report = OrderStatusReport {
+                instrument_id: perp.id(),
+                client_order_id: Some(excluded),
+                venue_order_id: perp_venue_id,
+                ..report.clone()
+            };
+
+            for (client_id, report, queries) in [
+                (owner, report, queries.clone()),
+                (
+                    ClientId::from("BINANCE-PERP"),
+                    sibling_report,
+                    sibling_queries.clone(),
+                ),
+            ] {
+                let client = LiveExecutionClient::new(Box::new(OrderReportClient {
+                    client_id,
+                    targeted: client_id == owner || !sibling_reports,
+                    queries,
+                    report,
+                }));
+
+                node.kernel
+                    .exec_engine
+                    .borrow_mut()
+                    .register_client(Box::new(client.clone()))
+                    .unwrap();
+                node.exec_clients.push(client);
+            }
+
+            node.process_exec_event(stub_account_event());
+
+            for (instrument, order_id, venue_order_id) in [
+                (perp, excluded, perp_venue_id),
+                (spot, covered, spot_venue_id),
+            ] {
+                let instrument_id = instrument.id();
+                node.kernel
+                    .cache
+                    .borrow_mut()
+                    .add_instrument(instrument)
+                    .unwrap();
+                insert_accepted_limit_order_in_node(
+                    &node,
+                    account_id,
+                    owner,
+                    instrument_id,
+                    order_id,
+                    venue_order_id,
+                );
+            }
+
+            let mut requests_by_cycle = Vec::new();
+            let mut spot_status_by_cycle = Vec::new();
+
+            for _ in 0..4 {
+                let (future, _) = start_bulk_report_check(&mut node);
+
+                let ReportTaskOutcome::Completed(collection) = future.await else {
+                    panic!("bulk collection timed out");
+                };
+
+                let bulk = Box::new(collection.finish());
+
+                if let Some(OrderReportTask::Targeted(mut task)) =
+                    node.apply_order_report_result(OrderReportResult::Open(bulk), false)
+                {
+                    let outcome = task.future.as_mut().await;
+                    assert!(matches!(outcome, ReportTaskOutcome::Completed(())));
+                    let result = task.complete(&outcome, node.config.timeout_reconciliation);
+                    assert!(node.apply_order_report_result(result, false).is_none());
+                }
+
+                let cache = node.kernel.cache.borrow();
+                assert_eq!(node.exec_manager.recon_check_retry_count(&excluded), 0);
+                assert_eq!(cache.order(&excluded).unwrap().status(), excluded_status);
+                assert_eq!(cache.client_id(&excluded), Some(&owner));
+                requests_by_cycle.push(std::mem::take(&mut *queries.borrow_mut()));
+                spot_status_by_cycle.push(cache.order(&covered).unwrap().status());
+            }
+
+            assert_eq!(
+                requests_by_cycle,
+                [
+                    vec!["bulk"],
+                    vec!["bulk", "targeted"],
+                    vec!["bulk"],
+                    vec!["bulk"]
+                ]
+            );
+            assert_eq!(*sibling_queries.borrow(), ["bulk"; 4]);
+            assert_eq!(
+                spot_status_by_cycle,
+                [
+                    OrderStatus::Accepted,
+                    OrderStatus::Canceled,
+                    OrderStatus::Canceled,
+                    OrderStatus::Canceled,
+                ],
+            );
         }
 
         fn start_bulk_report_check(

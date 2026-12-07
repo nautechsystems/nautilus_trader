@@ -84,6 +84,7 @@ Released on TBD (UTC).
 - Fixed Derive fallback cancels affecting orders on other instruments that share the same label
 - Fixed Hyperliquid order queries inferring fills without fees when a matching fill's fee is outside the `Money` range
 - Fixed Hyperliquid open-order checks inferring fills without recovering available venue trades and fees
+- Fixed Hyperliquid orders outside the product scope delaying periodic reconciliation (#5850), thanks @graceyangfan
 - Fixed Kalshi market data stalls during periodic metadata refresh (#5726), thanks for reporting @wangschien
 - Fixed Kalshi order submissions denied during account recovery (#5811), thanks for reporting @wangschien
 - Fixed Kalshi cold startup accepting cash updated in an earlier second than a fill during startup
