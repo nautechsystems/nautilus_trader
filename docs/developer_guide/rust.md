@@ -440,7 +440,8 @@ profile.
   WebSocket internals at `DEBUG`.
 - Log a warning or error when an unexpected, user-actionable, or data-loss condition is handled
   locally. Do not log an error that continues to propagate through `?` or `anyhow::bail!`.
-- Leave a blank line above a log call unless it is the first line of the function.
+- Use a blank line before a logging section when it marks a distinct step. Group related log calls
+  and keep diagnostics next to the code they describe.
 - Do not write to stdout or stderr or terminate the process from production library code. Binaries,
   examples, benches, tests, adapters, the CLI, and testkit may control their process when that is
   part of their role.
