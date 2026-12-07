@@ -13,7 +13,10 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use nautilus_model::instruments::stubs::equity_aapl;
+use nautilus_model::{
+    enums::BarIntervalType::{self, LeftOpen, RightOpen},
+    instruments::stubs::equity_aapl,
+};
 
 use super::*;
 
@@ -3076,25 +3079,41 @@ fn test_request_trades_with_bar_types_param_sets_up_aggregation_through_streamin
 }
 
 const TRADE_HISTORY: &[(u64, u64, &str)] = &[(1_000, 1_000, "trade-1"), (2_000, 2_000, "trade-2")];
+const TIME_BAR_TRADE_HISTORY: &[(u64, u64, &str)] = &[
+    (500_000_000, 500_000_000, "trade-1"),
+    (1_000_000_000, 1_000_000_000, "trade-2"),
+];
+const LIVE_TRADES_AT_CLOSE: &[(u64, u64, &str)] = &[
+    (1_000_000_000, 1_500_000_000, "trade-2"),
+    (1_250_000_000, 1_500_000_000, "trade-3"),
+    (1_700_000_000, 1_800_000_000, "trade-4"),
+    (2_600_000_000, 2_600_000_000, "trade-5"),
+];
 
 #[rstest]
-#[case::live_copy_of_history_end("1-TICK", TRADE_HISTORY, &[(2_000, 2_500, "trade-2")], &[(1_000, 1_000), (2_000, 1_000)])]
-#[case::live_copy_of_earlier_history("1-TICK", TRADE_HISTORY, &[(1_000, 2_500, "trade-1")], &[(1_000, 1_000), (2_000, 1_000)])]
+#[case::live_copy_of_history_end(("1-TICK", LeftOpen), TRADE_HISTORY, &[(2_000, 2_500, "trade-2")], &[(1_000, 1_000), (2_000, 1_000)])]
+#[case::live_copy_of_earlier_history(("1-TICK", LeftOpen), TRADE_HISTORY, &[(1_000, 2_500, "trade-1")], &[(1_000, 1_000), (2_000, 1_000)])]
 #[case::distinct_trade_at_history_end(
-    "1-TICK",
+    ("1-TICK", LeftOpen),
     TRADE_HISTORY,
     &[(2_000, 2_500, "trade-3")],
     &[(1_000, 1_000), (2_000, 1_000), (2_500, 1_000)],
 )]
 #[case::late_print_before_history_end(
-    "1-TICK",
+    ("1-TICK", LeftOpen),
     TRADE_HISTORY,
     &[(1_500, 2_500, "trade-0")],
     &[(1_000, 1_000), (2_000, 1_000), (2_500, 1_000)],
 )]
+#[case::stale_trade_after_live_copy(
+    ("1-TICK", LeftOpen),
+    TRADE_HISTORY,
+    &[(2_000, 3_000, "trade-2"), (2_250, 2_500, "trade-3"), (3_500, 3_500, "trade-4")],
+    &[(1_000, 1_000), (2_000, 1_000), (3_500, 1_000)],
+)]
 // The aggregator skips the history's trade-2 as stale, so its live copy is the one counted
 #[case::live_copy_of_stale_history(
-    "1-TICK",
+    ("1-TICK", LeftOpen),
     &[(1_000, 1_000, "trade-1"), (3_000, 3_000, "trade-3"), (2_000, 2_000, "trade-2")],
     &[(2_000, 3_500, "trade-2")],
     &[(1_000, 1_000), (3_000, 1_000), (3_500, 1_000)],
@@ -3102,13 +3121,21 @@ const TRADE_HISTORY: &[(u64, u64, &str)] = &[(1_000, 1_000, "trade-1"), (2_000, 
 // The bar opens at the history's first trade, and the copy of its second trade is the only update
 // past the close.
 #[case::live_copies_in_time_bar(
-    "1-SECOND",
-    &[(500_000_000, 500_000_000, "trade-1"), (1_000_000_000, 1_000_000_000, "trade-2")],
+    ("1-SECOND", LeftOpen),
+    TIME_BAR_TRADE_HISTORY,
     &[(500_000_000, 1_200_000_000, "trade-1"), (1_000_000_000, 1_700_000_000, "trade-2")],
     &[(1_500_000_000, 2_000)],
 )]
+#[case::live_copy_at_left_open_close(
+    ("1-SECOND", LeftOpen), TIME_BAR_TRADE_HISTORY, LIVE_TRADES_AT_CLOSE,
+    &[(1_500_000_000, 3_000), (2_500_000_000, 1_000)],
+)]
+#[case::live_copy_at_right_open_close(
+    ("1-SECOND", RightOpen), TIME_BAR_TRADE_HISTORY, LIVE_TRADES_AT_CLOSE,
+    &[(0, 2_000), (1_500_000_000, 2_000)],
+)]
 fn test_update_subscriptions_request_aggregator_skips_live_copies_of_counted_history(
-    #[case] bar_spec: &str,
+    #[case] aggregation: (&str, BarIntervalType),
     #[case] history: &[(u64, u64, &str)],
     #[case] live: &[(u64, u64, &str)],
     #[case] expected_bars: &[(u64, u64)],
@@ -3117,6 +3144,7 @@ fn test_update_subscriptions_request_aggregator_skips_live_copies_of_counted_his
     client_id: ClientId,
 ) {
     let _ = stub_msgbus;
+    let (bar_spec, interval_type) = aggregation;
     let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
     let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
     let instrument_id = audusd_sim.id;
@@ -3125,7 +3153,10 @@ fn test_update_subscriptions_request_aggregator_skips_live_copies_of_counted_his
         .borrow_mut()
         .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
         .unwrap();
-    let mut data_engine = DataEngine::new(clock, Rc::clone(&cache), None);
+    let config = DataEngineConfig::builder()
+        .time_bars_interval_type(interval_type)
+        .build();
+    let mut data_engine = DataEngine::new(clock, Rc::clone(&cache), Some(config));
     let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
     register_mock_client(
         Rc::new(RefCell::new(VirtualClock::new())),
@@ -3537,13 +3568,24 @@ const MINUTE: u64 = 60_000_000_000;
 
 #[rstest]
 // A live copy of the history's last source bar, then a new one
-#[case::live_copy_of_history_end(&[1, 2, 3, 4], &[(4, 4 * MINUTE + 1), (5, 5 * MINUTE)], &[2 * MINUTE, 4 * MINUTE])]
+#[case::live_copy_of_history_end(
+    "2-TICK", &[1, 2, 3, 4], &[(4, 4 * MINUTE + 1), (5, 5 * MINUTE)],
+    &[(2 * MINUTE, 6), (4 * MINUTE, 14)],
+)]
 // The composite skips the history's minute-3 bar as stale, so its live copy is the one counted
-#[case::live_copy_of_stale_history(&[1, 2, 4, 3], &[(3, 4 * MINUTE + 1)], &[2 * MINUTE, 4 * MINUTE + 1])]
+#[case::live_copy_of_stale_history(
+    "2-TICK", &[1, 2, 4, 3], &[(3, 4 * MINUTE + 1)],
+    &[(2 * MINUTE, 6), (4 * MINUTE + 1, 14)],
+)]
+#[case::live_copy_at_composite_close(
+    "2-MINUTE", &[1], &[(1, 3 * MINUTE), (2, 3 * MINUTE), (3, 5 * MINUTE)],
+    &[(3 * MINUTE, 2), (5 * MINUTE, 10)],
+)]
 fn test_update_subscriptions_request_composite_skips_live_copies_of_counted_history(
+    #[case] bar_spec: &str,
     #[case] history_minutes: &[u64],
     #[case] live: &[(u64, u64)],
-    #[case] expected_bar_times: &[u64],
+    #[case] expected_bars: &[(u64, u64)],
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
 ) {
@@ -3568,9 +3610,9 @@ fn test_update_subscriptions_request_composite_skips_live_copies_of_counted_hist
         &mut data_engine,
     );
 
-    // Two source bars make one composite bar
     let source_type = BarType::from("AAPL.XNAS-1-MINUTE-LAST-EXTERNAL");
-    let composite = BarType::from("AAPL.XNAS-2-TICK-LAST-INTERNAL@1-MINUTE-EXTERNAL");
+    let composite =
+        BarType::from(format!("AAPL.XNAS-{bar_spec}-LAST-INTERNAL@1-MINUTE-EXTERNAL").as_str());
     let request_id = UUID4::new();
     let params: Params = serde_json::from_value(json!({
         "bar_types": [composite.to_string()],
@@ -3608,7 +3650,7 @@ fn test_update_subscriptions_request_composite_skips_live_copies_of_counted_hist
             Price::from("101.00"),
             Price::from("99.00"),
             Price::from("100.50"),
-            Quantity::from("10"),
+            Quantity::from(minute * 2),
             UnixNanos::from(minute * MINUTE),
             UnixNanos::from(ts_init),
         )
@@ -3631,15 +3673,19 @@ fn test_update_subscriptions_request_composite_skips_live_copies_of_counted_hist
         Some(params),
     )));
 
-    let mut bar_times: Vec<u64> = cache
+    let mut bars: Vec<(u64, Quantity)> = cache
         .borrow()
         .bars(&composite.standard())
         .unwrap_or_default()
         .iter()
-        .map(|bar| bar.ts_event.as_u64())
+        .map(|bar| (bar.ts_event.as_u64(), bar.volume))
         .collect();
-    bar_times.reverse();
-    assert_eq!(bar_times, expected_bar_times);
+    bars.reverse();
+    let expected_bars: Vec<(u64, Quantity)> = expected_bars
+        .iter()
+        .map(|(ts_event, volume)| (*ts_event, Quantity::from(*volume)))
+        .collect();
+    assert_eq!(bars, expected_bars);
 }
 
 #[rstest]

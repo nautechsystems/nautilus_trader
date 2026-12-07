@@ -99,6 +99,12 @@ pub trait BarAggregator: Any + Debug {
         self.update_bar(bar, bar.volume, bar.ts_init);
     }
     fn update_bar(&mut self, bar: Bar, volume: Quantity, ts_init: UnixNanos);
+
+    /// Advances the input timestamp for a skipped warmup copy.
+    ///
+    /// For a `completed_bar`, time aggregators also flush any close at `ts_init`.
+    fn skip_update(&mut self, _ts_init: UnixNanos, _completed_bar: bool) {}
+
     /// Returns how many updates the aggregator has applied since it was created.
     ///
     /// Handling an input counts it toward the bars only if this changes, as a stale or
@@ -570,6 +576,11 @@ macro_rules! impl_core_bar_aggregator {
 
         fn set_is_running(&mut self, value: bool) {
             self.core.set_is_running(value);
+        }
+
+        fn skip_update(&mut self, ts_init: UnixNanos, _completed_bar: bool) {
+            let builder = &mut self.core.builder;
+            builder.ts_last = builder.ts_last.max(ts_init);
         }
 
         fn updates_applied(&self) -> u64 {
@@ -2112,13 +2123,6 @@ impl TimeBarAggregator {
         }
     }
 
-    /// Moves the historical clock to `ts_init` as an update would, without applying one.
-    ///
-    /// Builds the bars that an input at `ts_init` closes, for an input already counted.
-    pub(crate) fn skip_update(&mut self, ts_init: UnixNanos) {
-        self.advance_historical_time(ts_init, self.is_left_open);
-    }
-
     /// Sets historical events (called by data engine after advancing clock)
     pub fn set_historical_events_internal(&mut self, events: Vec<TimeEvent>) {
         self.historical_events = events;
@@ -2181,6 +2185,21 @@ impl BarAggregator for TimeBarAggregator {
 
         // A completed source interval needs no later update to confirm its close
         if self.historical_mode {
+            self.flush_pending_historical_bar();
+        }
+    }
+
+    fn skip_update(&mut self, ts_init: UnixNanos, completed_bar: bool) {
+        if !self.historical_mode
+            || !self.advance_historical_time(ts_init, completed_bar || self.is_left_open)
+        {
+            return;
+        }
+
+        // The live builder keeps this cutoff after switching away from the historical clock
+        self.core.builder.ts_last = ts_init;
+
+        if completed_bar {
             self.flush_pending_historical_bar();
         }
     }
@@ -6172,6 +6191,58 @@ mod tests {
         );
 
         assert_eq!(BarAggregator::updates_applied(&aggregator), 1);
+    }
+
+    #[rstest]
+    #[case::trade(false)]
+    #[case::source_bar(true)]
+    fn test_time_bar_skip_keeps_stale_cutoff_after_warmup(
+        equity_aapl: Equity,
+        #[case] completed_bar: bool,
+    ) {
+        let instrument = InstrumentAny::Equity(equity_aapl);
+        let bar_spec = BarSpecification::new(1, BarAggregation::Second, PriceType::Last);
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().set_time(UnixNanos::from(10_000_000_001));
+        let (aggregator, bars) = start_time_bar_aggregator(
+            &instrument,
+            bar_spec,
+            &clock,
+            false,
+            BarIntervalType::LeftOpen,
+        );
+        let mut aggregator = aggregator.borrow_mut();
+        let aggregator = aggregator
+            .as_any_mut()
+            .downcast_mut::<TimeBarAggregator>()
+            .unwrap();
+
+        let price = Price::from("100.00");
+        let volume = Quantity::from(2);
+        aggregator.historical_mode = true;
+        aggregator.update(price, volume, UnixNanos::from(10_500_000_000));
+        aggregator.skip_update(UnixNanos::from(11_250_000_000), completed_bar);
+        aggregator.historical_mode = false;
+        aggregator.update(
+            Price::from("101.00"),
+            Quantity::from(3),
+            UnixNanos::from(10_750_000_000),
+        );
+
+        assert_eq!(aggregator.updates_applied(), 1);
+
+        let expected = Bar::new(
+            aggregator.bar_type(),
+            price,
+            price,
+            price,
+            price,
+            volume,
+            UnixNanos::from(10_000_000_000),
+            UnixNanos::from(11_000_000_000),
+        );
+
+        assert_eq!(bars.lock().as_slice(), &[expected]);
     }
 
     #[rstest]

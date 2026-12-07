@@ -1248,36 +1248,29 @@ impl BarAggregatorWarmup {
     /// arrival order.
     pub(super) fn release(&self, aggregator: &mut dyn BarAggregator) {
         match self {
-            Self::Bar(buffer) => replay(buffer, aggregator, |aggregator, bar| {
+            Self::Bar(buffer) => replay(buffer, aggregator, true, |aggregator, bar| {
                 aggregator.handle_bar(bar);
             }),
-            Self::Trade(buffer) => replay(buffer, aggregator, |aggregator, trade| {
+            Self::Trade(buffer) => replay(buffer, aggregator, false, |aggregator, trade| {
                 aggregator.handle_trade(trade);
             }),
-            Self::Quote(buffer) => replay(buffer, aggregator, |aggregator, quote| {
+            Self::Quote(buffer) => replay(buffer, aggregator, false, |aggregator, quote| {
                 aggregator.handle_quote(quote);
             }),
         }
     }
 }
 
-/// Feeds `aggregator` the data `buffer` held, and moves a time bar aggregator's clock over each
-/// skipped copy, so the bars the copy would have closed still close.
 fn replay<T: WarmupData>(
     buffer: &WarmupBuffer<T>,
     aggregator: &mut dyn BarAggregator,
+    completed_bar: bool,
     handle: impl Fn(&mut dyn BarAggregator, T),
 ) {
     for released in buffer.release() {
         match released {
             Released::Replay(item) => handle(aggregator, item),
-            Released::Skip(ts_init) => {
-                if let Some(aggregator) =
-                    aggregator.as_any_mut().downcast_mut::<TimeBarAggregator>()
-                {
-                    aggregator.skip_update(ts_init);
-                }
-            }
+            Released::Skip(ts_init) => aggregator.skip_update(ts_init, completed_bar),
         }
     }
 }

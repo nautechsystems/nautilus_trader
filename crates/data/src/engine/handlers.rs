@@ -71,7 +71,7 @@ impl<T: WarmupData> WarmupBuffer<T> {
     pub(super) fn drop_held(&self) {
         let mut warmup = self.0.borrow_mut();
         let warmup = warmup.as_mut().expect(WARMING_UP);
-        warmup.held.clear();
+        warmup.held = Vec::new();
     }
 
     /// Records a historical `item` the aggregator counted while warming up.
@@ -410,7 +410,7 @@ mod tests {
     )]
     #[case::distinct_trade_before_copies_of_two_historical_trades(
         vec![
-            trade("trade-3", 2_000, 2_400),
+            trade("trade-2", 2_100, 2_400),
             trade("trade-1", 1_000, 1_500),
             trade("trade-2", 2_000, 2_500),
         ],
