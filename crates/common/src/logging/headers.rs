@@ -24,12 +24,16 @@ use nautilus_model::{
     identifiers::TraderId,
     types::fixed::{FIXED_PRECISION, HIGH_PRECISION_MODE, PRECISION_BYTES},
 };
+#[cfg(feature = "python")]
+use pyo3::{Python, types::PyAnyMethods};
 use sysinfo::System;
 use ustr::Ustr;
 
 use crate::{enums::LogColor, logging::log_info};
 
 const GIT_COMMIT_LEN: usize = 12;
+#[cfg(feature = "python")]
+const PYTHON_PACKAGE: &str = "nautilus_trader";
 static MIMALLOC_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(panic = "abort")]
@@ -42,27 +46,26 @@ const BUILD_VERSIONS: &[(&str, &str)] = &[
     ("rustc", env!("NAUTILUS_BUILD_RUSTC_VERSION")),
     ("target", env!("NAUTILUS_BUILD_TARGET")),
     ("profile", env!("NAUTILUS_BUILD_PROFILE")),
-    ("panic", PANIC_STRATEGY),
+];
+
+const CARGO_VERSIONS: &[(&str, &str)] = &[
     ("cargo_lock", env!("NAUTILUS_BUILD_CARGO_LOCK_CRC32")),
+    #[cfg(feature = "live")]
+    ("aws_lc_rs", env!("NAUTILUS_BUILD_AWS_LC_RS_VERSION")),
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     ("libc_crate", env!("NAUTILUS_BUILD_LIBC_VERSION")),
-    ("rust_decimal", env!("NAUTILUS_BUILD_RUST_DECIMAL_VERSION")),
-];
-
-#[cfg(feature = "live")]
-const LIVE_VERSIONS: &[(&str, &str)] = &[
-    ("rustls", env!("NAUTILUS_BUILD_RUSTLS_VERSION")),
-    ("aws_lc_rs", env!("NAUTILUS_BUILD_AWS_LC_RS_VERSION")),
-    ("tokio", env!("NAUTILUS_BUILD_TOKIO_VERSION")),
-];
-
-#[cfg(feature = "python")]
-const PYTHON_VERSIONS: &[(&str, &str)] = &[
+    #[cfg(feature = "python")]
     ("pyo3", env!("NAUTILUS_BUILD_PYO3_VERSION")),
+    #[cfg(feature = "python")]
     (
         "pyo3_async_runtimes",
         env!("NAUTILUS_BUILD_PYO3_ASYNC_RUNTIMES_VERSION"),
     ),
+    ("rust_decimal", env!("NAUTILUS_BUILD_RUST_DECIMAL_VERSION")),
+    #[cfg(feature = "live")]
+    ("rustls", env!("NAUTILUS_BUILD_RUSTLS_VERSION")),
+    #[cfg(feature = "live")]
+    ("tokio", env!("NAUTILUS_BUILD_TOKIO_VERSION")),
 ];
 
 /// Records that the final artifact uses mimalloc as its Rust global allocator.
@@ -135,36 +138,30 @@ pub fn log_header(trader_id: TraderId, machine_id: &str, instance_id: UUID4, com
     header_sepr(c, "=================================================================");
     header_sepr(c, " VERSIONING");
     header_sepr(c, "=================================================================");
+    header_line(c, &format!("nautilus crates: {NAUTILUS_VERSION_CORE}"));
 
     #[cfg(not(feature = "python"))]
-    log_rust_versioning(c);
+    log_build_versioning(c);
 
     #[cfg(feature = "python")]
     if python_available() {
         log_python_versioning(c);
     } else {
-        log_rust_versioning(c);
+        log_build_versioning(c);
     }
 
     header_sepr(c, "=================================================================");
 }
 
-#[rustfmt::skip]
-fn log_rust_versioning(c: Ustr) {
-    header_line(c, &format!("nautilus_trader: {NAUTILUS_VERSION_CORE}"));
-    log_build_versioning(c);
-    log_optional_versioning(c);
-}
-
 #[cfg(feature = "python")]
 #[rustfmt::skip]
 fn log_python_versioning(c: Ustr) {
-    let package = "nautilus_trader";
-    header_line(c, &format!("{package}: {}", python_package_version(package)));
-    header_line(c, &format!("nautilus_core: {NAUTILUS_VERSION_CORE}"));
+    if let Some(version) = nautilus_trader_version() {
+        header_line(c, &format!("{PYTHON_PACKAGE}: {version}"));
+    }
+
     header_line(c, &format!("python: {}", python_version()));
     log_build_versioning(c);
-    log_optional_versioning(c);
 
     // Transitional: these optional-package lines will be removed once v1 support is dropped.
     for package in ["numpy", "pandas", "msgspec", "pyarrow", "pytz", "uvloop"] {
@@ -179,45 +176,9 @@ fn log_build_versioning(c: Ustr) {
     for (name, version) in build_versions() {
         header_line(c, &format!("{name}: {version}"));
     }
-}
 
-#[rustfmt::skip]
-fn log_optional_versioning(c: Ustr) {
     #[cfg(feature = "build-info-event-store")]
     header_line(c, &format!("event_store: {}", event_store_version()));
-
-    #[cfg(feature = "live")]
-    for (name, version) in live_versions() {
-        header_line(c, &format!("{name}: {version}"));
-    }
-
-    #[cfg(feature = "python")]
-    for (name, version) in python_versions() {
-        header_line(c, &format!("{name}: {version}"));
-    }
-
-    #[cfg(not(any(
-        feature = "live",
-        feature = "python",
-        feature = "build-info-event-store"
-    )))]
-    let _ = c;
-}
-
-#[cfg(feature = "live")]
-fn live_versions() -> impl Iterator<Item = (&'static str, &'static str)> {
-    LIVE_VERSIONS
-        .iter()
-        .copied()
-        .filter(|(_, version)| !version.is_empty())
-}
-
-#[cfg(feature = "python")]
-fn python_versions() -> impl Iterator<Item = (&'static str, &'static str)> {
-    PYTHON_VERSIONS
-        .iter()
-        .copied()
-        .filter(|(_, version)| !version.is_empty())
 }
 
 #[cfg(feature = "build-info-event-store")]
@@ -231,36 +192,27 @@ fn event_store_version() -> String {
 }
 
 fn build_versions() -> Vec<(&'static str, String)> {
-    let mut versions = BUILD_VERSIONS
-        .iter()
-        .filter(|(_, version)| !version.is_empty())
-        .map(|(name, version)| (*name, display_version(name, version)))
-        .collect::<Vec<_>>();
-
-    let precision_index = versions
-        .iter()
-        .position(|(name, _)| *name == "panic")
-        .map_or(versions.len(), |index| index + 1);
-    versions.insert(precision_index, ("precision", precision_version()));
-
-    let allocator_index = versions
-        .iter()
-        .position(|(name, _)| *name == "precision")
-        .map_or(versions.len(), |index| index + 1);
-    versions.insert(allocator_index, ("allocator", allocator_version()));
-
+    let precision = precision_version();
+    let allocator = allocator_version();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        if let Some(version) = libc_runtime_version() {
-            let index = versions
-                .iter()
-                .position(|(name, _)| matches!(*name, "cargo_lock" | "libc_crate"))
-                .unwrap_or(versions.len());
-            versions.insert(index, ("libc_runtime", version));
-        }
-    }
+    let libc_runtime = libc_runtime_version();
 
-    versions
+    let runtime_versions = [
+        ("precision", precision.as_str()),
+        ("panic", PANIC_STRATEGY),
+        ("allocator", allocator.as_str()),
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        ("libc_runtime", libc_runtime.as_deref().unwrap_or_default()),
+    ];
+
+    BUILD_VERSIONS
+        .iter()
+        .copied()
+        .chain(runtime_versions)
+        .chain(CARGO_VERSIONS.iter().copied())
+        .filter(|(_, version)| !version.is_empty())
+        .map(|(name, version)| (name, display_version(name, version)))
+        .collect()
 }
 
 fn precision_version() -> String {
@@ -378,8 +330,17 @@ fn bytes_to_gib(b: u64) -> f64 {
 }
 
 #[cfg(feature = "python")]
-fn python_package_version(package: &str) -> String {
-    nautilus_core::python::version::get_python_package_version(package)
+fn nautilus_trader_version() -> Option<String> {
+    Python::attach(|py| {
+        let modules = py.import("sys").ok()?.getattr("modules").ok()?;
+        let package = modules.get_item(PYTHON_PACKAGE).ok()?;
+        let version = package
+            .getattr("__version__")
+            .ok()?
+            .extract::<String>()
+            .ok()?;
+        (!version.is_empty() && version != "unknown").then_some(version)
+    })
 }
 
 #[cfg(feature = "python")]
@@ -394,39 +355,97 @@ fn python_version() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "python")]
+    use pyo3::types::PyModule;
     use rstest::rstest;
 
     use super::*;
+
+    #[cfg(feature = "python")]
+    #[rstest]
+    fn test_nautilus_trader_version_requires_loaded_package_with_known_version() {
+        Python::initialize();
+
+        Python::attach(|py| {
+            let modules = py.import("sys").unwrap().getattr("modules").unwrap();
+            let previous = modules.get_item(PYTHON_PACKAGE).ok();
+            if previous.is_some() {
+                modules.del_item(PYTHON_PACKAGE).unwrap();
+            }
+
+            let unloaded = nautilus_trader_version();
+            let package = PyModule::new(py, PYTHON_PACKAGE).unwrap();
+            modules.set_item(PYTHON_PACKAGE, &package).unwrap();
+            let missing = nautilus_trader_version();
+            package.setattr("__version__", "unknown").unwrap();
+            let unknown = nautilus_trader_version();
+            package.setattr("__version__", "").unwrap();
+            let empty = nautilus_trader_version();
+            package.setattr("__version__", "2.3.4").unwrap();
+            let known = nautilus_trader_version();
+
+            if let Some(previous) = previous {
+                modules.set_item(PYTHON_PACKAGE, previous).unwrap();
+            } else {
+                modules.del_item(PYTHON_PACKAGE).unwrap();
+            }
+
+            assert_eq!(
+                [unloaded, missing, unknown, empty],
+                [None, None, None, None]
+            );
+            assert_eq!(known.as_deref(), Some("2.3.4"));
+        });
+    }
 
     #[rstest]
     fn test_build_versions_match_compiled_metadata() {
         let versions = build_versions();
 
-        for (name, expected) in BUILD_VERSIONS {
+        for (name, expected) in BUILD_VERSIONS.iter().chain(CARGO_VERSIONS) {
             let expected = (!expected.is_empty()).then(|| display_version(name, expected));
             assert_eq!(version(&versions, name), expected.as_deref());
         }
     }
 
     #[rstest]
-    fn test_build_modes_match_compiled_configuration() {
+    fn test_build_versions_order_and_modes() {
         let versions = build_versions();
-        let panic_index = versions
-            .iter()
-            .position(|(name, _)| *name == "panic")
-            .expect("panic version should be present");
-        let precision_index = versions
-            .iter()
-            .position(|(name, _)| *name == "precision")
-            .expect("precision version should be present");
-        let allocator_index = versions
-            .iter()
-            .position(|(name, _)| *name == "allocator")
-            .expect("allocator version should be present");
 
+        let expected = [
+            "git_commit",
+            "rustc",
+            "target",
+            "profile",
+            "precision",
+            "panic",
+            "allocator",
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            "libc_runtime",
+            "cargo_lock",
+            #[cfg(feature = "live")]
+            "aws_lc_rs",
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            "libc_crate",
+            #[cfg(feature = "python")]
+            "pyo3",
+            #[cfg(feature = "python")]
+            "pyo3_async_runtimes",
+            "rust_decimal",
+            #[cfg(feature = "live")]
+            "rustls",
+            #[cfg(feature = "live")]
+            "tokio",
+        ];
+
+        let expected = expected
+            .into_iter()
+            .filter(|name| version(&versions, name).is_some())
+            .collect::<Vec<_>>();
+        let names = versions.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+
+        assert_eq!(names, expected);
         assert_eq!(version(&versions, "panic"), Some(PANIC_STRATEGY));
-        assert_eq!(precision_index, panic_index + 1);
-        assert_eq!(allocator_index, precision_index + 1);
         assert_eq!(
             version(&versions, "precision"),
             Some(precision_version().as_str()),
@@ -488,34 +507,22 @@ mod tests {
 
     #[cfg(feature = "live")]
     #[rstest]
-    fn test_live_versions_match_compiled_metadata() {
-        let versions = live_versions().collect::<Vec<_>>();
+    fn test_live_versions_are_present() {
+        let versions = build_versions();
 
-        for (_, expected) in LIVE_VERSIONS {
-            assert!(!expected.is_empty());
+        for name in ["aws_lc_rs", "rustls", "tokio"] {
+            assert!(version(&versions, name).is_some(), "missing {name}");
         }
-        assert_eq!(versions, LIVE_VERSIONS);
-        assert_eq!(versions.last().map(|(name, _)| *name), Some("tokio"));
     }
 
     #[cfg(feature = "python")]
     #[rstest]
-    fn test_python_versions_follow_tokio() {
-        let live_versions = live_versions().collect::<Vec<_>>();
-        let python_versions = python_versions().collect::<Vec<_>>();
+    fn test_pyo3_versions_are_present() {
+        let versions = build_versions();
 
-        for (_, expected) in PYTHON_VERSIONS {
-            assert!(!expected.is_empty());
+        for name in ["pyo3", "pyo3_async_runtimes"] {
+            assert!(version(&versions, name).is_some(), "missing {name}");
         }
-        assert_eq!(python_versions, PYTHON_VERSIONS);
-        assert_eq!(live_versions.last().map(|(name, _)| *name), Some("tokio"));
-        assert_eq!(
-            python_versions
-                .iter()
-                .map(|(name, _)| *name)
-                .collect::<Vec<_>>(),
-            ["pyo3", "pyo3_async_runtimes"],
-        );
     }
 
     #[cfg(feature = "build-info-event-store")]
@@ -560,14 +567,8 @@ mod tests {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[rstest]
     fn test_libc_runtime_version_reports_glibc() {
-        let version = libc_runtime_version().expect("glibc should report its runtime version");
         let versions = build_versions();
-        let runtime_index = versions
-            .iter()
-            .position(|(name, _)| *name == "libc_runtime")
-            .expect("libc runtime version should be present");
-        let cargo_lock_index = versions.iter().position(|(name, _)| *name == "cargo_lock");
-        let libc_crate_index = versions.iter().position(|(name, _)| *name == "libc_crate");
+        let version = version(&versions, "libc_runtime").expect("missing libc runtime version");
 
         assert!(version.starts_with("glibc "));
         assert!(
@@ -575,17 +576,6 @@ mod tests {
                 .bytes()
                 .any(|byte| byte.is_ascii_digit())
         );
-
-        if let Some(cargo_lock_index) = cargo_lock_index {
-            assert_eq!(cargo_lock_index, runtime_index + 1);
-        }
-
-        if let Some(libc_crate_index) = libc_crate_index {
-            assert_eq!(
-                libc_crate_index,
-                cargo_lock_index.unwrap_or(runtime_index) + 1,
-            );
-        }
     }
 
     fn version<'a>(versions: &'a [(&str, String)], name: &str) -> Option<&'a str> {
