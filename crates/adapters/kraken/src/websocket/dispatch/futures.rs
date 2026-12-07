@@ -113,7 +113,8 @@ pub fn open_orders_delta(
         .order
         .cli_ord_id
         .as_ref()
-        .and_then(|id| resolve_client_order_id(id, truncated_id_map));
+        .and_then(|id| resolve_client_order_id(id, truncated_id_map))
+        .or_else(|| venue_client_map.load().get(&delta.order.order_id).copied());
 
     // Stale-report suppression: an order that already reached the filled
     // terminal state should not produce more events even if a late delta

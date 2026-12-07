@@ -657,6 +657,10 @@ The fills stream supplies terminal full fills, so the adapter skips `full_fill` 
 tracked cancellations, a full `is_cancel=true` delta closes the order only after that stream accounts
 for the delta's cumulative filled quantity. Cancellation cannot overtake those fills.
 
+A delta identifies its order by the echoed client order ID or, when the echo is absent or not a valid ID,
+by its venue order ID if an earlier delta echoing a valid ID linked the two. Cancel-only messages and fills
+resolve the same way.
+
 Untracked cancellations produce status reports, except for skipped `partial_fill` removals:
 
 | Skipped `partial_fill` removal | Reason                             |
