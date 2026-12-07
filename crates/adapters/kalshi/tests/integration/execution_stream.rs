@@ -240,6 +240,7 @@ impl Peer {
             mode: Mutex::new("success".into()),
             written: tokio::sync::Notify::new(),
             ack_gate: Arc::new(tokio::sync::Semaphore::new(0)),
+            body_gate: Arc::new(tokio::sync::Semaphore::new(0)),
         });
 
         let batches_http = Arc::clone(&batches);
@@ -10497,6 +10498,7 @@ struct BatchPeer {
     mode: Mutex<String>,
     written: tokio::sync::Notify,
     ack_gate: Arc<tokio::sync::Semaphore>,
+    body_gate: Arc<tokio::sync::Semaphore>,
 }
 
 impl BatchPeer {
@@ -10562,6 +10564,8 @@ impl BatchPeer {
 
         let (status, body) = if mode == "whole-reject" {
             (400, fixtures["reject_batch"].to_string())
+        } else if mode == "rate-limited-delayed" {
+            (429, "{}".to_string())
         } else if matches!(mode.as_str(), "lost" | "unknown" | "partial-unknown") {
             (503, fixtures["error"].to_string())
         } else {
@@ -10570,13 +10574,26 @@ impl BatchPeer {
 
         self.written.notify_one();
         let gate = Arc::clone(&self.ack_gate);
+        let body_gate = Arc::clone(&self.body_gate);
+        let delayed = mode == "rate-limited-delayed";
+
         tokio::spawn(async move {
             let permit = gate.acquire().await.unwrap();
             permit.forget();
-            let response = format!(
-                "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            let headers = format!(
+                "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
+
+            if delayed {
+                // Send the 429 headers, then hold the body back until the test
+                // releases it: both rejections must come from the headers alone.
+                let _ = stream.write_all(headers.as_bytes()).await;
+                let _body_permit = body_gate.acquire().await.unwrap();
+                let _ = stream.write_all(body.as_bytes()).await;
+                return;
+            }
+            let response = headers + &body;
             let _ = stream.write_all(response.as_bytes()).await;
         });
     }
@@ -10921,6 +10938,68 @@ async fn native_batch_list_correlates_each_child_and_recovers(
         }
 
         native_disconnect(&harness).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn batch_submit_429_rejects_both_children_on_headers_and_releases_locked_cash() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let peer = Peer::with_scope(None, 2, 0).await;
+        peer.balance.lock().unwrap()["balance_dollars"] = "10.0001".into();
+        *peer.batches.mode.lock().unwrap() = "rate-limited-delayed".into();
+        peer.batches.ack_gate.add_permits(1);
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+        let orders: Vec<_> = (0..2)
+            .map(|i| {
+                native_order_builder(&harness, &format!("batch-429-{i}"), OrderSide::Buy)
+                    .quantity(Quantity::from(format!("0.{}", i + 1).as_str()))
+                    .post_only(true)
+                    .build()
+            })
+            .collect();
+
+        native_list(&harness, &orders);
+        let events = native_wait(&mut output, || {
+            orders.iter().all(|order| {
+                native_status(&harness, order.client_order_id()) == OrderStatus::Rejected
+            }) && native_balance(&harness).locked.as_decimal() == Decimal::ZERO
+        })
+        .await;
+
+        // Both rejections arrived and locked cash is zero while the body is
+        // still withheld: the rejections came from the 429 headers alone.
+        peer.batches.body_gate.add_permits(1);
+
+        let writes = peer.batches.writes.lock().unwrap().clone();
+        assert_eq!(writes.len(), 1);
+        assert!(
+            writes[0]
+                .0
+                .starts_with("POST /portfolio/events/orders/batched ")
+        );
+        assert_eq!(writes[0].1["orders"].as_array().unwrap().len(), 2);
+
+        let rejections: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                OrderEventAny::Rejected(event) => Some(event),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rejections.len(), 2);
+
+        for order in &orders {
+            let rejection = rejections
+                .iter()
+                .find(|event| event.client_order_id == order.client_order_id())
+                .unwrap_or_else(|| panic!("expected rejection for {}", order.client_order_id()));
+            assert_eq!(rejection.reason.as_str(), "rate limited (HTTP 429)");
+            assert!(!rejection.due_post_only);
+        }
+
+        assert_eq!(native_balance(&harness).locked.as_decimal(), Decimal::ZERO);
     })
     .await
     .unwrap();

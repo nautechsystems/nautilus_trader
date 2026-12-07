@@ -282,6 +282,16 @@ fn resolve_submissions(
                 for child in chunk {
                     child.reject("rate limited (HTTP 429)", false);
                 }
+
+                // A definitive 429 does not invalidate the recovered state: the
+                // batch dispatch cleared readiness, so restore it unless the
+                // state was independently invalidated (or re-recovered) while
+                // the batch was in flight. A healthy client must not stay
+                // unready until the next recovery pass.
+                if first.state.lock().unwrap().epoch == Some(first.epoch) {
+                    first.ready.store(true, Ordering::Release);
+                }
+
                 return true;
             }
 
@@ -646,6 +656,8 @@ fn correlate<'a, T>(
 
 #[cfg(test)]
 mod tests {
+    use nautilus_common::messages::ExecutionEvent;
+    use nautilus_model::events::OrderEventAny;
     use rstest::rstest;
 
     use super::*;
@@ -692,11 +704,10 @@ mod tests {
         assert!(output.try_recv().is_err());
     }
 
-    #[test]
-    fn whole_batch_429_rejects_every_child_and_skips_refresh() {
-        use nautilus_common::messages::ExecutionEvent;
-        use nautilus_model::events::OrderEventAny;
-
+    #[rstest]
+    #[case::healthy_restores_readiness(false)]
+    #[case::invalidated_keeps_unready(true)]
+    fn whole_batch_429_rejects_every_child_and_skips_refresh(#[case] invalidated: bool) {
         let (mut first, mut first_output, mut first_refresh) = pending();
         let (mut second, mut second_output, _) = pending();
 
@@ -714,7 +725,13 @@ mod tests {
                     .unwrap();
                 state.epoch = Some(submission.epoch);
             }
-            submission.ready.store(true, Ordering::Release);
+            // The batch dispatch clears readiness before sending.
+            submission.ready.store(false, Ordering::Release);
+        }
+
+        if invalidated {
+            // An independent invalidation while the batch was in flight.
+            first.state.lock().unwrap().epoch = None;
         }
 
         let chunk = [first, second];
@@ -725,6 +742,10 @@ mod tests {
 
         // A definitive whole-batch 429 rejection skips the recovery refresh.
         assert!(first_refresh.try_recv().is_err());
+
+        // A definitive 429 restores the readiness the dispatch cleared, unless
+        // the state was independently invalidated meanwhile.
+        assert_eq!(chunk[0].ready.load(Ordering::Acquire), !invalidated);
 
         for (submission, output) in [
             (&chunk[0], &mut first_output),
