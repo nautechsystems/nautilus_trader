@@ -15,7 +15,7 @@
 
 //! SQL database row and value mappings.
 
-use std::fmt::Display;
+use std::{fmt::Display, str::FromStr};
 
 use nautilus_model::types::Money;
 use sqlx::{Row, postgres::PgRow};
@@ -46,6 +46,45 @@ pub(crate) fn read_usize(row: &PgRow, column: &str) -> Result<usize, sqlx::Error
 
 pub(crate) fn decode_money(value: &str, label: &str) -> Result<Money, sqlx::Error> {
     Money::from_str_exact(value).map_err(|e| decode_error(label, value, e))
+}
+
+pub(crate) fn read_parsed<T>(row: &PgRow, column: &str) -> Result<T, sqlx::Error>
+where
+    T: FromStr,
+    T::Err: Display,
+{
+    read_parsed_with(row, column, T::from_str)
+}
+
+pub(crate) fn read_parsed_with<'r, T, E: Display>(
+    row: &'r PgRow,
+    column: &str,
+    parse: impl FnOnce(&'r str) -> Result<T, E>,
+) -> Result<T, sqlx::Error> {
+    parse(row.try_get(column)?).map_err(|e| decode_column_error(column, e))
+}
+
+pub(crate) fn read_optional_parsed<T>(row: &PgRow, column: &str) -> Result<Option<T>, sqlx::Error>
+where
+    T: FromStr,
+    T::Err: Display,
+{
+    read_optional_parsed_with(row, column, T::from_str)
+}
+
+pub(crate) fn read_optional_parsed_with<'r, T, E: Display>(
+    row: &'r PgRow,
+    column: &str,
+    parse: impl FnOnce(&'r str) -> Result<T, E>,
+) -> Result<Option<T>, sqlx::Error> {
+    row.try_get::<Option<&str>, _>(column)?
+        .map(parse)
+        .transpose()
+        .map_err(|e| decode_column_error(column, e))
+}
+
+pub(crate) fn decode_column_error(column: &str, error: impl Display) -> sqlx::Error {
+    sqlx::Error::Decode(format!("Invalid {column}: {error}").into())
 }
 
 fn i32_to_u8(value: i32, label: &str) -> Result<u8, sqlx::Error> {

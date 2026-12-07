@@ -18,9 +18,7 @@ use std::{fmt::Display, str::FromStr};
 use indexmap::IndexMap;
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
-    enums::{
-        ContingencyType, LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce, TriggerType,
-    },
+    enums::{LiquiditySide, OrderSide, OrderType},
     events::{
         OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
         OrderEmulated, OrderEventAny, OrderExpired, OrderFillVoided, OrderFilled, OrderInitialized,
@@ -37,7 +35,13 @@ use rust_decimal::Decimal;
 use sqlx::{FromRow, Row, postgres::PgRow};
 use ustr::Ustr;
 
-use crate::sql::models::{decode_money, enums::TrailingOffsetTypePg};
+use crate::sql::models::{
+    decode_column_error, decode_money, enums::TrailingOffsetTypePg, read_optional_parsed,
+    read_optional_parsed_with, read_parsed, read_parsed_with,
+};
+
+pub(crate) const NO_TRIGGER: &str = "NO_TRIGGER";
+pub(crate) const NO_CONTINGENCY: &str = "NO_CONTINGENCY";
 
 #[derive(Debug)]
 pub struct OrderEventAnyRow(pub OrderEventAny);
@@ -104,8 +108,8 @@ pub struct OrderSnapshotRow(pub OrderSnapshot);
 
 impl<'r> FromRow<'r, PgRow> for OrderEventAnyRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let kind = row.get::<String, _>("kind");
-        match kind.as_str() {
+        let kind = row.try_get::<&str, _>("kind")?;
+        match kind {
             "OrderAccepted" => {
                 let row = OrderAcceptedRow::from_row(row)?;
                 Ok(Self(OrderEventAny::Accepted(row.0)))
@@ -190,116 +194,46 @@ impl<'r> FromRow<'r, PgRow> for OrderEventAnyRow {
 }
 
 impl<'r> FromRow<'r, PgRow> for OrderInitializedRow {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "SQL row mapping mirrors the full order initialized event constructor"
-    )]
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let event_id = row.try_get::<&str, _>("id").map(UUID4::from)?;
-        let client_order_id = row
-            .try_get::<&str, _>("client_order_id")
-            .map(ClientOrderId::from)?;
-        let trader_id = row.try_get::<&str, _>("trader_id").map(TraderId::from)?;
-        let strategy_id = row
-            .try_get::<&str, _>("strategy_id")
-            .map(StrategyId::from)?;
-        let instrument_id = row
-            .try_get::<&str, _>("instrument_id")
-            .map(InstrumentId::from)?;
-        let order_type = row
-            .try_get::<&str, _>("order_type")
-            .map(|x| OrderType::from_str(x).unwrap())?;
-        let order_side = row
-            .try_get::<&str, _>("order_side")
-            .map(|x| OrderSide::from_str(x).unwrap())?;
-        let quantity = row.try_get::<&str, _>("quantity").map(Quantity::from)?;
-        let time_in_force = row
-            .try_get::<&str, _>("time_in_force")
-            .map(|x| TimeInForce::from_str(x).unwrap())?;
+        let event_id = read_parsed(row, "id")?;
+        let client_order_id = read_parsed_with(row, "client_order_id", ClientOrderId::new_checked)?;
+        let trader_id = read_parsed_with(row, "trader_id", TraderId::new_checked)?;
+        let strategy_id = read_parsed_with(row, "strategy_id", StrategyId::new_checked)?;
+        let instrument_id = read_parsed(row, "instrument_id")?;
+        let order_type = read_parsed(row, "order_type")?;
+        let order_side = read_parsed(row, "order_side")?;
+        let quantity = read_parsed(row, "quantity")?;
+        let time_in_force = read_parsed(row, "time_in_force")?;
         let post_only = row.try_get::<bool, _>("post_only")?;
         let reduce_only = row.try_get::<bool, _>("reduce_only")?;
         let quote_quantity = row.try_get::<bool, _>("quote_quantity")?;
         let reconciliation = row.try_get::<bool, _>("reconciliation")?;
-        let ts_event = row.try_get::<String, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<String, _>("ts_init").map(UnixNanos::from)?;
-        let price = row
-            .try_get::<Option<&str>, _>("price")
-            .ok()
-            .and_then(|x| x.map(Price::from));
-        let activation_price = row
-            .try_get::<Option<&str>, _>("activation_price")
-            .ok()
-            .and_then(|x| x.map(Price::from));
-        let trigger_price = row
-            .try_get::<Option<&str>, _>("trigger_price")
-            .ok()
-            .and_then(|x| x.map(Price::from));
-        let trigger_type = row
-            .try_get::<Option<&str>, _>("trigger_type")
-            .ok()
-            .and_then(parse_trigger_type);
-        let limit_offset = row
-            .try_get::<Option<&str>, _>("limit_offset")
-            .ok()
-            .and_then(|x| x.and_then(|s| Decimal::from_str(s).ok()));
-        let trailing_offset = row
-            .try_get::<Option<&str>, _>("trailing_offset")
-            .ok()
-            .and_then(|x| x.and_then(|s| Decimal::from_str(s).ok()));
+        let ts_event = read_parsed(row, "ts_event")?;
+        let ts_init = read_parsed(row, "ts_init")?;
+        let price = read_optional_parsed(row, "price")?;
+        let activation_price = read_optional_parsed(row, "activation_price")?;
+        let trigger_price = read_optional_parsed(row, "trigger_price")?;
+        let trigger_type = read_optional_order_enum(row, "trigger_type", NO_TRIGGER)?;
+        let limit_offset = read_optional_parsed(row, "limit_offset")?;
+        let trailing_offset = read_optional_parsed(row, "trailing_offset")?;
         let trailing_offset_type = row
-            .try_get::<Option<TrailingOffsetTypePg>, _>("trailing_offset_type")
-            .ok()
-            .flatten()
+            .try_get::<Option<TrailingOffsetTypePg>, _>("trailing_offset_type")?
             .and_then(|value| value.0);
-        let expire_time = row
-            .try_get::<Option<&str>, _>("expire_time")
-            .ok()
-            .and_then(|x| x.map(UnixNanos::from));
-        let display_qty = row
-            .try_get::<Option<&str>, _>("display_qty")
-            .ok()
-            .and_then(|x| x.map(Quantity::from));
-        let emulation_trigger = row
-            .try_get::<Option<&str>, _>("emulation_trigger")
-            .ok()
-            .and_then(parse_trigger_type);
-        let trigger_instrument_id = row
-            .try_get::<Option<&str>, _>("trigger_instrument_id")
-            .ok()
-            .and_then(|x| x.map(InstrumentId::from));
-        let contingency_type = row
-            .try_get::<Option<&str>, _>("contingency_type")
-            .ok()
-            .and_then(parse_contingency_type);
-        let order_list_id = row
-            .try_get::<Option<&str>, _>("order_list_id")
-            .ok()
-            .and_then(|x| x.map(OrderListId::from));
-        let linked_order_ids = row
-            .try_get::<Vec<String>, _>("linked_order_ids")
-            .ok()
-            .map(|x| x.iter().map(|x| ClientOrderId::from(x.as_str())).collect());
-        let parent_order_id = row
-            .try_get::<Option<&str>, _>("parent_order_id")
-            .ok()
-            .and_then(|x| x.map(ClientOrderId::from));
-        let exec_algorithm_id = row
-            .try_get::<Option<&str>, _>("exec_algorithm_id")
-            .ok()
-            .and_then(|x| x.map(ExecAlgorithmId::from));
-        let exec_algorithm_params: Option<IndexMap<Ustr, Ustr>> = row
-            .try_get::<Option<serde_json::Value>, _>("exec_algorithm_params")
-            .ok()
-            .and_then(|x| x.map(|x| serde_json::from_value::<IndexMap<String, String>>(x).unwrap()))
-            .map(|x| {
-                x.into_iter()
-                    .map(|(k, v)| (Ustr::from(k.as_str()), Ustr::from(v.as_str())))
-                    .collect()
-            });
-        let exec_spawn_id = row
-            .try_get::<Option<&str>, _>("exec_spawn_id")
-            .ok()
-            .and_then(|x| x.map(ClientOrderId::from));
+        let expire_time = read_optional_parsed(row, "expire_time")?;
+        let display_qty = read_optional_parsed(row, "display_qty")?;
+        let emulation_trigger = read_optional_order_enum(row, "emulation_trigger", NO_TRIGGER)?;
+        let trigger_instrument_id = read_optional_parsed(row, "trigger_instrument_id")?;
+        let contingency_type = read_optional_order_enum(row, "contingency_type", NO_CONTINGENCY)?;
+        let order_list_id =
+            read_optional_parsed_with(row, "order_list_id", OrderListId::new_checked)?;
+        let linked_order_ids = read_linked_order_ids(row)?;
+        let parent_order_id =
+            read_optional_parsed_with(row, "parent_order_id", ClientOrderId::new_checked)?;
+        let exec_algorithm_id =
+            read_optional_parsed_with(row, "exec_algorithm_id", ExecAlgorithmId::new_checked)?;
+        let exec_algorithm_params = read_string_map(row, "exec_algorithm_params")?;
+        let exec_spawn_id =
+            read_optional_parsed_with(row, "exec_spawn_id", ClientOrderId::new_checked)?;
         let tags = tags_from_row(row);
         let mut order_event = OrderInitialized::new_checked(
             trader_id,
@@ -345,23 +279,15 @@ impl<'r> FromRow<'r, PgRow> for OrderInitializedRow {
 
 impl<'r> FromRow<'r, PgRow> for OrderAcceptedRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let event_id = row.try_get::<&str, _>("id").map(UUID4::from)?;
-        let trader_id = row.try_get::<&str, _>("trader_id").map(TraderId::from)?;
-        let strategy_id = row
-            .try_get::<&str, _>("strategy_id")
-            .map(StrategyId::from)?;
-        let instrument_id = row
-            .try_get::<&str, _>("instrument_id")
-            .map(InstrumentId::from)?;
-        let client_order_id = row
-            .try_get::<&str, _>("client_order_id")
-            .map(ClientOrderId::from)?;
-        let venue_order_id = row
-            .try_get::<&str, _>("venue_order_id")
-            .map(VenueOrderId::from)?;
-        let account_id = row.try_get::<&str, _>("account_id").map(AccountId::from)?;
-        let ts_event = row.try_get::<&str, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<&str, _>("ts_init").map(UnixNanos::from)?;
+        let event_id = read_parsed(row, "id")?;
+        let trader_id = read_parsed_with(row, "trader_id", TraderId::new_checked)?;
+        let strategy_id = read_parsed_with(row, "strategy_id", StrategyId::new_checked)?;
+        let instrument_id = read_parsed(row, "instrument_id")?;
+        let client_order_id = read_parsed_with(row, "client_order_id", ClientOrderId::new_checked)?;
+        let venue_order_id = read_parsed_with(row, "venue_order_id", VenueOrderId::new_checked)?;
+        let account_id = read_parsed_with(row, "account_id", AccountId::new_checked)?;
+        let ts_event = read_parsed(row, "ts_event")?;
+        let ts_init = read_parsed(row, "ts_init")?;
         let reconciliation = row.try_get::<bool, _>("reconciliation")?;
         let causation_id = causation_id_from_row(row)?;
         let mut order_event = OrderAccepted::new(
@@ -383,26 +309,17 @@ impl<'r> FromRow<'r, PgRow> for OrderAcceptedRow {
 
 impl<'r> FromRow<'r, PgRow> for OrderCancelDeniedRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let trader_id = row.try_get::<&str, _>("trader_id").map(TraderId::from)?;
-        let strategy_id = row
-            .try_get::<&str, _>("strategy_id")
-            .map(StrategyId::from)?;
-        let instrument_id = row
-            .try_get::<&str, _>("instrument_id")
-            .map(InstrumentId::from)?;
-        let client_order_id = row
-            .try_get::<&str, _>("client_order_id")
-            .map(ClientOrderId::from)?;
+        let trader_id = read_parsed_with(row, "trader_id", TraderId::new_checked)?;
+        let strategy_id = read_parsed_with(row, "strategy_id", StrategyId::new_checked)?;
+        let instrument_id = read_parsed(row, "instrument_id")?;
+        let client_order_id = read_parsed_with(row, "client_order_id", ClientOrderId::new_checked)?;
         let reason = row.try_get::<&str, _>("reason").map(Ustr::from)?;
-        let event_id = row.try_get::<&str, _>("id").map(UUID4::from)?;
-        let ts_event = row.try_get::<&str, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<&str, _>("ts_init").map(UnixNanos::from)?;
-        let venue_order_id = row
-            .try_get::<Option<&str>, _>("venue_order_id")?
-            .map(Into::into);
-        let account_id = row
-            .try_get::<Option<&str>, _>("account_id")?
-            .map(Into::into);
+        let event_id = read_parsed(row, "id")?;
+        let ts_event = read_parsed(row, "ts_event")?;
+        let ts_init = read_parsed(row, "ts_init")?;
+        let venue_order_id =
+            read_optional_parsed_with(row, "venue_order_id", VenueOrderId::new_checked)?;
+        let account_id = read_optional_parsed_with(row, "account_id", AccountId::new_checked)?;
         let causation_id = causation_id_from_row(row)?;
 
         let mut order_event = OrderCancelDenied::new(
@@ -424,27 +341,18 @@ impl<'r> FromRow<'r, PgRow> for OrderCancelDeniedRow {
 
 impl<'r> FromRow<'r, PgRow> for OrderCancelRejectedRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let trader_id = row.try_get::<&str, _>("trader_id").map(TraderId::from)?;
-        let strategy_id = row
-            .try_get::<&str, _>("strategy_id")
-            .map(StrategyId::from)?;
-        let instrument_id = row
-            .try_get::<&str, _>("instrument_id")
-            .map(InstrumentId::from)?;
-        let client_order_id = row
-            .try_get::<&str, _>("client_order_id")
-            .map(ClientOrderId::from)?;
+        let trader_id = read_parsed_with(row, "trader_id", TraderId::new_checked)?;
+        let strategy_id = read_parsed_with(row, "strategy_id", StrategyId::new_checked)?;
+        let instrument_id = read_parsed(row, "instrument_id")?;
+        let client_order_id = read_parsed_with(row, "client_order_id", ClientOrderId::new_checked)?;
         let reason = row.try_get::<&str, _>("reason").map(Ustr::from)?;
-        let event_id = row.try_get::<&str, _>("id").map(UUID4::from)?;
-        let ts_event = row.try_get::<&str, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<&str, _>("ts_init").map(UnixNanos::from)?;
+        let event_id = read_parsed(row, "id")?;
+        let ts_event = read_parsed(row, "ts_event")?;
+        let ts_init = read_parsed(row, "ts_init")?;
         let reconciliation = row.try_get::<bool, _>("reconciliation")?;
-        let venue_order_id = row
-            .try_get::<Option<&str>, _>("venue_order_id")?
-            .map(Into::into);
-        let account_id = row
-            .try_get::<Option<&str>, _>("account_id")?
-            .map(Into::into);
+        let venue_order_id =
+            read_optional_parsed_with(row, "venue_order_id", VenueOrderId::new_checked)?;
+        let account_id = read_optional_parsed_with(row, "account_id", AccountId::new_checked)?;
         let causation_id = causation_id_from_row(row)?;
         let mut order_event = OrderCancelRejected::new(
             trader_id,
@@ -466,26 +374,17 @@ impl<'r> FromRow<'r, PgRow> for OrderCancelRejectedRow {
 
 impl<'r> FromRow<'r, PgRow> for OrderCanceledRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let trader_id = row.try_get::<&str, _>("trader_id").map(TraderId::from)?;
-        let strategy_id = row
-            .try_get::<&str, _>("strategy_id")
-            .map(StrategyId::from)?;
-        let instrument_id = row
-            .try_get::<&str, _>("instrument_id")
-            .map(InstrumentId::from)?;
-        let client_order_id = row
-            .try_get::<&str, _>("client_order_id")
-            .map(ClientOrderId::from)?;
-        let event_id = row.try_get::<&str, _>("id").map(UUID4::from)?;
-        let ts_event = row.try_get::<&str, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<&str, _>("ts_init").map(UnixNanos::from)?;
+        let trader_id = read_parsed_with(row, "trader_id", TraderId::new_checked)?;
+        let strategy_id = read_parsed_with(row, "strategy_id", StrategyId::new_checked)?;
+        let instrument_id = read_parsed(row, "instrument_id")?;
+        let client_order_id = read_parsed_with(row, "client_order_id", ClientOrderId::new_checked)?;
+        let event_id = read_parsed(row, "id")?;
+        let ts_event = read_parsed(row, "ts_event")?;
+        let ts_init = read_parsed(row, "ts_init")?;
         let reconciliation = row.try_get::<bool, _>("reconciliation")?;
-        let venue_order_id = row
-            .try_get::<Option<&str>, _>("venue_order_id")?
-            .map(Into::into);
-        let account_id = row
-            .try_get::<Option<&str>, _>("account_id")?
-            .map(Into::into);
+        let venue_order_id =
+            read_optional_parsed_with(row, "venue_order_id", VenueOrderId::new_checked)?;
+        let account_id = read_optional_parsed_with(row, "account_id", AccountId::new_checked)?;
         let reason = row.try_get::<Option<&str>, _>("reason")?.map(Ustr::from);
         let causation_id = causation_id_from_row(row)?;
         let mut order_event = OrderCanceled::new(
@@ -508,19 +407,13 @@ impl<'r> FromRow<'r, PgRow> for OrderCanceledRow {
 
 impl<'r> FromRow<'r, PgRow> for OrderDeniedRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let trader_id = row.try_get::<&str, _>("trader_id").map(TraderId::from)?;
-        let strategy_id = row
-            .try_get::<&str, _>("strategy_id")
-            .map(StrategyId::from)?;
-        let instrument_id = row
-            .try_get::<&str, _>("instrument_id")
-            .map(InstrumentId::from)?;
-        let client_order_id = row
-            .try_get::<&str, _>("client_order_id")
-            .map(ClientOrderId::from)?;
-        let event_id = row.try_get::<&str, _>("id").map(UUID4::from)?;
-        let ts_event = row.try_get::<&str, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<&str, _>("ts_init").map(UnixNanos::from)?;
+        let trader_id = read_parsed_with(row, "trader_id", TraderId::new_checked)?;
+        let strategy_id = read_parsed_with(row, "strategy_id", StrategyId::new_checked)?;
+        let instrument_id = read_parsed(row, "instrument_id")?;
+        let client_order_id = read_parsed_with(row, "client_order_id", ClientOrderId::new_checked)?;
+        let event_id = read_parsed(row, "id")?;
+        let ts_event = read_parsed(row, "ts_event")?;
+        let ts_init = read_parsed(row, "ts_init")?;
         let reason = row.try_get::<&str, _>("reason").map(Ustr::from)?;
         let causation_id = causation_id_from_row(row)?;
         let mut order_event = OrderDenied::new(
@@ -540,19 +433,13 @@ impl<'r> FromRow<'r, PgRow> for OrderDeniedRow {
 
 impl<'r> FromRow<'r, PgRow> for OrderEmulatedRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let trader_id = row.try_get::<&str, _>("trader_id").map(TraderId::from)?;
-        let strategy_id = row
-            .try_get::<&str, _>("strategy_id")
-            .map(StrategyId::from)?;
-        let instrument_id = row
-            .try_get::<&str, _>("instrument_id")
-            .map(InstrumentId::from)?;
-        let client_order_id = row
-            .try_get::<&str, _>("client_order_id")
-            .map(ClientOrderId::from)?;
-        let event_id = row.try_get::<&str, _>("id").map(UUID4::from)?;
-        let ts_event = row.try_get::<&str, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<&str, _>("ts_init").map(UnixNanos::from)?;
+        let trader_id = read_parsed_with(row, "trader_id", TraderId::new_checked)?;
+        let strategy_id = read_parsed_with(row, "strategy_id", StrategyId::new_checked)?;
+        let instrument_id = read_parsed(row, "instrument_id")?;
+        let client_order_id = read_parsed_with(row, "client_order_id", ClientOrderId::new_checked)?;
+        let event_id = read_parsed(row, "id")?;
+        let ts_event = read_parsed(row, "ts_event")?;
+        let ts_init = read_parsed(row, "ts_init")?;
         let causation_id = causation_id_from_row(row)?;
         let mut order_event = OrderEmulated::new(
             trader_id,
@@ -570,26 +457,17 @@ impl<'r> FromRow<'r, PgRow> for OrderEmulatedRow {
 
 impl<'r> FromRow<'r, PgRow> for OrderExpiredRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let trader_id = row.try_get::<&str, _>("trader_id").map(TraderId::from)?;
-        let strategy_id = row
-            .try_get::<&str, _>("strategy_id")
-            .map(StrategyId::from)?;
-        let instrument_id = row
-            .try_get::<&str, _>("instrument_id")
-            .map(InstrumentId::from)?;
-        let client_order_id = row
-            .try_get::<&str, _>("client_order_id")
-            .map(ClientOrderId::from)?;
-        let event_id = row.try_get::<&str, _>("id").map(UUID4::from)?;
-        let ts_event = row.try_get::<&str, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<&str, _>("ts_init").map(UnixNanos::from)?;
+        let trader_id = read_parsed_with(row, "trader_id", TraderId::new_checked)?;
+        let strategy_id = read_parsed_with(row, "strategy_id", StrategyId::new_checked)?;
+        let instrument_id = read_parsed(row, "instrument_id")?;
+        let client_order_id = read_parsed_with(row, "client_order_id", ClientOrderId::new_checked)?;
+        let event_id = read_parsed(row, "id")?;
+        let ts_event = read_parsed(row, "ts_event")?;
+        let ts_init = read_parsed(row, "ts_init")?;
         let reconciliation = row.try_get::<bool, _>("reconciliation")?;
-        let venue_order_id = row
-            .try_get::<Option<&str>, _>("venue_order_id")?
-            .map(Into::into);
-        let account_id = row
-            .try_get::<Option<&str>, _>("account_id")?
-            .map(Into::into);
+        let venue_order_id =
+            read_optional_parsed_with(row, "venue_order_id", VenueOrderId::new_checked)?;
+        let account_id = read_optional_parsed_with(row, "account_id", AccountId::new_checked)?;
         let causation_id = causation_id_from_row(row)?;
         let mut order_event = OrderExpired::new(
             trader_id,
@@ -641,7 +519,7 @@ impl<'r> FromRow<'r, PgRow> for OrderFilledRow {
             .map(|value| decode_money(value, "commission"))
             .transpose()?;
         let reconciliation = row.try_get::<bool, _>("reconciliation")?;
-        let info = decode_info(row)?;
+        let info = read_string_map(row, "info")?;
         let causation_id = causation_id_from_row(row)?;
         let mut order_event = OrderFilled::new(
             trader_id,
@@ -683,21 +561,14 @@ fn read_fill_column<'r, T, E: Display>(
 
 impl<'r> FromRow<'r, PgRow> for OrderFillVoidedRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let event_id = row.try_get::<&str, _>("id").map(UUID4::from)?;
-        let trader_id = row.try_get::<&str, _>("trader_id").map(TraderId::from)?;
-        let strategy_id = row
-            .try_get::<&str, _>("strategy_id")
-            .map(StrategyId::from)?;
-        let instrument_id = row
-            .try_get::<&str, _>("instrument_id")
-            .map(InstrumentId::from)?;
-        let client_order_id = row
-            .try_get::<&str, _>("client_order_id")
-            .map(ClientOrderId::from)?;
-        let venue_order_id = row
-            .try_get::<&str, _>("venue_order_id")
-            .map(VenueOrderId::from)?;
-        let account_id = row.try_get::<&str, _>("account_id").map(AccountId::from)?;
+        let event_id = read_parsed(row, "id")?;
+        let trader_id = read_parsed_with(row, "trader_id", TraderId::new_checked)?;
+        let strategy_id = read_parsed_with(row, "strategy_id", StrategyId::new_checked)?;
+        let instrument_id = read_parsed(row, "instrument_id")?;
+        let client_order_id = read_parsed_with(row, "client_order_id", ClientOrderId::new_checked)?;
+        let venue_order_id = read_parsed_with(row, "venue_order_id", VenueOrderId::new_checked)?;
+        let account_id = read_parsed_with(row, "account_id", AccountId::new_checked)?;
+
         let correction_id = row
             .try_get::<Option<&str>, _>("correction_id")?
             .map(Ustr::from)
@@ -708,27 +579,23 @@ impl<'r> FromRow<'r, PgRow> for OrderFillVoidedRow {
                         .into(),
                 )
             })?;
-        let trade_id = row.try_get::<&str, _>("trade_id").map(TradeId::from)?;
-        let voided_qty = row.try_get::<&str, _>("quantity").map(Quantity::from)?;
+
+        let trade_id = read_parsed_with(row, "trade_id", TradeId::new_checked)?;
+        let voided_qty = read_parsed(row, "quantity")?;
         let commission_voided = row
             .try_get::<Option<&str>, _>("commission")?
             .map(|value| decode_money(value, "commission"))
             .transpose()?;
-        let order_side = OrderSide::from_str(row.try_get::<&str, _>("order_side")?)
-            .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
-        let order_type = OrderType::from_str(row.try_get::<&str, _>("order_type")?)
-            .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
-        let last_px = row.try_get::<&str, _>("last_px").map(Price::from)?;
-        let currency = row.try_get::<&str, _>("currency").map(Currency::from)?;
-        let liquidity_side = LiquiditySide::from_str(row.try_get::<&str, _>("liquidity_side")?)
-            .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
-        let position_id = row
-            .try_get::<Option<&str>, _>("position_id")?
-            .map(PositionId::from);
+        let order_side = read_parsed(row, "order_side")?;
+        let order_type = read_parsed(row, "order_type")?;
+        let last_px = read_parsed(row, "last_px")?;
+        let currency = read_parsed(row, "currency")?;
+        let liquidity_side = read_parsed(row, "liquidity_side")?;
+        let position_id = read_optional_parsed_with(row, "position_id", PositionId::new_checked)?;
         let reason = row.try_get::<Option<&str>, _>("reason")?.map(Ustr::from);
-        let info = decode_info(row)?;
-        let ts_event = row.try_get::<&str, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<&str, _>("ts_init").map(UnixNanos::from)?;
+        let info = read_string_map(row, "info")?;
+        let ts_event = read_parsed(row, "ts_event")?;
+        let ts_init = read_parsed(row, "ts_init")?;
         let reconciliation = row.try_get::<bool, _>("reconciliation")?;
         let is_reopened = row
             .try_get::<Option<bool>, _>("is_reopened")?
@@ -766,26 +633,17 @@ impl<'r> FromRow<'r, PgRow> for OrderFillVoidedRow {
 
 impl<'r> FromRow<'r, PgRow> for OrderModifyDeniedRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let trader_id = row.try_get::<&str, _>("trader_id").map(TraderId::from)?;
-        let strategy_id = row
-            .try_get::<&str, _>("strategy_id")
-            .map(StrategyId::from)?;
-        let instrument_id = row
-            .try_get::<&str, _>("instrument_id")
-            .map(InstrumentId::from)?;
-        let client_order_id = row
-            .try_get::<&str, _>("client_order_id")
-            .map(ClientOrderId::from)?;
+        let trader_id = read_parsed_with(row, "trader_id", TraderId::new_checked)?;
+        let strategy_id = read_parsed_with(row, "strategy_id", StrategyId::new_checked)?;
+        let instrument_id = read_parsed(row, "instrument_id")?;
+        let client_order_id = read_parsed_with(row, "client_order_id", ClientOrderId::new_checked)?;
         let reason = row.try_get::<&str, _>("reason").map(Ustr::from)?;
-        let event_id = row.try_get::<&str, _>("id").map(UUID4::from)?;
-        let ts_event = row.try_get::<&str, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<&str, _>("ts_init").map(UnixNanos::from)?;
-        let venue_order_id = row
-            .try_get::<Option<&str>, _>("venue_order_id")?
-            .map(Into::into);
-        let account_id = row
-            .try_get::<Option<&str>, _>("account_id")?
-            .map(Into::into);
+        let event_id = read_parsed(row, "id")?;
+        let ts_event = read_parsed(row, "ts_event")?;
+        let ts_init = read_parsed(row, "ts_init")?;
+        let venue_order_id =
+            read_optional_parsed_with(row, "venue_order_id", VenueOrderId::new_checked)?;
+        let account_id = read_optional_parsed_with(row, "account_id", AccountId::new_checked)?;
         let causation_id = causation_id_from_row(row)?;
 
         let mut order_event = OrderModifyDenied::new(
@@ -807,27 +665,18 @@ impl<'r> FromRow<'r, PgRow> for OrderModifyDeniedRow {
 
 impl<'r> FromRow<'r, PgRow> for OrderModifyRejectedRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let trader_id = row.try_get::<&str, _>("trader_id").map(TraderId::from)?;
-        let strategy_id = row
-            .try_get::<&str, _>("strategy_id")
-            .map(StrategyId::from)?;
-        let instrument_id = row
-            .try_get::<&str, _>("instrument_id")
-            .map(InstrumentId::from)?;
-        let client_order_id = row
-            .try_get::<&str, _>("client_order_id")
-            .map(ClientOrderId::from)?;
+        let trader_id = read_parsed_with(row, "trader_id", TraderId::new_checked)?;
+        let strategy_id = read_parsed_with(row, "strategy_id", StrategyId::new_checked)?;
+        let instrument_id = read_parsed(row, "instrument_id")?;
+        let client_order_id = read_parsed_with(row, "client_order_id", ClientOrderId::new_checked)?;
         let reason = row.try_get::<&str, _>("reason").map(Ustr::from)?;
-        let event_id = row.try_get::<&str, _>("id").map(UUID4::from)?;
-        let ts_event = row.try_get::<&str, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<&str, _>("ts_init").map(UnixNanos::from)?;
+        let event_id = read_parsed(row, "id")?;
+        let ts_event = read_parsed(row, "ts_event")?;
+        let ts_init = read_parsed(row, "ts_init")?;
         let reconciliation = row.try_get::<bool, _>("reconciliation")?;
-        let venue_order_id = row
-            .try_get::<Option<&str>, _>("venue_order_id")?
-            .map(Into::into);
-        let account_id = row
-            .try_get::<Option<&str>, _>("account_id")?
-            .map(Into::into);
+        let venue_order_id =
+            read_optional_parsed_with(row, "venue_order_id", VenueOrderId::new_checked)?;
+        let account_id = read_optional_parsed_with(row, "account_id", AccountId::new_checked)?;
         let causation_id = causation_id_from_row(row)?;
         let mut order_event = OrderModifyRejected::new(
             trader_id,
@@ -849,26 +698,17 @@ impl<'r> FromRow<'r, PgRow> for OrderModifyRejectedRow {
 
 impl<'r> FromRow<'r, PgRow> for OrderPendingCancelRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let trader_id = row.try_get::<&str, _>("trader_id").map(TraderId::from)?;
-        let strategy_id = row
-            .try_get::<&str, _>("strategy_id")
-            .map(StrategyId::from)?;
-        let instrument_id = row
-            .try_get::<&str, _>("instrument_id")
-            .map(InstrumentId::from)?;
-        let client_order_id = row
-            .try_get::<&str, _>("client_order_id")
-            .map(ClientOrderId::from)?;
-        let event_id = row.try_get::<&str, _>("id").map(UUID4::from)?;
-        let ts_event = row.try_get::<&str, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<&str, _>("ts_init").map(UnixNanos::from)?;
+        let trader_id = read_parsed_with(row, "trader_id", TraderId::new_checked)?;
+        let strategy_id = read_parsed_with(row, "strategy_id", StrategyId::new_checked)?;
+        let instrument_id = read_parsed(row, "instrument_id")?;
+        let client_order_id = read_parsed_with(row, "client_order_id", ClientOrderId::new_checked)?;
+        let event_id = read_parsed(row, "id")?;
+        let ts_event = read_parsed(row, "ts_event")?;
+        let ts_init = read_parsed(row, "ts_init")?;
         let reconciliation = row.try_get::<bool, _>("reconciliation")?;
-        let venue_order_id = row
-            .try_get::<Option<&str>, _>("venue_order_id")?
-            .map(Into::into);
-        let account_id = row
-            .try_get::<Option<&str>, _>("account_id")?
-            .map(Into::into);
+        let venue_order_id =
+            read_optional_parsed_with(row, "venue_order_id", VenueOrderId::new_checked)?;
+        let account_id = read_optional_parsed_with(row, "account_id", AccountId::new_checked)?;
         let causation_id = causation_id_from_row(row)?;
         let mut order_event = OrderPendingCancel::new(
             trader_id,
@@ -889,26 +729,17 @@ impl<'r> FromRow<'r, PgRow> for OrderPendingCancelRow {
 
 impl<'r> FromRow<'r, PgRow> for OrderPendingUpdateRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let trader_id = row.try_get::<&str, _>("trader_id").map(TraderId::from)?;
-        let strategy_id = row
-            .try_get::<&str, _>("strategy_id")
-            .map(StrategyId::from)?;
-        let instrument_id = row
-            .try_get::<&str, _>("instrument_id")
-            .map(InstrumentId::from)?;
-        let client_order_id = row
-            .try_get::<&str, _>("client_order_id")
-            .map(ClientOrderId::from)?;
-        let event_id = row.try_get::<&str, _>("id").map(UUID4::from)?;
-        let ts_event = row.try_get::<&str, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<&str, _>("ts_init").map(UnixNanos::from)?;
+        let trader_id = read_parsed_with(row, "trader_id", TraderId::new_checked)?;
+        let strategy_id = read_parsed_with(row, "strategy_id", StrategyId::new_checked)?;
+        let instrument_id = read_parsed(row, "instrument_id")?;
+        let client_order_id = read_parsed_with(row, "client_order_id", ClientOrderId::new_checked)?;
+        let event_id = read_parsed(row, "id")?;
+        let ts_event = read_parsed(row, "ts_event")?;
+        let ts_init = read_parsed(row, "ts_init")?;
         let reconciliation = row.try_get::<bool, _>("reconciliation")?;
-        let venue_order_id = row
-            .try_get::<Option<&str>, _>("venue_order_id")?
-            .map(Into::into);
-        let account_id = row
-            .try_get::<Option<&str>, _>("account_id")?
-            .map(Into::into);
+        let venue_order_id =
+            read_optional_parsed_with(row, "venue_order_id", VenueOrderId::new_checked)?;
+        let account_id = read_optional_parsed_with(row, "account_id", AccountId::new_checked)?;
         let causation_id = causation_id_from_row(row)?;
         let mut order_event = OrderPendingUpdate::new(
             trader_id,
@@ -929,21 +760,15 @@ impl<'r> FromRow<'r, PgRow> for OrderPendingUpdateRow {
 
 impl<'r> FromRow<'r, PgRow> for OrderRejectedRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let trader_id = row.try_get::<&str, _>("trader_id").map(TraderId::from)?;
-        let strategy_id = row
-            .try_get::<&str, _>("strategy_id")
-            .map(StrategyId::from)?;
-        let instrument_id = row
-            .try_get::<&str, _>("instrument_id")
-            .map(InstrumentId::from)?;
-        let client_order_id = row
-            .try_get::<&str, _>("client_order_id")
-            .map(ClientOrderId::from)?;
-        let event_id = row.try_get::<&str, _>("id").map(UUID4::from)?;
-        let ts_event = row.try_get::<&str, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<&str, _>("ts_init").map(UnixNanos::from)?;
+        let trader_id = read_parsed_with(row, "trader_id", TraderId::new_checked)?;
+        let strategy_id = read_parsed_with(row, "strategy_id", StrategyId::new_checked)?;
+        let instrument_id = read_parsed(row, "instrument_id")?;
+        let client_order_id = read_parsed_with(row, "client_order_id", ClientOrderId::new_checked)?;
+        let event_id = read_parsed(row, "id")?;
+        let ts_event = read_parsed(row, "ts_event")?;
+        let ts_init = read_parsed(row, "ts_init")?;
         let reconciliation = row.try_get::<bool, _>("reconciliation")?;
-        let account_id = row.try_get::<&str, _>("account_id").map(AccountId::from)?;
+        let account_id = read_parsed_with(row, "account_id", AccountId::new_checked)?;
         let reason = row.try_get::<&str, _>("reason").map(Ustr::from)?;
         // Rows written before this column existed decode as NULL; false is its meaning
         let due_post_only = row
@@ -970,29 +795,22 @@ impl<'r> FromRow<'r, PgRow> for OrderRejectedRow {
 
 impl<'r> FromRow<'r, PgRow> for OrderReleasedRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let trader_id = row.try_get::<&str, _>("trader_id").map(TraderId::from)?;
-        let strategy_id = row
-            .try_get::<&str, _>("strategy_id")
-            .map(StrategyId::from)?;
-        let instrument_id = row
-            .try_get::<&str, _>("instrument_id")
-            .map(InstrumentId::from)?;
-        let client_order_id = row
-            .try_get::<&str, _>("client_order_id")
-            .map(ClientOrderId::from)?;
-        let event_id = row.try_get::<&str, _>("id").map(UUID4::from)?;
-        let ts_event = row.try_get::<&str, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<&str, _>("ts_init").map(UnixNanos::from)?;
-        let released_price = row
-            .try_get::<Option<&str>, _>("released_price")?
-            .map(Price::from)
-            .ok_or_else(|| {
-                sqlx::Error::Decode(
-                    "OrderReleased row has no released_price; it predates the column and \
+        let trader_id = read_parsed_with(row, "trader_id", TraderId::new_checked)?;
+        let strategy_id = read_parsed_with(row, "strategy_id", StrategyId::new_checked)?;
+        let instrument_id = read_parsed(row, "instrument_id")?;
+        let client_order_id = read_parsed_with(row, "client_order_id", ClientOrderId::new_checked)?;
+        let event_id = read_parsed(row, "id")?;
+        let ts_event = read_parsed(row, "ts_event")?;
+        let ts_init = read_parsed(row, "ts_init")?;
+
+        let released_price = read_optional_parsed(row, "released_price")?.ok_or_else(|| {
+            sqlx::Error::Decode(
+                "OrderReleased row has no released_price; it predates the column and \
                      the value cannot be recovered"
-                        .into(),
-                )
-            })?;
+                    .into(),
+            )
+        })?;
+
         let causation_id = causation_id_from_row(row)?;
         let mut order_event = OrderReleased::new(
             trader_id,
@@ -1011,24 +829,14 @@ impl<'r> FromRow<'r, PgRow> for OrderReleasedRow {
 
 impl<'r> FromRow<'r, PgRow> for OrderSubmittedRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let trader_id = row.try_get::<&str, _>("trader_id").map(TraderId::from)?;
-        let strategy_id = row
-            .try_get::<&str, _>("strategy_id")
-            .map(StrategyId::from)?;
-        let instrument_id = row
-            .try_get::<&str, _>("instrument_id")
-            .map(InstrumentId::from)?;
-        let client_order_id = row
-            .try_get::<&str, _>("client_order_id")
-            .map(ClientOrderId::from)?;
-        let account_id = row.try_get::<&str, _>("account_id").map(AccountId::from)?;
-        let event_id = row.try_get::<&str, _>("id").map(UUID4::from)?;
-        let ts_event = row
-            .try_get::<String, _>("ts_event")
-            .map(|res| UnixNanos::from(res.as_str()))?;
-        let ts_init = row
-            .try_get::<String, _>("ts_init")
-            .map(|res| UnixNanos::from(res.as_str()))?;
+        let trader_id = read_parsed_with(row, "trader_id", TraderId::new_checked)?;
+        let strategy_id = read_parsed_with(row, "strategy_id", StrategyId::new_checked)?;
+        let instrument_id = read_parsed(row, "instrument_id")?;
+        let client_order_id = read_parsed_with(row, "client_order_id", ClientOrderId::new_checked)?;
+        let account_id = read_parsed_with(row, "account_id", AccountId::new_checked)?;
+        let event_id = read_parsed(row, "id")?;
+        let ts_event = read_parsed(row, "ts_event")?;
+        let ts_init = read_parsed(row, "ts_init")?;
         let causation_id = causation_id_from_row(row)?;
         let mut order_event = OrderSubmitted::new(
             trader_id,
@@ -1047,26 +855,17 @@ impl<'r> FromRow<'r, PgRow> for OrderSubmittedRow {
 
 impl<'r> FromRow<'r, PgRow> for OrderTriggeredRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let trader_id = row.try_get::<&str, _>("trader_id").map(TraderId::from)?;
-        let strategy_id = row
-            .try_get::<&str, _>("strategy_id")
-            .map(StrategyId::from)?;
-        let instrument_id = row
-            .try_get::<&str, _>("instrument_id")
-            .map(InstrumentId::from)?;
-        let client_order_id = row
-            .try_get::<&str, _>("client_order_id")
-            .map(ClientOrderId::from)?;
-        let event_id = row.try_get::<&str, _>("id").map(UUID4::from)?;
-        let ts_event = row.try_get::<&str, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<&str, _>("ts_init").map(UnixNanos::from)?;
+        let trader_id = read_parsed_with(row, "trader_id", TraderId::new_checked)?;
+        let strategy_id = read_parsed_with(row, "strategy_id", StrategyId::new_checked)?;
+        let instrument_id = read_parsed(row, "instrument_id")?;
+        let client_order_id = read_parsed_with(row, "client_order_id", ClientOrderId::new_checked)?;
+        let event_id = read_parsed(row, "id")?;
+        let ts_event = read_parsed(row, "ts_event")?;
+        let ts_init = read_parsed(row, "ts_init")?;
         let reconciliation = row.try_get::<bool, _>("reconciliation")?;
-        let venue_order_id = row
-            .try_get::<Option<&str>, _>("venue_order_id")?
-            .map(Into::into);
-        let account_id = row
-            .try_get::<Option<&str>, _>("account_id")?
-            .map(Into::into);
+        let venue_order_id =
+            read_optional_parsed_with(row, "venue_order_id", VenueOrderId::new_checked)?;
+        let account_id = read_optional_parsed_with(row, "account_id", AccountId::new_checked)?;
         let causation_id = causation_id_from_row(row)?;
         let mut order_event = OrderTriggered::new(
             trader_id,
@@ -1087,34 +886,21 @@ impl<'r> FromRow<'r, PgRow> for OrderTriggeredRow {
 
 impl<'r> FromRow<'r, PgRow> for OrderUpdatedRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let trader_id = row.try_get::<&str, _>("trader_id").map(TraderId::from)?;
-        let strategy_id = row
-            .try_get::<&str, _>("strategy_id")
-            .map(StrategyId::from)?;
-        let instrument_id = row
-            .try_get::<&str, _>("instrument_id")
-            .map(InstrumentId::from)?;
-        let client_order_id = row
-            .try_get::<&str, _>("client_order_id")
-            .map(ClientOrderId::from)?;
-        let event_id = row.try_get::<&str, _>("id").map(UUID4::from)?;
-        let ts_event = row.try_get::<&str, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<&str, _>("ts_init").map(UnixNanos::from)?;
+        let trader_id = read_parsed_with(row, "trader_id", TraderId::new_checked)?;
+        let strategy_id = read_parsed_with(row, "strategy_id", StrategyId::new_checked)?;
+        let instrument_id = read_parsed(row, "instrument_id")?;
+        let client_order_id = read_parsed_with(row, "client_order_id", ClientOrderId::new_checked)?;
+        let event_id = read_parsed(row, "id")?;
+        let ts_event = read_parsed(row, "ts_event")?;
+        let ts_init = read_parsed(row, "ts_init")?;
         let reconciliation = row.try_get::<bool, _>("reconciliation")?;
-        let venue_order_id = row
-            .try_get::<Option<&str>, _>("venue_order_id")?
-            .map(Into::into);
-        let account_id = row
-            .try_get::<Option<&str>, _>("account_id")?
-            .map(Into::into);
-        let quantity = row.try_get::<&str, _>("quantity").map(Quantity::from)?;
-        let price = row.try_get::<Option<&str>, _>("price")?.map(Price::from);
-        let trigger_price = row
-            .try_get::<Option<&str>, _>("trigger_price")?
-            .map(Price::from);
-        let protection_price = row
-            .try_get::<Option<&str>, _>("protection_price")?
-            .map(Price::from);
+        let venue_order_id =
+            read_optional_parsed_with(row, "venue_order_id", VenueOrderId::new_checked)?;
+        let account_id = read_optional_parsed_with(row, "account_id", AccountId::new_checked)?;
+        let quantity = read_parsed(row, "quantity")?;
+        let price = read_optional_parsed(row, "price")?;
+        let trigger_price = read_optional_parsed(row, "trigger_price")?;
+        let protection_price = read_optional_parsed(row, "protection_price")?;
         let is_quote_quantity = row.try_get::<bool, _>("quote_quantity")?;
         let causation_id = causation_id_from_row(row)?;
         let mut order_event = OrderUpdated::new(
@@ -1145,148 +931,61 @@ impl<'r> FromRow<'r, PgRow> for OrderSnapshotRow {
         reason = "SQL row mapping mirrors the full order snapshot constructor"
     )]
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let trader_id = row.try_get::<&str, _>("trader_id").map(TraderId::from)?;
-        let strategy_id = row
-            .try_get::<&str, _>("strategy_id")
-            .map(StrategyId::from)?;
-        let instrument_id = row
-            .try_get::<&str, _>("instrument_id")
-            .map(InstrumentId::from)?;
-        let client_order_id = row
-            .try_get::<&str, _>("client_order_id")
-            .map(ClientOrderId::from)?;
-        let venue_order_id = row
-            .try_get::<Option<&str>, _>("venue_order_id")
-            .ok()
-            .and_then(|x| x.map(VenueOrderId::from));
-        let position_id = row
-            .try_get::<Option<&str>, _>("position_id")
-            .ok()
-            .and_then(|x| x.map(PositionId::from));
-        let account_id = row
-            .try_get::<Option<&str>, _>("account_id")
-            .ok()
-            .and_then(|x| x.map(AccountId::from));
-        let last_trade_id = row
-            .try_get::<Option<&str>, _>("last_trade_id")
-            .ok()
-            .and_then(|x| x.map(TradeId::from));
-        let order_type = row
-            .try_get::<&str, _>("order_type")
-            .map(|x| OrderType::from_str(x).expect("Invalid `OrderType`"))?;
-        let order_side = row
-            .try_get::<&str, _>("order_side")
-            .map(|x| OrderSide::from_str(x).expect("Invalid `OrderSide`"))?;
-        let quantity = row.try_get::<&str, _>("quantity").map(Quantity::from)?;
-        let price = row
-            .try_get::<Option<&str>, _>("price")
-            .ok()
-            .and_then(|x| x.map(Price::from));
-        let activation_price = row
-            .try_get::<Option<&str>, _>("activation_price")
-            .ok()
-            .and_then(|x| x.map(Price::from));
-        let trigger_price = row
-            .try_get::<Option<&str>, _>("trigger_price")
-            .ok()
-            .and_then(|x| x.map(Price::from));
-        let trigger_type = row
-            .try_get::<Option<&str>, _>("trigger_type")
-            .ok()
-            .and_then(parse_trigger_type);
-        let limit_offset = row
-            .try_get::<Option<&str>, _>("limit_offset")
-            .ok()
-            .and_then(|x| x.and_then(|s| Decimal::from_str(s).ok()));
-        let trailing_offset = row
-            .try_get::<Option<&str>, _>("trailing_offset")
-            .ok()
-            .and_then(|x| x.and_then(|s| Decimal::from_str(s).ok()));
+        let trader_id = read_parsed_with(row, "trader_id", TraderId::new_checked)?;
+        let strategy_id = read_parsed_with(row, "strategy_id", StrategyId::new_checked)?;
+        let instrument_id = read_parsed(row, "instrument_id")?;
+        let client_order_id = read_parsed_with(row, "client_order_id", ClientOrderId::new_checked)?;
+        let venue_order_id =
+            read_optional_parsed_with(row, "venue_order_id", VenueOrderId::new_checked)?;
+        let position_id = read_optional_parsed_with(row, "position_id", PositionId::new_checked)?;
+        let account_id = read_optional_parsed_with(row, "account_id", AccountId::new_checked)?;
+        let last_trade_id = read_optional_parsed_with(row, "last_trade_id", TradeId::new_checked)?;
+        let order_type = read_parsed(row, "order_type")?;
+        let order_side = read_parsed(row, "order_side")?;
+        let quantity = read_parsed(row, "quantity")?;
+        let price = read_optional_parsed(row, "price")?;
+        let activation_price = read_optional_parsed(row, "activation_price")?;
+        let trigger_price = read_optional_parsed(row, "trigger_price")?;
+        let trigger_type = read_optional_order_enum(row, "trigger_type", NO_TRIGGER)?;
+        let limit_offset = read_optional_parsed(row, "limit_offset")?;
+        let trailing_offset = read_optional_parsed(row, "trailing_offset")?;
         let trailing_offset_type = row
-            .try_get::<Option<TrailingOffsetTypePg>, _>("trailing_offset_type")
-            .ok()
-            .flatten()
+            .try_get::<Option<TrailingOffsetTypePg>, _>("trailing_offset_type")?
             .and_then(|value| value.0);
-        let time_in_force = row
-            .try_get::<&str, _>("time_in_force")
-            .map(|x| TimeInForce::from_str(x).expect("Invalid `TimeInForce`"))?;
-        let expire_time = row
-            .try_get::<Option<&str>, _>("expire_time")
-            .ok()
-            .and_then(|x| x.map(UnixNanos::from));
-        let filled_qty = row.try_get::<&str, _>("filled_qty").map(Quantity::from)?;
-        let liquidity_side = row
-            .try_get::<Option<&str>, _>("liquidity_side")
-            .ok()
-            .and_then(|x| x.map(|x| LiquiditySide::from_str(x).expect("Invalid `LiquiditySide`")));
-        let avg_px = row.try_get::<Option<Decimal>, _>("avg_px").ok().flatten();
-        let slippage = row.try_get::<Option<Decimal>, _>("slippage").ok().flatten();
+        let time_in_force = read_parsed(row, "time_in_force")?;
+        let expire_time = read_optional_parsed(row, "expire_time")?;
+        let filled_qty = read_parsed(row, "filled_qty")?;
+        let liquidity_side = read_optional_parsed(row, "liquidity_side")?;
+        let avg_px = row.try_get::<Option<Decimal>, _>("avg_px")?;
+        let slippage = row.try_get::<Option<Decimal>, _>("slippage")?;
         let commissions = row
             .try_get::<Option<Vec<String>>, _>("commissions")?
             .unwrap_or_default()
             .into_iter()
             .map(|value| decode_money(&value, "commissions"))
             .collect::<Result<Vec<_>, _>>()?;
-        let status = row
-            .try_get::<&str, _>("status")
-            .map(|x| OrderStatus::from_str(x).expect("Invalid `OrderStatus`"))?;
+        let status = read_parsed(row, "status")?;
         let is_post_only = row.try_get::<bool, _>("is_post_only")?;
         let is_reduce_only = row.try_get::<bool, _>("is_reduce_only")?;
         let is_quote_quantity = row.try_get::<bool, _>("is_quote_quantity")?;
-        let display_qty = row
-            .try_get::<Option<&str>, _>("display_qty")
-            .ok()
-            .and_then(|x| x.map(Quantity::from));
-        let emulation_trigger = row
-            .try_get::<Option<&str>, _>("emulation_trigger")
-            .ok()
-            .and_then(parse_trigger_type);
-        let trigger_instrument_id = row
-            .try_get::<Option<&str>, _>("trigger_instrument_id")
-            .ok()
-            .and_then(|x| x.map(InstrumentId::from));
-        let contingency_type = row
-            .try_get::<Option<&str>, _>("contingency_type")
-            .ok()
-            .and_then(parse_contingency_type);
-        let order_list_id = row
-            .try_get::<Option<&str>, _>("order_list_id")
-            .ok()
-            .and_then(|x| x.map(OrderListId::from));
-        let linked_order_ids = row
-            .try_get::<Option<Vec<String>>, _>("linked_order_ids")
-            .ok()
-            .and_then(|ids| ids.map(|ids| ids.into_iter().map(ClientOrderId::from).collect()));
-        let parent_order_id = row
-            .try_get::<Option<&str>, _>("parent_order_id")
-            .ok()
-            .and_then(|x| x.map(ClientOrderId::from));
-        let exec_algorithm_id = row
-            .try_get::<Option<&str>, _>("exec_algorithm_id")
-            .ok()
-            .and_then(|x| x.map(ExecAlgorithmId::from));
-        let exec_algorithm_params: Option<IndexMap<Ustr, Ustr>> = row
-            .try_get::<Option<serde_json::Value>, _>("exec_algorithm_params")
-            .ok()
-            .and_then(|x| {
-                x.map(|x| {
-                    serde_json::from_value::<IndexMap<String, String>>(x)
-                        .expect("Invalid exec algorithm params")
-                })
-            })
-            .map(|x| {
-                x.into_iter()
-                    .map(|(k, v)| (Ustr::from(k.as_str()), Ustr::from(v.as_str())))
-                    .collect()
-            });
-        let exec_spawn_id = row
-            .try_get::<Option<&str>, _>("exec_spawn_id")
-            .ok()
-            .and_then(|x| x.map(ClientOrderId::from));
+        let display_qty = read_optional_parsed(row, "display_qty")?;
+        let emulation_trigger = read_optional_order_enum(row, "emulation_trigger", NO_TRIGGER)?;
+        let trigger_instrument_id = read_optional_parsed(row, "trigger_instrument_id")?;
+        let contingency_type = read_optional_order_enum(row, "contingency_type", NO_CONTINGENCY)?;
+        let order_list_id =
+            read_optional_parsed_with(row, "order_list_id", OrderListId::new_checked)?;
+        let linked_order_ids = read_linked_order_ids(row)?;
+        let parent_order_id =
+            read_optional_parsed_with(row, "parent_order_id", ClientOrderId::new_checked)?;
+        let exec_algorithm_id =
+            read_optional_parsed_with(row, "exec_algorithm_id", ExecAlgorithmId::new_checked)?;
+        let exec_algorithm_params = read_string_map(row, "exec_algorithm_params")?;
+        let exec_spawn_id =
+            read_optional_parsed_with(row, "exec_spawn_id", ClientOrderId::new_checked)?;
         let tags = tags_from_row(row);
-        let init_id = row.try_get::<&str, _>("init_id").map(UUID4::from)?;
-        let ts_init = row.try_get::<String, _>("ts_init").map(UnixNanos::from)?;
-        let ts_last = row.try_get::<String, _>("ts_last").map(UnixNanos::from)?;
+        let init_id = read_parsed(row, "init_id")?;
+        let ts_init = read_parsed(row, "ts_init")?;
+        let ts_last = read_parsed(row, "ts_last")?;
 
         let snapshot = OrderSnapshot {
             trader_id,
@@ -1340,19 +1039,18 @@ impl<'r> FromRow<'r, PgRow> for OrderSnapshotRow {
 }
 
 fn causation_id_from_row(row: &PgRow) -> Result<Option<UUID4>, sqlx::Error> {
-    row.try_get::<Option<&str>, _>("causation_id")?
-        .map(|value| UUID4::from_str(value).map_err(|e| sqlx::Error::Decode(e.into())))
-        .transpose()
+    read_optional_parsed(row, "causation_id")
 }
 
-fn decode_info(row: &PgRow) -> Result<Option<IndexMap<Ustr, Ustr>>, sqlx::Error> {
-    let value = row.try_get::<Option<serde_json::Value>, _>("info")?;
+fn read_string_map(row: &PgRow, column: &str) -> Result<Option<IndexMap<Ustr, Ustr>>, sqlx::Error> {
+    let value = row.try_get::<Option<serde_json::Value>, _>(column)?;
+
     let Some(value) = value else {
         return Ok(None);
     };
 
     let decoded: IndexMap<String, String> =
-        serde_json::from_value(value).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+        serde_json::from_value(value).map_err(|e| decode_column_error(column, e))?;
 
     Ok(Some(
         decoded
@@ -1368,51 +1066,69 @@ fn tags_from_row(row: &PgRow) -> Option<Vec<Ustr>> {
         .map(|tags| tags.iter().map(|tag| Ustr::from(tag.as_str())).collect())
 }
 
-fn parse_trigger_type(value: Option<&str>) -> Option<TriggerType> {
-    value.and_then(|value| {
-        if value.eq_ignore_ascii_case("NO_TRIGGER") {
-            None
-        } else {
-            Some(TriggerType::from_str(value).expect("Invalid `TriggerType`"))
-        }
-    })
+fn read_linked_order_ids(row: &PgRow) -> Result<Option<Vec<ClientOrderId>>, sqlx::Error> {
+    row.try_get::<Option<Vec<String>>, _>("linked_order_ids")?
+        .map(|ids| {
+            ids.into_iter()
+                .map(ClientOrderId::new_checked)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| decode_column_error("linked_order_ids", e))
+        })
+        .transpose()
 }
 
-fn parse_contingency_type(value: Option<&str>) -> Option<ContingencyType> {
-    value.and_then(|value| {
-        if value.eq_ignore_ascii_case("NO_CONTINGENCY") {
-            None
-        } else {
-            Some(ContingencyType::from_str(value).expect("Invalid `ContingencyType`"))
-        }
-    })
+fn read_optional_order_enum<T>(
+    row: &PgRow,
+    column: &str,
+    absent: &str,
+) -> Result<Option<T>, sqlx::Error>
+where
+    T: FromStr,
+    T::Err: Display,
+{
+    let value = row.try_get(column)?;
+    parse_optional_order_enum(value, absent).map_err(|e| decode_column_error(column, e))
+}
+
+fn parse_optional_order_enum<T: FromStr>(
+    value: Option<&str>,
+    absent: &str,
+) -> Result<Option<T>, T::Err> {
+    value
+        .filter(|value| !value.eq_ignore_ascii_case(absent))
+        .map(T::from_str)
+        .transpose()
 }
 
 #[cfg(test)]
 mod tests {
+    use nautilus_model::enums::{ContingencyType, TriggerType};
     use rstest::rstest;
 
     use super::*;
 
     #[rstest]
     #[case(None, None)]
-    #[case(Some("NO_TRIGGER"), None)]
+    #[case(Some(NO_TRIGGER), None)]
     #[case(Some("LAST_PRICE"), Some(TriggerType::LastPrice))]
     fn test_parse_trigger_type_accepts_legacy_absence(
         #[case] value: Option<&str>,
         #[case] expected: Option<TriggerType>,
     ) {
-        assert_eq!(parse_trigger_type(value), expected);
+        assert_eq!(parse_optional_order_enum(value, NO_TRIGGER), Ok(expected));
     }
 
     #[rstest]
     #[case(None, None)]
-    #[case(Some("NO_CONTINGENCY"), None)]
+    #[case(Some(NO_CONTINGENCY), None)]
     #[case(Some("OCO"), Some(ContingencyType::Oco))]
     fn test_parse_contingency_type_accepts_legacy_absence(
         #[case] value: Option<&str>,
         #[case] expected: Option<ContingencyType>,
     ) {
-        assert_eq!(parse_contingency_type(value), expected);
+        assert_eq!(
+            parse_optional_order_enum(value, NO_CONTINGENCY),
+            Ok(expected)
+        );
     }
 }

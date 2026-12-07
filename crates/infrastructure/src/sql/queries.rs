@@ -55,7 +55,11 @@ use sqlx::{FromRow, PgConnection, PgExecutor, PgPool, Postgres, Row, Transaction
 #[cfg(feature = "defi")]
 use ustr::Ustr;
 
-use super::models::{orders::OrderSnapshotRow, positions::PositionSnapshotRow, types::SignalRow};
+use super::models::{
+    orders::{NO_CONTINGENCY, NO_TRIGGER, OrderSnapshotRow},
+    positions::PositionSnapshotRow,
+    types::SignalRow,
+};
 #[cfg(feature = "defi")]
 use crate::defi::{contract_conflict, currency_references, integrity_error, validate_marker};
 use crate::{
@@ -1087,7 +1091,7 @@ impl DatabaseQueries {
     ///
     /// # Errors
     ///
-    /// Returns an error if the SELECT operation fails.
+    /// Returns an error if the query fails or a persisted instrument row is invalid.
     pub async fn load_instrument(
         pool: &PgPool,
         instrument_id: &InstrumentId,
@@ -1125,7 +1129,7 @@ impl DatabaseQueries {
     ///
     /// # Errors
     ///
-    /// Returns an error if the SELECT operation fails.
+    /// Returns an error if the query fails or a persisted instrument row is invalid.
     pub async fn load_instruments(pool: &PgPool) -> anyhow::Result<Vec<InstrumentAny>> {
         let rows = sqlx::query(select_instruments!()).fetch_all(pool).await?;
         let mut instruments = Vec::with_capacity(rows.len());
@@ -1403,11 +1407,11 @@ impl DatabaseQueries {
             .bind(
                 snapshot
                     .emulation_trigger
-                    .map_or_else(|| "NO_TRIGGER".to_string(), |value| value.to_string()),
+                    .map_or_else(|| NO_TRIGGER.to_string(), |value| value.to_string()),
             )
             .bind(snapshot.trigger_instrument_id.map(|x| x.to_string()))
             .bind(snapshot.contingency_type.map_or_else(
-                || "NO_CONTINGENCY".to_string(),
+                || NO_CONTINGENCY.to_string(),
                 |value| value.to_string(),
             ))
             .bind(snapshot.order_list_id.map(|x| x.to_string()))
@@ -1450,7 +1454,10 @@ impl DatabaseQueries {
         .fetch_optional(pool)
         .await
         .map(|row| row.map(|row| row.0))
-        .map_err(|e| anyhow::anyhow!("Failed to load order snapshot: {e}"))
+        .map_err(|e| {
+            let message = format!("Failed to load order snapshot for {client_order_id}: {e}");
+            anyhow::Error::new(e).context(message)
+        })
     }
 
     /// Inserts or updates a `PositionSnapshot` entry via the provided `pool`.
@@ -1778,11 +1785,11 @@ impl DatabaseQueries {
             .bind(
                 order_event
                     .emulation_trigger()
-                    .map_or_else(|| "NO_TRIGGER".to_string(), |value| value.to_string()),
+                    .map_or_else(|| NO_TRIGGER.to_string(), |value| value.to_string()),
             )
             .bind(order_event.trigger_instrument_id().map(|x| x.to_string()))
             .bind(order_event.contingency_type().map_or_else(
-                || "NO_CONTINGENCY".to_string(),
+                || NO_CONTINGENCY.to_string(),
                 |value| value.to_string(),
             ))
             .bind(order_event.order_list_id().map(|x| x.to_string()))
@@ -1845,7 +1852,10 @@ impl DatabaseQueries {
         .fetch_all(pool)
         .await
         .map(|rows| rows.into_iter().map(|row| row.0).collect())
-        .map_err(|e| anyhow::anyhow!("Failed to load order events: {e}"))
+        .map_err(|e| {
+            let message = format!("Failed to load order events for {client_order_id}: {e}");
+            anyhow::Error::new(e).context(message)
+        })
     }
 
     /// Loads and assembles a complete `OrderAny` for a `client_order_id` via the provided `pool`.

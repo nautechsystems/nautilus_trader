@@ -293,20 +293,29 @@ mod serial_tests {
 
         let mut reader = connect_redis_cache_adapter().await.unwrap();
         let cache = reader.load_all().await.unwrap();
+        let loaded_instrument = reader.load_instrument_sync(&instrument.id()).unwrap();
         let trader_key = &reader.database.trader_key;
         let order_key = format!("{trader_key}:orders:{}", order.client_order_id());
-        let wrong_key = format!("{trader_key}:orders:desk:O-2");
+        let wrong_id = ClientOrderId::new("desk:O-2");
+        let wrong_key = format!("{trader_key}:orders:{wrong_id}");
         let mut con = reader.database.con.clone();
         con.rename::<_, _, ()>(&order_key, &wrong_key)
             .await
             .unwrap();
-        let mismatch = reader.load_orders().await.unwrap_err();
+        let single_mismatch = reader.load_order(&wrong_id).await.unwrap_err();
+        let bulk_mismatch = reader.load_orders().await.unwrap_err();
         con.del::<_, ()>(&wrong_key).await.unwrap();
         reader.close().unwrap();
 
+        let expected_error = format!(
+            "Redis cache key '{wrong_key}' does not match the record ID '{}'",
+            order.client_order_id(),
+        );
+        assert_eq!(single_mismatch.root_cause().to_string(), expected_error);
+        assert_eq!(bulk_mismatch.root_cause().to_string(), expected_error);
         assert_eq!(
-            mismatch.to_string(),
-            format!("Redis cache key '{wrong_key}' does not match the record ID")
+            serde_json::to_value(loaded_instrument.unwrap()).unwrap(),
+            serde_json::to_value(&instrument).unwrap(),
         );
         assert_eq!(cache.synthetics.len(), 1);
         assert_eq!(cache.accounts.len(), 1);
@@ -5313,7 +5322,7 @@ mod serial_tests {
             .expect_err("a record under another code's key must fail the load");
 
         let expected = bare_code.map_or_else(
-            || "Currency record under key ZZQ9X holds code ZZQ6".to_string(),
+            || "Invalid currency record for ZZQ9X: Currency record under key ZZQ9X holds code ZZQ6".to_string(),
             |code| format!("Invalid currency record for ZZQ9X: bare currency code '{code}' does not match key 'ZZQ9X'"),
         );
         assert_eq!(error.to_string(), expected);

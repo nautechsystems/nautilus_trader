@@ -1242,18 +1242,10 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         let pool = self.pool.clone();
         let trader_id = self.trader_id;
         let client_order_id = *client_order_id;
-        let result = tokio::spawn(async move {
+        tokio::spawn(async move {
             DatabaseQueries::load_order(&pool, &client_order_id, &trader_id).await
         })
-        .await?;
-
-        match result {
-            Ok(order) => Ok(order),
-            Err(e) => {
-                log::error!("Failed to load order {client_order_id}: {e:?}");
-                Ok(None)
-            }
-        }
+        .await?
     }
 
     async fn load_position(&self, position_id: &PositionId) -> anyhow::Result<Option<Position>> {
@@ -1701,30 +1693,19 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
     ) -> anyhow::Result<Option<OrderSnapshot>> {
         let pool = self.pool.clone();
         let trader_id = self.trader_id;
-        let client_order_id = client_order_id.to_owned();
+        let client_order_id = *client_order_id;
         let (tx, rx) = std::sync::mpsc::channel();
 
         tokio::spawn(async move {
             let result =
                 DatabaseQueries::load_order_snapshot(&pool, &client_order_id, &trader_id).await;
 
-            match result {
-                Ok(snapshot) => {
-                    if let Err(e) = tx.send(snapshot) {
-                        log::error!("Failed to send order snapshot {client_order_id}: {e:?}");
-                    }
-                }
-                Err(e) => {
-                    log::error!("Failed to load order snapshot {client_order_id}: {e:?}");
-                    if let Err(e) = tx.send(None) {
-                        log::error!(
-                            "Failed to send None for order snapshot {client_order_id}: {e:?}"
-                        );
-                    }
-                }
+            if let Err(e) = tx.send(result) {
+                log::error!("Failed to send order snapshot {client_order_id}: {e:?}");
             }
         });
-        Ok(rx.recv()?)
+
+        rx.recv()?
     }
 
     fn load_position_snapshot(

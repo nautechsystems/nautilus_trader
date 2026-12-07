@@ -19,23 +19,28 @@
 
 use std::str::FromStr;
 
-use nautilus_core::{Params, UnixNanos};
+use nautilus_core::{
+    Params,
+    correctness::{CorrectnessError, check_valid_string_utf8},
+};
 use nautilus_model::{
-    enums::{AssetClass, OptionKind},
-    identifiers::{InstrumentId, Symbol},
+    identifiers::Symbol,
     instruments::{
         BettingInstrument, BinaryOption, Cfd, Commodity, CryptoFuture, CryptoFuturesSpread,
         CryptoOption, CryptoOptionSpread, CryptoPerpetual, CurrencyPair, Equity, FuturesContract,
         FuturesSpread, IndexInstrument, Instrument, InstrumentAny, OptionContract, OptionSpread,
         PerpetualContract, TokenizedAsset, tick_scheme::tick_scheme_rule_from_name,
     },
-    types::{Currency, Price, Quantity},
+    types::{Currency, Quantity},
 };
 use rust_decimal::Decimal;
 use sqlx::{FromRow, Row, error::BoxDynError, postgres::PgRow, types::Json};
 use ustr::Ustr;
 
-use crate::sql::models::{decode_money, enums::AssetClassPg, read_u8};
+use crate::sql::models::{
+    decode_money, enums::AssetClassPg, read_optional_parsed as read_optional_scalar,
+    read_parsed as read_scalar, read_parsed_with as read_scalar_with, read_u8,
+};
 
 #[derive(Debug)]
 pub struct InstrumentAnyRow(pub InstrumentAny);
@@ -96,81 +101,61 @@ pub struct TokenizedAssetRow(pub TokenizedAsset);
 
 impl<'r> FromRow<'r, PgRow> for InstrumentAnyRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let kind = row.try_get::<String, _>("kind")?;
-        if kind == "BETTING" {
-            Ok(Self(InstrumentAny::Betting(
+        let kind = row.try_get::<&str, _>("kind")?;
+        match kind {
+            "BETTING" => Ok(Self(InstrumentAny::Betting(
                 BettingInstrumentRow::from_row(row)?.0,
-            )))
-        } else if kind == "BINARY_OPTION" {
-            Ok(Self(InstrumentAny::BinaryOption(
-                BinaryOptionRow::from_row(row).unwrap().0,
-            )))
-        } else if kind == "CRYPTO_FUTURE" {
-            Ok(Self(InstrumentAny::CryptoFuture(
-                CryptoFutureRow::from_row(row).unwrap().0,
-            )))
-        } else if kind == "CRYPTO_FUTURES_SPREAD" {
-            Ok(Self(InstrumentAny::CryptoFuturesSpread(
-                CryptoFuturesSpreadRow::from_row(row).unwrap().0,
-            )))
-        } else if kind == "CRYPTO_OPTION" {
-            Ok(Self(InstrumentAny::CryptoOption(
+            ))),
+            "BINARY_OPTION" => Ok(Self(InstrumentAny::BinaryOption(
+                BinaryOptionRow::from_row(row)?.0,
+            ))),
+            "CRYPTO_FUTURE" => Ok(Self(InstrumentAny::CryptoFuture(
+                CryptoFutureRow::from_row(row)?.0,
+            ))),
+            "CRYPTO_FUTURES_SPREAD" => Ok(Self(InstrumentAny::CryptoFuturesSpread(
+                CryptoFuturesSpreadRow::from_row(row)?.0,
+            ))),
+            "CRYPTO_OPTION" => Ok(Self(InstrumentAny::CryptoOption(
                 CryptoOptionRow::from_row(row)?.0,
-            )))
-        } else if kind == "CRYPTO_OPTION_SPREAD" {
-            Ok(Self(InstrumentAny::CryptoOptionSpread(
-                CryptoOptionSpreadRow::from_row(row).unwrap().0,
-            )))
-        } else if kind == "CRYPTO_PERPETUAL" {
-            Ok(Self(InstrumentAny::CryptoPerpetual(
+            ))),
+            "CRYPTO_OPTION_SPREAD" => Ok(Self(InstrumentAny::CryptoOptionSpread(
+                CryptoOptionSpreadRow::from_row(row)?.0,
+            ))),
+            "CRYPTO_PERPETUAL" => Ok(Self(InstrumentAny::CryptoPerpetual(
                 CryptoPerpetualRow::from_row(row)?.0,
-            )))
-        } else if kind == "CURRENCY_PAIR" {
-            Ok(Self(InstrumentAny::CurrencyPair(
+            ))),
+            "CURRENCY_PAIR" => Ok(Self(InstrumentAny::CurrencyPair(
                 CurrencyPairRow::from_row(row)?.0,
-            )))
-        } else if kind == "EQUITY" {
-            Ok(Self(InstrumentAny::Equity(
-                EquityRow::from_row(row).unwrap().0,
-            )))
-        } else if kind == "FUTURES_CONTRACT" {
-            Ok(Self(InstrumentAny::FuturesContract(
-                FuturesContractRow::from_row(row).unwrap().0,
-            )))
-        } else if kind == "FUTURES_SPREAD" {
-            Ok(Self(InstrumentAny::FuturesSpread(
+            ))),
+            "EQUITY" => Ok(Self(InstrumentAny::Equity(EquityRow::from_row(row)?.0))),
+            "FUTURES_CONTRACT" => Ok(Self(InstrumentAny::FuturesContract(
+                FuturesContractRow::from_row(row)?.0,
+            ))),
+            "FUTURES_SPREAD" => Ok(Self(InstrumentAny::FuturesSpread(
                 FuturesSpreadRow::from_row(row)?.0,
-            )))
-        } else if kind == "OPTION_CONTRACT" {
-            Ok(Self(InstrumentAny::OptionContract(
+            ))),
+            "OPTION_CONTRACT" => Ok(Self(InstrumentAny::OptionContract(
                 OptionContractRow::from_row(row)?.0,
-            )))
-        } else if kind == "COMMODITY" {
-            Ok(Self(InstrumentAny::Commodity(
-                CommodityRow::from_row(row).unwrap().0,
-            )))
-        } else if kind == "INDEX_INSTRUMENT" {
-            Ok(Self(InstrumentAny::IndexInstrument(
-                IndexInstrumentRow::from_row(row).unwrap().0,
-            )))
-        } else if kind == "CFD" {
-            Ok(Self(InstrumentAny::Cfd(CfdRow::from_row(row).unwrap().0)))
-        } else if kind == "OPTION_SPREAD" {
-            Ok(Self(InstrumentAny::OptionSpread(
+            ))),
+            "COMMODITY" => Ok(Self(InstrumentAny::Commodity(
+                CommodityRow::from_row(row)?.0,
+            ))),
+            "INDEX_INSTRUMENT" => Ok(Self(InstrumentAny::IndexInstrument(
+                IndexInstrumentRow::from_row(row)?.0,
+            ))),
+            "CFD" => Ok(Self(InstrumentAny::Cfd(CfdRow::from_row(row)?.0))),
+            "OPTION_SPREAD" => Ok(Self(InstrumentAny::OptionSpread(
                 OptionSpreadRow::from_row(row)?.0,
-            )))
-        } else if kind == "PERPETUAL_CONTRACT" {
-            Ok(Self(InstrumentAny::PerpetualContract(
-                PerpetualContractRow::from_row(row).unwrap().0,
-            )))
-        } else if kind == "TOKENIZED_ASSET" {
-            Ok(Self(InstrumentAny::TokenizedAsset(
-                TokenizedAssetRow::from_row(row).unwrap().0,
-            )))
-        } else {
-            Err(sqlx::Error::Decode(
+            ))),
+            "PERPETUAL_CONTRACT" => Ok(Self(InstrumentAny::PerpetualContract(
+                PerpetualContractRow::from_row(row)?.0,
+            ))),
+            "TOKENIZED_ASSET" => Ok(Self(InstrumentAny::TokenizedAsset(
+                TokenizedAssetRow::from_row(row)?.0,
+            ))),
+            _ => Err(sqlx::Error::Decode(
                 format!("Unknown instrument type: {kind}").into(),
-            ))
+            )),
         }
     }
 }
@@ -252,28 +237,18 @@ impl<'r> FromRow<'r, PgRow> for BettingInstrumentRow {
 
 impl<'r> FromRow<'r, PgRow> for BinaryOptionRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let id = row.try_get::<String, _>("id").map(InstrumentId::from)?;
-        let raw_symbol = row.try_get::<String, _>("raw_symbol").map(Symbol::from)?;
+        let id = read_scalar(row, "id")?;
+        let raw_symbol = read_symbol(row)?;
         let asset_class = row
             .try_get::<AssetClassPg, _>("asset_class")
             .map(|res| res.0)?;
-        let currency = row
-            .try_get::<String, _>("quote_currency")
-            .map(Currency::from)?;
-        let activation_ns = row
-            .try_get::<String, _>("activation_ns")
-            .map(UnixNanos::from)?;
-        let expiration_ns = row
-            .try_get::<String, _>("expiration_ns")
-            .map(UnixNanos::from)?;
+        let currency = read_scalar(row, "quote_currency")?;
+        let activation_ns = read_scalar(row, "activation_ns")?;
+        let expiration_ns = read_scalar(row, "expiration_ns")?;
         let price_precision = read_u8(row, "price_precision")?;
         let size_precision = read_u8(row, "size_precision")?;
-        let price_increment = row
-            .try_get::<String, _>("price_increment")
-            .map(|res| Price::from_str(res.as_str()).unwrap())?;
-        let size_increment = row
-            .try_get::<String, _>("size_increment")
-            .map(|res| Quantity::from_str(res.as_str()).unwrap())?;
+        let price_increment = read_scalar(row, "price_increment")?;
+        let size_increment = read_scalar(row, "size_increment")?;
         let outcome = row
             .try_get::<Option<String>, _>("outcome")
             .ok()
@@ -282,14 +257,8 @@ impl<'r> FromRow<'r, PgRow> for BinaryOptionRow {
             .try_get::<Option<String>, _>("description")
             .ok()
             .and_then(|res| res.map(|value| Ustr::from(value.as_str())));
-        let max_quantity = row
-            .try_get::<Option<String>, _>("max_quantity")
-            .ok()
-            .and_then(|res| res.map(|value| Quantity::from(value.as_str())));
-        let min_quantity = row
-            .try_get::<Option<String>, _>("min_quantity")
-            .ok()
-            .and_then(|res| res.map(|value| Quantity::from(value.as_str())));
+        let max_quantity = read_optional_scalar(row, "max_quantity")?;
+        let min_quantity = read_optional_scalar(row, "min_quantity")?;
         let max_notional = row
             .try_get::<Option<String>, _>("max_notional")
             .ok()
@@ -302,22 +271,12 @@ impl<'r> FromRow<'r, PgRow> for BinaryOptionRow {
             .flatten()
             .map(|value| decode_money(&value, "min_notional"))
             .transpose()?;
-        let max_price = row
-            .try_get::<Option<String>, _>("max_price")
-            .ok()
-            .and_then(|res| res.map(|value| Price::from(value.as_str())));
-        let min_price = row
-            .try_get::<Option<String>, _>("min_price")
-            .ok()
-            .and_then(|res| res.map(|value| Price::from(value.as_str())));
-        let margin_init = row
-            .try_get::<String, _>("margin_init")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let margin_maint = row
-            .try_get::<String, _>("margin_maint")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let ts_event = row.try_get::<String, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<String, _>("ts_init").map(UnixNanos::from)?;
+        let max_price = read_optional_scalar(row, "max_price")?;
+        let min_price = read_optional_scalar(row, "min_price")?;
+        let margin_init = Some(read_scalar(row, "margin_init")?);
+        let margin_maint = Some(read_scalar(row, "margin_maint")?);
+        let ts_event = read_scalar(row, "ts_event")?;
+        let ts_init = read_scalar(row, "ts_init")?;
 
         let info: Option<Json<Params>> = row.try_get("info")?;
 
@@ -346,51 +305,29 @@ impl<'r> FromRow<'r, PgRow> for BinaryOptionRow {
             .ts_event(ts_event)
             .ts_init(ts_init)
             .build()
-            .unwrap();
+            .map_err(|e| sqlx::Error::Decode(e.to_string().into()))?;
         Ok(Self(inst))
     }
 }
 
 impl<'r> FromRow<'r, PgRow> for CryptoFutureRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let id = row.try_get::<String, _>("id").map(InstrumentId::from)?;
-        let raw_symbol = row.try_get::<String, _>("raw_symbol").map(Symbol::from)?;
-        let underlying = row.try_get::<String, _>("underlying").map(Currency::from)?;
-        let quote_currency = row
-            .try_get::<String, _>("quote_currency")
-            .map(Currency::from)?;
-        let settlement_currency = row
-            .try_get::<String, _>("settlement_currency")
-            .map(Currency::from)?;
+        let id = read_scalar(row, "id")?;
+        let raw_symbol = read_symbol(row)?;
+        let underlying = read_scalar(row, "underlying")?;
+        let quote_currency = read_scalar(row, "quote_currency")?;
+        let settlement_currency = read_scalar(row, "settlement_currency")?;
         let is_inverse = row.try_get::<bool, _>("is_inverse")?;
-        let activation_ns = row
-            .try_get::<String, _>("activation_ns")
-            .map(UnixNanos::from)?;
-        let expiration_ns = row
-            .try_get::<String, _>("expiration_ns")
-            .map(UnixNanos::from)?;
+        let activation_ns = read_scalar(row, "activation_ns")?;
+        let expiration_ns = read_scalar(row, "expiration_ns")?;
         let price_precision = read_u8(row, "price_precision")?;
         let size_precision = read_u8(row, "size_precision")?;
-        let price_increment = row
-            .try_get::<String, _>("price_increment")
-            .map(|res| Price::from_str(res.as_str()).unwrap())?;
-        let size_increment = row
-            .try_get::<String, _>("size_increment")
-            .map(|res| Quantity::from_str(res.as_str()).unwrap())?;
-        let multiplier = row
-            .try_get::<String, _>("multiplier")
-            .map(|res| Quantity::from(res.as_str()))?;
-        let lot_size = row
-            .try_get::<String, _>("lot_size")
-            .map(|res| Quantity::from(res.as_str()))?;
-        let max_quantity = row
-            .try_get::<Option<String>, _>("max_quantity")
-            .ok()
-            .and_then(|res| res.map(|value| Quantity::from(value.as_str())));
-        let min_quantity = row
-            .try_get::<Option<String>, _>("min_quantity")
-            .ok()
-            .and_then(|res| res.map(|value| Quantity::from(value.as_str())));
+        let price_increment = read_scalar(row, "price_increment")?;
+        let size_increment = read_scalar(row, "size_increment")?;
+        let multiplier = read_scalar(row, "multiplier")?;
+        let lot_size = read_scalar(row, "lot_size")?;
+        let max_quantity = read_optional_scalar(row, "max_quantity")?;
+        let min_quantity = read_optional_scalar(row, "min_quantity")?;
         let max_notional = row
             .try_get::<Option<String>, _>("max_notional")
             .ok()
@@ -403,22 +340,12 @@ impl<'r> FromRow<'r, PgRow> for CryptoFutureRow {
             .flatten()
             .map(|value| decode_money(&value, "min_notional"))
             .transpose()?;
-        let max_price = row
-            .try_get::<Option<String>, _>("max_price")
-            .ok()
-            .and_then(|res| res.map(|value| Price::from(value.as_str())));
-        let min_price = row
-            .try_get::<Option<String>, _>("min_price")
-            .ok()
-            .and_then(|res| res.map(|value| Price::from(value.as_str())));
-        let margin_init = row
-            .try_get::<String, _>("margin_init")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let margin_maint = row
-            .try_get::<String, _>("margin_maint")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let ts_event = row.try_get::<String, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<String, _>("ts_init").map(UnixNanos::from)?;
+        let max_price = read_optional_scalar(row, "max_price")?;
+        let min_price = read_optional_scalar(row, "min_price")?;
+        let margin_init = Some(read_scalar(row, "margin_init")?);
+        let margin_maint = Some(read_scalar(row, "margin_maint")?);
+        let ts_event = read_scalar(row, "ts_event")?;
+        let ts_init = read_scalar(row, "ts_init")?;
 
         let info: Option<Json<Params>> = row.try_get("info")?;
 
@@ -449,58 +376,32 @@ impl<'r> FromRow<'r, PgRow> for CryptoFutureRow {
             .ts_event(ts_event)
             .ts_init(ts_init)
             .build()
-            .unwrap();
+            .map_err(|e| sqlx::Error::Decode(e.to_string().into()))?;
         Ok(Self(inst))
     }
 }
 
 impl<'r> FromRow<'r, PgRow> for CryptoOptionRow {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "SQL row mapping mirrors the full crypto option constructor"
-    )]
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let id = row.try_get::<String, _>("id").map(InstrumentId::from)?;
-        let raw_symbol = row.try_get::<String, _>("raw_symbol").map(Symbol::from)?;
-        let underlying = row.try_get::<String, _>("underlying").map(Currency::from)?;
+        let id = read_scalar(row, "id")?;
+        let raw_symbol = read_symbol(row)?;
+        let underlying = read_scalar(row, "underlying")?;
         let quote_currency = read_parsed(row, "quote_currency")?;
         let strike_currency = read_parsed(row, "strike_currency")?;
         let settlement_currency = read_parsed(row, "settlement_currency")?;
         let is_inverse = row.try_get::<bool, _>("is_inverse")?;
-        let option_kind = row
-            .try_get::<String, _>("option_kind")
-            .map(|res| OptionKind::from_str(res.as_str()).unwrap())?;
-        let strike_price = row
-            .try_get::<String, _>("strike_price")
-            .map(|res| Price::from_str(res.as_str()).unwrap())?;
-        let activation_ns = row
-            .try_get::<String, _>("activation_ns")
-            .map(UnixNanos::from)?;
-        let expiration_ns = row
-            .try_get::<String, _>("expiration_ns")
-            .map(UnixNanos::from)?;
+        let option_kind = read_scalar(row, "option_kind")?;
+        let strike_price = read_scalar(row, "strike_price")?;
+        let activation_ns = read_scalar(row, "activation_ns")?;
+        let expiration_ns = read_scalar(row, "expiration_ns")?;
         let price_precision = read_u8(row, "price_precision")?;
         let size_precision = read_u8(row, "size_precision")?;
-        let price_increment = row
-            .try_get::<String, _>("price_increment")
-            .map(|res| Price::from_str(res.as_str()).unwrap())?;
-        let size_increment = row
-            .try_get::<String, _>("size_increment")
-            .map(|res| Quantity::from_str(res.as_str()).unwrap())?;
-        let multiplier = row
-            .try_get::<String, _>("multiplier")
-            .map(|res| Quantity::from(res.as_str()))?;
-        let lot_size = row
-            .try_get::<String, _>("lot_size")
-            .map(|res| Quantity::from(res.as_str()))?;
-        let max_quantity = row
-            .try_get::<Option<String>, _>("max_quantity")
-            .ok()
-            .and_then(|res| res.map(|value| Quantity::from(value.as_str())));
-        let min_quantity = row
-            .try_get::<Option<String>, _>("min_quantity")
-            .ok()
-            .and_then(|res| res.map(|value| Quantity::from(value.as_str())));
+        let price_increment = read_scalar(row, "price_increment")?;
+        let size_increment = read_scalar(row, "size_increment")?;
+        let multiplier = read_scalar(row, "multiplier")?;
+        let lot_size = read_scalar(row, "lot_size")?;
+        let max_quantity = read_optional_scalar(row, "max_quantity")?;
+        let min_quantity = read_optional_scalar(row, "min_quantity")?;
         let max_notional = row
             .try_get::<Option<String>, _>("max_notional")
             .ok()
@@ -513,22 +414,12 @@ impl<'r> FromRow<'r, PgRow> for CryptoOptionRow {
             .flatten()
             .map(|value| decode_money(&value, "min_notional"))
             .transpose()?;
-        let max_price = row
-            .try_get::<Option<String>, _>("max_price")
-            .ok()
-            .and_then(|res| res.map(|value| Price::from(value.as_str())));
-        let min_price = row
-            .try_get::<Option<String>, _>("min_price")
-            .ok()
-            .and_then(|res| res.map(|value| Price::from(value.as_str())));
-        let margin_init = row
-            .try_get::<String, _>("margin_init")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let margin_maint = row
-            .try_get::<String, _>("margin_maint")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let ts_event = row.try_get::<String, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<String, _>("ts_init").map(UnixNanos::from)?;
+        let max_price = read_optional_scalar(row, "max_price")?;
+        let min_price = read_optional_scalar(row, "min_price")?;
+        let margin_init = Some(read_scalar(row, "margin_init")?);
+        let margin_maint = Some(read_scalar(row, "margin_maint")?);
+        let ts_event = read_scalar(row, "ts_event")?;
+        let ts_init = read_scalar(row, "ts_init")?;
 
         let info: Option<Json<Params>> = row.try_get("info")?;
 
@@ -571,43 +462,27 @@ impl<'r> FromRow<'r, PgRow> for CryptoOptionRow {
             .ts_event(ts_event)
             .ts_init(ts_init)
             .build()
-            .unwrap();
+            .map_err(|e| sqlx::Error::Decode(e.to_string().into()))?;
         Ok(Self(inst))
     }
 }
 
 impl<'r> FromRow<'r, PgRow> for CryptoPerpetualRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let id = row.try_get::<String, _>("id").map(InstrumentId::from)?;
-        let raw_symbol = row.try_get::<String, _>("raw_symbol").map(Symbol::from)?;
-        let base_currency = row
-            .try_get::<String, _>("base_currency")
-            .map(Currency::from)?;
-        let quote_currency = row
-            .try_get::<String, _>("quote_currency")
-            .map(Currency::from)?;
-        let settlement_currency = row
-            .try_get::<String, _>("settlement_currency")
-            .map(Currency::from)?;
+        let id = read_scalar(row, "id")?;
+        let raw_symbol = read_symbol(row)?;
+        let base_currency = read_scalar(row, "base_currency")?;
+        let quote_currency = read_scalar(row, "quote_currency")?;
+        let settlement_currency = read_scalar(row, "settlement_currency")?;
         let is_inverse = row.try_get::<bool, _>("is_inverse")?;
         let price_precision = read_u8(row, "price_precision")?;
         let size_precision = read_u8(row, "size_precision")?;
         let price_increment = read_parsed(row, "price_increment")?;
         let size_increment: Quantity = read_parsed(row, "size_increment")?;
-        let multiplier = row
-            .try_get::<String, _>("multiplier")
-            .map(|res| Quantity::from(res.as_str()))?;
-        let lot_size = row
-            .try_get::<String, _>("lot_size")
-            .map(|res| Quantity::from(res.as_str()))?;
-        let max_quantity = row
-            .try_get::<Option<String>, _>("max_quantity")
-            .ok()
-            .and_then(|res| res.map(|res| Quantity::from(res.as_str())));
-        let min_quantity = row
-            .try_get::<Option<String>, _>("min_quantity")
-            .ok()
-            .and_then(|res| res.map(|res| Quantity::from(res.as_str())));
+        let multiplier = read_scalar(row, "multiplier")?;
+        let lot_size = read_scalar(row, "lot_size")?;
+        let max_quantity = read_optional_scalar(row, "max_quantity")?;
+        let min_quantity = read_optional_scalar(row, "min_quantity")?;
         let max_notional = row
             .try_get::<Option<String>, _>("max_notional")
             .ok()
@@ -620,23 +495,12 @@ impl<'r> FromRow<'r, PgRow> for CryptoPerpetualRow {
             .flatten()
             .map(|value| decode_money(&value, "min_notional"))
             .transpose()?;
-        let max_price = row
-            .try_get::<Option<String>, _>("max_price")
-            .ok()
-            .and_then(|res| res.map(|res| Price::from(res.as_str())));
-        let min_price = row
-            .try_get::<Option<String>, _>("min_price")
-            .ok()
-            .and_then(|res| res.map(|res| Price::from(res.as_str())));
-        let margin_init = row
-            .try_get::<String, _>("margin_init")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let margin_maint = row
-            .try_get::<String, _>("margin_maint")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let ts_event = row.try_get::<String, _>("ts_event").map(UnixNanos::from)?;
-        let ts_event = row.try_get::<String, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<String, _>("ts_init").map(UnixNanos::from)?;
+        let max_price = read_optional_scalar(row, "max_price")?;
+        let min_price = read_optional_scalar(row, "min_price")?;
+        let margin_init = Some(read_scalar(row, "margin_init")?);
+        let margin_maint = Some(read_scalar(row, "margin_maint")?);
+        let ts_event = read_scalar(row, "ts_event")?;
+        let ts_init = read_scalar(row, "ts_init")?;
 
         let tick_scheme = registered_tick_scheme(row)?;
         let info: Option<Json<Params>> = row.try_get("info")?;
@@ -674,38 +538,18 @@ impl<'r> FromRow<'r, PgRow> for CryptoPerpetualRow {
 
 impl<'r> FromRow<'r, PgRow> for CurrencyPairRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let id = row.try_get::<String, _>("id").map(InstrumentId::from)?;
-        let raw_symbol = row.try_get::<String, _>("raw_symbol").map(Symbol::from)?;
-        let base_currency = row
-            .try_get::<String, _>("base_currency")
-            .map(Currency::from)?;
-        let quote_currency = row
-            .try_get::<String, _>("quote_currency")
-            .map(Currency::from)?;
+        let id = read_scalar(row, "id")?;
+        let raw_symbol = read_symbol(row)?;
+        let base_currency = read_scalar(row, "base_currency")?;
+        let quote_currency = read_scalar(row, "quote_currency")?;
         let price_precision = read_u8(row, "price_precision")?;
         let size_precision = read_u8(row, "size_precision")?;
-        let price_increment = row
-            .try_get::<String, _>("price_increment")
-            .map(|res| Price::from(res.as_str()))?;
-        let size_increment = row
-            .try_get::<String, _>("size_increment")
-            .map(|res| Quantity::from(res.as_str()))?;
-        let multiplier = row
-            .try_get::<Option<String>, _>("multiplier")
-            .ok()
-            .and_then(|res| res.map(|res| Quantity::from(res.as_str())));
-        let lot_size = row
-            .try_get::<Option<String>, _>("lot_size")
-            .ok()
-            .and_then(|res| res.map(|res| Quantity::from(res.as_str())));
-        let max_quantity = row
-            .try_get::<Option<String>, _>("max_quantity")
-            .ok()
-            .and_then(|res| res.map(|res| Quantity::from(res.as_str())));
-        let min_quantity = row
-            .try_get::<Option<String>, _>("min_quantity")
-            .ok()
-            .and_then(|res| res.map(|res| Quantity::from(res.as_str())));
+        let price_increment = read_scalar(row, "price_increment")?;
+        let size_increment = read_scalar(row, "size_increment")?;
+        let multiplier = read_optional_scalar(row, "multiplier")?;
+        let lot_size = read_optional_scalar(row, "lot_size")?;
+        let max_quantity = read_optional_scalar(row, "max_quantity")?;
+        let min_quantity = read_optional_scalar(row, "min_quantity")?;
         let max_notional = row
             .try_get::<Option<String>, _>("max_notional")
             .ok()
@@ -718,22 +562,12 @@ impl<'r> FromRow<'r, PgRow> for CurrencyPairRow {
             .flatten()
             .map(|value| decode_money(&value, "min_notional"))
             .transpose()?;
-        let max_price = row
-            .try_get::<Option<String>, _>("max_price")
-            .ok()
-            .and_then(|res| res.map(|res| Price::from(res.as_str())));
-        let min_price = row
-            .try_get::<Option<String>, _>("min_price")
-            .ok()
-            .and_then(|res| res.map(|res| Price::from(res.as_str())));
-        let margin_init = row
-            .try_get::<String, _>("margin_init")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let margin_maint = row
-            .try_get::<String, _>("margin_maint")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let ts_event = row.try_get::<String, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<String, _>("ts_init").map(UnixNanos::from)?;
+        let max_price = read_optional_scalar(row, "max_price")?;
+        let min_price = read_optional_scalar(row, "min_price")?;
+        let margin_init = Some(read_scalar(row, "margin_init")?);
+        let margin_maint = Some(read_scalar(row, "margin_maint")?);
+        let ts_event = read_scalar(row, "ts_event")?;
+        let ts_init = read_scalar(row, "ts_init")?;
 
         let tick_scheme = registered_tick_scheme(row)?;
         let info: Option<Json<Params>> = row.try_get("info")?;
@@ -777,45 +611,23 @@ fn registered_tick_scheme(row: &PgRow) -> Result<Option<Ustr>, sqlx::Error> {
 
 impl<'r> FromRow<'r, PgRow> for EquityRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let id = row.try_get::<String, _>("id").map(InstrumentId::from)?;
-        let raw_symbol = row.try_get::<String, _>("raw_symbol").map(Symbol::from)?;
+        let id = read_scalar(row, "id")?;
+        let raw_symbol = read_symbol(row)?;
         let isin = row
             .try_get::<Option<String>, _>("isin")
             .map(|res| res.map(|s| Ustr::from(s.as_str())))?;
-        let currency = row
-            .try_get::<String, _>("quote_currency")
-            .map(Currency::from)?;
+        let currency = read_scalar(row, "quote_currency")?;
         let price_precision = read_u8(row, "price_precision")?;
-        let price_increment = row
-            .try_get::<String, _>("price_increment")
-            .map(|res| Price::from_str(res.as_str()).unwrap())?;
-        let lot_size = row
-            .try_get::<Option<String>, _>("lot_size")
-            .map(|res| res.map(|s| Quantity::from_str(s.as_str()).unwrap()))?;
-        let max_quantity = row
-            .try_get::<Option<String>, _>("max_quantity")
-            .ok()
-            .and_then(|res| res.map(|s| Quantity::from_str(s.as_str()).unwrap()));
-        let min_quantity = row
-            .try_get::<Option<String>, _>("min_quantity")
-            .ok()
-            .and_then(|res| res.map(|s| Quantity::from_str(s.as_str()).unwrap()));
-        let max_price = row
-            .try_get::<Option<String>, _>("max_price")
-            .ok()
-            .and_then(|res| res.map(|s| Price::from(s.as_str())));
-        let min_price = row
-            .try_get::<Option<String>, _>("min_price")
-            .ok()
-            .and_then(|res| res.map(|s| Price::from(s.as_str())));
-        let margin_init = row
-            .try_get::<String, _>("margin_init")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let margin_maint = row
-            .try_get::<String, _>("margin_maint")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let ts_event = row.try_get::<String, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<String, _>("ts_init").map(UnixNanos::from)?;
+        let price_increment = read_scalar(row, "price_increment")?;
+        let lot_size = read_optional_scalar(row, "lot_size")?;
+        let max_quantity = read_optional_scalar(row, "max_quantity")?;
+        let min_quantity = read_optional_scalar(row, "min_quantity")?;
+        let max_price = read_optional_scalar(row, "max_price")?;
+        let min_price = read_optional_scalar(row, "min_price")?;
+        let margin_init = Some(read_scalar(row, "margin_init")?);
+        let margin_maint = Some(read_scalar(row, "margin_maint")?);
+        let ts_event = read_scalar(row, "ts_event")?;
+        let ts_init = read_scalar(row, "ts_init")?;
 
         let info: Option<Json<Params>> = row.try_get("info")?;
 
@@ -837,15 +649,15 @@ impl<'r> FromRow<'r, PgRow> for EquityRow {
             .ts_event(ts_event)
             .ts_init(ts_init)
             .build()
-            .unwrap();
+            .map_err(|e| sqlx::Error::Decode(e.to_string().into()))?;
         Ok(Self(inst))
     }
 }
 
 impl<'r> FromRow<'r, PgRow> for FuturesContractRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let id = row.try_get::<String, _>("id").map(InstrumentId::from)?;
-        let raw_symbol = row.try_get::<String, _>("raw_symbol").map(Symbol::new)?;
+        let id = read_scalar(row, "id")?;
+        let raw_symbol = read_symbol(row)?;
         let asset_class = row
             .try_get::<AssetClassPg, _>("asset_class")
             .map(|res| res.0)?;
@@ -855,49 +667,21 @@ impl<'r> FromRow<'r, PgRow> for FuturesContractRow {
         let underlying = row
             .try_get::<String, _>("underlying")
             .map(|res| Ustr::from(res.as_str()))?;
-        let currency = row
-            .try_get::<String, _>("quote_currency")
-            .map(Currency::from)?;
-        let activation_ns = row
-            .try_get::<String, _>("activation_ns")
-            .map(UnixNanos::from)?;
-        let expiration_ns = row
-            .try_get::<String, _>("expiration_ns")
-            .map(UnixNanos::from)?;
+        let currency = read_scalar(row, "quote_currency")?;
+        let activation_ns = read_scalar(row, "activation_ns")?;
+        let expiration_ns = read_scalar(row, "expiration_ns")?;
         let price_precision = read_u8(row, "price_precision")?;
-        let price_increment = row
-            .try_get::<String, _>("price_increment")
-            .map(|res| Price::from(res.as_str()))?;
-        let multiplier = row
-            .try_get::<String, _>("multiplier")
-            .map(|res| Quantity::from(res.as_str()))?;
-        let lot_size = row
-            .try_get::<String, _>("lot_size")
-            .map(|res| Quantity::from(res.as_str()))?;
-        let max_quantity = row
-            .try_get::<Option<String>, _>("max_quantity")
-            .ok()
-            .and_then(|res| res.map(|s| Quantity::from(s.as_str())));
-        let min_quantity = row
-            .try_get::<Option<String>, _>("min_quantity")
-            .ok()
-            .and_then(|res| res.map(|s| Quantity::from(s.as_str())));
-        let max_price = row
-            .try_get::<Option<String>, _>("max_price")
-            .ok()
-            .and_then(|res| res.map(|s| Price::from(s.as_str())));
-        let min_price = row
-            .try_get::<Option<String>, _>("min_price")
-            .ok()
-            .and_then(|res| res.map(|s| Price::from(s.as_str())));
-        let margin_init = row
-            .try_get::<String, _>("margin_init")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let margin_maint = row
-            .try_get::<String, _>("margin_maint")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let ts_event = row.try_get::<String, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<String, _>("ts_init").map(UnixNanos::from)?;
+        let price_increment = read_scalar(row, "price_increment")?;
+        let multiplier = read_scalar(row, "multiplier")?;
+        let lot_size = read_scalar(row, "lot_size")?;
+        let max_quantity = read_optional_scalar(row, "max_quantity")?;
+        let min_quantity = read_optional_scalar(row, "min_quantity")?;
+        let max_price = read_optional_scalar(row, "max_price")?;
+        let min_price = read_optional_scalar(row, "min_price")?;
+        let margin_init = Some(read_scalar(row, "margin_init")?);
+        let margin_maint = Some(read_scalar(row, "margin_maint")?);
+        let ts_event = read_scalar(row, "ts_event")?;
+        let ts_init = read_scalar(row, "ts_init")?;
 
         let info: Option<Json<Params>> = row.try_get("info")?;
 
@@ -924,7 +708,7 @@ impl<'r> FromRow<'r, PgRow> for FuturesContractRow {
             .ts_event(ts_event)
             .ts_init(ts_init)
             .build()
-            .unwrap();
+            .map_err(|e| sqlx::Error::Decode(e.to_string().into()))?;
         Ok(Self(inst))
     }
 }
@@ -1005,8 +789,8 @@ impl<'r> FromRow<'r, PgRow> for FuturesSpreadRow {
 
 impl<'r> FromRow<'r, PgRow> for OptionContractRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let id = row.try_get::<String, _>("id").map(InstrumentId::from)?;
-        let raw_symbol = row.try_get::<String, _>("raw_symbol").map(Symbol::new)?;
+        let id = read_scalar(row, "id")?;
+        let raw_symbol = read_symbol(row)?;
         let asset_class = row
             .try_get::<AssetClassPg, _>("asset_class")
             .map(|res| res.0)?;
@@ -1016,56 +800,25 @@ impl<'r> FromRow<'r, PgRow> for OptionContractRow {
         let underlying = row
             .try_get::<String, _>("underlying")
             .map(|res| Ustr::from(res.as_str()))?;
-        let option_kind = row
-            .try_get::<String, _>("option_kind")
-            .map(|res| OptionKind::from_str(res.as_str()).unwrap())?;
-        let activation_ns = row
-            .try_get::<String, _>("activation_ns")
-            .map(UnixNanos::from)?;
-        let expiration_ns = row
-            .try_get::<String, _>("expiration_ns")
-            .map(UnixNanos::from)?;
-        let strike_price = row
-            .try_get::<String, _>("strike_price")
-            .map(|res| Price::from_str(res.as_str()).unwrap())?;
+        let option_kind = read_scalar(row, "option_kind")?;
+        let activation_ns = read_scalar(row, "activation_ns")?;
+        let expiration_ns = read_scalar(row, "expiration_ns")?;
+        let strike_price = read_scalar(row, "strike_price")?;
         let quote_currency = read_parsed(row, "quote_currency")?;
         let strike_currency = read_parsed(row, "strike_currency")?;
         let settlement_currency = read_parsed(row, "settlement_currency")?;
         let price_precision = read_u8(row, "price_precision")?;
-        let price_increment = row
-            .try_get::<String, _>("price_increment")
-            .map(|res| Price::from_str(res.as_str()).unwrap())?;
-        let multiplier = row
-            .try_get::<String, _>("multiplier")
-            .map(|res| Quantity::from(res.as_str()))?;
-        let lot_size = row
-            .try_get::<String, _>("lot_size")
-            .map(|res| Quantity::from(res.as_str()))
-            .unwrap();
-        let max_quantity = row
-            .try_get::<Option<String>, _>("max_quantity")
-            .ok()
-            .and_then(|res| res.map(|s| Quantity::from(s.as_str())));
-        let min_quantity = row
-            .try_get::<Option<String>, _>("min_quantity")
-            .ok()
-            .and_then(|res| res.map(|s| Quantity::from(s.as_str())));
-        let max_price = row
-            .try_get::<Option<String>, _>("max_price")
-            .ok()
-            .and_then(|res| res.map(|s| Price::from(s.as_str())));
-        let min_price = row
-            .try_get::<Option<String>, _>("min_price")
-            .ok()
-            .and_then(|res| res.map(|s| Price::from(s.as_str())));
-        let margin_init = row
-            .try_get::<String, _>("margin_init")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let margin_maint = row
-            .try_get::<String, _>("margin_maint")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let ts_event = row.try_get::<String, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<String, _>("ts_init").map(UnixNanos::from)?;
+        let price_increment = read_scalar(row, "price_increment")?;
+        let multiplier = read_scalar(row, "multiplier")?;
+        let lot_size = read_scalar(row, "lot_size")?;
+        let max_quantity = read_optional_scalar(row, "max_quantity")?;
+        let min_quantity = read_optional_scalar(row, "min_quantity")?;
+        let max_price = read_optional_scalar(row, "max_price")?;
+        let min_price = read_optional_scalar(row, "min_price")?;
+        let margin_init = Some(read_scalar(row, "margin_init")?);
+        let margin_maint = Some(read_scalar(row, "margin_maint")?);
+        let ts_event = read_scalar(row, "ts_event")?;
+        let ts_init = read_scalar(row, "ts_init")?;
 
         let info: Option<Json<Params>> = row.try_get("info")?;
 
@@ -1105,41 +858,26 @@ impl<'r> FromRow<'r, PgRow> for OptionContractRow {
             .ts_event(ts_event)
             .ts_init(ts_init)
             .build()
-            .unwrap();
+            .map_err(|e| sqlx::Error::Decode(e.to_string().into()))?;
         Ok(Self(inst))
     }
 }
 
 impl<'r> FromRow<'r, PgRow> for CommodityRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let id = row.try_get::<String, _>("id").map(InstrumentId::from)?;
-        let raw_symbol = row.try_get::<String, _>("raw_symbol").map(Symbol::from)?;
+        let id = read_scalar(row, "id")?;
+        let raw_symbol = read_symbol(row)?;
         let asset_class = row
             .try_get::<AssetClassPg, _>("asset_class")
             .map(|res| res.0)?;
-        let quote_currency = row
-            .try_get::<String, _>("quote_currency")
-            .map(Currency::from)?;
+        let quote_currency = read_scalar(row, "quote_currency")?;
         let price_precision = read_u8(row, "price_precision")?;
         let size_precision = read_u8(row, "size_precision")?;
-        let price_increment = row
-            .try_get::<String, _>("price_increment")
-            .map(|res| Price::from_str(res.as_str()).unwrap())?;
-        let size_increment = row
-            .try_get::<String, _>("size_increment")
-            .map(|res| Quantity::from_str(res.as_str()).unwrap())?;
-        let lot_size = row
-            .try_get::<Option<String>, _>("lot_size")
-            .ok()
-            .and_then(|res| res.map(|value| Quantity::from(value.as_str())));
-        let max_quantity = row
-            .try_get::<Option<String>, _>("max_quantity")
-            .ok()
-            .and_then(|res| res.map(|value| Quantity::from(value.as_str())));
-        let min_quantity = row
-            .try_get::<Option<String>, _>("min_quantity")
-            .ok()
-            .and_then(|res| res.map(|value| Quantity::from(value.as_str())));
+        let price_increment = read_scalar(row, "price_increment")?;
+        let size_increment = read_scalar(row, "size_increment")?;
+        let lot_size = read_optional_scalar(row, "lot_size")?;
+        let max_quantity = read_optional_scalar(row, "max_quantity")?;
+        let min_quantity = read_optional_scalar(row, "min_quantity")?;
         let max_notional = row
             .try_get::<Option<String>, _>("max_notional")
             .ok()
@@ -1152,22 +890,12 @@ impl<'r> FromRow<'r, PgRow> for CommodityRow {
             .flatten()
             .map(|value| decode_money(&value, "min_notional"))
             .transpose()?;
-        let max_price = row
-            .try_get::<Option<String>, _>("max_price")
-            .ok()
-            .and_then(|res| res.map(|value| Price::from(value.as_str())));
-        let min_price = row
-            .try_get::<Option<String>, _>("min_price")
-            .ok()
-            .and_then(|res| res.map(|value| Price::from(value.as_str())));
-        let margin_init = row
-            .try_get::<String, _>("margin_init")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let margin_maint = row
-            .try_get::<String, _>("margin_maint")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let ts_event = row.try_get::<String, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<String, _>("ts_init").map(UnixNanos::from)?;
+        let max_price = read_optional_scalar(row, "max_price")?;
+        let min_price = read_optional_scalar(row, "min_price")?;
+        let margin_init = Some(read_scalar(row, "margin_init")?);
+        let margin_maint = Some(read_scalar(row, "margin_maint")?);
+        let ts_event = read_scalar(row, "ts_event")?;
+        let ts_init = read_scalar(row, "ts_init")?;
 
         let info: Option<Json<Params>> = row.try_get("info")?;
 
@@ -1193,28 +921,22 @@ impl<'r> FromRow<'r, PgRow> for CommodityRow {
             .ts_event(ts_event)
             .ts_init(ts_init)
             .build()
-            .unwrap();
+            .map_err(|e| sqlx::Error::Decode(e.to_string().into()))?;
         Ok(Self(inst))
     }
 }
 
 impl<'r> FromRow<'r, PgRow> for IndexInstrumentRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let id = row.try_get::<String, _>("id").map(InstrumentId::from)?;
-        let raw_symbol = row.try_get::<String, _>("raw_symbol").map(Symbol::from)?;
-        let currency = row
-            .try_get::<String, _>("quote_currency")
-            .map(Currency::from)?;
+        let id = read_scalar(row, "id")?;
+        let raw_symbol = read_symbol(row)?;
+        let currency = read_scalar(row, "quote_currency")?;
         let price_precision = read_u8(row, "price_precision")?;
         let size_precision = read_u8(row, "size_precision")?;
-        let price_increment = row
-            .try_get::<String, _>("price_increment")
-            .map(|res| Price::from_str(res.as_str()).unwrap())?;
-        let size_increment = row
-            .try_get::<String, _>("size_increment")
-            .map(|res| Quantity::from_str(res.as_str()).unwrap())?;
-        let ts_event = row.try_get::<String, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<String, _>("ts_init").map(UnixNanos::from)?;
+        let price_increment = read_scalar(row, "price_increment")?;
+        let size_increment = read_scalar(row, "size_increment")?;
+        let ts_event = read_scalar(row, "ts_event")?;
+        let ts_init = read_scalar(row, "ts_init")?;
 
         let info: Option<Json<Params>> = row.try_get("info")?;
 
@@ -1230,45 +952,27 @@ impl<'r> FromRow<'r, PgRow> for IndexInstrumentRow {
             .ts_event(ts_event)
             .ts_init(ts_init)
             .build()
-            .unwrap();
+            .map_err(|e| sqlx::Error::Decode(e.to_string().into()))?;
         Ok(Self(inst))
     }
 }
 
 impl<'r> FromRow<'r, PgRow> for CfdRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let id = row.try_get::<String, _>("id").map(InstrumentId::from)?;
-        let raw_symbol = row.try_get::<String, _>("raw_symbol").map(Symbol::from)?;
+        let id = read_scalar(row, "id")?;
+        let raw_symbol = read_symbol(row)?;
         let asset_class = row
             .try_get::<AssetClassPg, _>("asset_class")
             .map(|res| res.0)?;
-        let base_currency = row
-            .try_get::<Option<String>, _>("base_currency")
-            .ok()
-            .and_then(|res| res.map(Currency::from));
-        let quote_currency = row
-            .try_get::<String, _>("quote_currency")
-            .map(Currency::from)?;
+        let base_currency = read_optional_scalar(row, "base_currency")?;
+        let quote_currency = read_scalar(row, "quote_currency")?;
         let price_precision = read_u8(row, "price_precision")?;
         let size_precision = read_u8(row, "size_precision")?;
-        let price_increment = row
-            .try_get::<String, _>("price_increment")
-            .map(|res| Price::from_str(res.as_str()).unwrap())?;
-        let size_increment = row
-            .try_get::<String, _>("size_increment")
-            .map(|res| Quantity::from_str(res.as_str()).unwrap())?;
-        let lot_size = row
-            .try_get::<Option<String>, _>("lot_size")
-            .ok()
-            .and_then(|res| res.map(|value| Quantity::from(value.as_str())));
-        let max_quantity = row
-            .try_get::<Option<String>, _>("max_quantity")
-            .ok()
-            .and_then(|res| res.map(|value| Quantity::from(value.as_str())));
-        let min_quantity = row
-            .try_get::<Option<String>, _>("min_quantity")
-            .ok()
-            .and_then(|res| res.map(|value| Quantity::from(value.as_str())));
+        let price_increment = read_scalar(row, "price_increment")?;
+        let size_increment = read_scalar(row, "size_increment")?;
+        let lot_size = read_optional_scalar(row, "lot_size")?;
+        let max_quantity = read_optional_scalar(row, "max_quantity")?;
+        let min_quantity = read_optional_scalar(row, "min_quantity")?;
         let max_notional = row
             .try_get::<Option<String>, _>("max_notional")
             .ok()
@@ -1281,22 +985,12 @@ impl<'r> FromRow<'r, PgRow> for CfdRow {
             .flatten()
             .map(|value| decode_money(&value, "min_notional"))
             .transpose()?;
-        let max_price = row
-            .try_get::<Option<String>, _>("max_price")
-            .ok()
-            .and_then(|res| res.map(|value| Price::from(value.as_str())));
-        let min_price = row
-            .try_get::<Option<String>, _>("min_price")
-            .ok()
-            .and_then(|res| res.map(|value| Price::from(value.as_str())));
-        let margin_init = row
-            .try_get::<String, _>("margin_init")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let margin_maint = row
-            .try_get::<String, _>("margin_maint")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let ts_event = row.try_get::<String, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<String, _>("ts_init").map(UnixNanos::from)?;
+        let max_price = read_optional_scalar(row, "max_price")?;
+        let min_price = read_optional_scalar(row, "min_price")?;
+        let margin_init = Some(read_scalar(row, "margin_init")?);
+        let margin_maint = Some(read_scalar(row, "margin_maint")?);
+        let ts_event = read_scalar(row, "ts_event")?;
+        let ts_init = read_scalar(row, "ts_init")?;
 
         let info: Option<Json<Params>> = row.try_get("info")?;
 
@@ -1323,54 +1017,33 @@ impl<'r> FromRow<'r, PgRow> for CfdRow {
             .ts_event(ts_event)
             .ts_init(ts_init)
             .build()
-            .unwrap();
+            .map_err(|e| sqlx::Error::Decode(e.to_string().into()))?;
         Ok(Self(inst))
     }
 }
 
 impl<'r> FromRow<'r, PgRow> for PerpetualContractRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let id = row.try_get::<String, _>("id").map(InstrumentId::from)?;
-        let raw_symbol = row.try_get::<String, _>("raw_symbol").map(Symbol::from)?;
+        let id = read_scalar(row, "id")?;
+        let raw_symbol = read_symbol(row)?;
         let underlying = row
             .try_get::<String, _>("underlying")
             .map(|res| Ustr::from(res.as_str()))?;
         let asset_class = row
             .try_get::<AssetClassPg, _>("asset_class")
             .map(|res| res.0)?;
-        let base_currency = row
-            .try_get::<Option<String>, _>("base_currency")
-            .ok()
-            .and_then(|res| res.map(Currency::from));
-        let quote_currency = row
-            .try_get::<String, _>("quote_currency")
-            .map(Currency::from)?;
-        let settlement_currency = row
-            .try_get::<String, _>("settlement_currency")
-            .map(Currency::from)?;
+        let base_currency = read_optional_scalar(row, "base_currency")?;
+        let quote_currency = read_scalar(row, "quote_currency")?;
+        let settlement_currency = read_scalar(row, "settlement_currency")?;
         let is_inverse = row.try_get::<bool, _>("is_inverse")?;
         let price_precision = read_u8(row, "price_precision")?;
         let size_precision = read_u8(row, "size_precision")?;
-        let price_increment = row
-            .try_get::<String, _>("price_increment")
-            .map(|res| Price::from_str(res.as_str()).unwrap())?;
-        let size_increment = row
-            .try_get::<String, _>("size_increment")
-            .map(|res| Quantity::from_str(res.as_str()).unwrap())?;
-        let multiplier = row
-            .try_get::<String, _>("multiplier")
-            .map(|res| Quantity::from(res.as_str()))?;
-        let lot_size = row
-            .try_get::<String, _>("lot_size")
-            .map(|res| Quantity::from(res.as_str()))?;
-        let max_quantity = row
-            .try_get::<Option<String>, _>("max_quantity")
-            .ok()
-            .and_then(|res| res.map(|value| Quantity::from(value.as_str())));
-        let min_quantity = row
-            .try_get::<Option<String>, _>("min_quantity")
-            .ok()
-            .and_then(|res| res.map(|value| Quantity::from(value.as_str())));
+        let price_increment = read_scalar(row, "price_increment")?;
+        let size_increment = read_scalar(row, "size_increment")?;
+        let multiplier = read_scalar(row, "multiplier")?;
+        let lot_size = read_scalar(row, "lot_size")?;
+        let max_quantity = read_optional_scalar(row, "max_quantity")?;
+        let min_quantity = read_optional_scalar(row, "min_quantity")?;
         let max_notional = row
             .try_get::<Option<String>, _>("max_notional")
             .ok()
@@ -1383,22 +1056,12 @@ impl<'r> FromRow<'r, PgRow> for PerpetualContractRow {
             .flatten()
             .map(|value| decode_money(&value, "min_notional"))
             .transpose()?;
-        let max_price = row
-            .try_get::<Option<String>, _>("max_price")
-            .ok()
-            .and_then(|res| res.map(|value| Price::from(value.as_str())));
-        let min_price = row
-            .try_get::<Option<String>, _>("min_price")
-            .ok()
-            .and_then(|res| res.map(|value| Price::from(value.as_str())));
-        let margin_init = row
-            .try_get::<String, _>("margin_init")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let margin_maint = row
-            .try_get::<String, _>("margin_maint")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let ts_event = row.try_get::<String, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<String, _>("ts_init").map(UnixNanos::from)?;
+        let max_price = read_optional_scalar(row, "max_price")?;
+        let min_price = read_optional_scalar(row, "min_price")?;
+        let margin_init = Some(read_scalar(row, "margin_init")?);
+        let margin_maint = Some(read_scalar(row, "margin_maint")?);
+        let ts_event = read_scalar(row, "ts_event")?;
+        let ts_init = read_scalar(row, "ts_init")?;
 
         let info: Option<Json<Params>> = row.try_get("info")?;
 
@@ -1429,7 +1092,7 @@ impl<'r> FromRow<'r, PgRow> for PerpetualContractRow {
             .ts_event(ts_event)
             .ts_init(ts_init)
             .build()
-            .unwrap();
+            .map_err(|e| sqlx::Error::Decode(e.to_string().into()))?;
         Ok(Self(inst))
     }
 }
@@ -1522,47 +1185,25 @@ impl<'r> FromRow<'r, PgRow> for OptionSpreadRow {
 
 impl<'r> FromRow<'r, PgRow> for CryptoFuturesSpreadRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let id = row.try_get::<String, _>("id").map(InstrumentId::from)?;
-        let raw_symbol = row.try_get::<String, _>("raw_symbol").map(Symbol::from)?;
-        let underlying = row.try_get::<String, _>("underlying").map(Currency::from)?;
-        let quote_currency = row
-            .try_get::<String, _>("quote_currency")
-            .map(Currency::from)?;
-        let settlement_currency = row
-            .try_get::<String, _>("settlement_currency")
-            .map(Currency::from)?;
+        let id = read_scalar(row, "id")?;
+        let raw_symbol = read_symbol(row)?;
+        let underlying = read_scalar(row, "underlying")?;
+        let quote_currency = read_scalar(row, "quote_currency")?;
+        let settlement_currency = read_scalar(row, "settlement_currency")?;
         let is_inverse = row.try_get::<bool, _>("is_inverse")?;
         let strategy_type = row
             .try_get::<String, _>("strategy_type")
             .map(|res| Ustr::from(res.as_str()))?;
-        let activation_ns = row
-            .try_get::<String, _>("activation_ns")
-            .map(UnixNanos::from)?;
-        let expiration_ns = row
-            .try_get::<String, _>("expiration_ns")
-            .map(UnixNanos::from)?;
+        let activation_ns = read_scalar(row, "activation_ns")?;
+        let expiration_ns = read_scalar(row, "expiration_ns")?;
         let price_precision = read_u8(row, "price_precision")?;
         let size_precision = read_u8(row, "size_precision")?;
-        let price_increment = row
-            .try_get::<String, _>("price_increment")
-            .map(|res| Price::from_str(res.as_str()).unwrap())?;
-        let size_increment = row
-            .try_get::<String, _>("size_increment")
-            .map(|res| Quantity::from_str(res.as_str()).unwrap())?;
-        let multiplier = row
-            .try_get::<String, _>("multiplier")
-            .map(|res| Quantity::from(res.as_str()))?;
-        let lot_size = row
-            .try_get::<String, _>("lot_size")
-            .map(|res| Quantity::from(res.as_str()))?;
-        let max_quantity = row
-            .try_get::<Option<String>, _>("max_quantity")
-            .ok()
-            .and_then(|res| res.map(|value| Quantity::from(value.as_str())));
-        let min_quantity = row
-            .try_get::<Option<String>, _>("min_quantity")
-            .ok()
-            .and_then(|res| res.map(|value| Quantity::from(value.as_str())));
+        let price_increment = read_scalar(row, "price_increment")?;
+        let size_increment = read_scalar(row, "size_increment")?;
+        let multiplier = read_scalar(row, "multiplier")?;
+        let lot_size = read_scalar(row, "lot_size")?;
+        let max_quantity = read_optional_scalar(row, "max_quantity")?;
+        let min_quantity = read_optional_scalar(row, "min_quantity")?;
         let max_notional = row
             .try_get::<Option<String>, _>("max_notional")
             .ok()
@@ -1575,22 +1216,12 @@ impl<'r> FromRow<'r, PgRow> for CryptoFuturesSpreadRow {
             .flatten()
             .map(|value| decode_money(&value, "min_notional"))
             .transpose()?;
-        let max_price = row
-            .try_get::<Option<String>, _>("max_price")
-            .ok()
-            .and_then(|res| res.map(|value| Price::from(value.as_str())));
-        let min_price = row
-            .try_get::<Option<String>, _>("min_price")
-            .ok()
-            .and_then(|res| res.map(|value| Price::from(value.as_str())));
-        let margin_init = row
-            .try_get::<String, _>("margin_init")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let margin_maint = row
-            .try_get::<String, _>("margin_maint")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let ts_event = row.try_get::<String, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<String, _>("ts_init").map(UnixNanos::from)?;
+        let max_price = read_optional_scalar(row, "max_price")?;
+        let min_price = read_optional_scalar(row, "min_price")?;
+        let margin_init = Some(read_scalar(row, "margin_init")?);
+        let margin_maint = Some(read_scalar(row, "margin_maint")?);
+        let ts_event = read_scalar(row, "ts_event")?;
+        let ts_init = read_scalar(row, "ts_init")?;
 
         let info: Option<Json<Params>> = row.try_get("info")?;
 
@@ -1622,54 +1253,32 @@ impl<'r> FromRow<'r, PgRow> for CryptoFuturesSpreadRow {
             .ts_event(ts_event)
             .ts_init(ts_init)
             .build()
-            .unwrap();
+            .map_err(|e| sqlx::Error::Decode(e.to_string().into()))?;
         Ok(Self(inst))
     }
 }
 
 impl<'r> FromRow<'r, PgRow> for CryptoOptionSpreadRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let id = row.try_get::<String, _>("id").map(InstrumentId::from)?;
-        let raw_symbol = row.try_get::<String, _>("raw_symbol").map(Symbol::from)?;
-        let underlying = row.try_get::<String, _>("underlying").map(Currency::from)?;
-        let quote_currency = row
-            .try_get::<String, _>("quote_currency")
-            .map(Currency::from)?;
-        let settlement_currency = row
-            .try_get::<String, _>("settlement_currency")
-            .map(Currency::from)?;
+        let id = read_scalar(row, "id")?;
+        let raw_symbol = read_symbol(row)?;
+        let underlying = read_scalar(row, "underlying")?;
+        let quote_currency = read_scalar(row, "quote_currency")?;
+        let settlement_currency = read_scalar(row, "settlement_currency")?;
         let is_inverse = row.try_get::<bool, _>("is_inverse")?;
         let strategy_type = row
             .try_get::<String, _>("strategy_type")
             .map(|res| Ustr::from(res.as_str()))?;
-        let activation_ns = row
-            .try_get::<String, _>("activation_ns")
-            .map(UnixNanos::from)?;
-        let expiration_ns = row
-            .try_get::<String, _>("expiration_ns")
-            .map(UnixNanos::from)?;
+        let activation_ns = read_scalar(row, "activation_ns")?;
+        let expiration_ns = read_scalar(row, "expiration_ns")?;
         let price_precision = read_u8(row, "price_precision")?;
         let size_precision = read_u8(row, "size_precision")?;
-        let price_increment = row
-            .try_get::<String, _>("price_increment")
-            .map(|res| Price::from_str(res.as_str()).unwrap())?;
-        let size_increment = row
-            .try_get::<String, _>("size_increment")
-            .map(|res| Quantity::from_str(res.as_str()).unwrap())?;
-        let multiplier = row
-            .try_get::<String, _>("multiplier")
-            .map(|res| Quantity::from(res.as_str()))?;
-        let lot_size = row
-            .try_get::<String, _>("lot_size")
-            .map(|res| Quantity::from(res.as_str()))?;
-        let max_quantity = row
-            .try_get::<Option<String>, _>("max_quantity")
-            .ok()
-            .and_then(|res| res.map(|value| Quantity::from(value.as_str())));
-        let min_quantity = row
-            .try_get::<Option<String>, _>("min_quantity")
-            .ok()
-            .and_then(|res| res.map(|value| Quantity::from(value.as_str())));
+        let price_increment = read_scalar(row, "price_increment")?;
+        let size_increment = read_scalar(row, "size_increment")?;
+        let multiplier = read_scalar(row, "multiplier")?;
+        let lot_size = read_scalar(row, "lot_size")?;
+        let max_quantity = read_optional_scalar(row, "max_quantity")?;
+        let min_quantity = read_optional_scalar(row, "min_quantity")?;
         let max_notional = row
             .try_get::<Option<String>, _>("max_notional")
             .ok()
@@ -1682,22 +1291,12 @@ impl<'r> FromRow<'r, PgRow> for CryptoOptionSpreadRow {
             .flatten()
             .map(|value| decode_money(&value, "min_notional"))
             .transpose()?;
-        let max_price = row
-            .try_get::<Option<String>, _>("max_price")
-            .ok()
-            .and_then(|res| res.map(|value| Price::from(value.as_str())));
-        let min_price = row
-            .try_get::<Option<String>, _>("min_price")
-            .ok()
-            .and_then(|res| res.map(|value| Price::from(value.as_str())));
-        let margin_init = row
-            .try_get::<String, _>("margin_init")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let margin_maint = row
-            .try_get::<String, _>("margin_maint")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let ts_event = row.try_get::<String, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<String, _>("ts_init").map(UnixNanos::from)?;
+        let max_price = read_optional_scalar(row, "max_price")?;
+        let min_price = read_optional_scalar(row, "min_price")?;
+        let margin_init = Some(read_scalar(row, "margin_init")?);
+        let margin_maint = Some(read_scalar(row, "margin_maint")?);
+        let ts_event = read_scalar(row, "ts_event")?;
+        let ts_init = read_scalar(row, "ts_init")?;
 
         let info: Option<Json<Params>> = row.try_get("info")?;
 
@@ -1729,44 +1328,37 @@ impl<'r> FromRow<'r, PgRow> for CryptoOptionSpreadRow {
             .ts_event(ts_event)
             .ts_init(ts_init)
             .build()
-            .unwrap();
+            .map_err(|e| sqlx::Error::Decode(e.to_string().into()))?;
         Ok(Self(inst))
     }
 }
 
 impl<'r> FromRow<'r, PgRow> for TokenizedAssetRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-        let id = row.try_get::<String, _>("id").map(InstrumentId::from)?;
-        let raw_symbol = row.try_get::<String, _>("raw_symbol").map(Symbol::from)?;
-        let asset_class = row.try_get::<String, _>("asset_class").and_then(|res| {
-            AssetClass::from_str(res.as_str()).map_err(|e| {
-                sqlx::Error::Decode(format!("Invalid asset class '{res}': {e}").into())
-            })
-        })?;
+        let id = read_scalar(row, "id")?;
+        let raw_symbol = read_symbol(row)?;
+        let asset_class = row.try_get::<AssetClassPg, _>("asset_class")?.0;
+
         // Tokenized base currencies (e.g. AAPLx) are not in the static currency
         // map, so use get_or_create_crypto which registers them dynamically.
-        let base_currency = row
-            .try_get::<String, _>("base_currency")
-            .map(|code| Currency::get_or_create_crypto(&code))?;
-        let quote_currency = row
-            .try_get::<String, _>("quote_currency")
-            .map(Currency::from)?;
+        let base_currency = read_scalar_with(row, "base_currency", |code| {
+            check_valid_string_utf8(code, "base_currency")?;
+            Ok::<_, CorrectnessError>(Currency::get_or_create_crypto(code))
+        })?;
+
+        let quote_currency = read_scalar(row, "quote_currency")?;
         let isin = row
             .try_get::<Option<String>, _>("isin")
             .ok()
             .and_then(|res| res.map(|s| Ustr::from(s.as_str())));
         let price_precision = read_u8(row, "price_precision")?;
         let size_precision = read_u8(row, "size_precision")?;
-        let price_increment = row
-            .try_get::<String, _>("price_increment")
-            .map(|res| Price::from(res.as_str()))?;
-        let size_increment = row
-            .try_get::<String, _>("size_increment")
-            .map(|res| Quantity::from(res.as_str()))?;
-        let multiplier = read_optional_quantity(row, "multiplier");
-        let lot_size = read_optional_quantity(row, "lot_size");
-        let max_quantity = read_optional_quantity(row, "max_quantity");
-        let min_quantity = read_optional_quantity(row, "min_quantity");
+        let price_increment = read_scalar(row, "price_increment")?;
+        let size_increment = read_scalar(row, "size_increment")?;
+        let multiplier = read_optional_scalar(row, "multiplier")?;
+        let lot_size = read_optional_scalar(row, "lot_size")?;
+        let max_quantity = read_optional_scalar(row, "max_quantity")?;
+        let min_quantity = read_optional_scalar(row, "min_quantity")?;
         let max_notional = row
             .try_get::<Option<String>, _>("max_notional")
             .ok()
@@ -1779,22 +1371,12 @@ impl<'r> FromRow<'r, PgRow> for TokenizedAssetRow {
             .flatten()
             .map(|value| decode_money(&value, "min_notional"))
             .transpose()?;
-        let max_price = row
-            .try_get::<Option<String>, _>("max_price")
-            .ok()
-            .and_then(|res| res.map(|res| Price::from(res.as_str())));
-        let min_price = row
-            .try_get::<Option<String>, _>("min_price")
-            .ok()
-            .and_then(|res| res.map(|res| Price::from(res.as_str())));
-        let margin_init = row
-            .try_get::<String, _>("margin_init")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let margin_maint = row
-            .try_get::<String, _>("margin_maint")
-            .map(|res| Some(Decimal::from_str(res.as_str()).unwrap()))?;
-        let ts_event = row.try_get::<String, _>("ts_event").map(UnixNanos::from)?;
-        let ts_init = row.try_get::<String, _>("ts_init").map(UnixNanos::from)?;
+        let max_price = read_optional_scalar(row, "max_price")?;
+        let min_price = read_optional_scalar(row, "min_price")?;
+        let margin_init = Some(read_scalar(row, "margin_init")?);
+        let margin_maint = Some(read_scalar(row, "margin_maint")?);
+        let ts_event = read_scalar(row, "ts_event")?;
+        let ts_init = read_scalar(row, "ts_init")?;
 
         let info: Option<Json<Params>> = row.try_get("info")?;
 
@@ -1823,15 +1405,9 @@ impl<'r> FromRow<'r, PgRow> for TokenizedAssetRow {
             .ts_event(ts_event)
             .ts_init(ts_init)
             .build()
-            .unwrap();
+            .map_err(|e| sqlx::Error::Decode(e.to_string().into()))?;
         Ok(Self(inst))
     }
-}
-
-fn read_optional_quantity(row: &PgRow, column: &str) -> Option<Quantity> {
-    row.try_get::<Option<String>, _>(column)
-        .ok()
-        .and_then(|res| res.map(|res| Quantity::from(res.as_str())))
 }
 
 fn read_parsed<T>(row: &PgRow, column: &str) -> Result<T, sqlx::Error>
@@ -1850,8 +1426,8 @@ fn read_parsed_with<T, E>(
 where
     E: std::fmt::Display,
 {
-    let value: String = row.try_get(column)?;
-    parse(&value).map_err(|e| sqlx::Error::ColumnDecode {
+    let value: &str = row.try_get(column)?;
+    parse(value).map_err(|e| sqlx::Error::ColumnDecode {
         index: column.to_string(),
         source: e.to_string().into(),
     })

@@ -38,6 +38,8 @@ Released on TBD (UTC).
 ### Security
 
 - Fixed Redis ingress accepting account updates from writers without authority over the target account
+- Fixed single-record Redis cache loads returning records with mismatched IDs
+- Fixed malformed PostgreSQL instrument and order records aborting the process
 - Fixed Aperiodic history downloads accepting signed URLs for untrusted hosts
 - Fixed Architect AX exposing session tokens in authentication errors and logs
 - Fixed Databento Historical requests following redirects. Use a `historical_base_url` that answers requests directly
