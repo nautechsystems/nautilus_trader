@@ -957,10 +957,25 @@ transaction's receipt identifies the order, the adapter emits `OrderAccepted` wi
 For post-only creates, the receipt supplies the venue order ID and the usual order updates determine
 acceptance. Grouped creates, subsequent order status, and fills recover through the usual execution paths.
 
+A create whose transaction the lookups never find may not have reached the venue. Lighter applies the
+transactions of an API key in nonce order, one per nonce, and refuses a transaction whose `ExpiredAt`
+passed before execution ([nonce](https://docs.lighter.xyz/developers/getting-started/core-concepts)).
+The adapter therefore emits `OrderRejected` with the reason prefix `Lighter create not applied` when
+either holds:
+
+- Another create signed with the same nonce was applied: the venue reported its order or an executed
+  receipt. After a reconnect the adapter signs its next transaction with the refreshed `nextNonce`, so
+  this usually settles the lost create within seconds of the next applied create.
+- The transaction's `ExpiredAt` (signing time plus five minutes) and a 30-second margin have passed, and
+  `nextNonce` still leaves its nonce unconsumed.
+
+When the nonce was consumed and the transaction cannot be found, the create stays `SUBMITTED`.
+
 While the WebSocket stays connected, `query_order` checks the signed transaction hash of an unanswered
 market or IOC limit order without a venue order ID. It uses the receipt to find the exact terminal
 order and recover its outcome. If the terminal row or a fully filled order's trade history is still
-incomplete, the order stays in `SUBMITTED` for a later query.
+incomplete, the order stays in `SUBMITTED` for a later query. A transaction it does not find is
+checked against the same nonce rules.
 
 Resolved or superseded cancels stop their probes, including requests waiting for REST quota.
 When a cancel transaction executes, recovery retries missing or nonterminal order status within the same three lookups.

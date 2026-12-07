@@ -95,6 +95,11 @@ pub const LIGHTER_ERROR_CODE_WS_SUBSCRIBE_FAILED: u64 = 30_012;
 /// requests only when the code falls in this range.
 pub const LIGHTER_ERROR_CODE_TX_RANGE: std::ops::Range<u64> = 21_000..22_000;
 
+/// `OrderRejected` reason prefix for a create whose `sendTx` outcome was unknown and whose
+/// transaction Lighter's nonce rules prove was never applied: another transaction was applied at
+/// its nonce, or its `ExpiredAt` passed with the nonce still unconsumed.
+pub const LIGHTER_CREATE_NOT_APPLIED: &str = "Lighter create not applied";
+
 /// Public docs anchor for integrator approval.
 pub const LIGHTER_INTEGRATOR_APPROVAL_DOCS_URL: &str =
     "https://nautilustrader.io/docs/nightly/integrations/lighter/#integrator-attribution";

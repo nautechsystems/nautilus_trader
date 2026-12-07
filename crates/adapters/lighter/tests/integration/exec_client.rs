@@ -114,13 +114,14 @@ use serde_json::{Value, json};
 use ustr::Ustr;
 
 use super::{
-    AckedOrderProbeContext, handle_send_tx_ack_for_connection, run_acked_action_probe,
-    run_order_probe,
+    ACKED_ORDER_PROBE_ATTEMPTS, AckedOrderProbe, AckedOrderProbeContext, DEFAULT_TX_EXPIRY_MS,
+    UNAPPLIED_CREATE_EXPIRY_MARGIN_MS, check_unapplied_create, handle_send_tx_ack_for_connection,
+    run_acked_action_probe, run_order_probe, unapplied_create_deadline,
 };
 use crate::{
     common::{
         consts::{
-            LIGHTER_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX,
+            LIGHTER_CREATE_NOT_APPLIED, LIGHTER_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX,
             LIGHTER_ROBINHOOD_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX, LIGHTER_TESTNET_CHAIN_ID,
             LIGHTER_VENUE, SCHEDULED_CANCEL_REQUEST_TIMEOUT,
         },
@@ -3770,6 +3771,255 @@ async fn test_reconnect_checks_unanswered_create_receipt(
     assert_eq!(state.send_txs().await.len(), 1);
     assert_eq!(state.active_orders_calls.load(Ordering::Relaxed), 0);
     assert_eq!(state.trades_calls.load(Ordering::Relaxed), 0);
+    client.disconnect().await.expect("disconnect");
+}
+
+/// Applies the next create, which reports its venue order as an IOC that found no liquidity.
+async fn apply_next_ioc_create(
+    state: &TestServerState,
+    sent: usize,
+    venue_order_id: &str,
+) -> (i64, i64) {
+    await_send_tx_count(state, sent).await;
+    let info = send_tx_info(&state.send_txs().await[sent - 1]);
+    let nonce = info["Nonce"].as_i64().unwrap();
+    let index = info["ClientOrderIndex"].as_i64().unwrap();
+    let mut entry = account_all_orders_open_entry(index, venue_order_id, &index.to_string(), nonce);
+    entry["status"] = json!("canceled-not-enough-liquidity");
+    entry["remaining_base_amount"] = json!("0.0000");
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": {"0": [entry]},
+    }));
+    (nonce, index)
+}
+
+// Tokyo RWA 2026-12-06: an IOC exit was lost on a connection reset; the next create reused
+// its nonce, which the venue never consumed, and the venue applied that create
+#[rstest]
+#[case::superseded(TEST_NEXT_NONCE, true)]
+#[case::nonce_already_consumed(TEST_NEXT_NONCE + 1, false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reconnect_settles_unanswered_create_by_its_nonce(
+    #[case] venue_next_nonce: i64,
+    #[case] expect_rejected: bool,
+) {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+    assert!(client.retain_unresolved_submissions());
+
+    // The venue resets the connection before answering, and never finds the transaction
+    state.tx_responses.lock().await.extend(std::iter::repeat_n(
+        json!({"code":21500,"message":"transaction not found"}),
+        ACKED_ORDER_PROBE_ATTEMPTS,
+    ));
+    state.next_nonce.store(venue_next_nonce, Ordering::Release);
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    state.close_after_next_frame.store(true, Ordering::Release);
+
+    let lost = make_limit_order(
+        "O-LOST-EXIT",
+        OrderSide::Sell,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Ioc,
+        false,
+        true,
+    );
+    let lost_id = lost.client_order_id();
+    cache_order(&cache, lost.clone());
+    client.submit_order(submit_command(&lost)).expect("submit");
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(event)) if event.client_order_id == lost_id,
+    ));
+    await_tx_calls(&state, ACKED_ORDER_PROBE_ATTEMPTS).await;
+
+    let lost_info = send_tx_info(&state.send_txs().await[0]);
+    let lost_nonce = lost_info["Nonce"].as_i64().unwrap();
+    let lost_index = lost_info["ClientOrderIndex"].as_i64().unwrap();
+    assert_eq!(lost_nonce, TEST_NEXT_NONCE);
+    assert!(
+        client
+            .dispatch
+            .create_submission_is_pending(&lost_id, lost_index, lost_nonce)
+    );
+
+    let next = make_limit_order(
+        "O-NEXT-CREATE",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Ioc,
+        false,
+        false,
+    );
+    let next_id = next.client_order_id();
+    cache_order(&cache, next.clone());
+    client.submit_order(submit_command(&next)).expect("submit");
+    let (next_nonce, _) = apply_next_ioc_create(&state, 2, "281476929510777").await;
+    assert_eq!(
+        next_nonce, venue_next_nonce,
+        "the reconnect refreshed the nonce"
+    );
+
+    let mut lost_events = Vec::new();
+    let mut next_events = Vec::new();
+
+    while let Some(event) = next_order_event(&mut rx, Duration::from_secs(3)).await {
+        if event.client_order_id() == lost_id {
+            lost_events.push(event);
+            break;
+        }
+        next_events.push(event);
+    }
+
+    assert!(
+        matches!(
+            &next_events[..],
+            [
+                OrderEventAny::Submitted(_),
+                OrderEventAny::Accepted(_),
+                OrderEventAny::Canceled(_)
+            ]
+        ),
+        "the next create must keep its venue outcome, was {next_events:?}",
+    );
+
+    if expect_rejected {
+        assert!(
+            matches!(
+                &lost_events[..],
+                [OrderEventAny::Rejected(rejected)]
+                    if rejected.reason.starts_with(LIGHTER_CREATE_NOT_APPLIED)
+                        && rejected.reason.contains(&format!("superseded at nonce {lost_nonce}"))
+                        && rejected.reason.contains(next_id.as_str())
+                        && !rejected.due_post_only
+            ),
+            "a create superseded at its nonce must be rejected with the proof, was {lost_events:?}",
+        );
+        assert!(
+            !client
+                .dispatch
+                .create_submission_is_pending(&lost_id, lost_index, lost_nonce)
+        );
+    } else {
+        // Its nonce was consumed before the reset, so it may have executed: no proof applies
+        assert!(lost_events.is_empty(), "was {lost_events:?}");
+        assert!(
+            client
+                .dispatch
+                .create_submission_is_pending(&lost_id, lost_index, lost_nonce)
+        );
+    }
+
+    assert_eq!(
+        state.send_txs().await.len(),
+        2,
+        "the lost create is never resent"
+    );
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[case::nonce_unconsumed(TEST_NEXT_NONCE, true)]
+#[case::nonce_consumed(TEST_NEXT_NONCE + 1, false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_expired_unanswered_create_settles_by_next_nonce(
+    #[case] venue_next_nonce: i64,
+    #[case] expect_rejected: bool,
+) {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    let order = make_limit_order(
+        "O-EXPIRED-CREATE",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Ioc,
+        false,
+        false,
+    );
+    let cloid = order.client_order_id();
+    cache_order(&cache, order.clone());
+    client.submit_order(submit_command(&order)).expect("submit");
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(event)) if event.client_order_id == cloid,
+    ));
+    let (pending, context) = take_acknowledged_order_probe(&client, &state, 1).await;
+
+    // A probe for a transaction signed more than its expiry window and margin ago
+    let mut probe = AckedOrderProbe::from_pending(&pending).unwrap();
+    probe.connection_epoch = None;
+    let now = client.clock.get_time_ns();
+    let window_ns = (DEFAULT_TX_EXPIRY_MS as u64 + UNAPPLIED_CREATE_EXPIRY_MARGIN_MS) * 1_000_000;
+    assert_eq!(
+        unapplied_create_deadline(&probe, now),
+        UnixNanos::from(pending.submitted_at.as_u64() + window_ns),
+    );
+    probe.submitted_at = UnixNanos::from(now.as_u64() - window_ns - 1_000_000_000);
+    let deadline = unapplied_create_deadline(&probe, now);
+    assert!(deadline < now);
+
+    // Before its deadline only the local nonce check runs, and nothing reached the venue
+    let early = AckedOrderProbe {
+        submitted_at: now,
+        ..probe.clone()
+    };
+    assert!(
+        !check_unapplied_create(&early, &context, unapplied_create_deadline(&early, now))
+            .await
+            .unwrap()
+    );
+
+    state.next_nonce.store(venue_next_nonce, Ordering::Release);
+    state
+        .tx_responses
+        .lock()
+        .await
+        .push_back(json!({"code":21500,"message":"transaction not found"}));
+    let tx_calls = state.tx_calls.load(Ordering::Relaxed);
+
+    assert!(
+        check_unapplied_create(&probe, &context, deadline)
+            .await
+            .unwrap()
+    );
+
+    let received = next_order_event(&mut rx, Duration::from_millis(500)).await;
+
+    if expect_rejected {
+        assert!(
+            matches!(
+                &received,
+                Some(OrderEventAny::Rejected(rejected))
+                    if rejected.client_order_id == cloid
+                        && rejected.reason.starts_with(LIGHTER_CREATE_NOT_APPLIED)
+                        && rejected.reason.contains(&format!(
+                            "nonce {} unconsumed (nextNonce {venue_next_nonce})",
+                            pending.nonce,
+                        ))
+            ),
+            "an expired create with its nonce unconsumed must be rejected, was {received:?}",
+        );
+        assert_eq!(state.tx_calls.load(Ordering::Relaxed), tx_calls);
+    } else {
+        // Its nonce was consumed by an unknown transaction: only its own record can settle it
+        assert_eq!(received, None);
+        assert_eq!(state.tx_calls.load(Ordering::Relaxed), tx_calls + 1);
+        assert!(client.dispatch.create_submission_is_pending(
+            &cloid,
+            pending.kind.creates().next().unwrap().1,
+            pending.nonce,
+        ));
+    }
+
     client.disconnect().await.expect("disconnect");
 }
 
