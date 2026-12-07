@@ -203,6 +203,20 @@ impl KalshiQuota {
         }
     }
 
+    /// Returns the venue per-request order limit for batch creates under the
+    /// active tier, if the venue caps it. Kalshi caps Advanced-tier batch
+    /// creates at 30 orders per request. Other tiers have no venue item cap:
+    /// their token budget alone bounds the request, and token admission
+    /// rejects a batch whose cost exceeds the bucket.
+    pub(super) fn batch_create_limit(&self) -> Option<usize> {
+        let meter = self.meter.lock().expect("quota lock is not poisoned");
+        if meter.tier == Some(ApiUsageTier::Advanced) {
+            Some(ADVANCED_BATCH_LIMIT)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn batch_size(&self, charge: &Charge) -> Result<usize, KalshiHttpError> {
         let meter = self.meter.lock().expect("quota lock is not poisoned");
         if !meter.limits_loaded

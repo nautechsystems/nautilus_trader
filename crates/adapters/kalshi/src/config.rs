@@ -232,7 +232,10 @@ pub struct KalshiExecutionClientConfig {
     /// Selected subaccount in [0, 63]; zero selects the primary account.
     #[builder(default)]
     pub subaccount: u32,
-    /// Explicit Predictions API quota tier (`basic` or `advanced`). None discovers the limits.
+    /// Explicit Predictions API quota tier (`basic` or `advanced`) used as a fallback.
+    /// `/account/limits` discovery always runs first; the configured tier applies only
+    /// when discovery fails with a subaccount-restriction 403. When discovery succeeds,
+    /// the limits Kalshi reports are used instead. None uses automatic discovery only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quota_tier_override: Option<ApiUsageTier>,
 }

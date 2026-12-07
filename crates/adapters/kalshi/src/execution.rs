@@ -2623,6 +2623,158 @@ mod tests {
         server.abort();
     }
 
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test]
+    async fn oversized_batch_create_stays_local_under_advanced_fallback() {
+        use std::sync::atomic::AtomicUsize;
+
+        use axum::{
+            Json, Router,
+            http::StatusCode,
+            routing::{get, post},
+        };
+        use nautilus_core::string::secret::SecretString;
+        use nautilus_network::http::Method;
+
+        use crate::http::{
+            error::KalshiHttpError,
+            models::{BookSide, FixedPoint, SelfTradePrevention, TimeInForce as VenueTimeInForce},
+            query::{BatchCreateRequest, CreateOrderRequest},
+        };
+
+        let limits_reads = Arc::new(AtomicUsize::new(0));
+        let costs_reads = Arc::new(AtomicUsize::new(0));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../test_data/quota_responses.json")).unwrap();
+        let restricted = fixture["subaccount_restricted"].clone();
+
+        let routes = Router::new()
+            .route(
+                "/portfolio/events/orders/batched",
+                post({
+                    let writes = Arc::clone(&writes);
+                    move |Json(body): Json<serde_json::Value>| {
+                        writes.fetch_add(1, Ordering::SeqCst);
+                        let echoed: Vec<serde_json::Value> = body["orders"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|order| {
+                                serde_json::json!({
+                                    "client_order_id": order["client_order_id"]
+                                })
+                            })
+                            .collect();
+                        async move { Json(serde_json::json!({ "orders": echoed })) }
+                    }
+                }),
+            )
+            .route(
+                "/account/limits",
+                get({
+                    let reads = Arc::clone(&limits_reads);
+                    move || {
+                        let _ = reads.fetch_add(1, Ordering::SeqCst);
+                        async move { (StatusCode::FORBIDDEN, Json(restricted.clone())) }
+                    }
+                }),
+            )
+            .route(
+                "/account/endpoint_costs",
+                get({
+                    let reads = Arc::clone(&costs_reads);
+                    move || {
+                        let _ = reads.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            Json(serde_json::json!({"default_cost": 10, "endpoint_costs": []}))
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: SecretString = format!("http://{}", listener.local_addr().unwrap()).into();
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let transport = KalshiDataClientConfig {
+            api_key_id: Some("explicit-quota-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            base_url_http: Some(url.clone()),
+            ..Default::default()
+        };
+        let data = KalshiHttpClient::new_authenticated(&transport).unwrap();
+
+        let config = KalshiExecutionClientConfig {
+            api_key_id: transport.api_key_id,
+            private_key: transport.private_key,
+            base_url_http: Some(url),
+            quota_tier_override: Some("advanced".into()),
+            ..Default::default()
+        };
+        let core = ExecutionClientCore::new(
+            "TRADER-001".into(),
+            "KALSHI".into(),
+            *KALSHI_VENUE,
+            OmsType::Netting,
+            config.account_id,
+            AccountType::Cash,
+            Some(Currency::USD()),
+            Rc::new(RefCell::new(Cache::default())),
+        );
+        let execution = KalshiExecutionClient::new(core, config).unwrap();
+
+        // The restricted-key 403 applies the configured Advanced fallback:
+        // the 900-token burst budget is capped at the venue's 30-order
+        // per-request limit.
+        assert_eq!(data.batch_size(Method::POST).await.unwrap(), 30);
+        assert_eq!(execution.http.batch_size(Method::POST).await.unwrap(), 30);
+
+        let make_batch = |count: usize| {
+            let orders = (0..count)
+                .map(|i| CreateOrderRequest {
+                    ticker: "QUOTA-TEST".into(),
+                    side: BookSide::Bid,
+                    count: FixedPoint(Decimal::ONE),
+                    price: FixedPoint(Decimal::new(50, 2)),
+                    time_in_force: VenueTimeInForce::GoodTillCanceled,
+                    self_trade_prevention_type: SelfTradePrevention::Maker,
+                    subaccount: 0,
+                    exchange_index: 3,
+                    client_order_id: Some(format!("batch-{i:02}")),
+                    expiration_time: None,
+                    post_only: None,
+                    cancel_order_on_pause: None,
+                    reduce_only: None,
+                })
+                .collect();
+            BatchCreateRequest { orders }
+        };
+
+        // 31 orders exceed the venue's 30-order cap: the request stays local.
+        let error = execution
+            .http
+            .batch_create_orders(&make_batch(31))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            KalshiHttpError::Quota("batch create exceeds the per-request order limit")
+        ));
+        assert!(error.is_definitely_not_sent());
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
+
+        // Exactly 30 orders are admitted and sent as one request.
+        let response = execution
+            .http
+            .batch_create_orders(&make_batch(30))
+            .await
+            .unwrap();
+        assert_eq!(response.orders.len(), 30);
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
     #[rstest::rstest]
     fn reset_isolates_retired_definitions_and_preserves_unconsumed_submission_identity_and_funds() {
         let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();

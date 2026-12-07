@@ -679,6 +679,27 @@ impl KalshiHttpClient {
             }
         }
 
+        // Enforce the venue per-request batch limit on admission. A REST
+        // client sharing the quota could otherwise send a batch larger than
+        // the venue allows in one request: the token budget alone admits it
+        // (an Advanced 900-token burst covers 31 orders at 10 tokens each),
+        // although Kalshi caps Advanced batch creates at 30 orders per
+        // request. The execution layer already chunks by this limit; the
+        // check here closes the same gap for direct REST callers. Only the
+        // venue item cap is enforced here: a batch whose token cost exceeds
+        // the bucket is still rejected by token admission below, with its
+        // own error. The cap is read from the active tier of the last
+        // loaded limits (the execution layer refreshes them through
+        // `batch_size` before submitting); a direct caller that needs a
+        // fresh tier can call `batch_size` first.
+        if let Some(limit) = self.quota.batch_create_limit()
+            && request.orders.len() > limit
+        {
+            return Err(KalshiHttpError::Quota(
+                "batch create exceeds the per-request order limit",
+            ));
+        }
+
         // The execution path dispatches through `SubmitBatch` so a definitive
         // 429 rejects every child as soon as the headers arrive, while the
         // per-order quota charge is preserved. The public API keeps `Write`
