@@ -99,6 +99,19 @@ pub trait BarAggregator: Any + Debug {
         self.update_bar(bar, bar.volume, bar.ts_init);
     }
     fn update_bar(&mut self, bar: Bar, volume: Quantity, ts_init: UnixNanos);
+
+    /// Advances the input timestamp for a skipped warmup copy.
+    ///
+    /// For a `completed_bar`, time aggregators also flush any close at `ts_init`.
+    fn skip_update(&mut self, _ts_init: UnixNanos, _completed_bar: bool) {}
+
+    /// Returns how many updates the aggregator has applied since it was created.
+    ///
+    /// Handling an input counts it toward the bars only if this changes, as a stale or
+    /// unsupported input is skipped. The default implementation returns `0`.
+    fn updates_applied(&self) -> u64 {
+        0
+    }
     /// Stop the aggregator, e.g., cancel timers. Default is no-op.
     fn stop(&mut self) {}
     /// Sets historical mode and the handler used for completed bars.
@@ -152,6 +165,7 @@ pub struct BarBuilder {
     initialized: bool,
     ts_last: UnixNanos,
     count: usize,
+    updates_applied: u64,
     last_close: Option<Price>,
     open: Option<Price>,
     high: Option<Price>,
@@ -187,6 +201,7 @@ impl BarBuilder {
             initialized: false,
             ts_last: UnixNanos::default(),
             count: 0,
+            updates_applied: 0,
             last_close: None,
             open: None,
             high: None,
@@ -346,6 +361,7 @@ impl BarBuilder {
         self.close = Some(price);
         self.volume = self.volume.add(size);
         self.count += 1;
+        self.updates_applied += 1;
         self.ts_last = ts_init;
 
         debug_assert!(self.high >= self.low, "OHLC invariant violated: high < low");
@@ -387,6 +403,7 @@ impl BarBuilder {
         self.close = Some(bar_close);
         self.volume = self.volume.add(volume);
         self.count += 1;
+        self.updates_applied += 1;
         self.ts_last = ts_init;
 
         debug_assert!(self.high >= self.low, "OHLC invariant violated: high < low");
@@ -559,6 +576,15 @@ macro_rules! impl_core_bar_aggregator {
 
         fn set_is_running(&mut self, value: bool) {
             self.core.set_is_running(value);
+        }
+
+        fn skip_update(&mut self, ts_init: UnixNanos, _completed_bar: bool) {
+            let builder = &mut self.core.builder;
+            builder.ts_last = builder.ts_last.max(ts_init);
+        }
+
+        fn updates_applied(&self) -> u64 {
+            self.core.builder.updates_applied
         }
 
         fn set_historical_mode(&mut self, _historical_mode: bool, handler: Box<dyn FnMut(Bar)>) {
@@ -2124,6 +2150,10 @@ impl BarAggregator for TimeBarAggregator {
         self.core.set_is_running(value);
     }
 
+    fn updates_applied(&self) -> u64 {
+        self.core.builder.updates_applied
+    }
+
     /// Stop time-based aggregator by canceling its timer.
     fn stop(&mut self) {
         Self::stop(self);
@@ -2155,6 +2185,21 @@ impl BarAggregator for TimeBarAggregator {
 
         // A completed source interval needs no later update to confirm its close
         if self.historical_mode {
+            self.flush_pending_historical_bar();
+        }
+    }
+
+    fn skip_update(&mut self, ts_init: UnixNanos, completed_bar: bool) {
+        if !self.historical_mode
+            || !self.advance_historical_time(ts_init, completed_bar || self.is_left_open)
+        {
+            return;
+        }
+
+        // The live builder keeps this cutoff after switching away from the historical clock
+        self.core.builder.ts_last = ts_init;
+
+        if completed_bar {
             self.flush_pending_historical_bar();
         }
     }
@@ -3620,6 +3665,40 @@ mod tests {
             instrument.size_precision(),
         );
         let _ = builder.build_now();
+    }
+
+    #[rstest]
+    fn test_bar_builder_updates_applied_skips_stale_and_survives_build(equity_aapl: Equity) {
+        let instrument = InstrumentAny::Equity(equity_aapl);
+        let bar_type = BarType::new(
+            instrument.id(),
+            BarSpecification::new(3, BarAggregation::Tick, PriceType::Last),
+            AggregationSource::Internal,
+        );
+        let mut builder = BarBuilder::new(
+            bar_type,
+            instrument.price_precision(),
+            instrument.size_precision(),
+        );
+
+        builder.update(
+            Price::from("100.00"),
+            Quantity::from(1),
+            UnixNanos::from(2000),
+        );
+        builder.update(
+            Price::from("101.00"),
+            Quantity::from(1),
+            UnixNanos::from(1000),
+        );
+        let _ = builder.build_now();
+        builder.update(
+            Price::from("102.00"),
+            Quantity::from(1),
+            UnixNanos::from(3000),
+        );
+
+        assert_eq!(builder.updates_applied, 2);
     }
 
     #[rstest]
@@ -6076,6 +6155,94 @@ mod tests {
         let bar = handler_guard.first().unwrap();
         assert_eq!(bar.ts_event, UnixNanos::default());
         assert_eq!(bar.ts_init, next_sec);
+    }
+
+    #[rstest]
+    fn test_time_bar_aggregator_updates_applied_skips_stale_update(equity_aapl: Equity) {
+        let instrument = InstrumentAny::Equity(equity_aapl);
+        let bar_spec = BarSpecification::new(1, BarAggregation::Second, PriceType::Last);
+        let bar_type = BarType::new(instrument.id(), bar_spec, AggregationSource::Internal);
+        let (_, record) = recording_handler();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut aggregator = TimeBarAggregator::new(
+            bar_type,
+            instrument.price_precision(),
+            instrument.size_precision(),
+            Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+            record,
+            true,  // build_with_no_updates
+            false, // timestamp_on_close
+            BarIntervalType::LeftOpen,
+            None, // time_bars_origin_offset
+            TimeZone::UTC,
+            15,    // bar_build_delay
+            false, // skip_first_non_full_bar
+        );
+
+        aggregator.update(
+            Price::from("100.00"),
+            Quantity::from(1),
+            UnixNanos::from(2_000),
+        );
+        aggregator.update(
+            Price::from("101.00"),
+            Quantity::from(1),
+            UnixNanos::from(1_000),
+        );
+
+        assert_eq!(BarAggregator::updates_applied(&aggregator), 1);
+    }
+
+    #[rstest]
+    #[case::trade(false)]
+    #[case::source_bar(true)]
+    fn test_time_bar_skip_keeps_stale_cutoff_after_warmup(
+        equity_aapl: Equity,
+        #[case] completed_bar: bool,
+    ) {
+        let instrument = InstrumentAny::Equity(equity_aapl);
+        let bar_spec = BarSpecification::new(1, BarAggregation::Second, PriceType::Last);
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().set_time(UnixNanos::from(10_000_000_001));
+        let (aggregator, bars) = start_time_bar_aggregator(
+            &instrument,
+            bar_spec,
+            &clock,
+            false,
+            BarIntervalType::LeftOpen,
+        );
+        let mut aggregator = aggregator.borrow_mut();
+        let aggregator = aggregator
+            .as_any_mut()
+            .downcast_mut::<TimeBarAggregator>()
+            .unwrap();
+
+        let price = Price::from("100.00");
+        let volume = Quantity::from(2);
+        aggregator.historical_mode = true;
+        aggregator.update(price, volume, UnixNanos::from(10_500_000_000));
+        aggregator.skip_update(UnixNanos::from(11_250_000_000), completed_bar);
+        aggregator.historical_mode = false;
+        aggregator.update(
+            Price::from("101.00"),
+            Quantity::from(3),
+            UnixNanos::from(10_750_000_000),
+        );
+
+        assert_eq!(aggregator.updates_applied(), 1);
+
+        let expected = Bar::new(
+            aggregator.bar_type(),
+            price,
+            price,
+            price,
+            price,
+            volume,
+            UnixNanos::from(10_000_000_000),
+            UnixNanos::from(11_000_000_000),
+        );
+
+        assert_eq!(bars.lock().as_slice(), &[expected]);
     }
 
     #[rstest]
