@@ -342,6 +342,10 @@ the shutdown grace period.
 
 - `dispatch_busy_ns` covers the five dispatch branches. `maintenance_busy_ns` and
   `external_msgbus_busy_ns` cover non-dispatch loop work.
+- `callback_drains` and `callback_drain_busy_ns` count and time drains at the start of a runner-loop
+  iteration that deliver callbacks or return a dispatch error. Timing ends before any scheduler yield.
+- `dispatch_utilization()` and `loop_utilization()` include callback drain time. Mean dispatch time
+  uses channel dispatch time and message counts.
 - Queue depths are point samples from the maintenance tick while the node is running, and can be
   stale during shutdown grace.
 - Snapshots are lock-free and may not be a consistent cross-field view. Derive rates from successive

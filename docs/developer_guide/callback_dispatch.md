@@ -1427,6 +1427,10 @@ These limits are defensive safety fuses, not workload-sizing recommendations. Th
 callback chains. They do not establish a sustainable event rate or safe process-memory budget. The limits are
 internal and expose no user configuration.
 
+The first admission under queued delivery reserves queue capacity for the full retained-unit limit.
+A successful clear releases pending captures and retains the buffer and its known storage charge
+for reuse on that thread.
+
 ### Included storage
 
 Known storage includes:

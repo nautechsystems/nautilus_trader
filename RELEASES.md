@@ -8,6 +8,7 @@ Released on TBD (UTC).
 - Added indexed `Cache` reads for instrument statuses and position snapshots
 - Added `events_ref` to `OrderAny` and `AccountAny` to read event histories without cloning
 - Added `OrderBook::update_trade` to update an L1 book from a price, size, and timestamp
+- Added live callback drain metrics and included drain time in runner utilization
 - Added Aperiodic aggregate discovery, history, and live data for Binance USD-M, OKX, and Hyperliquid
 - Added Aperiodic all-symbol WebSocket subscriptions in Rust and Python for entitled plans
 - Added Architect AX index price subscriptions

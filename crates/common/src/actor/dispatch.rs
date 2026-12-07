@@ -147,25 +147,14 @@ pub(super) fn reserve<T: 'static>(heap_bytes: usize) -> Option<Admission<T>> {
             let bytes = heap_bytes
                 .checked_add(size_of::<Delivery<T>>())
                 .and_then(|bytes| bytes.checked_add(size_of::<Slot>() + 2 * size_of::<usize>()));
-            let capacity = state.pending.capacity().max(state.pending.len() + 1);
-
-            let Some(bytes) = bytes.filter(|bytes| state.fits(*bytes, capacity)) else {
-                state.fail(DispatchError::Overflow);
-                return None;
-            };
-
+            let (bytes, capacity) = state.plan_admission(bytes)?;
             let publication = match state.publication {
                 Some(value) => value,
                 None => state.sequence()?,
             };
 
             let key = (publication, state.sequence()?);
-            if state.pending.try_reserve_exact(1).is_err()
-                || !state.fits(bytes, state.pending.capacity())
-            {
-                state.fail(DispatchError::Overflow);
-                return None;
-            }
+            state.reserve_pending(bytes, capacity)?;
 
             let accounting = state.accounting.clone();
             accounting.count.set(accounting.count.get() + 1);
@@ -220,7 +209,14 @@ impl<T> Drop for Admission<T> {
 
 // Callers must release enclosing component, engine, and cache borrows before entering
 pub(super) fn drain_at_boundary(budget: usize) -> Result<DrainResult, DispatchError> {
-    let result = drain(budget)?;
+    drain_at_boundary_with_start(budget, || {})
+}
+
+pub(super) fn drain_at_boundary_with_start(
+    budget: usize,
+    start: impl FnOnce(),
+) -> Result<DrainResult, DispatchError> {
+    let result = drain_with_start(budget, start)?;
     match result.status {
         DrainStatus::Deferred | DrainStatus::Reserved => Err(DispatchError::Active),
         DrainStatus::Busy => {
@@ -231,7 +227,12 @@ pub(super) fn drain_at_boundary(budget: usize) -> Result<DrainResult, DispatchEr
     }
 }
 
+#[cfg(test)]
 pub(super) fn drain(budget: usize) -> Result<DrainResult, DispatchError> {
+    drain_with_start(budget, || {})
+}
+
+fn drain_with_start(budget: usize, start: impl FnOnce()) -> Result<DrainResult, DispatchError> {
     let status = DISPATCH
         .try_with(|state| {
             let mut state = state.borrow_mut();
@@ -251,16 +252,28 @@ pub(super) fn drain(budget: usize) -> Result<DrainResult, DispatchError> {
             state.draining = true;
             Ok(None)
         })
-        .unwrap_or(Ok(Some(DrainStatus::Deferred)))?;
+        .unwrap_or(Ok(Some(DrainStatus::Deferred)));
 
-    if let Some(status) = status {
-        return Ok(DrainResult {
-            status,
-            delivered: 0,
-        });
-    }
+    let _scope = match status {
+        Ok(None) => DrainScope,
+        Ok(Some(status)) => {
+            if status != DrainStatus::Empty {
+                start();
+            }
 
-    let _scope = DrainScope;
+            return Ok(DrainResult {
+                status,
+                delivered: 0,
+            });
+        }
+        Err(e) => {
+            start();
+            return Err(e);
+        }
+    };
+
+    start();
+
     let mut delivered = 0;
     let mut processed = 0;
     let mut status = DrainStatus::BudgetExhausted;
@@ -389,9 +402,22 @@ pub(super) fn clear() -> Result<(), DispatchError> {
         })
         .unwrap_or(Ok(None))?;
 
-    if let Some(previous) = previous {
+    if let Some(mut previous) = previous {
         let _scope = ClearScope;
+
+        let pending = if previous.pending.capacity() >= MAX_PENDING {
+            let mut pending = std::mem::take(&mut previous.pending);
+            pending.clear();
+            Some(pending)
+        } else {
+            None
+        };
+
         drop(previous);
+
+        if let Some(pending) = pending {
+            DISPATCH.with_borrow_mut(|state| state.pending = pending);
+        }
     }
 
     Ok(())
@@ -488,6 +514,39 @@ impl Dispatcher {
         }
 
         Some(chain)
+    }
+
+    fn plan_admission(&mut self, bytes: Option<usize>) -> Option<(usize, usize)> {
+        let capacity = self.pending.capacity();
+        let capacity = if capacity >= MAX_PENDING {
+            capacity
+        } else if queued() {
+            MAX_PENDING
+        } else {
+            capacity.max(self.pending.len() + 1)
+        };
+
+        if let Some(bytes) = bytes.filter(|bytes| self.fits(*bytes, capacity)) {
+            Some((bytes, capacity))
+        } else {
+            self.fail(DispatchError::Overflow);
+            None
+        }
+    }
+
+    fn reserve_pending(&mut self, bytes: usize, capacity: usize) -> Option<()> {
+        if capacity > self.pending.capacity()
+            && (self
+                .pending
+                .try_reserve_exact(capacity - self.pending.len())
+                .is_err()
+                || !self.fits(bytes, self.pending.capacity()))
+        {
+            self.fail(DispatchError::Overflow);
+            return None;
+        }
+
+        Some(())
     }
 
     fn sequence(&mut self) -> Option<u64> {
@@ -745,7 +804,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        actor::{callback_failure, clear_callbacks, drain_callbacks, fail_callback_runtime},
+        actor::{
+            QueuedCallbackScope, callback_failure, clear_callbacks, drain_callbacks,
+            fail_callback_runtime,
+        },
         messages::{
             data::{DataCommand, DataResponseEnvelope, SubscribeCommand, SubscribeQuotes},
             execution::{QueryAccount, TradingCommand},
@@ -764,6 +826,59 @@ mod tests {
         fn chain(&self) -> &Rc<Chain> {
             self.chain.as_ref().expect("test context has a root")
         }
+    }
+
+    #[rstest]
+    fn queued_admission_preallocates_even_with_spare_capacity() {
+        reserve(0).unwrap().commit((), |()| true);
+        assert_eq!(drain(1).unwrap().delivered, 1);
+        let capacity = DISPATCH.with_borrow(|state| state.pending.capacity());
+        assert!((1..MAX_PENDING).contains(&capacity));
+
+        let _scope = QueuedCallbackScope::enter();
+        reserve(0).unwrap().commit((), |()| true);
+        assert!(DISPATCH.with_borrow(|state| state.pending.capacity() >= MAX_PENDING));
+    }
+
+    #[rstest]
+    fn preallocated_queue_retains_storage_after_clearing_captures() {
+        struct Capture(Rc<Cell<Option<bool>>>);
+
+        impl Drop for Capture {
+            fn drop(&mut self) {
+                self.0.set(Some(reserve::<()>(0).is_none()));
+            }
+        }
+
+        let scope = QueuedCallbackScope::enter();
+        let dropped = Rc::new(Cell::new(None));
+        reserve(0).unwrap().commit(Capture(dropped.clone()), |_| {
+            unreachable!("clearing must not deliver captured work")
+        });
+
+        let (capacity, allocation) = DISPATCH.with_borrow(|state| {
+            let pending = &state.pending;
+            assert_eq!(pending.len(), 1);
+            assert!(pending.capacity() >= MAX_PENDING);
+            (pending.capacity(), pending.as_slices().0.as_ptr())
+        });
+
+        drop(scope);
+        clear().unwrap();
+        assert_eq!(dropped.get(), Some(true));
+        let retained = capacity * size_of::<((u64, u64), Rc<Slot>)>();
+        assert_eq!(known_bytes(), retained);
+
+        let _scope = QueuedCallbackScope::enter();
+        reserve(0).unwrap().commit((), |()| true);
+        DISPATCH.with_borrow(|state| {
+            assert_eq!(state.pending.capacity(), capacity);
+            assert_eq!(state.pending.as_slices().0.as_ptr(), allocation);
+        });
+
+        assert_eq!(drain(1).unwrap().delivered, 1);
+        clear().unwrap();
+        assert_eq!(known_bytes(), retained);
     }
 
     fn rooted_context() -> ChainContext {
@@ -1614,8 +1729,11 @@ bus.subscribe('dispatch.*', raw, priority=100)
     }
 
     #[rstest]
-    fn event_count_limit_latches_after_exact_capacity() {
+    #[case::on_demand(false)]
+    #[case::preallocated(true)]
+    fn event_count_limit_latches_after_exact_capacity(#[case] queued: bool) {
         clear().unwrap();
+        let _scope = queued.then(QueuedCallbackScope::enter);
 
         for _ in 0..MAX_PENDING {
             reserve(0).unwrap().commit((), |()| true);
@@ -2315,8 +2433,11 @@ bus.subscribe('dispatch.*', raw, priority=100)
     }
 
     #[rstest]
-    fn byte_boundary_includes_inflight_and_variable_payload_storage() {
+    #[case::on_demand(false)]
+    #[case::preallocated(true)]
+    fn byte_boundary_includes_inflight_and_variable_payload_storage(#[case] queued: bool) {
         clear().unwrap();
+        let _scope = queued.then(QueuedCallbackScope::enter);
         let admission = reserve_to_byte_limit(0);
         drop(PublicationScope::enter());
         assert_eq!(failure(), None);

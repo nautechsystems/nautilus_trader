@@ -137,7 +137,7 @@ use nautilus_trading::{
 use tabled::{builder::Builder, settings::Style};
 
 use crate::{
-    dispatch::{drain_callback_batch, drain_callbacks},
+    dispatch::{drain_callback_batch, drain_callbacks, drain_callbacks_observed},
     execution::{
         client::LiveExecutionClient,
         manager::{ExecutionManager, ExecutionManagerConfig},
@@ -1548,7 +1548,7 @@ impl LiveNode {
         let mut skip_data = false;
 
         let dispatch_result = loop {
-            let callbacks_pending = match drain_callbacks().await {
+            let callbacks_pending = match drain_runner_callbacks(&metrics, metrics_start).await {
                 Ok(pending) => pending,
                 Err(e) => {
                     if self.state() == NodeState::Running {
@@ -3192,6 +3192,23 @@ impl Drop for ProcessOwner {
     fn drop(&mut self) {
         NODE_PROCESS_OWNED.store(false, Ordering::Release);
     }
+}
+
+async fn drain_runner_callbacks(
+    metrics: &RunnerMetrics,
+    metrics_start: dst::time::Instant,
+) -> Result<bool, actor::CallbackDispatchError> {
+    drain_callbacks_observed(|| {
+        let drain_start = dst::time::Instant::now();
+        move || {
+            let drain_end = dst::time::Instant::now();
+            metrics.record_callback_drain(
+                drain_end.duration_since(drain_start),
+                drain_end.duration_since(metrics_start),
+            );
+        }
+    })
+    .await
 }
 
 fn record_runner_dispatch(
@@ -9750,6 +9767,7 @@ mod tests {
         let (mut node, _, _) = startup_socket_node("BATCH-001");
         let handle = node.handle();
         let trace = Rc::new(RefCell::new(Vec::new()));
+        let drain_counts = Rc::new(RefCell::new(Vec::new()));
         register_actor(TurnActor);
 
         let driver = async {
@@ -9758,22 +9776,41 @@ mod tests {
             }
 
             let queued = trace.clone();
+            let before_counts = drain_counts.clone();
+            let before_handle = handle.clone();
 
             let publish = TimeEventCallback::RustLocal(Rc::new(move |_| {
+                before_counts
+                    .borrow_mut()
+                    .push(before_handle.metrics_snapshot().callback_drains);
+
                 for ordinal in 0..1025 {
                     queue_turn_callback(&queued, move || ordinal.to_string());
                 }
             }));
 
             let observed = trace.clone();
-            let stop = TimeEventCallback::RustLocal(Rc::new(move |_| {
+            let between_counts = drain_counts.clone();
+            let between_handle = handle.clone();
+
+            let timer = TimeEventCallback::RustLocal(Rc::new(move |_| {
                 observed.borrow_mut().push("timer".to_string());
+                between_counts
+                    .borrow_mut()
+                    .push(between_handle.metrics_snapshot().callback_drains);
+            }));
+
+            let after_counts = drain_counts.clone();
+            let stop = TimeEventCallback::RustLocal(Rc::new(move |_| {
+                after_counts
+                    .borrow_mut()
+                    .push(handle.metrics_snapshot().callback_drains);
                 handle.stop();
             }));
 
             let sender = nautilus_common::runner::get_time_event_sender();
 
-            for callback in [publish, stop] {
+            for callback in [publish, timer, stop] {
                 let event = TimeEvent::new("ready".into(), UUID4::new(), 0.into(), 0.into());
                 sender.send(TimeEventMessage::new(event, callback));
             }
@@ -9784,7 +9821,55 @@ mod tests {
         let mut expected: Vec<_> = (0..1025).map(|ordinal| ordinal.to_string()).collect();
         expected.insert(1024, "timer".to_string());
         assert_eq!(*trace.borrow(), expected);
+        let counts = drain_counts.borrow();
+        let baseline = counts[0];
+        assert_eq!(*counts, [baseline, baseline + 1, baseline + 2]);
         node.dispose();
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test(start_paused = true)]
+    async fn test_runner_callback_drain_metrics_exclude_scheduler_yield() {
+        use futures_util::FutureExt;
+
+        let _delivery = QueuedCallbackScope::enter();
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let metrics = RunnerMetrics::default();
+        register_actor(TurnActor);
+
+        for ordinal in 0..1025 {
+            queue_turn_callback(&trace, move || {
+                let work_ns = match ordinal {
+                    0 => 19,
+                    1023 => 23,
+                    _ => 0,
+                };
+
+                if work_ns != 0 {
+                    // The first poll advances the clock before Tokio yields
+                    let _ = tokio::time::advance(Duration::from_nanos(work_ns)).now_or_never();
+                }
+
+                ordinal.to_string()
+            });
+        }
+
+        let metrics_start = dst::time::Instant::now();
+        let mut drain = std::pin::pin!(drain_runner_callbacks(&metrics, metrics_start));
+        let first_poll = futures_util::poll!(drain.as_mut());
+        let suspended = metrics.snapshot();
+        advance_clock(Duration::from_millis(1)).await;
+        let result = drain.await;
+        let resumed = metrics.snapshot();
+        actor::clear_callbacks().unwrap();
+
+        assert_eq!(first_poll, std::task::Poll::Pending);
+        assert_eq!(
+            (suspended.callback_drains, suspended.callback_drain_busy_ns),
+            (1, 42)
+        );
+        assert_eq!(result, Ok(true));
+        assert_eq!(resumed, suspended);
     }
 
     #[rstest]

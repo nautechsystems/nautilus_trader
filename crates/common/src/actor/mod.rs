@@ -73,6 +73,32 @@ pub fn drain_callbacks(budget: usize) -> Result<bool, CallbackDispatchError> {
     Ok(result.status == dispatch::DrainStatus::BudgetExhausted)
 }
 
+/// Drains callback slots under the same contract as [`drain_callbacks`] and observes the pass.
+///
+/// Calls `start` after checking for an idle dispatcher and before processing any slots. The
+/// returned closure runs if the pass delivers a callback or returns an error. The closures
+/// must not access the dispatcher.
+///
+/// # Errors
+///
+/// Returns an error if delivery cannot safely enter, encounters an unfinished reservation, or fails
+/// as described in [`drain_callbacks`].
+#[doc(hidden)]
+pub fn drain_callbacks_observed<F: FnOnce()>(
+    budget: usize,
+    start: impl FnOnce() -> F,
+) -> Result<bool, CallbackDispatchError> {
+    let mut finish = None;
+    let result = dispatch::drain_at_boundary_with_start(budget, || finish = Some(start()));
+    if let Some(finish) = finish
+        && !matches!(result, Ok(dispatch::DrainResult { delivered: 0, .. }))
+    {
+        finish();
+    }
+
+    Ok(result?.status == dispatch::DrainStatus::BudgetExhausted)
+}
+
 /// Selects queued delivery of canonical actor callbacks on this thread until dropped.
 ///
 /// Synchronous delivery is the default. A runtime that selects queued delivery must drain
