@@ -352,19 +352,6 @@ impl PolymarketClobHttpClient {
         guard: impl Fn() -> Result<()>,
         orders: &[PostOrderBody<'_>],
     ) -> Result<T> {
-        let http_attempt_id = (!orders.is_empty()
-            && log::log_enabled!(target: "PolymarketOrderTiming", log::Level::Debug))
-        .then(|| self.clock.get_time_ns().as_u64());
-
-        if let Some(http_attempt_id) = http_attempt_id {
-            for (leg_index, entry) in orders.iter().enumerate() {
-                log::debug!(target: "PolymarketOrderTiming",
-                    http_attempt_id = http_attempt_id, leg_index = leg_index,
-                    order_nonce = entry.order.timestamp.as_str(), order_salt = entry.order.salt;
-                    "HTTP attempt"
-                );
-            }
-        }
         guard()?;
         self.rate_limiter.acquire(path, bucket, cost).await?;
 
@@ -377,10 +364,18 @@ impl PolymarketClobHttpClient {
         let url = self.url(path);
         guard()?;
 
+        let http_attempt_id = (!orders.is_empty()
+            && log::log_enabled!(target: "PolymarketOrderTiming", log::Level::Debug))
+        .then(|| self.clock.get_time_ns().as_u64());
+
         if let Some(http_attempt_id) = http_attempt_id {
-            log::debug!(target: "PolymarketOrderTiming",
-                http_attempt_id = http_attempt_id; "HTTP dispatch"
-            );
+            for (leg_index, entry) in orders.iter().enumerate() {
+                log::debug!(target: "PolymarketOrderTiming",
+                    http_attempt_id = http_attempt_id, leg_index = leg_index,
+                    order_nonce = entry.order.timestamp.as_str(), order_salt = entry.order.salt;
+                    "HTTP dispatch"
+                );
+            }
         }
         let response = self
             .client

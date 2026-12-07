@@ -1300,10 +1300,10 @@ Enable `PolymarketOrderTiming=Debug` with a debug-enabled output, for example
 nanosecond timestamps and common live clock.
 
 Join `Order built` and `Order signed` by `order_nonce` and `order_salt` to the `client_order_id`.
-`HTTP attempt` maps these orders to an `http_attempt_id` and `leg_index`. Batches share an attempt
-ID. Retries get new IDs. `HTTP dispatch` marks the HTTP client call after rate limiting and
-authentication. `HTTP result` marks full buffered receipt before decoding, or a transport error
-or timeout. An interrupted attempt retains its earlier records.
+`HTTP dispatch` maps these orders to an `http_attempt_id` and `leg_index`. These records are emitted
+for each leg after rate limiting and authentication, before calling the HTTP client. Batches share
+an attempt ID. Retries get new IDs. `HTTP result` marks full buffered receipt before decoding, or a
+transport error or timeout. An interrupted attempt retains its earlier records.
 
 Venue records join by `client_order_id` or `venue_order_id` and retain `venue_timestamp_source`
 and `venue_timestamp_raw`. Order timestamps are milliseconds. `user_trade.match_time` preserves
