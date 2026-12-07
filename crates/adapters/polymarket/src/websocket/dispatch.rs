@@ -663,8 +663,7 @@ fn dispatch_order_update(
         }
     };
 
-    let venue_timestamp = parse_timestamp_ms(&order.timestamp).ok();
-    let ts_event = venue_timestamp.unwrap_or_else(|| ctx.clock.get_time_ns());
+    let ts_event = parse_timestamp_ms(&order.timestamp).unwrap_or_else(|_| ctx.clock.get_time_ns());
     let venue_order_id = VenueOrderId::from(order.id.as_str());
 
     let ts_init = ctx.clock.get_time_ns();
@@ -711,12 +710,13 @@ fn dispatch_order_update(
 
     report.client_order_id = local_client_order_id;
 
-    if order.event_type == PolymarketEventType::Placement
+    if log::log_enabled!(target: "PolymarketOrderTiming", log::Level::Debug)
+        && order.event_type == PolymarketEventType::Placement
         && matches!(
             report.order_status,
             OrderStatus::Accepted | OrderStatus::PartiallyFilled | OrderStatus::Filled
         )
-        && venue_timestamp.is_some_and(|timestamp| !timestamp.is_zero())
+        && parse_timestamp_ms(&order.timestamp).is_ok_and(|timestamp| !timestamp.is_zero())
     {
         log::debug!(target: "PolymarketOrderTiming",
             client_order_id = local_client_order_id.as_ref().map(ClientOrderId::as_str),
