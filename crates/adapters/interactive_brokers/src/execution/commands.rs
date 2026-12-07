@@ -381,7 +381,7 @@ impl InteractiveBrokersExecutionClient {
         request_timeout_secs: u64,
     ) -> anyhow::Result<()> {
         let timeout_dur = Duration::from_secs(request_timeout_secs);
-        let subscription = tokio::time::timeout(timeout_dur, snapshots::open_orders(client))
+        let subscription = tokio::time::timeout(timeout_dur, client.all_open_orders())
             .await
             .context("Timeout requesting open orders for modify")??;
         let mut subscription = subscription.filter_data();

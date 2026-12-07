@@ -45,6 +45,7 @@ use nautilus_common::msgbus::{InstrumentSubscription, TypedHandler};
 pub(super) use nautilus_common::{
     cache::{Cache, fifo::FifoCacheMap},
     clients::{ExecutionClient, ExecutionReportTask},
+    enums::LogLevel,
     factories::OrderEventFactory,
     live::{
         runner::{get_data_event_sender, get_exec_event_sender},
@@ -107,7 +108,6 @@ pub(super) use super::{
         parse_order_status_to_report,
     },
     reports::{IbReportClient, IbReportContext, OrderEvidence},
-    snapshots,
     transform::nautilus_order_to_ib_order,
 };
 use super::{
@@ -531,9 +531,9 @@ impl InteractiveBrokersExecutionClient {
 
         for completed in [false, true] {
             let subscription = if completed {
-                snapshots::completed_orders(client).await?
+                client.completed_orders(false).await?
             } else {
-                snapshots::open_orders(client).await?
+                client.all_open_orders().await?
             };
 
             let mut subscription = subscription.filter_data();
@@ -808,7 +808,7 @@ impl InteractiveBrokersExecutionClient {
 
     async fn get_highest_open_order_id(&self, client: &Client) -> anyhow::Result<Option<i32>> {
         let timeout_dur = Duration::from_secs(self.config.request_timeout);
-        let subscription = tokio::time::timeout(timeout_dur, snapshots::open_orders(client))
+        let subscription = tokio::time::timeout(timeout_dur, client.all_open_orders())
             .await
             .context("Timeout requesting open orders for next order ID initialization")??;
         let mut subscription = subscription.filter_data();
@@ -907,7 +907,7 @@ impl InteractiveBrokersExecutionClient {
     async fn get_highest_completed_order_id(&self, client: &Client) -> anyhow::Result<Option<i32>> {
         let deadline =
             tokio::time::Instant::now() + Duration::from_secs(self.config.request_timeout);
-        let subscription = tokio::time::timeout_at(deadline, snapshots::completed_orders(client))
+        let subscription = tokio::time::timeout_at(deadline, client.completed_orders(false))
             .await
             .context("Timeout requesting completed orders for next order ID initialization")??;
 
@@ -1222,7 +1222,6 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
         .await
         .context("Failed to connect to IB Gateway/TWS")?;
         let client = Arc::clone(handle.as_arc());
-        snapshots::register_client(&client);
 
         tracing::info!(
             "Connected to IB Gateway/TWS at {}:{} (client_id: {})",
@@ -1533,7 +1532,7 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
 
         let report_client = self.report_client()?;
         let (order_evidence, fill_evidence, position_reports) = tokio::try_join!(
-            report_client.generate_order_evidence(&order_cmd),
+            report_client.generate_mass_order_evidence(&order_cmd),
             report_client.generate_fill_evidence(fill_cmd),
             self.generate_position_status_reports(&position_cmd),
         )?;
@@ -1626,22 +1625,18 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
         let future = async move {
             let timeout_dur = Duration::from_secs(request_timeout_secs);
 
-            let subscription = match tokio::time::timeout(
-                timeout_dur,
-                snapshots::open_orders(&client_clone),
-            )
-            .await
-            {
-                Ok(Ok(s)) => s,
-                Ok(Err(e)) => {
-                    tracing::warn!("query_order: failed to request open orders: {e}");
-                    return;
-                }
-                Err(_) => {
-                    tracing::warn!("query_order: timeout requesting open orders");
-                    return;
-                }
-            };
+            let subscription =
+                match tokio::time::timeout(timeout_dur, client_clone.all_open_orders()).await {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => {
+                        tracing::warn!("query_order: failed to request open orders: {e}");
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::warn!("query_order: timeout requesting open orders");
+                        return;
+                    }
+                };
 
             let mut subscription = subscription.filter_data();
 
@@ -2366,8 +2361,7 @@ impl InteractiveBrokersExecutionClient {
         let OrderEvidence {
             reports: mut order_reports,
             open_order_ids,
-            unresolved_orders,
-            dropped_records,
+            skipped_completed_orders_in_window,
         } = order_evidence;
         let deferred_orders = fill_evidence.orders_missing_commission();
         if !deferred_orders.is_empty() {
@@ -2413,16 +2407,16 @@ impl InteractiveBrokersExecutionClient {
             ts_now,
             Some(UUID4::new()),
         );
+
         // IB `reqExecutions` and completed orders are session-scoped, so without a
         // configured lookback the actual venue bound is unknown and the report set
-        // cannot be claimed complete. Nor can it when an order was deferred, a completed
-        // order was left out because its contract did not resolve, or IB dropped records.
+        // cannot be claimed complete. Deferred orders and skipped completed orders
+        // inside the lookback also make it incomplete.
         mass_status.set_report_window(
             start,
             start.is_some()
                 && fill_evidence.missing_commissions.is_empty()
-                && unresolved_orders == 0
-                && !dropped_records,
+                && !skipped_completed_orders_in_window,
         );
 
         parse::fill_missing_avg_px(&mut order_reports, &fill_evidence.reports);
@@ -2998,7 +2992,7 @@ impl InteractiveBrokersExecutionClient {
         let timeout_dur = Duration::from_secs(request_timeout_secs);
 
         let remains_open = tokio::time::timeout(timeout_dur, async {
-            let mut subscription = snapshots::open_orders(client).await?.filter_data();
+            let mut subscription = client.all_open_orders().await?.filter_data();
             while let Some(result) = subscription.next().await {
                 let Orders::OrderData(data) = result? else {
                     continue;
@@ -3027,7 +3021,7 @@ impl InteractiveBrokersExecutionClient {
         }
 
         let completed_status = tokio::time::timeout(timeout_dur, async {
-            let mut subscription = snapshots::completed_orders(client).await?.filter_data();
+            let mut subscription = client.completed_orders(false).await?.filter_data();
             while let Some(result) = subscription.next().await {
                 let Orders::OrderData(data) = result? else {
                     continue;
@@ -3109,7 +3103,7 @@ impl InteractiveBrokersExecutionClient {
 
         let timeout_dur = Duration::from_secs(request_timeout_secs);
         tokio::time::timeout(timeout_dur, async {
-            let mut subscription = snapshots::open_orders(client).await?.filter_data();
+            let mut subscription = client.all_open_orders().await?.filter_data();
             let mut routes = AHashMap::<(i32, i32), AHashSet<i64>>::new();
             let mut target_routes = AHashSet::new();
 

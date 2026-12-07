@@ -25,7 +25,6 @@ mod commands;
 mod incarnations;
 mod order_state;
 mod reports;
-mod snapshots;
 mod spreads;
 mod updates;
 

@@ -21,15 +21,14 @@
 use ibapi::{
     accounts::{PositionUpdateMulti, types::AccountId as IbAccountId},
     client::Client,
-    orders::{Order as IBOrder, OrderData},
+    orders::Order as IBOrder,
 };
 use nautilus_live::execution::reports::retain_order_status_reports;
 
 use super::{
     core::*,
     parse::{
-        FillEvidence, MissingCommission, api_order_id, ib_venue_order_id, link_order_contingencies,
-        normalized_order_ref, order_ref_client_order_id, parse_order_data_to_report,
+        FillEvidence, MissingCommission, link_order_contingencies, parse_order_data_to_report,
     },
 };
 
@@ -111,30 +110,6 @@ impl IbReportContext {
             .context("Failed to resolve IBKR report contract to instrument ID")
     }
 
-    /// Returns `None` for a completed order whose contract does not resolve, such as a BAG whose
-    /// spread this node never loaded, so the order is left out of the reports instead of failing
-    /// them all. An unresolved open order still fails them.
-    pub(super) fn resolve_completed_order_instrument_id(
-        &self,
-        data: &ibapi::orders::OrderData,
-    ) -> Option<InstrumentId> {
-        match self.resolve_report_contract_instrument_id(&data.contract) {
-            Ok(instrument_id) => Some(instrument_id),
-            Err(e) => {
-                tracing::warn!(
-                    order_id = data.order.order_id,
-                    perm_id = data.order.perm_id,
-                    order_ref = data.order.order_ref.as_str(),
-                    con_id = data.contract.contract_id,
-                    sec_type = ?data.contract.security_type,
-                    error = %format_args!("{e:#}"),
-                    "Skipping completed IB order report for unresolved contract",
-                );
-                None
-            }
-        }
-    }
-
     /// IB's average cost is a price in the contract's currency times the multiplier.
     pub(super) fn position_avg_px_open(
         instrument: &InstrumentAny,
@@ -196,266 +171,13 @@ impl IbReportContext {
 pub(super) struct OrderEvidence {
     pub(super) reports: Vec<OrderStatusReport>,
     pub(super) open_order_ids: AHashSet<VenueOrderId>,
-    /// Completed orders in the window left out of `reports` because their contract did not resolve.
-    pub(super) unresolved_orders: usize,
-    /// Whether IB reported dropping records from a snapshot `reports` was read from.
-    pub(super) dropped_records: bool,
+    pub(super) skipped_completed_orders_in_window: bool,
 }
 
-struct CompletedOrders {
-    unresolved_orders: usize,
-    dropped_records: bool,
-}
-
-/// The orders one IB snapshot reports for the account, as IB sends them.
-struct OrderRows {
-    rows: Vec<OrderData>,
-    /// Whether IB reported dropping records from the snapshot.
-    dropped: bool,
-}
-
-impl OrderRows {
-    // Returns the rows of both snapshots, and whether either dropped records
-    fn combine(open: Self, completed: Self) -> (Vec<OrderRow>, bool) {
-        let dropped = open.dropped || completed.dropped;
-        let rows = open
-            .rows
-            .into_iter()
-            .map(|data| OrderRow::new(data, false))
-            .chain(
-                completed
-                    .rows
-                    .into_iter()
-                    .map(|data| OrderRow::new(data, true)),
-            )
-            .collect();
-        (rows, dropped)
-    }
-}
-
-fn ib_order_with_api_order_id(data: OrderData) -> IBOrder {
-    let order_id = api_order_id(&data);
-    IBOrder {
-        order_id,
-        ..data.order
-    }
-}
-
-/// An order IB reports, by what a targeted query identifies it.
-struct OrderRow {
-    data: OrderData,
-    /// The API order ID, or `None` when a completed order omits its nested one as zero.
-    api_order_id: Option<i32>,
-    /// Whether the order came from the completed orders snapshot.
-    completed: bool,
-}
-
-impl OrderRow {
-    fn new(data: OrderData, completed: bool) -> Self {
-        let omitted = data.order_id == -1 && data.order.order_id == 0;
-        let api_order_id = (!omitted).then(|| api_order_id(&data));
-        Self {
-            data,
-            api_order_id,
-            completed,
-        }
-    }
-
-    // The same order reported twice has one permanent ID, or one API order ID of one client
-    fn same_order(&self, other: &Self) -> bool {
-        let (order, other_order) = (&self.data.order, &other.data.order);
-
-        if order.perm_id != 0 || other_order.perm_id != 0 {
-            return order.perm_id == other_order.perm_id;
-        }
-
-        self.api_order_id.is_some()
-            && self.api_order_id == other.api_order_id
-            && order.client_id == other_order.client_id
-    }
-}
-
-/// The IDs a targeted order status query identifies its order by.
-///
-/// A permanent venue order ID decides against an order with a permanent ID. A numeric one is the
-/// API order ID of an order without a permanent ID: it rules out an order whose API order ID IB
-/// reports as another number, and identifies one this API client placed only when no other
-/// client's order could have that number, since API order IDs repeat across clients and a
-/// completed order can omit its own. A venue order ID that identifies an order rules out every
-/// other order. Otherwise the client order ID decides: it identifies an order whose ref equals it
-/// as supplied or normalizes to it, and an order whose ref gives no client order ID by the
-/// permanent venue order ID or, under the same numeric rule, the API order ID it is adopted under.
-struct OrderQuery {
-    client_order_id: Option<ClientOrderId>,
-    venue_order_id: Option<VenueOrderId>,
-    ib_client_id: i32,
-}
-
-impl OrderQuery {
-    /// Returns whether the venue order ID identifies the order among `rows`, or `None` when it
-    /// decides nothing.
-    fn venue_order_id_identifies(&self, row: &OrderRow, rows: &[OrderRow]) -> Option<bool> {
-        let venue_order_id = self.venue_order_id?;
-        let id = venue_order_id.as_str();
-
-        if let Some(perm_id) = id
-            .strip_prefix("PERM-")
-            .and_then(|perm_id| perm_id.parse::<i64>().ok())
-        {
-            return (row.data.order.perm_id != 0).then_some(row.data.order.perm_id == perm_id);
-        }
-
-        self.number_identifies(id.parse().ok()?, row, rows)
-    }
-
-    // An API order ID rules out an order with another one, and identifies this client's order
-    // only when no other client's order could have it, since API order IDs repeat across
-    // clients and a completed order can omit its own.
-    fn number_identifies(&self, number: i32, row: &OrderRow, rows: &[OrderRow]) -> Option<bool> {
-        if row.api_order_id? != number {
-            return Some(false);
-        }
-
-        let owned = row.data.order.client_id == self.ib_client_id
-            && !rows.iter().any(|other| {
-                other.data.order.client_id != self.ib_client_id
-                    && other
-                        .api_order_id
-                        .is_none_or(|api_order_id| api_order_id == number)
-            });
-        owned.then_some(true)
-    }
-
-    // An order whose ref gives no client order ID was adopted under its venue order ID or,
-    // before it had a permanent ID, under its API order ID.
-    fn adopted_identifies(&self, row: &OrderRow, rows: &[OrderRow]) -> Option<bool> {
-        let id = self.client_order_id?;
-        let id = id.as_str();
-        let order = &row.data.order;
-
-        if order_ref_client_order_id(&order.order_ref).is_some() {
-            return Some(false);
-        }
-
-        if order.perm_id != 0 && ib_venue_order_id(0, order.perm_id).as_str() == id {
-            return Some(true);
-        }
-
-        match id.parse() {
-            Ok(number) => self.number_identifies(number, row, rows),
-            Err(_) => Some(false),
-        }
-    }
-
-    fn client_order_id_identifies(&self, row: &OrderRow, rows: &[OrderRow]) -> Option<bool> {
-        let id = self.client_order_id?;
-        let id = id.as_str();
-        let order_ref = &row.data.order.order_ref;
-
-        if order_ref == id || normalized_order_ref(order_ref) == Some(id) {
-            return Some(true);
-        }
-
-        self.adopted_identifies(row, rows)
-    }
-
-    /// Returns the report of the one order this query identifies among the orders IB reports, or
-    /// `None` when every order is ruled out.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a snapshot dropped records, an order is not ruled out without being
-    /// the one identified, a completed row of the identified order is an OCA member cancelled by
-    /// reduction, or its report does not parse, so the caller does not read the queried order as
-    /// absent at the venue.
-    fn select_report(
-        &self,
-        rows: &[OrderRow],
-        dropped: bool,
-        parse: impl Fn(&OrderRow) -> anyhow::Result<OrderStatusReport>,
-    ) -> anyhow::Result<Option<OrderStatusReport>> {
-        anyhow::ensure!(
-            !dropped,
-            "IB dropped records from the orders it reported, so order {} cannot be ruled out",
-            self.describe()
-        );
-
-        let named = rows
-            .iter()
-            .filter(|row| self.venue_order_id_identifies(row, rows) == Some(true))
-            .collect::<Vec<_>>();
-
-        let candidates = rows
-            .iter()
-            .filter_map(|row| {
-                let identified = if named.is_empty() {
-                    self.venue_order_id_identifies(row, rows)
-                        .or_else(|| self.client_order_id_identifies(row, rows))
-                } else {
-                    Some(named.iter().any(|named| named.same_order(row)))
-                };
-                (identified != Some(false)).then_some((row, identified))
-            })
-            .collect::<Vec<_>>();
-
-        let Some((first, _)) = candidates.first() else {
-            return Ok(None);
-        };
-
-        let one_order = candidates.iter().all(|(row, _)| row.same_order(first));
-        let identified = candidates
-            .iter()
-            .any(|(_, identified)| *identified == Some(true));
-
-        anyhow::ensure!(
-            one_order && identified,
-            "IB orders with permanent IDs {:?} leave order {} unidentified",
-            candidates
-                .iter()
-                .map(|(row, _)| row.data.order.perm_id)
-                .collect::<Vec<_>>(),
-            self.describe()
-        );
-
-        // An open order can have zero base quantity when it is sized by cash quantity
-        if let Some((reduced, _)) = candidates.iter().find(|(row, _)| {
-            row.completed
-                && row.data.order.total_quantity == 0.0
-                && row.data.order.filled_quantity == 0.0
-        }) {
-            anyhow::bail!(
-                "IB order with permanent ID {} identified as order {} completed with zero \
-                 quantity, as an OCA member cancelled by reduction does",
-                reduced.data.order.perm_id,
-                self.describe()
-            );
-        }
-
-        let mut report = parse(first)
-            .with_context(|| format!("Failed to report IB order {}", self.describe()))?;
-
-        // The report normalizes the order ref, which loses a client order ID placed with a
-        // colon, and has no client order ID for an adopted order, so it carries the queried ID.
-        if let Some(client_order_id) = self.client_order_id.filter(|client_order_id| {
-            first.data.order.order_ref == client_order_id.as_str()
-                || self.adopted_identifies(first, rows) == Some(true)
-        }) {
-            report.client_order_id = Some(client_order_id);
-        }
-
-        Ok(Some(report))
-    }
-
-    fn describe(&self) -> String {
-        [
-            self.client_order_id.map(|id| id.to_string()),
-            self.venue_order_id.map(|id| id.to_string()),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(", ")
-    }
+#[derive(Clone, Copy)]
+enum OrderReportMode {
+    Strict,
+    MassStatus,
 }
 
 /// Owned Interactive Brokers report collection.
@@ -481,103 +203,135 @@ impl IbReportClient {
         }
     }
 
-    /// Returns the report of the queried order among every order IB reports for the account,
-    /// matched by its IDs whatever its instrument, or `None` when IB's orders rule it out.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the request fails or IB's orders leave the queried order unidentified,
-    /// since the engine reads `None` as the order being absent at the venue.
     pub(super) async fn generate_order_status_report(
         &self,
         cmd: &GenerateOrderStatusReport,
     ) -> anyhow::Result<Option<OrderStatusReport>> {
-        let (rows, dropped) = OrderRows::combine(
-            self.open_order_rows().await?,
-            self.completed_order_rows().await?,
-        );
-        let ts_init = get_atomic_clock_realtime().get_time_ns();
+        let plural_cmd = GenerateOrderStatusReports {
+            command_id: cmd.command_id,
+            ts_init: cmd.ts_init,
+            open_only: false,
+            instrument_id: cmd.instrument_id,
+            start: None,
+            end: None,
+            params: cmd.params.clone(),
+            log_receipt_level: LogLevel::Info,
+            correlation_id: cmd.correlation_id,
+            causation_id: cmd.causation_id,
+        };
 
-        OrderQuery {
-            client_order_id: cmd.client_order_id,
-            venue_order_id: cmd.venue_order_id,
-            ib_client_id: self.client.client_id(),
-        }
-        .select_report(&rows, dropped, |row| {
-            let instrument_id = self
-                .context
-                .resolve_report_contract_instrument_id(&row.data.contract)?;
-            parse_order_data_to_report(
-                &row.data,
-                instrument_id,
-                self.context.account_id,
-                &self.context.instrument_provider,
-                ts_init,
-            )
-        })
+        let reports = self.generate_order_status_reports(&plural_cmd).await?;
+
+        // Filter by client_order_id and venue_order_id
+        let report = reports.into_iter().find(|r| {
+            let matches_client = if let Some(filter_client_id) = cmd.client_order_id {
+                r.client_order_id == Some(filter_client_id)
+            } else {
+                true
+            };
+
+            let matches_venue = if let Some(filter_venue_id) = cmd.venue_order_id {
+                r.venue_order_id == filter_venue_id
+            } else {
+                true
+            };
+
+            matches_client && matches_venue
+        });
+
+        Ok(report)
     }
 
     pub(super) async fn generate_order_status_reports(
         &self,
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
-        Ok(self.generate_order_evidence(cmd).await?.reports)
+        Ok(self
+            .generate_order_evidence(cmd, OrderReportMode::Strict)
+            .await?
+            .reports)
     }
 
-    pub(super) async fn generate_order_evidence(
+    pub(super) async fn generate_mass_order_evidence(
         &self,
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<OrderEvidence> {
+        self.generate_order_evidence(cmd, OrderReportMode::MassStatus)
+            .await
+    }
+
+    async fn generate_order_evidence(
+        &self,
+        cmd: &GenerateOrderStatusReports,
+        mode: OrderReportMode,
+    ) -> anyhow::Result<OrderEvidence> {
+        let client = self.client.as_ref();
+
+        let timeout_dur = self.request_timeout;
+        let subscription = tokio::time::timeout(timeout_dur, client.all_open_orders())
+            .await
+            .context("Timeout requesting open orders")??;
+        let mut subscription = subscription.filter_data();
         let mut reports = Vec::new();
         let mut ib_orders = Vec::new();
         let ts_init = get_atomic_clock_realtime().get_time_ns();
-        let open = self.open_order_rows().await?;
-        let mut dropped_records = open.dropped;
+        let ib_account = self.ib_account;
 
-        for data in open.rows {
-            // An open order may be one this node holds, so an unresolved one fails the reports
-            // rather than reading as absent at the venue.
-            let instrument_id = self
-                .context
-                .resolve_report_contract_instrument_id(&data.contract)
-                .with_context(|| {
-                    format!(
-                        "Failed to resolve IB order {} contract ID {} ({:?})",
-                        data.order_id, data.contract.contract_id, data.contract.security_type
+        while let Some(order_result) = subscription.next().await {
+            match order_result {
+                Ok(Orders::OrderData(data)) => {
+                    if !data.order.account.is_empty() && data.order.account != ib_account {
+                        continue;
+                    }
+
+                    // Convert IB contract to instrument ID
+                    let instrument_id = self
+                        .context
+                        .resolve_report_contract_instrument_id(&data.contract)
+                        .with_context(|| {
+                            format!(
+                                "Failed to resolve IB order {} contract ID {} ({:?})",
+                                data.order_id,
+                                data.contract.contract_id,
+                                data.contract.security_type
+                            )
+                        })?;
+
+                    // Filter by instrument_id if specified
+                    if let Some(filter_id) = cmd.instrument_id
+                        && instrument_id != filter_id
+                    {
+                        continue;
+                    }
+
+                    // Parse to order status report using minimal OrderStatus
+                    // Note: OrderState doesn't have filled/average_fill_price, so we use defaults
+                    let report = parse_order_data_to_report(
+                        &data,
+                        instrument_id,
+                        self.context.account_id,
+                        &self.context.instrument_provider,
+                        ts_init,
                     )
-                })?;
-
-            // Filter by instrument_id if specified
-            if let Some(filter_id) = cmd.instrument_id
-                && instrument_id != filter_id
-            {
-                continue;
+                    .with_context(|| format!("Failed to parse IB order {}", data.order_id))?;
+                    reports.push(report);
+                    ib_orders.push(data.order);
+                }
+                Ok(_) => {
+                    // Ignore other order types
+                }
+                Err(e) => return Err(e.into()),
             }
-
-            // Parse to order status report using minimal OrderStatus
-            // Note: OrderState doesn't have filled/average_fill_price, so we use defaults
-            let report = parse_order_data_to_report(
-                &data,
-                instrument_id,
-                self.context.account_id,
-                &self.context.instrument_provider,
-                ts_init,
-            )
-            .with_context(|| format!("Failed to parse IB order {}", data.order_id))?;
-            reports.push(report);
-            ib_orders.push(ib_order_with_api_order_id(data));
         }
 
         let open_order_ids = reports.iter().map(|report| report.venue_order_id).collect();
-        let mut unresolved_orders = 0;
 
-        if !cmd.open_only {
-            let completed = self
-                .collect_completed_orders(cmd, &mut reports, &mut ib_orders, ts_init)
-                .await?;
-            unresolved_orders = completed.unresolved_orders;
-            dropped_records |= completed.dropped_records;
-        }
+        let skipped_completed_orders_in_window = if cmd.open_only {
+            false
+        } else {
+            self.collect_completed_orders(cmd, mode, &mut reports, &mut ib_orders, ts_init)
+                .await?
+        };
 
         link_order_contingencies(&mut reports, &ib_orders);
         if !cmd.open_only {
@@ -587,22 +341,36 @@ impl IbReportClient {
         Ok(OrderEvidence {
             reports,
             open_order_ids,
-            unresolved_orders,
-            dropped_records,
+            skipped_completed_orders_in_window,
         })
     }
 
     async fn collect_completed_orders(
         &self,
         cmd: &GenerateOrderStatusReports,
+        mode: OrderReportMode,
         reports: &mut Vec<OrderStatusReport>,
         ib_orders: &mut Vec<IBOrder>,
         ts_init: UnixNanos,
-    ) -> anyhow::Result<CompletedOrders> {
-        let mut unresolved_orders = 0;
-        let completed = self.completed_order_rows().await?;
+    ) -> anyhow::Result<bool> {
+        let client = self.client.as_ref();
+        let timeout_dur = self.request_timeout;
+        let ib_account = self.ib_account;
+        let completed = tokio::time::timeout(timeout_dur, client.completed_orders(false))
+            .await
+            .context("Timeout requesting completed orders")??;
+        let mut completed = completed.filter_data();
+        let mut skipped_in_window = false;
 
-        for data in completed.rows {
+        while let Some(order_result) = completed.next().await {
+            let Orders::OrderData(data) = order_result? else {
+                continue;
+            };
+
+            if !data.order.account.is_empty() && data.order.account != ib_account {
+                continue;
+            }
+
             // An OCA group that reduces its members on a fill cancels an unfilled member
             // by reducing its quantity to zero, leaving nothing to reconcile
             if data.order.total_quantity == 0.0 && data.order.filled_quantity == 0.0 {
@@ -613,19 +381,35 @@ impl IbReportClient {
                 continue;
             }
 
-            let Some(instrument_id) = self.context.resolve_completed_order_instrument_id(&data)
-            else {
-                // An order completed outside the window would be filtered out anyway
-                let completed_at = parse_execution_time(&data.order_state.completed_time).ok();
-                let in_window = completed_at.is_none_or(|completed_at| {
-                    cmd.start.is_none_or(|start| completed_at >= start)
-                        && cmd.end.is_none_or(|end| completed_at <= end)
+            let instrument = self
+                .context
+                .resolve_report_contract_instrument_id(&data.contract)
+                .with_context(|| {
+                    format!(
+                        "Failed to resolve completed IB order contract ID {} ({:?})",
+                        data.contract.contract_id, data.contract.security_type
+                    )
                 });
 
-                if in_window {
-                    unresolved_orders += 1;
+            let instrument_id = match (mode, instrument) {
+                (_, Ok(instrument_id)) => instrument_id,
+                (OrderReportMode::Strict, Err(e)) => return Err(e),
+                (OrderReportMode::MassStatus, Err(e)) => {
+                    tracing::warn!(
+                        order_id = data.order.order_id,
+                        perm_id = data.order.perm_id,
+                        order_ref = data.order.order_ref.as_str(),
+                        error = %format_args!("{e:#}"),
+                        "Skipping completed IB order report for unresolved contract",
+                    );
+                    let completed_at = parse_execution_time(&data.order_state.completed_time).ok();
+                    skipped_in_window |= completed_at.is_none_or(|ts| {
+                        cmd.start.is_none_or(|start| ts >= start)
+                            && cmd.end.is_none_or(|end| ts <= end)
+                    });
+
+                    continue;
                 }
-                continue;
             };
 
             if cmd
@@ -649,60 +433,11 @@ impl IbReportClient {
                 .any(|existing| existing.venue_order_id == report.venue_order_id)
             {
                 reports.push(report);
-                ib_orders.push(ib_order_with_api_order_id(data));
+                ib_orders.push(data.order);
             }
         }
 
-        Ok(CompletedOrders {
-            unresolved_orders,
-            dropped_records: completed.dropped,
-        })
-    }
-
-    async fn open_order_rows(&self) -> anyhow::Result<OrderRows> {
-        let subscription =
-            tokio::time::timeout(self.request_timeout, snapshots::open_orders(&self.client))
-                .await
-                .context("Timeout requesting open orders")??;
-        Self::read_order_rows(subscription, self.ib_account).await
-    }
-
-    async fn completed_order_rows(&self) -> anyhow::Result<OrderRows> {
-        let subscription = tokio::time::timeout(
-            self.request_timeout,
-            snapshots::completed_orders(&self.client),
-        )
-        .await
-        .context("Timeout requesting completed orders")??;
-        Self::read_order_rows(subscription, self.ib_account).await
-    }
-
-    async fn read_order_rows<S>(mut subscription: S, ib_account: Ustr) -> anyhow::Result<OrderRows>
-    where
-        S: futures_util::Stream<Item = Result<SubscriptionItem<Orders>, ibapi::Error>> + Unpin,
-    {
-        let mut rows = Vec::new();
-        let mut dropped = false;
-
-        while let Some(item) = subscription.next().await {
-            match item? {
-                SubscriptionItem::Data(Orders::OrderData(data)) => {
-                    if data.order.account.is_empty() || data.order.account == ib_account {
-                        rows.push(data);
-                    }
-                }
-                SubscriptionItem::Data(_) => {}
-                SubscriptionItem::Notice(notice) if notice.code == ibapi::SUBSCRIPTION_LAG_CODE => {
-                    tracing::warn!("IB orders snapshot dropped records: {notice}");
-                    dropped = true;
-                }
-                SubscriptionItem::Notice(notice) => {
-                    tracing::warn!("IB notice on orders snapshot: {notice}");
-                }
-            }
-        }
-
-        Ok(OrderRows { rows, dropped })
+        Ok(skipped_in_window)
     }
 
     pub(super) async fn generate_fill_reports(
@@ -936,7 +671,7 @@ impl IbReportClient {
         let timeout_dur = self.request_timeout;
         tokio::time::timeout(timeout_dur, async {
             let mut contracts = AHashMap::new();
-            let mut open = snapshots::open_orders(client).await?;
+            let mut open = client.all_open_orders().await?;
             while let Some(item) = open.next().await {
                 if let SubscriptionItem::Data(Orders::OrderData(data)) = item?
                     && perm_ids.contains(&data.order.perm_id)
@@ -945,7 +680,7 @@ impl IbReportClient {
                 }
             }
 
-            let mut completed = snapshots::completed_orders(client).await?;
+            let mut completed = client.completed_orders(false).await?;
             while let Some(item) = completed.next().await {
                 if let SubscriptionItem::Data(Orders::OrderData(data)) = item?
                     && perm_ids.contains(&data.order.perm_id)
@@ -1151,16 +886,14 @@ impl<'a> FillReportCollector<'a> {
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::{
-        enums::{ContingencyType, TimeInForce},
-        instruments::stubs::equity_aapl,
-    };
+    use nautilus_common::messages::execution::GenerateOrderStatusReportBuilder;
+    use nautilus_model::{enums::ContingencyType, instruments::stubs::equity_aapl};
     use rstest::rstest;
 
     use super::*;
     use crate::{
         config::InteractiveBrokersInstrumentProviderConfig,
-        stubs::{IbExchange, serve_ib_exchanges},
+        stubs::{IbExchange, serve_ib_exchanges, with_ib_replay},
     };
 
     #[rstest]
@@ -1270,7 +1003,7 @@ mod tests {
             );
 
             let evidence = report_client
-                .generate_order_evidence(&command)
+                .generate_order_evidence(&command, OrderReportMode::Strict)
                 .await
                 .unwrap();
             client.disconnect().await;
@@ -1396,25 +1129,32 @@ mod tests {
                 );
                 let mut reports = Vec::new();
                 let mut orders = Vec::new();
-                let perm_ids = |orders: &[IBOrder]| {
-                    orders.iter().map(|order| order.perm_id).collect::<Vec<_>>()
-                };
-                let first = report_client
-                    .collect_completed_orders(&command, &mut reports, &mut orders, command.ts_init)
+                report_client
+                    .collect_completed_orders(
+                        &command,
+                        OrderReportMode::Strict,
+                        &mut reports,
+                        &mut orders,
+                        command.ts_init,
+                    )
                     .await
                     .unwrap();
                 let reports_first = reports.clone();
-                let orders_first = perm_ids(&orders);
-                let second = report_client
-                    .collect_completed_orders(&command, &mut reports, &mut orders, command.ts_init)
+                let orders_first = orders.clone();
+                report_client
+                    .collect_completed_orders(
+                        &command,
+                        OrderReportMode::Strict,
+                        &mut reports,
+                        &mut orders,
+                        command.ts_init,
+                    )
                     .await
                     .unwrap();
-                assert_eq!((first.unresolved_orders, second.unresolved_orders), (0, 0));
-                assert!(!first.dropped_records && !second.dropped_records);
                 client.disconnect().await;
                 done_tx.send(()).unwrap();
                 server.await.unwrap();
-                (reports_first, orders_first, reports, perm_ids(&orders))
+                (reports_first, orders_first, reports, orders)
             })
             .await
             .unwrap();
@@ -1444,511 +1184,106 @@ mod tests {
     }
 
     #[rstest]
-    #[case::unbounded(None, 1)]
-    #[case::after_start(Some("20260924 12:02:03 UTC"), 1)]
-    #[case::before_start(Some("20260924 12:02:05 UTC"), 0)]
+    #[case::at_start("20260924 12:02:04 UTC", true, true)]
+    #[case::before_start("20260924 12:02:05 UTC", true, false)]
+    #[case::unknown_completion("20260924 12:02:05 UTC", false, true)]
     #[tokio::test]
-    async fn test_order_evidence_skips_unresolved_completed_order(
-        #[case] start: Option<&str>,
-        #[case] unresolved_orders: usize,
+    async fn test_mass_order_evidence_skips_unresolved_completed_bag(
+        #[case] start: &str,
+        #[case] known_completion: bool,
+        #[case] skipped_in_window: bool,
     ) {
         let mut exchanges = report_exchanges();
-        make_unresolved_bag(&mut exchanges[2].responses[0]);
+        let completed = &mut exchanges[2].responses;
+        let mut resolved = completed[0].clone();
+        replace_frame_bytes(&mut resolved, &[0x18, 10], &[0x18, 13]);
+        replace_frame_bytes(
+            &mut resolved,
+            b"20260924 12:02:04 UTC",
+            b"20260924 12:02:06 UTC",
+        );
+        completed.insert(1, resolved);
+        make_unresolved_bag(&mut completed[0]);
+
+        if !known_completion {
+            replace_frame_bytes(
+                &mut completed[0],
+                b"20260924 12:02:04 UTC",
+                b"00000000 00:00:00 UTC",
+            );
+        }
+
         let command = GenerateOrderStatusReportsBuilder::default()
             .ts_init(UnixNanos::new(1))
             .open_only(false)
-            .start(start.map(|value| parse_execution_time(value).unwrap()))
+            .start(Some(parse_execution_time(start).unwrap()))
             .build()
             .unwrap();
 
-        let evidence = with_report_client(exchanges, async |report_client| {
-            report_client.generate_order_evidence(&command).await
+        let evidence = with_report_client(exchanges, async |client| {
+            client.generate_mass_order_evidence(&command).await
         })
         .await
         .unwrap();
 
-        let venue_order_ids = evidence
+        let ids: Vec<_> = evidence
             .reports
             .iter()
-            .map(|report| report.venue_order_id)
-            .collect::<Vec<_>>();
+            .map(|report| report.venue_order_id.as_str())
+            .collect();
+        assert_eq!(ids, ["PERM-11", "PERM-12", "PERM-13"]);
         assert_eq!(
-            venue_order_ids,
-            vec![VenueOrderId::from("PERM-11"), VenueOrderId::from("PERM-12")]
+            evidence.skipped_completed_orders_in_window,
+            skipped_in_window
         );
-        assert_eq!(evidence.unresolved_orders, unresolved_orders);
     }
 
     #[rstest]
     #[tokio::test]
-    async fn test_order_status_reports_fail_on_unresolved_open_order(
-        #[values(true, false)] open_only: bool,
-    ) {
+    async fn test_mass_order_evidence_fails_on_unresolved_open_bag() {
         let mut exchanges = report_exchanges();
-        make_unresolved_bag(&mut exchanges[1].responses[0]);
         exchanges.truncate(2);
+        make_unresolved_bag(&mut exchanges[1].responses[0]);
         let command = GenerateOrderStatusReportsBuilder::default()
             .ts_init(UnixNanos::new(1))
-            .open_only(open_only)
+            .open_only(false)
             .build()
             .unwrap();
 
-        let result = with_report_client(exchanges, async |report_client| {
-            report_client.generate_order_status_reports(&command).await
+        let result = with_report_client(exchanges, async |client| {
+            client.generate_mass_order_evidence(&command).await
         })
         .await;
 
-        let error = result.unwrap_err();
-        assert!(
-            format!("{error:#}").contains("Failed to resolve IB order"),
-            "{error:#}"
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "Failed to resolve IB order 2 contract ID 265599 (Spread)",
         );
     }
 
     #[rstest]
-    #[case::unresolved("O-ENTRY", None, "AAPL.XNAS", 2, Err(()))]
-    #[case::resolved("O-STOP", Some("PERM-11"), "AAPL.XNAS", 2, Ok(Some("PERM-11")))]
-    #[case::resolved_on_another_instrument(
-        "O-STOP",
-        Some("PERM-11"),
-        "MSFT.XNAS",
-        2,
-        Ok(Some("PERM-11"))
-    )]
-    #[case::genuine_miss("O-OTHER", Some("PERM-99"), "AAPL.XNAS", 2, Ok(None))]
-    #[case::beside_unresolved_open_order(
-        "O-TAKE",
-        Some("PERM-12"),
-        "AAPL.XNAS",
-        1,
-        Ok(Some("PERM-12"))
-    )]
     #[tokio::test]
-    async fn test_order_status_report_identifies_order_across_reported_orders(
-        #[case] client_order_id: &str,
-        #[case] venue_order_id: Option<&str>,
-        #[case] instrument_id: &str,
-        #[case] unresolved_exchange: usize,
-        #[case] expected: Result<Option<&str>, ()>,
-    ) {
+    async fn test_targeted_order_report_fails_on_unresolved_completed_bag() {
         let mut exchanges = report_exchanges();
-        make_unresolved_bag(&mut exchanges[unresolved_exchange].responses[0]);
-        let command = GenerateOrderStatusReport::new(
-            UUID4::new(),
-            UnixNanos::new(1),
-            Some(InstrumentId::from(instrument_id)),
-            Some(ClientOrderId::from(client_order_id)),
-            venue_order_id.map(VenueOrderId::from),
-            None,
-            None,
-        );
-
-        let result = with_report_client(exchanges, async |report_client| {
-            report_client.generate_order_status_report(&command).await
-        })
-        .await;
-
-        match expected {
-            Ok(expected) => assert_eq!(
-                result.unwrap().map(|report| report.venue_order_id),
-                expected.map(VenueOrderId::from)
-            ),
-            Err(()) => {
-                let error = result.unwrap_err();
-                assert_eq!(error.to_string(), "Failed to report IB order O-ENTRY");
-            }
-        }
-    }
-
-    // The other snapshot reads O-STOP and is dropped. IB sends its end either at once or only
-    // after the next open orders request, ahead of that request's own orders.
-    #[rstest]
-    #[case::other_snapshot_ends(false, Ok("PERM-12"))]
-    #[case::other_snapshot_ends_after_the_next_request(true, Err("Timeout requesting open orders"))]
-    #[tokio::test]
-    async fn test_order_status_report_waits_for_an_abandoned_open_orders_snapshot(
-        #[case] end_held: bool,
-        #[case] expected: Result<&str, &str>,
-    ) {
-        let exchanges = report_exchanges();
-        let open = exchanges[1].responses.clone();
-        let other = if end_held {
-            vec![open[0].clone()]
-        } else {
-            vec![open[0].clone(), open[2].clone()]
-        };
-        let mut replay = vec![
-            exchanges[0].clone(),
-            IbExchange {
-                request_body: None,
-                request: exchanges[1].request,
-                responses: other,
-            },
-        ];
-
-        // A lookup waiting on the held end never sends its own requests
-        if !end_held {
-            replay.extend([exchanges[1].clone(), exchanges[2].clone()]);
-        }
-        let command = GenerateOrderStatusReport::new(
-            UUID4::new(),
-            UnixNanos::new(1),
-            Some(InstrumentId::from("AAPL.XNAS")),
-            Some(ClientOrderId::from("O-TAKE")),
-            Some(VenueOrderId::from("PERM-12")),
-            None,
-            None,
-        );
-
-        let result = with_report_client(replay, async |report_client| {
-            let mut other = snapshots::open_orders(&report_client.client).await.unwrap();
-            other.next().await.unwrap().unwrap();
-            drop(other);
-            report_client.generate_order_status_report(&command).await
-        })
-        .await;
-
-        assert_eq!(
-            result
-                .map(|report| report.unwrap().venue_order_id)
-                .map_err(|e| e.to_string()),
-            expected.map(VenueOrderId::from).map_err(str::to_string)
-        );
-    }
-
-    #[rstest]
-    #[case::genuine_miss("O-OTHER", Some("PERM-99"), Ok(None))]
-    #[case::genuine_miss_before_acknowledgement("O-OTHER", None, Ok(None))]
-    #[case::order_ref_shared(
-        "O-STOP",
-        Some("PERM-11"),
-        Ok(Some(("PERM-11", Some("O-STOP"))))
-    )]
-    #[case::order_ref_shared_without_venue_order_id(
-        "O-STOP",
-        None,
-        Err("IB orders with permanent IDs [11, 14] leave order O-STOP unidentified")
-    )]
-    #[case::numeric_venue_order_id("O-STOP", Some("1"), Ok(Some(("PERM-11", Some("O-STOP")))))]
-    #[case::numeric_venue_order_id_of_another_client("O-OTHER", Some("5"), Ok(None))]
-    #[case::numeric_venue_order_id_of_another_client_by_order_ref(
-        "O-ELSE",
-        Some("7"),
-        Ok(Some(("7", Some("O-ELSE"))))
-    )]
-    #[case::venue_order_id_identifies_contradicting_order_ref(
-        "O-OTHER",
-        Some("PERM-11"),
-        Ok(Some(("PERM-11", Some("O-STOP"))))
-    )]
-    #[case::client_order_id_as_supplied("O-STOP:9", None, Ok(None))]
-    #[case::order_ref_without_client_order_id(":12345", None, Ok(Some(("PERM-13", Some(":12345")))))]
-    #[case::suffixed_order_ref("O-TAKE", None, Ok(Some(("PERM-12", Some("O-TAKE")))))]
-    #[case::venue_order_id_rules_out_matching_order_ref("O-TAKE", Some("PERM-99"), Ok(None))]
-    #[case::adopted("PERM-13", Some("PERM-13"), Ok(Some(("PERM-13", Some("PERM-13")))))]
-    #[case::adopted_before_permanent_id("9", Some("9"), Ok(Some(("PERM-31", Some("9")))))]
-    #[case::adopted_before_permanent_id_by_client_order_id(
-        "9",
-        None,
-        Ok(Some(("PERM-31", Some("9"))))
-    )]
-    #[case::numeric_venue_order_id_of_two_clients_by_order_ref(
-        "O-B",
-        Some("8"),
-        Ok(Some(("8", Some("O-B"))))
-    )]
-    #[case::numeric_venue_order_id_of_two_clients_by_own_order_ref(
-        "O-A",
-        Some("8"),
-        Ok(Some(("8", Some("O-A"))))
-    )]
-    #[case::numeric_venue_order_id_of_two_clients_ruled_out("O-X", Some("8"), Ok(None))]
-    #[case::omitted_api_order_id("O-C", Some("40"), Ok(Some(("PERM-30", Some("O-C")))))]
-    #[case::oca_member_cancelled_by_reduction(
-        "O-OCA",
-        None,
-        Err(
-            "IB order with permanent ID 32 identified as order O-OCA completed with zero \
-             quantity, as an OCA member cancelled by reduction does"
-        )
-    )]
-    #[case::open_cash_quantity("O-CASH", None, Ok(Some(("PERM-33", Some("O-CASH")))))]
-    #[case::unresolved_adopted(
-        "PERM-20",
-        Some("PERM-20"),
-        Err("Failed to report IB order PERM-20, PERM-20")
-    )]
-    #[case::unresolved_adopted_by_client_order_id(
-        "PERM-20",
-        None,
-        Err("Failed to report IB order PERM-20")
-    )]
-    #[case::unresolved_by_client_order_id(
-        "O-ENTRY",
-        None,
-        Err("Failed to report IB order O-ENTRY")
-    )]
-    #[case::unresolved_by_numeric_venue_order_id(
-        "O-ENTRY",
-        Some("4"),
-        Err("Failed to report IB order O-ENTRY, 4")
-    )]
-    fn test_order_query_selects_identified_report(
-        #[case] client_order_id: &str,
-        #[case] venue_order_id: Option<&str>,
-        #[case] expected: Result<Option<(&str, Option<&str>)>, &str>,
-    ) {
-        let mut oca_member = completed_row(11, 7, 32, "O-OCA");
-        oca_member.data.order.total_quantity = 0.0;
-        let mut cash_quantity = order_row(12, 7, 33, "O-CASH");
-        cash_quantity.data.order.total_quantity = 0.0;
-        cash_quantity.data.order.cash_qty = Some(1_000.0);
-        let rows = vec![
-            order_row(1, 7, 11, "O-STOP"),
-            order_row(2, 7, 12, "O-TAKE:2"),
-            order_row(3, 7, 13, ":12345"),
-            order_row(6, 9, 14, "O-STOP"),
-            order_row(7, 9, 0, "O-ELSE"),
-            order_row(8, 7, 0, "O-A"),
-            order_row(8, 8, 0, "O-B"),
-            completed_row_without_api_order_id(7, 30, "O-C"),
-            order_row(9, 7, 31, ""),
-            oca_member,
-            cash_quantity,
-            order_row(4, 7, 10, "O-ENTRY"),
-            order_row(1, 8, 20, ""),
-            order_row(5, 8, 22, "O-MANUAL"),
-        ];
-        let query = OrderQuery {
-            client_order_id: Some(ClientOrderId::from(client_order_id)),
-            venue_order_id: venue_order_id.map(VenueOrderId::from),
-            ib_client_id: 7,
-        };
-
-        let selected = query.select_report(&rows, false, parse_resolved_row);
-
-        assert_eq!(
-            selected
-                .map(|report| report.map(|report| (report.venue_order_id, report.client_order_id)))
-                .map_err(|e| e.to_string()),
-            expected
-                .map(|report| report.map(|(venue_order_id, client_order_id)| {
-                    (
-                        VenueOrderId::from(venue_order_id),
-                        client_order_id.map(ClientOrderId::from),
-                    )
-                }))
-                .map_err(str::to_string)
-        );
-    }
-
-    #[rstest]
-    #[case::adopted_with_api_order_id_omitted(
-        vec![completed_row_without_api_order_id(7, 31, "")],
-        Some("9"),
-        Err("IB orders with permanent IDs [31] leave order 9, 9 unidentified")
-    )]
-    #[case::adopted_number_of_two_clients(
-        vec![order_row(9, 7, 31, ""), order_row(9, 8, 40, "")],
-        None,
-        Err("IB orders with permanent IDs [31, 40] leave order 9 unidentified")
-    )]
-    #[case::beside_a_manual_open_order(
-        vec![order_row(9, 7, 31, ""), order_row(0, 0, 50, "")],
-        Some("9"),
-        Ok("PERM-31")
-    )]
-    fn test_order_query_adopted_number_follows_the_numeric_rule(
-        #[case] rows: Vec<OrderRow>,
-        #[case] venue_order_id: Option<&str>,
-        #[case] expected: Result<&str, &str>,
-    ) {
-        let query = OrderQuery {
-            client_order_id: Some(ClientOrderId::from("9")),
-            venue_order_id: venue_order_id.map(VenueOrderId::from),
-            ib_client_id: 7,
-        };
-
-        let selected = query.select_report(&rows, false, parse_resolved_row);
-
-        assert_eq!(
-            selected
-                .map(|report| report.unwrap().venue_order_id)
-                .map_err(|e| e.to_string()),
-            expected.map(VenueOrderId::from).map_err(str::to_string)
-        );
-    }
-
-    #[rstest]
-    fn test_order_query_defers_when_an_open_order_is_reduced_on_completion() {
-        let mut reduced = completed_row(11, 7, 32, "O-OCA");
-        reduced.data.order.total_quantity = 0.0;
-        let rows = vec![order_row(11, 7, 32, "O-OCA"), reduced];
-        let query = OrderQuery {
-            client_order_id: Some(ClientOrderId::from("O-OCA")),
-            venue_order_id: None,
-            ib_client_id: 7,
-        };
-
-        assert_eq!(
-            query
-                .select_report(&rows, false, parse_resolved_row)
-                .unwrap_err()
-                .to_string(),
-            "IB order with permanent ID 32 identified as order O-OCA completed with zero \
-             quantity, as an OCA member cancelled by reduction does"
-        );
-    }
-
-    #[rstest]
-    fn test_order_query_numeric_venue_order_id_beside_an_omitted_api_order_id() {
-        let rows = vec![
-            order_row(8, 7, 31, "O-Y"),
-            completed_row_without_api_order_id(9, 40, "O-X"),
-        ];
-        let query = OrderQuery {
-            client_order_id: Some(ClientOrderId::from("O-X")),
-            venue_order_id: Some(VenueOrderId::from("8")),
-            ib_client_id: 7,
-        };
-
-        let report = query
-            .select_report(&rows, false, parse_resolved_row)
-            .unwrap()
+        make_unresolved_bag(&mut exchanges[2].responses[0]);
+        let command = GenerateOrderStatusReportBuilder::default()
+            .client_order_id(Some(ClientOrderId::from("O-ENTRY")))
+            .venue_order_id(Some(VenueOrderId::from("PERM-10")))
+            .ts_init(UnixNanos::new(1))
+            .build()
             .unwrap();
 
-        assert_eq!(report.venue_order_id, VenueOrderId::from("PERM-40"));
-        assert_eq!(report.client_order_id, Some(ClientOrderId::from("O-X")));
-    }
+        let result = with_report_client(exchanges, async |client| {
+            client.generate_order_status_report(&command).await
+        })
+        .await;
 
-    #[rstest]
-    #[tokio::test]
-    async fn test_order_query_defers_when_a_snapshot_dropped_records(
-        #[values(false, true)] dropped_from_completed: bool,
-    ) {
-        let snapshot = async |data: OrderData, dropped: bool| {
-            let mut items = vec![Ok(SubscriptionItem::Data(Orders::OrderData(data)))];
-            if dropped {
-                items.push(Ok(SubscriptionItem::Notice(ibapi::Notice {
-                    request_id: None,
-                    code: ibapi::SUBSCRIPTION_LAG_CODE,
-                    message: "Subscription lagging".to_string(),
-                    error_time: None,
-                    advanced_order_reject_json: String::new(),
-                })));
-            }
-            IbReportClient::read_order_rows(futures_util::stream::iter(items), Ustr::from("DU123"))
-                .await
-                .unwrap()
-        };
-        let open = snapshot(order_row(1, 7, 11, "O-STOP").data, !dropped_from_completed).await;
-        let completed = snapshot(order_row(2, 7, 12, "O-TAKE").data, dropped_from_completed).await;
-        let (rows, dropped) = OrderRows::combine(open, completed);
-        let query = OrderQuery {
-            client_order_id: Some(ClientOrderId::from("O-STOP")),
-            venue_order_id: Some(VenueOrderId::from("PERM-11")),
-            ib_client_id: 7,
-        };
-
-        assert_eq!(rows.len(), 2);
         assert_eq!(
-            query
-                .select_report(&rows, dropped, parse_resolved_row)
-                .unwrap_err()
-                .to_string(),
-            "IB dropped records from the orders it reported, so order O-STOP, PERM-11 cannot be \
-             ruled out"
+            result.unwrap_err().to_string(),
+            "Failed to resolve completed IB order contract ID 265599 (Spread)",
         );
     }
 
-    #[rstest]
-    #[case::same_permanent_id(order_row(1, 7, 11, "O-A"), order_row(2, 8, 11, "O-B"), true)]
-    #[case::other_permanent_id(order_row(1, 7, 11, "O-A"), order_row(1, 7, 12, "O-A"), false)]
-    #[case::api_order_id_of_one_client(order_row(8, 7, 0, "O-A"), order_row(8, 7, 0, "O-B"), true)]
-    #[case::api_order_id_of_two_clients(
-        order_row(8, 7, 0, "O-A"),
-        order_row(8, 8, 0, "O-A"),
-        false
-    )]
-    #[case::omitted_api_order_id(
-        completed_row_without_api_order_id(7, 0, "O-A"),
-        completed_row_without_api_order_id(7, 0, "O-A"),
-        false
-    )]
-    fn test_order_row_same_order(
-        #[case] row: OrderRow,
-        #[case] other: OrderRow,
-        #[case] expected: bool,
-    ) {
-        assert_eq!(row.same_order(&other), expected);
-    }
-
-    // An open order as IB reports it, with its API order ID at the top level
-    fn order_row(order_id: i32, client_id: i32, perm_id: i64, order_ref: &str) -> OrderRow {
-        OrderRow::new(
-            OrderData {
-                order_id,
-                order: IBOrder {
-                    order_id,
-                    client_id,
-                    perm_id,
-                    order_ref: order_ref.to_string(),
-                    total_quantity: 1.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            false,
-        )
-    }
-
-    // A completed order, whose top-level order ID is unset, with its API order ID on the order
-    fn completed_row(order_id: i32, client_id: i32, perm_id: i64, order_ref: &str) -> OrderRow {
-        let mut row = order_row(order_id, client_id, perm_id, order_ref);
-        row.data.order_id = -1;
-        OrderRow::new(row.data, true)
-    }
-
-    // A completed order with its API order ID omitted
-    fn completed_row_without_api_order_id(
-        client_id: i32,
-        perm_id: i64,
-        order_ref: &str,
-    ) -> OrderRow {
-        completed_row(0, client_id, perm_id, order_ref)
-    }
-
-    // Orders with permanent IDs 10, 20 and 22 have contracts that do not resolve
-    fn parse_resolved_row(row: &OrderRow) -> anyhow::Result<OrderStatusReport> {
-        anyhow::ensure!(
-            ![10, 20, 22].contains(&row.data.order.perm_id),
-            "IB order contract does not resolve"
-        );
-        Ok(order_report(row))
-    }
-
-    fn order_report(row: &OrderRow) -> OrderStatusReport {
-        let order = &row.data.order;
-        OrderStatusReport::new(
-            AccountId::from("IB-DU123"),
-            equity_aapl().id,
-            order_ref_client_order_id(&order.order_ref),
-            ib_venue_order_id(row.api_order_id.unwrap_or(0), order.perm_id),
-            OrderSide::Buy.into(),
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            OrderStatus::Accepted,
-            Quantity::from(1),
-            Quantity::from(0),
-            UnixNanos::default(),
-            UnixNanos::default(),
-            UnixNanos::default(),
-            None,
-        )
-    }
-
-    // Turns an order's AAPL stock contract into a BAG with no legs under an unknown contract ID,
-    // which resolves to no instrument.
     fn make_unresolved_bag(frame: &mut [u8]) {
         replace_frame_bytes(frame, b"\x08\xfe\x9a\x10", b"\x08\xff\x9a\x10");
         replace_frame_bytes(frame, b"\x1a\x03STK", b"\x1a\x03BAG");
@@ -1958,31 +1293,17 @@ mod tests {
         exchanges: Vec<IbExchange>,
         run: impl AsyncFnOnce(&IbReportClient) -> T,
     ) -> T {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(serve_ib_exchanges(listener, exchanges, done_rx));
         let config = InteractiveBrokersInstrumentProviderConfig::default();
         let provider = InteractiveBrokersInstrumentProvider::new(config).unwrap();
         provider.insert_test_instrument(equity_aapl().into(), 265_598, 1);
         let context = IbReportContext::new(Arc::new(provider), AccountId::from("IB-DU123"));
 
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
-            let report_client = IbReportClient::new(
-                Arc::clone(&client),
-                context,
-                Ustr::from("DU123"),
-                Duration::from_secs(2),
-            );
-            let result = run(&report_client).await;
-            client.disconnect().await;
-            done_tx.send(()).unwrap();
-            server.await.unwrap();
-            result
+        with_ib_replay(exchanges, async move |client| {
+            let report_client =
+                IbReportClient::new(client, context, Ustr::from("DU123"), Duration::from_secs(2));
+            run(&report_client).await
         })
         .await
-        .unwrap()
     }
 
     #[derive(Clone, Copy, Debug)]

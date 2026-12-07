@@ -801,11 +801,10 @@ combo order, so startup reconciliation restores those orders even when the node 
 itself. Startup fill reports hold each combo order's combo-level fills. Its leg executions are left out, and
 the leg positions reconcile from IB's position reports.
 
-That load is best effort. A completed order whose contract still does not resolve is left out of the order
-status reports with a warning, and a bounded mass status whose lookback covers it is marked incomplete. An
-open order whose contract does not resolve fails the reports, since the node may hold it. A targeted order
-status query whose IDs do not rule out such a completed order returns an error, so reconciliation retries
-rather than closing the order.
+During startup reconciliation, the adapter logs a warning and skips a completed order whose
+contract it cannot resolve. The adapter marks the mass status incomplete if the order completed
+within the lookback window or its completion time is unknown. An unresolved open order still
+causes an error, as does an unresolved contract in a standalone order status request.
 
 ### Price magnifier
 
