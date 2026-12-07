@@ -1437,6 +1437,33 @@ impl AxHttpClient {
         self.cache_initialized.store(true, Ordering::Release);
     }
 
+    pub(crate) fn cache_fresh_instruments(
+        &self,
+        instruments: &[InstrumentAny],
+    ) -> Vec<InstrumentAny> {
+        let mut accepted = Vec::with_capacity(instruments.len());
+        self.instruments_cache.rcu(|cache| {
+            accepted.clear();
+
+            for instrument in instruments {
+                let symbol = instrument.raw_symbol().inner();
+                if cache
+                    .get(&symbol)
+                    .is_none_or(|current| current.ts_init() <= instrument.ts_init())
+                {
+                    cache.insert(symbol, instrument.clone());
+                    accepted.push(instrument.clone());
+                }
+            }
+        });
+
+        if !accepted.is_empty() {
+            self.cache_initialized.store(true, Ordering::Release);
+        }
+
+        accepted
+    }
+
     /// Caches a single instrument.
     ///
     /// Any existing instrument with the same symbol will be replaced.

@@ -925,6 +925,18 @@ definitions in the producing client's parser caches before emitting
 `DataEvent::Data(Data::Instrument(_))`. For a parser in another task, use a shared cache snapshot or
 confirm that it applied the update.
 
+**Periodic refresh.** Skip unchanged definitions only if every cache can still reject stale
+updates and subscribers can recover missed changes. Keep refresh timestamps needed to reject stale replies.
+`InstrumentAny::same_definition` ignores `ts_event` and `ts_init`. Equality compares IDs only.
+
+**Large instrument caches.**
+
+- Merge each batch with one `AtomicMap::rcu` call per cache to avoid a map copy per insert.
+  Reset collected results if a concurrent write triggers a retry. Publish after `rcu` returns.
+- Use `store` for a full replacement when one writer owns the cache.
+- For large, read-heavy caches that need individual updates, use `Arc<InstrumentAny>` if
+  definitions are costly to clone. Map copies share the definitions. Borrow with `load().get()`.
+
 **Apply in execution.** Execution clients with local instrument state own their subscriptions to
 accepted definitions on the message bus. Use `get_instruments_pattern(venue)` for a single venue.
 Multi-venue clients filter updates using their configured routes. Capture the adapter caches or
@@ -948,6 +960,8 @@ Cover these cases in regression tests.
 
 - **Live changes.** Test a new listing and a precision change without restarting. Verify that
   parsers use each definition and execution receives it.
+- **Filtered refresh.** Verify that caches reject stale replies and restarted execution clients
+  recover missed changes.
 - **Late REST result.** Queue a newer stream update before the REST result and verify that every cache
   keeps the newer definition.
 - **Reset during a fetch.** Verify that the result leaves the caches and event stream untouched.

@@ -257,7 +257,7 @@ pub(crate) fn price_at_precision(price: Price, precision: u8) -> Option<Price> {
 
 /// Returns whether an instrument parse error reports a non-trading venue status.
 ///
-/// Non-trading symbols are routine in full-catalog loads, so callers demote
+/// Non-trading symbols are routine in full instrument loads, so callers demote
 /// these skips to debug unless the symbol was explicitly selected.
 #[must_use]
 pub(crate) fn is_not_trading_error(error: &anyhow::Error) -> bool {

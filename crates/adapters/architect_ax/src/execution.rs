@@ -657,6 +657,13 @@ impl AxExecutionClient {
             ws_orders.cache_instrument(instrument);
         }
     }
+
+    fn cache_startup_instruments(&self, instruments: &[InstrumentAny]) {
+        let accepted = self.http_client.cache_fresh_instruments(instruments);
+        if !accepted.is_empty() {
+            self.ws_orders.cache_instruments(&accepted);
+        }
+    }
 }
 
 #[async_trait(?Send)]
@@ -746,10 +753,7 @@ impl ExecutionClient for AxExecutionClient {
             } else {
                 log::debug!("Loaded {} instruments", instruments.len());
 
-                for instrument in instruments {
-                    self.on_instrument(instrument);
-                }
-
+                self.cache_startup_instruments(&instruments);
                 self.core.set_instruments_initialized();
             }
         }
@@ -3779,12 +3783,49 @@ mod tests {
             consts::{AX_CLIENT_ID, AX_VENUE},
             enums::{AxOrderSide, AxOrderStatus, AxTimeInForce},
         },
-        http::error::AxBuildError,
+        http::{error::AxBuildError, models::AxInstrumentsResponse, parse::parse_instrument},
         websocket::{
             messages::{AxWsOrderExpired, AxWsOrderFilled, AxWsTradeExecution, OrderMetadata},
             orders::OrdersCaches,
         },
     };
+
+    #[rstest]
+    fn test_cache_startup_instruments_preserves_latest_definitions_in_both_caches() {
+        let fixture = include_str!("../test_data/http_get_instruments.json");
+        let response: AxInstrumentsResponse = serde_json::from_str(fixture).unwrap();
+        let mut definition = response.instruments[0].clone();
+        let initial = parse_instrument(&definition, 1.into(), 1.into()).unwrap();
+        definition.tick_size = dec!(0.0002);
+        let update = parse_instrument(&definition, 2.into(), 2.into()).unwrap();
+        definition.tick_size = dec!(0.0003);
+        let stale = parse_instrument(&definition, 1.into(), 1.into()).unwrap();
+        let added = parse_instrument(&response.instruments[1], 2.into(), 2.into()).unwrap();
+
+        let core = ExecutionClientCore::new(
+            TraderId::from("TESTER-001"),
+            *AX_CLIENT_ID,
+            *AX_VENUE,
+            OmsType::Netting,
+            AccountId::from("AX-001"),
+            AccountType::Margin,
+            None,
+            Rc::new(RefCell::new(Cache::default())),
+        );
+
+        let client = AxExecutionClient::new(core, AxExecutionClientConfig::default()).unwrap();
+        AxExecutionClient::apply_instrument(&client.http_client, &client.ws_orders, initial);
+        client.cache_startup_instruments(&[update.clone(), stale, added.clone()]);
+        for expected in [update, added] {
+            let symbol = expected.raw_symbol().inner();
+            let http = client.http_client.get_instrument(&symbol).unwrap();
+            let ws = client.ws_orders.get_cached_instrument(&symbol).unwrap();
+            assert!(http.same_definition(&expected));
+            assert_eq!(http.ts_init(), expected.ts_init());
+            assert!(ws.same_definition(&expected));
+            assert_eq!(ws.ts_init(), expected.ts_init());
+        }
+    }
 
     #[rstest]
     fn test_gate_errors_emit_domain_rejections() {

@@ -2591,7 +2591,7 @@ async fn instrument_startup_and_fresh_requests_return_exact_selections() {
 
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
 #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
-async fn instrument_startup_failure_preserves_the_entire_previous_catalog() {
+async fn instrument_startup_failure_preserves_instrument_cache() {
     let (no_id, no_body, yes_id, _) = binary_metadata_pair();
     let (peer, config) = start_peer(vec![
         (200, "", EXCHANGES.to_owned()),
@@ -2708,7 +2708,7 @@ async fn fresh_instrument_failures_preserve_prior_definition() {
 
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
 #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
-async fn duplicate_startup_outcome_tokens_preserve_the_entire_previous_catalog() {
+async fn duplicate_startup_outcome_tokens_preserve_instrument_cache() {
     let (no_id, no_body, yes_id, yes_body) = binary_metadata_pair();
     let alias_id = "ALIAS_NO";
     let mut alias: serde_json::Value = serde_json::from_str(&no_body).unwrap();

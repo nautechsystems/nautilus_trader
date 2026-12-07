@@ -727,19 +727,19 @@ config = HyperliquidDataClientConfig(
 
 Each filter accepts a string or a list of strings and matches case-insensitively. An instrument must match
 one value in every active filter. Omitted filters and empty lists impose no restriction. A configuration
-that matches no instruments loads an empty catalog.
+that matches no instruments leaves the instrument cache empty.
 
 In Python, use a list for multiple values. A `None`, `set`, or `frozenset` value inside `filters` becomes
-a string and can produce an empty catalog. Omit an inactive filter key or pass an empty list. For example,
+a string and can leave the instrument cache empty. Omit an inactive filter key or pass an empty list. For example,
 use `{"kinds": "spot"}` to load spot markets.
 
 Bootstrap, periodic refresh, and instrument requests apply the filters after fetching venue metadata.
 Requests with both `start` and `end` unset also publish new or changed matching definitions. A request
 for an excluded instrument returns a failed completion.
 
-When refreshed metadata stops matching, the instrument leaves catalog replay and the all-dex context
-feed. Existing subscriptions retain their parsing context. A filter exclusion does not signal a
-venue removal.
+When refreshed metadata stops matching, the client omits the instrument from subscription replay
+and removes it from the all-dex context feed. Existing subscriptions retain their parsing context.
+A filter exclusion does not signal a venue removal.
 
 Include instruments with open orders or positions covered by startup reconciliation. An unresolved
 report can prevent startup. See [instrument availability](../concepts/execution/reconciliation.md#instrument-availability).
@@ -760,7 +760,7 @@ Each refresh:
 Set `update_instruments_interval_mins=0` to disable periodic refresh for the data client. Data requests
 and reconnects still fetch metadata.
 
-The execution client loads its private instrument catalog at bootstrap and refreshes definitions for
+The execution client fills its instrument caches at bootstrap and refreshes definitions for
 its configured products every minute, independently of the data filters. Account activity before a
 new market is discovered can leave execution reports incomplete until the next refresh.
 
@@ -2174,7 +2174,7 @@ separate weights and request limits therefore remain outside this adapter's limi
 | `book_feed`                              | `l2Book`  | Fixed book source: documented `l2Book` snapshots or the web application's compact `l2` feed.         |
 | `update_instruments_interval_mins`       | `60`      | Interval (minutes) between instrument refreshes. `0` disables periodic refresh.                      |
 | `transport_backend`                      | `Sockudo` | WebSocket transport backend.                                                                         |
-| `instrument_provider`                    | `None`    | Filters for the [instrument universe](#instrument-loading). `None` loads the full catalog.           |
+| `instrument_provider`                    | `None`    | Filters for the [instrument universe](#instrument-loading). `None` applies no filters.               |
 
 For `request_instrument` and `request_instruments`, `http_timeout_secs` also bounds the entire
 request, including time waiting for another instrument refresh. Failed refreshes, missing requested

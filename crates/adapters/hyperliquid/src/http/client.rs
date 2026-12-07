@@ -4809,8 +4809,8 @@ fn cache_coin_aliases(
     // `cache_alias_for_symbol` keeps the two rules co-located so
     // every caller derives the same key.
     //
-    // Spot balances name the base token. Use the catalog's pair priority even
-    // when a filtered data client caches a different pair first.
+    // Spot balances name the base token. Use the same pair priority as spot metadata
+    // parsing, even when a filtered data client caches a different pair first.
     if let Some(alias_ustr) =
         cache_alias_for_symbol(full_symbol.as_str()).map(|alias| Ustr::from(alias.as_str()))
     {
@@ -6281,7 +6281,7 @@ mod tests {
     #[case::canonical_priority(true, 99)]
     #[case::pair_index_priority(false, 232)]
     #[tokio::test]
-    async fn test_spot_position_follows_catalog_pair_priority(
+    async fn test_spot_position_uses_pair_priority(
         #[case] canonical: bool,
         #[case] other_index: u32,
     ) {
