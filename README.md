@@ -698,3 +698,7 @@ Use of this software is subject to the [Disclaimer](https://nautilustrader.io/le
 
 ![nautechsystems](https://github.com/nautechsystems/nautilus_trader/raw/develop/assets/ns-logo.png "nautechsystems")
 <img src="https://github.com/nautechsystems/nautilus_trader/raw/develop/assets/ferris.png" alt="Ferris" width="128">
+
+## Related MCP server
+
+- [US Treasury Fiscal Data MCP](https://mcpstamp.com/free-servers/us-treasury-fiscal-data-mcp/) provides zero-key access to Treasury yield curves, federal debt, and auction rates for macro trading research.
