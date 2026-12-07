@@ -17,7 +17,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
     },
 };
 
@@ -35,6 +35,7 @@ pub(super) struct Peer {
     pub(super) market: Arc<Mutex<Option<Value>>>,
     pub(super) requests: Arc<AtomicUsize>,
     pub(super) fail_requests: Arc<AtomicUsize>,
+    pub(super) fail_status: Arc<AtomicU16>,
     pub(super) request_paths: Arc<Mutex<Vec<String>>>,
     pub(super) confirm: Arc<AtomicBool>,
     pub(super) early: Arc<AtomicBool>,
@@ -71,6 +72,8 @@ impl Peer {
         let requests = Arc::new(AtomicUsize::new(0));
         let fail_requests = Arc::new(AtomicUsize::new(0));
         let failing = Arc::clone(&fail_requests);
+        let fail_status = Arc::new(AtomicU16::new(503));
+        let failing_status = Arc::clone(&fail_status);
         let request_paths = Arc::new(Mutex::new(Vec::new()));
         let paths = Arc::clone(&request_paths);
         let version = Arc::clone(&revision);
@@ -98,6 +101,7 @@ impl Peer {
                         let version = Arc::clone(&version);
                         let count = Arc::clone(&count);
                         let failing = Arc::clone(&failing);
+                        let failing_status = Arc::clone(&failing_status);
                         let response_release = Arc::clone(&response_release);
                         let request_observed = Arc::clone(&request_observed);
                         let responses = Arc::clone(&responses);
@@ -120,11 +124,20 @@ impl Peer {
                                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                                 .is_ok()
                             {
+                                let status = failing_status.load(Ordering::SeqCst);
+                                let reason = match status {
+                                    400 => "Bad Request",
+                                    401 => "Unauthorized",
+                                    403 => "Forbidden",
+                                    404 => "Not Found",
+                                    429 => "Too Many Requests",
+                                    _ => "Service Unavailable",
+                                };
                                 let body = r#"{"error":{"code":"service_unavailable","message":"temporary outage"}}"#;
                                 let _ = stream
                                     .write_all(
                                         format!(
-                                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                                             body.len()
                                         )
                                         .as_bytes(),
@@ -359,6 +372,7 @@ impl Peer {
             market,
             requests,
             fail_requests,
+            fail_status,
             request_paths,
             confirm,
             early,

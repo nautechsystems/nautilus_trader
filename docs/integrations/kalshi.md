@@ -359,24 +359,31 @@ A nonempty starting `cursor` is rejected.
 
 ### Metadata refreshes
 
-At startup, `connect()` waits synchronously for fresh instrument definitions before streaming begins.
+At startup, `connect()` waits synchronously for fresh instrument definitions and any selected-market
+refreshes triggered before `Ready` before streaming begins.
 
 After startup, lifecycle recovery runs in the background so WebSocket quotes, trades, and
 synchronized order book updates continue flowing without blocking on REST. Published market status
 can lag while background recovery is in progress.
 
-- **Triggers**: Selected `market_lifecycle_v2` notifications trigger a background refresh for that
-  instrument; WebSocket generation changes, lifecycle subscription acknowledgments, lifecycle
-  sequence gaps, and the periodic refresh timer run full scans across selected markets.
-- **Coalescing**: Overlapping `market_lifecycle_v2` notifications for an instrument coalesce into the
-  active refresh plus at most one follow-up refresh. Overlapping recovery triggers never interrupt an
-  active full scan before it reaches later markets; instead they coalesce into one follow-up scan
-  once the current scan finishes, resetting the periodic timer upon completion.
+- **Triggers and gap ordering**: Selected `market_lifecycle_v2` notifications trigger a background
+  refresh for that instrument; WebSocket generation changes, lifecycle subscription acknowledgments,
+  lifecycle sequence gaps, and the periodic refresh timer run full scans across selected markets.
+  After startup, any lifecycle frame that reveals a `market_lifecycle_v2` sequence gap is checked
+  against the recovered REST metadata before being applied.
+- **Coalescing**: REST reads for the same market coalesce across full scans, lifecycle
+  notifications, and settlement rechecks so at most one read is active per market (with at most one
+  queued follow-up read). Overlapping recovery triggers never interrupt an active full scan before it
+  reaches later markets; instead they coalesce into one follow-up scan once the current scan
+  finishes, resetting the periodic timer upon completion.
 - **Transient REST failures and retries**: Background refreshes log transient HTTP and transport
-  failures (such as `429`, `5xx`, network, or retry-budget errors) and retry with bounded delays
-  (`250 ms`, `500 ms`, `1 s`, `2 s`) while market data continues flowing.
-- **Fatal metadata errors**: Non-transient failures (including rejected market admission and
-  conflicting final settlement data) are treated as errors and stop the stream.
+  failures (such as `429`, `500`, `502`-`504`, network, timeout, or retry-budget errors) and keep
+  the affected market pending on bounded backoff (`250 ms`, `500 ms`, `1 s`, `2 s`, capped at
+  `5 s`) while allowing active full scans to advance immediately to later markets and keeping market
+  data flowing.
+- **Fatal metadata errors**: Non-transient HTTP response errors (such as `4xx` or `501`), decode
+  errors, rejected market admission, and conflicting final settlement data across scans, lifecycle
+  notifications, and settlement rechecks are treated as errors and stop the stream.
 
 ## Market data
 
