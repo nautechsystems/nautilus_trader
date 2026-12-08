@@ -104,6 +104,7 @@ Released on TBD (UTC).
 
 - Reduced allocations in trading command dispatch, backtest queue draining, and initial order event lookup
 - Reduced allocations in queued callback dispatch
+- Reduced stack use for empty callback drains
 - Optimized backtest `LAST` and `MID` bar execution by skipping unused trade ID generation
 - Optimized HEDGING portfolio updates with many closed positions when realized PnL needs no currency conversion (#5730)
 - Optimized Architect AX funding rate polling with one poller for all subscribed instruments

@@ -253,10 +253,7 @@ fn drain_with_start(budget: usize, start: impl FnOnce()) -> Result<DrainResult, 
     let status = DISPATCH
         .try_with(|state| {
             let mut state = state.borrow_mut();
-            if let Some(e) = state.error {
-                return Err(e);
-            }
-
+            state.check_failure()?;
             if state.draining || state.clearing || state.depth != 0 || super::access::is_active() {
                 return Ok(Some(DrainStatus::Deferred));
             }
@@ -271,24 +268,29 @@ fn drain_with_start(budget: usize, start: impl FnOnce()) -> Result<DrainResult, 
         })
         .unwrap_or(Ok(Some(DrainStatus::Deferred)));
 
-    let _scope = match status {
-        Ok(None) => DrainScope,
+    match status {
+        Ok(None) => drain_pending(budget, start),
         Ok(Some(status)) => {
             if status != DrainStatus::Empty {
                 start();
             }
 
-            return Ok(DrainResult {
+            Ok(DrainResult {
                 status,
                 delivered: 0,
-            });
+            })
         }
         Err(e) => {
             start();
-            return Err(e);
+            Err(e)
         }
-    };
+    }
+}
 
+// Keep the delivery loop's stack frame off the idle path
+#[inline(never)]
+fn drain_pending(budget: usize, start: impl FnOnce()) -> Result<DrainResult, DispatchError> {
+    let _scope = DrainScope;
     start();
 
     let mut delivered = 0;
@@ -297,9 +299,7 @@ fn drain_with_start(budget: usize, start: impl FnOnce()) -> Result<DrainResult, 
 
     while processed < budget {
         let slot = DISPATCH.with_borrow_mut(|state| {
-            if let Some(e) = state.error {
-                return Err(e);
-            }
+            state.check_failure()?;
 
             Ok(state.pending.front().map(|(_, slot)| slot.clone()))
         })?;
@@ -343,9 +343,7 @@ fn drain_with_start(budget: usize, start: impl FnOnce()) -> Result<DrainResult, 
     }
 
     DISPATCH.with_borrow_mut(|state| {
-        if let Some(e) = state.error {
-            return Err(e);
-        }
+        state.check_failure()?;
 
         Ok(DrainResult {
             status: if state.pending.is_empty() {
@@ -674,6 +672,10 @@ impl Dispatcher {
                         )
                         .saturating_add(usize::from(self.idle_slot.is_some()) * SLOT_BYTES),
                 )
+    }
+
+    fn check_failure(&self) -> Result<(), DispatchError> {
+        self.error.map_or(Ok(()), Err)
     }
 
     fn fail(&mut self, error: DispatchError) {
