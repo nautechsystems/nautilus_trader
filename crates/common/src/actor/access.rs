@@ -43,7 +43,40 @@ use super::{Actor, callbacks_queued};
 use crate::component::ComponentAccessError;
 
 thread_local! {
-    static BORROWED: Rc<RefCell<AHashSet<*const ()>>> = Rc::default();
+    static BORROWED: Rc<RefCell<BorrowedAllocations>> = Rc::default();
+}
+
+#[derive(Debug, Default)]
+struct BorrowedAllocations {
+    first: Option<*const ()>,
+    others: AHashSet<*const ()>,
+}
+
+impl BorrowedAllocations {
+    fn is_empty(&self) -> bool {
+        self.first.is_none() && self.others.is_empty()
+    }
+
+    fn insert(&mut self, address: *const ()) -> bool {
+        if self.first == Some(address) {
+            return false;
+        }
+
+        if self.is_empty() {
+            self.first = Some(address);
+            return true;
+        }
+
+        self.others.insert(address)
+    }
+
+    fn remove(&mut self, address: *const ()) {
+        if self.first == Some(address) {
+            self.first = None;
+        } else {
+            self.others.remove(&address);
+        }
+    }
 }
 
 pub(super) fn is_active() -> bool {
@@ -58,7 +91,7 @@ pub(super) fn is_active() -> bool {
 #[derive(Debug)]
 pub(crate) struct AllocationGuard<T: ?Sized> {
     allocation: Rc<UnsafeCell<T>>,
-    borrowed: Rc<RefCell<AHashSet<*const ()>>>,
+    borrowed: Rc<RefCell<BorrowedAllocations>>,
 }
 
 impl<T: ?Sized> AllocationGuard<T> {
@@ -104,7 +137,7 @@ impl<T: ?Sized> Drop for AllocationGuard<T> {
         // Release before dropping the allocation, whose destructor may acquire other guards
         self.borrowed
             .borrow_mut()
-            .remove(&Rc::as_ptr(&self.allocation).cast::<()>());
+            .remove(Rc::as_ptr(&self.allocation).cast::<()>());
     }
 }
 
@@ -523,6 +556,26 @@ mod tests {
             Some(&"unwind allocation access")
         );
         assert_eq!(*AllocationGuard::acquire(allocation).unwrap(), 67);
+    }
+
+    #[rstest]
+    fn test_checked_access_can_drop_out_of_order() {
+        let first = Rc::new(UnsafeCell::new(1));
+        let second = Rc::new(UnsafeCell::new(2));
+        let first_guard = AllocationGuard::acquire(first.clone()).unwrap();
+        let second_guard = AllocationGuard::acquire(second.clone()).unwrap();
+
+        drop(first_guard);
+        assert!(is_active());
+        assert!(AllocationGuard::acquire(second.clone()).is_none());
+
+        let first_guard = AllocationGuard::acquire(first.clone()).unwrap();
+        drop(second_guard);
+        assert!(is_active());
+        assert!(AllocationGuard::acquire(first).is_none());
+        assert_eq!(*AllocationGuard::acquire(second).unwrap(), 2);
+        drop(first_guard);
+        assert!(!is_active());
     }
 
     #[derive(Debug)]

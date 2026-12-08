@@ -108,6 +108,7 @@ Released on TBD (UTC).
 - Optimized backtest `LAST` and `MID` bar execution by skipping unused trade ID generation
 - Optimized backtest command settlement by skipping empty callback drains
 - Optimized in-order queued callback insertion
+- Optimized checked component access when acquiring the first guard
 - Optimized HEDGING portfolio updates with many closed positions when realized PnL needs no currency conversion (#5730)
 - Optimized Architect AX funding rate polling with one poller for all subscribed instruments
 - Improved Derive market orders to price from the cached quote without a REST request
