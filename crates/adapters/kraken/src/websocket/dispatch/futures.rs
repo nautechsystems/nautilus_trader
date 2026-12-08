@@ -342,9 +342,9 @@ fn cancel_tracked(
         let Some(removal) = applied_filled
             .and_then(|applied| state.take_covered_removal(&client_order_id, applied))
         else {
-            log::debug!(
-                "Deferring cancellation for {client_order_id}: filled={recorded_filled}, \
-                 applied={applied_filled:?}, venue_filled={venue_filled}",
+            log::warn!(
+                "Deferring cancellation for {client_order_id} until its fill reaches the engine: \
+                 filled={recorded_filled}, applied={applied_filled:?}, venue_filled={venue_filled}",
             );
             return;
         };

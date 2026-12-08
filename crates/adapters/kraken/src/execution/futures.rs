@@ -48,7 +48,7 @@ use nautilus_live::{
 use nautilus_model::{
     accounts::AccountAny,
     enums::{AccountType, OmsType, OrderSide, OrderStatus, OrderType},
-    events::{OrderDeniedReason, OrderEventAny, OrderFilled},
+    events::{OrderDeniedReason, OrderEventAny},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TradeId, Venue, VenueOrderId,
     },
@@ -667,8 +667,11 @@ impl KrakenFuturesExecutionClient {
         let emitter = self.emitter.clone();
         let clock = self.clock;
         let handler = TypedHandler::from(move |event: &OrderEventAny| {
-            if let OrderEventAny::Filled(fill) = event {
-                Self::on_applied_fill(&core, &state, &emitter, clock.get_time_ns(), fill);
+            if matches!(
+                event,
+                OrderEventAny::Filled(_) | OrderEventAny::FillVoided(_)
+            ) {
+                Self::on_applied_fill(&core, &state, &emitter, clock.get_time_ns(), event);
             }
         });
 
@@ -677,40 +680,49 @@ impl KrakenFuturesExecutionClient {
     }
 
     /// Passes dispatch the filled quantity the engine holds for a tracked order once the engine
-    /// has applied one of its fills, so a removal parked for a fill that reconciliation applied
-    /// closes the order.
+    /// has applied one of its fills, or voided one, so a removal parked for a fill that
+    /// reconciliation applied closes the order, and one whose fill the engine voided waits.
     fn on_applied_fill(
         core: &ExecutionClientCore,
         state: &WsDispatchState,
         emitter: &ExecutionEventEmitter,
         ts_init: UnixNanos,
-        fill: &OrderFilled,
+        event: &OrderEventAny,
     ) {
-        if fill.account_id != core.account_id || fill.trader_id != core.trader_id {
+        let client_order_id = event.client_order_id();
+
+        if event.account_id() != Some(core.account_id) || event.trader_id() != core.trader_id {
             return;
         }
 
-        let Some(identity) = state.lookup_identity(&fill.client_order_id) else {
+        let Some(identity) = state.lookup_identity(&client_order_id) else {
             return;
         };
 
-        if identity.strategy_id != fill.strategy_id || identity.instrument_id != fill.instrument_id
+        if identity.strategy_id != event.strategy_id()
+            || identity.instrument_id != event.instrument_id()
         {
             return;
         }
 
-        let Some(filled_qty) = core
+        let Some((filled_qty, venue_order_id)) = core
             .cache()
-            .order(&fill.client_order_id)
-            .filter(|order| order.is_duplicate_fill(fill))
-            .map(|order| order.filled_qty())
+            .order(&client_order_id)
+            .filter(|order| match event {
+                OrderEventAny::Filled(fill) => order.is_duplicate_fill(fill),
+                OrderEventAny::FillVoided(void) => order.events().iter().any(|applied| {
+                    matches!(applied, OrderEventAny::FillVoided(applied) if applied.trade_id == void.trade_id)
+                }),
+                _ => false,
+            })
+            .and_then(|order| Some((order.filled_qty(), event.venue_order_id()?)))
         else {
             return;
         };
 
         dispatch::futures::fill_applied(
-            fill.client_order_id,
-            fill.venue_order_id,
+            client_order_id,
+            venue_order_id,
             filled_qty,
             state,
             emitter,

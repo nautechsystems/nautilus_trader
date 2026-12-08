@@ -91,8 +91,8 @@ use nautilus_model::{
         TimeInForce, TrailingOffsetType, TriggerType,
     },
     events::{
-        AccountState, OrderAccepted, OrderDenied, OrderEventAny, OrderEventType, OrderFilled,
-        OrderPendingCancel, OrderRejected, OrderSubmitted, OrderTriggered,
+        AccountState, OrderAccepted, OrderDenied, OrderEventAny, OrderEventType, OrderFillVoided,
+        OrderFilled, OrderPendingCancel, OrderRejected, OrderSubmitted, OrderTriggered,
     },
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
@@ -18161,6 +18161,153 @@ fn futures_applied_order_frame(
         "reason": reason
     })
     .to_string()
+}
+
+/// A cancellation echoing no client order id waits while the engine holds less than its cumulative
+/// filled quantity, as when the engine voided the fill an order query applied.
+#[rstest]
+#[tokio::test]
+async fn test_futures_removal_without_an_echo_waits_once_the_engine_voids_its_fill() {
+    let (addr, state) = start_test_server().await.unwrap();
+    *state.command_responses.lock().await = CommandResponses {
+        submit: OrderCommandResponse::Success,
+        ..Default::default()
+    };
+    let mut harness = futures_harness(addr).await;
+    connect_futures_client(&harness, addr).await;
+    let client_order_id = ClientOrderId::new("futures-applied-001");
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(test_instrument_id())
+        .client_order_id(client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(2))
+        .price(Price::from("27500.5"))
+        .build();
+    let filled_qty_is = |qty: u64| {
+        move |cache: &Cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.filled_qty() == Quantity::from(qty))
+        }
+    };
+
+    harness.submit_via_risk(&order);
+    wait_for_count(&state.submit_request_count, 1).await;
+    state
+        .ws_message_tx
+        .send(futures_applied_order_frame(
+            Some(client_order_id.as_str()),
+            2,
+            0,
+            false,
+            "new_placed_order_by_user",
+        ))
+        .unwrap();
+    assert!(
+        harness
+            .pump_until(Duration::from_secs(5), |cache| {
+                cache
+                    .order(&client_order_id)
+                    .is_some_and(|order| order.status() == OrderStatus::Accepted)
+            })
+            .await,
+        "the placement frame accepts the order"
+    );
+    *state.futures_open_orders_json.lock().await = Some(
+        r#"{"result":"success","openOrders":[{"order_id":"F-APPLIED","symbol":"PI_XBTUSD","side":"buy","orderType":"lmt","limitPrice":27500.5,"unfilledSize":1.0,"receivedTime":"2025-12-08T09:17:17.003Z","status":"partiallyFilled","filledSize":1.0,"reduceOnly":false,"lastUpdateTime":"2025-12-08T09:17:17.003Z"}]}"#
+            .to_string(),
+    );
+    harness
+        .exec_engine()
+        .borrow()
+        .execute(TradingCommand::QueryOrder(QueryOrder::new(
+            test_trader_id(),
+            Some(*KRAKEN_CLIENT_ID),
+            test_strategy_id(),
+            test_instrument_id(),
+            client_order_id,
+            Some(VenueOrderId::from("F-APPLIED")),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        )));
+    assert!(
+        harness
+            .pump_until(Duration::from_secs(5), filled_qty_is(1))
+            .await,
+        "the order query applies the missed fill"
+    );
+    let fill = harness
+        .cache()
+        .borrow()
+        .order(&client_order_id)
+        .unwrap()
+        .events()
+        .into_iter()
+        .find_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some(fill.clone()),
+            _ => None,
+        })
+        .unwrap();
+    // As a venue snapshot showing no fill voids it
+    let void = OrderFillVoided::new(
+        fill.trader_id,
+        fill.strategy_id,
+        fill.instrument_id,
+        fill.client_order_id,
+        fill.venue_order_id,
+        fill.account_id,
+        Ustr::from("SNAPSHOT"),
+        fill.trade_id,
+        fill.last_qty,
+        None,
+        fill.order_side,
+        fill.order_type,
+        fill.last_px,
+        fill.currency,
+        fill.liquidity_side,
+        fill.position_id,
+        None,
+        None,
+        UUID4::new(),
+        fill.ts_event,
+        fill.ts_init,
+        true,
+        false,
+    );
+    harness
+        .exec_engine()
+        .borrow_mut()
+        .process(&OrderEventAny::FillVoided(void));
+    assert!(
+        harness
+            .pump_until(Duration::from_secs(5), filled_qty_is(0))
+            .await,
+        "the engine voids the applied fill"
+    );
+
+    state
+        .ws_message_tx
+        .send(futures_applied_order_frame(
+            None,
+            1,
+            1,
+            true,
+            "cancelled_by_user",
+        ))
+        .unwrap();
+    harness.pump_for(Duration::from_millis(300)).await;
+
+    let cache = harness.cache().borrow();
+    let order = cache.order(&client_order_id).unwrap();
+    assert!(
+        !order.is_closed(),
+        "the cancellation closed the order at {:?}",
+        order.status()
+    );
 }
 
 /// A cancellation echoing no client order id closes the order an earlier update linked once the
