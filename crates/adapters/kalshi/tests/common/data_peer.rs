@@ -44,7 +44,13 @@ pub(super) struct Peer {
     pub(super) release: Arc<tokio::sync::Notify>,
     requested: Arc<tokio::sync::Notify>,
     pub(super) response_gate: Arc<tokio::sync::Semaphore>,
+    pub(super) request_gate: Arc<Mutex<Option<RequestGate>>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+pub(super) struct RequestGate {
+    pub(super) path: String,
+    pub(super) permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl Peer {
@@ -88,6 +94,8 @@ impl Peer {
         ));
 
         let responses = Arc::clone(&response_gate);
+        let request_gate = Arc::new(Mutex::new(None::<RequestGate>));
+        let gated_request = Arc::clone(&request_gate);
 
         let http_task = tokio::spawn(async move {
             let mut pending = tokio::task::JoinSet::new();
@@ -105,6 +113,7 @@ impl Peer {
                         let response_release = Arc::clone(&response_release);
                         let request_observed = Arc::clone(&request_observed);
                         let responses = Arc::clone(&responses);
+                        let gated_request = Arc::clone(&gated_request);
 
                         pending.spawn(async move {
                             let request = read_headers(&mut stream).await;
@@ -153,6 +162,17 @@ impl Peer {
                                 .split_whitespace()
                                 .nth(1)
                                 .unwrap();
+                            let gate = gated_request
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .filter(|gate| gate.path == path)
+                                .map(|gate| Arc::clone(&gate.permits));
+
+                            if let Some(gate) = gate {
+                                gate.acquire().await.unwrap().forget();
+                            }
+
                             paths.lock().unwrap().push(path.to_owned());
                             let fixtures: Value =
                                 serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
@@ -381,6 +401,7 @@ impl Peer {
             release,
             requested,
             response_gate,
+            request_gate,
             tasks: vec![http_task, ws_task],
         }
     }

@@ -111,6 +111,27 @@ impl LifecycleTracker {
         context: &Mutex<HashMap<InstrumentId, BinaryOption>>,
         sender: &EventSender<DataEvent>,
     ) -> anyhow::Result<()> {
+        self.apply_snapshot(instrument, stamp, false, context, sender)
+    }
+
+    pub(super) fn apply_settlement(
+        &self,
+        instrument: BinaryOption,
+        stamp: ReadStamp,
+        context: &Mutex<HashMap<InstrumentId, BinaryOption>>,
+        sender: &EventSender<DataEvent>,
+    ) -> anyhow::Result<()> {
+        self.apply_snapshot(instrument, stamp, true, context, sender)
+    }
+
+    fn apply_snapshot(
+        &self,
+        instrument: BinaryOption,
+        stamp: ReadStamp,
+        settlement_only: bool,
+        context: &Mutex<HashMap<InstrumentId, BinaryOption>>,
+        sender: &EventSender<DataEvent>,
+    ) -> anyhow::Result<()> {
         let snapshot = Snapshot::parse(instrument)?;
         let mut state = self.state.lock().expect("lifecycle lock is not poisoned");
         if stamp.epoch != state.epoch {
@@ -120,7 +141,7 @@ impl LifecycleTracker {
         let observed_serial = state.serial;
         let entry = state.entries.entry(snapshot.instrument.id).or_default();
         let was_finalized = entry.close.is_some();
-        entry.apply(snapshot, stamp.serial, context, sender)?;
+        entry.apply(snapshot, stamp.serial, settlement_only, context, sender)?;
         if !was_finalized && entry.close.is_some() {
             entry.observed_serial = observed_serial;
         }
@@ -266,6 +287,7 @@ impl LifecycleTracker {
         context: &Mutex<HashMap<InstrumentId, BinaryOption>>,
         sender: &EventSender<DataEvent>,
         now: UnixNanos,
+        is_current: impl Fn(InstrumentId) -> bool,
     ) -> anyhow::Result<()> {
         let mut state = self.state.lock().expect("lifecycle lock is not poisoned");
         let context = context.lock().expect("context lock is not poisoned");
@@ -274,8 +296,12 @@ impl LifecycleTracker {
             if (entry.status_demand > 0 || entry.close_demand > 0)
                 && let Some(instrument) = context.get(id)
             {
-                let (market, _) = metadata(instrument)?;
-                entry.emit(&market, *id, instrument.ts_event, now, sender)?;
+                if is_current(*id) {
+                    let (market, _) = metadata(instrument)?;
+                    entry.emit_status(&market, *id, instrument.ts_event, now, sender)?;
+                }
+
+                entry.emit_close(now, sender)?;
             }
         }
 
@@ -387,6 +413,7 @@ impl Entry {
         &mut self,
         mut snapshot: Snapshot,
         serial: u64,
+        settlement_only: bool,
         context: &Mutex<HashMap<InstrumentId, BinaryOption>>,
         sender: &EventSender<DataEvent>,
     ) -> anyhow::Result<()> {
@@ -410,31 +437,38 @@ impl Entry {
             return Ok(());
         }
 
-        let older = self.market_is_older(snapshot.version, serial);
-        let current_revisions =
-            !older && self.accepts_revisions(&snapshot.fingerprint, serial, first_close)?;
-        if !current_revisions && !first_close {
-            return Ok(());
+        if !settlement_only && self.accepts_metadata(&snapshot, serial, first_close)? {
+            return self.apply_metadata(snapshot, serial, context, sender);
         }
 
-        let contradictory =
-            snapshot.version.is_none() && self.unversioned_conflicts(&snapshot.fingerprint);
-        anyhow::ensure!(
-            !contradictory || first_close,
-            "cannot order contradictory unversioned REST metadata after lifecycle evidence"
-        );
-
-        if first_close && (!current_revisions || contradictory) {
-            self.apply_settlement(snapshot, context, sender)?;
-            self.serial = self.serial.max(serial);
-            return Ok(());
+        if first_close {
+            self.apply_settlement(snapshot, serial, settlement_only, context, sender)?;
         }
 
-        if snapshot.close.is_none() && self.close.is_some() {
-            return Ok(());
+        Ok(())
+    }
+
+    fn accepts_metadata(
+        &self,
+        snapshot: &Snapshot,
+        serial: u64,
+        first_close: bool,
+    ) -> anyhow::Result<bool> {
+        if self.market_is_older(snapshot.version, serial)
+            || !self.accepts_revisions(&snapshot.fingerprint, serial, first_close)?
+        {
+            return Ok(false);
         }
 
-        self.apply_metadata(snapshot, serial, context, sender)
+        if snapshot.version.is_none() && self.unversioned_conflicts(&snapshot.fingerprint) {
+            anyhow::ensure!(
+                first_close,
+                "cannot order contradictory unversioned REST metadata after lifecycle evidence"
+            );
+            return Ok(false);
+        }
+
+        Ok(snapshot.close.is_some() || self.close.is_none())
     }
 
     fn replays_settlement(
@@ -597,9 +631,16 @@ impl Entry {
     fn apply_settlement(
         &mut self,
         snapshot: Snapshot,
+        serial: u64,
+        settlement_only: bool,
         context: &Mutex<HashMap<InstrumentId, BinaryOption>>,
         sender: &EventSender<DataEvent>,
     ) -> anyhow::Result<()> {
+        let record_source = !settlement_only
+            || snapshot.version.is_none()
+            || !self
+                .accepts_metadata(&snapshot, serial, true)
+                .unwrap_or(false);
         let current = &self
             .definition
             .as_ref()
@@ -616,7 +657,8 @@ impl Entry {
         instrument.ts_init = current.ts_init.max(snapshot.instrument.ts_init);
         instrument.ts_event = current.ts_event.max(instrument.ts_event);
         self.publish(instrument, &market, &event, context, sender)?;
-        self.settlement_source = Some((snapshot.version, snapshot.fingerprint));
+        self.settlement_source = record_source.then_some((snapshot.version, snapshot.fingerprint));
+        self.serial = self.serial.max(serial);
         self.overlay.retain(|field, _| !settlement_field(field));
         Ok(())
     }
@@ -680,6 +722,18 @@ impl Entry {
         now: UnixNanos,
         sender: &EventSender<DataEvent>,
     ) -> anyhow::Result<()> {
+        self.emit_status(market, id, timestamp, now, sender)?;
+        self.emit_close(now, sender)
+    }
+
+    fn emit_status(
+        &mut self,
+        market: &Market,
+        id: InstrumentId,
+        timestamp: UnixNanos,
+        now: UnixNanos,
+        sender: &EventSender<DataEvent>,
+    ) -> anyhow::Result<()> {
         let status = status(market, id, timestamp, now)?;
 
         let key = (
@@ -696,6 +750,14 @@ impl Entry {
             self.status_sent = Some(key);
         }
 
+        Ok(())
+    }
+
+    fn emit_close(
+        &mut self,
+        now: UnixNanos,
+        sender: &EventSender<DataEvent>,
+    ) -> anyhow::Result<()> {
         if self.close_demand > 0
             && !self.close_sent
             && let Some(mut close) = self.close
@@ -1078,12 +1140,20 @@ mod tests {
         tracker
             .apply(instrument, tracker.begin_read(), &context, &sender)
             .unwrap();
-        tracker.tick(&context, &sender, open).unwrap();
-        tracker.tick(&context, &sender, close).unwrap();
+        let mut output: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        tracker.tick(&context, &sender, open, |_| false).unwrap();
+        assert!(events.try_recv().is_err());
+        tracker.tick(&context, &sender, open, |_| true).unwrap();
+        tracker.tick(&context, &sender, close, |_| true).unwrap();
         tracker
-            .tick(&context, &sender, nanos(market.latest_expiration_time))
+            .tick(
+                &context,
+                &sender,
+                nanos(market.latest_expiration_time),
+                |_| true,
+            )
             .unwrap();
-        let output: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        output.extend(std::iter::from_fn(|| events.try_recv().ok()));
 
         let statuses: Vec<_> = output
             .iter()
@@ -1110,6 +1180,45 @@ mod tests {
         assert_eq!(statuses[1].ts_event, open);
         assert_eq!(statuses[2].ts_event, close);
         assert_eq!(output.len(), 4);
+    }
+
+    #[rstest]
+    fn pending_final_close_is_emitted_while_metadata_is_recovering() {
+        let tracker = LifecycleTracker::default();
+        let (market, event) = source("settled");
+        let now = nanos(market.close_time);
+        let context = Mutex::new(HashMap::new());
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let sender = sender.into();
+        let instrument = parse_instrument(&market, &event, now).unwrap();
+        let id = instrument.id;
+        tracker
+            .apply(instrument, tracker.begin_read(), &context, &sender)
+            .unwrap();
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            DataEvent::Data(Data::Instrument(_))
+        ));
+
+        let mut state = tracker.state.lock().unwrap();
+        state.entries.get_mut(&id).unwrap().close_demand = 1;
+        drop(state);
+
+        tracker.tick(&context, &sender, now, |_| false).unwrap();
+
+        let DataEvent::Data(Data::InstrumentClose(close)) = events.try_recv().unwrap() else {
+            panic!("expected the pending final close");
+        };
+
+        assert_eq!(
+            close,
+            parse_instrument_close(&market, &event, now)
+                .unwrap()
+                .unwrap()
+        );
+
+        tracker.tick(&context, &sender, now, |_| false).unwrap();
+        assert!(events.try_recv().is_err());
     }
 
     #[rstest]
@@ -1418,7 +1527,7 @@ mod tests {
             .subscribe(id, true, false, &context, &sender, now)
             .unwrap();
         tracker
-            .tick(&context, &sender, nanos(market.close_time))
+            .tick(&context, &sender, nanos(market.close_time), |_| true)
             .unwrap();
 
         let DataEvent::Data(Data::InstrumentStatus(status)) = events.try_recv().unwrap() else {
@@ -1463,7 +1572,7 @@ mod tests {
         tracker
             .subscribe(id, true, false, &context, &sender, now)
             .unwrap();
-        tracker.tick(&context, &sender, now).unwrap();
+        tracker.tick(&context, &sender, now, |_| true).unwrap();
 
         let DataEvent::Data(Data::InstrumentClose(close)) = events.try_recv().unwrap() else {
             panic!()
@@ -2130,7 +2239,7 @@ mod tests {
 
         if initial == "initialized" {
             let open = nanos(market.open_time);
-            tracker.tick(&context, &sender, open).unwrap();
+            tracker.tick(&context, &sender, open, |_| true).unwrap();
 
             let DataEvent::Data(Data::InstrumentStatus(status)) = events.try_recv().unwrap() else {
                 panic!("expected clock-driven open")

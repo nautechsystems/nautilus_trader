@@ -53,7 +53,7 @@ use nautilus_model::{
     instruments::{BinaryOption, Instrument, InstrumentAny},
     orderbook::OrderBook,
 };
-use nautilus_network::http::HttpClientError;
+use nautilus_network::retry::RetryError;
 use tokio_util::sync::CancellationToken;
 
 use self::lifecycle::LifecycleTracker;
@@ -956,7 +956,11 @@ impl Session {
                 reads.push(self.read_instrument(id, epoch, cancellation));
             }
 
-            let next_deadline = scheduler.next_deadline();
+            let next_deadline = startup
+                .is_none()
+                .then(|| scheduler.next_deadline())
+                .flatten();
+
             let sleep_fut = async {
                 match next_deadline {
                     Some(deadline) => time::sleep_until(deadline).await,
@@ -968,51 +972,22 @@ impl Session {
                 biased;
                 () = cancellation.cancelled() => return Ok(()),
                 Some(outcome) = reads.next(), if !reads.is_empty() => {
-                    match outcome.result {
-                        Ok((instrument, stamp)) => {
-                            apply_instrument(
-                                &self.lifecycle,
-                                outcome.id,
-                                instrument,
-                                stamp,
-                                &self.context,
-                                &self.sender,
-                            )?;
-
-                            for frame in scheduler.take_gap_frames(outcome.id, outcome.epoch) {
-                                let settled = frame.msg["event_type"] == "settled";
-
-                                if self.receive_lifecycle(&frame)?.is_some()
-                                    && settled
-                                    && !is_market_finalized(&self.context, outcome.id)
-                                {
-                                    scheduler.mark_settled(outcome.id);
-                                }
-                            }
-
-                            let finalized = is_market_finalized(&self.context, outcome.id);
-
-                            if scheduler.on_read_success(outcome.id, finalized) {
-                                refresh_tick.reset();
-                            }
-                        }
-                        Err(e) if !cancellation.is_cancelled() && is_transient_rest_error(&e) => {
-                            let (delay, scan_finished) = scheduler.on_transient_failure(outcome.id);
-                            log::warn!(
-                                "Kalshi background lifecycle refresh transient failure for {}, retrying in {}ms: {e}",
-                                outcome.id,
-                                delay.as_millis(),
-                            );
-
-                            if scan_finished {
-                                refresh_tick.reset();
-                            }
-                        }
-                        Err(e) => return Err(e),
+                    if self.complete_refresh(&mut scheduler, outcome)? {
+                        refresh_tick.reset();
                     }
                     continue;
                 },
-                _ = health_tick.tick() => { anyhow::ensure!(!self.sender.is_closed(), "data event receiver closed"); self.books.monitor(&self.ws_client, &self.tasks); self.lifecycle.tick(&self.context, &self.sender, self.clock.get_time_ns())?; continue; },
+                _ = health_tick.tick() => {
+                    anyhow::ensure!(!self.sender.is_closed(), "data event receiver closed");
+                    self.books.monitor(&self.ws_client, &self.tasks);
+                    self.lifecycle.tick(
+                        &self.context,
+                        &self.sender,
+                        self.clock.get_time_ns(),
+                        |id| scheduler.lifecycle_ready(id),
+                    )?;
+                    continue;
+                },
                 _ = refresh_tick.tick(), if startup.is_none() && !scheduler.scan_in_progress() => {
                     scheduler.enqueue_full_scan();
                     continue;
@@ -1029,12 +1004,11 @@ impl Session {
                 RecoveryAction::Ignore => continue,
                 RecoveryAction::Recover => {
                     if startup.is_some() {
-                        scheduler.clear();
-                        reads.clear();
                         self.refresh(&self.instruments, cancellation).await?;
                     } else {
-                        scheduler.enqueue_full_scan();
+                        scheduler.recover();
                     }
+
                     refresh_tick.reset();
                 }
                 RecoveryAction::Dispatch => {}
@@ -1047,51 +1021,65 @@ impl Session {
                 let _ = startup.send(Ok(()));
             }
 
-            self.books.event(
-                &event,
-                &self.context.lock().expect("context lock is not poisoned"),
-                &self.sender,
-                self.clock.get_time_ns(),
-            )?;
-
-            match event {
-                KalshiWsEvent::Message {
-                    message: KalshiWsMessage::MarketLifecycleV2(data),
-                    ..
-                } => {
-                    if matches!(recovery_action, RecoveryAction::Recover) && startup.is_none() {
-                        if let Some(id) = self.selected_instrument(&data) {
-                            scheduler.defer_gap_frame(id, data);
-                        }
-                    } else if let Some(id) = self.receive_lifecycle(&data)? {
-                        let settled = data.msg["event_type"] == "settled";
-
-                        if startup.is_some() {
-                            if !matches!(recovery_action, RecoveryAction::Recover) {
-                                self.refresh(&[id], cancellation).await?;
-                            }
-
-                            if settled && !is_market_finalized(&self.context, id) {
-                                scheduler.mark_settled(id);
-                            }
-                        } else {
-                            if !matches!(recovery_action, RecoveryAction::Recover) {
-                                scheduler.request_refresh(id);
-                            }
-
-                            if settled && !is_market_finalized(&self.context, id) {
-                                scheduler.mark_settled(id);
-                            }
-                        }
-                    }
-                }
-                KalshiWsEvent::Message { message, .. } => self.dispatch(message)?,
-                KalshiWsEvent::Error { message, .. } => log::warn!("Kalshi WebSocket: {message}"),
-                KalshiWsEvent::Ready { .. }
-                | KalshiWsEvent::BookSequenceGap { .. }
-                | KalshiWsEvent::BookSnapshotRequested { .. } => {}
-            }
+            self.dispatch_event(
+                event,
+                recovery_action,
+                startup.is_some(),
+                &mut scheduler,
+                cancellation,
+            )
+            .await?;
         }
+    }
+
+    async fn dispatch_event(
+        &self,
+        event: KalshiWsEvent,
+        recovery: RecoveryAction,
+        starting: bool,
+        scheduler: &mut RefreshScheduler,
+        cancellation: &CancellationToken,
+    ) -> anyhow::Result<()> {
+        self.books.event(
+            &event,
+            &self.context.lock().expect("context lock is not poisoned"),
+            &self.sender,
+            self.clock.get_time_ns(),
+        )?;
+
+        match event {
+            KalshiWsEvent::Message {
+                message: KalshiWsMessage::MarketLifecycleV2(data),
+                ..
+            } => {
+                let Some(id) = self.selected_instrument(&data) else {
+                    return Ok(());
+                };
+
+                let recovering = matches!(recovery, RecoveryAction::Recover);
+
+                if starting {
+                    self.observe_lifecycle(id, &data)?;
+                    if !recovering {
+                        self.refresh(&[id], cancellation).await?;
+                    }
+
+                    self.schedule_settlement(scheduler, id, &data);
+                } else if let Some((epoch, data)) = scheduler.defer_lifecycle(id, data, recovering)
+                {
+                    self.observe_lifecycle(id, &data)?;
+                    scheduler.verify_lifecycle(id, epoch);
+                    self.schedule_settlement(scheduler, id, &data);
+                }
+            }
+            KalshiWsEvent::Message { message, .. } => self.dispatch(message)?,
+            KalshiWsEvent::Error { message, .. } => log::warn!("Kalshi WebSocket: {message}"),
+            KalshiWsEvent::Ready { .. }
+            | KalshiWsEvent::BookSequenceGap { .. }
+            | KalshiWsEvent::BookSnapshotRequested { .. } => {}
+        }
+
+        Ok(())
     }
 
     fn selected_instrument(&self, data: &KalshiDataMessage) -> Option<InstrumentId> {
@@ -1101,19 +1089,74 @@ impl Session {
             .copied()
     }
 
-    fn receive_lifecycle(&self, data: &KalshiDataMessage) -> anyhow::Result<Option<InstrumentId>> {
-        let Some(id) = self.selected_instrument(data) else {
-            return Ok(None);
-        };
+    fn complete_refresh(
+        &self,
+        scheduler: &mut RefreshScheduler,
+        outcome: ReadOutcome,
+    ) -> anyhow::Result<bool> {
+        let ReadOutcome { id, epoch, result } = outcome;
+        match result {
+            Ok((instrument, stamp)) => {
+                if scheduler.covers_recovery(epoch) {
+                    apply_instrument(
+                        &self.lifecycle,
+                        id,
+                        instrument,
+                        stamp,
+                        &self.context,
+                        &self.sender,
+                    )?;
+                } else if is_finalized(&instrument) {
+                    self.lifecycle.apply_settlement(
+                        instrument,
+                        stamp,
+                        &self.context,
+                        &self.sender,
+                    )?;
+                }
 
+                while let Some((arrival_epoch, frame)) = scheduler.take_lifecycle(id, epoch) {
+                    self.observe_lifecycle(id, &frame)?;
+                    if arrival_epoch > epoch {
+                        scheduler.verify_lifecycle(id, arrival_epoch);
+                    }
+
+                    self.schedule_settlement(scheduler, id, &frame);
+                }
+
+                Ok(scheduler.on_read_success(id, is_market_finalized(&self.context, id)))
+            }
+            Err(e) if is_transient_rest_error(&e) => {
+                let (delay, finished) = scheduler.on_transient_failure(id);
+                log::warn!(
+                    "Kalshi background lifecycle refresh transient failure for {id}, retrying in {}ms: {e}",
+                    delay.as_millis()
+                );
+                Ok(finished)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn observe_lifecycle(&self, id: InstrumentId, data: &KalshiDataMessage) -> anyhow::Result<()> {
         self.lifecycle.observe(
             id,
             data,
             &self.context,
             &self.sender,
             self.clock.get_time_ns(),
-        )?;
-        Ok(Some(id))
+        )
+    }
+
+    fn schedule_settlement(
+        &self,
+        scheduler: &mut RefreshScheduler,
+        id: InstrumentId,
+        data: &KalshiDataMessage,
+    ) {
+        if data.msg["event_type"] == "settled" && !is_market_finalized(&self.context, id) {
+            scheduler.mark_settled(id);
+        }
     }
 
     async fn read_instrument(
@@ -1307,13 +1350,15 @@ struct ReadOutcome {
 
 #[derive(Default)]
 struct MarketRefresh {
-    in_flight: bool,
+    in_flight: Option<u64>,
     pending_refresh: bool,
     retry_step: usize,
     retry_at: Option<time::Instant>,
     settlement_step: Option<usize>,
     settlement_at: Option<time::Instant>,
-    gap_frames: Vec<(u64, KalshiDataMessage)>,
+    read_epoch: u64,
+    verification_epoch: u64,
+    deferred_lifecycle: VecDeque<(u64, KalshiDataMessage)>,
 }
 
 struct RefreshScheduler {
@@ -1321,9 +1366,12 @@ struct RefreshScheduler {
     markets: HashMap<InstrumentId, MarketRefresh>,
     scan_queue: VecDeque<InstrumentId>,
     scan_active: Option<InstrumentId>,
+    scan_waiting: HashMap<InstrumentId, u64>,
     pending_full_scan: bool,
     launches: VecDeque<(InstrumentId, u64)>,
     epoch: u64,
+    recovery_epoch: u64,
+    scan_epoch: u64,
 }
 
 impl RefreshScheduler {
@@ -1338,29 +1386,27 @@ impl RefreshScheduler {
             markets,
             scan_queue: VecDeque::new(),
             scan_active: None,
+            scan_waiting: HashMap::new(),
             pending_full_scan: false,
             launches: VecDeque::new(),
             epoch: 0,
-        }
-    }
-
-    fn clear(&mut self) {
-        self.scan_queue.clear();
-        self.scan_active = None;
-        self.pending_full_scan = false;
-        self.launches.clear();
-
-        for entry in self.markets.values_mut() {
-            *entry = MarketRefresh::default();
+            recovery_epoch: 0,
+            scan_epoch: 0,
         }
     }
 
     fn scan_in_progress(&self) -> bool {
-        self.scan_active.is_some() || !self.scan_queue.is_empty()
+        self.scan_active.is_some() || !self.scan_queue.is_empty() || !self.scan_waiting.is_empty()
+    }
+
+    fn recover(&mut self) {
+        self.enqueue_full_scan();
+        self.recovery_epoch = self.epoch;
     }
 
     fn enqueue_full_scan(&mut self) {
         self.epoch += 1;
+        self.scan_epoch = self.epoch;
 
         if self.scan_in_progress() {
             self.pending_full_scan = true;
@@ -1373,6 +1419,10 @@ impl RefreshScheduler {
     fn advance_scan(&mut self) -> bool {
         while self.scan_active.is_none() {
             let Some(id) = self.scan_queue.pop_front() else {
+                if !self.scan_waiting.is_empty() {
+                    return false;
+                }
+
                 if std::mem::take(&mut self.pending_full_scan) {
                     self.scan_queue = self.instruments.iter().copied().collect();
                     continue;
@@ -1385,17 +1435,18 @@ impl RefreshScheduler {
                 continue;
             };
 
-            if entry.in_flight {
-                entry.pending_refresh = true;
+            if let Some(epoch) = entry.in_flight {
+                entry.pending_refresh |= epoch < self.scan_epoch;
+                self.scan_waiting.insert(id, self.scan_epoch);
                 continue;
             }
 
-            if entry.retry_at.is_some() {
+            if entry.retry_at.is_some() || entry.read_epoch >= self.scan_epoch {
                 continue;
             }
 
             self.scan_active = Some(id);
-            self.launch(id);
+            self.launch(id, time::Instant::now());
         }
 
         false
@@ -1406,56 +1457,70 @@ impl RefreshScheduler {
             return;
         };
 
-        if entry.in_flight || entry.retry_at.is_some() {
+        if entry.in_flight.is_some() || entry.retry_at.is_some() {
             entry.pending_refresh = true;
         } else {
-            self.launch(id);
+            self.launch(id, time::Instant::now());
         }
     }
 
     fn mark_settled(&mut self, id: InstrumentId) {
-        let Some(entry) = self.markets.get_mut(&id) else {
-            return;
-        };
-
-        if entry.in_flight || entry.retry_at.is_some() {
+        let entry = self.markets.get_mut(&id).expect("selected market");
+        if entry.settlement_step.is_none() {
             entry.settlement_step = Some(0);
-            entry.settlement_at = None;
-        } else {
-            entry.settlement_step = Some(1);
-            entry.settlement_at =
-                Some(time::Instant::now() + Duration::from_millis(SETTLEMENT_RECHECK_DELAYS_MS[0]));
-        }
-    }
-
-    fn defer_gap_frame(&mut self, id: InstrumentId, data: KalshiDataMessage) {
-        if let Some(entry) = self.markets.get_mut(&id) {
-            entry.gap_frames.push((self.epoch, data));
-        }
-    }
-
-    fn take_gap_frames(&mut self, id: InstrumentId, read_epoch: u64) -> Vec<KalshiDataMessage> {
-        let Some(entry) = self.markets.get_mut(&id) else {
-            return Vec::new();
-        };
-
-        if entry.gap_frames.is_empty() {
-            return Vec::new();
-        }
-
-        let mut ready = Vec::new();
-        let mut remaining = Vec::new();
-
-        for (required_epoch, frame) in entry.gap_frames.drain(..) {
-            if read_epoch >= required_epoch {
-                ready.push(frame);
-            } else {
-                remaining.push((required_epoch, frame));
+            if entry.in_flight.is_none() && entry.retry_at.is_none() {
+                entry.schedule_settlement();
             }
         }
+    }
 
-        entry.gap_frames = remaining;
-        ready
+    fn verify_lifecycle(&mut self, id: InstrumentId, epoch: u64) {
+        self.markets
+            .get_mut(&id)
+            .expect("selected market")
+            .verification_epoch = epoch;
+        self.request_refresh(id);
+    }
+
+    fn defer_lifecycle(
+        &mut self,
+        id: InstrumentId,
+        data: KalshiDataMessage,
+        recovering: bool,
+    ) -> Option<(u64, KalshiDataMessage)> {
+        let epoch = if recovering {
+            self.recovery_epoch
+        } else {
+            self.epoch += 1;
+            self.epoch
+        };
+
+        let entry = self.markets.get_mut(&id).expect("selected market");
+        if entry.read_epoch >= entry.lifecycle_epoch(self.recovery_epoch) {
+            return Some((epoch, data));
+        }
+
+        entry.deferred_lifecycle.push_back((epoch, data));
+        None
+    }
+
+    fn take_lifecycle(&mut self, id: InstrumentId, epoch: u64) -> Option<(u64, KalshiDataMessage)> {
+        let entry = self.markets.get_mut(&id).expect("selected market");
+        if epoch < entry.lifecycle_epoch(self.recovery_epoch) {
+            return None;
+        }
+
+        entry.deferred_lifecycle.pop_front()
+    }
+
+    fn lifecycle_ready(&self, id: InstrumentId) -> bool {
+        self.markets
+            .get(&id)
+            .is_some_and(|entry| entry.read_epoch >= entry.lifecycle_epoch(self.recovery_epoch))
+    }
+
+    fn covers_recovery(&self, epoch: u64) -> bool {
+        epoch >= self.recovery_epoch
     }
 
     fn on_read_success(&mut self, id: InstrumentId, finalized: bool) -> bool {
@@ -1463,41 +1528,22 @@ impl RefreshScheduler {
             return false;
         };
 
-        entry.in_flight = false;
+        let completed_epoch = entry.in_flight.take().expect("active read");
+        entry.read_epoch = completed_epoch;
         entry.retry_step = 0;
         entry.retry_at = None;
-
         if finalized {
             entry.settlement_step = None;
             entry.settlement_at = None;
+        } else if entry.settlement_at.is_none() {
+            entry.schedule_settlement();
         }
 
-        let launch_follow_up = if entry.pending_refresh {
-            true
-        } else if !finalized && let Some(step) = entry.settlement_step {
-            if let Some(&delay_ms) = SETTLEMENT_RECHECK_DELAYS_MS.get(step) {
-                entry.settlement_step = Some(step + 1);
-                entry.settlement_at = Some(time::Instant::now() + Duration::from_millis(delay_ms));
-            } else {
-                entry.settlement_step = None;
-                entry.settlement_at = None;
-            }
-
-            false
-        } else {
-            false
-        };
-
-        if launch_follow_up {
-            self.launch(id);
+        if entry.pending_refresh {
+            self.launch(id, time::Instant::now());
         }
 
-        if self.scan_active == Some(id) {
-            self.scan_active = None;
-            return self.advance_scan();
-        }
-
-        false
+        self.finish_scan_read(id, Some(completed_epoch))
     }
 
     fn on_transient_failure(&mut self, id: InstrumentId) -> (Duration, bool) {
@@ -1509,27 +1555,37 @@ impl RefreshScheduler {
         let delay = Duration::from_millis(delay_ms);
 
         if let Some(entry) = self.markets.get_mut(&id) {
-            entry.in_flight = false;
+            entry.in_flight = None;
             entry.retry_step = entry.retry_step.saturating_add(1);
             entry.retry_at = Some(time::Instant::now() + delay);
-            entry.settlement_at = None;
         }
 
-        let scan_finished = if self.scan_active == Some(id) {
-            self.scan_active = None;
-            self.advance_scan()
-        } else {
-            false
-        };
+        (delay, self.finish_scan_read(id, None))
+    }
 
-        (delay, scan_finished)
+    fn finish_scan_read(&mut self, id: InstrumentId, completed_epoch: Option<u64>) -> bool {
+        let waiting = self
+            .scan_waiting
+            .get(&id)
+            .is_some_and(|&needed| completed_epoch.is_none_or(|epoch| epoch >= needed));
+
+        if waiting {
+            self.scan_waiting.remove(&id);
+        }
+
+        if self.scan_active == Some(id) {
+            self.scan_active = None;
+        } else if !waiting {
+            return false;
+        }
+
+        self.advance_scan()
     }
 
     fn next_deadline(&self) -> Option<time::Instant> {
         self.markets
             .values()
-            .flat_map(|entry| [entry.retry_at, entry.settlement_at])
-            .flatten()
+            .filter_map(MarketRefresh::deadline)
             .min()
     }
 
@@ -1538,14 +1594,8 @@ impl RefreshScheduler {
 
         for i in 0..self.instruments.len() {
             let id = self.instruments[i];
-            let due = self.markets.get(&id).is_some_and(|entry| {
-                !entry.in_flight
-                    && (entry.retry_at.is_some_and(|at| at <= cutoff)
-                        || entry.settlement_at.is_some_and(|at| at <= cutoff))
-            });
-
-            if due {
-                self.launch(id);
+            if self.markets[&id].deadline().is_some_and(|at| at <= cutoff) {
+                self.launch(id, cutoff);
             }
         }
     }
@@ -1554,20 +1604,44 @@ impl RefreshScheduler {
         self.launches.drain(..).collect()
     }
 
-    fn launch(&mut self, id: InstrumentId) {
-        let Some(entry) = self.markets.get_mut(&id) else {
+    fn launch(&mut self, id: InstrumentId, now: time::Instant) {
+        let entry = self.markets.get_mut(&id).expect("selected market");
+        debug_assert!(entry.in_flight.is_none());
+        entry.in_flight = Some(self.epoch);
+        entry.pending_refresh = false;
+        entry.retry_at = None;
+        if entry.settlement_at.is_some_and(|deadline| deadline <= now) {
+            entry.settlement_at = None;
+        }
+
+        self.launches.push_back((id, self.epoch));
+    }
+}
+
+impl MarketRefresh {
+    fn lifecycle_epoch(&self, recovery_epoch: u64) -> u64 {
+        recovery_epoch.max(self.verification_epoch)
+    }
+
+    fn deadline(&self) -> Option<time::Instant> {
+        if self.in_flight.is_some() {
+            None
+        } else {
+            self.retry_at.or(self.settlement_at)
+        }
+    }
+
+    fn schedule_settlement(&mut self) {
+        let Some(step) = self.settlement_step else {
             return;
         };
 
-        if entry.in_flight {
-            return;
+        if let Some(&delay) = SETTLEMENT_RECHECK_DELAYS_MS.get(step) {
+            self.settlement_step = Some(step + 1);
+            self.settlement_at = Some(time::Instant::now() + Duration::from_millis(delay));
+        } else {
+            self.settlement_step = None;
         }
-
-        entry.in_flight = true;
-        entry.pending_refresh = false;
-        entry.retry_at = None;
-        entry.settlement_at = None;
-        self.launches.push_back((id, self.epoch));
     }
 }
 
@@ -1579,7 +1653,13 @@ fn is_market_finalized(
         .lock()
         .expect("context lock is not poisoned")
         .get(&id)
-        .and_then(|instrument| instrument.info.as_ref())
+        .is_some_and(is_finalized)
+}
+
+fn is_finalized(instrument: &BinaryOption) -> bool {
+    instrument
+        .info
+        .as_ref()
         .is_some_and(|info| info["market"]["status"] == "finalized")
 }
 
@@ -1589,14 +1669,11 @@ fn is_transient_http_error(error: &KalshiHttpError) -> bool {
     }
 
     match error {
-        KalshiHttpError::Status(status)
-        | KalshiHttpError::Http { status, .. }
-        | KalshiHttpError::Venue { status, .. } => matches!(*status, 429 | 500 | 502..=504),
-        KalshiHttpError::Transport(
-            HttpClientError::TransportError(_) | HttpClientError::TimeoutError(_),
-        )
-        | KalshiHttpError::Network(_)
-        | KalshiHttpError::Retry { .. } => true,
+        KalshiHttpError::Network(_)
+        | KalshiHttpError::Retry {
+            reason: RetryError::ElapsedBudgetExceeded { .. },
+            ..
+        } => true,
         KalshiHttpError::Discovery(inner) | KalshiHttpError::AfterSend(inner) => {
             is_transient_http_error(inner)
         }
@@ -1683,7 +1760,10 @@ mod tests {
 
     use nautilus_common::testing::wait_until_async;
     use nautilus_core::UnixNanos;
-    use nautilus_model::enums::{InstrumentCloseType, MarketStatusAction};
+    use nautilus_model::{
+        data::{BookOrder, TradeTick},
+        enums::{BookAction, InstrumentCloseType, MarketStatusAction, OrderSide},
+    };
     use rstest::rstest;
     use serde_json::Value;
 
@@ -2249,6 +2329,7 @@ mod tests {
             clock,
             sender.clone(),
         ));
+
         let (ws_client, _events) = KalshiWebSocketClient::new(peer.config.clone()).unwrap();
         let tasks = TaskGroup::new();
 
@@ -2272,6 +2353,12 @@ mod tests {
             clock,
             refresh_interval: Duration::from_secs(60),
         };
+
+        if matches!(trigger, NonBlockingRefreshTrigger::Recovery) {
+            session.books.subscribe(id, None).unwrap();
+            session.books.replay(&session.ws_client).unwrap();
+        }
+
         session
             .lifecycle
             .subscribe(
@@ -2338,6 +2425,7 @@ mod tests {
                         }),
                     })
                     .unwrap();
+
                 0
             }
             NonBlockingRefreshTrigger::SequenceGap => {
@@ -2355,6 +2443,7 @@ mod tests {
                         }),
                     })
                     .unwrap();
+
                 0
             }
             NonBlockingRefreshTrigger::Recovery => {
@@ -2367,8 +2456,13 @@ mod tests {
             .await
             .unwrap();
 
+        if matches!(trigger, NonBlockingRefreshTrigger::Recovery) {
+            assert_book_updates_during_recovery(id, trade_generation, &input, &mut output).await;
+        }
+
         let payloads: Value =
             serde_json::from_str(include_str!("../test_data/market_data.json")).unwrap();
+
         let result = tokio::time::timeout(Duration::from_secs(5), async {
             input
                 .send(KalshiWsEvent::Message {
@@ -2383,11 +2477,7 @@ mod tests {
                 })
                 .unwrap();
 
-            loop {
-                if let DataEvent::Data(Data::Trade(tick)) = output.recv().await.unwrap() {
-                    return tick;
-                }
-            }
+            next_trade(&mut output).await
         })
         .await;
 
@@ -2412,6 +2502,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), peer.wait_requests(baseline + 4))
             .await
             .unwrap();
+
         let after_failure_trade = tokio::time::timeout(Duration::from_secs(5), async {
             input
                 .send(KalshiWsEvent::Message {
@@ -2426,13 +2517,10 @@ mod tests {
                 })
                 .unwrap();
 
-            loop {
-                if let DataEvent::Data(Data::Trade(tick)) = output.recv().await.unwrap() {
-                    return tick;
-                }
-            }
+            next_trade(&mut output).await
         })
         .await;
+
         assert_eq!(
             after_failure_trade
                 .expect("queued trade must progress while retry response is held")
@@ -2449,13 +2537,13 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             let mut saw_instrument = false;
             let mut saw_status = false;
-
             while !(saw_instrument && saw_status) {
                 match output.recv().await.unwrap() {
                     DataEvent::Data(Data::Instrument(instrument)) => {
                         let InstrumentAny::BinaryOption(instrument) = *instrument else {
                             panic!("expected a Kalshi binary option");
                         };
+
                         assert_eq!(instrument.description.unwrap().as_str(), "revision-1");
                         saw_instrument = true;
                     }
@@ -2491,6 +2579,105 @@ mod tests {
         );
     }
 
+    async fn next_trade(output: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>) -> TradeTick {
+        loop {
+            if let DataEvent::Data(Data::Trade(tick)) = output.recv().await.unwrap() {
+                return tick;
+            }
+        }
+    }
+
+    async fn assert_book_updates_during_recovery(
+        id: InstrumentId,
+        generation: u64,
+        input: &tokio::sync::mpsc::UnboundedSender<KalshiWsEvent>,
+        output: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    ) {
+        input
+            .send(KalshiWsEvent::Message {
+                generation,
+                message: KalshiWsMessage::Subscribed {
+                    id: 2,
+                    msg: crate::websocket::messages::KalshiSubscribed {
+                        channel: KalshiChannel::OrderbookDelta,
+                        sid: 7,
+                    },
+                },
+            })
+            .unwrap();
+
+        let snapshot = KalshiDataMessage {
+            id: None,
+            sid: 7,
+            seq: Some(10),
+            sending_ts_ms: None,
+            msg: serde_json::json!({
+                "market_ticker": id.symbol.as_str(),
+                "yes_dollars_fp": [["0.21", "4.50"]],
+                "no_dollars_fp": [],
+            }),
+        };
+
+        let delta = KalshiDataMessage {
+            seq: Some(11),
+            msg: serde_json::json!({
+                "market_ticker": id.symbol.as_str(),
+                "side": "yes",
+                "price_dollars": "0.21",
+                "delta_fp": "2.50",
+                "ts_ms": 1_700_000_000_123_u64,
+            }),
+            ..snapshot.clone()
+        };
+
+        for (message, sequence, actions, size) in [
+            (
+                KalshiWsMessage::OrderbookSnapshot(snapshot),
+                10,
+                &[BookAction::Clear, BookAction::Add][..],
+                "4.50",
+            ),
+            (
+                KalshiWsMessage::OrderbookDelta(delta),
+                11,
+                &[BookAction::Update][..],
+                "7.00",
+            ),
+        ] {
+            input
+                .send(KalshiWsEvent::Message {
+                    generation,
+                    message,
+                })
+                .unwrap();
+
+            let event = tokio::time::timeout(Duration::from_secs(5), output.recv())
+                .await
+                .expect("book update must progress while recovery REST is held")
+                .unwrap();
+
+            let DataEvent::Data(Data::BookDeltas(batch)) = event else {
+                panic!("expected book update: {event:?}");
+            };
+
+            assert_eq!(batch.instrument_id, id);
+            assert_eq!(batch.sequence, sequence);
+            assert_eq!(
+                batch
+                    .deltas
+                    .iter()
+                    .map(|delta| delta.action)
+                    .collect::<Vec<_>>(),
+                actions
+            );
+
+            assert_eq!(
+                batch.deltas.last().unwrap().order,
+                BookOrder::new(OrderSide::Buy, "0.21".parse().unwrap(), size.into(), 0),
+            );
+        }
+    }
+
     #[tokio::test]
     async fn overlapping_lifecycle_and_gap_refreshes_coalesce_and_reach_later_markets() {
         let peer = peer::Peer::new().await;
@@ -2513,11 +2700,13 @@ mod tests {
         let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
         let sender: EventSender<DataEvent> = sender.into();
         let clock = get_atomic_clock_realtime();
+
         let provider = Arc::new(KalshiInstrumentProvider::new(
             KalshiHttpClient::new(&peer.config).unwrap(),
             clock,
             sender.clone(),
         ));
+
         let (ws_client, _events) = KalshiWebSocketClient::new(peer.config.clone()).unwrap();
         let tasks = TaskGroup::new();
 
@@ -2639,6 +2828,7 @@ mod tests {
                 })
                 .unwrap();
         }
+
         tokio::task::yield_now().await;
         assert_eq!(peer.requests.load(Ordering::SeqCst), scan_baseline + 1);
 
@@ -2646,15 +2836,15 @@ mod tests {
         peer.response_gate
             .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
 
-        // Expect exactly 2 full scans * 2 markets * 3 calls = 12 HTTP requests (not restarted per gap).
+        // The second market's read already covers the last gap, so only the first is read again.
         tokio::time::timeout(
             Duration::from_secs(5),
-            peer.wait_requests(scan_baseline + 12),
+            peer.wait_requests(scan_baseline + 9),
         )
         .await
         .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(peer.requests.load(Ordering::SeqCst), scan_baseline + 12);
+        assert_eq!(peer.requests.load(Ordering::SeqCst), scan_baseline + 9);
 
         let market_order: Vec<String> = peer
             .request_paths
@@ -2666,13 +2856,13 @@ mod tests {
                     .map(str::to_owned)
             })
             .collect();
+
         assert_eq!(
             market_order,
             vec![
                 first.symbol.as_str(),
                 second.symbol.as_str(),
                 first.symbol.as_str(),
-                second.symbol.as_str(),
             ],
         );
 
@@ -2705,11 +2895,13 @@ mod tests {
         let (sender, _output) = tokio::sync::mpsc::unbounded_channel();
         let sender: EventSender<DataEvent> = sender.into();
         let clock = get_atomic_clock_realtime();
+
         let provider = Arc::new(KalshiInstrumentProvider::new(
             KalshiHttpClient::new(&peer.config).unwrap(),
             clock,
             sender.clone(),
         ));
+
         let (ws_client, _events) = KalshiWebSocketClient::new(peer.config.clone()).unwrap();
         let tasks = TaskGroup::new();
 
@@ -2767,14 +2959,197 @@ mod tests {
         .unwrap();
     }
 
+    #[rstest]
+    #[case::stale_active(false, Some("2026-10-17T03:45:02Z"), "inactive", true)]
+    #[case::newer_final(true, Some("2026-10-17T03:45:02Z"), "finalized", true)]
+    #[case::unversioned_final(true, None, "finalized", false)]
+    #[case::older_final(true, Some("2026-10-17T03:29:59Z"), "finalized", false)]
     #[tokio::test]
-    async fn connect_waits_for_selected_market_lifecycle_refresh_triggered_before_ready() {
+    async fn superseded_refresh_only_publishes_final_evidence(
+        #[case] finalized: bool,
+        #[case] updated_time: Option<&str>,
+        #[case] expected_status: &str,
+        #[case] accepts_metadata: bool,
+    ) {
+        let peer = peer::Peer::new().await;
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../test_data/instruments.json")).unwrap();
+        let mut stale_market = fixtures["definitions"]["live"]["market"].clone();
+        let mut initial = stale_market.clone();
+        initial["status"] = "inactive".into();
+        initial["yes_sub_title"] = "current subtitle".into();
+        stale_market["yes_sub_title"] = "superseded subtitle".into();
+        if let Some(updated_time) = updated_time {
+            stale_market["updated_time"] = updated_time.into();
+        } else {
+            stale_market.as_object_mut().unwrap().remove("updated_time");
+        }
+
+        if finalized {
+            stale_market["status"] = "finalized".into();
+            stale_market["result"] = "yes".into();
+            stale_market["settlement_value_dollars"] = "1.0000".into();
+            stale_market["settlement_ts"] = "2026-10-17T03:45:01.987654Z".into();
+        }
+
+        let market: Market = serde_json::from_value(initial).unwrap();
+        let stale_market: Market = serde_json::from_value(stale_market).unwrap();
+        let event: Event =
+            serde_json::from_value(fixtures["definitions"]["live"]["event"].clone()).unwrap();
+        let initial = parse_instrument(&market, &event, UnixNanos::from(1)).unwrap();
+        let stale = parse_instrument(&stale_market, &event, UnixNanos::from(2)).unwrap();
+        let id = initial.id;
+        let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
+        let sender: EventSender<DataEvent> = sender.into();
+        let clock = get_atomic_clock_realtime();
+
+        let provider = Arc::new(KalshiInstrumentProvider::new(
+            KalshiHttpClient::new(&peer.config).unwrap(),
+            clock,
+            sender.clone(),
+        ));
+
+        let (ws_client, _events) = KalshiWebSocketClient::new(peer.config.clone()).unwrap();
+        let tasks = TaskGroup::new();
+
+        let session = Session {
+            provider,
+            lifecycle: Arc::default(),
+            books: BookSyncTracker::new(&[id], Duration::from_secs(10)),
+            tasks: tasks.spawner().unwrap(),
+            instruments: vec![id],
+            context: Arc::new(Mutex::new(HashMap::new())),
+            demand: Arc::new(Mutex::new(HashMap::new())),
+            sender,
+            connected: Arc::new(AtomicBool::new(true)),
+            ws_client,
+            clock,
+            refresh_interval: Duration::from_secs(60),
+        };
+
+        session
+            .lifecycle
+            .subscribe(
+                id,
+                true,
+                true,
+                &session.context,
+                &session.sender,
+                clock.get_time_ns(),
+            )
+            .unwrap();
+        session
+            .lifecycle
+            .apply(
+                initial,
+                session.lifecycle.begin_read(),
+                &session.context,
+                &session.sender,
+            )
+            .unwrap();
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            DataEvent::Data(Data::Instrument(_))
+        ));
+        let mut scheduler = RefreshScheduler::new(&[id]);
+        scheduler.enqueue_full_scan();
+        assert_eq!(scheduler.drain_launches(), vec![(id, 1)]);
+        let stamp = session.lifecycle.begin_read();
+        assert!(scheduler.lifecycle_ready(id));
+        scheduler.recover();
+        assert!(!scheduler.lifecycle_ready(id));
+
+        let read = ReadOutcome {
+            id,
+            epoch: 1,
+            result: Ok((stale.clone(), stamp)),
+        };
+
+        assert!(!session.complete_refresh(&mut scheduler, read).unwrap());
+        assert_eq!(scheduler.drain_launches(), vec![(id, 2)]);
+        let context = session.context.lock().unwrap();
+        let current = &context[&id];
+        assert_eq!(
+            current.info.as_ref().unwrap()["market"]["status"],
+            expected_status
+        );
+        assert_eq!(current.description.unwrap().as_str(), "current subtitle");
+        drop(context);
+        assert!(!scheduler.lifecycle_ready(id));
+
+        if finalized {
+            assert!(matches!(
+                output.try_recv().unwrap(),
+                DataEvent::Data(Data::Instrument(instrument)) if instrument.id() == id
+            ));
+        }
+
+        if finalized {
+            assert!(matches!(
+                output.try_recv().unwrap(),
+                DataEvent::Data(Data::InstrumentClose(close)) if close.instrument_id == id
+            ));
+        }
+
+        assert!(output.try_recv().is_err());
+
+        let covering_read = ReadOutcome {
+            id,
+            epoch: 2,
+            result: Ok((stale.clone(), session.lifecycle.begin_read())),
+        };
+
+        assert!(
+            session
+                .complete_refresh(&mut scheduler, covering_read)
+                .unwrap()
+        );
+        assert!(scheduler.lifecycle_ready(id));
+
+        if accepts_metadata {
+            let DataEvent::Data(Data::Instrument(instrument)) = output.try_recv().unwrap() else {
+                panic!("expected metadata from the covering read");
+            };
+
+            let InstrumentAny::BinaryOption(instrument) = *instrument else {
+                panic!("expected a Kalshi binary option");
+            };
+
+            assert_eq!(instrument.id, id);
+            assert_eq!(
+                instrument.description.unwrap().as_str(),
+                "superseded subtitle"
+            );
+        } else {
+            let mut replay = stale;
+            let guard = session
+                .lifecycle
+                .response_guard([&mut replay], None)
+                .unwrap();
+            assert_eq!(replay.description.unwrap().as_str(), "current subtitle");
+            drop(guard);
+        }
+
+        assert!(output.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::lifecycle(false)]
+    #[case::settlement_gap(true)]
+    #[tokio::test]
+    async fn connect_waits_for_selected_market_lifecycle_refresh_triggered_before_ready(
+        #[case] settlement_gap: bool,
+    ) {
         let peer = peer::Peer::new().await;
         let fixtures: Value =
             serde_json::from_str(include_str!("../test_data/instruments.json")).unwrap();
         let mut initial_market = fixtures["definitions"]["live"]["market"].clone();
         initial_market["close_time"] = "2099-01-01T00:00:00Z".into();
         initial_market["latest_expiration_time"] = "2099-01-02T00:00:00Z".into();
+        if settlement_gap {
+            initial_market["status"] = "determined".into();
+        }
+
         *peer.market.lock().unwrap() = Some(initial_market);
         let market: Market =
             serde_json::from_value(peer.market.lock().unwrap().clone().unwrap()).unwrap();
@@ -2786,11 +3161,13 @@ mod tests {
         let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
         let sender: EventSender<DataEvent> = sender.into();
         let clock = get_atomic_clock_realtime();
+
         let provider = Arc::new(KalshiInstrumentProvider::new(
             KalshiHttpClient::new(&peer.config).unwrap(),
             clock,
             sender.clone(),
         ));
+
         let (ws_client, _events) = KalshiWebSocketClient::new(peer.config.clone()).unwrap();
         let tasks = TaskGroup::new();
 
@@ -2827,6 +3204,7 @@ mod tests {
                 },
             })
             .unwrap();
+
         tokio::time::timeout(Duration::from_secs(5), peer.wait_requests(3))
             .await
             .unwrap();
@@ -2839,7 +3217,18 @@ mod tests {
 
         let lifecycle_frames: Value =
             serde_json::from_str(include_str!("../test_data/lifecycle.json")).unwrap();
-        let activated = lifecycle_frames["frames"][1].clone();
+
+        let frame = if settlement_gap {
+            lifecycle_frames["frames"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|frame| frame["msg"]["event_type"] == "settled")
+                .unwrap()
+        } else {
+            &lifecycle_frames["frames"][1]
+        };
+
         input
             .send(KalshiWsEvent::Message {
                 generation: 0,
@@ -2847,11 +3236,29 @@ mod tests {
                     id: None,
                     sid: 11,
                     seq: Some(1),
-                    sending_ts_ms: activated["sending_ts_ms"].as_u64(),
-                    msg: activated["msg"].clone(),
+                    sending_ts_ms: frame["sending_ts_ms"].as_u64(),
+                    msg: frame["msg"].clone(),
                 }),
             })
             .unwrap();
+
+        if settlement_gap {
+            let mut msg = frame["msg"].clone();
+            msg["market_ticker"] = "UNSELECTED-MARKET".into();
+            input
+                .send(KalshiWsEvent::Message {
+                    generation: 0,
+                    message: KalshiWsMessage::MarketLifecycleV2(KalshiDataMessage {
+                        id: None,
+                        sid: 11,
+                        seq: Some(3),
+                        sending_ts_ms: frame["sending_ts_ms"].as_u64(),
+                        msg,
+                    }),
+                })
+                .unwrap();
+        }
+
         input.send(KalshiWsEvent::Ready { generation: 0 }).unwrap();
 
         tokio::time::timeout(Duration::from_secs(5), peer.wait_requests(baseline + 1))
@@ -2884,7 +3291,14 @@ mod tests {
                 }
             }
         }
+
         assert!(saw_revision);
+
+        if settlement_gap {
+            tokio::time::timeout(Duration::from_secs(5), peer.wait_requests(baseline + 7))
+                .await
+                .expect("settlement recheck must survive pre-Ready recovery");
+        }
 
         cancellation.cancel();
         tokio::time::timeout(Duration::from_secs(5), run)
@@ -2894,11 +3308,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_startup_gap_frame_is_checked_against_recovered_metadata_before_applying() {
+    async fn lifecycle_frames_wait_for_recovered_metadata_and_keep_sequence_order() {
         let peer = peer::Peer::new().await;
         let fixtures: Value =
             serde_json::from_str(include_str!("../test_data/instruments.json")).unwrap();
         let mut initial_market = fixtures["definitions"]["live"]["market"].clone();
+        initial_market["status"] = "initialized".into();
+        initial_market["open_time"] = "2098-12-31T00:00:00Z".into();
         initial_market["close_time"] = "2099-01-01T00:00:00Z".into();
         initial_market["latest_expiration_time"] = "2099-01-02T00:00:00Z".into();
         *peer.market.lock().unwrap() = Some(initial_market.clone());
@@ -2911,11 +3327,13 @@ mod tests {
         let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
         let sender: EventSender<DataEvent> = sender.into();
         let clock = get_atomic_clock_realtime();
+
         let provider = Arc::new(KalshiInstrumentProvider::new(
             KalshiHttpClient::new(&peer.config).unwrap(),
             clock,
             sender.clone(),
         ));
+
         let (ws_client, _events) = KalshiWebSocketClient::new(peer.config.clone()).unwrap();
         let tasks = TaskGroup::new();
 
@@ -2926,13 +3344,20 @@ mod tests {
             tasks: tasks.spawner().unwrap(),
             instruments: vec![id],
             context: Arc::new(Mutex::new(HashMap::from([(id, instrument)]))),
-            demand: Arc::new(Mutex::new(HashMap::new())),
+            demand: Arc::new(Mutex::new(HashMap::from([(
+                id,
+                Demand {
+                    quotes: 0,
+                    trades: 1,
+                },
+            )]))),
             sender,
             connected: Arc::new(AtomicBool::new(true)),
             ws_client,
             clock,
             refresh_interval: Duration::from_secs(60),
         };
+
         session
             .lifecycle
             .subscribe(
@@ -2963,6 +3388,24 @@ mod tests {
             serde_json::from_str(include_str!("../test_data/lifecycle.json")).unwrap();
         let activated = lifecycle_frames["frames"][1].clone();
 
+        let trade: Value =
+            serde_json::from_str(include_str!("../test_data/market_data.json")).unwrap();
+
+        let send_trade = |seq| {
+            input
+                .send(KalshiWsEvent::Message {
+                    generation: 0,
+                    message: KalshiWsMessage::Trade(KalshiDataMessage {
+                        id: None,
+                        sid: 1,
+                        seq: Some(seq),
+                        sending_ts_ms: None,
+                        msg: trade["trade"].clone(),
+                    }),
+                })
+                .unwrap();
+        };
+
         // Prime sequence 1 on another ticker.
         let mut baseline_frame = activated["msg"].clone();
         baseline_frame["market_ticker"] = "UNSELECTED-MARKET".into();
@@ -2974,7 +3417,7 @@ mod tests {
                     sid: 11,
                     seq: Some(1),
                     sending_ts_ms: None,
-                    msg: baseline_frame,
+                    msg: baseline_frame.clone(),
                 }),
             })
             .unwrap();
@@ -2989,8 +3432,7 @@ mod tests {
         peer.response_gate
             .forget_permits(tokio::sync::Semaphore::MAX_PERMITS);
 
-        // Send a gap-revealing frame (seq 1 -> 3) for the selected market whose timestamp is OLDER
-        // (03:30:01Z) than the recovered REST metadata (03:30:05Z).
+        // The sequence gap is on an unselected market. The next activation is older than REST.
         input
             .send(KalshiWsEvent::Message {
                 generation: 0,
@@ -2998,6 +3440,19 @@ mod tests {
                     id: None,
                     sid: 11,
                     seq: Some(3),
+                    sending_ts_ms: None,
+                    msg: baseline_frame,
+                }),
+            })
+            .unwrap();
+
+        input
+            .send(KalshiWsEvent::Message {
+                generation: 0,
+                message: KalshiWsMessage::MarketLifecycleV2(KalshiDataMessage {
+                    id: None,
+                    sid: 11,
+                    seq: Some(4),
                     sending_ts_ms: Some(1_792_207_801_000),
                     msg: activated["msg"].clone(),
                 }),
@@ -3007,11 +3462,17 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), peer.wait_requests(baseline + 1))
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(
-            output.try_recv().is_err(),
-            "gap-revealing frame must not publish status before recovery REST metadata resolves",
-        );
+        send_trade(1);
+        let event = tokio::time::timeout(Duration::from_secs(5), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let DataEvent::Data(Data::Trade(tick)) = event else {
+            panic!("expected trade during recovery triggered by another market: {event:?}");
+        };
+
+        assert_eq!(tick.instrument_id, id);
 
         peer.response_gate
             .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
@@ -3019,7 +3480,6 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             let mut saw_instrument = false;
             let mut saw_pause = false;
-
             while !(saw_instrument && saw_pause) {
                 match output.recv().await.unwrap() {
                     DataEvent::Data(Data::Instrument(_)) => saw_instrument = true,
@@ -3037,10 +3497,8 @@ mod tests {
         })
         .await
         .unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(output.try_recv().is_err());
 
-        // Now send a NEWER gap frame (seq 3 -> 5, 03:30:10Z > 03:30:05Z) while holding REST.
+        // Now send a NEWER gap frame (seq 4 -> 6, 03:30:10Z > 03:30:05Z) while holding REST.
         let baseline_newer = peer.requests.load(Ordering::SeqCst);
         peer.response_gate
             .forget_permits(tokio::sync::Semaphore::MAX_PERMITS);
@@ -3050,7 +3508,7 @@ mod tests {
                 message: KalshiWsMessage::MarketLifecycleV2(KalshiDataMessage {
                     id: None,
                     sid: 11,
-                    seq: Some(5),
+                    seq: Some(6),
                     sending_ts_ms: Some(1_792_207_810_000),
                     msg: activated["msg"].clone(),
                 }),
@@ -3063,27 +3521,56 @@ mod tests {
         )
         .await
         .unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(
-            output.try_recv().is_err(),
-            "newer gap frame must also wait for recovery REST check before applying",
-        );
+        let mut deactivated = activated["msg"].clone();
+        deactivated["event_type"] = "deactivated".into();
+        deactivated["is_deactivated"] = true.into();
+        input
+            .send(KalshiWsEvent::Message {
+                generation: 0,
+                message: KalshiWsMessage::MarketLifecycleV2(KalshiDataMessage {
+                    id: None,
+                    sid: 11,
+                    seq: Some(7),
+                    sending_ts_ms: Some(1_792_207_810_000),
+                    msg: deactivated,
+                }),
+            })
+            .unwrap();
+
+        send_trade(2);
+        let event = tokio::time::timeout(Duration::from_secs(5), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let DataEvent::Data(Data::Trade(tick)) = event else {
+            panic!("expected trade while lifecycle recovery waits for REST: {event:?}");
+        };
+
+        assert_eq!(tick.instrument_id, id);
 
         peer.response_gate
             .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
 
-        let status = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
+        let actions = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut actions = Vec::new();
+            while actions.len() < 2 {
                 if let DataEvent::Data(Data::InstrumentStatus(status)) =
                     output.recv().await.unwrap()
                 {
-                    return status;
+                    actions.push(status.action);
                 }
             }
+
+            actions
         })
         .await
         .unwrap();
-        assert_eq!(status.action, MarketStatusAction::Trading);
+
+        assert_eq!(
+            actions,
+            [MarketStatusAction::Trading, MarketStatusAction::Pause],
+        );
 
         cancellation.cancel();
         tokio::time::timeout(Duration::from_secs(5), run)
@@ -3118,11 +3605,13 @@ mod tests {
         let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
         let sender: EventSender<DataEvent> = sender.into();
         let clock = get_atomic_clock_realtime();
+
         let provider = Arc::new(KalshiInstrumentProvider::new(
             KalshiHttpClient::new(&peer.config).unwrap(),
             clock,
             sender.clone(),
         ));
+
         let (ws_client, _events) = KalshiWebSocketClient::new(peer.config.clone()).unwrap();
         let tasks = TaskGroup::new();
 
@@ -3255,11 +3744,13 @@ mod tests {
         let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
         let sender: EventSender<DataEvent> = sender.into();
         let clock = get_atomic_clock_realtime();
+
         let provider = Arc::new(KalshiInstrumentProvider::new(
             KalshiHttpClient::new(&peer.config).unwrap(),
             clock,
             sender.clone(),
         ));
+
         let (ws_client, _events) = KalshiWebSocketClient::new(peer.config.clone()).unwrap();
         let tasks = TaskGroup::new();
 
@@ -3295,15 +3786,16 @@ mod tests {
 
         while output.try_recv().is_ok() {}
 
-        // Trigger a scan where `first` suffers 3x503 (entering 250ms backoff). Grant 6 permits
-        // (`3` for `first` failing attempts + `3` for `second`'s successful read), holding
-        // `first`'s retry when its backoff fires, proving `second` updates first!
+        // Hold the first market's retry independently of the second market's read.
         let baseline = peer.requests.load(Ordering::SeqCst);
+        let held_retry = Arc::new(tokio::sync::Semaphore::new(0));
+        *peer.request_gate.lock().unwrap() = Some(peer::RequestGate {
+            path: format!("/trade-api/v2/markets/{}", first.symbol),
+            permits: Arc::clone(&held_retry),
+        });
+
         peer.revision.store(1, Ordering::SeqCst);
         peer.fail_requests.store(3, Ordering::SeqCst);
-        peer.response_gate
-            .forget_permits(tokio::sync::Semaphore::MAX_PERMITS);
-        peer.response_gate.add_permits(6);
 
         input.send(KalshiWsEvent::Ready { generation: 1 }).unwrap();
 
@@ -3315,11 +3807,11 @@ mod tests {
         })
         .await
         .unwrap();
+
         assert_eq!(second_updated.id(), second);
 
-        // `first` is now waiting on retry or held at baseline + 7, and recovers once gate opens.
-        peer.response_gate
-            .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+        held_retry.add_permits(1);
+
         let first_updated = tokio::time::timeout(Duration::from_secs(5), async {
             match output.recv().await.unwrap() {
                 DataEvent::Data(Data::Instrument(inst)) => *inst,
@@ -3328,8 +3820,9 @@ mod tests {
         })
         .await
         .unwrap();
+
         assert_eq!(first_updated.id(), first);
-        assert!(peer.requests.load(Ordering::SeqCst) >= baseline + 9);
+        assert_eq!(peer.requests.load(Ordering::SeqCst), baseline + 9);
 
         cancellation.cancel();
         tokio::time::timeout(Duration::from_secs(5), run)
@@ -3338,7 +3831,7 @@ mod tests {
             .unwrap();
     }
 
-    #[test]
+    #[rstest]
     fn refresh_scheduler_keeps_failed_market_pending_with_bounded_backoff() {
         let first = parse_instrument_id("MARKET-A").unwrap();
         let second = parse_instrument_id("MARKET-B").unwrap();
@@ -3350,7 +3843,6 @@ mod tests {
         // Transient failures progress through 250ms, 500ms, 1000ms, 2000ms, then stay pending
         // at capped 5000ms while allowing the scan to reach `second`.
         let expected_ms = [250, 500, 1_000, 2_000, 5_000, 5_000];
-
         for (idx, expected) in expected_ms.iter().enumerate() {
             let (delay, scan_finished) = scheduler.on_transient_failure(first);
             assert_eq!(delay, Duration::from_millis(*expected));
@@ -3370,6 +3862,172 @@ mod tests {
 
         assert!(!scheduler.on_read_success(first, false));
         assert!(scheduler.next_deadline().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn early_refreshes_preserve_settlement_deadline() {
+        let id = parse_instrument_id("MARKET-A").unwrap();
+        let mut scheduler = RefreshScheduler::new(&[id]);
+        scheduler.mark_settled(id);
+        let deadline = scheduler.next_deadline().unwrap();
+
+        for _ in 0..4 {
+            tokio::time::advance(Duration::from_millis(10)).await;
+            scheduler.request_refresh(id);
+            assert_eq!(scheduler.drain_launches(), vec![(id, 0)]);
+            assert!(!scheduler.on_read_success(id, false));
+            assert_eq!(scheduler.next_deadline(), Some(deadline));
+        }
+
+        tokio::time::advance(deadline - time::Instant::now()).await;
+        scheduler.fire_due(deadline, time::Instant::now());
+        assert_eq!(scheduler.drain_launches(), vec![(id, 0)]);
+        assert!(!scheduler.on_read_success(id, false));
+        assert_eq!(
+            scheduler.next_deadline(),
+            Some(deadline + Duration::from_millis(500)),
+        );
+    }
+
+    #[rstest]
+    #[case::unclassified_rate_limit(429, false)]
+    #[case::service_unavailable(503, true)]
+    fn background_refresh_uses_http_retry_classification(
+        #[case] status: u16,
+        #[case] retryable: bool,
+    ) {
+        assert_eq!(
+            is_transient_http_error(&KalshiHttpError::Status(status)),
+            retryable,
+        );
+    }
+
+    #[rstest]
+    fn pending_full_scan_adopts_current_read() {
+        let id = parse_instrument_id("MARKET-A").unwrap();
+        let mut scheduler = RefreshScheduler::new(&[id]);
+
+        scheduler.enqueue_full_scan();
+        assert_eq!(scheduler.drain_launches(), vec![(id, 1)]);
+
+        scheduler.enqueue_full_scan();
+        scheduler.request_refresh(id);
+        assert!(!scheduler.on_read_success(id, false));
+        assert_eq!(scheduler.drain_launches(), vec![(id, 2)]);
+
+        assert!(scheduler.on_read_success(id, false));
+        assert!(scheduler.drain_launches().is_empty());
+    }
+
+    #[rstest]
+    fn older_reads_do_not_complete_a_periodic_scan() {
+        let first = parse_instrument_id("MARKET-A").unwrap();
+        let second = parse_instrument_id("MARKET-B").unwrap();
+        let mut scheduler = RefreshScheduler::new(&[first, second]);
+
+        scheduler.request_refresh(first);
+        assert_eq!(scheduler.drain_launches(), vec![(first, 0)]);
+
+        scheduler.enqueue_full_scan();
+        assert_eq!(scheduler.drain_launches(), vec![(second, 1)]);
+        assert!(!scheduler.on_read_success(second, false));
+        assert!(scheduler.scan_in_progress());
+
+        assert!(!scheduler.on_read_success(first, false));
+        assert_eq!(scheduler.drain_launches(), vec![(first, 1)]);
+        assert!(scheduler.scan_in_progress());
+
+        assert!(scheduler.on_read_success(first, false));
+        assert!(!scheduler.scan_in_progress());
+    }
+
+    #[rstest]
+    fn follow_up_scan_waits_for_a_coalesced_read() {
+        let first = parse_instrument_id("MARKET-A").unwrap();
+        let second = parse_instrument_id("MARKET-B").unwrap();
+        let mut scheduler = RefreshScheduler::new(&[first, second]);
+
+        scheduler.request_refresh(first);
+        assert_eq!(scheduler.drain_launches(), vec![(first, 0)]);
+        scheduler.enqueue_full_scan();
+        assert_eq!(scheduler.drain_launches(), vec![(second, 1)]);
+        scheduler.recover();
+
+        assert!(!scheduler.on_read_success(second, false));
+        assert!(scheduler.drain_launches().is_empty());
+        assert!(!scheduler.on_read_success(first, false));
+        assert_eq!(scheduler.drain_launches(), vec![(first, 2)]);
+
+        assert!(!scheduler.on_read_success(first, false));
+        assert_eq!(scheduler.drain_launches(), vec![(second, 2)]);
+        assert!(scheduler.on_read_success(second, false));
+    }
+
+    #[rstest]
+    #[case::untimestamped(None)]
+    #[case::timestamped(Some(1_792_207_805_000))]
+    fn lifecycle_verification_gates_replay_until_a_read_covers_it(
+        #[case] sending_ts_ms: Option<u64>,
+    ) {
+        let id = parse_instrument_id("MARKET-A").unwrap();
+        let mut scheduler = RefreshScheduler::new(&[id]);
+
+        let metadata_update = KalshiDataMessage {
+            id: None,
+            sid: 11,
+            seq: Some(1),
+            sending_ts_ms,
+            msg: serde_json::json!({
+                "market_ticker": id.symbol.as_str(),
+                "event_type": "metadata_updated",
+            }),
+        };
+
+        let (epoch, _) = scheduler
+            .defer_lifecycle(id, metadata_update, false)
+            .unwrap();
+        scheduler.verify_lifecycle(id, epoch);
+        assert_eq!(scheduler.drain_launches(), vec![(id, 1)]);
+
+        let pause = KalshiDataMessage {
+            id: None,
+            sid: 11,
+            seq: Some(2),
+            sending_ts_ms: Some(1_792_207_810_000),
+            msg: serde_json::json!({
+                "market_ticker": id.symbol.as_str(),
+                "event_type": "deactivated",
+                "is_deactivated": true,
+            }),
+        };
+
+        let resume = KalshiDataMessage {
+            seq: Some(3),
+            msg: serde_json::json!({
+                "market_ticker": id.symbol.as_str(),
+                "event_type": "deactivated",
+                "is_deactivated": false,
+            }),
+            ..pause
+        };
+
+        assert!(scheduler.defer_lifecycle(id, pause, false).is_none());
+        assert!(scheduler.defer_lifecycle(id, resume, false).is_none());
+        assert!(scheduler.take_lifecycle(id, 0).is_none());
+
+        let (pause_epoch, pause) = scheduler.take_lifecycle(id, 1).unwrap();
+        assert_eq!(pause.seq, Some(2));
+        scheduler.verify_lifecycle(id, pause_epoch);
+        assert!(scheduler.take_lifecycle(id, 1).is_none());
+        assert!(!scheduler.on_read_success(id, false));
+        assert_eq!(scheduler.drain_launches(), vec![(id, 3)]);
+
+        let (resume_epoch, resume) = scheduler.take_lifecycle(id, 3).unwrap();
+        assert_eq!(resume_epoch, 3);
+        assert_eq!(resume.seq, Some(3));
+        assert!(scheduler.take_lifecycle(id, 3).is_none());
+        assert!(!scheduler.on_read_success(id, false));
+        assert!(scheduler.drain_launches().is_empty());
     }
 
     #[rstest]

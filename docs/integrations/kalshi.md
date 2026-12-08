@@ -369,19 +369,21 @@ can lag while background recovery is in progress.
 - **Triggers and gap ordering**: Selected `market_lifecycle_v2` notifications trigger a background
   refresh for that instrument; WebSocket generation changes, lifecycle subscription acknowledgments,
   lifecycle sequence gaps, and the periodic refresh timer run full scans across selected markets.
-  After startup, any lifecycle frame that reveals a `market_lifecycle_v2` sequence gap is checked
-  against the recovered REST metadata before being applied.
+  During recovery, lifecycle frames for each market wait for fresh REST metadata and apply in
+  arrival order. Scheduled status updates also wait for current metadata. Later lifecycle frames
+  wait for REST verification triggered by earlier frames for the same market. A single read can
+  cover several queued frames.
 - **Coalescing**: REST reads for the same market coalesce across full scans, lifecycle
   notifications, and settlement rechecks so at most one read is active per market (with at most one
   queued follow-up read). Overlapping recovery triggers never interrupt an active full scan before it
   reaches later markets; instead they coalesce into one follow-up scan once the current scan
   finishes, resetting the periodic timer upon completion.
 - **Transient REST failures and retries**: Background refreshes log transient HTTP and transport
-  failures (such as `429`, `500`, `502`-`504`, network, timeout, or retry-budget errors) and keep
-  the affected market pending on bounded backoff (`250 ms`, `500 ms`, `1 s`, `2 s`, capped at
-  `5 s`) while allowing active full scans to advance immediately to later markets and keeping market
-  data flowing.
-- **Fatal metadata errors**: Non-transient HTTP response errors (such as `4xx` or `501`), decode
+  failures (such as recognized rate-limit responses, transient server errors, network failures,
+  timeouts, or exhausted retry budgets) and keep the affected market pending on bounded backoff
+  (`250 ms`, `500 ms`, `1 s`, `2 s`, capped at `5 s`). Full scans advance to later markets while
+  market data keeps flowing.
+- **Fatal metadata errors**: Non-transient HTTP response errors (such as `400` or `501`), decode
   errors, rejected market admission, and conflicting final settlement data across scans, lifecycle
   notifications, and settlement rechecks are treated as errors and stop the stream.
 
@@ -536,7 +538,8 @@ Quiet markets do not trigger stale-feed recovery.
 - **Verification**: A `settled` notification triggers REST verification without replacing a prior
   `PostClose` status.
 - **Rechecks** run after 250 milliseconds, 500 milliseconds, 1 second, and 2 seconds while final
-  metadata is pending. The client logs failed rechecks and continues periodic scans.
+  metadata is pending. Earlier reads can confirm settlement without consuming a scheduled recheck.
+  The client retries transient failures with backoff, and permanent metadata errors stop the stream.
 - **Final evidence** applies the final status, result, and settlement fields even if the response
   carries older metadata. The client retains the newer remaining fields.
 - **Repeated final evidence** is deduplicated across explicit reconnects. Conflicting settlement
