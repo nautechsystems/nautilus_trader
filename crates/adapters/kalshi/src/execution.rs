@@ -743,7 +743,6 @@ impl ExecutionClient for KalshiExecutionClient {
         }
 
         if !self.core.is_connected()
-            || !self.ready.load(Ordering::Acquire)
             || !self
                 .ws_client
                 .as_ref()
@@ -757,7 +756,9 @@ impl ExecutionClient for KalshiExecutionClient {
             .lock()
             .expect("private state lock is not poisoned");
 
-        if private.epoch.is_none()
+        if !self.ready.load(Ordering::Acquire)
+            || !private.batches_blocking_admission.is_empty()
+            || private.epoch.is_none()
             || private.epoch
                 != self
                     .ws_client

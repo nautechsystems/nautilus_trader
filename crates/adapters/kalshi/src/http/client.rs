@@ -677,6 +677,7 @@ impl KalshiHttpClient {
         } else {
             Operation::SubmitBatch
         };
+
         let raw = self
             .send_raw(
                 Method::POST,

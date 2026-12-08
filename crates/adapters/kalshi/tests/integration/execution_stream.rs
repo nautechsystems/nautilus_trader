@@ -10593,6 +10593,7 @@ impl BatchPeer {
                 let _ = stream.write_all(body.as_bytes()).await;
                 return;
             }
+
             let response = headers + &body;
             let _ = stream.write_all(response.as_bytes()).await;
         });
@@ -10647,7 +10648,8 @@ impl BatchPeer {
             child,
             fixtures,
             orders,
-            if matches!(mode, "unknown" | "whole-reject") || mode == "partial-unknown" && index > 0
+            if matches!(mode, "unknown" | "whole-reject" | "rate-limited-delayed")
+                || mode == "partial-unknown" && index > 0
             {
                 "unknown"
             } else {
@@ -10949,8 +10951,19 @@ async fn batch_submit_429_rejects_both_children_on_headers_and_releases_locked_c
         let peer = Peer::with_scope(None, 2, 0).await;
         peer.balance.lock().unwrap()["balance_dollars"] = "10.0001".into();
         *peer.batches.mode.lock().unwrap() = "rate-limited-delayed".into();
-        peer.batches.ack_gate.add_permits(1);
         let (harness, mut output, _data) = native_consumer(&peer).await;
+
+        let connected = || {
+            harness
+                .exec_engine()
+                .borrow()
+                .get_client(&harness.client_id())
+                .unwrap()
+                .is_connected()
+        };
+
+        assert!(connected());
+
         let orders: Vec<_> = (0..2)
             .map(|i| {
                 native_order_builder(&harness, &format!("batch-429-{i}"), OrderSide::Buy)
@@ -10960,7 +10973,21 @@ async fn batch_submit_429_rejects_both_children_on_headers_and_releases_locked_c
             })
             .collect();
 
+        // Withhold recovery balances so they cannot restore readiness for the batch
+        peer.balance_gate
+            .forget_permits(peer.balance_gate.available_permits());
         native_list(&harness, &orders);
+        peer.batches.written.notified().await;
+        assert!(!connected());
+        native_wait(&mut output, || {
+            orders.iter().all(|order| {
+                native_status(&harness, order.client_order_id()) == OrderStatus::Submitted
+            }) && native_balance(&harness).locked.as_decimal() == dec("0.18")
+        })
+        .await;
+
+        peer.batches.ack_gate.add_permits(1);
+
         let events = native_wait(&mut output, || {
             orders.iter().all(|order| {
                 native_status(&harness, order.client_order_id()) == OrderStatus::Rejected
@@ -10968,8 +10995,8 @@ async fn batch_submit_429_rejects_both_children_on_headers_and_releases_locked_c
         })
         .await;
 
-        // Both rejections arrived and locked cash is zero while the body is
-        // still withheld: the rejections came from the 429 headers alone.
+        wait_until_async(|| async { connected() }, Duration::from_secs(2)).await;
+
         peer.batches.body_gate.add_permits(1);
 
         let writes = peer.batches.writes.lock().unwrap().clone();
@@ -10980,6 +11007,7 @@ async fn batch_submit_429_rejects_both_children_on_headers_and_releases_locked_c
                 .starts_with("POST /portfolio/events/orders/batched ")
         );
         assert_eq!(writes[0].1["orders"].as_array().unwrap().len(), 2);
+        assert_eq!(peer.orders.lock().unwrap()["orders"], json!([]));
 
         let rejections: Vec<_> = events
             .iter()
@@ -10988,6 +11016,7 @@ async fn batch_submit_429_rejects_both_children_on_headers_and_releases_locked_c
                 _ => None,
             })
             .collect();
+
         assert_eq!(rejections.len(), 2);
 
         for order in &orders {
@@ -11000,6 +11029,9 @@ async fn batch_submit_429_rejects_both_children_on_headers_and_releases_locked_c
         }
 
         assert_eq!(native_balance(&harness).locked.as_decimal(), Decimal::ZERO);
+        peer.balance_gate
+            .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+        native_disconnect(&harness).await;
     })
     .await
     .unwrap();
