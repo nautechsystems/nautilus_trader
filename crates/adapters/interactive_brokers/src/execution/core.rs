@@ -1056,6 +1056,11 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
         true
     }
 
+    fn provides_bulk_position_coverage(&self, instrument_id: InstrumentId) -> bool {
+        self.instrument_provider
+            .has_position_report_coverage(instrument_id)
+    }
+
     fn on_instrument(&mut self, instrument: InstrumentAny) {
         self.instrument_provider
             .update_cached_instrument(instrument);
@@ -1254,7 +1259,7 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
         let session_result = async {
 
         log::debug!("Preloading cached instruments for execution client");
-        self.preload_cached_instruments(client.as_ref()).await;
+        self.preload_cached_instruments(client.as_ref()).await?;
 
         // Get initial next order ID (uses self.ib_client internally)
         log::debug!("Requesting next valid IB order ID");
@@ -2381,8 +2386,13 @@ impl InteractiveBrokersExecutionClient {
 
             // PositionMultiEnd confirms coverage, including contracts omitted because they are flat
             for &instrument_id in positions_affected.difference(&reported_instruments) {
-                let report = context.flat_position_report(instrument_id, ts_now);
-                position_reports.push(report);
+                if self
+                    .instrument_provider
+                    .has_position_report_coverage(instrument_id)
+                {
+                    let report = context.flat_position_report(instrument_id, ts_now);
+                    position_reports.push(report);
+                }
             }
 
             tracing::warn!(

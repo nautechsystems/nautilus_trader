@@ -29,6 +29,7 @@ Released on TBD (UTC).
   current mode. Portfolio margin skips the Rust `futures_leverages` setting
 - Changed Deribit `DeribitHttpError` to add `retry_after` and retry-control variants. Update exhaustive matches
 - Changed Deribit `parse_position_status_report` to return `Result` for an unknown direction or zero-rounded size
+- Changed IB option setup. Use one instrument ID per OCC contract for data and execution (#5623), thanks @jweltmer
 - Changed Kalshi to leave funding and trading status checks to the venue; expect `OrderRejected`, not `OrderDenied`
 - Changed Lighter `DAY` orders to expire at UTC midnight. Submit at least five minutes and one second
   before midnight and use matching expiries across nonzero-expiry legs in native order groups

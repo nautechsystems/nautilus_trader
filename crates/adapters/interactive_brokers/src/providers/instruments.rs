@@ -15,7 +15,14 @@
 
 //! Interactive Brokers instrument provider implementation.
 
-use std::{collections::HashMap, fs, path::Path, str::FromStr, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::Path,
+    str::FromStr,
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::Context;
 use dashmap::{DashMap, mapref::entry::Entry};
@@ -26,6 +33,7 @@ use ibapi::{
 };
 use jiff::{Timestamp, tz::Offset};
 use nautilus_common::{cache::Cache, config::ConfigResult};
+use nautilus_core::Params;
 use nautilus_model::{
     identifiers::{InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
@@ -60,9 +68,27 @@ use crate::{
 /// How long a spread build waits at most for the contract details of legs held without them.
 pub(crate) const HELD_LEG_DETAILS_TIMEOUT: Duration = Duration::from_secs(10);
 
+pub(crate) const OCC_LISTING_BY_ID: &str = "ibOccListingById";
+
 fn is_occ_listing_outside_opra(instrument_id: &InstrumentId) -> bool {
     instrument_id.venue.as_str() != "OPRA"
         && is_canonical_occ_option_symbol(instrument_id.symbol.as_str())
+}
+
+fn is_occ_listing_loaded_by_id(instrument: &InstrumentAny) -> bool {
+    is_occ_listing_outside_opra(&instrument.id())
+        && instrument
+            .info()
+            .and_then(|info| info.get_bool(OCC_LISTING_BY_ID))
+            == Some(true)
+}
+
+fn mark_occ_listing_by_id(instrument: &mut InstrumentAny) {
+    if let InstrumentAny::OptionContract(option) = instrument {
+        let mut info = option.info.as_deref().cloned().unwrap_or_default();
+        info.insert(OCC_LISTING_BY_ID.to_string(), serde_json::Value::Bool(true));
+        option.info = Some(Params::new(info));
+    }
 }
 
 /// Cache structure for persistent instrument caching.
@@ -328,6 +354,42 @@ impl InteractiveBrokersInstrumentProvider {
         count
     }
 
+    pub(crate) fn seed_occ_listing_from_cache(&self, cache: &Cache, instrument_id: &InstrumentId) {
+        self.seed_occ_listing_marker(cache, instrument_id);
+
+        // Read the reporting owner's marker before seeding an alias can replace that owner
+        let contract_id = self
+            .contracts
+            .get(instrument_id)
+            .map(|contract| contract.contract_id)
+            .filter(|id| *id != 0)
+            .or_else(|| {
+                let instrument @ InstrumentAny::OptionContract(_) =
+                    cache.instrument(instrument_id)?
+                else {
+                    return None;
+                };
+
+                contract_from_instrument_info(instrument).map(|contract| contract.contract_id)
+            });
+
+        if let Some(owner) = contract_id.and_then(|id| self.get_instrument_id_by_contract_id(id))
+            && owner != *instrument_id
+        {
+            self.seed_occ_listing_marker(cache, &owner);
+        }
+    }
+
+    fn seed_occ_listing_marker(&self, cache: &Cache, instrument_id: &InstrumentId) {
+        if let Some(instrument) = cache.instrument(instrument_id)
+            && is_occ_listing_loaded_by_id(instrument)
+            && self.instruments.contains_key(instrument_id)
+            && !self.occ_listing_loaded_by_id(*instrument_id)
+        {
+            self.store_instrument_definition(instrument.clone(), false);
+        }
+    }
+
     /// Adds instruments already held by the Nautilus cache into the provider cache.
     ///
     /// This mirrors the Python provider's use of `client._cache` for venue resolution and for
@@ -368,11 +430,12 @@ impl InteractiveBrokersInstrumentProvider {
                 continue;
             };
 
-            if self.cache_received_instrument(
+            if self.cache_instrument(
                 instrument_id,
                 instrument,
-                contract,
-                price_magnifier,
+                None,
+                Some(contract),
+                Some(price_magnifier),
                 force_instrument_update,
             ) {
                 added += 1;
@@ -516,6 +579,49 @@ impl InteractiveBrokersInstrumentProvider {
             .map(|entry| *entry.value())
     }
 
+    pub(crate) fn has_position_report_coverage(&self, instrument_id: InstrumentId) -> bool {
+        self.conflicting_occ_listing_owner(instrument_id).is_none()
+    }
+
+    pub(crate) fn conflicting_occ_listing_owner(
+        &self,
+        instrument_id: InstrumentId,
+    ) -> Option<(i32, InstrumentId)> {
+        self.conflicting_listing_owner(instrument_id)
+            .filter(|(_, owner)| {
+                self.occ_listing_loaded_by_id(instrument_id)
+                    || self.occ_listing_loaded_by_id(*owner)
+            })
+    }
+
+    fn conflicting_listing_owner(
+        &self,
+        instrument_id: InstrumentId,
+    ) -> Option<(i32, InstrumentId)> {
+        let contract_id = self
+            .contracts
+            .get(&instrument_id)
+            .map(|contract| contract.contract_id)
+            .filter(|id| *id != 0)?;
+        let owner = self.get_instrument_id_by_contract_id(contract_id)?;
+        (owner != instrument_id).then_some((contract_id, owner))
+    }
+
+    pub(crate) fn conflicting_occ_execution_owner(
+        &self,
+        instrument_id: InstrumentId,
+    ) -> Option<(InstrumentId, i32, InstrumentId)> {
+        if let Ok(legs) = parse_spread_instrument_id_to_legs(&instrument_id) {
+            return legs.into_iter().find_map(|(leg_id, _)| {
+                self.conflicting_occ_listing_owner(leg_id)
+                    .map(|(contract_id, owner)| (leg_id, contract_id, owner))
+            });
+        }
+
+        self.conflicting_occ_listing_owner(instrument_id)
+            .map(|(contract_id, owner)| (instrument_id, contract_id, owner))
+    }
+
     /// Resolve an instrument ID from an IB contract using provider symbology and venue rules.
     ///
     /// This first checks the provider's contract ID cache, then derives the instrument ID using the
@@ -523,7 +629,8 @@ impl InteractiveBrokersInstrumentProvider {
     ///
     /// # Errors
     ///
-    /// Returns an error if the contract cannot be converted to an instrument ID.
+    /// Returns an error if the contract cannot be converted to an instrument ID or a recovered
+    /// BAG has a leg that conflicts with its position reporting ID.
     pub fn resolve_instrument_id_for_contract(
         &self,
         contract: &Contract,
@@ -531,6 +638,10 @@ impl InteractiveBrokersInstrumentProvider {
         if contract.contract_id != 0
             && let Some(instrument_id) = self.get_instrument_id_by_contract_id(contract.contract_id)
         {
+            if contract.security_type == SecurityType::Spread {
+                self.validate_occ_spread_owner(instrument_id)?;
+            }
+
             return Ok(instrument_id);
         }
 
@@ -561,37 +672,145 @@ impl InteractiveBrokersInstrumentProvider {
     /// # Errors
     ///
     /// Returns an error if the contract has no combo legs, a leg is not cached, or a leg action
-    /// is invalid.
+    /// is invalid. Recovery from a cached spread can also fail if a leg conflicts with its
+    /// position reporting ID.
     pub fn spread_instrument_id_for_contract(
         &self,
         contract: &Contract,
+    ) -> anyhow::Result<InstrumentId> {
+        self.spread_instrument_id_from_leg_contracts(contract, None)
+    }
+
+    pub(crate) fn spread_instrument_id_with_cached_definitions(
+        &self,
+        contract: &Contract,
+        cache: &Cache,
+    ) -> anyhow::Result<InstrumentId> {
+        self.spread_instrument_id_from_leg_contracts(contract, Some(cache))
+    }
+
+    fn spread_instrument_id_from_leg_contracts(
+        &self,
+        contract: &Contract,
+        cache: Option<&Cache>,
     ) -> anyhow::Result<InstrumentId> {
         if contract.combo_legs.is_empty() {
             anyhow::bail!("Cannot resolve BAG contract without combo legs or cached contract ID");
         }
 
-        let mut leg_tuples = Vec::with_capacity(contract.combo_legs.len());
+        let mut contract_legs = contract
+            .combo_legs
+            .iter()
+            .map(|leg| {
+                let action = IbAction::from_str(leg.action.as_str())
+                    .context("Invalid BAG combo leg action")?;
+                let ratio = leg.ratio * action.signed_multiplier();
+                Ok((leg.contract_id, ratio))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
 
-        for combo_leg in &contract.combo_legs {
+        let mapped_id = self.spread_instrument_id_for_mapped_legs(&contract_legs);
+        if let Ok(id) = mapped_id.as_ref()
+            && self.instruments.contains_key(id)
+        {
+            self.validate_occ_spread_owner(*id)?;
+            return Ok(*id);
+        }
+
+        contract_legs.sort_unstable();
+        if let Some(id) = self.cached_spread_instrument_id(&contract_legs, cache) {
+            for (leg_id, _) in parse_spread_instrument_id_to_legs(&id)? {
+                if let Some((contract_id, owner)) = self.conflicting_listing_owner(leg_id) {
+                    anyhow::bail!(
+                        "Cannot reconcile IB BAG {id}: {leg_id} has contract ID {contract_id}, reported under {owner}",
+                    );
+                }
+            }
+
+            return Ok(id);
+        }
+
+        mapped_id
+    }
+
+    fn validate_occ_spread_owner(&self, spread_id: InstrumentId) -> anyhow::Result<()> {
+        if let Some((leg_id, contract_id, owner)) = self.conflicting_occ_execution_owner(spread_id)
+        {
+            anyhow::bail!(
+                "Cannot reconcile IB BAG {spread_id}: {leg_id} has contract ID {contract_id}, reported under {owner}",
+            );
+        }
+
+        Ok(())
+    }
+
+    fn spread_instrument_id_for_mapped_legs(
+        &self,
+        contract_legs: &[(i32, i32)],
+    ) -> anyhow::Result<InstrumentId> {
+        let mut leg_tuples = Vec::with_capacity(contract_legs.len());
+        for &(contract_id, ratio) in contract_legs {
             let leg_instrument_id = self
-                .get_instrument_id_by_contract_id(combo_leg.contract_id)
+                .get_instrument_id_by_contract_id(contract_id)
                 .with_context(|| {
-                    format!(
-                        "Cannot resolve BAG leg con_id {} to cached instrument ID",
-                        combo_leg.contract_id
-                    )
+                    format!("Cannot resolve BAG leg con_id {contract_id} to cached instrument ID")
                 })?;
-
-            let ratio = IbAction::from_str(combo_leg.action.as_str())
-                .context("Invalid BAG combo leg action")?
-                .signed_multiplier()
-                * combo_leg.ratio;
 
             leg_tuples.push((leg_instrument_id, ratio));
         }
 
         create_spread_instrument_id(&leg_tuples)
             .context("Failed to create spread instrument ID from BAG combo legs")
+    }
+
+    fn cached_spread_instrument_id(
+        &self,
+        contract_legs: &[(i32, i32)],
+        cache: Option<&Cache>,
+    ) -> Option<InstrumentId> {
+        let mut spread_ids: HashSet<_> = self
+            .instruments
+            .iter()
+            .filter(|entry| entry.value().is_spread())
+            .map(|entry| *entry.key())
+            .collect();
+
+        if let Some(cache) = cache {
+            // Cached spreads may have a definition before the provider has qualified their BAG
+            spread_ids.extend(cache.instrument_ids(None).into_iter().filter_map(|id| {
+                cache
+                    .instrument(id)
+                    .is_some_and(InstrumentAny::is_spread)
+                    .then_some(*id)
+            }));
+        }
+
+        let mut matches = spread_ids.into_iter().filter(|id| {
+            let Ok(legs) = parse_spread_instrument_id_to_legs(id) else {
+                return false;
+            };
+
+            if legs.len() != contract_legs.len() {
+                return false;
+            }
+
+            let Some(mut cached_legs) = legs
+                .iter()
+                .map(|(id, ratio)| {
+                    let contract = self.contracts.get(id)?;
+                    Some((contract.contract_id, *ratio))
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                return false;
+            };
+
+            cached_legs.sort_unstable();
+            cached_legs == contract_legs
+        });
+
+        let id = matches.next()?;
+        matches.next().is_none().then_some(id)
     }
 
     /// Check if a security type should be filtered.
@@ -1369,13 +1588,13 @@ impl InteractiveBrokersInstrumentProvider {
             // one restored from the cache, is requested for them and keeps its cached definition
             // and contract ID mapping. The request is bounded since IB can leave it open.
             let mut leg = ContractSpecLoad::default();
-            let loaded = if let Some(held_contract_id) =
-                self.held_leg_contract_id(*leg_instrument_id, options)
+
+            let loaded = if let Some(contract) = self.held_leg_contract(*leg_instrument_id, options)
             {
                 let request = self.fetch_held_leg_details(
                     client,
                     *leg_instrument_id,
-                    held_contract_id,
+                    contract,
                     options,
                     filters,
                     &mut leg,
@@ -1397,6 +1616,7 @@ impl InteractiveBrokersInstrumentProvider {
                 )
                 .await
             };
+
             loaded
                 .with_context(|| format!("Failed to load leg instrument: {leg_instrument_id}"))?;
 
@@ -1942,10 +2162,15 @@ impl InteractiveBrokersInstrumentProvider {
             if let Err(e) = completion.with_context(|| {
                 format!("Failed to fetch contract details for {instrument_id} on {exchange}")
             }) {
-                if rows.is_empty() || !options.allow_partial || requires_unique_listing {
+                if rows.is_empty()
+                    || !options.allow_partial
+                    || requires_unique_listing
+                    || is_occ_listing_outside_opra(&instrument_id)
+                {
                     last_error = Some(e);
                     continue;
                 }
+
                 failures.push(format!("{e:#}"));
             }
 
@@ -1965,9 +2190,7 @@ impl InteractiveBrokersInstrumentProvider {
         last_error.map_or_else(|| Ok(Vec::new()), Err)
     }
 
-    // Returns the contract ID of a spread leg held with one but without contract details. A forced
-    // update replaces the leg instead, and a leg held without a contract ID loads as on develop.
-    fn held_leg_contract_id(&self, leg_id: InstrumentId, options: LoadOptions) -> Option<i32> {
+    fn held_leg_contract(&self, leg_id: InstrumentId, options: LoadOptions) -> Option<Contract> {
         if options.force_update
             || !self.instruments.contains_key(&leg_id)
             || self.contract_details.contains_key(&leg_id)
@@ -1975,10 +2198,8 @@ impl InteractiveBrokersInstrumentProvider {
             return None;
         }
 
-        self.contracts
-            .get(&leg_id)
-            .map(|contract| contract.contract_id)
-            .filter(|contract_id| *contract_id != 0)
+        self.instrument_id_to_ib_contract(&leg_id)
+            .filter(|contract| contract.contract_id != 0)
     }
 
     // Adds the contract details of a leg held without them, keeping its cached definition and
@@ -1987,15 +2208,28 @@ impl InteractiveBrokersInstrumentProvider {
         &self,
         client: &ibapi::Client,
         leg_id: InstrumentId,
-        held_contract_id: i32,
+        mut contract: Contract,
         options: LoadOptions,
         filters: Option<&HashMap<String, String>>,
         load: &mut ContractSpecLoad,
     ) -> anyhow::Result<()> {
-        let rows = self
-            .request_instrument_rows(client, leg_id, options, filters, &mut load.failures)
-            .await?;
-        let details = self.single_contract_reply(leg_id, Some(held_contract_id), &rows)?;
+        if let Some(exchange) = filters.and_then(|filters| filters.get("exchange")) {
+            contract.exchange = Exchange::from(exchange.as_str());
+        }
+
+        let held_contract_id = contract.contract_id;
+        let rows = contract_rows_for_load(client, &contract, options, &mut load.failures).await?;
+
+        let details = rows
+            .iter()
+            .find(|details| details.contract.contract_id == held_contract_id)
+            .with_context(|| match rows.first() {
+                Some(details) => format!(
+                    "IB answered {leg_id} with contract ID {}, not its held contract ID {held_contract_id}",
+                    details.contract.contract_id,
+                ),
+                None => format!("IB returned no contract details for {leg_id}"),
+            })?;
 
         self.contracts.insert(leg_id, details.contract.clone());
         self.price_magnifiers
@@ -2005,12 +2239,9 @@ impl InteractiveBrokersInstrumentProvider {
         Ok(())
     }
 
-    // Returns IB's reply when it is one contract: the contract ID held for the instrument if
-    // given, otherwise the contract the instrument ID names.
-    fn single_contract_reply<'a>(
+    fn single_occ_listing_reply<'a>(
         &self,
         instrument_id: InstrumentId,
-        held_contract_id: Option<i32>,
         rows: &'a [ibapi::contracts::ContractDetails],
     ) -> anyhow::Result<&'a ibapi::contracts::ContractDetails> {
         let first = rows
@@ -2018,23 +2249,14 @@ impl InteractiveBrokersInstrumentProvider {
             .with_context(|| format!("IB returned no contract details for {instrument_id}"))?;
 
         for details in rows {
-            let contract_id = details.contract.contract_id;
-
-            if let Some(held_contract_id) = held_contract_id {
-                anyhow::ensure!(
-                    contract_id == held_contract_id,
-                    "IB answered {instrument_id} with contract ID {contract_id}, not its held contract ID {held_contract_id}"
-                );
-            } else {
-                anyhow::ensure!(
-                    contract_id == first.contract.contract_id
-                        && self
-                            .instrument_id_from_contract(&details.contract, instrument_id.venue)
-                            .ok()
-                            == Some(instrument_id),
-                    "IB returned contract details not matching {instrument_id}"
-                );
-            }
+            anyhow::ensure!(
+                details.contract.contract_id == first.contract.contract_id
+                    && self
+                        .instrument_id_from_contract(&details.contract, instrument_id.venue)
+                        .ok()
+                        == Some(instrument_id),
+                "IB returned contract details not matching {instrument_id}"
+            );
         }
 
         Ok(first)
@@ -2053,20 +2275,22 @@ impl InteractiveBrokersInstrumentProvider {
         force_instrument_update: bool,
         load: &mut ContractSpecLoad,
     ) -> anyhow::Result<()> {
-        let details = self.single_contract_reply(instrument_id, None, rows)?;
+        let details = self.single_occ_listing_reply(instrument_id, rows)?;
         if self.is_filtered_sec_type(&details.contract.security_type.to_string()) {
             return Ok(());
         }
 
-        let instrument = self
+        let mut instrument = self
             .parse_contract_detail(details, instrument_id)
             .with_context(|| format!("Failed to parse IB contract details for {instrument_id}"))?;
 
+        mark_occ_listing_by_id(&mut instrument);
         if !self.passes_filter_callable(&instrument)? {
             return Ok(());
         }
 
         let contract_id = details.contract.contract_id;
+
         let store = || {
             self.store_instrument(
                 instrument_id,
@@ -2206,52 +2430,25 @@ impl InteractiveBrokersInstrumentProvider {
             force_instrument_update,
         );
 
-        if contract_id != 0 {
-            self.contract_id_to_instrument_id
-                .insert(contract_id, instrument_id);
-        }
+        self.cache_contract_owner(contract_id, instrument_id);
 
         updated
     }
 
-    // Caches an instrument received rather than loaded from IB: published by a data client or
-    // taken from the Nautilus cache. As when it is requested by instrument ID (see
-    // `cache_occ_listing`), an OCC listing outside OPRA never takes a contract ID another cached
-    // instrument holds, so publishing it cannot move the reports of the listing that holds it.
-    // Any other received instrument maps its contract ID as the latest write.
-    fn cache_received_instrument(
-        &self,
-        instrument_id: InstrumentId,
-        instrument: InstrumentAny,
-        contract: Contract,
-        price_magnifier: i32,
-        force_instrument_update: bool,
-    ) -> bool {
-        if !is_occ_listing_outside_opra(&instrument_id) || contract.contract_id == 0 {
-            return self.cache_instrument(
-                instrument_id,
-                instrument,
-                None,
-                Some(contract),
-                Some(price_magnifier),
-                force_instrument_update,
-            );
+    fn cache_contract_owner(&self, contract_id: i32, instrument_id: InstrumentId) {
+        if contract_id == 0 {
+            return;
         }
 
-        let contract_id = contract.contract_id;
-        let updated = self.store_instrument(
-            instrument_id,
-            instrument,
-            None,
-            Some(contract),
-            Some(price_magnifier),
-            force_instrument_update,
-        );
-
+        // Keep one reporting identity when the ID lookup introduces another listing
         match self.contract_id_to_instrument_id.entry(contract_id) {
-            Entry::Occupied(owner) if self.holds_other(owner.get(), instrument_id) => {
+            Entry::Occupied(owner)
+                if self.holds_other(owner.get(), instrument_id)
+                    && (self.occ_listing_loaded_by_id(instrument_id)
+                        || self.occ_listing_loaded_by_id(*owner.get())) =>
+            {
                 tracing::debug!(
-                    "Cached {instrument_id} without IB contract ID {contract_id}, which {} holds",
+                    "Cached {instrument_id} with IB position reporting under {} for contract ID {contract_id}",
                     owner.get()
                 );
             }
@@ -2259,8 +2456,12 @@ impl InteractiveBrokersInstrumentProvider {
                 entry.insert(instrument_id);
             }
         }
+    }
 
-        updated
+    fn occ_listing_loaded_by_id(&self, instrument_id: InstrumentId) -> bool {
+        self.instruments
+            .get(&instrument_id)
+            .is_some_and(|instrument| is_occ_listing_loaded_by_id(instrument.value()))
     }
 
     fn store_instrument(
@@ -2272,11 +2473,7 @@ impl InteractiveBrokersInstrumentProvider {
         price_magnifier: Option<i32>,
         force_instrument_update: bool,
     ) -> bool {
-        let should_update =
-            force_instrument_update || !self.instruments.contains_key(&instrument_id);
-        if should_update {
-            self.instruments.insert(instrument_id, instrument);
-        }
+        let should_update = self.store_instrument_definition(instrument, force_instrument_update);
 
         if let Some(details) = details {
             self.contracts
@@ -2296,6 +2493,30 @@ impl InteractiveBrokersInstrumentProvider {
         }
 
         should_update
+    }
+
+    fn store_instrument_definition(&self, mut instrument: InstrumentAny, force: bool) -> bool {
+        match self.instruments.entry(instrument.id()) {
+            Entry::Occupied(mut existing) if !force => {
+                if is_occ_listing_loaded_by_id(&instrument)
+                    && !is_occ_listing_loaded_by_id(existing.get())
+                {
+                    mark_occ_listing_by_id(existing.get_mut());
+                }
+
+                false
+            }
+            entry => {
+                if let Entry::Occupied(existing) = &entry
+                    && is_occ_listing_loaded_by_id(existing.get())
+                {
+                    mark_occ_listing_by_id(&mut instrument);
+                }
+
+                entry.insert(instrument);
+                true
+            }
+        }
     }
 
     fn passes_filter_callable(&self, instrument: &InstrumentAny) -> anyhow::Result<bool> {
@@ -2986,13 +3207,12 @@ impl InteractiveBrokersInstrumentProvider {
                     .parse_contract_detail(leg_details, leg_instrument_id)
                     .context("Failed to parse leg instrument")?;
 
-                self.instruments.insert(leg_instrument_id, leg_instrument);
+                self.store_instrument_definition(leg_instrument, true);
                 self.contract_details
                     .insert(leg_instrument_id, leg_details.clone());
                 self.contracts
                     .insert(leg_instrument_id, leg_details.contract.clone());
-                self.contract_id_to_instrument_id
-                    .insert(leg_contract_id, leg_instrument_id);
+                self.cache_contract_owner(leg_contract_id, leg_instrument_id);
                 self.price_magnifiers
                     .insert(leg_instrument_id, leg_details.price_magnifier);
 
@@ -3367,6 +3587,10 @@ mod tests {
         ) {
             self.contract_id_to_instrument_id
                 .insert(contract_id, instrument_id);
+        }
+
+        pub(crate) fn insert_test_contract(&self, instrument_id: InstrumentId, contract: Contract) {
+            self.contracts.insert(instrument_id, contract);
         }
     }
 
@@ -4301,6 +4525,7 @@ mod tests {
                 let leg_id = provider
                     .instrument_id_from_contract(&details.contract, Venue::from(venue))
                     .unwrap();
+
                 let InstrumentAny::OptionContract(mut option) =
                     provider.parse_contract_detail(&details, leg_id).unwrap()
                 else {
@@ -4345,6 +4570,7 @@ mod tests {
         for frame in &mut exchange.responses {
             frame[9] = 0x80 + index;
         }
+
         exchange
     }
 
@@ -4380,6 +4606,75 @@ mod tests {
     }
 
     #[rstest]
+    #[case::same_owner(false, false)]
+    #[case::legacy_conflict(true, false)]
+    #[case::new_occ_conflict(true, true)]
+    fn test_startup_resolves_bag_from_spread_definition_in_nautilus_cache(
+        #[case] conflicting_alias: bool,
+        #[case] qualified_by_id: bool,
+    ) {
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
+        let legs = restore_put_legs(&provider, "XCBO");
+        let (long_leg, long_contract_id, long_strike) = legs[0];
+        let (_, short_contract_id, short_strike) = legs[1];
+
+        let owner = if conflicting_alias {
+            InstrumentId::new(long_leg.symbol, Venue::from("OPRA"))
+        } else {
+            long_leg
+        };
+
+        if conflicting_alias {
+            provider.insert_test_instrument(create_test_instrument(owner), long_contract_id, 1);
+        }
+
+        if qualified_by_id {
+            mark_occ_listing_by_id(provider.instruments.get_mut(&long_leg).unwrap().value_mut());
+        }
+
+        let spread_id = put_spread_id(&legs);
+        let contract = provider
+            .create_bag_contract_from_legs(
+                &[
+                    (put_details(long_contract_id, long_strike), 1),
+                    (put_details(short_contract_id, short_strike), -1),
+                ],
+                Some(spread_id),
+                None,
+            )
+            .unwrap();
+
+        let mut spread = nautilus_model::instruments::stubs::option_spread();
+        spread.id = spread_id;
+        spread.info = Some(create_contract_info(&contract, None));
+
+        let mut cache = Cache::default();
+        cache.add_instrument(spread.into()).unwrap();
+        assert_eq!(provider.seed_from_cache(&cache), 0);
+        let resolved = provider.spread_instrument_id_with_cached_definitions(&contract, &cache);
+
+        if conflicting_alias {
+            assert_eq!(
+                resolved.unwrap_err().to_string(),
+                format!(
+                    "Cannot reconcile IB BAG {spread_id}: {long_leg} has contract ID {long_contract_id}, reported under {owner}",
+                ),
+            );
+        } else {
+            assert_eq!(resolved.unwrap(), spread_id);
+        }
+
+        assert!(provider.find(&spread_id).is_none());
+        assert_eq!(
+            provider.get_instrument_id_by_contract_id(long_contract_id),
+            Some(owner)
+        );
+    }
+
+    #[rstest]
     #[case::cached(false, Some(InstrumentId::from("AAPL.XNAS")))]
     #[case::forced(true, None)]
     #[tokio::test]
@@ -4408,6 +4703,7 @@ mod tests {
             let InstrumentAny::OptionContract(option) = provider.find(&leg_id).unwrap() else {
                 panic!("expected OptionContract");
             };
+
             assert_eq!(option.underlying_instrument_id, expected_underlying);
             assert_eq!(
                 provider
@@ -4422,16 +4718,17 @@ mod tests {
 
     // A leg restored without details while another listing of its contract holds the contract ID
     #[rstest]
-    #[case::opra_leg_alias_holds("OPRA", "XCBO", false, true)]
-    #[case::alias_leg_opra_holds("XCBO", "OPRA", false, true)]
-    #[case::forced_alias_leg_opra_holds("XCBO", "OPRA", true, true)]
-    #[case::alias_leg_without_contract_opra_holds("XCBO", "OPRA", false, false)]
+    #[case::opra_leg_alias_holds("OPRA", "XCBO", false, true, true)]
+    #[case::alias_leg_opra_holds("XCBO", "OPRA", false, true, true)]
+    #[case::forced_alias_leg_opra_holds("XCBO", "OPRA", true, true, false)]
+    #[case::alias_leg_without_contract_opra_holds("XCBO", "OPRA", false, false, false)]
     #[tokio::test]
     async fn test_restored_leg_details_keep_the_contract_id_mapping(
         #[case] leg_venue: &str,
         #[case] owner_venue: &str,
         #[case] force_instrument_update: bool,
         #[case] leg_holds_contract: bool,
+        #[case] position_covered: bool,
     ) {
         let provider = InteractiveBrokersInstrumentProvider::new(
             InteractiveBrokersInstrumentProviderConfig::default(),
@@ -4441,13 +4738,12 @@ mod tests {
         let (leg_id, contract_id, _) = legs[0];
         let owner_id = InstrumentId::new(leg_id.symbol, Venue::from(owner_venue));
         provider.insert_test_instrument(create_test_instrument(owner_id), contract_id, 1);
-
         if !leg_holds_contract {
             provider.contracts.remove(&leg_id);
         }
+
         let spread_id = put_spread_id(&legs);
         let exchanges = put_details_replay(&put_spread_answers(spread_id, &legs));
-
         crate::stubs::with_ib_replay(exchanges, async |client| {
             let loaded = provider
                 .fetch_spread_instrument(&client, spread_id, force_instrument_update, None)
@@ -4457,6 +4753,10 @@ mod tests {
         })
         .await;
 
+        assert_eq!(
+            provider.has_position_report_coverage(leg_id),
+            position_covered
+        );
         assert_eq!(
             provider.get_instrument_id_by_contract_id(contract_id),
             Some(owner_id)
@@ -4474,7 +4774,7 @@ mod tests {
     #[rstest]
     #[case::alias_after_opra(&["OPRA", "XCBO"], &["OPRA"], "OPRA")]
     #[case::smart_after_opra(&["OPRA", "SMART"], &["OPRA"], "OPRA")]
-    #[case::opra_after_alias(&["XCBO", "OPRA"], &["XCBO", "OPRA"], "OPRA")]
+    #[case::opra_after_alias(&["XCBO", "OPRA"], &["XCBO", "OPRA"], "XCBO")]
     #[case::alias_alone(&["XCBO"], &["XCBO"], "XCBO")]
     #[tokio::test]
     async fn test_occ_option_listing_request_takes_only_an_unheld_contract_id(
@@ -4488,7 +4788,6 @@ mod tests {
         .unwrap();
         let symbol = Symbol::from("AAPL  270115P00155000");
         let exchanges = put_details_replay(&vec![vec![PUT_LEGS[0]]; venues.len()]);
-
         crate::stubs::with_ib_replay(exchanges, async |client| {
             for venue in venues {
                 let listing_id = InstrumentId::new(symbol, Venue::from(*venue));
@@ -4513,23 +4812,32 @@ mod tests {
 
         for venue in venues {
             let listing_id = InstrumentId::new(symbol, Venue::from(*venue));
+            let listing = provider.find(&listing_id);
             assert_eq!(
-                provider.find(&listing_id).is_some(),
+                listing.is_some(),
                 loaded_venues.contains(venue),
                 "{listing_id}"
             );
+
+            if let Some(listing) = listing {
+                assert_eq!(
+                    listing
+                        .info()
+                        .and_then(|info| info.get_bool(OCC_LISTING_BY_ID)),
+                    (*venue != "OPRA").then_some(true),
+                );
+            }
         }
+
         assert_eq!(
             provider.get_instrument_id_by_contract_id(12_345),
             Some(InstrumentId::new(symbol, Venue::from(reported_venue)))
         );
     }
 
-    // The ownership check and the cache write are one operation on the map, so an OPRA load
-    // racing the listing's always ends holding the contract ID: it either lands first and the
-    // listing is not loaded, or lands after and takes the contract ID as the latest load
+    // The race leaves the first owner in place, including when the ID lookup wins
     #[rstest]
-    fn test_occ_option_listing_racing_an_opra_load_leaves_opra_holding_the_contract() {
+    fn test_occ_option_listing_racing_an_opra_load_preserves_the_first_owner() {
         let details = opra_option_contract_details(Contract::default());
         let opra_id = InstrumentId::from("AAPL  270115P00155000.OPRA");
         let alias_id = InstrumentId::from("AAPL  270115P00155000.XCBO");
@@ -4554,6 +4862,7 @@ mod tests {
                         )
                         .is_ok()
                 });
+
                 barrier.wait();
                 provider
                     .process_contract_detail(&details, Some(opra_id.venue), false)
@@ -4563,7 +4872,7 @@ mod tests {
 
             assert_eq!(
                 provider.get_instrument_id_by_contract_id(12_345),
-                Some(opra_id)
+                Some(if alias_loaded { alias_id } else { opra_id }),
             );
             assert_eq!(provider.find(&alias_id).is_some(), alias_loaded);
         }
@@ -4598,6 +4907,40 @@ mod tests {
         assert_eq!(provider.count(), 0);
         assert_eq!(provider.get_instrument_id_by_contract_id(12_345), None);
         assert_eq!(provider.get_instrument_id_by_contract_id(12_346), None);
+    }
+
+    #[tokio::test]
+    async fn test_occ_option_listing_request_refuses_incomplete_qualification() {
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
+        let alias_id = InstrumentId::from("AAPL  270115P00155000.XCBO");
+        let mut exchanges = put_details_replay(&[vec![(12_345, 155)]]);
+        exchanges[1].responses[1][4..8].copy_from_slice(&210_i32.to_be_bytes());
+
+        let error = crate::stubs::with_ib_replay(exchanges, async |client| {
+            provider
+                .load_instrument_with_failures(
+                    &client,
+                    alias_id,
+                    None,
+                    Some(HashMap::from([(
+                        "exchange".to_string(),
+                        "CBOE".to_string(),
+                    )])),
+                )
+                .await
+                .unwrap_err()
+        })
+        .await;
+
+        assert_eq!(
+            error.to_string(),
+            format!("Failed to fetch contract details for {alias_id} on CBOE"),
+        );
+        assert!(provider.find(&alias_id).is_none());
+        assert_eq!(provider.get_instrument_id_by_contract_id(12_345), None);
     }
 
     #[tokio::test]
@@ -4639,21 +4982,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_held_spread_leg_requests_its_qualified_eurex_contract() {
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
+        let leg_id = InstrumentId::from("C OESX 20270219 4775.EUREX");
+        let contract = parse_contract_from_json(&serde_json::json!({
+            "conId": 9001, "symbol": "ESTX50", "secType": "OPT",
+            "lastTradeDateOrContractMonth": "20270219", "strike": 4775.0, "right": "C",
+            "multiplier": "10", "exchange": "EUREX", "currency": "EUR",
+            "localSymbol": "C OESX 20270219 4775", "tradingClass": "OESX",
+        }))
+        .unwrap();
+        let cached = create_test_instrument_with_info(
+            leg_id,
+            Some(create_contract_info(&contract, Some(1))),
+        );
+        assert_eq!(provider.add_cached_instruments([cached]), 1);
+
+        let mut exchanges: Vec<crate::stubs::IbExchange> = serde_json::from_str(include_str!(
+            "../../test_data/eurex_option_refresh_responses.json"
+        ))
+        .unwrap();
+        crate::stubs::check_ib_request_bodies(&mut exchanges, "eurex_option_refresh");
+
+        let load = crate::stubs::with_ib_replay(exchanges, async |client| {
+            let options = LoadOptions::default();
+            let held = provider.held_leg_contract(leg_id, options).unwrap();
+            let mut load = ContractSpecLoad::default();
+            provider
+                .fetch_held_leg_details(&client, leg_id, held, options, None, &mut load)
+                .await
+                .unwrap();
+            load
+        })
+        .await;
+
+        assert_eq!(load.instrument_ids, [leg_id]);
+        assert!(load.failures.is_empty());
+        let details = provider
+            .instrument_id_to_ib_contract_details(&leg_id)
+            .unwrap();
+        assert_eq!(details.contract.contract_id, 9001);
+        assert_eq!(details.min_tick, 0.5);
+        assert_eq!(
+            provider.get_instrument_id_by_contract_id(9001),
+            Some(leg_id)
+        );
+        assert_eq!(provider.get_instrument_id_by_contract_id(9002), None);
+    }
+
+    #[tokio::test]
     async fn test_spread_builds_sharing_a_deadline_stop_waiting_for_held_leg_details() {
         let provider = InteractiveBrokersInstrumentProvider::new(
             InteractiveBrokersInstrumentProviderConfig::default(),
         )
         .unwrap();
         let legs = restore_put_legs(&provider, "XCBO");
+
         let spreads = [
             create_spread_instrument_id(&[(legs[0].0, 1), (legs[1].0, -1)]).unwrap(),
             create_spread_instrument_id(&[(legs[0].0, -1), (legs[1].0, 1)]).unwrap(),
         ];
-        let wait = Duration::from_millis(500);
-        let deadline = tokio::time::Instant::now() + wait;
 
-        // IB never answers
-        crate::stubs::with_ib_replay(put_details_replay(&[]), async |client| {
+        // IB receives the first request and leaves it open
+        let mut exchanges = put_details_replay(&[Vec::new()]);
+        exchanges[1].responses.clear();
+        crate::stubs::with_ib_replay(exchanges, async |client| {
+            tokio::time::pause();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            let mut first_timeout = None;
+
             for spread_id in spreads {
                 let first_leg_id = parse_spread_instrument_id_to_legs(&spread_id).unwrap()[0].0;
                 let error = provider
@@ -4668,20 +5068,29 @@ mod tests {
                     )
                 );
                 assert!(provider.find(&spread_id).is_none());
-            }
 
-            assert!(deadline.elapsed() < wait, "the second build waited again");
+                let timed_out_at = tokio::time::Instant::now();
+
+                if let Some(first_timeout) = first_timeout {
+                    assert_eq!(timed_out_at, first_timeout);
+                } else {
+                    first_timeout = Some(timed_out_at);
+                }
+            }
         })
         .await;
     }
 
     // An instrument as a data client publishes it or the Nautilus cache holds it, with its contract
-    fn received_instrument(instrument_id: InstrumentId) -> InstrumentAny {
+    fn received_instrument(instrument_id: InstrumentId, qualified_by_id: bool) -> InstrumentAny {
         let contract = opra_option_contract_details(Contract::default()).contract;
-        create_test_instrument_with_info(
-            instrument_id,
-            Some(create_contract_info(&contract, Some(1))),
-        )
+        let info = create_contract_info(&contract, Some(1));
+        let mut info = (*info).clone();
+        if qualified_by_id {
+            info.insert(OCC_LISTING_BY_ID.to_string(), serde_json::Value::Bool(true));
+        }
+
+        create_test_instrument_with_info(instrument_id, Some(Params::new(info)))
     }
 
     // `owner` is how the OPRA listing came to hold the contract ID, if it does
@@ -4709,12 +5118,12 @@ mod tests {
                     .unwrap();
             }
             Some(false) => {
-                provider.add_cached_instruments([received_instrument(opra_id)]);
+                provider.add_cached_instruments([received_instrument(opra_id, false)]);
             }
             None => {}
         }
 
-        let alias = received_instrument(alias_id);
+        let alias = received_instrument(alias_id, true);
         if published {
             provider.update_cached_instrument(alias);
         } else {
@@ -4728,10 +5137,49 @@ mod tests {
         );
     }
 
+    #[rstest]
+    fn test_occ_listing_seed_preserves_provenance_and_the_cached_definition() {
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
+        let details = opra_option_contract_details(Contract::default());
+        let alias_id = InstrumentId::from("AAPL  270115P00155000.XCBO");
+        let owner_id = InstrumentId::new(alias_id.symbol, Venue::from("OPRA"));
+        for id in [alias_id, owner_id] {
+            provider
+                .process_contract_detail(&details, Some(id.venue), false)
+                .unwrap();
+        }
+
+        let InstrumentAny::OptionContract(mut alias) = provider.find(&alias_id).unwrap() else {
+            panic!("expected option contract");
+        };
+
+        alias.underlying_instrument_id = Some(InstrumentId::from("AAPL.XNAS"));
+        let mut incoming = InstrumentAny::from(alias);
+        mark_occ_listing_by_id(&mut incoming);
+        assert_eq!(provider.add_cached_instruments([incoming]), 0);
+
+        let cached = provider.find(&alias_id).unwrap();
+        assert!(is_occ_listing_loaded_by_id(&cached));
+
+        let InstrumentAny::OptionContract(cached) = cached else {
+            panic!("expected option contract");
+        };
+
+        assert_eq!(cached.underlying_instrument_id, None);
+        assert_eq!(
+            provider.get_instrument_id_by_contract_id(12_345),
+            Some(owner_id)
+        );
+    }
+
     // Develop's latest write, for a received instrument that is not an OCC listing outside OPRA
     #[rstest]
     #[case::stock_listing("AAPL.NASDAQ", "AAPL.XNAS")]
     #[case::opra_after_occ_listing("AAPL  270115P00155000.XCBO", "AAPL  270115P00155000.OPRA")]
+    #[case::occ_chain_listing("AAPL  270115P00155000.OPRA", "AAPL  270115P00155000.XCBO")]
     fn test_received_instrument_takes_the_contract_id_as_the_latest_write(
         #[case] earlier: &str,
         #[case] later: &str,
@@ -4741,9 +5189,9 @@ mod tests {
         )
         .unwrap();
         let (earlier, later) = (InstrumentId::from(earlier), InstrumentId::from(later));
-        provider.add_cached_instruments([received_instrument(earlier)]);
+        provider.add_cached_instruments([received_instrument(earlier, false)]);
 
-        provider.update_cached_instrument(received_instrument(later));
+        provider.update_cached_instrument(received_instrument(later, false));
 
         assert!(provider.find(&earlier).is_some());
         assert_eq!(

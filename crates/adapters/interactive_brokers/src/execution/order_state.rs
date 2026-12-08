@@ -239,15 +239,28 @@ impl InteractiveBrokersExecutionClient {
         instrument_ids: impl IntoIterator<Item = InstrumentId>,
     ) {
         let cache = self.core.cache();
-        let instruments: Vec<_> = instrument_ids
-            .into_iter()
-            .filter(|instrument_id| self.instrument_provider.find(instrument_id).is_none())
-            .filter_map(|instrument_id| cache.instrument(&instrument_id).cloned())
-            .collect();
+
+        let instruments = instrument_ids.into_iter().filter_map(|instrument_id| {
+            self.instrument_provider
+                .seed_occ_listing_from_cache(&cache, &instrument_id);
+            if let Ok(legs) = parse_spread_instrument_id_to_legs(&instrument_id) {
+                for (leg_id, _) in legs {
+                    self.instrument_provider
+                        .seed_occ_listing_from_cache(&cache, &leg_id);
+                }
+            }
+
+            if self.instrument_provider.find(&instrument_id).is_some() {
+                return None;
+            }
+
+            cache.instrument(&instrument_id).cloned()
+        });
+
         self.instrument_provider.add_cached_instruments(instruments);
     }
 
-    pub(super) async fn preload_cached_instruments(&self, client: &Client) {
+    pub(super) async fn preload_cached_instruments(&self, client: &Client) -> anyhow::Result<()> {
         let instrument_ids = {
             let cache = self.core.cache();
             self.instrument_provider.seed_from_cache(&cache);
@@ -297,6 +310,35 @@ impl InteractiveBrokersExecutionClient {
                 ),
             }
         }
+
+        self.validate_cached_occ_listings()
+    }
+
+    pub(super) fn validate_cached_occ_listings(&self) -> anyhow::Result<()> {
+        let cache = self.core.cache();
+        let account_id = &self.core.account_id;
+        let positions = cache.positions_open_refs(None, None, None, Some(account_id), None);
+        let orders = cache.orders_open_refs(None, None, None, Some(account_id), None);
+        let inflight = cache.orders_inflight_refs(None, None, None, Some(account_id), None);
+        let position_ids = positions.iter().map(|position| position.instrument_id);
+
+        let order_ids = orders
+            .iter()
+            .chain(&inflight)
+            .map(|order| order.instrument_id());
+
+        // A fresh provider can see cached aliases in a different order from the prior session
+        for id in position_ids.chain(order_ids) {
+            if let Some((id, contract_id, owner)) =
+                self.instrument_provider.conflicting_occ_execution_owner(id)
+            {
+                anyhow::bail!(
+                    "Cannot reconcile cached IB exposure for {id}: contract ID {contract_id} is reported under {owner}",
+                );
+            }
+        }
+
+        Ok(())
     }
 
     // A combo order's report resolves only once its spread is cached, and startup
@@ -387,7 +429,7 @@ impl InteractiveBrokersExecutionClient {
 
         let spread_id = self
             .instrument_provider
-            .spread_instrument_id_for_contract(contract)?;
+            .spread_instrument_id_with_cached_definitions(contract, &self.core.cache())?;
         self.instrument_provider
             .fetch_spread_instrument_within(client, spread_id, false, None, held_leg_deadline)
             .await?;
@@ -483,9 +525,19 @@ impl InteractiveBrokersExecutionClient {
         instrument_id: InstrumentId,
         instrument_provider: &Arc<InteractiveBrokersInstrumentProvider>,
     ) -> anyhow::Result<ibapi::contracts::Contract> {
-        instrument_provider
+        let contract = instrument_provider
             .resolve_contract_for_instrument(instrument_id)
-            .context("Failed to convert instrument ID to IB contract")
+            .context("Failed to convert instrument ID to IB contract")?;
+
+        if let Some((_, contract_id, owner)) =
+            instrument_provider.conflicting_occ_execution_owner(instrument_id)
+        {
+            anyhow::bail!(
+                "Cannot submit {instrument_id}: IB contract ID {contract_id} is reported under {owner}",
+            );
+        }
+
+        Ok(contract)
     }
 
     pub(super) fn contract_with_order_exchange_param(
