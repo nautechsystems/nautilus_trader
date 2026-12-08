@@ -225,6 +225,8 @@ struct TestServerState {
     closed_orders_repeat: Arc<AtomicBool>,
     /// Counts `/0/private/ClosedOrders` requests, so a test can assert the exact page count.
     closed_orders_request_count: Arc<AtomicUsize>,
+    /// The body of the last `/0/private/ClosedOrders` request.
+    closed_orders_request_body: Arc<tokio::sync::Mutex<Option<String>>>,
     /// Counts WebSocket connections, so a test can wait for the client to reconnect.
     ws_connection_count: Arc<AtomicUsize>,
     /// The params of each executions subscribe the server received, without the token.
@@ -303,6 +305,7 @@ impl Default for TestServerState {
             closed_orders_json: Arc::new(tokio::sync::Mutex::new(None)),
             closed_orders_repeat: Arc::new(AtomicBool::new(false)),
             closed_orders_request_count: Arc::new(AtomicUsize::new(0)),
+            closed_orders_request_body: Arc::new(tokio::sync::Mutex::new(None)),
             ws_connection_count: Arc::new(AtomicUsize::new(0)),
             ws_execution_subscriptions: Arc::new(std::sync::Mutex::new(Vec::new())),
             ws_executions_snapshot: Arc::new(tokio::sync::Mutex::new(None)),
@@ -827,6 +830,9 @@ async fn handle_http_request(State(state): State<TestServerState>, req: Request)
             state
                 .closed_orders_request_count
                 .fetch_add(1, Ordering::Relaxed);
+            let body = to_bytes(req.into_body(), 1024 * 1024).await.unwrap();
+            *state.closed_orders_request_body.lock().await =
+                Some(String::from_utf8_lossy(&body).to_string());
             {
                 let mut guard = state.closed_orders_json.lock().await;
                 if state.closed_orders_repeat.load(Ordering::Relaxed) {
@@ -11977,6 +11983,75 @@ async fn test_spot_rest_order_modified_before_its_submit_response_takes_its_amen
     );
 }
 
+/// An `amended` frame of an order no acceptance has reached, sent while the response to its REST
+/// submit holds the acceptance for the amend, accepts the order with the frame's terms while it
+/// states the order open, and otherwise accepts it with the status it states.
+#[rstest]
+#[case::partially_filled(OrderType::Limit, "partially_filled", OrderStatus::Accepted)]
+#[case::triggered(OrderType::StopLimit, "triggered", OrderStatus::Triggered)]
+#[case::canceled(OrderType::Limit, "canceled", OrderStatus::Canceled)]
+#[tokio::test]
+async fn test_spot_amended_frame_of_a_held_order_applies_the_status_it_states(
+    #[case] order_type: OrderType,
+    #[case] order_status: &str,
+    #[case] status: OrderStatus,
+) {
+    let last_event = || match status {
+        OrderStatus::Triggered => OrderEventType::Triggered,
+        OrderStatus::Canceled => OrderEventType::Canceled,
+        _ => OrderEventType::Updated,
+    };
+    let (mut harness, state, _addr, instrument) = rest_txid_node().await;
+    let order = rest_sell_order(&instrument, "O-REST", order_type, false);
+    let quantity = Quantity::from_decimal_dp(dec!(0.8), instrument.size_precision()).unwrap();
+    let price = Price::from_decimal_dp(dec!(26700.0), instrument.price_precision()).unwrap();
+    let first = if order_type == OrderType::StopLimit {
+        StreamedFirst::Trigger
+    } else {
+        StreamedFirst::PendingNew
+    };
+    let mut frames = streamed_first_frames(first, &instrument, order.client_order_id());
+    frames.truncate(1);
+    frames.push(naming_rest_txid(&captured_restored_order_frame(
+        2,
+        |exec| {
+            exec["order_qty"] = json!(0.8);
+            exec["limit_price"] = json!(26700.0);
+            exec["order_status"] = json!(order_status);
+        },
+    )));
+
+    let accepted_by_response = submit_with_a_command_ahead_of_the_response(
+        &mut harness,
+        &state,
+        &order,
+        |harness| harness.modify_via_risk(&order, Some(price), Some(quantity)),
+        &state.modify_request_count,
+        &frames,
+        last_event(),
+    )
+    .await;
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&order.client_order_id()).unwrap();
+    assert_eq!(
+        (
+            accepted_by_response,
+            cached.status(),
+            event_types(&cached).split_off(2),
+        ),
+        (
+            false,
+            status,
+            vec![
+                OrderEventType::PendingUpdate,
+                OrderEventType::Accepted,
+                last_event(),
+            ],
+        ),
+    );
+}
+
 /// A cancel or amend a test sends while the response to an order's REST submit is pending.
 #[derive(Clone, Copy, Debug)]
 enum CommandAhead {
@@ -12334,10 +12409,11 @@ async fn test_spot_rest_submit_response_accepts_an_order_whose_cancel_was_refuse
 }
 
 /// The in-flight query of an order whose acceptance its REST submit response holds back for a
-/// pending cancel finds the order by the response's `txid`: an order still open is accepted with
-/// it, and a trade after a further cancel sends no second acceptance, which would end that cancel,
-/// while an order canceled at the venue whose `canceled` frame was lost closes, as the engine
-/// closes a pending cancel, without an acceptance.
+/// pending cancel finds the order by the response's `txid` among open orders and those closed
+/// since a minute before the node created it: an order still open is accepted with it, and a
+/// trade after a further cancel sends no second acceptance, which would end that cancel, while an
+/// order canceled at the venue whose `canceled` frame was lost closes, as the engine closes a
+/// pending cancel, without an acceptance.
 #[rstest]
 #[case::open(false, OrderStatus::Accepted)]
 #[case::canceled(true, OrderStatus::Canceled)]
@@ -12347,7 +12423,18 @@ async fn test_spot_held_order_is_found_by_its_inflight_query(
     #[case] status: OrderStatus,
 ) {
     let (mut harness, state, _addr, instrument) = rest_txid_node().await;
-    let order = rest_sell_order(&instrument, "O-REST", OrderType::Limit, false);
+    let created_secs = now_secs();
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(instrument.id())
+        .client_order_id(ClientOrderId::from("O-REST"))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from_decimal_dp(dec!(1.0), instrument.size_precision()).unwrap())
+        .price(Price::from_decimal_dp(dec!(26599.9), instrument.price_precision()).unwrap())
+        .time_in_force(TimeInForce::Gtc)
+        .ts_init(UnixNanos::from(created_secs * 1_000_000_000))
+        .build();
     let client_order_id = order.client_order_id();
     submit_with_an_unconfirmed_command_ahead_of_the_response(
         &mut harness,
@@ -12403,6 +12490,13 @@ async fn test_spot_held_order_is_found_by_its_inflight_query(
         harness.pump_for(Duration::from_millis(300)).await;
     }
 
+    let closed_read = state.closed_orders_request_body.lock().await.clone();
+    let closed_from = closed_read.as_deref().and_then(|body| {
+        body.split('&')
+            .find_map(|param| param.strip_prefix("start="))
+            .map(str::to_string)
+    });
+    assert_eq!(closed_from, Some((created_secs - 60).to_string()));
     let cache = harness.cache().borrow();
     let cached = cache.order(&client_order_id).unwrap();
     let expected = if canceled {

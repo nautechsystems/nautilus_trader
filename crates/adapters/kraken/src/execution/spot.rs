@@ -86,6 +86,7 @@ use crate::{
     config::KrakenExecutionClientConfig,
     http::{
         KrakenSpotCancelOrderBatchParams, KrakenSpotCancelOrderParamsBuilder, KrakenSpotHttpClient,
+        coverage::COVERAGE_CLOCK_SKEW,
         spot::{client::KRAKEN_SPOT_DEFAULT_RATE_LIMIT_PER_SECOND, models::SpotBatchOrderResponse},
     },
     websocket::{
@@ -1996,6 +1997,15 @@ impl ExecutionClient for KrakenSpotExecutionClient {
             .venue_order_id
             .or(held)
             .context("venue_order_id required for query_order")?;
+        // The venue placed a held order after the node created it, so its closed read starts
+        // there, less the clock-skew allowance, rather than paging the account's whole history on
+        // every in-flight check
+        let closed_from = held.and_then(|_| {
+            self.core
+                .cache()
+                .order(&cmd.client_order_id)
+                .map(|order| earliest_venue_time(&order).saturating_sub(COVERAGE_CLOCK_SKEW))
+        });
         let client_order_id = cmd.client_order_id;
         let account_id = self.core.account_id;
         let instrument_id = cmd.instrument_id;
@@ -2010,9 +2020,9 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                 .request_order_status_reports_checked(
                     account_id,
                     Some(instrument_id),
+                    closed_from.map(Timestamp::from),
                     None,
-                    None,
-                    held.is_none(),
+                    closed_from.is_none(),
                 )
                 .await
                 .context("Failed to query order")?;
@@ -2023,14 +2033,19 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                 .into_iter()
                 .find(|r| r.venue_order_id == venue_order_id)
             {
-                // Kraken's rows name no client order ID, and the engine holds no venue order ID
-                // for a held order
+                // A report read over REST carries no client order ID, and the engine holds no
+                // venue order ID for a held order
                 Some(report) if held.is_some() => {
                     emitter.send_order_status_report(report.with_client_order_id(client_order_id));
                 }
                 Some(report) => emitter.send_order_status_report(report),
                 None => log::warn!(
-                    "No open order {venue_order_id} found for {instrument_id}; no report emitted"
+                    "No {} order {venue_order_id} found for {instrument_id}; no report emitted",
+                    if closed_from.is_some() {
+                        "open or recently closed"
+                    } else {
+                        "open"
+                    },
                 ),
             }
             Ok(())

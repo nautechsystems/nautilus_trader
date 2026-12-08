@@ -22,7 +22,7 @@ use nautilus_model::{identifiers::VenueOrderId, reports::OrderStatusReport};
 /// Allowance for skew between the node's clock, which stamps an order's creation, and the venue's,
 /// which stamps how far back a read reached. Kept generous: too long defers an order the read did
 /// cover, too short reports as absent an order it did not reach.
-const COVERAGE_CLOCK_SKEW: DurationNanos = DurationNanos::from_secs(60);
+pub(crate) const COVERAGE_CLOCK_SKEW: DurationNanos = DurationNanos::from_secs(60);
 
 /// What an order report read covered: the rows it skipped and how far back it reached.
 ///

@@ -752,11 +752,14 @@ units, which the engine would apply as a change of terms.
 A cancel or amend sent before the engine holds the order's venue order ID, as
 while the `AddOrder` response is pending, holds back the response's acceptance
 until the command's outcome reaches the engine, since the engine reads an
-acceptance as the failure of a pending command. A refused command releases the
+acceptance as the failure of a pending command. A `CancelAllOrders` command
+marks no order pending, so it holds no acceptance; a strategy-only cancel-all
+sends each order's cancel, which does. A refused command releases the
 acceptance, and a `canceled` or `amended` frame accepts the order before it
 closes or amends it. When the command's confirmation is lost, the order stays
 pending without a venue order ID, and the in-flight check's `query_order` finds
-it by the held `txid` among open and closed orders. The hold covers the REST
+it by the held `txid` among open orders and orders closed since a minute before
+the node created it. The hold covers the REST
 response only: the stream's `new` frame and a WebSocket `add_order` response
 still accept an order while a command is pending.
 
