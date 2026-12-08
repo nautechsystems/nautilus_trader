@@ -35,7 +35,7 @@ use nautilus_common::{
         GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
         ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
     },
-    msgbus::{InstrumentSubscription, TypedHandler, switchboard::get_instruments_pattern},
+    msgbus::{self, InstrumentSubscription, TypedHandler, switchboard::get_instruments_pattern},
 };
 use nautilus_core::{
     AtomicMap, DurationNanos, Params, UUID4, UnixNanos,
@@ -48,7 +48,7 @@ use nautilus_live::{
 use nautilus_model::{
     accounts::AccountAny,
     enums::{AccountType, OmsType, OrderSide, OrderStatus, OrderType},
-    events::OrderDeniedReason,
+    events::{OrderDeniedReason, OrderEventAny, OrderFilled},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TradeId, Venue, VenueOrderId,
     },
@@ -90,6 +90,8 @@ use crate::{
 
 const FUTURES_BATCH_CANCEL_LIMIT: usize = 50;
 
+const ORDER_EVENTS_PATTERN: &str = "events.order.*";
+
 /// Maximum order IDs per `/orders/status` request for Kraken Futures API.
 const FUTURES_ORDERS_STATUS_LIMIT: usize = 50;
 
@@ -112,6 +114,7 @@ pub struct KrakenFuturesExecutionClient {
     http: KrakenFuturesHttpClient,
     ws: KrakenFuturesWebSocketClient,
     instrument_subscription: Option<InstrumentSubscription>,
+    applied_fills: Option<AppliedFillSubscription>,
     cancellation_token: CancellationToken,
     session_tasks: TaskGroup,
     pending_tasks: TaskGroup,
@@ -192,6 +195,7 @@ impl KrakenFuturesExecutionClient {
             http,
             ws,
             instrument_subscription: None,
+            applied_fills: None,
             cancellation_token,
             session_tasks,
             pending_tasks,
@@ -627,6 +631,16 @@ impl KrakenFuturesExecutionClient {
     }
 }
 
+/// The client's subscription to the engine's order events, which unsubscribes when dropped.
+#[derive(Debug)]
+struct AppliedFillSubscription(TypedHandler<OrderEventAny>);
+
+impl Drop for AppliedFillSubscription {
+    fn drop(&mut self) {
+        msgbus::unsubscribe_order_events(ORDER_EVENTS_PATTERN.into(), &self.0);
+    }
+}
+
 impl KrakenFuturesExecutionClient {
     fn subscribe_instruments(&mut self) {
         if self.instrument_subscription.is_some() {
@@ -641,6 +655,68 @@ impl KrakenFuturesExecutionClient {
                 Self::apply_instrument(&http, &instruments, instrument.clone());
             }),
         ));
+    }
+
+    fn subscribe_applied_fills(&mut self) {
+        if self.applied_fills.is_some() {
+            return;
+        }
+
+        let core = self.core.clone();
+        let state = Arc::clone(&self.ws_dispatch_state);
+        let emitter = self.emitter.clone();
+        let clock = self.clock;
+        let handler = TypedHandler::from(move |event: &OrderEventAny| {
+            if let OrderEventAny::Filled(fill) = event {
+                Self::on_applied_fill(&core, &state, &emitter, clock.get_time_ns(), fill);
+            }
+        });
+
+        msgbus::subscribe_order_events(ORDER_EVENTS_PATTERN.into(), handler.clone(), Some(10));
+        self.applied_fills = Some(AppliedFillSubscription(handler));
+    }
+
+    /// Passes dispatch the filled quantity the engine holds for a tracked order once the engine
+    /// has applied one of its fills, so a removal parked for a fill that reconciliation applied
+    /// closes the order.
+    fn on_applied_fill(
+        core: &ExecutionClientCore,
+        state: &WsDispatchState,
+        emitter: &ExecutionEventEmitter,
+        ts_init: UnixNanos,
+        fill: &OrderFilled,
+    ) {
+        if fill.account_id != core.account_id || fill.trader_id != core.trader_id {
+            return;
+        }
+
+        let Some(identity) = state.lookup_identity(&fill.client_order_id) else {
+            return;
+        };
+
+        if identity.strategy_id != fill.strategy_id || identity.instrument_id != fill.instrument_id
+        {
+            return;
+        }
+
+        let Some(filled_qty) = core
+            .cache()
+            .order(&fill.client_order_id)
+            .filter(|order| order.is_duplicate_fill(fill))
+            .map(|order| order.filled_qty())
+        else {
+            return;
+        };
+
+        dispatch::futures::fill_applied(
+            fill.client_order_id,
+            fill.venue_order_id,
+            filled_qty,
+            state,
+            emitter,
+            core.account_id,
+            ts_init,
+        );
     }
 
     fn apply_instrument(
@@ -707,6 +783,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
 
     fn start(&mut self) -> anyhow::Result<()> {
         self.subscribe_instruments();
+        self.subscribe_applied_fills();
 
         if self.core.is_started() {
             return Ok(());
@@ -726,6 +803,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
 
     fn stop(&mut self) -> anyhow::Result<()> {
         self.instrument_subscription.take();
+        self.applied_fills.take();
 
         if self.core.is_stopped() {
             return Ok(());
@@ -743,6 +821,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
 
     async fn connect(&mut self) -> anyhow::Result<()> {
         self.subscribe_instruments();
+        self.subscribe_applied_fills();
 
         if self.core.is_connected() && self.session_tasks.is_open() && self.pending_tasks.is_open()
         {

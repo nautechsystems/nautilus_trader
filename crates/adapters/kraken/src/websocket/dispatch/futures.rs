@@ -58,7 +58,8 @@ use crate::{
 /// skipped - the corresponding `FillsDelta` carries the real fill, so emitting
 /// a synthetic Canceled here would race with the genuine `OrderFilled`.
 /// Tracked cancellations close the order only once the fills feed has accounted
-/// the removal's cumulative filled, so a fill still in flight is never orphaned.
+/// the removal's cumulative filled or the engine holds it, so a fill the engine
+/// has not applied is never orphaned.
 #[expect(clippy::too_many_arguments)]
 pub fn open_orders_delta(
     delta: &KrakenFuturesOpenOrdersDelta,
@@ -325,10 +326,6 @@ fn cancel_tracked(
         .unwrap_or_else(|| Quantity::zero(instrument.size_precision()));
 
     if recorded_filled < venue_filled {
-        log::debug!(
-            "Deferring cancellation for {client_order_id}: filled={recorded_filled}, \
-             venue_filled={venue_filled}",
-        );
         state.insert_pending_removal(
             client_order_id,
             PendingRemoval {
@@ -338,6 +335,30 @@ fn cancel_tracked(
             },
         );
 
+        // Read after the park, so a fill the engine applies concurrently is seen here or takes
+        // the removal itself
+        let applied_filled = state.applied_filled_qty(&client_order_id);
+
+        let Some(removal) = applied_filled
+            .and_then(|applied| state.take_covered_removal(&client_order_id, applied))
+        else {
+            log::debug!(
+                "Deferring cancellation for {client_order_id}: filled={recorded_filled}, \
+                 applied={applied_filled:?}, venue_filled={venue_filled}",
+            );
+            return;
+        };
+
+        release_removal(
+            removal,
+            client_order_id,
+            venue_order_id,
+            identity,
+            state,
+            emitter,
+            account_id,
+            ts_init,
+        );
         return;
     }
 
@@ -367,6 +388,68 @@ fn cancel_tracked(
     );
     emitter.send_order_event(OrderEventAny::Canceled(canceled));
     state.cleanup_terminal(&client_order_id);
+}
+
+/// Closes a tracked order whose parked removal the caller took, with the removal's reason and
+/// event time.
+#[expect(clippy::too_many_arguments)]
+fn release_removal(
+    removal: PendingRemoval,
+    client_order_id: ClientOrderId,
+    venue_order_id: VenueOrderId,
+    identity: &OrderIdentity,
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    account_id: AccountId,
+    ts_init: UnixNanos,
+) {
+    let canceled = OrderCanceled::new(
+        emitter.trader_id(),
+        identity.strategy_id,
+        identity.instrument_id,
+        client_order_id,
+        UUID4::new(),
+        removal.ts_event,
+        ts_init,
+        false,
+        Some(venue_order_id),
+        Some(account_id),
+        removal.reason.as_deref().map(Ustr::from),
+    );
+    emitter.send_order_event(OrderEventAny::Canceled(canceled));
+    state.cleanup_terminal(&client_order_id);
+}
+
+/// Records the filled quantity the engine holds for a tracked order once it applies one of the
+/// order's fills, whether this stream or reconciliation supplied the fill, and closes the order
+/// when that quantity covers its parked removal.
+pub fn fill_applied(
+    client_order_id: ClientOrderId,
+    venue_order_id: VenueOrderId,
+    filled_qty: Quantity,
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    account_id: AccountId,
+    ts_init: UnixNanos,
+) {
+    let Some(identity) = state.lookup_identity(&client_order_id) else {
+        return;
+    };
+
+    state.record_applied_filled_qty(client_order_id, filled_qty);
+
+    if let Some(removal) = state.take_covered_removal(&client_order_id, filled_qty) {
+        release_removal(
+            removal,
+            client_order_id,
+            venue_order_id,
+            &identity,
+            state,
+            emitter,
+            account_id,
+            ts_init,
+        );
+    }
 }
 
 /// Dispatches a Kraken Futures `OpenOrdersCancel` (cancel-only) message.
@@ -590,14 +673,15 @@ fn single_fill(
                 instrument.quote_currency(),
                 client_order_id,
             );
-            emitter.send_order_event(OrderEventAny::Filled(filled));
 
-            // Update cumulative filled and cleanup on terminal fill.
+            // Recorded before the send: once the engine applies the fill it can release the
+            // order's parked removal and clean up its state
             let previous = state
                 .previous_filled_qty(&client_order_id)
                 .unwrap_or_else(|| Quantity::zero(instrument.size_precision()));
             let cumulative = previous + report.last_qty;
             state.record_filled_qty(client_order_id, cumulative);
+            emitter.send_order_event(OrderEventAny::Filled(filled));
 
             if cumulative >= identity.quantity {
                 state.insert_filled(client_order_id);
@@ -605,26 +689,17 @@ fn single_fill(
                 return;
             }
 
-            if let Some(pending) = state.pending_removal(&client_order_id)
-                && cumulative >= pending.venue_filled
-            {
-                state.remove_pending_removal(&client_order_id);
-
-                let canceled = OrderCanceled::new(
-                    emitter.trader_id(),
-                    identity.strategy_id,
-                    identity.instrument_id,
+            if let Some(removal) = state.take_covered_removal(&client_order_id, cumulative) {
+                release_removal(
+                    removal,
                     client_order_id,
-                    UUID4::new(),
-                    pending.ts_event,
+                    report.venue_order_id,
+                    &identity,
+                    state,
+                    emitter,
+                    account_id,
                     ts_init,
-                    false,
-                    Some(report.venue_order_id),
-                    Some(account_id),
-                    pending.reason.as_deref().map(Ustr::from),
                 );
-                emitter.send_order_event(OrderEventAny::Canceled(canceled));
-                state.cleanup_terminal(&client_order_id);
             }
             return;
         }

@@ -654,8 +654,10 @@ reconciliation establish the order's state and cumulative fills.
 #### Order-update feed
 
 The fills stream supplies terminal full fills, so the adapter skips `full_fill` removals. For other
-tracked cancellations, a full `is_cancel=true` delta closes the order only after that stream accounts
-for the delta's cumulative filled quantity. Cancellation cannot overtake those fills.
+tracked cancellations, a full `is_cancel=true` delta closes the order once that stream has delivered
+the delta's cumulative filled quantity or the engine holds it, as when reconciliation applied a fill
+the stream missed. Until then the cancellation waits, so it cannot overtake a fill the engine has not
+applied. A stream fill that arrives after the order closed is sent as a fill report.
 
 A delta identifies its order by the echoed client order ID or, when the echo is absent or not a valid ID,
 by its venue order ID if an earlier delta echoing a valid ID linked the two. Cancel-only messages and fills

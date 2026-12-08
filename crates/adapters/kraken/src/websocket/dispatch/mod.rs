@@ -72,8 +72,8 @@ const DEDUP_CAPACITY: usize = 10_000;
 /// A terminal open-orders removal whose fills have not all arrived yet.
 ///
 /// The venue's cumulative filled quantity on an `is_cancel=true` order delta
-/// is parked here until the fills feed accounts it, so cancellation of the remainder
-/// cannot overtake its fills.
+/// is parked here until the fills feed accounts it or the engine holds it, so cancellation of the
+/// remainder cannot overtake a fill the engine has not applied.
 #[derive(Clone, Debug)]
 pub struct PendingRemoval {
     /// Cumulative filled quantity reported by the venue on the removal delta.
@@ -292,9 +292,15 @@ pub struct WsDispatchState {
     /// Compared against `OrderIdentity::quantity` to decide when to clean up
     /// tracked state on a terminal fill.
     pub order_filled_qty: DashMap<ClientOrderId, Quantity>,
+    /// Filled quantity the engine holds for a tracked futures order, recorded from the cache each
+    /// time the engine applies one of its fills, whatever the fill's source.
+    ///
+    /// Kept apart from `order_filled_qty`, which counts the fills this stream delivered, because
+    /// the two can count the same fill.
+    pub applied_filled_qty: DashMap<ClientOrderId, Quantity>,
     /// Terminal cancellations waiting for their fills to be accounted,
     /// populated by the futures delta side of dispatch and resolved by the
-    /// fill side.
+    /// fill side or by a fill the engine applies.
     pub pending_removals: DashMap<ClientOrderId, PendingRemoval>,
     /// Trade IDs for which an `OrderFilled` event has been emitted.
     ///
@@ -361,6 +367,7 @@ impl Default for WsDispatchState {
             sent_prices: DashMap::new(),
             delta_snapshots: DashMap::new(),
             order_filled_qty: DashMap::new(),
+            applied_filled_qty: DashMap::new(),
             pending_removals: DashMap::new(),
             emitted_trades: Mutex::new(IndexSet::with_capacity(DEDUP_CAPACITY)),
             spot_order_shapes: Mutex::new(FifoCacheMap::new()),
@@ -674,6 +681,7 @@ impl WsDispatchState {
         self.emitted_accepted.remove(client_order_id);
         self.emitted_triggered.remove(client_order_id);
         self.order_filled_qty.remove(client_order_id);
+        self.applied_filled_qty.remove(client_order_id);
         self.delta_snapshots.remove(client_order_id);
         self.pending_removals.remove(client_order_id);
         self.restored_orders.remove(client_order_id);
@@ -692,7 +700,21 @@ impl WsDispatchState {
         self.order_filled_qty.get(client_order_id).map(|r| *r)
     }
 
-    /// Parks a terminal cancellation until the fills feed accounts its cumulative filled quantity.
+    /// Records the filled quantity the engine holds for a tracked order after applying one of its
+    /// fills.
+    pub fn record_applied_filled_qty(&self, client_order_id: ClientOrderId, qty: Quantity) {
+        self.evict_map_if_full(&self.applied_filled_qty);
+        self.applied_filled_qty.insert(client_order_id, qty);
+    }
+
+    /// Returns the filled quantity the engine last held for the order, if any.
+    #[must_use]
+    pub fn applied_filled_qty(&self, client_order_id: &ClientOrderId) -> Option<Quantity> {
+        self.applied_filled_qty.get(client_order_id).map(|r| *r)
+    }
+
+    /// Parks a terminal cancellation until the fills feed accounts its cumulative filled quantity
+    /// or the engine holds it.
     pub fn insert_pending_removal(&self, client_order_id: ClientOrderId, removal: PendingRemoval) {
         self.evict_map_if_full(&self.pending_removals);
         self.pending_removals.insert(client_order_id, removal);
@@ -706,9 +728,18 @@ impl WsDispatchState {
             .map(|r| r.clone())
     }
 
-    /// Removes the parked removal for the order, if any.
-    pub fn remove_pending_removal(&self, client_order_id: &ClientOrderId) {
-        self.pending_removals.remove(client_order_id);
+    /// Takes the order's parked removal when `filled` covers its cumulative filled quantity.
+    ///
+    /// The fills feed and the engine's applied fills release removals from different threads, so
+    /// only the caller that takes the removal closes the order.
+    pub fn take_covered_removal(
+        &self,
+        client_order_id: &ClientOrderId,
+        filled: Quantity,
+    ) -> Option<PendingRemoval> {
+        self.pending_removals
+            .remove_if(client_order_id, |_, removal| filled >= removal.venue_filled)
+            .map(|(_, removal)| removal)
     }
 
     /// Records the latest delta snapshot for a tracked order. Used by the
@@ -1223,6 +1254,7 @@ mod tests {
         state.register_identity(cid, make_identity());
         state.insert_accepted(cid);
         state.record_filled_qty(cid, Quantity::from("0.0001"));
+        state.record_applied_filled_qty(cid, Quantity::from("0.0001"));
         state.insert_pending_removal(
             cid,
             PendingRemoval {
@@ -1234,6 +1266,7 @@ mod tests {
 
         assert!(state.lookup_identity(&cid).is_some());
         assert!(state.emitted_accepted.contains(&cid));
+        assert!(state.applied_filled_qty(&cid).is_some());
         assert!(state.pending_removal(&cid).is_some());
 
         state.cleanup_terminal(&cid);
@@ -1241,7 +1274,37 @@ mod tests {
         assert!(state.lookup_identity(&cid).is_none());
         assert!(!state.emitted_accepted.contains(&cid));
         assert!(state.previous_filled_qty(&cid).is_none());
+        assert!(state.applied_filled_qty(&cid).is_none());
         assert!(state.pending_removal(&cid).is_none());
+    }
+
+    /// A parked removal is taken only by a filled quantity that covers the venue's cumulative
+    /// filled quantity, and only once.
+    #[rstest]
+    #[case::below("0.0003", false)]
+    #[case::equal("0.0004", true)]
+    #[case::above("0.0005", true)]
+    fn test_take_covered_removal_takes_only_a_covered_removal(
+        #[case] filled: &str,
+        #[case] taken: bool,
+    ) {
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("uuid-covered");
+        state.insert_pending_removal(
+            cid,
+            PendingRemoval {
+                venue_filled: Quantity::from("0.0004"),
+                reason: Some("cancelled_by_user".to_string()),
+                ts_event: UnixNanos::default(),
+            },
+        );
+
+        let first = state.take_covered_removal(&cid, Quantity::from(filled));
+        let second = state.take_covered_removal(&cid, Quantity::from(filled));
+
+        assert_eq!(first.is_some(), taken);
+        assert!(second.is_none());
+        assert_eq!(state.pending_removal(&cid).is_some(), !taken);
     }
 
     fn btc_usdt() -> InstrumentAny {

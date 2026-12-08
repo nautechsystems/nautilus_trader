@@ -3077,3 +3077,284 @@ fn test_futures_full_fill_removal_without_an_echo_for_a_linked_tracked_order_is_
     assert!(state.lookup_identity(&cid).is_some());
     assert!(state.pending_removal(&cid).is_none());
 }
+
+/// Passes dispatch the filled quantity the engine holds for an order after applying a fill, as the
+/// client's order-event subscription does.
+fn apply_engine_fill(
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    client_order_id: ClientOrderId,
+    venue_order_id: &str,
+    filled_qty: &str,
+) {
+    dispatch::futures::fill_applied(
+        client_order_id,
+        VenueOrderId::new(venue_order_id),
+        Quantity::from(filled_qty),
+        state,
+        emitter,
+        account_id(),
+        UnixNanos::default(),
+    );
+}
+
+/// A removal closes a linked tracked order at once when the engine already holds the removal's
+/// cumulative filled quantity, as after reconciliation applied a fill the fills feed missed,
+/// whether or not the removal echoes a valid client order id.
+#[rstest]
+fn test_futures_removal_after_an_applied_fill_closes_a_linked_tracked_order(
+    #[values(
+        None,
+        Some(""),
+        Some("   "),
+        Some("ordre-\u{e9}t\u{e9}"),
+        Some("uuid-link-applied")
+    )]
+    echo: Option<&str>,
+    #[values("partial_fill", "cancelled_by_user")] reason: &str,
+) {
+    let (emitter, mut rx) = test_emitter();
+    let state = Arc::new(WsDispatchState::new());
+    let instruments = instruments_with(make_futures_perpetual());
+    let venue_client_map = empty_string_map();
+    let cid = place_linked_tracked_order(
+        &state,
+        &emitter,
+        &mut rx,
+        &instruments,
+        &venue_client_map,
+        "uuid-link-applied",
+        "v-link-applied",
+        dec!(0.001),
+    );
+
+    apply_engine_fill(&state, &emitter, cid, "v-link-applied", "0.0004");
+    let events = drain_events(&mut rx);
+    assert!(
+        events.is_empty(),
+        "an applied fill without a removal emits nothing, was {events:?}"
+    );
+
+    let removal = make_open_orders_delta(
+        true,
+        Some(reason),
+        dec!(0.0006),
+        dec!(0.0004),
+        echo,
+        "v-link-applied",
+    );
+    dispatch_delta(&removal, &state, &emitter, &instruments, &venue_client_map);
+
+    let events = drain_events(&mut rx);
+    let [ExecutionEvent::Order(OrderEventAny::Canceled(canceled))] = events.as_slice() else {
+        panic!("expected only Canceled, was {events:?}");
+    };
+    assert_eq!(canceled.client_order_id, cid);
+    assert_eq!(canceled.reason, Some(Ustr::from(reason)));
+    assert!(state.lookup_identity(&cid).is_none());
+    assert!(state.pending_removal(&cid).is_none());
+}
+
+/// A removal parked for a fill the fills feed has not delivered closes the order, with the
+/// removal's reason and event time, once the engine holds the removal's cumulative filled
+/// quantity, and keeps waiting while the engine holds less.
+#[rstest]
+fn test_futures_parked_removal_closes_once_the_engine_holds_its_fill(
+    #[values(None, Some("uuid-link-parked"))] echo: Option<&str>,
+    #[values("partial_fill", "cancelled_by_user")] reason: &str,
+) {
+    let (emitter, mut rx) = test_emitter();
+    let state = Arc::new(WsDispatchState::new());
+    let instruments = instruments_with(make_futures_perpetual());
+    let venue_client_map = empty_string_map();
+    let cid = place_linked_tracked_order(
+        &state,
+        &emitter,
+        &mut rx,
+        &instruments,
+        &venue_client_map,
+        "uuid-link-parked",
+        "v-link-parked",
+        dec!(0.001),
+    );
+
+    let mut removal = make_open_orders_delta(
+        true,
+        Some(reason),
+        dec!(0.0006),
+        dec!(0.0004),
+        echo,
+        "v-link-parked",
+    );
+    removal.order.last_update_time = 1_765_185_437_003;
+    dispatch_delta(&removal, &state, &emitter, &instruments, &venue_client_map);
+    apply_engine_fill(&state, &emitter, cid, "v-link-parked", "0.0003");
+
+    let events = drain_events(&mut rx);
+    assert!(
+        events.is_empty(),
+        "removal must wait while the engine holds less than its fill, was {events:?}"
+    );
+    assert!(state.pending_removal(&cid).is_some());
+
+    apply_engine_fill(&state, &emitter, cid, "v-link-parked", "0.0004");
+
+    let events = drain_events(&mut rx);
+    let [ExecutionEvent::Order(OrderEventAny::Canceled(canceled))] = events.as_slice() else {
+        panic!("expected only Canceled, was {events:?}");
+    };
+    assert_eq!(canceled.client_order_id, cid);
+    assert_eq!(canceled.reason, Some(Ustr::from(reason)));
+    assert_eq!(
+        canceled.ts_event,
+        UnixNanos::from(1_765_185_437_003_000_000)
+    );
+    assert_eq!(
+        canceled.venue_order_id,
+        Some(VenueOrderId::new("v-link-parked"))
+    );
+    assert!(state.lookup_identity(&cid).is_none());
+    assert!(state.pending_removal(&cid).is_none());
+}
+
+/// When the engine applied only part of a removal's cumulative fill, the removal waits for the
+/// rest: a fills-feed fill of the remainder alone does not cover it, and the engine applying that
+/// fill does.
+#[rstest]
+fn test_futures_removal_waits_for_a_fill_beyond_the_applied_quantity() {
+    let (emitter, mut rx) = test_emitter();
+    let state = Arc::new(WsDispatchState::new());
+    let instruments = instruments_with(make_futures_perpetual());
+    let venue_client_map = empty_string_map();
+    let cid = place_linked_tracked_order(
+        &state,
+        &emitter,
+        &mut rx,
+        &instruments,
+        &venue_client_map,
+        "uuid-link-mixed",
+        "v-link-mixed",
+        dec!(0.001),
+    );
+
+    apply_engine_fill(&state, &emitter, cid, "v-link-mixed", "0.0001");
+    let removal = make_open_orders_delta(
+        true,
+        Some("cancelled_by_user"),
+        dec!(0.0006),
+        dec!(0.0004),
+        None,
+        "v-link-mixed",
+    );
+    dispatch_delta(&removal, &state, &emitter, &instruments, &venue_client_map);
+    let fills = make_fills_delta_with_qty(None, "v-link-mixed", "trade-link-mixed", dec!(0.0003));
+    dispatch_fills(&fills, &state, &emitter, &instruments, &venue_client_map);
+
+    let events = drain_events(&mut rx);
+    let [ExecutionEvent::Order(OrderEventAny::Filled(filled))] = events.as_slice() else {
+        panic!("expected only the remainder's Filled, was {events:?}");
+    };
+    assert_eq!(filled.last_qty, Quantity::from("0.0003"));
+    assert!(state.pending_removal(&cid).is_some());
+
+    apply_engine_fill(&state, &emitter, cid, "v-link-mixed", "0.0004");
+
+    let events = drain_events(&mut rx);
+    let [ExecutionEvent::Order(OrderEventAny::Canceled(canceled))] = events.as_slice() else {
+        panic!("expected only Canceled, was {events:?}");
+    };
+    assert_eq!(canceled.client_order_id, cid);
+    assert!(state.lookup_identity(&cid).is_none());
+}
+
+/// Once the engine holds one of a tracked order's fills, a removal that closes the order sends no
+/// acceptance, even when no placement delta reached dispatch.
+#[rstest]
+fn test_futures_removal_after_an_applied_fill_sends_no_acceptance() {
+    let (emitter, mut rx) = test_emitter();
+    let state = Arc::new(WsDispatchState::new());
+    let instruments = instruments_with(make_futures_perpetual());
+    let venue_client_map = empty_string_map();
+    let cid = register_tracked_identity(&state, "uuid-unplaced", "0.001");
+
+    apply_engine_fill(&state, &emitter, cid, "v-unplaced", "0.0004");
+    let removal = make_open_orders_delta(
+        true,
+        Some("cancelled_by_user"),
+        dec!(0.0006),
+        dec!(0.0004),
+        Some("uuid-unplaced"),
+        "v-unplaced",
+    );
+    dispatch_delta(&removal, &state, &emitter, &instruments, &venue_client_map);
+
+    let events = drain_events(&mut rx);
+    let [ExecutionEvent::Order(OrderEventAny::Canceled(canceled))] = events.as_slice() else {
+        panic!("expected only Canceled, was {events:?}");
+    };
+    assert_eq!(canceled.client_order_id, cid);
+}
+
+/// A fill the engine applies after the fills feed already closed the order through its parked
+/// removal emits nothing more.
+#[rstest]
+fn test_futures_applied_fill_after_the_stream_closed_the_order_emits_nothing() {
+    let (emitter, mut rx) = test_emitter();
+    let state = Arc::new(WsDispatchState::new());
+    let instruments = instruments_with(make_futures_perpetual());
+    let venue_client_map = empty_string_map();
+    let cid = place_linked_tracked_order(
+        &state,
+        &emitter,
+        &mut rx,
+        &instruments,
+        &venue_client_map,
+        "uuid-link-stream",
+        "v-link-stream",
+        dec!(0.001),
+    );
+
+    let removal = make_open_orders_delta(
+        true,
+        Some("cancelled_by_user"),
+        dec!(0.0006),
+        dec!(0.0004),
+        None,
+        "v-link-stream",
+    );
+    dispatch_delta(&removal, &state, &emitter, &instruments, &venue_client_map);
+    let fills = make_fills_delta_with_qty(None, "v-link-stream", "trade-link-stream", dec!(0.0004));
+    dispatch_fills(&fills, &state, &emitter, &instruments, &venue_client_map);
+
+    let events = drain_events(&mut rx);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                ExecutionEvent::Order(OrderEventAny::Filled(_)),
+                ExecutionEvent::Order(OrderEventAny::Canceled(_)),
+            ]
+        ),
+        "expected Filled then Canceled, was {events:?}"
+    );
+
+    apply_engine_fill(&state, &emitter, cid, "v-link-stream", "0.0004");
+
+    let events = drain_events(&mut rx);
+    assert!(events.is_empty(), "expected no events, was {events:?}");
+    assert!(state.applied_filled_qty(&cid).is_none());
+}
+
+/// A fill the engine applies for an order dispatch does not track emits and records nothing.
+#[rstest]
+fn test_futures_applied_fill_for_an_untracked_order_emits_nothing() {
+    let (emitter, mut rx) = test_emitter();
+    let state = Arc::new(WsDispatchState::new());
+    let cid = ClientOrderId::new("uuid-untracked-applied");
+
+    apply_engine_fill(&state, &emitter, cid, "v-untracked-applied", "0.0004");
+
+    let events = drain_events(&mut rx);
+    assert!(events.is_empty(), "expected no events, was {events:?}");
+    assert!(state.applied_filled_qty(&cid).is_none());
+}

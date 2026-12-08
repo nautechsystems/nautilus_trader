@@ -49,7 +49,7 @@ use nautilus_common::{
         execution::{
             BatchCancelOrders, CancelAllOrders, CancelOrder, ExecutionReport, GenerateFillReports,
             GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
-            ModifyOrder, QueryOrder, SubmitOrder, SubmitOrderList,
+            ModifyOrder, QueryOrder, SubmitOrder, SubmitOrderList, TradingCommand,
         },
     },
     msgbus::{self, MessagingSwitchboard, stubs::get_any_saving_handler},
@@ -64,7 +64,10 @@ use nautilus_kraken::{
     },
     config::{KrakenDataClientConfig, KrakenExecutionClientConfig},
     execution::{KrakenFuturesExecutionClient, KrakenSpotExecutionClient},
-    http::spot::models::{AssetPairInfo, AssetPairsResponse, KrakenResponse},
+    http::{
+        KrakenFuturesHttpClient,
+        spot::models::{AssetPairInfo, AssetPairsResponse, KrakenResponse},
+    },
     websocket::{
         dispatch::{OrderIdentity, WsDispatchState},
         spot_v2::{
@@ -18067,5 +18070,212 @@ async fn test_spot_ws_reconnect_preserves_snapshot_opt_out() {
             .map(|params| (params["snap_orders"].clone(), params["snap_trades"].clone()))
             .collect::<Vec<_>>(),
         vec![(json!(false), json!(false)), (json!(false), json!(false))],
+    );
+}
+
+/// The engine of a node trading the mock venue's `PI_XBTUSD`, with the margin account cached and
+/// Netting registered for the test strategy.
+async fn futures_harness(addr: SocketAddr) -> ExecutionHarness {
+    let http = KrakenFuturesHttpClient::new(
+        KrakenEnvironment::Live,
+        Some(format!("http://{addr}")),
+        2,
+        None,
+        None,
+        None,
+        None,
+        100,
+    )
+    .unwrap();
+    let instrument = http
+        .request_instruments()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|instrument| instrument.id() == test_instrument_id())
+        .expect("the mock venue lists PI_XBTUSD");
+    let harness = ExecutionHarness::new(
+        test_trader_id(),
+        *KRAKEN_CLIENT_ID,
+        test_account_id(),
+        instrument,
+    );
+    add_test_account_to_cache(harness.cache());
+    harness
+        .exec_engine()
+        .borrow_mut()
+        .register_oms_type(test_strategy_id(), OmsType::Netting);
+    harness
+}
+
+/// Connects a futures client over the harness cache and registers it with the harness engine,
+/// leaving the harness's event sender in place.
+async fn connect_futures_client(harness: &ExecutionHarness, addr: SocketAddr) {
+    let core = ExecutionClientCore::new(
+        test_trader_id(),
+        *KRAKEN_CLIENT_ID,
+        *KRAKEN_VENUE,
+        OmsType::Netting,
+        test_account_id(),
+        AccountType::Margin,
+        None,
+        harness.cache().clone(),
+    );
+    let mut client =
+        KrakenFuturesExecutionClient::new(core, create_test_exec_config(addr)).unwrap();
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    harness.register_client(Box::new(client)).unwrap();
+}
+
+/// An open-orders frame for the order `F-APPLIED`, a `PI_XBTUSD` buy of two contracts.
+fn futures_applied_order_frame(
+    cli_ord_id: Option<&str>,
+    qty: u64,
+    filled: u64,
+    is_cancel: bool,
+    reason: &str,
+) -> String {
+    let mut order = json!({
+        "instrument": "PI_XBTUSD",
+        "time": 1_765_185_437_003_i64,
+        "last_update_time": 1_765_185_437_003_i64,
+        "qty": qty,
+        "filled": filled,
+        "limit_price": 27_500.5,
+        "stop_price": 0,
+        "type": "limit",
+        "order_id": "F-APPLIED",
+        "direction": 0,
+        "reduce_only": false
+    });
+
+    if let Some(cli_ord_id) = cli_ord_id {
+        order["cli_ord_id"] = json!(cli_ord_id);
+    }
+
+    json!({
+        "feed": "open_orders",
+        "order": order,
+        "is_cancel": is_cancel,
+        "reason": reason
+    })
+    .to_string()
+}
+
+/// A cancellation echoing no client order id closes the order an earlier update linked once the
+/// engine holds the cancellation's cumulative filled quantity, here a fill the stream missed that
+/// an order query applied, whichever of the two arrives first. Until the engine holds it, the
+/// cancellation waits.
+#[rstest]
+#[tokio::test]
+async fn test_futures_removal_without_an_echo_closes_once_reconciliation_applied_its_fill(
+    #[values(true, false)] removal_first: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    *state.command_responses.lock().await = CommandResponses {
+        submit: OrderCommandResponse::Success,
+        ..Default::default()
+    };
+    let mut harness = futures_harness(addr).await;
+    connect_futures_client(&harness, addr).await;
+    let client_order_id = ClientOrderId::new("futures-applied-001");
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(test_instrument_id())
+        .client_order_id(client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(2))
+        .price(Price::from("27500.5"))
+        .build();
+
+    harness.submit_via_risk(&order);
+    wait_for_count(&state.submit_request_count, 1).await;
+    state
+        .ws_message_tx
+        .send(futures_applied_order_frame(
+            Some(client_order_id.as_str()),
+            2,
+            0,
+            false,
+            "new_placed_order_by_user",
+        ))
+        .unwrap();
+    assert!(
+        harness
+            .pump_until(Duration::from_secs(5), |cache| {
+                cache
+                    .order(&client_order_id)
+                    .is_some_and(|order| order.status() == OrderStatus::Accepted)
+            })
+            .await,
+        "the placement frame accepts the order"
+    );
+
+    *state.futures_open_orders_json.lock().await = Some(
+        r#"{"result":"success","openOrders":[{"order_id":"F-APPLIED","symbol":"PI_XBTUSD","side":"buy","orderType":"lmt","limitPrice":27500.5,"unfilledSize":1.0,"receivedTime":"2025-12-08T09:17:17.003Z","status":"partiallyFilled","filledSize":1.0,"reduceOnly":false,"lastUpdateTime":"2025-12-08T09:17:17.003Z"}]}"#
+            .to_string(),
+    );
+    let query = TradingCommand::QueryOrder(QueryOrder::new(
+        test_trader_id(),
+        Some(*KRAKEN_CLIENT_ID),
+        test_strategy_id(),
+        test_instrument_id(),
+        client_order_id,
+        Some(VenueOrderId::from("F-APPLIED")),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    ));
+    let removal = futures_applied_order_frame(None, 1, 1, true, "cancelled_by_user");
+
+    if removal_first {
+        state.ws_message_tx.send(removal).unwrap();
+        harness.pump_for(Duration::from_millis(300)).await;
+        assert_order_status(
+            &harness.cache().borrow(),
+            &client_order_id,
+            OrderStatus::Accepted,
+        );
+
+        harness.exec_engine().borrow().execute(query);
+    } else {
+        harness.exec_engine().borrow().execute(query);
+        assert!(
+            harness
+                .pump_until(Duration::from_secs(5), |cache| {
+                    cache
+                        .order(&client_order_id)
+                        .is_some_and(|order| order.filled_qty() == Quantity::from(1))
+                })
+                .await,
+            "the order query applies the missed fill"
+        );
+
+        state.ws_message_tx.send(removal).unwrap();
+    }
+
+    assert!(
+        harness
+            .pump_until(Duration::from_secs(5), |cache| {
+                cache
+                    .order(&client_order_id)
+                    .is_some_and(|order| order.status() == OrderStatus::Canceled)
+            })
+            .await,
+        "the cancellation closes the order once the engine holds its fill"
+    );
+    let cache = harness.cache().borrow();
+    let order = cache.order(&client_order_id).unwrap();
+    assert_eq!(order.filled_qty(), Quantity::from(1));
+    assert_eq!(
+        order
+            .events()
+            .iter()
+            .filter(|event| matches!(event, OrderEventAny::Canceled(_)))
+            .count(),
+        1
     );
 }
