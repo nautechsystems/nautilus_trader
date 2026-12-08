@@ -736,11 +736,29 @@ returns, as a WebSocket `add_order` response does with its `order_id`.
 client order ID, so the adapter matches its results by position only when the
 response holds exactly one result per order. An order whose result carries a
 valid `txid` is accepted, one whose result carries only an error is rejected,
-and any other result leaves the order in flight. Unless the order has a quote
-quantity, no acceptance is sent once the executions stream has accepted or
-closed it. For a quote-quantity order, whose frames reach the engine as reports,
-none is sent once a frame has reported it open, and one sent after a frame
-closed it does not apply to the closed order.
+and any other result leaves the order in flight. A REST order list goes out as
+one request per pair, split at the batch limit, one request after another, and
+each request's results are sent to the engine before the next request goes out.
+
+The response's `txid` is linked to the order, so a later executions frame that
+names the order by `order_id` alone resolves it even when its `pending_new`
+frame was lost. Unless the order has a quote quantity, no acceptance is sent
+once the executions stream has accepted or closed it. For a quote-quantity
+order, whose frames reach the engine as reports, none is sent once a frame has
+reported it, open or closed. Once the response accepts a quote-quantity order,
+its placement frames are not reported, since one can state the quantity in base
+units, which the engine would apply as a change of terms.
+
+A cancel or amend sent before the engine holds the order's venue order ID, as
+while the `AddOrder` response is pending, holds back the response's acceptance
+until the command's outcome reaches the engine, since the engine reads an
+acceptance as the failure of a pending command. A refused command releases the
+acceptance, and a `canceled` or `amended` frame accepts the order before it
+closes or amends it. When the command's confirmation is lost, the order stays
+pending without a venue order ID, and the in-flight check's `query_order` finds
+it by the held `txid` among open and closed orders. The hold covers the REST
+response only: the stream's `new` frame and a WebSocket `add_order` response
+still accept an order while a command is pending.
 
 The per-call `params={"use_ws_trade": False}` override forces a single
 command through REST regardless of the configured default. Set it on
@@ -839,7 +857,8 @@ dropped. A client order ID echo that is not a valid ID, which another tool on th
 the order is identified by its venue order ID alone. A frame naming an empty or blank symbol finds no instrument, as
 one naming an unknown symbol does.
 
-`query_order` reads open orders only, so it emits no report for an order the venue has closed. Under
+`query_order` reads open orders only, so it emits no report for an order the venue has closed, unless the order's REST
+acceptance is held for a pending command. Under
 `RetainUnresolved`, a cancel or modify timeout restores the prior order status. When periodic open-order checks
 are enabled, bulk history in full-history mode or a targeted status query in open-only mode can recover the
 lost terminal update, subject to the configured lookback.

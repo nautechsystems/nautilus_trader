@@ -617,7 +617,7 @@ fn status_tracked(
     if matches!(
         exec_type,
         KrakenExecType::Amended | KrakenExecType::Restated
-    ) && state.emitted_accepted.contains(&client_order_id)
+    ) && (state.emitted_accepted.contains(&client_order_id) || !state.in_startup_read())
     {
         // During the startup read the new terms go as a report, which the node applies in stream
         // order with the order's fill reports
@@ -625,6 +625,19 @@ fn status_tracked(
             restate_tracked_as_report(report, client_order_id, identity, state, emitter);
             return;
         }
+
+        // As a trigger or a close does, an amendment of an order no acceptance has reached yet
+        // accepts it first, as when its REST submit response held the acceptance for the amend
+        ensure_accepted_emitted(
+            client_order_id,
+            venue_order_id,
+            account_id,
+            identity,
+            state,
+            emitter,
+            ts_event,
+            ts_init,
+        );
 
         if states_order_qty {
             state.update_identity_quantity(&client_order_id, report.quantity);

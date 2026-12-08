@@ -37,7 +37,7 @@ use nautilus_common::{
         GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
         ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
     },
-    msgbus::{InstrumentSubscription, TypedHandler, switchboard::get_instruments_pattern},
+    msgbus::{self, InstrumentSubscription, TypedHandler, switchboard::get_instruments_pattern},
 };
 use nautilus_core::{
     AtomicMap, DurationNanos, Params, UUID4, UnixNanos,
@@ -50,8 +50,8 @@ use nautilus_live::{
 use nautilus_model::{
     accounts::AccountAny,
     enums::{
-        AccountType, OmsType, OrderSide, OrderType, PositionSide, TimeInForce, TrailingOffsetType,
-        TriggerType,
+        AccountType, OmsType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce,
+        TrailingOffsetType, TriggerType,
     },
     events::{OrderAccepted, OrderDeniedReason, OrderEventAny},
     identifiers::{
@@ -86,9 +86,7 @@ use crate::{
     config::KrakenExecutionClientConfig,
     http::{
         KrakenSpotCancelOrderBatchParams, KrakenSpotCancelOrderParamsBuilder, KrakenSpotHttpClient,
-        spot::{
-            client::KRAKEN_SPOT_DEFAULT_RATE_LIMIT_PER_SECOND, models::SpotBatchOrderResponse,
-        },
+        spot::{client::KRAKEN_SPOT_DEFAULT_RATE_LIMIT_PER_SECOND, models::SpotBatchOrderResponse},
     },
     websocket::{
         dispatch::{
@@ -118,6 +116,7 @@ pub struct KrakenSpotExecutionClient {
     http: KrakenSpotHttpClient,
     ws: KrakenSpotWebSocketClient,
     instrument_subscription: Option<InstrumentSubscription>,
+    held_acceptances: Option<HeldAcceptanceSubscription>,
     cancellation_token: CancellationToken,
     session_tasks: TaskGroup,
     pending_tasks: TaskGroup,
@@ -236,6 +235,7 @@ impl KrakenSpotExecutionClient {
             http,
             ws,
             instrument_subscription: None,
+            held_acceptances: None,
             cancellation_token,
             session_tasks,
             pending_tasks,
@@ -554,6 +554,7 @@ impl KrakenSpotExecutionClient {
     }
 
     fn cancel_single_order(&self, cmd: &CancelOrder) {
+        self.record_command_before_acceptance(cmd.client_order_id, cmd.venue_order_id);
         let use_ws_trade = resolve_use_ws_trade(cmd.params.as_ref(), self.config.use_ws_trade);
         if use_ws_trade && self.ws.is_active() {
             match self.cancel_via_ws(cmd) {
@@ -697,6 +698,7 @@ impl KrakenSpotExecutionClient {
                 return;
             }
         };
+        self.record_command_before_acceptance(cmd.client_order_id, cmd.venue_order_id);
 
         let use_ws_trade = resolve_use_ws_trade(cmd.params.as_ref(), self.config.use_ws_trade);
         if use_ws_trade && self.ws.is_active() {
@@ -1154,6 +1156,17 @@ struct SubmittedOrder {
     is_quote_quantity: bool,
 }
 
+impl From<&OrderAny> for SubmittedOrder {
+    fn from(order: &OrderAny) -> Self {
+        Self {
+            strategy_id: order.strategy_id(),
+            instrument_id: order.instrument_id(),
+            client_order_id: order.client_order_id(),
+            is_quote_quantity: order.is_quote_quantity(),
+        }
+    }
+}
+
 /// Accepts an order a REST submit placed with the venue order ID the response returned, unless the
 /// executions stream has already accepted or closed a tracked order, or reported a quote-quantity
 /// order that is still open.
@@ -1169,6 +1182,9 @@ struct SubmittedOrder {
 /// order's close, so none follows a report of the order. Once its acceptance is sent, dispatch
 /// withholds the order's placement reports. `lock` is the one the stream dispatcher holds for each
 /// message, so dispatch cannot act on the order between the check and the send.
+///
+/// While a cancel or amend sent before the acceptance is pending, the acceptance is held back
+/// until the command's outcome reaches the engine.
 fn accept_submitted_order(
     lock: &Mutex<()>,
     state: &WsDispatchState,
@@ -1184,21 +1200,10 @@ fn accept_submitted_order(
 
     if tracked {
         state.cache_order_client_id(venue_order_id.as_str(), client_order_id);
-        state.cache_order_symbol(
-            venue_order_id.as_str(),
-            order.instrument_id.symbol.as_str(),
-        );
+        state.cache_order_symbol(venue_order_id.as_str(), order.instrument_id.symbol.as_str());
     }
 
-    let unreported = if order.is_quote_quantity {
-        state
-            .untracked_spot_ack(venue_order_id.as_str())
-            .is_none()
-    } else {
-        tracked && !state.emitted_accepted.contains(&client_order_id)
-    };
-
-    if !unreported {
+    if !rest_acceptance_unreported(state, order, venue_order_id) {
         log::debug!(
             "Skipping REST acceptance of Kraken Spot order {client_order_id} ({venue_order_id}): \
              the executions stream reported it first"
@@ -1206,6 +1211,44 @@ fn accept_submitted_order(
         return;
     }
 
+    if state.hold_acceptance(&client_order_id, venue_order_id) {
+        log::warn!(
+            "Holding the REST acceptance of Kraken Spot order {client_order_id} \
+             ({venue_order_id}) until the outcome of the command sent before it"
+        );
+        return;
+    }
+
+    send_rest_acceptance(state, emitter, order, venue_order_id, account_id, ts_event);
+}
+
+/// Whether the executions stream has told the engine nothing of an order its REST submit response
+/// accepts: a tracked order dispatch has sent no acceptance for, or a quote-quantity order the
+/// stream has sent no report of.
+fn rest_acceptance_unreported(
+    state: &WsDispatchState,
+    order: &SubmittedOrder,
+    venue_order_id: VenueOrderId,
+) -> bool {
+    if order.is_quote_quantity {
+        state.untracked_spot_ack(venue_order_id.as_str()).is_none()
+    } else {
+        state.lookup_identity(&order.client_order_id).is_some()
+            && !state.emitted_accepted.contains(&order.client_order_id)
+    }
+}
+
+/// Sends the acceptance of an order its REST submit response accepts, and records it in dispatch
+/// once sent.
+fn send_rest_acceptance(
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    order: &SubmittedOrder,
+    venue_order_id: VenueOrderId,
+    account_id: AccountId,
+    ts_event: UnixNanos,
+) {
+    let client_order_id = order.client_order_id;
     let accepted = OrderAccepted::new(
         emitter.trader_id(),
         order.strategy_id,
@@ -1331,7 +1374,126 @@ fn build_batch_order(
     })
 }
 
+const ORDER_EVENTS_PATTERN: &str = "events.order.*";
+
+/// The client's subscription to the engine's order events, which unsubscribes when dropped.
+#[derive(Debug)]
+struct HeldAcceptanceSubscription(TypedHandler<OrderEventAny>);
+
+impl Drop for HeldAcceptanceSubscription {
+    fn drop(&mut self) {
+        msgbus::unsubscribe_order_events(ORDER_EVENTS_PATTERN.into(), &self.0);
+    }
+}
+
 impl KrakenSpotExecutionClient {
+    /// Records a cancel or amend of an order the engine holds no venue order ID for, whose REST
+    /// submit response then holds its acceptance until the command's outcome reaches the engine.
+    fn record_command_before_acceptance(
+        &self,
+        client_order_id: ClientOrderId,
+        venue_order_id: Option<VenueOrderId>,
+    ) {
+        if venue_order_id.is_none() {
+            self.ws_dispatch_state
+                .record_command_before_acceptance(client_order_id);
+        }
+    }
+
+    fn subscribe_held_acceptances(&mut self) {
+        if self.held_acceptances.is_some() {
+            return;
+        }
+
+        let core = self.core.clone();
+        let state = Arc::clone(&self.ws_dispatch_state);
+        let emitter = self.emitter.clone();
+        let lock = Arc::clone(&self.dispatch_lock);
+        let clock = self.clock;
+        let handler = TypedHandler::from(move |event: &OrderEventAny| {
+            Self::on_order_event(&core, &state, &emitter, &lock, clock.get_time_ns(), event);
+        });
+
+        msgbus::subscribe_order_events(ORDER_EVENTS_PATTERN.into(), handler.clone(), Some(10));
+        self.held_acceptances = Some(HeldAcceptanceSubscription(handler));
+    }
+
+    /// Ends the record of commands sent before an order's acceptance once the engine has applied
+    /// their outcome and holds the order neither pending cancel nor pending update. An order still
+    /// unacknowledged then takes the acceptance its REST submit response held back, unless the
+    /// stream has reported it meanwhile, and a tracked order the engine accepted otherwise, as
+    /// reconciliation can, is marked accepted in dispatch.
+    fn on_order_event(
+        core: &ExecutionClientCore,
+        state: &WsDispatchState,
+        emitter: &ExecutionEventEmitter,
+        lock: &Mutex<()>,
+        ts_init: UnixNanos,
+        event: &OrderEventAny,
+    ) {
+        let client_order_id = event.client_order_id();
+
+        if event.trader_id() != core.trader_id
+            || event.account_id().is_some_and(|id| id != core.account_id)
+            || !state.has_command_before_acceptance(&client_order_id)
+        {
+            return;
+        }
+
+        let Some((status, venue_order_id, order)) =
+            core.cache().order(&client_order_id).map(|order| {
+                (
+                    order.status(),
+                    order.venue_order_id(),
+                    SubmittedOrder::from(&*order),
+                )
+            })
+        else {
+            return;
+        };
+
+        if matches!(
+            status,
+            OrderStatus::PendingCancel | OrderStatus::PendingUpdate
+        ) {
+            return;
+        }
+
+        let _dispatch = lock.lock();
+
+        if !state.has_command_before_acceptance(&client_order_id) {
+            return;
+        }
+        let held = state.release_acceptance(&client_order_id);
+
+        if venue_order_id.is_some() {
+            if state.lookup_identity(&client_order_id).is_some() {
+                state.insert_accepted(client_order_id);
+            }
+            return;
+        }
+
+        let Some(venue_order_id) = held.filter(|_| status == OrderStatus::Submitted) else {
+            return;
+        };
+
+        if !rest_acceptance_unreported(state, &order, venue_order_id) {
+            return;
+        }
+        log::info!(
+            "Releasing the REST acceptance of Kraken Spot order {client_order_id} \
+             ({venue_order_id}) after the outcome of the command sent before it"
+        );
+        send_rest_acceptance(
+            state,
+            emitter,
+            &order,
+            venue_order_id,
+            core.account_id,
+            ts_init,
+        );
+    }
+
     fn subscribe_instruments(&mut self) {
         if self.instrument_subscription.is_some() {
             return;
@@ -1425,6 +1587,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
 
     fn start(&mut self) -> anyhow::Result<()> {
         self.subscribe_instruments();
+        self.subscribe_held_acceptances();
 
         if self.core.is_started() {
             return Ok(());
@@ -1444,6 +1607,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
 
     fn stop(&mut self) -> anyhow::Result<()> {
         self.instrument_subscription.take();
+        self.held_acceptances.take();
 
         if self.core.is_stopped() {
             return Ok(());
@@ -1461,6 +1625,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
 
     async fn connect(&mut self) -> anyhow::Result<()> {
         self.subscribe_instruments();
+        self.subscribe_held_acceptances();
 
         if self.core.is_connected() && self.session_tasks.is_open() && self.pending_tasks.is_open()
         {
@@ -1820,9 +1985,18 @@ impl ExecutionClient for KrakenSpotExecutionClient {
     fn query_order(&self, cmd: QueryOrder) -> anyhow::Result<()> {
         log::debug!("Querying order: {cmd}");
 
+        // An order whose acceptance its REST submit response holds back has its venue order ID in
+        // dispatch alone, and may already be closed at the venue
+        let held = cmd
+            .venue_order_id
+            .is_none()
+            .then(|| self.ws_dispatch_state.held_acceptance(&cmd.client_order_id))
+            .flatten();
         let venue_order_id = cmd
             .venue_order_id
+            .or(held)
             .context("venue_order_id required for query_order")?;
+        let client_order_id = cmd.client_order_id;
         let account_id = self.core.account_id;
         let instrument_id = cmd.instrument_id;
         let http = self.http.clone();
@@ -1838,7 +2012,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                     Some(instrument_id),
                     None,
                     None,
-                    true,
+                    held.is_none(),
                 )
                 .await
                 .context("Failed to query order")?;
@@ -1849,6 +2023,11 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                 .into_iter()
                 .find(|r| r.venue_order_id == venue_order_id)
             {
+                // Kraken's rows name no client order ID, and the engine holds no venue order ID
+                // for a held order
+                Some(report) if held.is_some() => {
+                    emitter.send_order_status_report(report.with_client_order_id(client_order_id));
+                }
                 Some(report) => emitter.send_order_status_report(report),
                 None => log::warn!(
                     "No open order {venue_order_id} found for {instrument_id}; no report emitted"
@@ -1947,12 +2126,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                 leverage,
             ));
 
-            submitted_orders.push(SubmittedOrder {
-                strategy_id: order.strategy_id(),
-                instrument_id: order.instrument_id(),
-                client_order_id,
-                is_quote_quantity: order.is_quote_quantity(),
-            });
+            submitted_orders.push(SubmittedOrder::from(order));
             prepared_orders.push(order.clone());
         }
 
@@ -2081,6 +2255,9 @@ impl ExecutionClient for KrakenSpotExecutionClient {
             return Ok(());
         }
 
+        for cancel in &cmd.cancels {
+            self.record_command_before_acceptance(cancel.client_order_id, cancel.venue_order_id);
+        }
         let http = self.http.clone();
         let cancels = cmd.cancels;
 

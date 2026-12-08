@@ -63,8 +63,8 @@ use nautilus_model::{
 };
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
-pub(crate) use spot::UntrackedSpotAck;
 use spot::SpotOrderShape;
+pub(crate) use spot::UntrackedSpotAck;
 
 use crate::common::enums::KrakenOrderType;
 
@@ -268,6 +268,12 @@ pub struct WsDispatchState {
     /// Eviction policy matches `order_symbol_cache`: cleared on terminal
     /// exec types and bounded by `DEDUP_CAPACITY` as a safety net.
     pub order_client_id_cache: DashMap<String, ClientOrderId>,
+    /// Spot orders with a cancel or amend sent before the engine held their venue order ID, keyed
+    /// by client order ID, with the venue order ID of the acceptance a REST submit response held
+    /// back meanwhile. The engine reads an acceptance as the failure of a pending command, so the
+    /// acceptance waits until the command's outcome reaches the engine. Removed on release and at
+    /// terminal cleanup, and bounded by `DEDUP_CAPACITY` as a safety net.
+    commands_before_acceptance: DashMap<ClientOrderId, Option<VenueOrderId>>,
     /// Venue order ID of each active order the Spot client restored with one, keyed by client
     /// order ID, so a frame of another venue order that echoes the order's `cl_ord_id` is told
     /// apart from the order's own. Bounded by `DEDUP_CAPACITY` as a safety net.
@@ -364,6 +370,7 @@ impl Default for WsDispatchState {
             filled_orders: DashSet::default(),
             order_symbol_cache: DashMap::new(),
             order_client_id_cache: DashMap::new(),
+            commands_before_acceptance: DashMap::new(),
             restored_venue_order_ids: DashMap::new(),
             restored_orders: DashSet::default(),
             sent_prices: DashMap::new(),
@@ -675,6 +682,62 @@ impl WsDispatchState {
         self.pending_removals.remove(client_order_id);
         self.restored_orders.remove(client_order_id);
         self.sent_prices.remove(client_order_id);
+        self.commands_before_acceptance.remove(client_order_id);
+    }
+
+    /// Records a cancel or amend sent for an order the engine holds no venue order ID for, unless
+    /// dispatch has accepted it.
+    pub(crate) fn record_command_before_acceptance(&self, client_order_id: ClientOrderId) {
+        if self.emitted_accepted.contains(&client_order_id) {
+            return;
+        }
+        self.evict_map_if_full(&self.commands_before_acceptance);
+        self.commands_before_acceptance
+            .entry(client_order_id)
+            .or_insert(None);
+    }
+
+    /// Holds back the acceptance a REST submit response sends for an order with a command sent
+    /// before its acceptance, keeping the response's venue order ID for the release. Returns
+    /// whether the acceptance is held.
+    pub(crate) fn hold_acceptance(
+        &self,
+        client_order_id: &ClientOrderId,
+        venue_order_id: VenueOrderId,
+    ) -> bool {
+        match self.commands_before_acceptance.get_mut(client_order_id) {
+            Some(mut held) => {
+                *held = Some(venue_order_id);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Returns the venue order ID of the acceptance held back for an order, if any.
+    #[must_use]
+    pub(crate) fn held_acceptance(&self, client_order_id: &ClientOrderId) -> Option<VenueOrderId> {
+        self.commands_before_acceptance
+            .get(client_order_id)
+            .and_then(|held| *held)
+    }
+
+    /// Returns whether an order has a command sent before its acceptance on record.
+    #[must_use]
+    pub(crate) fn has_command_before_acceptance(&self, client_order_id: &ClientOrderId) -> bool {
+        self.commands_before_acceptance
+            .contains_key(client_order_id)
+    }
+
+    /// Ends an order's record of commands sent before its acceptance, returning the venue order ID
+    /// of the acceptance held back meanwhile, if any.
+    pub(crate) fn release_acceptance(
+        &self,
+        client_order_id: &ClientOrderId,
+    ) -> Option<VenueOrderId> {
+        self.commands_before_acceptance
+            .remove(client_order_id)
+            .and_then(|(_, held)| held)
     }
 
     /// Records cumulative filled quantity for a tracked order. Used by the
