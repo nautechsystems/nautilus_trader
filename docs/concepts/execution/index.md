@@ -47,8 +47,7 @@ Commands follow different routes:
 
 - `submit_order(...)` routes to `OrderEmulator` for emulated orders, to an `ExecutionAlgorithm` when
   `exec_algorithm_id` is set, and to the `RiskEngine` otherwise.
-- `submit_order_list(...)` follows the same branching behavior based on emulation and
-  `exec_algorithm_id`.
+- `submit_order_list(...)` follows the same branching behavior based on emulation and `exec_algorithm_id`.
 - For emulated orders, `modify_order(...)` routes to the `OrderEmulator`. For non-emulated orders, it routes
   to an `ExecutionAlgorithm` if the order has an `exec_algorithm_id` and is still active within the local
   system. Otherwise, it routes to the `RiskEngine`.
@@ -87,14 +86,12 @@ flowchart LR
     engine <--> client
 ```
 
-Execution paths branch by emulation and algorithm routing before reaching the execution engine and
-client.
+Execution paths branch by emulation and algorithm routing before reaching the execution engine and client.
 
 ## Order management system (OMS)
 
 An **order management system (OMS)** type determines how orders map to positions for an instrument.
-Strategies and venues, whether simulated or live, each use an OMS type defined by the `OmsType`
-enum.
+Strategies and venues, whether simulated or live, each use an OMS type defined by the `OmsType` enum.
 
 The `OmsType` enum has three variants:
 
@@ -173,8 +170,7 @@ The engine can reuse a legacy `EXTERNAL` `NETTING` position for the same account
 If a different position already uses the scoped ID, the cache only returns an eligible legacy ID.
 Read the assigned ID from the cache or position events.
 
-Generated `HEDGING` IDs use UTC timestamps. Simulated venues supply position IDs when
-`use_position_ids` is enabled.
+Generated `HEDGING` IDs use UTC timestamps. Simulated venues supply position IDs when `use_position_ids` is enabled.
 
 :::warning[Hedge position IDs can collide across accounts]
 Binance Futures, Bybit, and OKX can report hedge position IDs based on instrument and side. Two
@@ -222,8 +218,7 @@ A fill void updates the closed-cycle archive when it increases the voided quanti
 cycle or rolls the position back into an already archived cycle. The engine replaces the archive with the
 corrected PnL of closed cycles before the current one, or removes it if no such cycles remain. The archive
 and current position each contribute their own PnL once. Voiding a current-cycle fill leaves the archive intact
-unless the rebuild rolls back into an earlier cycle. See
-[Position snapshotting](../positions.md#position-snapshotting).
+unless the rebuild rolls back into an earlier cycle. See [Position snapshotting](../positions.md#position-snapshotting).
 
 ## Risk engine
 
@@ -260,8 +255,7 @@ Risk checks also enforce these funding and position limits:
 ### Account selection
 
 Balance, margin, and position checks use the account of the execution client that will run the
-command, before `OrderSubmitted` assigns the order's account. The risk engine selects the account
-in this order:
+command, before `OrderSubmitted` assigns the order's account. The risk engine selects the account in this order:
 
 1. An order that already has an account, such as an order being modified, uses that account.
 1. A command for an external client (`external_clients`) uses the venue's account only when exactly
@@ -283,16 +277,14 @@ and open orders count toward position-reducing checks only when they belong to t
 Some execution clients support conditional exits whose venue determines the closing quantity from
 the open position when the trigger fires. Nautilus orders still carry a placeholder quantity for
 local validation. The `full_position_exit_venues` setting on `RiskEngineConfig` and
-`LiveRiskEngineConfig` identifies venues whose execution clients enforce these semantics. It
-defaults to empty.
+`LiveRiskEngineConfig` identifies venues whose execution clients enforce these semantics. It defaults to empty.
 
 An order qualifies for the placeholder exemption only when all of these conditions hold:
 
 - The order is submitted individually, not in an order list.
 - Its venue is listed in `full_position_exit_venues`.
 - It uses a supported futures or perpetual instrument.
-- It is a `StopMarket` or `MarketIfTouched` order with a trigger price and
-  `close_position=true`.
+- It is a `StopMarket` or `MarketIfTouched` order with a trigger price and `close_position=true`.
 - It has a positive placeholder quantity and sets `reduce_only=true`.
 - The command, order, and linked cached position use the same instrument and position ID.
 - The linked position belongs to the [selected account](#account-selection).
@@ -313,8 +305,7 @@ For a qualifying exit, the risk engine treats checks as follows:
 | Non-qualifying orders                                                 | All ordinary risk checks continue to apply. |
 
 Only allowlist a venue when its downstream execution client enforces whole-position closing. See
-[Binance Futures close-position orders](../../integrations/binance.md#close-position) for a supported
-configuration.
+[Binance Futures close-position orders](../../integrations/binance.md#close-position) for a supported configuration.
 
 :::warning
 The simulated exchange does not interpret `close_position` or replace the placeholder with the open position
@@ -336,8 +327,7 @@ In `REDUCING`, an individual `SubmitOrder` is eligible only when all of these co
 
 - The order sets `reduce_only=true`.
 - The command and order identify the same instrument.
-- The supplied position ID matches the order's cached open position on the
-  [selected account](#account-selection).
+- The supplied position ID matches the order's cached open position on the [selected account](#account-selection).
 - The order side opposes the position.
 - The submitted quantity does not exceed the cached position quantity.
 
@@ -360,8 +350,7 @@ for configuration details.
 ## Execution algorithms
 
 An `ExecutionAlgorithm` receives primary orders selected by `exec_algorithm_id` and can split them
-into smaller spawned orders. NautilusTrader supports custom algorithms and includes a native Rust
-TWAP implementation.
+into smaller spawned orders. NautilusTrader supports custom algorithms and includes a native Rust TWAP implementation.
 
 See [Execution algorithms](algorithms.md) for TWAP configuration, custom algorithms,
 spawned-order behavior, and cache queries.
@@ -380,8 +369,7 @@ client even when NautilusTrader has no matching local order. This allows a venue
 remove an order that exists at the venue but is missing from the local cache. When the adapter provides such
 an endpoint, the single command can also reduce cancel request volume.
 
-For a local execution client, the `ExecutionEngine` resolves the root command to exactly one client
-in this order:
+For a local execution client, the `ExecutionEngine` resolves the root command to exactly one client in this order:
 
 1. The explicit `client_id`, when it identifies a registered local client.
 1. The client routed for the instrument's venue.
@@ -445,7 +433,7 @@ can later apply a synthetic terminal reconciliation event.
 
 See [Execution policies](policies.md#command-outcomes) for the evidence classes,
 delivery and retry limits, persistence boundary, and terminal reconciliation provenance. See
-[Runtime checks](reconciliation.md#runtime-checks) for the continuous reconciliation procedure.
+[Runtime reconciliation](reconciliation_runtime.md) for the continuous reconciliation procedure.
 
 ## Order denied reasons
 
@@ -463,8 +451,7 @@ and the risk and execution engines. These codes are the source of truth for loca
 `OrderRejected` reasons depend on their source:
 
 - **Venue-confirmed rejections**: carry the venue-provided meaning. Adapters remove protocol wrappers
-  and bound untrusted venue text before emission without replacing it with a standardized local
-  denial code.
+  and bound untrusted venue text before emission without replacing it with a standardized local denial code.
 - **Synthetic reconciliation rejections**: use the reasons documented under
   [Terminal reconciliation provenance](policies.md#terminal-reconciliation-provenance).
 
@@ -548,8 +535,7 @@ for lifecycle, queries, filtering, and auditing.
 
 ### Safe cancellation queries
 
-When querying an own order book for cancellation candidates, exclude `PENDING_CANCEL` from the
-`status` filter.
+When querying an own order book for cancellation candidates, exclude `PENDING_CANCEL` from the `status` filter.
 
 :::warning
 Including `PENDING_CANCEL` can issue duplicate cancel requests and repeatedly select orders that
@@ -574,8 +560,7 @@ Live fills can arrive through two channels:
 
 Stable `trade_id` values let the engine deduplicate the same fill across both channels. If the
 logical fill arrives with different IDs, the engine treats the reports as distinct. See
-[Continuous reconciliation](../../how_to/configure_live_trading.md#continuous-reconciliation) for
-configuration details.
+[Continuous reconciliation](../../how_to/configure_live_trading.md#continuous-reconciliation) for configuration details.
 
 ### System behavior
 
@@ -591,8 +576,7 @@ The `allow_overfills` configuration option (default: `False`) controls how overf
 
 When `allow_overfills` is false and the execution client allows that overfill, the engine raises the order
 quantity to the filled quantity plus that fill. It then applies the fill. An already filled order is not
-raised. Adapter fill events, fills bundled with an order report, and live-manager projected fills do not use
-this raise.
+raised. Adapter fill events, fills bundled with an order report, and live-manager projected fills do not use this raise.
 
 When overfills are allowed, the order's `overfill_qty` field tracks the excess quantity.
 The order transitions to `FILLED` status and `leaves_qty` is clamped to zero.
@@ -601,8 +585,7 @@ The order transitions to `FILLED` status and `leaves_qty` is clamped to zero.
 
 The `Order` model enforces one quantity-bearing fill per `trade_id`. A repeated fill at the
 latest recorded price for that trade is rejected as a duplicate. A repeated fill at a new price
-restates the price that trade contributes to `avg_px` without changing quantity, status, or the
-original stored fill.
+restates the price that trade contributes to `avg_px` without changing quantity, status, or the original stored fill.
 
 #### Core engine path
 
@@ -669,8 +652,7 @@ support fill corrections request an authoritative account refresh after a void.
 Adapters must publish the referenced fill before a reopened correction or a partial correction that
 leaves the order executable. Without a local fill, a non-reopened correction makes the whole order
 terminal, even when `voided_qty` is less than the order quantity. A later working status report does
-not reopen `VOIDED`. See the complete
-[`OrderFillVoided` contract](../events/order_fill_voided.md#contract).
+not reopen `VOIDED`. See the complete [`OrderFillVoided` contract](../events/order_fill_voided.md#contract).
 
 ### How voided fills occur
 
@@ -679,8 +661,7 @@ A void is a venue action on a trade it already reported. The causes recur across
 - **Erroneous execution review**: the venue nullifies a print that is substantially inconsistent with the
   market at the time of execution. It also nullifies prints caused by an exchange system fault.
 - **Settlement failure**: a matched trade fails to settle, so the fill never takes economic effect.
-- **Event invalidation**: the underlying event is abandoned or a competitor is withdrawn, so matched
-  positions carry no exposure.
+- **Event invalidation**: the event is abandoned or a competitor is withdrawn, so matched positions carry no exposure.
 - **Post-trade restatement**: the venue restates the quantity or fees of a trade during clearing.
 
 A venue price adjustment uses a new `OrderFilled` with the same `trade_id` at the new price. This restates the
@@ -715,8 +696,7 @@ The supported adapters and sources are:
 
 - [Events](../events/): Order and position event types and dispatch.
 - [Execution algorithms](algorithms.md): TWAP, custom algorithms, and spawned orders.
-- [Execution policies](policies.md): Delivery, state, persistence, and recovery
-  boundaries.
+- [Execution policies](policies.md): Delivery, state, persistence, and recovery boundaries.
 - [Execution reconciliation](reconciliation.md): Live state recovery and runtime consistency checks.
 - [Order book](../order_book.md): Public and own order book behavior.
 - [Orders](../orders/): Order types and management.

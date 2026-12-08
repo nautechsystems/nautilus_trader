@@ -6,11 +6,75 @@ Feature: Startup reconciliation
   The ETH scenarios use an ETH/USDT perpetual instrument and a USDT margin account.
   The ES scenarios use E-mini S&P 500 futures with a 0.25-point tick and a contract multiplier of 50 USD per index point.
 
+  The lost acknowledgement scenarios use AAPL shares and a USD cash account.
+
   Background:
     Given startup reconciliation is enabled
     And position reports are included in reconciliation
     And missing-order generation is enabled
     And the cache has a trading instrument and account but no orders or positions
+
+  Rule: Disabling startup reconciliation skips startup mass-status requests
+
+    @disabled
+    Scenario Outline: Skip startup mass-status requests when reconciliation is disabled using <entrypoint>
+      Given startup reconciliation is disabled
+      And the venue returns an error for mass-status requests
+      When the live node starts using <entrypoint>
+      Then startup succeeds
+      And the actor and strategy each start once
+      And the venue receives no startup mass-status request
+
+      Examples:
+        | entrypoint |
+        | start      |
+        | run        |
+
+  Rule: Startup continues when mass status is unavailable
+    Unavailable mass status does not establish that the venue is flat.
+
+    @unavailable
+    Scenario Outline: Continue when the venue cannot provide mass status using <entrypoint>
+      Given the venue cannot provide mass status
+      When the live node starts using <entrypoint>
+      Then startup succeeds
+      And the actor and strategy each start once
+      And the venue receives a startup mass-status request
+
+      Examples:
+        | entrypoint |
+        | start      |
+        | run        |
+
+  Rule: A failed or timed-out mass-status request blocks startup
+
+    @request_error
+    Scenario Outline: Block startup when the mass-status request fails using <entrypoint>
+      Given the venue returns an error for mass-status requests
+      When the live node starts using <entrypoint>
+      Then startup fails because the mass-status request failed
+      And no actor or strategy starts
+      And the venue receives a startup mass-status request
+      And the execution client is disconnected
+
+      Examples:
+        | entrypoint |
+        | start      |
+        | run        |
+
+    @timeout
+    Scenario Outline: Block startup when the reconciliation deadline expires using <entrypoint>
+      Given the venue never completes the mass-status request
+      When the live node starts using <entrypoint>
+      Then startup fails because the reconciliation deadline expires
+      And no actor or strategy starts
+      And the venue receives a startup mass-status request
+      And the execution client is disconnected
+
+      Examples:
+        | entrypoint |
+        | start      |
+        | run        |
 
   Rule: NETTING startup exposes reconciled state before strategies start
 
@@ -50,83 +114,6 @@ Feature: Startup reconciliation
         | long  | run        | 5.000      |
         | short | start      | -5.000     |
         | short | run        | -5.000     |
-
-  Rule: Unclaimed NETTING positions belong to their execution accounts
-
-    @netting @accounts
-    Scenario Outline: Recover the same futures contract for two brokers using <entrypoint>
-      Given these brokers report NETTING positions for ESZ21.XCME
-        | contracts | entry price (USD) |
-        | 2         | 4500.25           |
-        | 3         | 4501.75           |
-      When the live node processes the <first_qty>-contract report first using <entrypoint>
-      Then startup succeeds
-      And the strategy sees both broker positions at their reported size and price
-      And the actor and strategy each start once
-
-      Examples:
-        | first_qty | entrypoint |
-        | 2         | start      |
-        | 3         | start      |
-        | 2         | run        |
-        | 3         | run        |
-
-    @netting @accounts
-    Scenario: Add a broker alongside a retained legacy position
-      Given these brokers report NETTING positions for ESH22.XCME
-        | account     | contracts | entry price (USD) |
-        | BROKERA-001 | 2         | 4510.25           |
-        | BROKERB-001 | 3         | 4511.75           |
-      And BROKERA-001 already holds its reported position under the legacy EXTERNAL ID
-      When the live node starts and fills a reduce-only sell of 1 contract for BROKERB-001
-      Then startup succeeds
-      And BROKERA-001 keeps its legacy ID and opening fill while BROKERB-001 is reduced to 2 contracts
-
-    @netting @accounts
-    Scenario: Rebuild the cache after an order-only fill projection
-      Given these brokers report NETTING positions for ESZ21.XCME
-        | account     | contracts | entry price (USD) |
-        | BROKERA-001 | 0         | -                 |
-        | BROKERB-001 | 3         | 4501.75           |
-      When a buy of 1 contract at 4500.25 USD for BROKERA-001 is projected onto its order before startup
-      Then startup succeeds
-      And the projected order for BROKERA-001 stays unbound after the index rebuild while BROKERB-001 holds 3 contracts
-
-    @netting @accounts
-    Scenario: Retry a rejected synthetic fill and replay the recovered snapshot
-      Given these brokers report NETTING positions for ESH22.XCME
-        | account     | contracts | entry price (USD) |
-        | BROKERA-001 | 3         | 4510.25           |
-        | BROKERB-001 | 0         | -                 |
-      When the live node starts with a rejected correction for BROKERA-001 and replays the same snapshot
-      Then startup succeeds
-      And BROKERA-001 has 3 contracts and the original synthetic order holds exactly one fill
-
-  Rule: A late report after restart must not count a recovered execution twice
-    A startup position snapshot can already include an execution whose Filled
-    order report arrives later. Even after the node is running, recovering that
-    order must leave the recovered position and portfolio exposure unchanged.
-
-    @netting @recovery @late_report
-    Scenario Outline: Receive an earlier execution report after recovering a <side> position at restart
-      Given the execution client uses NETTING accounting
-      And the venue reports a <side> position of 5.000 ETH
-      And the position report has no venue position ID
-      And its average opening price is 2500.25 USDT
-      And the execution in the delayed Filled order report is already included in the position snapshot
-      When the live node restarts and receives the delayed Filled order report after entering Running
-      Then startup succeeds
-      And the strategy observes a <side> position of 5.000 ETH at 2500.25 USDT when it starts
-      And the portfolio exposes <signed_qty> ETH when the strategy starts
-      And the delayed order is FILLED for 5.000 ETH at 2500.25 USDT
-      And the recovered position and portfolio exposure stay unchanged after the delayed report
-      And exactly one position is cached
-      And the actor and strategy each start once
-
-      Examples:
-        | side  | signed_qty |
-        | long  | 5.000      |
-        | short | -5.000     |
 
   Rule: Included position reports must be reconciled before actors and strategies start
 
@@ -220,67 +207,56 @@ Feature: Startup reconciliation
         | start      |
         | run        |
 
-  Rule: Startup continues when mass status is unavailable
-    Unavailable mass status does not establish that the venue is flat.
+  Rule: Unclaimed NETTING positions belong to their execution accounts
 
-    @unavailable
-    Scenario Outline: Continue when the venue cannot provide mass status using <entrypoint>
-      Given the venue cannot provide mass status
-      When the live node starts using <entrypoint>
+    @netting @accounts
+    Scenario Outline: Recover the same futures contract for two brokers using <entrypoint>
+      Given these brokers report NETTING positions for ESZ21.XCME
+        | contracts | entry price (USD) |
+        | 2         | 4500.25           |
+        | 3         | 4501.75           |
+      When the live node processes the <first_qty>-contract report first using <entrypoint>
       Then startup succeeds
+      And the strategy sees both broker positions at their reported size and price
       And the actor and strategy each start once
-      And the venue receives a startup mass-status request
 
       Examples:
-        | entrypoint |
-        | start      |
-        | run        |
+        | first_qty | entrypoint |
+        | 2         | start      |
+        | 3         | start      |
+        | 2         | run        |
+        | 3         | run        |
 
-  Rule: A failed or timed-out mass-status request blocks startup
-
-    @request_error
-    Scenario Outline: Block startup when the mass-status request fails using <entrypoint>
-      Given the venue returns an error for mass-status requests
-      When the live node starts using <entrypoint>
-      Then startup fails because the mass-status request failed
-      And no actor or strategy starts
-      And the venue receives a startup mass-status request
-      And the execution client is disconnected
-
-      Examples:
-        | entrypoint |
-        | start      |
-        | run        |
-
-    @timeout
-    Scenario Outline: Block startup when the reconciliation deadline expires using <entrypoint>
-      Given the venue never completes the mass-status request
-      When the live node starts using <entrypoint>
-      Then startup fails because the reconciliation deadline expires
-      And no actor or strategy starts
-      And the venue receives a startup mass-status request
-      And the execution client is disconnected
-
-      Examples:
-        | entrypoint |
-        | start      |
-        | run        |
-
-  Rule: Disabling startup reconciliation skips startup mass-status requests
-
-    @disabled
-    Scenario Outline: Skip startup mass-status requests when reconciliation is disabled using <entrypoint>
-      Given startup reconciliation is disabled
-      And the venue returns an error for mass-status requests
-      When the live node starts using <entrypoint>
+    @netting @accounts
+    Scenario: Add a broker alongside a retained legacy position
+      Given these brokers report NETTING positions for ESH22.XCME
+        | account     | contracts | entry price (USD) |
+        | BROKERA-001 | 2         | 4510.25           |
+        | BROKERB-001 | 3         | 4511.75           |
+      And BROKERA-001 already holds its reported position under the legacy EXTERNAL ID
+      When the live node starts and fills a reduce-only sell of 1 contract for BROKERB-001
       Then startup succeeds
-      And the actor and strategy each start once
-      And the venue receives no startup mass-status request
+      And BROKERA-001 keeps its legacy ID and opening fill while BROKERB-001 is reduced to 2 contracts
 
-      Examples:
-        | entrypoint |
-        | start      |
-        | run        |
+    @netting @accounts
+    Scenario: Rebuild the cache after an order-only fill projection
+      Given these brokers report NETTING positions for ESZ21.XCME
+        | account     | contracts | entry price (USD) |
+        | BROKERA-001 | 0         | -                 |
+        | BROKERB-001 | 3         | 4501.75           |
+      When a buy of 1 contract at 4500.25 USD for BROKERA-001 is projected onto its order before startup
+      Then startup succeeds
+      And the projected order for BROKERA-001 stays unbound after the index rebuild while BROKERB-001 holds 3 contracts
+
+    @netting @accounts
+    Scenario: Retry a rejected synthetic fill and replay the recovered snapshot
+      Given these brokers report NETTING positions for ESH22.XCME
+        | account     | contracts | entry price (USD) |
+        | BROKERA-001 | 3         | 4510.25           |
+        | BROKERB-001 | 0         | -                 |
+      When the live node starts with a rejected correction for BROKERA-001 and replays the same snapshot
+      Then startup succeeds
+      And BROKERA-001 has 3 contracts and the original synthetic order holds exactly one fill
 
   Rule: An explicit flat position report and a missing report have different meanings
     An explicit flat report closes retained exposure before trading starts
@@ -359,6 +335,82 @@ Feature: Startup reconciliation
         | entrypoint |
         | start      |
         | run        |
+
+  Rule: Restart can recover a venue acceptance missing from the restored order
+
+    Background:
+      Given the cache has AAPL equity on NASDAQ and a USD cash account
+      And the execution client uses NETTING accounting
+
+    @recovery @lost_acknowledgement
+    Scenario: Correlate a partially filled order after losing its acknowledgement
+      The mass status includes no declared history cutoff or position report.
+
+      When an order loses its acknowledgement and the node restarts with complete order and fill history
+      Then startup succeeds
+      And the original order is partially filled for 2 AAPL shares with 3 shares remaining
+      And the portfolio exposes 2 AAPL shares when the strategy starts
+      And the actor and strategy each start once
+      And the venue receives a startup mass-status request
+      And the execution client receives 1 submission with the original client order ID
+
+    @recovery @lost_acknowledgement
+    Scenario Outline: Start with an unresolved submission when the venue returns <evidence>
+      When an order loses its acknowledgement and the node restarts with <evidence>
+      Then startup succeeds
+      And the original order remains submitted without venue evidence
+      And the portfolio exposes 0 AAPL shares when the strategy starts
+      And the actor and strategy each start once
+      And the venue receives a startup mass-status request
+      And the execution client receives 1 submission with the original client order ID
+
+      Examples:
+        | evidence          |
+        | empty mass status |
+        | no mass status    |
+
+    @recovery @lost_acknowledgement
+    Scenario: Block startup when the mass-status request fails after losing an acknowledgement
+      When an order loses its acknowledgement and the node restarts with a mass-status error
+      Then startup fails because the mass-status request failed
+      And the original order remains submitted without venue evidence
+      And no actor or strategy starts
+      And the venue receives a startup mass-status request
+      And the execution client is disconnected
+      And the execution client receives 1 submission with the original client order ID
+
+    @recovery @lost_acknowledgement
+    Scenario: An explicit same-ID submit reaches the client when only initialization survives
+      When the node restarts with only the initialized order and no mass status, then receives a same-ID submit
+      Then startup succeeds
+      And the venue receives a startup mass-status request
+      And the execution client receives 2 submissions with the original client order ID
+
+  Rule: A late report after restart must not count a recovered execution twice
+    A startup position snapshot can already include an execution whose Filled
+    order report arrives later. Even after the node is running, recovering that
+    order must leave the recovered position and portfolio exposure unchanged.
+
+    @netting @recovery @late_report
+    Scenario Outline: Receive an earlier execution report after recovering a <side> position at restart
+      Given the execution client uses NETTING accounting
+      And the venue reports a <side> position of 5.000 ETH
+      And the position report has no venue position ID
+      And its average opening price is 2500.25 USDT
+      And the execution in the delayed Filled order report is already included in the position snapshot
+      When the live node restarts and receives the delayed Filled order report after entering Running
+      Then startup succeeds
+      And the strategy observes a <side> position of 5.000 ETH at 2500.25 USDT when it starts
+      And the portfolio exposes <signed_qty> ETH when the strategy starts
+      And the delayed order is FILLED for 5.000 ETH at 2500.25 USDT
+      And the recovered position and portfolio exposure stay unchanged after the delayed report
+      And exactly one position is cached
+      And the actor and strategy each start once
+
+      Examples:
+        | side  | signed_qty |
+        | long  | 5.000      |
+        | short | -5.000     |
 
   Rule: Closing executions recover retained exposure when the venue cannot report positions
     A close executed while the node is offline must update the retained position,

@@ -34,7 +34,10 @@ use nautilus_common::{
         dst::time,
         runner::{get_data_event_sender, get_exec_event_sender},
     },
-    messages::{DataEvent, ExecutionEvent, execution::CancelOrder},
+    messages::{
+        DataEvent, ExecutionEvent,
+        execution::{CancelOrder, SubmitOrder},
+    },
     msgbus::{
         self, InstrumentSubscription, MessagingSwitchboard, TypedHandler,
         switchboard::get_instruments_pattern,
@@ -89,6 +92,7 @@ pub(crate) struct StartupMassStatusClientState {
     pub(crate) instrument_updates: Arc<AtomicUsize>,
     pub(crate) mass_status: Arc<Mutex<Option<ExecutionMassStatus>>>,
     pub(crate) registered_external_orders: Arc<Mutex<Vec<ClientOrderId>>>,
+    pub(crate) submitted_orders: Arc<Mutex<Vec<(ClientOrderId, UUID4)>>>,
     pub(crate) cancel_orders_received: Arc<AtomicUsize>,
     pub(crate) cancel_orders_while_connected: Arc<AtomicBool>,
 }
@@ -273,6 +277,14 @@ impl ExecutionClient for StartupMassStatusExecutionClient {
     fn stop(&mut self) -> anyhow::Result<()> {
         self.instrument_subscription.take();
         self.state.stops.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
+        self.state
+            .submitted_orders
+            .lock()
+            .push((cmd.client_order_id, cmd.command_id));
         Ok(())
     }
 

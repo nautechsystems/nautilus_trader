@@ -137,6 +137,7 @@ Released on TBD (UTC).
 ### Documentation Updates
 
 - Added the Callback Queueing guide for handler order, observable state, limits, and failures
+- Clarified order recovery after restart and runtime position report coverage
 - Clarified pre-fill and activation checks for bracket orders in the execution test specification
 - Clarified Deribit recovery behavior for multiple non-grouped book channels on one instrument
 - Clarified Deribit order modification and cancellation behavior during speed bumps
