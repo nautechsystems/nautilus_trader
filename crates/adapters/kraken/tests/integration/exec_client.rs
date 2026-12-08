@@ -17060,9 +17060,11 @@ fn test_spot_external_orders_reconcile_filled_with_their_fills(
         vec![Money::from_decimal(fee, Currency::EUR()).unwrap()],
     );
 
-    let position = cache
-        .position(&PositionId::from("USDC/EUR.KRAKEN-EXTERNAL"))
-        .expect("external position");
+    let position_id = order.position_id().expect("filled order has a position ID");
+    let position = cache.position(&position_id).expect("external position");
+    assert_eq!(position.account_id, test_account_id());
+    assert_eq!(position.instrument_id, instrument.id());
+    assert_eq!(position.strategy_id, StrategyId::external());
     assert_eq!(
         (position.is_open(), position.side, position.quantity),
         (true, position_side, Quantity::from("5.00000000")),

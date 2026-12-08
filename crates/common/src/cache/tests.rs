@@ -102,6 +102,7 @@ use crate::{
         arm_shutdown_on_error, disarm_shutdown_on_error, init_logging, logger::LoggerConfig,
         take_shutdown_on_error_trigger, writer::FileWriterConfig,
     },
+    msgbus::switchboard::MessagingSwitchboard,
     signal::Signal,
 };
 
@@ -2703,23 +2704,323 @@ fn test_cache_positions_without_persisted_oms_remains_unspecified() {
 }
 
 #[rstest]
-fn test_cache_positions_infers_legacy_netting_oms() {
+#[case::inferred(None, OmsType::Netting)]
+#[case::persisted_unspecified(Some(OmsType::Unspecified), OmsType::Unspecified)]
+fn test_cache_positions_resolves_legacy_strategy_oms(
+    #[case] metadata: Option<OmsType>,
+    #[case] expected: OmsType,
+) {
     let mut position = snapshot_test_position();
     position.id = PositionId::new(format!(
         "{}-{}",
         position.instrument_id, position.strategy_id
     ));
     let position_id = position.id;
-    let database = SnapshotBlobTestDatabase {
-        positions: AHashMap::from([(position_id, position)]),
-        ..Default::default()
+    let database = if let Some(oms_type) = metadata {
+        SnapshotBlobTestDatabase::with_position_oms(position, oms_type)
+    } else {
+        SnapshotBlobTestDatabase {
+            positions: AHashMap::from([(position_id, position)]),
+            ..Default::default()
+        }
     };
     let mut cache = Cache::default();
     cache.set_database(Box::new(database));
 
     futures::executor::block_on(cache.cache_positions()).unwrap();
 
+    assert_eq!(cache.oms_type(&position_id), Some(expected));
+}
+
+#[rstest]
+#[case::missing_metadata(false, None, OmsType::Netting)]
+#[case::explicit_hedging(false, Some(OmsType::Hedging), OmsType::Hedging)]
+#[case::legacy_unspecified(true, Some(OmsType::Unspecified), OmsType::Netting)]
+#[case::legacy_hedging(true, Some(OmsType::Hedging), OmsType::Hedging)]
+fn test_cache_restores_external_netting_oms(
+    #[case] legacy: bool,
+    #[case] metadata: Option<OmsType>,
+    #[case] expected: OmsType,
+) {
+    let mut cache = Cache::default();
+    let mut position = snapshot_test_position();
+    position.strategy_id = StrategyId::external();
+    let instrument_id = position.instrument_id;
+    let account_id = position.account_id;
+
+    let position_id = if legacy {
+        PositionId::new(format!("{instrument_id}-EXTERNAL"))
+    } else {
+        cache
+            .external_netting_position_id(instrument_id, account_id)
+            .unwrap()
+    };
+
+    position.id = position_id;
+    cache.add_position(&position, OmsType::Unspecified).unwrap();
     assert_eq!(cache.oms_type(&position_id), Some(OmsType::Netting));
+
+    let database = if let Some(oms_type) = metadata {
+        SnapshotBlobTestDatabase::with_position_oms(position, oms_type)
+    } else {
+        SnapshotBlobTestDatabase {
+            positions: AHashMap::from([(position_id, position)]),
+            ..Default::default()
+        }
+    };
+
+    let mut restored = Cache::default();
+    restored.set_database(Box::new(database));
+    futures::executor::block_on(restored.cache_positions()).unwrap();
+    assert_eq!(restored.oms_type(&position_id), Some(expected));
+
+    if expected == OmsType::Netting {
+        assert_eq!(
+            restored.external_netting_position_id(instrument_id, account_id),
+            Some(position_id),
+        );
+    }
+}
+
+#[rstest]
+#[case::futures("BROKERA-001", "ESZ21", "XCME", "BROKERA-001:ESZ21.XCME-EXTERNAL")]
+#[case::symbol_hyphen(
+    "BROKERA-001",
+    "BTCUSDT-PERP",
+    "BINANCE",
+    "BROKERA-001:BTCUSDT-PERP.BINANCE-EXTERNAL"
+)]
+#[case::account_colon("A-B:C", "D", "V", "A-B%3AC:D.V-EXTERNAL")]
+#[case::symbol_colon("A-B", "C:D", "V", "A-B:C%3AD.V-EXTERNAL")]
+#[case::symbol_dot("A-B", "C.D", "V", "A-B:C%2ED.V-EXTERNAL")]
+#[case::venue_dot("A-B", "C", "D.V", "A-B:C.D%2EV-EXTERNAL")]
+#[case::literal_escape("A-B", "C%2ED", "V", "A-B:C%252ED.V-EXTERNAL")]
+#[case::account_dot_venue_hyphen("A.B-C", "D", "V-1", "A%2EB-C:D.V%2D1-EXTERNAL")]
+#[case::virtual_prefix("P-001", "ESZ21", "XCME", "P%2D001:ESZ21.XCME-EXTERNAL")]
+fn test_scoped_external_netting_id_preserves_field_boundaries(
+    #[case] account: &str,
+    #[case] symbol: &str,
+    #[case] venue: &str,
+    #[case] expected: &str,
+) {
+    let cache = Cache::default();
+    let instrument_id = InstrumentId::new(Symbol::from(symbol), Venue::from(venue));
+    let account_id = AccountId::from(account);
+
+    assert_eq!(
+        cache.external_netting_position_id(instrument_id, account_id),
+        Some(PositionId::from(expected)),
+    );
+}
+
+#[rstest]
+fn test_scoped_external_netting_id_can_publish_snapshot_topic() {
+    let cache = Cache::default();
+    let position_id = cache
+        .external_netting_position_id(
+            InstrumentId::from("ESZ21.XCME"),
+            AccountId::from("BROKERA-DESK?1*"),
+        )
+        .unwrap();
+    let topic = MessagingSwitchboard::default().get_snapshot_position_topic(position_id);
+
+    assert_eq!(
+        topic.as_str(),
+        "snapshots.position.BROKERA-DESK%3F1%2A:ESZ21.XCME-EXTERNAL"
+    );
+}
+
+#[rstest]
+#[case::foreign_legacy(
+    true,
+    Some(AccountId::from("SIM-LEGACY-OWNER")),
+    OmsType::Netting,
+    false
+)]
+#[case::missing_scoped(false, None, OmsType::Netting, false)]
+#[case::owned_scoped(false, Some(AccountId::test_default()), OmsType::Netting, true)]
+#[case::owned_legacy(true, Some(AccountId::test_default()), OmsType::Netting, true)]
+#[case::unrelated_legacy_hedge(true, Some(AccountId::test_default()), OmsType::Hedging, false)]
+fn test_external_netting_reload_validates_oto_position(
+    #[case] legacy: bool,
+    #[case] owner: Option<AccountId>,
+    #[case] oms_type: OmsType,
+    #[case] restore_link: bool,
+    #[values(false, true)] orders_first: bool,
+) {
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let strategy_id = StrategyId::external();
+    let child_id = ClientOrderId::from("OTO-CHILD");
+    let own_order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument.id())
+        .strategy_id(strategy_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(10_000))
+        .contingency_type(ContingencyType::Oto)
+        .linked_order_ids(vec![child_id])
+        .build();
+    let mut own_order = TestOrderStubs::make_accepted_order(&own_order);
+
+    let position_id = if legacy {
+        super::legacy_external_netting_position_id(instrument.id())
+    } else {
+        super::external_netting_position_id(instrument.id(), own_order.account_id().unwrap())
+    };
+
+    let projected = OrderFilledTestBuilder::new(&own_order, &instrument)
+        .position_id(position_id)
+        .last_qty(Quantity::from(4_000))
+        .build();
+    own_order.apply(projected).unwrap();
+    let client_order_id = own_order.client_order_id();
+    let child = OrderTestBuilder::new(OrderType::Limit)
+        .client_order_id(child_id)
+        .parent_order_id(client_order_id)
+        .instrument_id(instrument.id())
+        .strategy_id(strategy_id)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from(10_000))
+        .price(Price::from("1.10000"))
+        .build();
+
+    let mut database = owner.map_or_default(|account_id| {
+        let fill = OrderFilledSpec::builder()
+            .instrument_id(instrument.id())
+            .strategy_id(strategy_id)
+            .account_id(account_id)
+            .client_order_id(ClientOrderId::from("LEGACY-OPEN"))
+            .position_id(position_id)
+            .last_qty(Quantity::from(2_000))
+            .last_px(Price::from("1.00000"))
+            .currency(Currency::USD())
+            .build();
+        SnapshotBlobTestDatabase::with_position_oms(Position::new(&instrument, fill), oms_type)
+    });
+
+    database.orders = AHashMap::from([(client_order_id, own_order), (child_id, child)]);
+
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+    futures::executor::block_on(async {
+        if orders_first {
+            cache.cache_orders().await.unwrap();
+            assert_eq!(cache.position_id(&child_id), None);
+            cache.cache_positions().await.unwrap();
+        } else {
+            cache.reload().await.unwrap();
+        }
+    });
+
+    cache.build_index();
+
+    assert_eq!(
+        cache.order_ref(&client_order_id).unwrap().position_id(),
+        Some(position_id)
+    );
+    let expected = restore_link.then_some(position_id);
+    assert_eq!(cache.position_id(&client_order_id), expected.as_ref());
+    assert_eq!(cache.order_ref(&child_id).unwrap().position_id(), expected);
+    assert_eq!(cache.position_id(&child_id), expected.as_ref());
+    assert_eq!(
+        cache
+            .position_ref(&position_id)
+            .map(|position| position.account_id),
+        owner
+    );
+}
+
+#[rstest]
+fn test_external_hedging_reload_recovers_filled_order_for_external_spelling(
+    #[values(false, true)] legacy: bool,
+) {
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument.id())
+        .strategy_id(StrategyId::external())
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(4_000))
+        .build();
+    let mut order = TestOrderStubs::make_accepted_order(&order);
+    let account_id = order.account_id().unwrap();
+
+    let position_id = if legacy {
+        super::legacy_external_netting_position_id(instrument.id())
+    } else {
+        super::external_netting_position_id(instrument.id(), account_id)
+    };
+
+    let event = OrderFilledTestBuilder::new(&order, &instrument)
+        .position_id(position_id)
+        .build();
+
+    let OrderEventAny::Filled(fill) = &event else {
+        panic!("Expected a fill");
+    };
+
+    let position = Position::new(&instrument, fill.clone());
+    order.apply(event).unwrap();
+    let order_id = order.client_order_id();
+
+    let mut database = SnapshotBlobTestDatabase::with_position_oms(position, OmsType::Hedging);
+    database.orders.insert(order_id, order);
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+    futures::executor::block_on(cache.reload()).unwrap();
+    cache.build_index();
+
+    assert_eq!(cache.oms_type(&position_id), Some(OmsType::Hedging));
+    assert_eq!(cache.position_id(&order_id), Some(&position_id));
+}
+
+#[rstest]
+fn test_scoped_external_netting_id_rejects_legacy_position_for_another_instrument() {
+    let mut cache = Cache::default();
+    let account_id = AccountId::from("BROKERA-001");
+    let instrument_id = InstrumentId::from("ESZ21.XCME");
+    let mut legacy_instrument = futures_contract_es(None, None);
+    legacy_instrument.id = InstrumentId::from("BROKERA-001:ESZ21.XCME");
+    let legacy_instrument = InstrumentAny::FuturesContract(legacy_instrument);
+    let legacy_id = PositionId::new(format!("{}-EXTERNAL", legacy_instrument.id()));
+    let fill = OrderFilledSpec::builder()
+        .account_id(account_id)
+        .strategy_id(StrategyId::external())
+        .instrument_id(legacy_instrument.id())
+        .position_id(legacy_id)
+        .last_qty(Quantity::from(1))
+        .last_px(Price::from("4500.25"))
+        .currency(Currency::USD())
+        .build();
+    let position = Position::new(&legacy_instrument, fill);
+    cache.add_position(&position, OmsType::Netting).unwrap();
+
+    assert_eq!(
+        cache.external_netting_position_id(instrument_id, account_id),
+        None
+    );
+    assert_eq!(
+        cache.external_netting_position_id(legacy_instrument.id(), account_id),
+        Some(legacy_id),
+    );
+}
+
+#[rstest]
+fn test_external_netting_leaves_two_open_positions_unresolved() {
+    let mut cache = Cache::default();
+    let mut scoped = snapshot_test_position();
+    scoped.strategy_id = StrategyId::external();
+    scoped.id = cache
+        .external_netting_position_id(scoped.instrument_id, scoped.account_id)
+        .unwrap();
+    cache.add_position(&scoped, OmsType::Netting).unwrap();
+    let mut legacy = scoped.clone();
+    legacy.id = PositionId::new(format!("{}-EXTERNAL", scoped.instrument_id));
+    legacy.opening_order_id = ClientOrderId::from("LEGACY-OPEN");
+    cache.add_position(&legacy, OmsType::Netting).unwrap();
+    cache.clear_index();
+    cache.build_index();
+
+    assert_eq!(
+        cache.external_netting_position_id(scoped.instrument_id, scoped.account_id),
+        None,
+    );
 }
 
 #[rstest]
@@ -4292,6 +4593,7 @@ fn test_assign_position_ids_to_contingencies_skips_when_parent_has_no_position_i
 fn test_assign_position_ids_to_contingencies_does_not_overwrite_existing_child_position_id(
     mut cache: Cache,
     audusd_sim: CurrencyPair,
+    #[values(false, true)] indexed_only: bool,
 ) {
     let parent_position_id = PositionId::new("P-PARENT");
     let child_position_id = PositionId::new("P-CHILD");
@@ -4316,14 +4618,29 @@ fn test_assign_position_ids_to_contingencies_does_not_overwrite_existing_child_p
         .quantity(Quantity::from(100_000))
         .client_order_id(child_id)
         .build();
-    child.set_position_id(Some(child_position_id));
-    cache.add_order(child, None, None, false).unwrap();
+
+    if !indexed_only {
+        child.set_position_id(Some(child_position_id));
+    }
+
+    cache
+        .add_order(
+            child,
+            indexed_only.then_some(child_position_id),
+            None,
+            false,
+        )
+        .unwrap();
 
     cache.assign_position_ids_to_contingencies();
 
     assert_eq!(
         cache.order(&child_id).unwrap().position_id(),
-        Some(child_position_id),
+        (!indexed_only).then_some(child_position_id),
+    );
+    assert_eq!(
+        cache.position_id(&child_id),
+        indexed_only.then_some(&child_position_id)
     );
 }
 

@@ -168,8 +168,9 @@ Delivery also fails if the underlying expired before the settlement attempt.
 An out-of-the-money option closes at the supplied `CONTRACT_EXPIRED` price or at zero if no price was supplied.
 
 For cross-venue netting delivery, an open position owned by another account blocks delivery into that slot.
-Netting positions are keyed by instrument and strategy. Use distinct strategy IDs to keep separate
-positions when trading the same underlying on different accounts.
+Strategy positions are keyed by instrument and strategy. Use distinct strategy IDs to keep separate
+strategy positions when trading the same underlying on different accounts. Unclaimed `EXTERNAL`
+positions use the delivery account and instrument.
 
 ## Simulated spread execution
 

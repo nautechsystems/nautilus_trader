@@ -76,6 +76,7 @@ nautilus-model = { workspace = true, features = ["test-support"] }
 
 bytes = { workspace = true }
 criterion = { workspace = true }
+futures = { workspace = true, features = ["executor"] }
 parking_lot = { workspace = true }
 proptest = { workspace = true }
 rstest = { workspace = true }

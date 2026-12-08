@@ -1193,6 +1193,12 @@ may indicate missing orders.
 
 Fill reports arriving before order status reports are deferred until order state is available.
 
+Startup reconciliation requests fresh position snapshots. Periodic checks discard results when
+local position activity makes an in-flight request stale. When a fresh snapshot completes a
+pending EXTERNAL NETTING correction, the fill keeps the original synthetic order ID. If the
+position later closes, replaying the snapshot used for the retry can generate another correction
+and reopen the position.
+
 ## Reconciliation invariants
 
 The reconciliation path preserves these invariants for the reports and positions it processes:
@@ -1209,8 +1215,10 @@ The reconciliation path preserves these invariants for the reports and positions
 1. **Entry price**: reported entry averages match within tolerance before startup proceeds, except averages a
    report marks `OPENING_ONLY`. Synthetic fills use reported or calculated prices. They do not reconstruct
    missing historical PnL.
-1. **ID determinism**: synthetic `trade_id` and `venue_order_id` values are deterministic functions
-   of the logical event, so replay deduplicates them across restarts.
+1. **ID determinism**: synthetic IDs are deterministic for the same inputs. A cached order
+   suppresses a replay that generates the same synthetic order ID. The inferred trade ID for a
+   position correction can change when reconciliation runs at a different time. See
+   [out-of-order reports](#out-of-order-reports) for the stale position snapshot case.
 
 ## Related guides
 

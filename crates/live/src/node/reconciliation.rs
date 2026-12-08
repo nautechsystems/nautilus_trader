@@ -502,11 +502,18 @@ impl LiveNode {
         }
 
         position_result.retain_keys(&fallback_keys);
-        let events = self.exec_manager.reconcile_position_reports(
+
+        let events = self.exec_manager.reconcile_position_reports_with_source(
             &position_result.check,
             position_result.reports,
             &position_result.queried_clients,
             &position_result.failed_clients,
+            |(instrument_id, account_id)| {
+                self.kernel
+                    .exec_engine
+                    .borrow()
+                    .source_client_id_for_account(account_id, &instrument_id)
+            },
         );
         self.process_reconciliation_events(&events);
     }

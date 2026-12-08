@@ -5194,6 +5194,10 @@ fn test_fill_oms_uses_ownership(
 
     let expected_id = if effective_oms == OmsType::Hedging {
         supplied_position_id
+    } else if fill.strategy_id.is_external() {
+        Cache::default()
+            .external_netting_position_id(fill.instrument_id, fill.account_id)
+            .unwrap()
     } else {
         PositionId::new(format!("{}-{}", fill.instrument_id, fill.strategy_id))
     };
@@ -11476,7 +11480,12 @@ fn test_reduce_only_netting_fill_reduces_external_position(
         "V-EXTERNAL-OPEN",
         "T-EXTERNAL-OPEN",
     );
-    let external_position_id = PositionId::new(format!("{}-{external_strategy_id}", instrument.id));
+    let external_position_id = execution_engine
+        .cache()
+        .borrow()
+        .position_id(&open_order.client_order_id())
+        .copied()
+        .unwrap();
     let primary_id = ClientOrderId::from("REDUCE-PRIMARY");
     let contingent_id = ClientOrderId::from("REDUCE-CONTINGENT");
     let mut reduce_builder = OrderTestBuilder::new(OrderType::Market);
@@ -11702,6 +11711,415 @@ fn test_reduce_only_netting_fill_reduces_external_position(
 }
 
 #[rstest]
+#[case::collision_before_projection(true)]
+#[case::collision_after_projection(false)]
+fn test_external_netting_projection_stays_unbound_on_position_collision(
+    mut execution_engine: ExecutionEngine,
+    #[case] collision_before_projection: bool,
+) {
+    let instrument = audusd_sim();
+    let account_id = AccountId::test_default();
+    let strategy_id = StrategyId::external();
+    register_stub_client(
+        &mut execution_engine,
+        account_id,
+        &instrument,
+        OmsType::Netting,
+    );
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .strategy_id(strategy_id)
+        .instrument_id(instrument.id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(10_000))
+        .build();
+    let venue_order_id = VenueOrderId::from("PROJECTION-ORDER");
+    let cache = execution_engine.cache().clone();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+    execution_engine.process(&TestOrderEventStubs::submitted(&order, account_id));
+    execution_engine.process(&TestOrderEventStubs::accepted(
+        &order,
+        account_id,
+        venue_order_id,
+    ));
+
+    let mut conflicting_instrument = instrument.clone();
+    conflicting_instrument.id = InstrumentId::from(format!("{account_id}:{}", instrument.id));
+    let conflicting_instrument = InstrumentAny::CurrencyPair(conflicting_instrument);
+    let conflicting_id = PositionId::new(format!("{}-EXTERNAL", conflicting_instrument.id()));
+    let conflicting_fill = OrderFilledSpec::builder()
+        .strategy_id(strategy_id)
+        .account_id(account_id)
+        .instrument_id(conflicting_instrument.id())
+        .position_id(conflicting_id)
+        .client_order_id(ClientOrderId::from("FOREIGN-LEGACY-ORDER"))
+        .last_qty(Quantity::from(2_000))
+        .last_px(Price::from("1.00000"))
+        .currency(Currency::USD())
+        .build();
+    let conflicting_position = Position::new(&conflicting_instrument, conflicting_fill);
+
+    if collision_before_projection {
+        cache
+            .borrow_mut()
+            .add_position(&conflicting_position, OmsType::Netting)
+            .unwrap();
+    }
+
+    let projected_trade_id = TradeId::from("PROJECTED-FILL");
+    let accepted = cached_order_or(&execution_engine, &order);
+    let mut fill: OrderFilled =
+        OrderFilledTestBuilder::new(&accepted, &InstrumentAny::CurrencyPair(instrument))
+            .trade_id(projected_trade_id)
+            .without_position_id()
+            .last_qty(Quantity::from(4_000))
+            .last_px(Price::from("1.00000"))
+            .build()
+            .into();
+    fill.reconciliation = true;
+    execution_engine.project_reconciliation_fill(&fill);
+
+    let mut cache = cache.borrow_mut();
+    if !collision_before_projection {
+        cache
+            .add_position(&conflicting_position, OmsType::Netting)
+            .unwrap();
+    }
+
+    cache.clear_index();
+    cache.build_index();
+    drop(cache);
+
+    fill.event_id = UUID4::new();
+    fill.last_px = Price::from("1.10000");
+    fill.reconciliation = false;
+    execution_engine.process(&OrderEventAny::Filled(fill));
+
+    let client_order_id = order.client_order_id();
+    let cache = execution_engine.cache().borrow();
+    let projected_order = cache.order(&client_order_id).unwrap();
+    assert_eq!(projected_order.status(), OrderStatus::PartiallyFilled);
+    assert_eq!(projected_order.filled_qty(), Quantity::from(4_000));
+    assert_eq!(projected_order.last_trade_id(), Some(projected_trade_id));
+    assert_eq!(projected_order.avg_px(), Some(dec!(1.10)));
+    assert_eq!(cache.position_id(&client_order_id), None);
+    assert_eq!(
+        cache.position_ref(&conflicting_id).unwrap().quantity,
+        Quantity::from(2_000)
+    );
+}
+
+#[rstest]
+fn test_external_netting_routes_follow_on_fills_by_account(
+    mut execution_engine: ExecutionEngine,
+    #[values(OmsType::Netting, OmsType::Unspecified)] oms_type: OmsType,
+) {
+    let instrument = audusd_sim();
+    let legacy_account = AccountId::test_default();
+    let scoped_account = AccountId::from("SIM-SCOPED");
+    let strategy_id = StrategyId::external();
+    let legacy_id = PositionId::new(format!("{}-{strategy_id}", instrument.id));
+    register_stub_client(&mut execution_engine, legacy_account, &instrument, oms_type);
+    let opening_order = OrderTestBuilder::new(OrderType::Market)
+        .strategy_id(strategy_id)
+        .instrument_id(instrument.id)
+        .client_order_id(ClientOrderId::from("LEGACY-OPEN"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(10_000))
+        .build();
+    let instrument_any = InstrumentAny::CurrencyPair(instrument.clone());
+    let legacy_fill = OrderFilledTestBuilder::new(&opening_order, &instrument_any)
+        .account_id(legacy_account)
+        .position_id(legacy_id)
+        .trade_id(TradeId::from("T-LEGACY-OPEN"))
+        .build();
+    let cache = execution_engine.cache().clone();
+    cache
+        .borrow_mut()
+        .add_position(
+            &Position::new(&instrument_any, legacy_fill.into()),
+            OmsType::Netting,
+        )
+        .unwrap();
+    cache
+        .borrow_mut()
+        .add_account(AccountAny::Cash(cash_account_for(scoped_account)))
+        .unwrap();
+
+    for (account_id, expected_id, buy_qty, final_qty, suffix) in [
+        (legacy_account, Some(legacy_id), 2_000, 11_000, "LEGACY"),
+        (scoped_account, None, 8_000, 7_000, "SCOPED"),
+    ] {
+        let buy_id = ClientOrderId::new(format!("BUY-{suffix}"));
+        let buy = OrderTestBuilder::new(OrderType::Market)
+            .strategy_id(strategy_id)
+            .instrument_id(instrument.id)
+            .client_order_id(buy_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(buy_qty))
+            .build();
+        add_order_and_process_fill(
+            &mut execution_engine,
+            &buy,
+            &instrument,
+            account_id,
+            &format!("V-{buy_id}"),
+            buy_id.as_str(),
+        );
+        let position_id = cache
+            .borrow()
+            .order(&buy_id)
+            .unwrap()
+            .position_id()
+            .unwrap();
+
+        if let Some(expected_id) = expected_id {
+            assert_eq!(position_id, expected_id);
+        } else {
+            assert_ne!(position_id, legacy_id);
+        }
+
+        let sell_id = ClientOrderId::new(format!("SELL-{suffix}"));
+        let sell = OrderTestBuilder::new(OrderType::Market)
+            .strategy_id(StrategyId::test_default())
+            .instrument_id(instrument.id)
+            .client_order_id(sell_id)
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from(1_000))
+            .reduce_only(true)
+            .build();
+        add_order_and_process_fill(
+            &mut execution_engine,
+            &sell,
+            &instrument,
+            account_id,
+            &format!("V-{sell_id}"),
+            sell_id.as_str(),
+        );
+
+        let cache = cache.borrow();
+        let position = cache.position_ref(&position_id).unwrap();
+        assert_eq!(position.account_id, account_id);
+        assert_eq!(position.quantity, Quantity::from(final_qty));
+        assert_eq!(cache.oms_type(&position_id), Some(OmsType::Netting));
+        assert_eq!(cache.position_id(&sell_id), Some(&position_id));
+        assert_eq!(
+            position.events.last().unwrap().trade_id.as_str(),
+            sell_id.as_str()
+        );
+    }
+
+    assert_eq!(
+        cache.borrow().position_ref(&legacy_id).unwrap().quantity,
+        Quantity::from(11_000)
+    );
+}
+
+#[rstest]
+#[case::owner(AccountId::test_default(), false, true)]
+#[case::other_account(AccountId::from("SIM-OTHER"), false, false)]
+#[case::legacy_collision(AccountId::test_default(), true, false)]
+fn test_submit_order_with_scoped_external_netting_position(
+    mut execution_engine: ExecutionEngine,
+    #[case] client_account: AccountId,
+    #[case] legacy_collision: bool,
+    #[case] dispatched: bool,
+    #[values(OmsType::Netting, OmsType::Unspecified)] oms_type: OmsType,
+    #[values(false, true)] submit_list: bool,
+) {
+    let instrument = audusd_sim();
+    let owner = AccountId::test_default();
+    let client_id = ClientId::from("STUB");
+    let strategy_id = StrategyId::external();
+    register_stub_client(&mut execution_engine, client_account, &instrument, oms_type);
+
+    let opening = OrderTestBuilder::new(OrderType::Market)
+        .client_order_id(ClientOrderId::from("O-EXTERNAL-OPEN"))
+        .instrument_id(instrument.id)
+        .strategy_id(strategy_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(10_000))
+        .build();
+    add_order_and_process_fill(
+        &mut execution_engine,
+        &opening,
+        &instrument,
+        owner,
+        "V-EXTERNAL-OPEN",
+        "T-EXTERNAL-OPEN",
+    );
+    let position_id = *execution_engine
+        .cache()
+        .borrow()
+        .position_id(&opening.client_order_id())
+        .unwrap();
+    assert_ne!(
+        position_id,
+        PositionId::new(format!("{}-{strategy_id}", instrument.id))
+    );
+
+    let mut target = instrument.clone();
+    if legacy_collision {
+        target.id = InstrumentId::from(format!("{owner}:{}", instrument.id));
+        execution_engine
+            .cache()
+            .borrow_mut()
+            .add_instrument(target.clone().into())
+            .unwrap();
+        assert_eq!(
+            position_id,
+            PositionId::new(format!("{}-EXTERNAL", target.id))
+        );
+    }
+
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .client_order_id(ClientOrderId::from("O-EXTERNAL-REDUCE"))
+        .instrument_id(target.id)
+        .strategy_id(strategy_id)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from(1_000))
+        .reduce_only(true)
+        .build();
+
+    let cmd = if submit_list {
+        let list = OrderList::new(
+            OrderListId::from("L-EXTERNAL-REDUCE"),
+            target.id,
+            strategy_id,
+            vec![order.client_order_id()],
+            UnixNanos::default(),
+        );
+
+        TradingCommand::SubmitOrderList(SubmitOrderList::new(
+            order.trader_id(),
+            Some(client_id),
+            strategy_id,
+            list,
+            vec![order.init_event().clone()],
+            None,
+            Some(position_id),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+    } else {
+        TradingCommand::SubmitOrder(SubmitOrder::from_order(
+            &order,
+            order.trader_id(),
+            Some(client_id),
+            Some(position_id),
+            UUID4::new(),
+            UnixNanos::default(),
+        ))
+    };
+
+    execution_engine.execute(cmd);
+
+    let cache = execution_engine.cache().borrow();
+    let order_id = order.client_order_id();
+    let cached = cache.order(&order_id).unwrap();
+    assert_eq!(cache.is_order_dispatched(&order_id), dispatched);
+
+    if dispatched {
+        assert_eq!(cached.status(), OrderStatus::Initialized);
+        assert_eq!(cache.position_id(&order_id), Some(&position_id));
+    } else {
+        let OrderEventAny::Denied(denied) = cached.last_event() else {
+            panic!("Expected the client to be denied use of an incompatible position");
+        };
+
+        if legacy_collision {
+            assert_eq!(
+                denied.reason.as_str(),
+                format!(
+                    "INVALID_POSITION_ID: {position_id}; position belongs to {}, order targets {}",
+                    instrument.id, target.id,
+                )
+            );
+        } else {
+            assert!(denied.reason.starts_with("INVALID_POSITION_ID:"));
+        }
+    }
+}
+
+#[rstest]
+fn test_external_netting_reduce_only_fill_leaves_two_open_positions_unresolved(
+    mut execution_engine: ExecutionEngine,
+) {
+    let instrument = audusd_sim();
+    let account_id = AccountId::test_default();
+    let strategy_id = StrategyId::external();
+    register_stub_client(
+        &mut execution_engine,
+        account_id,
+        &instrument,
+        OmsType::Netting,
+    );
+    let cache = execution_engine.cache().clone();
+    let scoped_id = cache
+        .borrow()
+        .external_netting_position_id(instrument.id, account_id)
+        .unwrap();
+    let legacy_id = PositionId::new(format!("{}-EXTERNAL", instrument.id));
+
+    let positions = [
+        (scoped_id, OrderSide::Sell, "SCOPED-OPEN"),
+        (legacy_id, OrderSide::Buy, "LEGACY-OPEN"),
+    ]
+    .map(|(position_id, side, opening)| {
+        let fill = OrderFilledSpec::builder()
+            .strategy_id(strategy_id)
+            .instrument_id(instrument.id)
+            .account_id(account_id)
+            .client_order_id(ClientOrderId::from(opening))
+            .trade_id(TradeId::from(opening))
+            .order_side(side)
+            .position_id(position_id)
+            .last_qty(Quantity::from(10_000))
+            .build();
+        let position = Position::new(&instrument.clone().into(), fill);
+        cache
+            .borrow_mut()
+            .add_position(&position, OmsType::Netting)
+            .unwrap();
+        position
+    });
+
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .client_order_id(ClientOrderId::from("EXTERNAL-REDUCE"))
+        .strategy_id(strategy_id)
+        .instrument_id(instrument.id)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from(1_000))
+        .reduce_only(true)
+        .build();
+    add_order_and_process_fill(
+        &mut execution_engine,
+        &order,
+        &instrument,
+        account_id,
+        "V-REDUCE",
+        "T-REDUCE",
+    );
+
+    let cache = cache.borrow();
+    let order_id = order.client_order_id();
+    let cached_order = cache.order_ref(&order_id).unwrap();
+    assert_eq!(cached_order.status(), OrderStatus::Accepted);
+    assert!(cached_order.filled_qty().is_zero());
+    assert_eq!(cache.position_id(&order_id), None);
+
+    for before in positions {
+        let after = cache.position_ref(&before.id).unwrap();
+        assert_eq!(after.signed_decimal_qty(), before.signed_decimal_qty());
+        assert_eq!(after.events, before.events);
+    }
+}
+
+#[rstest]
 #[case::filled(60_000, OrderStatus::Filled)]
 #[case::remaining_exceeds_position(150_000, OrderStatus::PartiallyFilled)]
 fn test_reduce_only_netting_external_partial_fills_and_successive_orders(
@@ -11733,7 +12151,11 @@ fn test_reduce_only_netting_external_partial_fills_and_successive_orders(
         "V-OPEN",
         "T-OPEN",
     );
-    let position_id = PositionId::new(format!("{}-{external_strategy_id}", instrument.id));
+    let position_id = *execution_engine
+        .cache()
+        .borrow()
+        .position_id(&open_order.client_order_id())
+        .unwrap();
     let reduce_order = OrderTestBuilder::new(OrderType::Market)
         .instrument_id(instrument.id)
         .client_order_id(ClientOrderId::from("EXTERNAL-REDUCE"))
@@ -11964,10 +12386,7 @@ mod external_candidates {
             positions.push(position);
         }
 
-        let matching_position_id =
-            PositionId::new(format!("{}-{}", instrument.id, StrategyId::external()));
-
-        if with_matching {
+        let matching_order_id = with_matching.then(|| {
             let open_order = OrderTestBuilder::new(OrderType::Market)
                 .strategy_id(StrategyId::external())
                 .instrument_id(instrument.id)
@@ -11983,7 +12402,8 @@ mod external_candidates {
                 "V-MATCHING",
                 "T-MATCHING",
             );
-        }
+            open_order.client_order_id()
+        });
 
         let reduce_order = OrderTestBuilder::new(OrderType::Market)
             .instrument_id(instrument.id)
@@ -12019,7 +12439,8 @@ mod external_candidates {
             );
         }
 
-        if with_matching {
+        if let Some(matching_order_id) = matching_order_id {
+            let matching_position_id = *cache.position_id(&matching_order_id).unwrap();
             assert_eq!(
                 cache.position(&matching_position_id).unwrap().quantity,
                 Quantity::from(expected_matching_qty)
@@ -12071,7 +12492,9 @@ fn test_netting_non_reduce_only_fill_does_not_reduce_external_position(
     );
 
     let cache = execution_engine.cache().borrow();
-    let external_id = PositionId::new(format!("{}-{}", instrument.id, StrategyId::external()));
+    let external_id = *cache
+        .position_id(&external_order.client_order_id())
+        .unwrap();
 
     let strategy_id = PositionId::new(format!(
         "{}-{}",
@@ -12132,7 +12555,11 @@ fn test_reduce_only_netting_cached_external_position_validates_economic_fills(
         "V-OPEN",
         "T-OPEN",
     );
-    let position_id = PositionId::new(format!("{}-{external_strategy_id}", instrument.id));
+    let position_id = *execution_engine
+        .cache()
+        .borrow()
+        .position_id(&open_order.client_order_id())
+        .unwrap();
 
     if closed {
         let close_order = OrderTestBuilder::new(OrderType::Market)
@@ -12304,8 +12731,9 @@ fn test_reduce_only_netting_fill_updates_own_open_position(mut execution_engine:
             .len(),
         2,
     );
-    let external_position_id =
-        PositionId::new(format!("{}-{}", instrument.id, StrategyId::external()));
+    let external_position_id = *cache
+        .position_id(&external_order.client_order_id())
+        .unwrap();
     assert_eq!(
         cache.position(&external_position_id).unwrap().quantity,
         Quantity::from(200_000)
@@ -12394,10 +12822,7 @@ fn test_reduce_only_netting_fill_does_not_reopen_closed_position(
         "E-19700101-000000-001-994-1",
     );
 
-    let external_position_id =
-        PositionId::new(format!("{}-{}", instrument.id, StrategyId::external()));
-
-    if with_external {
+    let external_order_id = with_external.then(|| {
         let external_order = OrderTestBuilder::new(OrderType::Market)
             .strategy_id(StrategyId::external())
             .instrument_id(instrument.id)
@@ -12413,7 +12838,8 @@ fn test_reduce_only_netting_fill_does_not_reopen_closed_position(
             "V-EXTERNAL",
             "T-EXTERNAL",
         );
-    }
+        external_order.client_order_id()
+    });
 
     let reduce_only_order = OrderTestBuilder::new(OrderType::Market)
         .trader_id(trader_id)
@@ -12459,7 +12885,8 @@ fn test_reduce_only_netting_fill_does_not_reopen_closed_position(
         1,
     );
 
-    if with_external {
+    if let Some(external_order_id) = external_order_id {
+        let external_position_id = *cache.position_id(&external_order_id).unwrap();
         assert_eq!(
             cache.position(&external_position_id).unwrap().quantity,
             Quantity::from(175_000)

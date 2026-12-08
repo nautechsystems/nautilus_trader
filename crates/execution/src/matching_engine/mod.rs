@@ -87,6 +87,7 @@ use self::{
     orders::{MatchingOrders, OtoCommand},
 };
 use crate::{
+    engine::netting_position_id,
     matching::{MatchAction, OrderMatchingCore, RestingOrder},
     models::{
         fee::{FeeModel, FeeModelHandle},
@@ -4539,7 +4540,7 @@ impl OrderMatchingEngine {
             return;
         }
 
-        // Fee validation can close the order before its terminal event reaches the cache
+        // A failed market fill can emit a terminal event before it reaches the cache
         let client_order_id = order.client_order_id();
         if self.fill_submitted_market_order(order).is_break() {
             return;
@@ -5477,7 +5478,13 @@ impl OrderMatchingEngine {
             return ControlFlow::Continue(());
         }
 
-        let (venue_position_id, position) = self.fill_position_for_order(&order, Some(true));
+        let (venue_position_id, position) = match self.fill_position_for_order(&order, Some(true)) {
+            Ok(destination) => destination,
+            Err(e) => {
+                self.reject_market_fill(&order, &e);
+                return ControlFlow::Break(());
+            }
+        };
 
         let Some(leaves_qty) = self.fill_leaves_qty(&order, position.as_ref()) else {
             return ControlFlow::Continue(());
@@ -5486,7 +5493,7 @@ impl OrderMatchingEngine {
         let underlying_px = match self.validated_fee_underlying_price() {
             Ok(price) => price,
             Err(e) => {
-                self.reject_market_fill_for_fee(&order, &e);
+                self.reject_market_fill(&order, &e);
                 return ControlFlow::Break(());
             }
         };
@@ -5573,7 +5580,7 @@ impl OrderMatchingEngine {
         fills
     }
 
-    fn reject_market_fill_for_fee(&mut self, order: &OrderAny, error: &anyhow::Error) {
+    fn reject_market_fill(&mut self, order: &OrderAny, error: &anyhow::Error) {
         if matches!(
             order.status(),
             OrderStatus::Initialized | OrderStatus::Submitted
@@ -5738,7 +5745,18 @@ impl OrderMatchingEngine {
             None
         };
 
-        let (venue_position_id, position) = self.fill_position_for_order(&order, None);
+        let (venue_position_id, position) = match self.fill_position_for_order(&order, None) {
+            Ok(destination) => destination,
+            Err(e) => {
+                log::warn!("Cannot fill limit order {}: {e}", order.client_order_id());
+
+                if matches!(order.time_in_force(), TimeInForce::Fok | TimeInForce::Ioc) {
+                    self.cancel_order(&order, None);
+                }
+
+                return;
+            }
+        };
 
         let Some(leaves_qty) = self.fill_leaves_qty(&order, position.as_ref()) else {
             return;
@@ -5891,55 +5909,47 @@ impl OrderMatchingEngine {
         &mut self,
         order: &OrderAny,
         generate: Option<bool>,
-    ) -> (Option<PositionId>, Option<Position>) {
-        if self.restricts_short_selling()
-            && self.oms_type == OmsType::Hedging
-            && let Some(position) = self.position_for_order_in_cache(&self.cache.borrow(), order)
-        {
-            return (Some(position.id), Some(position));
+    ) -> anyhow::Result<(Option<PositionId>, Option<Position>)> {
+        let oms_type = self.fill_oms_type(order.strategy_id());
+        if oms_type == OmsType::Hedging && self.oms_type != OmsType::Hedging {
+            let position = self.position_for_order_in_cache(&self.cache.borrow(), order);
+            return Ok((None, position));
         }
 
         if self.restricts_short_selling()
-            && self.oms_type == OmsType::Hedging
+            && oms_type == OmsType::Hedging
+            && let Some(position) = self.position_for_order_in_cache(&self.cache.borrow(), order)
+        {
+            return Ok((Some(position.id), Some(position)));
+        }
+
+        if self.restricts_short_selling()
+            && oms_type == OmsType::Hedging
             && order.parent_order_id().is_some()
         {
             let cache = self.cache.borrow();
-            return (Self::position_id_for_order(&cache, order), None);
+            return Ok((Self::position_id_for_order(&cache, order), None));
         }
 
-        if self.oms_type == OmsType::Hedging
-            && self.config.use_reduce_only
-            && order.is_reduce_only()
-        {
+        if oms_type == OmsType::Hedging && self.config.use_reduce_only && order.is_reduce_only() {
             let cache = self.cache.as_ref().borrow();
             if let Some(position_id) = Self::position_id_for_order(&cache, order) {
                 let position = cache
                     .position(&position_id)
                     .map(|position| position.clone_without_events());
-                return (Some(position_id), position);
+                return Ok((Some(position_id), position));
             }
 
             if self.config.support_contingent_orders && order.parent_order_id().is_some() {
-                return (None, None);
+                return Ok((None, None));
             }
 
             if let Some(position) = Self::open_position_reduced_by_order(&cache, order) {
-                return (Some(position.id), Some(position));
+                return Ok((Some(position.id), Some(position)));
             }
         }
 
-        let pending_position_id = if self.oms_type == OmsType::Hedging {
-            self.pending_fills.values().find_map(|fill| {
-                (fill.client_order_id == order.client_order_id())
-                    .then_some(fill.position_id)
-                    .flatten()
-            })
-        } else {
-            None
-        };
-
-        let venue_position_id =
-            pending_position_id.or_else(|| self.ids_generator.get_position_id(order, generate));
+        let venue_position_id = self.resolve_position_id_for_fill(order, oms_type, generate)?;
 
         let position = {
             let cache = self.cache.as_ref().borrow();
@@ -5949,26 +5959,53 @@ impl OrderMatchingEngine {
                 .map(|position| position.clone_without_events())
         };
 
-        (venue_position_id, position)
+        Ok((venue_position_id, position))
+    }
+
+    fn resolve_position_id_for_fill(
+        &mut self,
+        order: &OrderAny,
+        oms_type: OmsType,
+        generate: Option<bool>,
+    ) -> anyhow::Result<Option<PositionId>> {
+        if order.strategy_id().is_external() && oms_type == OmsType::Netting {
+            let cache = self.cache.borrow();
+            let position_id = cache
+                .position_id(&order.client_order_id())
+                .copied()
+                .or_else(|| self.resolve_netting_position_id_for_order(&cache, order));
+            anyhow::ensure!(
+                position_id.is_some() || self.instrument.is_spread(),
+                "No EXTERNAL NETTING position route for {}",
+                order.instrument_id(),
+            );
+            return Ok(Self::position_id_for_order(&cache, order).or(position_id));
+        }
+
+        if oms_type == OmsType::Hedging
+            && let Some(position_id) = self.pending_fills.values().find_map(|fill| {
+                (fill.client_order_id == order.client_order_id())
+                    .then_some(fill.position_id)
+                    .flatten()
+            })
+        {
+            return Ok(Some(position_id));
+        }
+
+        Ok(self.ids_generator.get_position_id(order, generate))
     }
 
     fn position_for_order_in_cache(&self, cache: &Cache, order: &OrderAny) -> Option<Position> {
-        if let Some(position_id) = Self::position_id_for_order(cache, order) {
-            return cache
-                .position(&position_id)
-                .map(|position| position.clone_without_events());
-        }
-
-        if self.oms_type == OmsType::Netting {
-            let position_id = PositionId::new(
-                format!("{}-{}", order.instrument_id(), order.strategy_id()).as_str(),
-            );
+        if let Some(position_id) = Self::position_id_for_order(cache, order)
+            .or_else(|| self.resolve_netting_position_id_for_order(cache, order))
+        {
             return cache
                 .position(&position_id)
                 .map(|position| position.clone_without_events());
         }
 
         if self.oms_type == OmsType::Hedging
+            && self.fill_oms_type(order.strategy_id()) == OmsType::Hedging
             && self.config.use_reduce_only
             && order.is_reduce_only()
         {
@@ -5980,6 +6017,46 @@ impl OrderMatchingEngine {
         }
 
         None
+    }
+
+    fn resolve_netting_position_id_for_order(
+        &self,
+        cache: &Cache,
+        order: &OrderAny,
+    ) -> Option<PositionId> {
+        self.resolve_netting_position_id(cache, order.instrument_id(), order.strategy_id(), || {
+            order
+                .account_id()
+                .or_else(|| self.account_ids.get(&order.trader_id()).copied())
+        })
+    }
+
+    fn resolve_netting_position_id(
+        &self,
+        cache: &Cache,
+        instrument_id: InstrumentId,
+        strategy_id: StrategyId,
+        account_id: impl FnOnce() -> Option<AccountId>,
+    ) -> Option<PositionId> {
+        if self.fill_oms_type(strategy_id) != OmsType::Netting {
+            return None;
+        }
+
+        if strategy_id.is_external() {
+            cache.external_netting_position_id(instrument_id, account_id()?)
+        } else {
+            Some(netting_position_id(instrument_id, strategy_id))
+        }
+    }
+
+    fn fill_oms_type(&self, strategy_id: StrategyId) -> OmsType {
+        if strategy_id.is_external() {
+            self.cache
+                .borrow()
+                .resolve_oms_type_with_fallback(strategy_id, || self.oms_type)
+        } else {
+            self.oms_type
+        }
     }
 
     fn position_id_for_order(cache: &Cache, order: &OrderAny) -> Option<PositionId> {
@@ -6027,6 +6104,14 @@ impl OrderMatchingEngine {
         protection_price: Option<Price>,
         from_synthetic: bool,
     ) -> anyhow::Result<()> {
+        let venue_position_id = if self.oms_type == OmsType::Netting
+            || self.fill_oms_type(order.strategy_id()) == OmsType::Netting
+        {
+            None
+        } else {
+            venue_position_id
+        };
+
         if self.instrument.is_spread() {
             return self.apply_spread_fills(
                 order,
@@ -6091,13 +6176,6 @@ impl OrderMatchingEngine {
 
             return Ok(());
         }
-
-        // For netting mode, don't use venue position ID (use None instead)
-        let venue_position_id = if self.oms_type == OmsType::Netting {
-            None
-        } else {
-            venue_position_id
-        };
 
         let initial_market_to_limit =
             order.order_type() == OrderType::MarketToLimit && order.filled_qty().is_zero();
@@ -6428,11 +6506,7 @@ impl OrderMatchingEngine {
         let position_id = position
             .map(|position| position.id)
             .or_else(|| Self::position_id_for_order(cache, order))
-            .or_else(|| {
-                (self.oms_type == OmsType::Netting).then(|| {
-                    PositionId::new(format!("{}-{}", order.instrument_id(), order.strategy_id()))
-                })
-            });
+            .or_else(|| self.resolve_netting_position_id_for_order(cache, order));
 
         let cached_position = position_id.as_ref().and_then(|id| cache.position(id));
         let position = position.or(cached_position.as_deref());
@@ -9004,9 +9078,12 @@ impl OrderMatchingEngine {
             .copied()
             .or(fill.position_id)
             .or_else(|| {
-                (self.oms_type == OmsType::Netting).then(|| {
-                    PositionId::new(format!("{}-{}", fill.instrument_id, fill.strategy_id))
-                })
+                self.resolve_netting_position_id(
+                    &cache,
+                    fill.instrument_id,
+                    fill.strategy_id,
+                    || Some(fill.account_id),
+                )
             });
 
         let opening_trade_id = position_id.and_then(|id| {

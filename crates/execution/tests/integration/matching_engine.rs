@@ -31,7 +31,7 @@ use std::{
 use ahash::AHashSet;
 use jiff::{Timestamp, civil::Date, tz::Offset};
 use nautilus_common::{
-    cache::Cache,
+    cache::{Cache, external_netting_position_id},
     clock::VirtualClock,
     messages::execution::{
         BatchCancelOrders, CancelAllOrders, CancelOrder, ModifyOrder, SubmitOrder, TradingCommand,
@@ -7553,6 +7553,309 @@ fn test_reduce_only_order_exceeding_position_quantity(
     assert_eq!(cached.leaves_qty(), Quantity::from("0.000"));
     assert_eq!(cached.status(), OrderStatus::Filled);
     assert!(!engine.order_exists(order.client_order_id()));
+}
+
+#[rstest]
+#[case::synchronous(false)]
+#[case::deferred(true)]
+fn test_scoped_external_netting_reduce_only_uses_account_exposure(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[case] deferred: bool,
+    #[values(OmsType::Netting, OmsType::Unspecified)] oms_type: OmsType,
+    #[values(false, true)] explicit: bool,
+) {
+    let (mut engine, cache, handler) = bracket_margin_engine(
+        &instrument_eth_usdt,
+        account_id,
+        oms_type,
+        BookType::L1_MBP,
+        engine_config(),
+    );
+    let instrument_id = instrument_eth_usdt.id();
+    let strategy = StrategyId::external();
+    let other_account = AccountId::from("SIM-OTHER");
+    let position_id = external_netting_position_id(instrument_id, account_id);
+    let other_position_id = external_netting_position_id(instrument_id, other_account);
+
+    for (account, id, qty) in [
+        (other_account, other_position_id, "8.000"),
+        (account_id, position_id, "3.000"),
+    ] {
+        let fill = build_order_filled(
+            TraderId::test_default(),
+            strategy,
+            instrument_id,
+            ClientOrderId::new(format!("OPEN-{account}")),
+            VenueOrderId::new(format!("V-OPEN-{account}")),
+            account,
+            TradeId::new(format!("T-OPEN-{account}")),
+            OrderSide::Buy,
+            OrderType::Market,
+            Quantity::from(qty),
+            Price::from("1490.00"),
+            instrument_eth_usdt.quote_currency(),
+            LiquiditySide::Taker,
+            Some(id),
+            None,
+        );
+        cache
+            .borrow_mut()
+            .add_position(&Position::new(&instrument_eth_usdt, fill), OmsType::Netting)
+            .unwrap();
+    }
+
+    engine.process_quote_tick(&QuoteTick::new(
+        instrument_id,
+        Price::from("1499.00"),
+        Price::from("1501.00"),
+        Quantity::from("10.000"),
+        Quantity::from("10.000"),
+        UnixNanos::from(1),
+        UnixNanos::from(1),
+    ));
+    run_with_dispatch(&mut engine, deferred, |engine| {
+        for (id, qty) in [("REDUCE-FIRST", "2.000"), ("REDUCE-NEXT", "4.000")] {
+            let mut order = OrderTestBuilder::new(OrderType::Market)
+                .instrument_id(instrument_id)
+                .strategy_id(strategy)
+                .client_order_id(ClientOrderId::from(id))
+                .side(OrderSide::Sell)
+                .quantity(Quantity::from(qty))
+                .reduce_only(true)
+                .build();
+            order
+                .apply(TestOrderEventStubs::submitted(&order, account_id))
+                .unwrap();
+
+            if explicit {
+                cache
+                    .borrow_mut()
+                    .add_order(order.clone(), Some(position_id), None, false)
+                    .unwrap();
+            }
+
+            engine.process_order(&mut order, account_id);
+        }
+    });
+
+    let events = get_order_event_handler_messages(&handler);
+
+    let fills: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some((
+                fill.client_order_id,
+                fill.account_id,
+                fill.position_id,
+                fill.last_qty,
+            )),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        fills,
+        [
+            (
+                ClientOrderId::from("REDUCE-FIRST"),
+                account_id,
+                None,
+                Quantity::from("2.000")
+            ),
+            (
+                ClientOrderId::from("REDUCE-NEXT"),
+                account_id,
+                None,
+                Quantity::from("1.000")
+            ),
+        ],
+        "{events:?}"
+    );
+
+    let cache = cache.borrow();
+    assert_eq!(
+        cache.position_ref(&position_id).unwrap().quantity,
+        Quantity::from("0.000")
+    );
+    assert_eq!(
+        cache.position_ref(&other_position_id).unwrap().quantity,
+        Quantity::from("8.000")
+    );
+}
+
+#[rstest]
+#[case::open_limit(OrderType::Limit, false, OrderStatus::Filled, Some("2.000"))]
+#[case::reduce_market(OrderType::Market, true, OrderStatus::Rejected, None)]
+fn test_external_hedging_override_on_netting_venue_keeps_accounts_separate(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[case] order_type: OrderType,
+    #[case] reduce_only: bool,
+    #[case] expected_status: OrderStatus,
+    #[case] expected_qty: Option<&str>,
+) {
+    let (mut engine, cache, handler) = bracket_margin_engine(
+        &instrument_eth_usdt,
+        account_id,
+        OmsType::Netting,
+        BookType::L1_MBP,
+        engine_config(),
+    );
+    let instrument_id = instrument_eth_usdt.id();
+    let strategy_id = StrategyId::external();
+    let other_account = AccountId::from("SIM-OTHER");
+    let other_position_id = PositionId::from("P-OTHER-EXTERNAL");
+    let foreign_fill = OrderFilledSpec::builder()
+        .instrument_id(instrument_id)
+        .strategy_id(strategy_id)
+        .account_id(other_account)
+        .position_id(other_position_id)
+        .client_order_id(ClientOrderId::from("OTHER-OPEN"))
+        .last_qty(Quantity::from("8.000"))
+        .last_px(Price::from("1490.00"))
+        .currency(instrument_eth_usdt.quote_currency())
+        .build();
+
+    {
+        let mut cache = cache.borrow_mut();
+        cache.set_strategy_oms_type(strategy_id, OmsType::Hedging);
+        cache
+            .add_position(
+                &Position::new(&instrument_eth_usdt, foreign_fill),
+                OmsType::Hedging,
+            )
+            .unwrap();
+    }
+
+    engine.process_quote_tick(&QuoteTick::new(
+        instrument_id,
+        Price::from("1499.00"),
+        Price::from("1501.00"),
+        Quantity::from("10.000"),
+        Quantity::from("10.000"),
+        1.into(),
+        1.into(),
+    ));
+
+    let side = if reduce_only {
+        OrderSide::Sell
+    } else {
+        OrderSide::Buy
+    };
+
+    let mut order = OrderTestBuilder::new(order_type)
+        .instrument_id(instrument_id)
+        .strategy_id(strategy_id)
+        .side(side)
+        .quantity(Quantity::from("2.000"))
+        .price(Price::from("1501.00"))
+        .reduce_only(reduce_only)
+        .build();
+    engine.process_order(&mut order, account_id);
+
+    let events = get_order_event_handler_messages(&handler);
+
+    let fill_positions = events
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some(fill.position_id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    let cache = cache.borrow();
+    let order = cache.order(&order.client_order_id()).unwrap();
+    let own_positions =
+        cache.positions_open(None, Some(&instrument_id), None, Some(&account_id), None);
+    let own_quantities = own_positions
+        .iter()
+        .map(|position| position.quantity)
+        .collect::<Vec<_>>();
+    let expected_quantities = expected_qty
+        .map(Quantity::from)
+        .into_iter()
+        .collect::<Vec<_>>();
+    assert_eq!(order.status(), expected_status);
+    assert_eq!(fill_positions, vec![None; expected_quantities.len()]);
+    assert_eq!(own_quantities, expected_quantities);
+    assert_eq!(
+        cache.position_ref(&other_position_id).unwrap().quantity,
+        Quantity::from("8.000")
+    );
+}
+
+#[rstest]
+fn test_external_netting_blocked_limit_order_keeps_resting(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+) {
+    let (mut engine, cache, handler) = bracket_margin_engine(
+        &instrument_eth_usdt,
+        account_id,
+        OmsType::Netting,
+        BookType::L1_MBP,
+        engine_config(),
+    );
+    let instrument_id = instrument_eth_usdt.id();
+    cache_conflicting_legacy_position(&cache, instrument_id, account_id);
+    engine.process_quote_tick(&QuoteTick::new(
+        instrument_id,
+        Price::from("1499.00"),
+        Price::from("1501.00"),
+        Quantity::from("10.000"),
+        Quantity::from("10.000"),
+        1.into(),
+        1.into(),
+    ));
+
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument_id)
+        .strategy_id(StrategyId::external())
+        .side(OrderSide::Buy)
+        .price(Price::from("1501.00"))
+        .quantity(Quantity::from("2.000"))
+        .build();
+    engine.process_order(&mut order, account_id);
+
+    let client_order_id = order.client_order_id();
+    let cache = cache.borrow();
+    let order = cache.order(&client_order_id).unwrap();
+    assert_eq!(order.status(), OrderStatus::Accepted);
+    assert_eq!(order.filled_qty(), Quantity::from("0.000"));
+    assert!(engine.order_exists(client_order_id));
+    assert!(
+        get_order_event_handler_messages(&handler)
+            .iter()
+            .all(|event| { !matches!(event, OrderEventAny::Filled(_)) })
+    );
+}
+
+fn cache_conflicting_legacy_position(
+    cache: &Rc<RefCell<Cache>>,
+    instrument_id: InstrumentId,
+    account_id: AccountId,
+) {
+    let instrument = InstrumentAny::Equity(Equity {
+        id: InstrumentId::from(format!("{account_id}:{instrument_id}")),
+        ..underlying_equity(instrument_id.venue.as_str())
+    });
+
+    let position_id = PositionId::new(format!("{}-EXTERNAL", instrument.id()));
+    let fill = OrderFilledSpec::builder()
+        .instrument_id(instrument.id())
+        .strategy_id(StrategyId::external())
+        .account_id(account_id)
+        .position_id(position_id)
+        .client_order_id(ClientOrderId::from("LEGACY-COLLISION-OPEN"))
+        .last_qty(Quantity::from(1))
+        .last_px(Price::from("10.00"))
+        .currency(Currency::USD())
+        .build();
+    let position = Position::new(&instrument, fill);
+    let mut cache = cache.borrow_mut();
+    cache.add_instrument(instrument).unwrap();
+    cache.add_position(&position, OmsType::Netting).unwrap();
 }
 
 #[rstest]
@@ -18078,7 +18381,80 @@ fn test_option_physical_settlement_delivers_underlying(
 }
 
 #[rstest]
-fn test_option_physical_settlement_protects_netting_slot_while_delivery_is_queued() {
+fn test_external_netting_option_position_stays_open_when_delivery_is_blocked(
+    account_id: AccountId,
+) {
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let events = order_event_handler_with_cache(cache.clone());
+    let expiration = UnixNanos::from(2_000_000_000_000_000_000_u64);
+    let underlying = InstrumentAny::Equity(underlying_equity("OPRA"));
+    let option = InstrumentAny::OptionContract(option_contract(
+        underlying.id(),
+        "OPRA",
+        expiration,
+        OptionKind::Call,
+        SettlementType::Physical,
+    ));
+    let position_id = external_netting_position_id(option.id(), account_id);
+    let fill = OrderFilledSpec::builder()
+        .instrument_id(option.id())
+        .strategy_id(StrategyId::external())
+        .account_id(account_id)
+        .position_id(position_id)
+        .last_qty(Quantity::from(1))
+        .last_px(Price::from("5.00"))
+        .currency(Currency::USD())
+        .build();
+    let position = Position::new(&option, fill);
+
+    {
+        let mut cache = cache.borrow_mut();
+        cache.add_instrument(option.clone()).unwrap();
+        cache.add_instrument(underlying.clone()).unwrap();
+        cache.add_position(&position, OmsType::Netting).unwrap();
+        cache
+            .add_trade(TradeTick::new(
+                underlying.id(),
+                Price::from("160.00"),
+                Quantity::from(1),
+                AggressorSide::NoAggressor,
+                TradeId::from("ITM-UNDERLYING"),
+                1.into(),
+                1.into(),
+            ))
+            .unwrap();
+    }
+
+    cache_conflicting_legacy_position(&cache, underlying.id(), account_id);
+
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    clock.borrow_mut().set_time(expiration);
+    let mut engine =
+        get_order_matching_engine(option, Some(clock), Some(cache.clone()), None, None);
+    engine.process_instrument_expiration(expiration);
+
+    assert!(!engine.is_expiration_processed());
+    assert!(get_order_event_handler_messages(&events).is_empty());
+    let cache = cache.borrow();
+    let position = cache.position_ref(&position_id).unwrap();
+    assert_eq!(
+        (position.side, position.quantity),
+        (PositionSide::Long, Quantity::from(1))
+    );
+    assert!(
+        cache
+            .positions_open(None, Some(&underlying.id()), None, Some(&account_id), None)
+            .is_empty()
+    );
+}
+
+#[rstest]
+#[case::shared_strategy(StrategyId::from("S-001"), &["OPRA-001"])]
+#[case::account_scoped(StrategyId::external(), &["OPRA-001", "ARCA-001"])]
+fn test_option_physical_settlement_protects_netting_slot_while_delivery_is_queued(
+    #[case] strategy_id: StrategyId,
+    #[case] expected_accounts: &[&str],
+) {
     let cache = Rc::new(RefCell::new(Cache::default()));
     let expiration = UnixNanos::from(2_000_000_000_000_000_000_u64);
     let underlying = InstrumentAny::Equity(underlying_equity("IB"));
@@ -18120,17 +18496,21 @@ fn test_option_physical_settlement_protects_netting_slot_while_delivery_is_queue
             cache.add_client_route(client_id, option.id().venue);
         }
 
-        open_long_option_position_with_ids(
-            &cache,
-            &option,
-            account_id,
-            Quantity::from(1),
-            Price::from("5.00"),
-            ClientOrderId::from(venue),
-            VenueOrderId::from(venue),
-            PositionId::from(venue),
-            TradeId::from(venue),
-        );
+        let fill = OrderFilledSpec::builder()
+            .instrument_id(option.id())
+            .strategy_id(strategy_id)
+            .account_id(account_id)
+            .client_order_id(ClientOrderId::from(venue))
+            .position_id(PositionId::from(venue))
+            .last_qty(Quantity::from(1))
+            .last_px(Price::from("5.00"))
+            .currency(Currency::USD())
+            .build();
+        let position = Position::new(&option, fill);
+        cache
+            .borrow_mut()
+            .add_position(&position, OmsType::Netting)
+            .unwrap();
 
         let mut engine = OrderMatchingEngine::new(
             option,
@@ -18160,15 +18540,17 @@ fn test_option_physical_settlement_protects_netting_slot_while_delivery_is_queue
         })
         .collect();
 
-    let [close, delivery] = fills.as_slice() else {
-        panic!("Expected only the first settlement plan, received {events:?}");
-    };
+    assert_eq!(fills.len(), 2 * expected_accounts.len(), "{events:?}");
 
-    assert_eq!(close.account_id, AccountId::from("OPRA-001"));
-    assert_eq!(delivery.account_id, AccountId::from("OPRA-001"));
-    assert_eq!(delivery.instrument_id, underlying_id);
-    assert_eq!(delivery.last_qty, Quantity::from(1));
-    assert_eq!(delivery.last_px, Price::from("149.00"));
+    for ([close, delivery], &account) in fills.as_chunks::<2>().0.iter().zip(expected_accounts) {
+        let account_id = AccountId::from(account);
+        assert_eq!(close.account_id, account_id);
+        assert_eq!(delivery.account_id, account_id);
+        assert_eq!(delivery.instrument_id, underlying_id);
+        assert_eq!(delivery.last_qty, Quantity::from(1));
+        assert_eq!(delivery.last_px, Price::from("149.00"));
+    }
+
     assert!(
         cache
             .borrow()

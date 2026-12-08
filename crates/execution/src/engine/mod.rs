@@ -39,7 +39,7 @@ use config::ExecutionEngineConfig;
 use futures::future::join_all;
 use indexmap::{IndexMap, IndexSet};
 use nautilus_common::{
-    cache::{Cache, PositionRef},
+    cache::{Cache, PositionRef, external_netting_position_id},
     clients::ExecutionClient,
     clock::Clock,
     enums::LogColor,
@@ -1525,11 +1525,11 @@ impl ExecutionEngine {
         Some(order)
     }
 
-    /// Resolves the execution client origin for a live-stream report by matching
-    /// the report account against registered clients. A unique match stamps the
-    /// materialized order's client origin; no match or an ambiguous match keeps
-    /// the order origin-free.
-    fn source_client_id_for_account(
+    /// Returns the sole registered client for the account that handles the instrument venue.
+    ///
+    /// Returns `None` when no client matches or more than one client matches.
+    #[must_use]
+    pub fn source_client_id_for_account(
         &self,
         account_id: AccountId,
         instrument_id: &InstrumentId,
@@ -2116,8 +2116,8 @@ impl ExecutionEngine {
     /// Returns a cached position ID for a reconciliation fill without changing routing state.
     ///
     /// Requires a cached order and resolves indexed orders, explicit HEDGING IDs, and NETTING
-    /// routing. Returns `None` for HEDGING routing conflicts, missing positions, or unindexed
-    /// HEDGING orders whose fill has no `position_id`.
+    /// routing. Returns `None` for routing conflicts, missing positions, or unindexed HEDGING
+    /// orders whose fill has no `position_id`.
     /// The destination can change before application.
     #[must_use]
     pub fn reconciliation_position_id(&self, fill: &OrderFilled) -> Option<PositionId> {
@@ -2129,7 +2129,7 @@ impl ExecutionEngine {
         let position_id = match (indexed, oms_type) {
             (Some(id), _) => id,
             (None, OmsType::Hedging) => fill.position_id?,
-            (None, _) => self.determine_netting_position_id(fill, Some(&order)),
+            (None, _) => self.determine_netting_position_id(fill, Some(&order))?,
         };
 
         cache.position_ref(&position_id).map(|position| position.id)
@@ -3374,21 +3374,30 @@ impl ExecutionEngine {
                     return false;
                 };
                 let configured_oms_type = self.determine_oms_type(fill);
-                let Some(position_id) =
+
+                let Ok(position_id) =
                     self.determine_position_id(fill, configured_oms_type, Some(&order_before_fill))
                 else {
                     return false;
                 };
-                let oms_type = self
-                    .cache
-                    .borrow()
-                    .oms_type(&position_id)
+
+                let restatement = is_fill_price_restatement(&order_before_fill, fill);
+                let affects_quantity = fill_affects_quantity(apply_position, restatement);
+                if affects_quantity
+                    && position_id.is_none()
+                    && !self
+                        .load_fill_instrument(&fill.instrument_id)
+                        .is_some_and(|instrument| instrument.is_spread())
+                {
+                    return false;
+                }
+
+                let oms_type = position_id
+                    .and_then(|id| self.cache.borrow().oms_type(&id))
                     .unwrap_or(configured_oms_type);
 
                 let mut fill = fill.clone();
-                fill.position_id = Some(position_id);
-
-                let restatement = is_fill_price_restatement(&order_before_fill, &fill);
+                fill.position_id = position_id;
                 let validation = if apply_position {
                     self.validate_fill_for_order(&order_before_fill, &fill)
                 } else {
@@ -3399,8 +3408,8 @@ impl ExecutionEngine {
                     return false;
                 }
 
-                let affects_quantity = fill_affects_quantity(apply_position, restatement);
                 if affects_quantity
+                    && let Some(position_id) = position_id
                     && !self.validate_fill_for_external_position(
                         &order_before_fill,
                         &fill,
@@ -3635,7 +3644,11 @@ impl ExecutionEngine {
         }
 
         let oms_type = self.determine_oms_type(&fill);
-        let position_id = self.determine_leg_fill_position_id(&fill, oms_type);
+
+        let Some(position_id) = self.determine_leg_fill_position_id(&fill, oms_type) else {
+            return false;
+        };
+
         fill.position_id = Some(position_id);
 
         if !self.validate_fill_for_position(position_id, &fill) {
@@ -3669,7 +3682,7 @@ impl ExecutionEngine {
         &mut self,
         fill: &OrderFilled,
         oms_type: OmsType,
-    ) -> PositionId {
+    ) -> Option<PositionId> {
         let cache = self.cache.borrow();
         let cached_position_id = cache.position_id(&fill.client_order_id()).copied();
         drop(cache);
@@ -3685,15 +3698,15 @@ impl ExecutionEngine {
                 );
             }
 
-            return position_id;
+            return Some(position_id);
         }
 
         match oms_type {
-            OmsType::Hedging => self
-                .orderless_hedging_leg_position_id(fill)
-                .or(fill.position_id)
-                .unwrap_or_else(|| self.pos_id_generator.generate(fill.strategy_id, false)),
-            OmsType::Netting => self.determine_netting_position_id(fill, None),
+            OmsType::Hedging => Some(
+                self.orderless_hedging_leg_position_id(fill)
+                    .or(fill.position_id)
+                    .unwrap_or_else(|| self.pos_id_generator.generate(fill.strategy_id, false)),
+            ),
             _ => self.determine_netting_position_id(fill, None),
         }
     }
@@ -3773,25 +3786,51 @@ impl ExecutionEngine {
         client: &dyn ExecutionClient,
     ) -> Option<OrderDeniedReason> {
         let position_id = position_id?;
-
-        if self
-            .cache
-            .borrow()
-            .resolve_oms_type(strategy_id, Some(client.client_id()))
-            != OmsType::Netting
-        {
+        let cache = self.cache.borrow();
+        if cache.resolve_oms_type(strategy_id, Some(client.client_id())) != OmsType::Netting {
             return None;
         }
 
         let expected = netting_position_id(instrument_id, strategy_id);
         if position_id == expected {
+            if strategy_id.is_external()
+                && let Some(position) = cache.position_ref(&position_id)
+                && position.instrument_id != instrument_id
+            {
+                return Some(OrderDeniedReason::InvalidPositionId {
+                    position_id,
+                    detail: format!(
+                        "position belongs to {}, order targets {instrument_id}",
+                        position.instrument_id
+                    ),
+                });
+            }
+
             return None;
         }
+
+        let alternative = if strategy_id.is_external() {
+            let account_id = client.account_id();
+            if position_id == external_netting_position_id(instrument_id, account_id)
+                && cache.position_ref(&position_id).is_some_and(|position| {
+                    position.account_id == account_id
+                        && position.instrument_id == instrument_id
+                        && position.strategy_id == strategy_id
+                        && cache.oms_type(&position_id) == Some(OmsType::Netting)
+                })
+            {
+                return None;
+            }
+
+            " or a recovered EXTERNAL NETTING position for the submitting account"
+        } else {
+            ""
+        };
 
         Some(OrderDeniedReason::InvalidPositionId {
             position_id,
             detail: format!(
-                "not valid for NETTING OMS; expected '{expected}' (use HEDGING for custom position IDs)"
+                "not valid for NETTING OMS; expected '{expected}'{alternative} (use HEDGING for custom position IDs)"
             ),
         })
     }
@@ -3801,35 +3840,37 @@ impl ExecutionEngine {
         fill: &OrderFilled,
         oms_type: OmsType,
         order: Option<&OrderAny>,
-    ) -> Option<PositionId> {
-        let cached_position_id = self.cached_fill_position_id(fill, oms_type).ok()?;
-
+    ) -> Result<Option<PositionId>, ()> {
+        let cached_position_id = self.cached_fill_position_id(fill, oms_type)?;
         if let Some(position_id) = cached_position_id {
             if self.config.debug {
                 log::debug!("Assigned {position_id} to {}", fill.client_order_id());
             }
 
             if !self.validate_fill_for_position(position_id, fill) {
-                return None;
+                return Err(());
             }
 
-            return Some(position_id);
+            return Ok(Some(position_id));
         }
 
         let position_id = match (oms_type, fill.position_id) {
-            (OmsType::Hedging, Some(position_id)) => position_id,
-            (OmsType::Hedging, None) => self.determine_hedging_position_id(fill, order),
-            (OmsType::Netting, _) => self.determine_netting_position_id(fill, order),
+            (OmsType::Hedging, Some(position_id)) => Some(position_id),
+            (OmsType::Hedging, None) => Some(self.determine_hedging_position_id(fill, order)),
             _ => self.determine_netting_position_id(fill, order),
         };
 
+        let Some(position_id) = position_id else {
+            return Ok(None);
+        };
+
         if !self.validate_fill_for_position(position_id, fill) {
-            return None;
+            return Err(());
         }
 
         self.index_exec_spawn_position(fill.client_order_id, order, position_id);
 
-        Some(position_id)
+        Ok(Some(position_id))
     }
 
     fn cached_fill_position_id(
@@ -4083,39 +4124,50 @@ impl ExecutionEngine {
         &self,
         fill: &OrderFilled,
         order: Option<&OrderAny>,
-    ) -> PositionId {
-        let position_id = netting_position_id(fill.instrument_id, fill.strategy_id);
+    ) -> Option<PositionId> {
         let cache = self.cache.borrow();
+        let external = fill.strategy_id.is_external();
+        let position_id = if external {
+            cache.external_netting_position_id(fill.instrument_id, fill.account_id)
+        } else {
+            Some(netting_position_id(fill.instrument_id, fill.strategy_id))
+        };
 
-        if order.is_none_or(|order| !order.is_reduce_only())
-            || cache
-                .position_ref(&position_id)
+        if !external
+            && order.is_some_and(|order| order.is_reduce_only())
+            && !position_id
+                .and_then(|id| cache.position_ref(&id))
                 .is_some_and(|position| position.is_open())
         {
-            return position_id;
+            let mut candidates = cache
+                .positions_open(
+                    None,
+                    Some(&fill.instrument_id),
+                    Some(&StrategyId::external()),
+                    Some(&fill.account_id),
+                    None,
+                )
+                .into_iter()
+                .filter(|position| {
+                    position.is_opposite_side(fill.order_side)
+                        && cache.oms_type(&position.id) == Some(OmsType::Netting)
+                });
+
+            if let Some(position) = candidates.next()
+                && candidates.next().is_none()
+                && fill.last_qty <= position.quantity
+            {
+                return Some(position.id);
+            }
         }
 
-        let mut candidates = cache
-            .positions_open(
-                None,
-                Some(&fill.instrument_id),
-                Some(&StrategyId::external()),
-                Some(&fill.account_id),
-                None,
-            )
-            .into_iter()
-            .filter(|position| {
-                position.is_opposite_side(fill.order_side)
-                    && cache.oms_type(&position.id) == Some(OmsType::Netting)
-            });
-
-        let candidate = candidates.next();
-
-        if let Some(position) = candidate
-            && candidates.next().is_none()
-            && fill.last_qty <= position.quantity
-        {
-            return position.id;
+        if position_id.is_none() {
+            log::warn!(
+                "Cannot route automatic EXTERNAL NETTING fill {} for {}/{}",
+                fill.trade_id,
+                fill.instrument_id,
+                fill.account_id,
+            );
         }
 
         position_id

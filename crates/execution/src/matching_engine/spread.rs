@@ -141,12 +141,6 @@ impl OrderMatchingEngine {
             return Ok(());
         }
 
-        let venue_position_id = if self.oms_type == OmsType::Netting {
-            None
-        } else {
-            venue_position_id
-        };
-
         let total_filled = self.engine_filled_qty(order);
 
         let mut context = FillContext {
@@ -654,6 +648,9 @@ impl OrderMatchingEngine {
 
         self.cache.borrow().try_account(&account_id)?;
         let mut fills = Vec::with_capacity(leg_tuples.len());
+        let strategy_id = order.strategy_id();
+        let external_netting =
+            strategy_id.is_external() && self.fill_oms_type(strategy_id) == OmsType::Netting;
 
         for (leg_position, (leg_instrument_id, ratio)) in leg_tuples.iter().enumerate() {
             let leg_price = leg_prices[leg_instrument_id];
@@ -729,10 +726,22 @@ impl OrderMatchingEngine {
                 order.client_order_id(),
                 leg_instrument_id.symbol
             ))?;
-            anyhow::ensure!(
-                !self.cache.borrow().order_exists(&client_order_id),
-                "Spread leg client order ID {client_order_id} already belongs to an order",
-            );
+
+            {
+                let cache = self.cache.borrow();
+                anyhow::ensure!(
+                    !cache.order_exists(&client_order_id),
+                    "Spread leg client order ID {client_order_id} already belongs to an order",
+                );
+                anyhow::ensure!(
+                    !external_netting
+                        || cache.position_id(&client_order_id).is_some()
+                        || cache
+                            .external_netting_position_id(*leg_instrument_id, account_id)
+                            .is_some(),
+                    "No EXTERNAL NETTING position route for spread leg {leg_instrument_id}/{account_id}",
+                );
+            }
 
             let underlying_px = self.fee_underlying_price(&leg_instrument)?;
 

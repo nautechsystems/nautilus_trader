@@ -40,7 +40,7 @@ use std::{
 use anyhow::Context;
 use async_trait::async_trait;
 use nautilus_common::{
-    cache::Cache,
+    cache::{Cache, external_netting_position_id},
     clients::ExecutionClient,
     live::{
         runner::{try_get_data_event_sender, try_get_exec_event_sender},
@@ -1747,15 +1747,24 @@ fn position_qty(
     requested: Option<PositionId>,
     account_id: AccountId,
 ) -> Result<Option<Decimal>, OrderDeniedReason> {
-    let expected = PositionId::new(format!("{}-{}", order.instrument_id(), order.strategy_id()));
-
+    let instrument_id = order.instrument_id();
+    let strategy_id = order.strategy_id();
+    let order_position = order.position_id();
+    let cached_position = cache.position_id(&order.client_order_id()).copied();
     let validated = (|| -> anyhow::Result<_> {
+        let bound = requested.or(order_position).or(cached_position);
+        let expected = match (strategy_id.is_external(), bound) {
+            (true, None) => cache
+                .external_netting_position_id(instrument_id, account_id)
+                .context("Kalshi EXTERNAL NETTING position is ambiguous")?,
+            (true, Some(id)) if id == external_netting_position_id(instrument_id, account_id) => id,
+            _ => PositionId::new(format!("{instrument_id}-{strategy_id}")),
+        };
+
         anyhow::ensure!(
             requested.is_none_or(|id| id == expected)
-                && order.position_id().is_none_or(|id| id == expected)
-                && cache
-                    .position_id(&order.client_order_id())
-                    .is_none_or(|id| *id == expected),
+                && order_position.is_none_or(|id| id == expected)
+                && cached_position.is_none_or(|id| id == expected),
             "Kalshi NETTING position binding must match the submitting strategy"
         );
 
@@ -1772,9 +1781,9 @@ fn position_qty(
         };
 
         anyhow::ensure!(
-            position.instrument_id == order.instrument_id()
+            position.instrument_id == instrument_id
                 && position.account_id == account_id
-                && position.strategy_id == order.strategy_id()
+                && position.strategy_id == strategy_id
                 && cache.oms_type(&expected) == Some(OmsType::Netting),
             "Kalshi canonical position scope mismatch"
         );

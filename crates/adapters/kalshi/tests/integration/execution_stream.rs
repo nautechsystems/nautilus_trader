@@ -28,7 +28,7 @@ use std::{
 
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use nautilus_common::{
-    cache::Cache,
+    cache::{Cache, external_netting_position_id},
     clients::{DataClient, ExecutionClient},
     clock::VirtualClock,
     enums::Environment,
@@ -3662,9 +3662,19 @@ fn bootstrap_opening_position(
     side: OrderSide,
     position_id: PositionId,
 ) -> Position {
+    bootstrap_strategy_position(harness, instrument, side, position_id, "OWNER-001".into())
+}
+
+fn bootstrap_strategy_position(
+    harness: &ExecutionHarness,
+    instrument: &BinaryOption,
+    side: OrderSide,
+    position_id: PositionId,
+    strategy_id: StrategyId,
+) -> Position {
     let fill = OrderFilled::new(
         harness.trader_id(),
-        StrategyId::from("OWNER-001"),
+        strategy_id,
         instrument.id,
         ClientOrderId::from("opening-order"),
         VenueOrderId::from("opening-venue"),
@@ -7519,6 +7529,82 @@ async fn native_reduce_only_ioc_uses_account_net_across_strategies(
                 dec("1.0001")
             }
         );
+        native_disconnect(&harness).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[case::unbound(false)]
+#[case::explicit(true)]
+#[tokio::test]
+async fn native_reduce_only_accepts_scoped_external_netting_position(#[case] explicit: bool) {
+    tokio::time::timeout(Duration::from_secs(18), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        peer.market.lock().unwrap()["open_time"] = "2020-01-01T00:00:00Z".into();
+        peer.market.lock().unwrap()["close_time"] = "2100-01-01T00:00:00Z".into();
+        *peer.submissions.outcome.lock().unwrap() = "immediate".into();
+        let instrument = bootstrap_instrument();
+        let (harness, mut client, mut output, _data) =
+            bootstrap_consumer(&peer, &instrument, false);
+        let strategy_id = StrategyId::external();
+        let position_id = external_netting_position_id(instrument.id, harness.account_id());
+        bootstrap_strategy_position(
+            &harness,
+            &instrument,
+            OrderSide::Buy,
+            position_id,
+            strategy_id,
+        );
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut position = fixtures["positions"]["market_positions"][0].clone();
+        position["ticker"] = instrument.id.symbol.as_str().into();
+        position["position_fp"] = "0.25".into();
+        *peer.positions.lock().unwrap() =
+            json!({"market_positions":[position],"event_positions":[],"cursor":""});
+
+        client.start().unwrap();
+        replay_bootstrap(&connect_consuming_accounts(&mut client, &mut output).await);
+        harness.register_client(Box::new(client)).unwrap();
+        peer.submissions.ack_gate.add_permits(1);
+
+        let order = native_order_builder(&harness, "reduce-external-scoped", OrderSide::Sell)
+            .strategy_id(strategy_id)
+            .quantity(Quantity::from("0.10"))
+            .time_in_force(TimeInForce::Ioc)
+            .reduce_only(true)
+            .build();
+        let cmd = SubmitOrder::from_order(
+            &order,
+            harness.trader_id(),
+            Some(harness.client_id()),
+            explicit.then_some(position_id),
+            UUID4::new(),
+            UnixNanos::default(),
+        );
+        harness
+            .exec_engine()
+            .borrow_mut()
+            .execute(TradingCommand::SubmitOrder(cmd));
+        let id = order.client_order_id();
+        native_wait(&mut output, || native_status(&harness, id).is_closed()).await;
+        assert_eq!(native_status(&harness, id), OrderStatus::Canceled);
+
+        {
+            let writes = peer.submissions.writes.lock().unwrap();
+
+            let [request] = writes.as_slice() else {
+                panic!("Expected one Kalshi submission");
+            };
+
+            assert_eq!(request["client_order_id"], id.as_str());
+            assert_eq!(request["side"], "ask");
+            assert_eq!(request["count"], "0.1");
+            assert_eq!(request["reduce_only"], true);
+        }
+
         native_disconnect(&harness).await;
     })
     .await

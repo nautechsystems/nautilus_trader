@@ -139,19 +139,61 @@ venue with the OMS type used by the venue being modeled.
 Venue position modes may require adapter-specific configuration. For example, see
 [Binance Futures hedge mode](../../integrations/binance.md#futures-hedge-mode).
 
+### Position ID conventions
+
+| Position                                        | ID format                                                   | Example                                |
+| ----------------------------------------------- | ----------------------------------------------------------- | -------------------------------------- |
+| Strategy `NETTING`                              | `<instrument_id>-<strategy_id>`                             | `ESZ21.XCME-Breakout-001`              |
+| Legacy `EXTERNAL` `NETTING`                     | `<instrument_id>-EXTERNAL`                                  | `ESZ21.XCME-EXTERNAL`                  |
+| Unclaimed `EXTERNAL` `NETTING`                  | `<account_id>:<instrument_id>-EXTERNAL`                     | `BROKERA-001:ESZ21.XCME-EXTERNAL`      |
+| Generated `HEDGING`                             | `P-<YYYYMMDD>-<HHMMSS>-<trader_tag>-<strategy_tag>-<count>` | `P-20211201-093000-001-001-1`          |
+| Virtual `HEDGING` position flip                 | Generated `HEDGING` ID with an `F` suffix                   | `P-20211201-093001-001-001-2F`         |
+| Custom `HEDGING`                                | Caller-supplied ID                                          | `ESZ21-LONG-01`                        |
+| Venue-assigned `HEDGING`                        | Venue-specific ID                                           | `ETHUSDT-PERP.BINANCE-LONG`            |
+| Simulated venue `HEDGING`                       | `<venue>-<instrument_index>-<count>`                        | `XCME-1-1`                             |
+| Simulated venue `HEDGING` with `use_random_ids` | UUIDv4                                                      | `3c215515-0572-4086-a441-de97b60aa41e` |
+
+Strategy `NETTING` uses one position per instrument and strategy. When a fill needs a new unclaimed
+`EXTERNAL` `NETTING` position, the engine uses the account-scoped format. The account prefix
+identifies the execution account, and the `-EXTERNAL` suffix identifies unclaimed positions.
+
+:::warning[Use distinct account IDs]
+Assign a distinct `AccountId` to each execution account on the same node. If two accounts share an
+ID, unclaimed `NETTING` fills for the same instrument can resolve to the same position. Check adapter
+defaults when adding clients. For example, Bybit defaults to `BYBIT-001` when you omit `account_id`.
+:::
+
+In the account-scoped format, the engine percent-escapes `%`, `:`, and `.` within the account,
+symbol, and venue, leaving the account separator and the symbol-venue dot visible. It escapes
+`*` and `?` for use in message bus topics, and venue hyphens to avoid collisions with strategy IDs
+that include a tag. It also escapes hyphens in account IDs that start with `P-`, the prefix reserved
+for virtual positions.
+
+The engine can reuse a legacy `EXTERNAL` `NETTING` position for the same account and instrument.
+If a different position already uses the scoped ID, the cache only returns an eligible legacy ID.
+Read the assigned ID from the cache or position events.
+
+Generated `HEDGING` IDs use UTC timestamps. Simulated venues supply position IDs when
+`use_position_ids` is enabled.
+
+:::warning[Hedge position IDs can collide across accounts]
+Binance Futures, Bybit, and OKX can report hedge position IDs based on instrument and side. Two
+accounts can report the same ID even if their account IDs differ. If the same hedge position ID can
+occur in multiple accounts, run those accounts on separate nodes with separate caches.
+:::
+
 ### Custom position IDs and NETTING
 
-Custom position IDs are only valid under `HEDGING` OMS. `NETTING` has one position per instrument
-and strategy, with a deterministic ID of the form `{instrument_id}-{strategy_id}`.
+Custom position IDs are only valid under `HEDGING` OMS.
 
-The `ExecutionEngine` enforces this at submit time. If the effective OMS resolves to `NETTING`, a supplied
-`position_id` must match `{instrument_id}-{strategy_id}` in `submit_order` (or `submit_order_list`). A
-mismatch denies the order with an `OrderDenied` event that explains the mismatch.
+For `NETTING`, `submit_order` and `submit_order_list` accept `{instrument_id}-{strategy_id}`.
+An `EXTERNAL` order can also supply the ID of an existing account-scoped `EXTERNAL` `NETTING`
+position for the order's instrument and the selected execution client's account. The engine
+denies a mismatched ID with an `OrderDenied` event.
 
-This rule still permits the common closing idiom: `Strategy.close_position(position)`
-forwards `position.id`, which under `NETTING` is exactly the deterministic ID, so it is
-accepted. To label or partition positions with arbitrary IDs, configure the strategy
-with `oms_type=HEDGING`.
+`Strategy.close_position(position)` forwards `position.id`. For a strategy's own `NETTING` position,
+this ID matches the required form. To label or partition positions with arbitrary IDs, configure
+the strategy with `oms_type=HEDGING`.
 
 For `submit_order_list`, the engine additionally denies any mixed-instrument list when a
 `position_id` is supplied, regardless of OMS. A position belongs to a single instrument,

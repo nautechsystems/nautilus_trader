@@ -16,10 +16,166 @@
 use indexmap::IndexMap;
 use nautilus_common::msgbus::{TypedHandler, TypedIntoHandler};
 use nautilus_data::DataClientAdapter;
-use nautilus_model::events::order::spec::OrderSubmittedSpec;
+use nautilus_model::{
+    events::order::spec::OrderSubmittedSpec, identifiers::Symbol, instruments::Equity,
+};
 use nautilus_testkit::{cache::TestCacheDatabaseControl, components::StateStrategy};
 
-use super::*;
+use super::{super::super::startup::add_startup_margin_account, *};
+
+#[rstest]
+#[case::two_then_three([2, 3], false)]
+#[case::three_then_two([3, 2], false)]
+#[case::unresolved_second_report([2, 3], true)]
+#[tokio::test]
+async fn test_startup_recovers_external_netting_by_account(
+    #[case] quantities: [u64; 2],
+    #[case] missing_price: bool,
+) {
+    let instrument_id = InstrumentId::from("SYNTH.XNAS");
+    let instrument = Equity::builder()
+        .instrument_id(instrument_id)
+        .raw_symbol(Symbol::from("SYNTH"))
+        .currency(Currency::USD())
+        .price_precision(2)
+        .price_increment(Price::from("0.01"))
+        .ts_event(UnixNanos::default())
+        .ts_init(UnixNanos::default())
+        .build()
+        .unwrap();
+
+    let config = LiveNodeConfig {
+        exec_engine: LiveExecutionEngineConfig {
+            reconciliation: true,
+            generate_missing_orders: true,
+            ..Default::default()
+        },
+        delay_post_stop: Duration::ZERO,
+        timeout_disconnection: Duration::from_millis(50),
+        ..Default::default()
+    };
+
+    let mut builder = LiveNodeBuilder::from_config(config).unwrap();
+    let mut clients = IndexMap::new();
+
+    for (venue, account) in [("SIMONE", "SIMONE-001"), ("SIMTWO", "SIMTWO-001")] {
+        let client_id = ClientId::from(venue);
+        let account_id = AccountId::from(account);
+        let venue = Venue::from(venue);
+        let state = StartupMassStatusClientState::default();
+        let factory = StartupMassStatusExecutionClientFactory::new(
+            state.clone(),
+            StartupMassStatusBehavior::Available,
+        )
+        .with_identity(client_id, account_id, venue)
+        .with_handles_all_order_venues()
+        .with_oms_type(OmsType::Netting);
+        builder = builder
+            .add_exec_client(
+                Some(client_id.to_string()),
+                Box::new(factory),
+                Box::new(StartupMassStatusExecutionClientConfig),
+            )
+            .unwrap();
+        clients.insert(client_id, (account_id, venue, state));
+    }
+
+    let mut node = builder.build().unwrap();
+    let cache = node.kernel().cache();
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::Equity(instrument))
+        .unwrap();
+
+    // Startup follows the engine's registration order
+    let client_ids = node.kernel().exec_engine().borrow().client_ids();
+    assert_eq!(client_ids.len(), quantities.len());
+
+    for (index, (&client_id, qty)) in client_ids.iter().zip(quantities).enumerate() {
+        let (account_id, venue, state) = &clients[&client_id];
+        add_startup_margin_account(&node, *account_id, Currency::USD());
+        let mut status =
+            ExecutionMassStatus::new(client_id, *account_id, *venue, UnixNanos::default(), None);
+        status.add_position_reports(vec![PositionStatusReport::new(
+            *account_id,
+            instrument_id,
+            PositionSide::Long,
+            Quantity::from(qty),
+            UnixNanos::from(1_000_000),
+            UnixNanos::from(1_000_000),
+            None,
+            None,
+            (!(missing_price && index == 1)).then_some(dec!(100)),
+        )]);
+        *state.mass_status.lock() = Some(status);
+    }
+
+    let starts = Rc::new(Cell::new(0));
+    node.add_actor(StartupActor {
+        core: DataActorCore::new(DataActorConfig::default()),
+        starts: starts.clone(),
+    })
+    .unwrap();
+
+    let result = tokio::time::timeout(Duration::from_secs(5), node.start())
+        .await
+        .expect("startup must complete");
+
+    if missing_price {
+        let client_id = client_ids[1];
+        let account_id = clients[&client_id].0;
+        let qty = quantities[1];
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!(
+                "Unresolved positions during startup reconciliation for {client_id}: account={account_id}, instrument={instrument_id}, venue_position_id=None, venue_quantity={qty}: missing avg_px_open for position recovery",
+            )
+        );
+        assert_eq!(node.state(), NodeState::Stopped);
+    } else {
+        result.unwrap();
+        assert_eq!(node.state(), NodeState::Running);
+    }
+
+    assert_eq!(starts.get(), usize::from(!missing_price));
+
+    {
+        let cache = cache.borrow();
+
+        for (index, (&client_id, qty)) in client_ids.iter().zip(quantities).enumerate() {
+            let (account_id, _, state) = &clients[&client_id];
+            assert!(state.mass_status_requested.load(Ordering::Relaxed));
+            let positions =
+                cache.positions_open(None, Some(&instrument_id), None, Some(account_id), None);
+
+            if missing_price && index == 1 {
+                assert!(positions.is_empty());
+            } else {
+                let [position] = positions.as_slice() else {
+                    panic!("Expected one open position for {account_id}");
+                };
+
+                assert_eq!(position.quantity, Quantity::from(qty));
+                assert_eq!(position.strategy_id, StrategyId::external());
+                assert_eq!(cache.oms_type(&position.id), Some(OmsType::Netting));
+
+                let [fill] = position.events.as_slice() else {
+                    panic!("Expected one recovery fill for {account_id}");
+                };
+
+                assert_eq!(fill.account_id, *account_id);
+                assert_eq!(fill.last_qty, Quantity::from(qty));
+                assert_eq!(fill.last_px, Price::from("100.00"));
+            }
+        }
+    }
+
+    if !missing_price {
+        node.stop().await.unwrap();
+    }
+
+    node.dispose();
+}
 
 #[rstest]
 #[case::execution_start(None, false)]

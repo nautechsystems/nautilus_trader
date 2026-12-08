@@ -51,6 +51,57 @@ Feature: Startup reconciliation
         | short | start      | -5.000     |
         | short | run        | -5.000     |
 
+  Rule: Unclaimed NETTING positions belong to their execution accounts
+
+    @netting @accounts
+    Scenario Outline: Recover the same futures contract for two brokers using <entrypoint>
+      Given these brokers report NETTING positions for ESZ21.XCME
+        | contracts | entry price (USD) |
+        | 2         | 4500.25           |
+        | 3         | 4501.75           |
+      When the live node processes the <first_qty>-contract report first using <entrypoint>
+      Then startup succeeds
+      And the strategy sees both broker positions at their reported size and price
+      And the actor and strategy each start once
+
+      Examples:
+        | first_qty | entrypoint |
+        | 2         | start      |
+        | 3         | start      |
+        | 2         | run        |
+        | 3         | run        |
+
+    @netting @accounts
+    Scenario: Add a broker alongside a retained legacy position
+      Given these brokers report NETTING positions for ESH22.XCME
+        | account     | contracts | entry price (USD) |
+        | BROKERA-001 | 2         | 4510.25           |
+        | BROKERB-001 | 3         | 4511.75           |
+      And BROKERA-001 already holds its reported position under the legacy EXTERNAL ID
+      When the live node starts and fills a reduce-only sell of 1 contract for BROKERB-001
+      Then startup succeeds
+      And BROKERA-001 keeps its legacy ID and opening fill while BROKERB-001 is reduced to 2 contracts
+
+    @netting @accounts
+    Scenario: Rebuild the cache after an order-only fill projection
+      Given these brokers report NETTING positions for ESZ21.XCME
+        | account     | contracts | entry price (USD) |
+        | BROKERA-001 | 0         | -                 |
+        | BROKERB-001 | 3         | 4501.75           |
+      When a buy of 1 contract at 4500.25 USD for BROKERA-001 is projected onto its order before startup
+      Then startup succeeds
+      And the projected order for BROKERA-001 stays unbound after the index rebuild while BROKERB-001 holds 3 contracts
+
+    @netting @accounts
+    Scenario: Retry a rejected synthetic fill and replay the recovered snapshot
+      Given these brokers report NETTING positions for ESH22.XCME
+        | account     | contracts | entry price (USD) |
+        | BROKERA-001 | 3         | 4510.25           |
+        | BROKERB-001 | 0         | -                 |
+      When the live node starts with a rejected correction for BROKERA-001 and replays the same snapshot
+      Then startup succeeds
+      And BROKERA-001 has 3 contracts and the original synthetic order holds exactly one fill
+
   Rule: A late report after restart must not count a recovered execution twice
     A startup position snapshot can already include an execution whose Filled
     order report arrives later. Even after the node is running, recovering that

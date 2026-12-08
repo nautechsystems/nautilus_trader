@@ -20,8 +20,8 @@ determines whether fills share a net position or stay in separate hedged positio
 
 The system opens a position on the first fill:
 
-- **NETTING OMS**: Opens on the first fill for an instrument and strategy. The position uses the
-  deterministic ID `{instrument_id}-{strategy_id}`.
+- **NETTING OMS**: Opens on the first fill for an instrument and strategy. Strategy positions use
+  the ID `{instrument_id}-{strategy_id}`. New unclaimed `EXTERNAL` positions use an account-scoped ID.
 - **HEDGING OMS**: Opens on first fill for a new `position_id` (multiple positions per instrument).
 
 A position tracks:

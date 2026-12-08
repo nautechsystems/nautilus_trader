@@ -528,7 +528,19 @@ impl OrderMatchingEngine {
             return Ok(());
         }
 
-        let delivery_id = netting_position_id(underlying_id, position.strategy_id);
+        let delivery_id = if position.strategy_id.is_external() {
+            cache
+                .external_netting_position_id(underlying_id, position.account_id)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "No EXTERNAL NETTING position route for option delivery {underlying_id}/{}",
+                        position.account_id,
+                    )
+                })?
+        } else {
+            netting_position_id(underlying_id, position.strategy_id)
+        };
+
         let planned_owner = netting_owners
             .entry(delivery_id)
             .or_insert(position.account_id);
@@ -550,13 +562,14 @@ impl OrderMatchingEngine {
             );
         }
 
-        self.validate_pending_option_deliveries(position, underlying_id)
+        self.validate_pending_option_deliveries(position, underlying_id, delivery_id)
     }
 
     fn validate_pending_option_deliveries(
         &self,
         position: &Position,
         underlying_id: InstrumentId,
+        delivery_id: PositionId,
     ) -> anyhow::Result<()> {
         let cache = self.cache.borrow();
         for order in cache.orders_refs(
@@ -586,6 +599,17 @@ impl OrderMatchingEngine {
                     .and_then(|id| cache.account_id_for_client(id))
                     .copied()
             });
+
+            if order.strategy_id().is_external()
+                && let Some(account_id) = pending_account
+                && let Some(pending_id) = cache
+                    .position_id(&client_order_id)
+                    .copied()
+                    .or_else(|| cache.external_netting_position_id(underlying_id, account_id))
+                && pending_id != delivery_id
+            {
+                continue;
+            }
 
             anyhow::ensure!(
                 pending_account == Some(position.account_id),

@@ -36,6 +36,7 @@ Released on TBD (UTC).
 - Changed price-derived and Kraken L3 order IDs in non-AES builds. Use Kraken L3 snapshots and deltas from one version
 - Changed built-in Redis ingress to reject `AccountState`. Use custom ingress with account authorization
 - Changed catalog consolidation to bound each merge. Pass narrower `start` and `end` bounds for large directories
+- Changed new `EXTERNAL` NETTING IDs from `{instrument_id}-EXTERNAL` to account-scoped IDs. Read IDs from the cache
 
 ### Security
 
@@ -55,6 +56,7 @@ Released on TBD (UTC).
 - Fixed simulated order liquidity reporting to match recorded fills, including sandbox orders restored on startup
 - Fixed `LiveNode` disposal hanging when Redis cache writes stall (#5737)
 - Fixed continuous order reconciliation stalling live dispatch and shutdown under sustained execution traffic
+- Fixed `EXTERNAL` NETTING positions using one ID across accounts (#5720), thanks for reporting @Tickwhiz
 - Fixed PostgreSQL cache failing to persist trailing stop orders (#5808), thanks for reporting @ramzitannous
 - Fixed Redis message-bus workers staying active after asynchronous close
 - Fixed replay when the snapshot covers a legacy flip fill and Redis already holds the replacement

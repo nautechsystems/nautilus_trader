@@ -13,6 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use nautilus_common::cache::external_netting_position_id;
 use nautilus_model::events::order::spec::OrderEmulatedSpec;
 
 use super::*;
@@ -949,7 +950,7 @@ async fn test_bounded_complete_lifecycle_applies_beside_split_close() {
     assert_eq!(result.external_orders.len(), 3);
     assert!(result.unresolved_positions.is_empty());
 
-    let position_id = PositionId::new(format!("{instrument_id}-{strategy_id}"));
+    let position_id = external_netting_position_id(instrument_id, test_account_id());
     let cache = ctx.cache.borrow();
     let position = cache
         .position(&position_id)
@@ -1658,7 +1659,7 @@ async fn test_bounded_nonflat_position_requires_coherent_historical_fill(
     assert_eq!(order.status(), OrderStatus::Filled);
     assert_eq!(order.filled_qty(), Quantity::from("1.000"));
     assert_eq!(order.is_reduce_only(), reduce_only);
-    let position_id = PositionId::new(format!("{instrument_id}-{strategy_id}"));
+    let position_id = external_netting_position_id(instrument_id, test_account_id());
     let position = cache
         .position(&position_id)
         .expect("authoritative open position");
@@ -1920,7 +1921,7 @@ async fn test_bounded_interleaved_multi_fill_orders_reconcile_explicit_flat() {
     drop(cache);
 
     let portfolio_events = portfolio_events.get_messages();
-    let position_id = PositionId::new(format!("{instrument_id}-{strategy_id}"));
+    let position_id = external_netting_position_id(instrument_id, test_account_id());
 
     let expected_portfolio_events: Vec<_> = result
         .events
@@ -2049,7 +2050,7 @@ async fn test_bounded_same_timestamp_orders_reconcile_explicit_flat() {
     drop(cache);
 
     let portfolio_events = portfolio_events.get_messages();
-    let position_id = PositionId::new(format!("{instrument_id}-{strategy_id}"));
+    let position_id = external_netting_position_id(instrument_id, test_account_id());
 
     let expected_portfolio_events: Vec<_> = result
         .events
@@ -2157,7 +2158,7 @@ fn test_external_pending_cancel_defers_fills_from_a_previous_position_lifecycle(
     assert!(order.trade_ids().is_empty());
 
     let cache = ctx.cache.borrow();
-    let position_id = PositionId::new(format!("{instrument_id}-{strategy_id}"));
+    let position_id = external_netting_position_id(instrument_id, test_account_id());
     let position = cache.position(&position_id).unwrap();
     assert_eq!(position.side, PositionSide::Short);
     assert_eq!(position.quantity, Quantity::from("2.000"));
@@ -2521,14 +2522,18 @@ fn assert_unclaimed_closing_scenario_state(cache: &Cache, bounded: bool) {
     assert_closing_scenario_order_filled(cache, closing_order_id);
     assert_closing_scenario_position_unchanged(cache);
 
-    let external_position_id = PositionId::new(format!("{}-EXTERNAL", test_instrument_id()));
+    let external_position_id = *cache.position_id(&closing_order_id).unwrap();
+    let mut expected_position_ids = vec![external_position_id, closing_scenario_position_id()];
+    expected_position_ids.sort();
     assert_eq!(
         closing_scenario_instrument_position_ids(cache),
-        vec![external_position_id, closing_scenario_position_id()]
+        expected_position_ids
     );
     let external_position = cache
         .position(&external_position_id)
         .expect("external position cached");
+    assert_eq!(external_position.account_id, test_account_id());
+    assert_eq!(external_position.strategy_id, StrategyId::external());
     assert!(external_position.is_open());
     assert_eq!(external_position.side, PositionSide::Short);
     assert_eq!(external_position.quantity, Quantity::from("1.000"));

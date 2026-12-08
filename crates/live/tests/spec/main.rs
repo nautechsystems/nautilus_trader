@@ -31,6 +31,7 @@ use std::{
 use cucumber::{World, cli::Parser as _, given, then, when, writer::Stats as _};
 use nautilus_common::{
     actor::{Component, DataActor, DataActorCore, data_actor::DataActorConfig},
+    cache::Cache,
     live::dst,
     logging::logger::LoggerConfig,
     messages::ExecutionReport,
@@ -65,9 +66,11 @@ use nautilus_trading::{
 };
 use rust_decimal::Decimal;
 
+mod external_netting;
 #[path = "../common/startup.rs"]
 mod startup;
 
+use external_netting::ExternalNetting;
 use startup::{
     StartupActor, StartupMassStatusBehavior, StartupMassStatusClientState,
     StartupMassStatusExecutionClient, StartupMassStatusExecutionClientConfig,
@@ -102,6 +105,7 @@ struct StartupState {
     retained_position: Option<RetainedPosition>,
     claim_external_orders: bool,
     closing: Option<ClosingRecovery>,
+    external_netting: Option<ExternalNetting>,
     client_state: StartupMassStatusClientState,
     node_state: Option<NodeState>,
     actor_starts: Rc<Cell<usize>>,
@@ -133,6 +137,7 @@ impl StartupWorld {
             retained_position: None,
             claim_external_orders: false,
             closing: None,
+            external_netting: None,
             client_state: StartupMassStatusClientState::default(),
             node_state: None,
             actor_starts: Rc::new(Cell::new(0)),
@@ -149,6 +154,10 @@ impl StartupWorld {
     }
 
     fn account_id(&self) -> AccountId {
+        if let Some(netting) = &self.external_netting {
+            return netting.primary_account();
+        }
+
         AccountId::from(match self.instrument() {
             InstrumentAny::Equity(_) => AAPL_ACCOUNT_ID,
             InstrumentAny::FuturesContract(_) => "GLBX-001",
@@ -474,10 +483,12 @@ fn mass_status_pending(world: &mut StartupWorld) {
 async fn start_node(world: &mut StartupWorld, entrypoint: String) {
     let stop_on_start = world.delayed_report.is_none();
     let mut node = build_startup_node(world, None, stop_on_start);
-    let node = &mut node.0;
+    start_configured_node(world, &mut node.0, &entrypoint).await;
+}
 
+async fn start_configured_node(world: &mut StartupWorld, node: &mut LiveNode, entrypoint: &str) {
     let result = dst::time::timeout(Duration::from_secs(5), async {
-        match entrypoint.as_str() {
+        match entrypoint {
             "start" => node.start().await,
             "run" => node.run().await,
             _ => unreachable!(),
@@ -537,44 +548,22 @@ fn build_startup_node(
     let equity = matches!(instrument, InstrumentAny::Equity(_));
 
     let account_id = world.account_id();
-
-    let client_id = ClientId::from(StartupMassStatusExecutionClient::CLIENT_ID);
-
-    let mut mass_status = ExecutionMassStatus::new(
-        client_id,
-        account_id,
-        instrument_id.venue,
-        UnixNanos::default(),
-        None,
-    );
-
-    mass_status.add_order_reports(world.order_report.iter().cloned().collect());
-    mass_status.add_position_reports(world.position_reports.clone());
-    if let Some(closing) = &world.closing {
-        let qty = world.retained_position.as_ref().unwrap().qty;
-        closing.add_reports(&mut mass_status, instrument_id, qty);
-    }
-
-    *world.client_state.mass_status.lock() = Some(mass_status);
-    let factory =
-        StartupMassStatusExecutionClientFactory::new(world.client_state.clone(), world.behavior)
-            .with_identity(client_id, account_id, instrument_id.venue)
-            .with_oms_type(world.oms_type)
-            .with_handles_all_order_venues();
-    let node = LiveNodeBuilder::from_config(world.config.clone())
+    let builder = LiveNodeBuilder::from_config(world.config.clone())
         .unwrap()
-        .with_name("StartupSpecification")
-        .add_exec_client(
-            Some("startup-mass-status".to_string()),
-            Box::new(factory),
-            Box::new(StartupMassStatusExecutionClientConfig),
-        )
-        .unwrap()
-        .build()
-        .unwrap();
-    let mut guard = StartupNodeGuard(node);
+        .with_name("StartupSpecification");
+
+    let builder = if let Some(netting) = &world.external_netting {
+        netting.add_clients(builder)
+    } else {
+        add_startup_client(world, builder)
+    };
+
+    let mut guard = StartupNodeGuard(builder.build().unwrap());
     let node = &mut guard.0;
     populate_startup_cache(world, node, account_id, restored);
+    if let Some(netting) = &world.external_netting {
+        netting.populate_cache(node, instrument);
+    }
 
     node.add_actor(StartupActor {
         core: DataActorCore::new(DataActorConfig::default()),
@@ -624,6 +613,41 @@ fn build_startup_node(
     );
 
     guard
+}
+
+fn add_startup_client(world: &StartupWorld, builder: LiveNodeBuilder) -> LiveNodeBuilder {
+    let instrument_id = world.instrument().id();
+    let account_id = world.account_id();
+    let client_id = ClientId::from(StartupMassStatusExecutionClient::CLIENT_ID);
+
+    let mut mass_status = ExecutionMassStatus::new(
+        client_id,
+        account_id,
+        instrument_id.venue,
+        UnixNanos::default(),
+        None,
+    );
+
+    mass_status.add_order_reports(world.order_report.iter().cloned().collect());
+    mass_status.add_position_reports(world.position_reports.clone());
+    if let Some(closing) = &world.closing {
+        let qty = world.retained_position.as_ref().unwrap().qty;
+        closing.add_reports(&mut mass_status, instrument_id, qty);
+    }
+
+    *world.client_state.mass_status.lock() = Some(mass_status);
+    let factory =
+        StartupMassStatusExecutionClientFactory::new(world.client_state.clone(), world.behavior)
+            .with_identity(client_id, account_id, instrument_id.venue)
+            .with_oms_type(world.oms_type)
+            .with_handles_all_order_venues();
+    builder
+        .add_exec_client(
+            Some("startup-mass-status".to_string()),
+            Box::new(factory),
+            Box::new(StartupMassStatusExecutionClientConfig),
+        )
+        .unwrap()
 }
 
 fn populate_startup_cache(
@@ -703,6 +727,10 @@ fn record_startup(world: &mut StartupWorld, node: &LiveNode, result: anyhow::Res
     let cache = cache.borrow();
     if let Some(closing) = &mut world.closing {
         closing.order_status = cache.order(&closing.order_id()).map(|order| order.status());
+    }
+
+    if let Some(netting) = &mut world.external_netting {
+        netting.record(&cache);
     }
 
     world.position_count = Some(cache.positions_total_count(None, None, None, None, None));
@@ -1336,7 +1364,9 @@ fn reconciled_position(
     assert!(observation.orders_open.is_empty());
     let instrument_id = world.instrument().id();
     let position_id = if world.oms_type == OmsType::Netting {
-        PositionId::new(format!("{instrument_id}-EXTERNAL"))
+        Cache::default()
+            .external_netting_position_id(instrument_id, world.account_id())
+            .unwrap()
     } else {
         PositionId::from("VENUE-POSITION-042")
     };

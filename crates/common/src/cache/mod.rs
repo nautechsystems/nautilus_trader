@@ -489,23 +489,40 @@ impl Cache {
     /// Resolves the strategy's current OMS type for the supplied execution client.
     ///
     /// A strategy override takes precedence. Without an override or a registered client,
-    /// execution defaults to netting.
+    /// execution defaults to netting. EXTERNAL uses netting for clients with unspecified OMS.
     #[must_use]
     pub fn resolve_oms_type(
         &self,
         strategy_id: StrategyId,
         client_id: Option<ClientId>,
     ) -> OmsType {
-        self.strategy_oms_types
+        self.resolve_oms_type_with_fallback(strategy_id, || {
+            client_id
+                .as_ref()
+                .and_then(|id| self.client_execution_settings.get(id))
+                .map_or(OmsType::Netting, |(_, oms_type)| *oms_type)
+        })
+    }
+
+    /// Resolves an OMS override before consulting the caller's fallback.
+    /// EXTERNAL uses netting when the fallback reports unspecified OMS.
+    #[must_use]
+    pub fn resolve_oms_type_with_fallback(
+        &self,
+        strategy_id: StrategyId,
+        fallback: impl FnOnce() -> OmsType,
+    ) -> OmsType {
+        let oms_type = self
+            .strategy_oms_types
             .get(&strategy_id)
-            .or_else(|| {
-                client_id
-                    .as_ref()
-                    .and_then(|id| self.client_execution_settings.get(id))
-                    .map(|(_, oms_type)| oms_type)
-            })
             .copied()
-            .unwrap_or(OmsType::Netting)
+            .unwrap_or_else(fallback);
+
+        if oms_type == OmsType::Unspecified && strategy_id.is_external() {
+            OmsType::Netting
+        } else {
+            oms_type
+        }
     }
 
     /// Returns the execution client registered as the route for `venue`, else the default client.
@@ -848,6 +865,7 @@ impl Cache {
         };
 
         self.restore_positions(positions);
+        self.assign_position_ids_to_contingencies();
         log::info!("Cached {} positions from database", self.general.len());
         Ok(())
     }
@@ -1063,9 +1081,7 @@ impl Cache {
             self.order_ref(&client_order_id)
                 .map_or((None, false), |order| {
                     (
-                        order
-                            .position_id()
-                            .filter(|position_id| self.positions.contains_key(position_id)),
+                        self.snapshot_order_position_id(&order),
                         Self::order_has_filled(&order),
                     )
                 });
@@ -1092,6 +1108,44 @@ impl Cache {
             }
             Err(e) => self.clear_invalid_hedging_position_link(client_order_id, &e),
         }
+    }
+
+    fn snapshot_order_position_id(&self, order: &OrderAny) -> Option<PositionId> {
+        let position_id = order.position_id()?;
+        (self.positions.contains_key(&position_id)
+            && !self.snapshot_position_conflicts(order, position_id))
+        .then_some(position_id)
+    }
+
+    fn snapshot_position_conflicts(&self, order: &OrderAny, position_id: PositionId) -> bool {
+        let client_order_id = order.client_order_id();
+
+        let Some(account_id) = order.account_id() else {
+            return false;
+        };
+
+        if !order.strategy_id().is_external()
+            || self.index.order_position.get(&client_order_id) == Some(&position_id)
+        {
+            return false;
+        }
+
+        let instrument_id = order.instrument_id();
+        if position_id != legacy_external_netting_position_id(instrument_id)
+            && position_id != external_netting_position_id(instrument_id, account_id)
+        {
+            return false;
+        }
+
+        self.position_ref(&position_id).is_none_or(|position| {
+            position.account_id != account_id
+                || position.instrument_id != instrument_id
+                || (!self.matches_external_netting_position(&position, instrument_id, account_id)
+                    && !position
+                        .events
+                        .iter()
+                        .any(|fill| fill.client_order_id == client_order_id))
+        })
     }
 
     fn index_position_oms(&mut self) {
@@ -1121,7 +1175,11 @@ impl Cache {
         }
 
         for position in self.positions.values().map(|cell| cell.borrow()) {
-            if !self.index.position_oms.contains_key(&position.id)
+            let infer_oms = self.index.position_oms.get(&position.id).is_none_or(|oms| {
+                *oms == OmsType::Unspecified && position.strategy_id.is_external()
+            });
+
+            if infer_oms
                 && resolve_position_oms(&position, OmsType::Unspecified) == OmsType::Netting
             {
                 self.index
@@ -4178,6 +4236,11 @@ impl Cache {
             let Some(parent_position_id) = parent.position_id() else {
                 continue;
             };
+
+            if self.snapshot_position_conflicts(&parent, parent_position_id) {
+                continue;
+            }
+
             let Some(linked_order_ids) = parent.linked_order_ids() else {
                 continue;
             };
@@ -4188,7 +4251,9 @@ impl Cache {
                     continue;
                 };
 
-                if contingent_order_cell.borrow().position_id().is_none() {
+                if !self.index.order_position.contains_key(client_order_id)
+                    && contingent_order_cell.borrow().position_id().is_none()
+                {
                     assignments.push((parent_position_id, *client_order_id));
                 }
             }
@@ -4214,8 +4279,8 @@ impl Cache {
 
     /// Adds the `position` to the cache.
     ///
-    /// For [`OmsType::Unspecified`], IDs matching `{instrument_id}-{strategy_id}` resolve to
-    /// [`OmsType::Netting`]. Other IDs retain the supplied OMS type.
+    /// With [`OmsType::Unspecified`], the cache infers [`OmsType::Netting`] for IDs matching
+    /// `{instrument_id}-{strategy_id}` or the account-scoped EXTERNAL NETTING ID.
     ///
     /// Persistence failures are logged without failing the operation.
     ///
@@ -5069,6 +5134,52 @@ impl Cache {
     #[must_use]
     pub fn oms_type(&self, position_id: &PositionId) -> Option<OmsType> {
         self.index.position_oms.get(position_id).copied()
+    }
+
+    /// Resolves the automatic EXTERNAL NETTING position for an instrument and account.
+    ///
+    /// Reuses the account's legacy position when possible. Returns `None` when the destination
+    /// is ambiguous or a conflicting position prevents use of the account-scoped ID.
+    #[must_use]
+    pub fn external_netting_position_id(
+        &self,
+        instrument_id: InstrumentId,
+        account_id: AccountId,
+    ) -> Option<PositionId> {
+        let matches = |position: &Position| {
+            self.matches_external_netting_position(position, instrument_id, account_id)
+        };
+
+        let legacy_id = legacy_external_netting_position_id(instrument_id);
+        let legacy = self
+            .position_ref(&legacy_id)
+            .filter(|position| matches(position));
+        let scoped_id = external_netting_position_id(instrument_id, account_id);
+        if let Some(scoped) = self.position_ref(&scoped_id) {
+            if !matches(&scoped) {
+                return legacy.map(|position| position.id);
+            }
+
+            if scoped.is_open() {
+                return legacy
+                    .is_none_or(|position| position.is_closed())
+                    .then_some(scoped_id);
+            }
+        }
+
+        Some(legacy.map_or(scoped_id, |position| position.id))
+    }
+
+    fn matches_external_netting_position(
+        &self,
+        position: &Position,
+        instrument_id: InstrumentId,
+        account_id: AccountId,
+    ) -> bool {
+        position.account_id == account_id
+            && position.instrument_id == instrument_id
+            && position.strategy_id.is_external()
+            && self.oms_type(&position.id) == Some(OmsType::Netting)
     }
 
     /// Snapshots the `order` state in the database.
@@ -8901,11 +9012,57 @@ fn position_oms_key(position_id: PositionId) -> String {
 
 fn resolve_position_oms(position: &Position, oms_type: OmsType) -> OmsType {
     if oms_type == OmsType::Unspecified
-        && position.id.as_str() == format!("{}-{}", position.instrument_id, position.strategy_id)
+        && (position.id.as_str() == format!("{}-{}", position.instrument_id, position.strategy_id)
+            || position.strategy_id.is_external()
+                && position.id
+                    == external_netting_position_id(position.instrument_id, position.account_id))
     {
         OmsType::Netting
     } else {
         oms_type
+    }
+}
+
+fn legacy_external_netting_position_id(instrument_id: InstrumentId) -> PositionId {
+    PositionId::new(format!("{instrument_id}-EXTERNAL"))
+}
+
+/// Returns the account-scoped position ID for automatic EXTERNAL NETTING.
+///
+/// Uses `<account_id>:<instrument_id>-EXTERNAL` with reserved characters escaped.
+#[must_use]
+pub fn external_netting_position_id(
+    instrument_id: InstrumentId,
+    account_id: AccountId,
+) -> PositionId {
+    let suffix = "-EXTERNAL";
+    let account = account_id.as_str();
+    let symbol = instrument_id.symbol.as_str();
+    let venue = instrument_id.venue.as_str();
+    let mut id =
+        String::with_capacity(account.len() + symbol.len() + venue.len() + suffix.len() + 2);
+    // The position ID's P- prefix is reserved for virtual positions
+    push_external_position_id_component(&mut id, account, account.starts_with("P-"));
+    id.push(':');
+    push_external_position_id_component(&mut id, symbol, false);
+    id.push('.');
+    // A venue hyphen could make the suffix look like a tagged strategy ID
+    push_external_position_id_component(&mut id, venue, true);
+    id.push_str(suffix);
+    PositionId::new(id)
+}
+
+fn push_external_position_id_component(id: &mut String, component: &str, escape_hyphen: bool) {
+    for ch in component.chars() {
+        match ch {
+            '%' => id.push_str("%25"),
+            ':' => id.push_str("%3A"),
+            '.' => id.push_str("%2E"),
+            '*' => id.push_str("%2A"),
+            '?' => id.push_str("%3F"),
+            '-' if escape_hyphen => id.push_str("%2D"),
+            _ => id.push(ch),
+        }
     }
 }
 
