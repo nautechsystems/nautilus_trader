@@ -2105,6 +2105,8 @@ impl InteractiveBrokersExecutionClient {
             && let Some(context) = tracked_context.as_ref()
         {
             let fill = SpreadFillContext {
+                order_id: tracking_order_id,
+                venue_order_id,
                 client_order_id,
                 spread_instrument_id: spread_id,
                 commission,

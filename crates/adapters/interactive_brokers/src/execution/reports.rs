@@ -610,6 +610,10 @@ impl IbReportClient {
 
         if reports.is_empty()
             && let Some(instrument_id) = cmd.instrument_id
+            && self
+                .context
+                .instrument_provider
+                .has_position_report_coverage(instrument_id)
         {
             let report = self.context.flat_position_report(instrument_id, ts_init);
             reports.push(report);
@@ -887,12 +891,17 @@ impl<'a> FillReportCollector<'a> {
 #[cfg(test)]
 mod tests {
     use nautilus_common::messages::execution::GenerateOrderStatusReportBuilder;
-    use nautilus_model::{enums::ContingencyType, instruments::stubs::equity_aapl};
+    use nautilus_model::{
+        enums::ContingencyType,
+        instruments::stubs::{equity_aapl, option_contract_appl, option_spread},
+    };
     use rstest::rstest;
 
     use super::*;
     use crate::{
+        common::spreads::create_spread_instrument_id,
         config::InteractiveBrokersInstrumentProviderConfig,
+        providers::instruments::OCC_LISTING_BY_ID,
         stubs::{IbExchange, serve_ib_exchanges, with_ib_replay},
     };
 
@@ -948,6 +957,100 @@ mod tests {
         assert_eq!(report.position_side, PositionSide::Long);
         assert_eq!(report.signed_decimal_qty, Decimal::from(3));
         assert_eq!(report.avg_px_open, Some(Decimal::new(1235, 1)));
+    }
+
+    #[rstest]
+    #[case::qualified_by_id(true, "OPRA", true)]
+    #[case::non_owner_alias(true, "XCBO", false)]
+    #[case::loaded_by_contract(false, "XCBO", true)]
+    #[tokio::test]
+    async fn test_position_attribution_after_another_option_listing_is_published(
+        #[case] qualified_by_id: bool,
+        #[case] position_venue: &str,
+        #[case] covered: bool,
+    ) {
+        let mut exchanges: Vec<IbExchange> = serde_json::from_str(include_str!(
+            "../../test_data/position_snapshot_responses.json"
+        ))
+        .unwrap();
+        replace_frame_bytes(&mut exchanges[1].responses[2], b"STK", b"OPT");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(serve_ib_exchanges(listener, exchanges, done_rx));
+
+        let config = InteractiveBrokersInstrumentProviderConfig::default();
+        let provider = Arc::new(InteractiveBrokersInstrumentProvider::new(config).unwrap());
+        let mut loaded = option_contract_appl();
+        loaded.id = InstrumentId::from("AAPL  211217C00150000.OPRA");
+        let position_id = InstrumentId::new(loaded.id.symbol, Venue::from(position_venue));
+        provider.insert_test_instrument(loaded.into(), 265_598, 1);
+
+        let contract = Contract {
+            contract_id: 265_598,
+            security_type: SecurityType::Option,
+            ..Default::default()
+        };
+        let mut published = option_contract_appl();
+        published.id = InstrumentId::from("AAPL  211217C00150000.XCBO");
+        let mut info = [
+            (
+                "contract".to_string(),
+                crate::common::contract_to_json_value(&contract),
+            ),
+            ("priceMagnifier".to_string(), serde_json::Value::from(1)),
+        ]
+        .into_iter()
+        .collect::<indexmap::IndexMap<_, _>>();
+
+        if qualified_by_id {
+            info.insert(OCC_LISTING_BY_ID.to_string(), serde_json::Value::Bool(true));
+        }
+
+        published.info = Some(Params::new(info));
+        provider.update_cached_instrument(published.into());
+
+        let mut command = GeneratePositionStatusReportsBuilder::default()
+            .ts_init(UnixNanos::new(1))
+            .build()
+            .unwrap();
+        command.instrument_id = Some(position_id);
+
+        let reports = tokio::time::timeout(Duration::from_secs(10), async {
+            let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+            let context = IbReportContext::new(provider, AccountId::from("IB-DU123"));
+
+            let report_client = IbReportClient::new(
+                client.clone(),
+                context,
+                Ustr::from("DU123"),
+                Duration::from_secs(2),
+            );
+
+            let reports = report_client
+                .generate_position_status_reports(&command)
+                .await
+                .unwrap();
+            client.disconnect().await;
+            done_tx.send(()).unwrap();
+            server.await.unwrap();
+            reports
+        })
+        .await
+        .unwrap();
+
+        if !covered {
+            assert!(reports.is_empty());
+            return;
+        }
+
+        let [report] = reports.as_slice() else {
+            panic!("expected one IB position report");
+        };
+
+        assert_eq!(report.instrument_id, position_id);
+        assert_eq!(report.position_side, PositionSide::Long);
+        assert_eq!(report.signed_decimal_qty, Decimal::from(3));
     }
 
     #[rstest]
@@ -1259,6 +1362,81 @@ mod tests {
             result.err().unwrap().to_string(),
             "Failed to resolve IB order 2 contract ID 265599 (Spread)",
         );
+    }
+
+    #[rstest]
+    #[case::matching_leg_ids(false)]
+    #[case::conflicting_leg_ids(true)]
+    #[tokio::test]
+    async fn test_mass_order_evidence_resolves_cached_open_bag(#[case] conflicting_alias: bool) {
+        let config = InteractiveBrokersInstrumentProviderConfig::default();
+        let provider = InteractiveBrokersInstrumentProvider::new(config).unwrap();
+        let mut long = option_contract_appl();
+        long.id = InstrumentId::from("AAPL  270115C00150000.XCBO");
+        let long_id = long.id;
+        let mut short = option_contract_appl();
+        short.id = InstrumentId::from("AAPL  270115C00155000.XCBO");
+        let mut spread = option_spread();
+        spread.id = create_spread_instrument_id(&[(long.id, 1), (short.id, -2)]).unwrap();
+        let spread_id = spread.id;
+        let mut alias = long.clone();
+        alias.id = InstrumentId::new(long.id.symbol, Venue::from("OPRA"));
+        let alias_id = alias.id;
+        provider.insert_test_instrument(long.into(), 1001, 1);
+        provider.insert_test_instrument(short.into(), 1002, 1);
+        if conflicting_alias {
+            provider.insert_test_instrument(alias.into(), 1001, 1);
+        }
+
+        provider.insert_test_instrument(spread.into(), 0, 1);
+
+        let mut exchanges = report_exchanges();
+        exchanges.truncate(2);
+        exchanges[1].responses.remove(1);
+        let frame = &mut exchanges[1].responses[0];
+        make_unresolved_bag(frame);
+        // OpenOrder's Contract is the first length-delimited field. Add two ComboLeg records.
+        let legs = b"\xa2\x01\x11\x08\xea\x07\x10\x02\x1a\x04SELL\x22\x04CBOE\
+                     \xa2\x01\x10\x08\xe9\x07\x10\x01\x1a\x03BUY\x22\x04CBOE";
+        assert_eq!(&frame[8..12], &[8, 2, 18, 35]);
+        let end = 12 + usize::from(frame[11]);
+        frame.splice(end..end, legs.iter().copied());
+        frame[11] += u8::try_from(legs.len()).unwrap();
+        let body_len = u32::try_from(frame.len() - 4).unwrap();
+        frame[..4].copy_from_slice(&body_len.to_be_bytes());
+
+        let command = GenerateOrderStatusReportsBuilder::default()
+            .ts_init(UnixNanos::new(1))
+            .open_only(true)
+            .build()
+            .unwrap();
+        let context = IbReportContext::new(Arc::new(provider), AccountId::from("IB-DU123"));
+        let evidence = with_ib_replay(exchanges, async move |client| {
+            IbReportClient::new(client, context, Ustr::from("DU123"), Duration::from_secs(2))
+                .generate_mass_order_evidence(&command)
+                .await
+        })
+        .await;
+
+        if conflicting_alias {
+            assert_eq!(
+                format!("{:#}", evidence.err().unwrap()),
+                format!(
+                    "Failed to resolve IB order 2 contract ID 265599 (Spread): Failed to resolve IBKR report contract to instrument ID: Cannot reconcile IB BAG {spread_id}: {long_id} has contract ID 1001, reported under {alias_id}",
+                ),
+            );
+            return;
+        }
+
+        let evidence = evidence.unwrap();
+
+        let [report] = evidence.reports.as_slice() else {
+            panic!("expected one open BAG order report");
+        };
+
+        assert_eq!(report.instrument_id, spread_id);
+        assert_eq!(report.venue_order_id, VenueOrderId::from("PERM-11"));
+        assert!(!evidence.skipped_completed_orders_in_window);
     }
 
     #[rstest]
