@@ -34,6 +34,8 @@ use nautilus_coinapi::websocket::{
     messages::{Channel, CoinApiWsMessage, DataType, Frame, ScopeChange, Subscription},
 };
 use nautilus_core::{consts::NAUTILUS_USER_AGENT, string::secret::SecretString};
+#[cfg(not(all(feature = "simulation", madsim)))]
+use nautilus_network::TransportError;
 use nautilus_network::{
     dst::{
         net::{TcpListener, TcpStream},
@@ -981,11 +983,11 @@ async fn data_config_routes_websocket_through_explicit_proxy(#[case] backend: Tr
     bounded(async {
         let (listener, address) = listener().await;
         let config = CoinApiDataClientConfig::builder()
-            .base_url_ws("ws://coinapi.invalid/v1/".into())
+            .base_url_ws("wss://coinapi.invalid/v1/".into())
             .proxy_url(format!("http://user:secret@{address}").into())
             .transport_backend(backend)
             .build();
-        let (client, mut messages) =
+        let (client, _messages) =
             CoinApiWebSocketClient::new("test-api-key".into(), config.websocket_config()).unwrap();
 
         let peer = task::spawn(async move {
@@ -997,53 +999,68 @@ async fn data_config_routes_websocket_through_explicit_proxy(#[case] backend: Tr
 
             let request = String::from_utf8(request).unwrap();
             stream
-                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
                 .await
                 .unwrap();
             stream.flush().await.unwrap();
 
-            #[allow(
-                clippy::result_large_err,
-                reason = "tungstenite fixes the handshake callback error type"
-            )]
-            let mut socket = accept_hdr_async(stream, |request: &Request, response: Response| {
-                assert_eq!(request.uri().path(), "/v1/");
-                assert_eq!(request.headers()["x-coinapi-key"], "test-api-key");
-                assert_eq!(request.headers()["x-referrer"], "nautilus");
-                assert_eq!(request.headers()["user-agent"], NAUTILUS_USER_AGENT);
-                assert!(!request.headers().contains_key("proxy-authorization"));
-                Ok(response)
-            })
-            .await
-            .unwrap();
-
-            let hello = next_text(&mut socket).await;
-            send(&mut socket, TRADE).await;
-            (request, hello)
+            request
         });
 
-        client.subscribe(subscription(TRADES, BTC)).await.unwrap();
-        let message = recv(&mut messages).await;
-        let (request, hello) = peer.await.unwrap();
-        client.close().await;
+        let error = client
+            .subscribe(subscription(TRADES, BTC))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Transport(TransportError::ProxyConnectRejected(407))
+        ));
+        let request = peer.await.unwrap();
         let mut lines = request.split("\r\n");
-        assert_eq!(lines.next(), Some("CONNECT coinapi.invalid:80 HTTP/1.1"));
+        assert_eq!(lines.next(), Some("CONNECT coinapi.invalid:443 HTTP/1.1"));
         let mut headers: Vec<_> = lines.filter(|line| !line.is_empty()).collect();
         headers.sort_unstable();
         assert_eq!(
             headers,
             vec![
-                "Host: coinapi.invalid:80",
+                "Host: coinapi.invalid:443",
                 "Proxy-Authorization: Basic dXNlcjpzZWNyZXQ=",
                 "Proxy-Connection: Keep-Alive",
                 &format!("User-Agent: {NAUTILUS_USER_AGENT}"),
             ]
         );
-        assert_eq!(hello, HELLO_BTC);
-        let expected = trade_message(TRADE);
-        assert_eq!(message, expected);
     })
     .await;
+}
+
+#[rstest]
+#[case("ws://coinapi.invalid/v1/", None, false)]
+#[case("ws://localhost/v1/", None, false)]
+#[case("ws://127.1/v1/", None, false)]
+#[case("ws://127.0.0.1:80/v1/", None, true)]
+#[case("ws://[::1]/v1/", None, true)]
+#[case("ws://127.0.0.1/v1/", Some("http://proxy.invalid:3128"), false)]
+#[case("ws://127.0.0.1/v1/", Some("https://proxy.invalid:3128"), false)]
+fn authenticated_endpoint_transport(
+    #[case] url: &str,
+    #[case] proxy: Option<&str>,
+    #[case] accepted: bool,
+) {
+    let result = CoinApiWebSocketClient::new(
+        "test-api-key".into(),
+        CoinApiWebSocketConfig {
+            url: url.into(),
+            proxy_url: proxy.map(Into::into),
+            ..CoinApiWebSocketConfig::default()
+        },
+    );
+
+    if accepted {
+        result.unwrap();
+    } else {
+        assert!(matches!(result, Err(Error::Validation(ref message))
+            if message == "URL must use WSS unless connecting directly to a canonical loopback IP"));
+    }
 }
 
 #[rstest]

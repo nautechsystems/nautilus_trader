@@ -43,7 +43,7 @@ use serde::{
 };
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
-use url::Url;
+use url::{Host, Url};
 use ustr::Ustr;
 
 use super::{
@@ -83,7 +83,7 @@ pub const REST_URL: &str = "https://api.prediction-markets.finfeedapi.com/v1/";
 #[builder(on(SecretString, into))]
 #[serde(default, deny_unknown_fields)]
 pub struct FinFeedHttpConfig {
-    /// HTTPS endpoint, or a plaintext loopback test peer, including the version prefix.
+    /// HTTPS endpoint including the version prefix, or HTTP for a direct canonical loopback IP.
     /// Debug output redacts the complete endpoint.
     #[builder(default = FinFeedHttpConfig::default().base_url)]
     pub base_url: SecretString,
@@ -163,6 +163,16 @@ impl FinFeedHttpClient {
     pub fn new(api_key: Option<SecretString>, config: FinFeedHttpConfig) -> Result<Self, Error> {
         let api_key = resolve_api_key(api_key)?;
         let base_url = endpoint_url(&config.base_url, &api_key)?;
+        if base_url.scheme() == "http"
+            && (config.proxy_url.is_some()
+                || !is_canonical_loopback(config.base_url.expose_secret(), &base_url))
+        {
+            return Err(Error::Validation(
+                "base URL must use HTTPS unless connecting directly to a canonical loopback IP"
+                    .into(),
+            ));
+        }
+
         if let Some(proxy) = &config.proxy_url {
             let proxy = Url::parse(proxy.expose_secret())
                 .map_err(|_| Error::Validation("invalid proxy URL".into()))?;
@@ -1008,6 +1018,28 @@ fn endpoint_url(endpoint: &SecretString, api_key: &SecretString) -> Result<Url, 
     }
 
     Ok(base_url)
+}
+
+fn is_canonical_loopback(endpoint: &str, url: &Url) -> bool {
+    let loopback = match url.host() {
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+
+    let Some((scheme, rest)) = endpoint.split_once("://") else {
+        return false;
+    };
+
+    let authority = rest.split('/').next().unwrap_or_default();
+    loopback
+        && scheme.eq_ignore_ascii_case(url.scheme())
+        && url.host_str().is_some_and(|host| {
+            authority == host
+                || authority
+                    .rsplit_once(':')
+                    .is_some_and(|(raw_host, port)| raw_host == host && port.parse::<u16>().is_ok())
+        })
 }
 
 fn deserialize_retry<'de, D>(deserializer: D) -> Result<RetryConfig, D::Error>

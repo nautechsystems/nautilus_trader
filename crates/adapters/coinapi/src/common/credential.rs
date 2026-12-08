@@ -18,6 +18,7 @@
 //! REST and WebSocket requests send the same key in the `X-CoinAPI-Key` header.
 
 use nautilus_core::string::secret::SecretString;
+use url::{Host, Url};
 
 /// Environment variable read when no API key is configured.
 pub const COINAPI_API_KEY: &str = "COINAPI_API_KEY";
@@ -48,6 +49,28 @@ pub fn resolve_api_key(api_key: Option<SecretString>) -> anyhow::Result<SecretSt
 #[must_use]
 pub fn is_valid_api_key(key: &str) -> bool {
     !key.is_empty() && key.bytes().all(|b| (33..=126).contains(&b))
+}
+
+pub(crate) fn is_canonical_loopback(endpoint: &str, url: &Url) -> bool {
+    let loopback = match url.host() {
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+
+    let Some((scheme, rest)) = endpoint.split_once("://") else {
+        return false;
+    };
+
+    let authority = rest.split('/').next().unwrap_or_default();
+    loopback
+        && scheme.eq_ignore_ascii_case(url.scheme())
+        && url.host_str().is_some_and(|host| {
+            authority == host
+                || authority
+                    .rsplit_once(':')
+                    .is_some_and(|(raw_host, port)| raw_host == host && port.parse::<u16>().is_ok())
+        })
 }
 
 #[cfg(test)]

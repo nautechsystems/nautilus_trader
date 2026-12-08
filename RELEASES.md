@@ -46,6 +46,7 @@ Released on TBD (UTC).
 - Fixed oversized files exhausting memory during catalog migration, instrument reads, and Feather reads
 - Fixed Aperiodic history downloads accepting signed URLs for untrusted hosts
 - Fixed Architect AX exposing session tokens in authentication errors and logs
+- Fixed CoinAPI and FinFeed API key transport to require TLS or a direct connection to a canonical loopback IP
 - Fixed Databento Historical requests following redirects. Use a `historical_base_url` that answers requests directly
 - Fixed invalid raw JSON acceptance and stack overflow in `serde_json` (RUSTSEC-2026-0649, RUSTSEC-2026-0650)
 

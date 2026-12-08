@@ -52,7 +52,10 @@ use super::{
 };
 use crate::{
     book::sync::{BookReceipts, BookSubscriptions, BookWrite, BookWrites},
-    common::{consts::COINAPI_NAUTILUS_REFERRER, credential::is_valid_api_key},
+    common::{
+        consts::COINAPI_NAUTILUS_REFERRER,
+        credential::{is_canonical_loopback, is_valid_api_key},
+    },
 };
 
 /// Primary CoinAPI Market Data WebSocket V1 endpoint.
@@ -75,7 +78,7 @@ const RESTART_INTERVAL_MIN: dst::time::Duration = dst::time::Duration::from_secs
 /// Transport configuration for the raw WebSocket client.
 #[derive(Clone, Debug)]
 pub struct CoinApiWebSocketConfig {
-    /// Endpoint URL; accepts local simulated peers.
+    /// WSS endpoint, or WS for a direct connection to a canonical loopback IP.
     pub url: String,
     /// Transport implementation; simulated peers require Tungstenite.
     pub backend: TransportBackend,
@@ -140,6 +143,14 @@ impl CoinApiWebSocketClient {
         {
             return Err(Error::Validation(
                 "URL must be WS(S) without credentials, query, or fragment".into(),
+            ));
+        }
+
+        if url.scheme() == "ws"
+            && (config.proxy_url.is_some() || !is_canonical_loopback(&config.url, &url))
+        {
+            return Err(Error::Validation(
+                "URL must use WSS unless connecting directly to a canonical loopback IP".into(),
             ));
         }
 

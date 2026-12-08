@@ -154,7 +154,7 @@ impl FinFeedDataClientConfig {
         }
     }
 
-    /// HTTPS endpoint, or a plaintext loopback test peer, including the version prefix.
+    /// HTTPS endpoint including the version prefix, or HTTP for a direct canonical loopback IP.
     /// Debug output redacts the complete endpoint.
     #[getter]
     fn base_url_http(&self) -> &str {
@@ -360,7 +360,7 @@ mod tests {
             let kwargs = PyDict::new(py);
             kwargs.set_item("api_key", "projection-secret").unwrap();
             kwargs
-                .set_item("base_url_http", "http://localhost:8123/path-sentinel/v1/")
+                .set_item("base_url_http", "https://localhost:8123/path-sentinel/v1/")
                 .unwrap();
             kwargs
                 .set_item("proxy_url", "http://user:proxy-secret@localhost:8124")
@@ -428,7 +428,7 @@ mod tests {
             );
             assert_eq!(
                 config.http.base_url.expose_secret(),
-                "http://localhost:8123/path-sentinel/v1/"
+                "https://localhost:8123/path-sentinel/v1/"
             );
             assert_eq!(
                 object
@@ -436,7 +436,7 @@ mod tests {
                     .unwrap()
                     .extract::<String>()
                     .unwrap(),
-                "http://localhost:8123/path-sentinel/v1/"
+                "https://localhost:8123/path-sentinel/v1/"
             );
             assert_eq!(
                 config.http.proxy_url.as_ref().unwrap().expose_secret(),
@@ -469,7 +469,7 @@ mod tests {
             let http_debug = format!("{:?}", *http_client);
 
             assert!(debug.contains("base_url: <redacted>"));
-            assert!(http_debug.contains("base_url: \"http://localhost:8123\""));
+            assert!(http_debug.contains("base_url: \"https://localhost:8123\""));
             assert_eq!(
                 object.repr().unwrap().to_str().unwrap(),
                 "FinFeedDataClientConfig"

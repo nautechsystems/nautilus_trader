@@ -755,7 +755,8 @@ not plaintext getters.
 Default: `https://api.prediction-markets.finfeedapi.com/v1/` (production).
 
 - Redirects are rejected; ambient proxies are disabled. Set `proxy_url` for an explicit HTTP(S) proxy.
-- Custom origins require HTTPS, except plaintext HTTP for loopback peers.
+- Use HTTPS for `base_url_http`. To use HTTP with a trusted local listener, specify a canonical
+  loopback IP such as `127.0.0.1` or `[::1]` and leave `proxy_url` unset.
 
 ### Python configuration
 

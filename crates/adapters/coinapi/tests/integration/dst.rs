@@ -746,48 +746,36 @@ async fn listener() -> (TcpListener, String) {
 #[cfg(not(all(feature = "simulation", madsim)))]
 #[tokio::test]
 async fn data_config_routes_rest_through_explicit_proxy() {
-    let (peer, proxy_config) =
-        peer(vec![(200, "", include_str!("../../test_data/empty.json"))]).await;
+    let (peer, proxy_config) = peer(vec![(407, "", "")]).await;
     let proxy = proxy_config.base_url.trim_end_matches("/v1/").replacen(
         "http://",
         "http://user:secret@",
         1,
     );
     let config = CoinApiDataClientConfig::builder()
-        .base_url_http("http://coinapi.invalid/v1/".into())
+        .base_url_http("https://coinapi.invalid/v1/".into())
         .proxy_url(proxy.into())
         .max_retries(0)
         .build();
     let client = client(config.http_config());
-    let exchanges = time::timeout(
-        Duration::from_secs(3),
-        client.get_exchanges(&ExchangesQuery::default()),
-    )
+    let (result, requests) = time::timeout(Duration::from_secs(3), async {
+        let result = client.get_exchanges(&ExchangesQuery::default()).await;
+        let requests = peer.await.unwrap();
+        (result, requests)
+    })
     .await
-    .unwrap()
     .unwrap();
-    let requests = peer.await.unwrap();
-    assert_eq!(exchanges, vec![]);
+
+    assert!(result.is_err());
     assert_eq!(requests.len(), 1);
     let mut lines = requests[0].split("\r\n");
-    assert_eq!(
-        lines.next(),
-        Some("GET http://coinapi.invalid/v1/exchanges HTTP/1.1")
-    );
-    let mut headers: Vec<_> = lines.filter(|line| !line.is_empty()).collect();
-    headers.sort_unstable();
-    assert_eq!(
-        headers,
-        vec![
-            "accept-encoding: gzip",
-            "accept: application/json",
-            "host: coinapi.invalid",
-            "proxy-authorization: Basic dXNlcjpzZWNyZXQ=",
-            &format!("user-agent: {NAUTILUS_USER_AGENT}"),
-            "x-coinapi-key: test-api-key",
-            "x-referrer: nautilus",
-        ]
-    );
+    assert_eq!(lines.next(), Some("CONNECT coinapi.invalid:443 HTTP/1.1"));
+    assert!(lines.any(|line| {
+        line.split_once(": ").is_some_and(|(name, value)| {
+            name.eq_ignore_ascii_case("proxy-authorization") && value == "Basic dXNlcjpzZWNyZXQ="
+        })
+    }));
+    assert!(!requests[0].to_ascii_lowercase().contains("x-coinapi-key"));
 }
 
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
@@ -1015,6 +1003,44 @@ fn invalid_endpoint_is_rejected(#[case] url: &str) {
         ),
         Err(Error::Validation(_))
     ));
+}
+
+#[rstest]
+#[case("http://coinapi.invalid/v1/", None, false)]
+#[case("http://localhost/v1/", None, false)]
+#[case("http://127.1/v1/", None, false)]
+#[case("http://127.0.0.1:80/v1/", None, true)]
+#[case("http://[::1]/v1/", None, true)]
+#[case("http://127.0.0.1/v1/", Some("http://proxy.invalid:3128"), false)]
+#[case("http://127.0.0.1/v1/", Some("https://proxy.invalid:3128"), false)]
+#[cfg_attr(
+    not(all(feature = "simulation", madsim)),
+    case(
+        "https://coinapi.invalid/v1/",
+        Some("https://proxy.invalid:3128"),
+        true
+    )
+)]
+fn authenticated_endpoint_transport(
+    #[case] url: &str,
+    #[case] proxy: Option<&str>,
+    #[case] accepted: bool,
+) {
+    let result = CoinApiHttpClient::new(
+        "test-api-key".into(),
+        CoinApiHttpConfig {
+            base_url: url.into(),
+            proxy_url: proxy.map(Into::into),
+            ..config()
+        },
+    );
+
+    if accepted {
+        result.unwrap();
+    } else {
+        assert!(matches!(result, Err(Error::Validation(ref message))
+            if message == "base URL must use HTTPS unless connecting directly to a canonical loopback IP"));
+    }
 }
 
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]

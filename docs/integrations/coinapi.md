@@ -817,6 +817,9 @@ Configuration rejects unknown fields. Unset URL overrides use the production end
 WebSocket backend. Set `transport_backend=TransportBackend.TUNGSTENITE` to use Tungstenite instead, importing
 `TransportBackend` from `nautilus_trader.network`.
 
+Use HTTPS for `base_url_http` and WSS for `base_url_ws`. To use HTTP or WS with a trusted local listener,
+specify a canonical loopback IP such as `127.0.0.1` or `[::1]` and leave `proxy_url` unset.
+
 `proxy_url` routes HTTP and WebSocket requests through an explicit HTTP(S) proxy. Ambient system proxies remain disabled.
 The URL must include `http://` or `https://`. SOCKS URLs fail at client construction. Proxy credentials stay
 redacted in Rust debug output and are not exposed by Python getters. The Python `has_proxy_url` property

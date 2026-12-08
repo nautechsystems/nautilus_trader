@@ -1795,34 +1795,55 @@ async fn raw_whole_hour_history_accepts_rows_above_threshold(
     assert_eq!(peer.await.unwrap().len(), 1);
 }
 
-#[cfg(not(all(feature = "simulation", madsim)))]
-#[tokio::test]
-async fn explicit_http_proxy_routes_and_authenticates() {
-    let (peer, proxy) = start_peer(vec![(200, "", EXCHANGES)]).await;
-
-    let config = FinFeedHttpConfig {
-        base_url: "http://127.0.0.1:9/v1/".into(),
-        proxy_url: Some(SecretString::from(
-            proxy
-                .base_url
-                .expose_secret()
-                .replace("/v1/", "/")
-                .replace("http://", "http://user:pass@"),
-        )),
-        ..proxy
-    };
-
-    let client = new_client(config);
-    assert!(!format!("{client:?}").contains("user:pass"));
-    assert_eq!(client.get_exchanges().await.unwrap().len(), 9);
-    let request = &peer.await.unwrap()[0];
-    assert_eq!(
-        request.lines().next().unwrap(),
-        "GET http://127.0.0.1:9/v1/exchanges HTTP/1.1"
+#[rstest]
+#[case("http://finfeed.invalid/v1/", None, false)]
+#[case("http://localhost/v1/", None, false)]
+#[case("http://127.1/v1/", None, false)]
+#[case("http://127.0.0.1:80/v1/", None, true)]
+#[case("http://[::1]/v1/", None, true)]
+#[case("http://127.0.0.1/v1/", Some("http://proxy.invalid:3128"), false)]
+#[case("http://127.0.0.1/v1/", Some("https://proxy.invalid:3128"), false)]
+#[cfg_attr(
+    not(all(feature = "simulation", madsim)),
+    case(
+        "https://finfeed.invalid/v1/",
+        Some("https://proxy.invalid:3128"),
+        true
+    )
+)]
+fn authenticated_endpoint_transport(
+    #[case] url: &str,
+    #[case] proxy: Option<&str>,
+    #[case] accepted: bool,
+) {
+    let result = FinFeedHttpClient::new(
+        Some("test-api-key".into()),
+        FinFeedHttpConfig {
+            base_url: url.into(),
+            proxy_url: proxy.map(Into::into),
+            ..Default::default()
+        },
     );
-    assert!(request.contains("\r\nproxy-authorization: Basic dXNlcjpwYXNz\r\n"));
-    assert!(request.contains("\r\nauthorization: test-api-key\r\n"));
-    assert!(request.contains("\r\nx-referrer: nautilus\r\n"));
+
+    if accepted {
+        result.unwrap();
+    } else {
+        assert!(matches!(result, Err(Error::Validation(_))));
+    }
+}
+
+#[cfg(not(all(feature = "simulation", madsim)))]
+#[rstest]
+fn authenticated_endpoint_transport_preserves_public_metadata_config() {
+    FinFeedHttpClient::new(
+        Some("test-api-key".into()),
+        FinFeedHttpConfig {
+            proxy_url: Some("https://proxy.invalid:3128".into()),
+            kalshi_metadata_url: Some("http://localhost:8080/trade-api/v2/".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
 }
 
 #[cfg(not(all(feature = "simulation", madsim)))]
