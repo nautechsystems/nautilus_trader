@@ -237,7 +237,8 @@ pub struct WsDispatchState {
     /// entries of tracked orders from that snapshot (see `execution/spot.rs`);
     /// a subscription replayed after a reconnect always asks for it. An
     /// active order the Spot client restores with a venue order id the cache
-    /// holds is seeded with its symbol (`restore_order`). For any other open
+    /// holds is seeded with its symbol (`restore_order`), as is a tracked
+    /// order under the `txid` its REST submit response returns. For any other open
     /// order, until a reconnect restates it, a delta frame that omits
     /// `symbol` is dropped at symbol resolution and its state is recovered
     /// via REST reconciliation (`request_order_status_reports`).
@@ -256,9 +257,10 @@ pub struct WsDispatchState {
     /// which loses the typed `OrderAccepted` event - the symptom behind
     /// issue #4051.
     ///
-    /// Populated whenever a frame resolves a `cl_ord_id`, and for a restored
-    /// order whose venue order id the cache holds (first writer wins, keyed
-    /// by venue `order_id`). Consulted before a frame's `cl_ord_id`, so a
+    /// Populated whenever a frame resolves a `cl_ord_id`, for a restored
+    /// order whose venue order id the cache holds, and for a tracked order
+    /// under the `txid` its REST submit response returns (first writer wins,
+    /// keyed by venue `order_id`). Consulted before a frame's `cl_ord_id`, so a
     /// venue order keeps the client order ID it is bound to. Mirrors the
     /// `venue_client_map` used by the futures dispatch path.
     ///

@@ -86,7 +86,9 @@ use crate::{
     config::KrakenExecutionClientConfig,
     http::{
         KrakenSpotCancelOrderBatchParams, KrakenSpotCancelOrderParamsBuilder, KrakenSpotHttpClient,
-        spot::client::KRAKEN_SPOT_DEFAULT_RATE_LIMIT_PER_SECOND,
+        spot::{
+            client::KRAKEN_SPOT_DEFAULT_RATE_LIMIT_PER_SECOND, models::SpotBatchOrderResponse,
+        },
     },
     websocket::{
         dispatch::{
@@ -1032,11 +1034,11 @@ impl KrakenSpotExecutionClient {
         let spot_account_type = self.config.spot_account_type;
 
         self.spawn_task("submit_order_list", async move {
-            let results = http
-                .send_order_batches(order_tuples, spot_account_type)
-                .await;
-
-            for (result, order) in results.into_iter().zip(&orders) {
+            let settle = |idx: usize, result: anyhow::Result<SpotBatchOrderResponse>| {
+                let Some(order) = orders.get(idx) else {
+                    log::error!("submit_order_list settled an unknown order index {idx}");
+                    return;
+                };
                 let client_order_id = order.client_order_id;
                 let outcome = match result {
                     Ok(item) => command_failure_from_spot_batch_item(item),
@@ -1076,7 +1078,10 @@ impl KrakenSpotExecutionClient {
                         );
                     }
                 }
-            }
+            };
+
+            http.send_order_batches(order_tuples, spot_account_type, settle)
+                .await;
             Ok(())
         });
     }
@@ -1153,6 +1158,10 @@ struct SubmittedOrder {
 /// executions stream has already accepted or closed a tracked order, or reported a quote-quantity
 /// order that is still open.
 ///
+/// While dispatch tracks the order, the venue order ID is first linked to its client order ID and
+/// symbol, as a restore links them, whether or not the acceptance is sent: Kraken's later frames
+/// can name the order by `order_id` alone, and dispatch resolves them only through these links.
+///
 /// A tracked order is accepted only while dispatch tracks it and has sent no acceptance for it, so
 /// no acceptance follows one of its stream events or its close, and is then marked accepted once
 /// the acceptance is sent. A quote-quantity order, which dispatch does not track, is accepted only
@@ -1170,14 +1179,23 @@ fn accept_submitted_order(
 ) {
     let _dispatch = lock.lock();
     let client_order_id = order.client_order_id;
+    let tracked = state.lookup_identity(&client_order_id).is_some();
+
+    if tracked {
+        state.cache_order_client_id(venue_order_id.as_str(), client_order_id);
+        state.cache_order_symbol(
+            venue_order_id.as_str(),
+            order.instrument_id.symbol.as_str(),
+        );
+    }
+
     let unreported = if order.is_quote_quantity {
         state
             .lookup_order_client_id(venue_order_id.as_str())
             .is_none()
             && state.spot_order_shape(venue_order_id.as_str()).is_none()
     } else {
-        state.lookup_identity(&client_order_id).is_some()
-            && !state.emitted_accepted.contains(&client_order_id)
+        tracked && !state.emitted_accepted.contains(&client_order_id)
     };
 
     if !unreported {

@@ -12082,6 +12082,55 @@ async fn test_spot_rest_accepted_order_is_found_by_a_single_order_lookup() {
     );
 }
 
+/// An order a REST submit accepted, whose `pending_new` the stream did not deliver, closes on
+/// Kraken's captured `canceled` frame, or that frame as an expiry, which names the order by its
+/// `txid` alone, with no `symbol` or `cl_ord_id`.
+#[rstest]
+#[case::canceled("canceled", OrderStatus::Canceled, OrderEventType::Canceled)]
+#[case::expired("expired", OrderStatus::Expired, OrderEventType::Expired)]
+#[tokio::test]
+async fn test_spot_rest_accepted_order_closes_on_a_frame_naming_only_its_txid(
+    #[case] exec_type: &str,
+    #[case] status: OrderStatus,
+    #[case] closing_event: OrderEventType,
+) {
+    let (mut harness, state, _addr, instrument) = rest_txid_node().await;
+    let order = rest_sell_order(&instrument, "O-REST", OrderType::Limit, false);
+    let client_order_id = order.client_order_id();
+    harness.submit_via_risk(&order);
+    pump_until_accepted(&mut harness, client_order_id).await;
+    let frame = naming_rest_txid(&captured_restored_order_frame(4, |exec| {
+        assert!(exec.get("symbol").is_none() && exec.get("cl_ord_id").is_none());
+        exec["exec_type"] = json!(exec_type);
+        exec["order_status"] = json!(exec_type);
+    }));
+
+    state.ws_message_tx.send(frame).unwrap();
+    let closed = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.status() == status)
+        })
+        .await;
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&client_order_id).unwrap();
+    assert!(closed, "the frame left the order {:?}", cached.status());
+    assert_eq!(
+        (event_types(&cached), acceptances(&cached)),
+        (
+            vec![
+                OrderEventType::Initialized,
+                OrderEventType::Submitted,
+                OrderEventType::Accepted,
+                closing_event,
+            ],
+            vec![VenueOrderId::from(SPOT_REST_TXID)],
+        ),
+    );
+}
+
 /// An order a REST submit accepted reconciles at a restart onto the venue rows of its `txid`: the
 /// restarted node fills it with the venue trade and imports no external order for the row.
 #[rstest]
@@ -16724,6 +16773,82 @@ async fn test_spot_rest_batch_accepts_each_order_by_position() {
         [
             (ids[0], VenueOrderId::from("65LRD3-AHGRA-YAH8E5")),
             (ids[1], VenueOrderId::from("OK8HFF-5J2PL-XLR17S")),
+        ],
+    );
+}
+
+/// A REST order list goes out as one request per pair, one after another, and each request's
+/// orders are accepted as soon as its response arrives, while a later request's response is
+/// still pending.
+#[rstest]
+#[tokio::test]
+async fn test_spot_rest_order_list_accepts_each_request_before_the_next_response() {
+    let (client, mut rx, cache, state) =
+        connected_spot_client_with_command_responses(CommandResponses {
+            batch_submit: BatchSubmitResponse::Body(SPOT_REST_BATCH_BODY),
+            ..Default::default()
+        })
+        .await;
+    let first_id = ClientOrderId::new("spot-list-eth-001");
+    let batch_ids = [
+        ClientOrderId::new("spot-list-btc-001"),
+        ClientOrderId::new("spot-list-btc-002"),
+    ];
+    let mut orders = vec![add_spot_limit_order_on_instrument_to_cache(
+        &cache,
+        first_id,
+        InstrumentId::from("ETH/USDT.KRAKEN"),
+    )];
+    orders.extend(
+        batch_ids
+            .iter()
+            .map(|id| add_spot_limit_order_to_cache(&cache, *id)),
+    );
+    let (release, released) = tokio::sync::oneshot::channel();
+    hold_response_for_message(
+        &state,
+        "/0/private/AddOrderBatch",
+        r#"{"channel":"heartbeat"}"#.to_string(),
+        released,
+    )
+    .await;
+
+    client
+        .submit_order_list(submit_order_list_command(
+            "SPOT-LIST-PER-REQUEST",
+            test_spot_instrument_id(),
+            &orders,
+        ))
+        .unwrap();
+    let first = tokio::time::timeout(
+        Duration::from_secs(2),
+        recv_until(&mut rx, |event| {
+            matches!(event, ExecutionEvent::Order(OrderEventAny::Accepted(_)))
+        }),
+    )
+    .await
+    .expect("the first request's order was not accepted while the next response was held");
+    release.send(()).expect("the batch response was not held");
+    let mut batch_accepted = Vec::new();
+
+    while batch_accepted.len() < batch_ids.len() {
+        if let OrderEventAny::Accepted(event) = next_order_event(&mut rx).await {
+            batch_accepted.push((event.client_order_id, event.venue_order_id));
+        }
+    }
+
+    let ExecutionEvent::Order(OrderEventAny::Accepted(first)) = first else {
+        panic!("Expected OrderAccepted event, was {first:?}");
+    };
+    assert_eq!(
+        (first.client_order_id, first.venue_order_id),
+        (first_id, VenueOrderId::from("S-SUBMIT")),
+    );
+    assert_eq!(
+        batch_accepted,
+        [
+            (batch_ids[0], VenueOrderId::from("65LRD3-AHGRA-YAH8E5")),
+            (batch_ids[1], VenueOrderId::from("OK8HFF-5J2PL-XLR17S")),
         ],
     );
 }
