@@ -55,7 +55,7 @@ schedule. The default, `RotationConfig.no_rotation()`, seals files only for prom
 ```python
 from nautilus_trader.persistence import RotationConfig
 
-RotationConfig.size(1_073_741_824)
+RotationConfig.size(134_217_728)
 RotationConfig.interval(3_600_000_000_000)
 RotationConfig.scheduled_dates(
     86_400_000_000_000,
@@ -76,6 +76,10 @@ written in one batch share one decision, so rotation never splits rows with the 
 This holds only while each staged type's `ts_init` does not decrease, across all of its identifiers.
 Rotation compares a row with the open file alone, so a late row at or before a sealed file's last
 `ts_init` lands in a later file, which can then overlap the sealed file's interval and fail promotion.
+
+Feather replay, conversion, and promotion accept up to 256 MiB of stored data per file.
+The example rotates at 128 MiB to leave room for rows that extend the file past the rotation threshold.
+Use a smaller threshold if batches or groups sharing one `ts_init` can fill that headroom.
 
 Interval-based promotion follows `ts_init` as well. It seals each open file except the rows at the
 file's latest `ts_init`, which a later row can still share: they move to the next file and stay

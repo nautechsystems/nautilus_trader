@@ -32,7 +32,7 @@ use nautilus_model::data::{
 use nautilus_serialization::arrow::{
     DecodeTypedFromRecordBatch, EncodeToRecordBatch, catalog_identifier_from_metadata,
 };
-use object_store::path::Path as ObjectPath;
+use object_store::{Error as ObjectStoreError, path::Path as ObjectPath};
 
 use crate::{
     backend::parquet::{
@@ -48,7 +48,7 @@ use crate::{
         CatalogDataType, HasCatalogDataType, parquet_catalog_data_type_path_prefixes,
         parquet_data_path_prefix,
     },
-    common::coverage::merge_closed_intervals,
+    common::{coverage::merge_closed_intervals, storage::CatalogReadError},
 };
 
 /// Information about a consolidation query to be executed.
@@ -1412,18 +1412,27 @@ fn can_rewrite_consolidation_by_period(type_name: &str) -> bool {
 }
 
 fn is_schema_incompatibility(error: &anyhow::Error) -> bool {
-    let message = error.to_string().to_lowercase();
-    [
-        "schema",
-        "field",
-        "column",
-        "data type",
-        "datatype",
-        "not compatible",
-        "mismatch",
-    ]
-    .iter()
-    .any(|needle| message.contains(needle))
+    if error
+        .chain()
+        .any(|cause| cause.is::<CatalogReadError>() || cause.is::<ObjectStoreError>())
+    {
+        return false;
+    }
+
+    error.chain().any(|cause| {
+        let message = cause.to_string().to_lowercase();
+        [
+            "schema",
+            "field",
+            "column",
+            "data type",
+            "datatype",
+            "not compatible",
+            "mismatch",
+        ]
+        .iter()
+        .any(|needle| message.contains(needle))
+    })
 }
 
 #[cfg(test)]
@@ -1440,6 +1449,16 @@ mod tests {
     use crate::backend::parquet::io::{
         read_parquet_from_object_store, write_batches_to_object_store,
     };
+
+    #[rstest]
+    fn catalog_bounds_do_not_retry_through_schema_fallback() {
+        let error = anyhow::Error::new(CatalogReadError::DecodedSize {
+            kind: "Parquet consolidation input",
+        })
+        .context("schema metadata for consolidated input");
+
+        assert!(!is_schema_incompatibility(&error));
+    }
 
     #[rstest]
     fn repeated_consolidation_preserves_windows_encoded_target() {

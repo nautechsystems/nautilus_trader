@@ -19,18 +19,25 @@ use std::{
     collections::BTreeSet,
     fmt::Display,
     fs, io,
+    ops::Range,
     path::{Component, PathBuf},
     sync::Arc,
 };
 
 use ahash::AHashMap;
-use futures::{StreamExt, TryStreamExt, stream::BoxStream};
+use anyhow::Context;
+use arrow::record_batch::RecordBatch;
+use futures::{
+    StreamExt, TryStreamExt,
+    stream::{self, BoxStream},
+};
 use nautilus_common::enums::Environment;
 use nautilus_core::time::nanos_since_unix_epoch;
 use object_store::{
-    CopyOptions, Error as ObjectStoreError, GetOptions, GetResult, ListResult, MultipartUpload,
-    ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload,
-    PutResult, RenameOptions, Result as ObjectStoreResult, path::Path as ObjectPath,
+    CopyOptions, Error as ObjectStoreError, GetOptions, GetRange, GetResult, GetResultPayload,
+    ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions,
+    PutOptions, PutPayload, PutResult, RenameOptions, Result as ObjectStoreResult,
+    path::Path as ObjectPath,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use url::Url;
@@ -47,6 +54,12 @@ use crate::{
 
 /// File name used to represent run sessions, including runs that wrote no data files.
 pub const RUN_MANIFEST_FILENAME: &str = "_nautilus_run_manifest.json";
+
+/// Maximum size of a serialized run manifest in bytes.
+pub const MAX_RUN_MANIFEST_BYTES: u64 = 64 * 1024;
+
+pub(crate) const MAX_CATALOG_DATA_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_CATALOG_ARRAY_BYTES: usize = 512 * 1024 * 1024;
 
 /// Storage-native run manifest shared by catalog and stream writer session discovery.
 ///
@@ -225,9 +238,7 @@ impl StorageBackend {
     ) -> anyhow::Result<()> {
         let manifest = RunManifest::new(environment, instance_id, status, empty);
         let path = self.run_manifest_path(environment, instance_id);
-        let bytes = serde_json::to_vec(&manifest)?;
-        self.object_store.put(&path, bytes.into()).await?;
-        Ok(())
+        self.write_run_manifest_at(&path, &manifest).await
     }
 
     /// Writes a manifest at the backend root, for writers rooted directly at one run directory.
@@ -247,9 +258,7 @@ impl StorageBackend {
             &self.base_path,
             [RUN_MANIFEST_FILENAME],
         ));
-        let bytes = serde_json::to_vec(&manifest)?;
-        self.object_store.put(&path, bytes.into()).await?;
-        Ok(())
+        self.write_run_manifest_at(&path, &manifest).await
     }
 
     /// Reads a run manifest from catalog session storage.
@@ -302,14 +311,36 @@ impl StorageBackend {
     }
 
     async fn read_run_manifest_at(&self, path: &ObjectPath) -> anyhow::Result<Option<RunManifest>> {
-        match self.object_store.get(path).await {
+        match get_bounded_object(
+            self.object_store.as_ref(),
+            path,
+            MAX_RUN_MANIFEST_BYTES,
+            "run manifest",
+        )
+        .await
+        {
             Ok(result) => {
                 let bytes = result.bytes().await?;
-                Ok(Some(serde_json::from_slice(&bytes)?))
+                let manifest =
+                    serde_json::from_slice(&bytes).context("failed to parse run manifest")?;
+                Ok(Some(manifest))
             }
-            Err(ObjectStoreError::NotFound { .. }) => Ok(None),
-            Err(e) => Err(e.into()),
+            Err(e) if matches!(e.downcast_ref(), Some(ObjectStoreError::NotFound { .. })) => {
+                Ok(None)
+            }
+            Err(e) => Err(e),
         }
+    }
+
+    async fn write_run_manifest_at(
+        &self,
+        path: &ObjectPath,
+        manifest: &RunManifest,
+    ) -> anyhow::Result<()> {
+        let bytes = serde_json::to_vec(manifest)?;
+        check_object_size(bytes.len() as u64, MAX_RUN_MANIFEST_BYTES, "run manifest")?;
+        self.object_store.put(path, bytes.into()).await?;
+        Ok(())
     }
 
     fn run_manifest_path(&self, environment: Environment, instance_id: &str) -> ObjectPath {
@@ -322,6 +353,155 @@ impl StorageBackend {
             ],
         ))
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CatalogReadError {
+    #[error("{kind} is {size} bytes, exceeding the {limit}-byte limit")]
+    Size {
+        kind: &'static str,
+        size: u64,
+        limit: u64,
+    },
+    #[error("object store returned an unexpected range or object version")]
+    ObjectChanged,
+    #[error("object store body length differs from the declared {expected} bytes")]
+    BodyLength { expected: u64 },
+    #[error("{kind} exceeds its decoded Arrow array budget")]
+    DecodedSize { kind: &'static str },
+}
+
+pub(crate) async fn get_bounded_object(
+    store: &dyn ObjectStore,
+    path: &ObjectPath,
+    limit: u64,
+    kind: &'static str,
+) -> anyhow::Result<GetResult> {
+    match store.head(path).await {
+        Ok(meta) => check_object_size(meta.size, limit, kind)?,
+        Err(e) if can_read_without_head(&e) => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    // The object can change after HEAD, so use the size and identity from GET
+    let result = store.get(path).await?;
+    check_object_size(result.meta.size, limit, kind)?;
+    let range = 0..result.meta.size;
+    bound_object_body(result, range)
+}
+
+pub(crate) fn can_read_without_head(error: &ObjectStoreError) -> bool {
+    // object_store keeps the HTTP header and status error types private
+    match error {
+        ObjectStoreError::Generic {
+            store: "HTTP",
+            source,
+        } => source.to_string() == "Content-Length Header missing from response",
+        ObjectStoreError::NotFound { source, .. } => source.source().is_some_and(|cause| {
+            cause
+                .to_string()
+                .starts_with("Server returned non-2xx status code: 405 Method Not Allowed:")
+        }),
+        _ => false,
+    }
+}
+
+pub(crate) async fn get_object_tail(
+    store: &dyn ObjectStore,
+    path: &ObjectPath,
+    object_size: Option<u64>,
+    size: u64,
+) -> anyhow::Result<GetResult> {
+    let range = match object_size {
+        Some(end) => GetRange::Bounded(end.saturating_sub(size)..end),
+        None => GetRange::Suffix(size),
+    };
+
+    let opts = GetOptions::new().with_range(Some(range));
+    let result = store.get_opts(path, opts).await?;
+
+    if object_size.is_some_and(|size| size != result.meta.size) {
+        anyhow::bail!(CatalogReadError::ObjectChanged);
+    }
+
+    let object_size = result.meta.size;
+    let range = object_size.saturating_sub(size)..object_size;
+    bound_object_body(result, range)
+}
+
+pub(crate) async fn get_object_range(
+    store: &dyn ObjectStore,
+    meta: &ObjectMeta,
+    range: Range<u64>,
+) -> anyhow::Result<GetResult> {
+    let strong_etag = strong_etag(meta.e_tag.as_deref());
+    let opts = GetOptions::new()
+        .with_range(Some(range.clone()))
+        .with_if_match(strong_etag);
+    let result = store.get_opts(&meta.location, opts).await?;
+    if result.meta.size != meta.size
+        || result.meta.e_tag != meta.e_tag
+        || result.meta.version != meta.version
+        || (strong_etag.is_none() && result.meta.last_modified != meta.last_modified)
+    {
+        anyhow::bail!(CatalogReadError::ObjectChanged);
+    }
+
+    bound_object_body(result, range)
+}
+
+pub(crate) fn strong_etag(etag: Option<&str>) -> Option<&str> {
+    etag.filter(|tag| !tag.is_empty() && !tag.starts_with("W/"))
+}
+
+fn bound_object_body(mut result: GetResult, range: Range<u64>) -> anyhow::Result<GetResult> {
+    if result.range != range {
+        anyhow::bail!(CatalogReadError::ObjectChanged);
+    }
+
+    if let GetResultPayload::Stream(body) = result.payload {
+        let expected = range.end - range.start;
+
+        let bounded =
+            stream::try_unfold((body, expected), move |(mut body, remaining)| async move {
+                match body.try_next().await? {
+                    Some(bytes) if bytes.len() as u64 <= remaining => {
+                        let remaining = remaining - bytes.len() as u64;
+                        Ok(Some((bytes, (body, remaining))))
+                    }
+                    None if remaining == 0 => Ok(None),
+                    _ => Err(ObjectStoreError::Generic {
+                        store: "catalog",
+                        source: Box::new(CatalogReadError::BodyLength { expected }),
+                    }),
+                }
+            });
+
+        result.payload = GetResultPayload::Stream(bounded.boxed());
+    }
+
+    Ok(result)
+}
+
+pub(crate) fn check_object_size(size: u64, limit: u64, kind: &'static str) -> anyhow::Result<()> {
+    if size > limit {
+        anyhow::bail!(CatalogReadError::Size { kind, size, limit });
+    }
+
+    Ok(())
+}
+
+pub(crate) fn retain_catalog_batch(
+    batches: &mut Vec<RecordBatch>,
+    batch: RecordBatch,
+    remaining_bytes: &mut usize,
+    kind: &'static str,
+) -> anyhow::Result<()> {
+    *remaining_bytes = remaining_bytes
+        .checked_sub(batch.get_array_memory_size())
+        .ok_or(CatalogReadError::DecodedSize { kind })?;
+    batches.push(batch);
+    Ok(())
 }
 
 /// Returns the root URL DataFusion should use when registering a storage backend's object store.
@@ -523,8 +703,11 @@ impl ObjectStore for SortedListObjectStore {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+pub(crate) mod tests {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     use object_store::memory::InMemory;
     use rstest::rstest;
@@ -532,21 +715,68 @@ mod tests {
 
     use super::*;
 
-    // Counts native renames so a forwarded rename is distinguishable from copy then delete
-    #[derive(Debug)]
-    struct RenameCountingStore {
+    #[derive(Debug, Default)]
+    pub(crate) struct RecordingStore {
         inner: InMemory,
         renames: AtomicUsize,
+        reads: Mutex<Vec<(ObjectPath, bool, Option<GetRange>)>>,
+        reported_size: Option<(ObjectPath, u64)>,
+        reported_etag: Option<String>,
+        reported_version: Option<String>,
+        head_error: Option<fn(&ObjectPath) -> ObjectStoreError>,
+        omit_head_etag: bool,
+        omit_etag: bool,
     }
 
-    impl Display for RenameCountingStore {
+    #[derive(Debug, thiserror::Error)]
+    #[error("HEAD request failed")]
+    struct HeadRequestError(#[source] io::Error);
+
+    impl RecordingStore {
+        pub(crate) fn with_reported_size(path: ObjectPath, size: u64) -> Self {
+            Self {
+                reported_size: Some((path, size)),
+                ..Self::default()
+            }
+        }
+
+        pub(crate) fn without_head_length() -> Self {
+            Self {
+                head_error: Some(|_| ObjectStoreError::Generic {
+                    store: "HTTP",
+                    source: "Content-Length Header missing from response".into(),
+                }),
+                ..Self::default()
+            }
+        }
+
+        pub(crate) fn without_head_etag() -> Self {
+            Self {
+                omit_head_etag: true,
+                ..Self::default()
+            }
+        }
+
+        pub(crate) fn without_etag() -> Self {
+            Self {
+                omit_etag: true,
+                ..Self::default()
+            }
+        }
+
+        pub(crate) fn reads(&self) -> Vec<(ObjectPath, bool, Option<GetRange>)> {
+            self.reads.lock().unwrap().clone()
+        }
+    }
+
+    impl Display for RecordingStore {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("rename-counting")
+            f.write_str("recording-store")
         }
     }
 
     #[async_trait::async_trait]
-    impl ObjectStore for RenameCountingStore {
+    impl ObjectStore for RecordingStore {
         async fn put_opts(
             &self,
             location: &ObjectPath,
@@ -569,7 +799,37 @@ mod tests {
             location: &ObjectPath,
             options: GetOptions,
         ) -> ObjectStoreResult<GetResult> {
-            self.inner.get_opts(location, options).await
+            if self.reported_version.is_some() {
+                assert_eq!(options.version, None);
+            }
+
+            let head = options.head;
+            self.reads
+                .lock()
+                .unwrap()
+                .push((location.clone(), head, options.range.clone()));
+            if head && let Some(error) = self.head_error {
+                return Err(error(location));
+            }
+
+            let mut result = self.inner.get_opts(location, options).await?;
+            if head
+                && let Some((path, size)) = &self.reported_size
+                && path == location
+            {
+                result.meta.size = *size;
+            }
+
+            if let Some(etag) = &self.reported_etag {
+                result.meta.e_tag = Some(etag.clone());
+            }
+
+            if self.omit_etag || (head && self.omit_head_etag) {
+                result.meta.e_tag = None;
+            }
+
+            result.meta.version.clone_from(&self.reported_version);
+            Ok(result)
         }
 
         fn list(
@@ -615,10 +875,7 @@ mod tests {
 
     #[rstest]
     fn storage_backend_forwards_rename_to_inner_store() {
-        let inner = Arc::new(RenameCountingStore {
-            inner: InMemory::new(),
-            renames: AtomicUsize::new(0),
-        });
+        let inner = Arc::new(RecordingStore::default());
 
         let storage = storage_backend(inner.clone(), String::new(), "memory://".to_string());
         let from = ObjectPath::from("backtest/run-001/quotes.feather");
@@ -992,10 +1249,255 @@ mod tests {
         let error =
             futures::executor::block_on(storage.list_run_ids(Environment::Backtest)).unwrap_err();
 
+        assert_eq!(error.to_string(), "failed to parse run manifest");
         assert_eq!(
-            error.to_string(),
+            error.root_cause().to_string(),
             "EOF while parsing an object at line 1 column 1"
         );
+    }
+
+    #[rstest]
+    #[case::below(MAX_RUN_MANIFEST_BYTES - 1)]
+    #[case::at(MAX_RUN_MANIFEST_BYTES)]
+    #[tokio::test]
+    async fn catalog_bounds_accept_run_manifest(#[case] size: u64) {
+        let path = ObjectPath::from(RUN_MANIFEST_FILENAME);
+        let store = Arc::new(RecordingStore::default());
+        let storage = storage_backend(store.clone(), String::new(), "memory://".to_string());
+        let expected =
+            RunManifest::new(Environment::Backtest, "run-001", RunStatus::Completed, true);
+        let mut bytes = serde_json::to_vec(&expected).unwrap();
+        bytes.resize(usize::try_from(size).unwrap(), b' ');
+        store.put(&path, bytes.into()).await.unwrap();
+
+        let manifest = storage.read_run_manifest_at(&path).await.unwrap();
+
+        assert_eq!(manifest, Some(expected));
+        assert_eq!(
+            store.reads(),
+            [(path.clone(), true, None), (path, false, None)]
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_bounds_reject_run_manifest_before_body_request() {
+        let path = ObjectPath::from(RUN_MANIFEST_FILENAME);
+        let size = MAX_RUN_MANIFEST_BYTES + 1;
+        let store = Arc::new(RecordingStore::with_reported_size(path.clone(), size));
+        let storage = storage_backend(store.clone(), String::new(), "memory://".to_string());
+        let manifest =
+            RunManifest::new(Environment::Backtest, "run-001", RunStatus::Completed, true);
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        store.put(&path, bytes.into()).await.unwrap();
+
+        let error = storage.read_run_manifest_at(&path).await.unwrap_err();
+
+        assert!(
+            matches!(error.downcast_ref(), Some(CatalogReadError::Size { kind: "run manifest", size: actual, limit: MAX_RUN_MANIFEST_BYTES }) if *actual == size)
+        );
+        assert_eq!(store.reads(), [(path, true, None)]);
+    }
+
+    #[tokio::test]
+    async fn catalog_bounds_recheck_size_after_head() {
+        let path = ObjectPath::from("data");
+        let store = RecordingStore::with_reported_size(path.clone(), 3);
+        store.put(&path, b"data".to_vec().into()).await.unwrap();
+
+        let error = get_bounded_object(&store, &path, 3, "test")
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(CatalogReadError::Size {
+                kind: "test",
+                size: 4,
+                limit: 3
+            })
+        ));
+        assert_eq!(
+            store.reads(),
+            [(path.clone(), true, None), (path, false, None)]
+        );
+    }
+
+    #[rstest]
+    #[case::at_limit(4)]
+    #[case::over_limit(3)]
+    #[tokio::test]
+    async fn catalog_bounds_use_get_size_when_http_head_omits_length(#[case] limit: u64) {
+        let path = ObjectPath::from("data");
+
+        let store = RecordingStore::without_head_length();
+
+        store.put(&path, b"data".to_vec().into()).await.unwrap();
+
+        let result = get_bounded_object(&store, &path, limit, "test").await;
+        if limit == 4 {
+            let bytes = result.unwrap().bytes().await.unwrap();
+            assert_eq!(bytes.as_ref(), b"data");
+        } else {
+            let error = result.unwrap_err();
+            assert!(matches!(
+                error.downcast_ref(),
+                Some(CatalogReadError::Size {
+                    kind: "test",
+                    size: 4,
+                    limit: 3
+                })
+            ));
+        }
+
+        assert_eq!(
+            store.reads(),
+            [(path.clone(), true, None), (path, false, None)]
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_bounds_propagate_other_http_head_errors() {
+        let path = ObjectPath::from("data");
+
+        let store = RecordingStore {
+            head_error: Some(|_| ObjectStoreError::Generic {
+                store: "HTTP",
+                source: "Invalid content length 'bad'".into(),
+            }),
+            ..RecordingStore::default()
+        };
+
+        store.put(&path, b"data".to_vec().into()).await.unwrap();
+
+        let error = get_bounded_object(&store, &path, 4, "test")
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Generic HTTP error: Invalid content length 'bad'"
+        );
+        assert_eq!(store.reads(), [(path, true, None)]);
+    }
+
+    #[tokio::test]
+    async fn catalog_bounds_use_get_size_when_http_head_is_not_allowed() {
+        let path = ObjectPath::from("data");
+
+        let store = RecordingStore {
+            head_error: Some(|path| ObjectStoreError::NotFound {
+                path: path.to_string(),
+                source: Box::new(HeadRequestError(io::Error::other(
+                    "Server returned non-2xx status code: 405 Method Not Allowed: ",
+                ))),
+            }),
+            ..RecordingStore::default()
+        };
+
+        store.put(&path, b"data".to_vec().into()).await.unwrap();
+
+        let result = get_bounded_object(&store, &path, 4, "test").await.unwrap();
+        let bytes = result.bytes().await.unwrap();
+
+        assert_eq!(bytes.as_ref(), b"data");
+        assert_eq!(
+            store.reads(),
+            [(path.clone(), true, None), (path, false, None)]
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_bounds_accept_a_matching_strong_etag_without_a_head_timestamp() {
+        let path = ObjectPath::from("data");
+        let store = InMemory::new();
+        store.put(&path, b"data".to_vec().into()).await.unwrap();
+        let mut meta = store.head(&path).await.unwrap();
+        meta.last_modified = std::time::SystemTime::UNIX_EPOCH.into();
+
+        let result = get_object_range(&store, &meta, 1..3).await.unwrap();
+        let bytes = result.bytes().await.unwrap();
+
+        assert_eq!(bytes.as_ref(), b"at");
+    }
+
+    #[tokio::test]
+    async fn catalog_bounds_ranges_accept_weak_etags() {
+        let store = RecordingStore {
+            reported_etag: Some("W/\"catalog\"".to_string()),
+            ..RecordingStore::default()
+        };
+
+        let path = ObjectPath::from("data");
+        store.put(&path, b"data".to_vec().into()).await.unwrap();
+        let meta = store.head(&path).await.unwrap();
+
+        let result = get_object_range(&store, &meta, 1..3).await.unwrap();
+        let bytes = result.bytes().await.unwrap();
+
+        assert_eq!(bytes.as_ref(), b"at");
+    }
+
+    #[tokio::test]
+    async fn catalog_bounds_range_reads_request_the_current_object() {
+        let store = RecordingStore {
+            reported_version: Some("current-version".to_string()),
+            ..RecordingStore::default()
+        };
+
+        let path = ObjectPath::from("data");
+        store.put(&path, b"data".to_vec().into()).await.unwrap();
+        let meta = store.head(&path).await.unwrap();
+
+        let result = get_object_range(&store, &meta, 1..3).await.unwrap();
+        let version = result.meta.version.clone();
+        let bytes = result.bytes().await.unwrap();
+
+        assert_eq!(version.as_deref(), Some("current-version"));
+        assert_eq!(bytes.as_ref(), b"at");
+    }
+
+    #[rstest]
+    #[case::short(6)]
+    #[case::long(2)]
+    #[tokio::test]
+    async fn catalog_bounds_verify_declared_body_length(#[case] expected: u64) {
+        let store = InMemory::new();
+        let path = ObjectPath::from("data");
+        store.put(&path, b"data".to_vec().into()).await.unwrap();
+        let mut result = store.get(&path).await.unwrap();
+        result.range = 0..expected;
+        let bounded = bound_object_body(result, 0..expected).unwrap();
+
+        let error = bounded.bytes().await.unwrap_err();
+
+        assert!(matches!(
+            error,
+            ObjectStoreError::Generic { source, .. }
+                if matches!(source.downcast_ref(), Some(CatalogReadError::BodyLength { expected: actual }) if *actual == expected)
+        ));
+    }
+
+    #[rstest]
+    fn catalog_bounds_retain_only_batches_within_aggregate_decoded_budget() {
+        use arrow::array::Int64Array;
+
+        let first =
+            RecordBatch::try_from_iter([("value", Arc::new(Int64Array::from(vec![11])) as _)])
+                .unwrap();
+        let second =
+            RecordBatch::try_from_iter([("value", Arc::new(Int64Array::from(vec![22])) as _)])
+                .unwrap();
+        let mut batches = Vec::new();
+        let mut remaining = first.get_array_memory_size();
+        retain_catalog_batch(&mut batches, first.clone(), &mut remaining, "test").unwrap();
+        let error = retain_catalog_batch(&mut batches, second, &mut remaining, "test").unwrap_err();
+
+        assert_eq!(batches, [first]);
+        assert_eq!(remaining, 0);
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(CatalogReadError::DecodedSize { kind: "test" })
+        ));
     }
 
     #[cfg(feature = "cloud")]

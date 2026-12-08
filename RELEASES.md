@@ -34,12 +34,14 @@ Released on TBD (UTC).
   before midnight and use matching expiries across nonzero-expiry legs in native order groups
 - Changed price-derived and Kraken L3 order IDs in non-AES builds. Use Kraken L3 snapshots and deltas from one version
 - Changed built-in Redis ingress to reject `AccountState`. Use custom ingress with account authorization
+- Changed catalog consolidation to bound each merge. Pass narrower `start` and `end` bounds for large directories
 
 ### Security
 
 - Fixed Redis ingress accepting account updates from writers without authority over the target account
 - Fixed single-record Redis cache loads returning records with mismatched IDs
 - Fixed malformed PostgreSQL instrument and order records aborting the process
+- Fixed oversized files exhausting memory during catalog migration, instrument reads, and Feather reads
 - Fixed Aperiodic history downloads accepting signed URLs for untrusted hosts
 - Fixed Architect AX exposing session tokens in authentication errors and logs
 - Fixed Databento Historical requests following redirects. Use a `historical_base_url` that answers requests directly

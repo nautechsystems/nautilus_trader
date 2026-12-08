@@ -222,7 +222,8 @@ against the source. File and row counts alone are not sufficient.
 
 ## Recover from a failed migration
 
-Each source file is read fully into memory before conversion, one file at a time. Files are written sequentially with
+Migration loads one source file into memory at a time. It accepts up to 256 MiB of stored data
+and 512 MiB of decoded Arrow array data per file. Migration writes files sequentially with
 create-only writes, so a failure can leave a partial destination behind.
 
 :::warning[Retry into a new empty destination]
