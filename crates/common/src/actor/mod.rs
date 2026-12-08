@@ -73,6 +73,17 @@ pub fn drain_callbacks(budget: usize) -> Result<bool, CallbackDispatchError> {
     Ok(result.status == dispatch::DrainStatus::BudgetExhausted)
 }
 
+/// Returns whether [`drain_callbacks`] would return `Ok(false)` at this boundary without processing
+/// slots or latching a failure.
+///
+/// Follow the caller requirements of [`drain_callbacks`] and use the result immediately.
+#[doc(hidden)]
+#[inline]
+#[must_use]
+pub fn can_skip_callback_drain() -> bool {
+    dispatch::boundary_is_idle()
+}
+
 /// Drains callback slots under the same contract as [`drain_callbacks`] and observes the pass.
 ///
 /// Calls `start` after checking for an idle dispatcher and before processing any slots. The

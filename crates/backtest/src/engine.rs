@@ -2605,7 +2605,11 @@ impl BacktestEngine {
             self.drain_exec_client_events()?;
             self.check_balance_error()?;
 
-            let callbacks_pending = actor::drain_callbacks(CALLBACK_DRAIN_BUDGET)?;
+            let callbacks_pending = if actor::can_skip_callback_drain() {
+                false
+            } else {
+                actor::drain_callbacks(CALLBACK_DRAIN_BUDGET)?
+            };
 
             if trading_cmd_queue_is_empty() && data_cmd_queue_is_empty() && !callbacks_pending {
                 break;
@@ -3648,6 +3652,7 @@ mod tests {
 
     struct TestSimulationModule {
         process_count: Rc<Cell<u32>>,
+        callback_trace: Rc<RefCell<Vec<String>>>,
     }
 
     impl SimulationModule for TestSimulationModule {
@@ -3658,9 +3663,11 @@ mod tests {
         fn process(
             &self,
             _ts_now: UnixNanos,
-            _ctx: &ExchangeContext,
+            ctx: &ExchangeContext,
         ) -> anyhow::Result<SimulationModuleResult> {
             self.process_count.set(self.process_count.get() + 1);
+            let venue = ctx.venue;
+            queue_turn_callback(&self.callback_trace, move || venue.to_string());
             Ok(SimulationModuleResult::NotReady)
         }
 
@@ -4212,16 +4219,19 @@ mod tests {
     }
 
     #[rstest]
-    #[case(false, false, 0)]
-    #[case(false, true, 1)]
-    #[case(true, true, 1)]
+    #[case(false, false, 0, &[])]
+    #[case(false, true, 1, &["SIM"])]
+    #[case(true, true, 1, &["BINANCE", "SIM"])]
     fn test_run_venue_modules_settles_only_when_enabled(
         #[case] first_enabled: bool,
         #[case] second_enabled: bool,
         #[case] expected_ns: u64,
+        #[case] expected_callbacks: &[&str],
     ) {
         let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
         let process_count = Rc::new(Cell::new(0));
+        let callback_trace = Rc::new(RefCell::new(Vec::new()));
+        register_actor(TurnActor);
 
         for (venue, enabled) in [
             (Venue::from("BINANCE"), first_enabled),
@@ -4231,6 +4241,7 @@ mod tests {
                 .then(|| {
                     SimulationModuleHandle::new(TestSimulationModule {
                         process_count: Rc::clone(&process_count),
+                        callback_trace: Rc::clone(&callback_trace),
                     })
                 })
                 .into_iter()
@@ -4260,6 +4271,7 @@ mod tests {
             process_count.get(),
             u32::from(first_enabled) + u32::from(second_enabled)
         );
+        assert_eq!(*callback_trace.borrow(), expected_callbacks);
     }
 
     #[rstest]

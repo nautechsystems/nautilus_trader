@@ -676,6 +676,10 @@ and timer handlers. Each callback pass processes a bounded number of slots. Sett
 callbacks or synchronous commands are pending before simulated time advances. Retained roots alone do not keep
 settlement running. Startup leaves trading commands queued until normal settlement.
 
+Each `drain_command_queues` iteration skips its final callback drain only when the queue is empty
+and the drain would succeed without latching a failure. This boundary also delivers callbacks
+queued by venue modules before command settlement.
+
 Backtests also run the [completed-operation turns](#completed-operation-boundaries).
 
 A latched failure stops settlement before the next queued command or buffered order event. Undispatched

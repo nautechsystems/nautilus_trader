@@ -229,6 +229,17 @@ pub(super) fn drain_at_boundary(budget: usize) -> Result<DrainResult, DispatchEr
     drain_at_boundary_with_start(budget, || {})
 }
 
+#[inline]
+pub(super) fn boundary_is_idle() -> bool {
+    DISPATCH
+        .try_with(|state| {
+            state
+                .try_borrow_mut()
+                .is_ok_and(|state| matches!(state.drain_entry(), Ok(Some(DrainStatus::Empty))))
+        })
+        .unwrap_or(false)
+}
+
 pub(super) fn drain_at_boundary_with_start(
     budget: usize,
     start: impl FnOnce(),
@@ -253,18 +264,12 @@ fn drain_with_start(budget: usize, start: impl FnOnce()) -> Result<DrainResult, 
     let status = DISPATCH
         .try_with(|state| {
             let mut state = state.borrow_mut();
-            state.check_failure()?;
-            if state.draining || state.clearing || state.depth != 0 || super::access::is_active() {
-                return Ok(Some(DrainStatus::Deferred));
+            let status = state.drain_entry()?;
+            if status.is_none() {
+                state.draining = true;
             }
 
-            // Keep the guard's failure tracking when called during unwinding
-            if state.pending.is_empty() && !std::thread::panicking() {
-                return Ok(Some(DrainStatus::Empty));
-            }
-
-            state.draining = true;
-            Ok(None)
+            Ok(status)
         })
         .unwrap_or(Ok(Some(DrainStatus::Deferred)));
 
@@ -672,6 +677,21 @@ impl Dispatcher {
                         )
                         .saturating_add(usize::from(self.idle_slot.is_some()) * SLOT_BYTES),
                 )
+    }
+
+    fn drain_entry(&self) -> Result<Option<DrainStatus>, DispatchError> {
+        self.check_failure()?;
+
+        if self.draining || self.clearing || self.depth != 0 || super::access::is_active() {
+            return Ok(Some(DrainStatus::Deferred));
+        }
+
+        // Keep the guard's failure tracking when called during unwinding
+        if self.pending.is_empty() && !std::thread::panicking() {
+            return Ok(Some(DrainStatus::Empty));
+        }
+
+        Ok(None)
     }
 
     fn check_failure(&self) -> Result<(), DispatchError> {
@@ -1983,6 +2003,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
         let admission = reserve::<u64>(113).unwrap();
         drop(admission);
         assert!(has_pending());
+        assert!(!boundary_is_idle());
         assert_eq!(
             drain(1),
             Ok(DrainResult {
@@ -2078,6 +2099,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
 
         impl Drop for DrainOnDrop {
             fn drop(&mut self) {
+                assert!(!boundary_is_idle());
                 assert_eq!(
                     drain_at_boundary(1),
                     Ok(DrainResult {
@@ -2123,6 +2145,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
             state.error = error;
         });
 
+        let idle = boundary_is_idle();
         let result = drain(budget);
         let boundary = drain_at_boundary(budget);
         let observed_error = failure();
@@ -2146,6 +2169,11 @@ bus.subscribe('dispatch.*', raw, priority=100)
                 delivered: 0,
             }),
             Err,
+        );
+
+        assert_eq!(
+            idle,
+            expected_status == DrainStatus::Empty && error.is_none()
         );
         assert_eq!(result, expected);
         assert_eq!(
@@ -2173,6 +2201,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
         });
 
         assert!(has_pending());
+        assert!(boundary_is_idle());
         assert_eq!(drain_at_boundary(budget), expected);
         drop(context);
         assert!(!has_pending());
@@ -2193,6 +2222,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
         let received = Rc::new(RefCell::new(Vec::new()));
         drop(reserve::<()>(0).unwrap());
         reserve(0).unwrap().commit((received.clone(), 17), record);
+        assert!(!boundary_is_idle());
         assert_eq!(
             drain_at_boundary(budget),
             Ok(DrainResult { status, delivered })
@@ -2248,6 +2278,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
             reserve(0).unwrap().commit((received.clone(), 23), record);
         }
 
+        assert!(!boundary_is_idle());
         assert_eq!(
             drain(1),
             Ok(DrainResult {
