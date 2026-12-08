@@ -1250,6 +1250,8 @@ cached orders. Keep clients active until their positions settle.
 - **Balance bucket**: Basic and Advanced tiers allow one balance read per second; higher known tiers
   allow five.
 - **Batch cost**: Cost scales per item, and the full chunk must fit before transmission.
+  For the Advanced tier, each batch create or cancel request can contain up to 30 orders. This cap
+  applies whether discovery reports the tier or the configured fallback supplies it.
 
 ### Shard and account budgets
 

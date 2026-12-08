@@ -39,8 +39,10 @@ use crate::common::{
 const TOKEN_SCALE: u128 = 1_000_000_000;
 const DISCOVERY_TTL: Duration = Duration::from_secs(60);
 
-/// Kalshi caps Advanced-tier batch creates at 30 orders per request. The
-/// 900-token burst budget would otherwise admit a 31-order request.
+pub(super) const BATCH_ORDERS_PATH: &str = "/trade-api/v2/portfolio/events/orders/batched";
+
+// Kalshi caps Advanced-tier create and cancel batches at 30 orders per request,
+// even when the write bucket can cover more.
 const ADVANCED_BATCH_LIMIT: usize = 30;
 
 /// Shared token owner for one Kalshi account and environment.
@@ -78,7 +80,7 @@ impl KalshiQuota {
 
     /// Stores the configured quota tier as a fallback. The tier is NOT applied here.
     /// It is applied only when `/account/limits` discovery fails with a
-    /// subaccount-restriction 403 (see `apply_fallback`). When discovery succeeds,
+    /// subaccount-restriction 403. When discovery succeeds,
     /// the limits Kalshi reports are used instead.
     pub(super) fn set_fallback_tier(&self, tier: &ApiUsageTier) -> anyhow::Result<()> {
         let mut meter = self.meter.lock().expect("quota lock is not poisoned");
@@ -86,6 +88,7 @@ impl KalshiQuota {
             anyhow::ensure!(existing == tier, "conflicting Kalshi quota tier overrides");
             return Ok(());
         }
+
         // Validate the tier resolves to limits now so a bad config fails fast,
         // but do not install those limits: discovery runs first.
         let _ = predictions_limits(tier)?;
@@ -93,23 +96,19 @@ impl KalshiQuota {
         Ok(())
     }
 
-    /// Applies the configured fallback tier after `/account/limits` discovery failed
-    /// with a subaccount-restriction 403. Installs the fallback tier limits as the
-    /// active limits and marks them as the override in effect.
-    pub(super) fn apply_fallback(&self) -> Result<(), KalshiHttpError> {
-        let tier = {
-            let meter = self.meter.lock().expect("quota lock is not poisoned");
-            meter.fallback_tier.clone()
-        };
-        let Some(tier) = tier else {
+    /// Selects the configured fallback after a restricted-key 403.
+    /// The fallback becomes active when discovery also loads valid endpoint costs.
+    pub(super) fn stage_fallback(&self) -> Result<(), KalshiHttpError> {
+        let mut meter = self.meter.lock().expect("quota lock is not poisoned");
+
+        let Some(tier) = &meter.fallback_tier else {
             return Err(KalshiHttpError::Quota(
                 "no Kalshi quota tier fallback configured",
             ));
         };
-        let limits = predictions_limits(&tier)
+
+        let limits = predictions_limits(tier)
             .map_err(|_| KalshiHttpError::Quota("invalid Kalshi quota tier fallback"))?;
-        let mut meter = self.meter.lock().expect("quota lock is not poisoned");
-        meter.set_limits(&limits, 0)?;
         meter.override_limits = Some(limits);
         meter.limits_loaded = false;
         meter.refreshed = None;
@@ -131,6 +130,7 @@ impl KalshiQuota {
         canceled: bool,
     ) -> Result<(), KalshiHttpError> {
         let mut meter = self.meter.lock().expect("quota lock is not poisoned");
+
         // Every refresh must return valid limits or the specific restriction
         // 403 before admitting writes. When the fallback override is active,
         // an unrelated limits error must fail the refresh instead of being
@@ -146,6 +146,7 @@ impl KalshiQuota {
         if result.is_err() && !canceled {
             meter.discovery_failed();
         }
+
         result
     }
 
@@ -203,31 +204,9 @@ impl KalshiQuota {
         }
     }
 
-    /// Returns the venue per-request order limit for batch creates under the
-    /// active tier, if the venue caps it. Kalshi caps Advanced-tier batch
-    /// creates at 30 orders per request. Other tiers have no venue item cap:
-    /// their token budget alone bounds the request, and token admission
-    /// rejects a batch whose cost exceeds the bucket.
-    pub(super) fn batch_create_limit(&self) -> Option<usize> {
-        let meter = self.meter.lock().expect("quota lock is not poisoned");
-        if meter.tier == Some(ApiUsageTier::Advanced) {
-            Some(ADVANCED_BATCH_LIMIT)
-        } else {
-            None
-        }
-    }
-
     pub(super) fn batch_size(&self, charge: &Charge) -> Result<usize, KalshiHttpError> {
         let meter = self.meter.lock().expect("quota lock is not poisoned");
-        if !meter.limits_loaded
-            || meter.needs_refresh()
-            || meter.costs_expired()
-            || meter.costs.is_none()
-        {
-            return Err(KalshiHttpError::Quota(
-                "write quota discovery is unavailable or expired",
-            ));
-        }
+        meter.require_write_limits()?;
 
         let size = meter.write.bucket_capacity as u128 / meter.cost(charge);
         let size =
@@ -237,13 +216,7 @@ impl KalshiQuota {
                 .ok_or(KalshiHttpError::Quota(
                     "one batch item exceeds write capacity",
                 ))?;
-        // Kalshi caps Advanced-tier batch creates at 30 orders per request,
-        // below what the 900-token burst budget would otherwise admit.
-        if meter.tier == Some(ApiUsageTier::Advanced) {
-            Ok(size.min(ADVANCED_BATCH_LIMIT))
-        } else {
-            Ok(size)
-        }
+        Ok(size.min(meter.batch_limit().unwrap_or(size)))
     }
 }
 
@@ -285,6 +258,7 @@ fn predictions_limits(tier: &ApiUsageTier) -> anyhow::Result<AccountLimits> {
         ApiUsageTier::Advanced => (300, 300, 900),
         _ => anyhow::bail!("Kalshi quota tier override must be basic or advanced"),
     };
+
     Ok(AccountLimits {
         usage_tier: tier.clone(),
         read: BucketLimit {
@@ -388,6 +362,7 @@ impl<C: Clock> Meter<C> {
         if let Some(limits) = self.override_limits.clone() {
             self.set_limits(&limits, 0)?;
         }
+
         Ok(())
     }
 
@@ -473,10 +448,17 @@ impl<C: Clock> Meter<C> {
             self.refreshed = None;
         }
 
-        let write = matches!(charge.bucket, Bucket::Write(_) | Bucket::Auto);
-        if write && (!self.limits_loaded || self.costs.is_none() || self.needs_refresh()) {
+        if matches!(charge.bucket, Bucket::Write(_) | Bucket::Auto) {
+            self.require_write_limits()?;
+        }
+
+        if charge.path == BATCH_ORDERS_PATH
+            && self
+                .batch_limit()
+                .is_some_and(|limit| charge.items as usize > limit)
+        {
             return Err(KalshiHttpError::Quota(
-                "write quota discovery is unavailable or expired",
+                "batch exceeds the per-request order limit",
             ));
         }
 
@@ -536,6 +518,20 @@ impl<C: Clock> Meter<C> {
         }
 
         Ok(None)
+    }
+
+    fn require_write_limits(&self) -> Result<(), KalshiHttpError> {
+        if !self.limits_loaded || self.costs.is_none() || self.needs_refresh() {
+            return Err(KalshiHttpError::Quota(
+                "write quota discovery is unavailable or expired",
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn batch_limit(&self) -> Option<usize> {
+        (self.tier == Some(ApiUsageTier::Advanced)).then_some(ADVANCED_BATCH_LIMIT)
     }
 
     fn costs_expired(&self) -> bool {
@@ -740,6 +736,7 @@ mod tests {
                 endpoint_costs: vec![],
             })
             .unwrap();
+
         if let Some(tier) = tier {
             meter.override_limits = Some(predictions_limits(&tier).unwrap());
             meter.refresh_override_limits().unwrap();
@@ -748,10 +745,13 @@ mod tests {
             limits.read.bucket_capacity = 200;
             meter.set_limits(&limits, 0).unwrap();
         }
+
         let charge = charge(Bucket::Write(3), 1);
+
         for _ in 0..burst {
             assert_eq!(meter.reserve(&charge).unwrap(), None);
         }
+
         assert!(meter.reserve(&charge).unwrap().is_some());
         meter.clock.advance(Duration::from_millis(refill_ms - 1));
         assert!(meter.reserve(&charge).unwrap().is_some());
@@ -771,11 +771,14 @@ mod tests {
                     endpoint_costs: vec![],
                 })
                 .unwrap();
+
             meter.refresh_override_limits().unwrap();
+
             let batch = Charge {
                 items: (burst / 2) as u32,
                 ..charge
             };
+
             assert_eq!(meter.reserve(&batch).unwrap(), None);
         }
     }
@@ -790,6 +793,7 @@ mod tests {
                 endpoint_costs: vec![],
             })
             .unwrap();
+
         let charge = charge(Bucket::Write(3), 1);
         assert_eq!(quota.batch_size(&charge).unwrap(), 10);
 
@@ -810,7 +814,7 @@ mod tests {
         assert_eq!(quota.batch_size(&charge).unwrap(), 30);
 
         // A 403 applies the stored fallback tier (same venue cap).
-        quota.apply_fallback().unwrap();
+        quota.stage_fallback().unwrap();
         quota.finish_refresh(Ok(()), Ok(()), false).unwrap();
         assert_eq!(quota.batch_size(&charge).unwrap(), 30);
 
@@ -823,7 +827,7 @@ mod tests {
     }
 
     #[rstest]
-    fn fallback_tier_clamps_reads_only_when_applied() {
+    fn fallback_tier_clamps_reads_after_costs_load() {
         let quota = KalshiQuota::new();
         let mut limits = predictions_limits(&ApiUsageTier::Advanced).unwrap();
         limits.usage_tier = ApiUsageTier::Premier;
@@ -835,26 +839,35 @@ mod tests {
                 endpoint_costs: vec![],
             })
             .unwrap();
+
         let mut read = charge(Bucket::Read, 60);
+
         {
             let mut meter = quota.meter.lock().unwrap();
             assert_eq!(meter.reserve(&read).unwrap(), None);
         }
+
         // Storing a lower fallback tier must NOT clamp reads: the fallback is
         // only applied after a 403. A read of 61 must still be admissible
         // (it may wait for refill, but must not error).
         quota.set_fallback_tier(&ApiUsageTier::Basic).unwrap();
+
         {
             let mut meter = quota.meter.lock().unwrap();
             read.items = 61;
             assert!(meter.reserve(&read).is_ok());
         }
-        // Applying the fallback (as refresh_quota does on a 403) clamps reads.
-        quota.apply_fallback().unwrap();
-        let mut meter = quota.meter.lock().unwrap();
-        read.items = 61;
-        assert!(meter.reserve(&read).is_err());
-        assert!(meter.reserve(&charge(Bucket::Write(0), 1)).is_err());
+
+        quota.stage_fallback().unwrap();
+
+        {
+            let mut meter = quota.meter.lock().unwrap();
+            assert!(meter.reserve(&read).is_ok());
+            assert!(meter.reserve(&charge(Bucket::Write(0), 1)).is_err());
+        }
+
+        quota.finish_refresh(Ok(()), Ok(()), false).unwrap();
+        assert!(quota.meter.lock().unwrap().reserve(&read).is_err());
     }
 
     #[rstest]

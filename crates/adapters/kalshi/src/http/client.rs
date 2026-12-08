@@ -42,7 +42,7 @@ use super::{
     models::*,
     parse::{Pages, Pagination, decode_body, decode_response, unexpected_response},
     query::*,
-    quota::{Bucket, Charge, KalshiQuota},
+    quota::{BATCH_ORDERS_PATH, Bucket, Charge, KalshiQuota},
 };
 use crate::{
     common::{
@@ -164,9 +164,9 @@ impl KalshiHttpClient {
             Err(e) if e.is_subaccount_restricted() => {
                 if self.quota.has_fallback_tier() {
                     log::debug!(
-                        "Kalshi restricted API key: applying configured quota tier fallback"
+                        "Kalshi restricted API key: selected configured quota tier fallback"
                     );
-                    self.quota.apply_fallback()
+                    self.quota.stage_fallback()
                 } else {
                     log::debug!("Kalshi restricted API key uses conservative Basic quota limits");
                     self.quota.set_basic_limits()
@@ -677,27 +677,6 @@ impl KalshiHttpClient {
                     "duplicate batch client order identity",
                 ));
             }
-        }
-
-        // Enforce the venue per-request batch limit on admission. A REST
-        // client sharing the quota could otherwise send a batch larger than
-        // the venue allows in one request: the token budget alone admits it
-        // (an Advanced 900-token burst covers 31 orders at 10 tokens each),
-        // although Kalshi caps Advanced batch creates at 30 orders per
-        // request. The execution layer already chunks by this limit; the
-        // check here closes the same gap for direct REST callers. Only the
-        // venue item cap is enforced here: a batch whose token cost exceeds
-        // the bucket is still rejected by token admission below, with its
-        // own error. The cap is read from the active tier of the last
-        // loaded limits (the execution layer refreshes them through
-        // `batch_size` before submitting); a direct caller that needs a
-        // fresh tier can call `batch_size` first.
-        if let Some(limit) = self.quota.batch_create_limit()
-            && request.orders.len() > limit
-        {
-            return Err(KalshiHttpError::Quota(
-                "batch create exceeds the per-request order limit",
-            ));
         }
 
         // The execution path dispatches through `SubmitBatch` so a definitive
@@ -1534,6 +1513,7 @@ impl KalshiHttpClient {
         if let Some(tier) = tier {
             quota.set_fallback_tier(tier)?;
         }
+
         drop(owners);
         client.credential = Some(Arc::new(credential));
         client.quota = quota;
@@ -1600,8 +1580,9 @@ fn request_charge(
     body: Option<&serde_json::Value>,
     operation: Operation,
 ) -> Result<Charge, KalshiHttpError> {
+    let charge_path = format!("/trade-api/v2/{}", path.join("/"));
     let batch = matches!(operation, Operation::Write | Operation::SubmitBatch)
-        && path == ["portfolio", "events", "orders", "batched"];
+        && charge_path == BATCH_ORDERS_PATH;
 
     let items = if batch {
         u32::try_from(
@@ -1638,7 +1619,7 @@ fn request_charge(
 
     Ok(Charge {
         method: method.as_str().into(),
-        path: format!("/trade-api/v2/{}", path.join("/")),
+        path: charge_path,
         bucket,
         items,
     })
