@@ -761,12 +761,14 @@ the account net but cannot reserve a strategy position against an external fill.
 - **Chunking**: The client splits lists and selected-ID cancellations into chunks which fit the
   account's write capacity and endpoint cost.
 - **Per-child outcomes**: Responses correlate by child identity even when reordered. Missing,
-  duplicate, conflicting, or uncertain results retain those children for recovery.
+  duplicate, conflicting, or uncertain results retain those children for recovery. If a batch-create
+  request returns HTTP 429, the client rejects every child and releases its hold on receipt of the headers.
+  Other whole-request errors without per-child results can leave children unresolved.
 - **Later chunks**: If a chunk has an unresolved outcome or is not sent, later chunks are not sent.
-  Each chunk has at most one adapter-owned attempt.
+  A definitive HTTP 429 on batch create allows later chunks to proceed. Each chunk has at most one
+  adapter-owned attempt.
 - **Unsent later chunks**: Known unsent submissions receive `OrderRejected`; cancellations receive
-  `OrderCancelDenied`. A whole-request error without per-child results does not prove that every
-  child was rejected.
+  `OrderCancelDenied`.
 - **Cancel-all scope**: `cancel_all_orders` snapshots owned active orders matching trader, strategy,
   instrument, and optional side. It includes submitted orders awaiting venue IDs, never uses
   Kalshi's account-wide deletion endpoint, and does not add later orders.

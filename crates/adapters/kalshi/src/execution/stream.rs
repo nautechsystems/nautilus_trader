@@ -341,6 +341,7 @@ impl PrivateStream {
             log::debug!("Kalshi command admission remains blocked: {e}");
         }
 
+        state.batches_blocking_admission.clear();
         self.ready.store(amendments.is_ok(), Ordering::Release);
         Ok(RecoveryOutcome::Complete)
     }

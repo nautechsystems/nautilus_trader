@@ -120,6 +120,7 @@ impl Submission {
         anyhow::ensure!(
             !self.order.is_reduce_only()
                 || self.ready.load(Ordering::Acquire)
+                    && state.batches_blocking_admission.is_empty()
                     && state.session == self.session
                     && state.epoch == Some(self.epoch),
             "Kalshi submission requires current-session readiness"
@@ -132,19 +133,12 @@ impl Submission {
     }
 
     pub(super) fn resolve(&self, result: Result<CreateOrderResponse, KalshiHttpError>) -> bool {
-        match result {
-            Err(
-                KalshiHttpError::Venue { status: 429, .. }
-                | KalshiHttpError::Http { status: 429, .. }
-                | KalshiHttpError::Status(429),
-            ) => {
-                // A definitive 429 rejection releases the hold at once; skip
-                // the immediate recovery refresh for this response.
-                self.reject("rate limited (HTTP 429)", false);
-                true
-            }
-            result => self.apply_outcome(result),
+        if result.as_ref().is_err_and(is_rate_limited) {
+            self.reject(RATE_LIMITED_REASON, false);
+            return true;
         }
+
+        self.apply_outcome(result)
     }
 
     fn apply_outcome(&self, result: Result<CreateOrderResponse, KalshiHttpError>) -> bool {
@@ -474,6 +468,15 @@ fn flags(params: Option<&Params>) -> anyhow::Result<(SelfTradePrevention, bool)>
     Ok((stp, cancel_on_pause))
 }
 
+pub(super) fn is_rate_limited(error: &KalshiHttpError) -> bool {
+    matches!(
+        error,
+        KalshiHttpError::Venue { status: 429, .. }
+            | KalshiHttpError::Http { status: 429, .. }
+            | KalshiHttpError::Status(429)
+    )
+}
+
 pub(super) fn classify_failure(error: &KalshiHttpError) -> CommandFailure {
     let reason = error.to_string();
     if error.is_definitely_not_sent() {
@@ -503,6 +506,7 @@ fn venue_code(error: &KalshiHttpError) -> Option<(u16, &str)> {
 
 // Recovery uses this reason to distinguish proven unsent submissions from venue rejections
 pub(super) const NOT_SENT_REASON: &str = "Order was not sent";
+pub(super) const RATE_LIMITED_REASON: &str = "rate limited (HTTP 429)";
 
 fn post_only_rejection(error: &KalshiHttpError) -> bool {
     let KalshiHttpError::Venue {
@@ -583,6 +587,16 @@ pub(super) mod tests {
         tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
         tokio::sync::mpsc::UnboundedReceiver<PrivateStreamCommand>,
     ) {
+        pending_with_id("drop-before-send")
+    }
+
+    pub(in crate::execution) fn pending_with_id(
+        client_order_id: &str,
+    ) -> (
+        Submission,
+        tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+        tokio::sync::mpsc::UnboundedReceiver<PrivateStreamCommand>,
+    ) {
         let fixtures: serde_json::Value =
             serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
         let market =
@@ -593,7 +607,7 @@ pub(super) mod tests {
             crate::http::parse::parse_instrument(&market, &event, UnixNanos::from(1)).unwrap();
         let order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(definition.id)
-            .client_order_id("drop-before-send".into())
+            .client_order_id(client_order_id.into())
             .quantity(Quantity::from("1.25"))
             .price(Price::from("0.600000"))
             .time_in_force(TimeInForce::Gtc)

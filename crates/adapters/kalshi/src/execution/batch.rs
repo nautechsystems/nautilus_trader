@@ -233,16 +233,13 @@ async fn submit_orders(chunk: &[Submission], epoch: Option<(u64, u64)>) -> bool 
     let first = &chunk[0];
 
     let current = epoch.is_some() && first.ws_client.connection_epoch() == epoch;
-
     if !current || first.cancellation.is_cancelled() {
-        for child in chunk {
-            child.reject(submit::NOT_SENT_REASON, false);
-        }
-
+        reject_submissions(chunk, submit::NOT_SENT_REASON);
         return false;
     }
 
-    first.ready.store(false, Ordering::Release);
+    // Close reduce-only admission independently of the recovery state
+    let admission = BatchAdmissionBlock::new(first);
 
     let request = BatchCreateRequest {
         orders: chunk.iter().map(|child| child.request.clone()).collect(),
@@ -258,29 +255,76 @@ async fn submit_orders(chunk: &[Submission], epoch: Option<(u64, u64)>) -> bool 
     );
 
     let result = http.create_batch(&request, false).await;
-    let complete = resolve_submissions(chunk, result);
-    let _ = first.refresh.send(PrivateStreamCommand::Refresh);
-    complete
+    resolve_submissions(chunk, result, &admission)
+}
+
+struct BatchAdmissionBlock<'a>(&'a Submission);
+
+impl<'a> BatchAdmissionBlock<'a> {
+    fn new(first: &'a Submission) -> Self {
+        first
+            .state
+            .lock()
+            .expect("private state lock is not poisoned")
+            .batches_blocking_admission
+            .insert(first.order.client_order_id());
+        Self(first)
+    }
+
+    fn defer_to_recovery(&self) {
+        let first = self.0;
+        let state = first
+            .state
+            .lock()
+            .expect("private state lock is not poisoned");
+
+        // A completed recovery may already have superseded this batch's admission block
+        if state
+            .batches_blocking_admission
+            .contains(&first.order.client_order_id())
+        {
+            first.ready.store(false, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for BatchAdmissionBlock<'_> {
+    fn drop(&mut self) {
+        let first = self.0;
+        first
+            .state
+            .lock()
+            .expect("private state lock is not poisoned")
+            .batches_blocking_admission
+            .remove(&first.order.client_order_id());
+    }
 }
 
 fn resolve_submissions(
     chunk: &[Submission],
     result: Result<BatchCreateResponse, KalshiHttpError>,
+    admission: &BatchAdmissionBlock<'_>,
 ) -> bool {
     let first = &chunk[0];
+    if result.as_ref().is_err_and(submit::is_rate_limited) {
+        reject_submissions(chunk, submit::RATE_LIMITED_REASON);
+        return true;
+    }
+
+    admission.defer_to_recovery();
 
     let response = match result {
         Ok(response) => response,
         Err(e) => {
             if matches!(submit::classify_failure(&e), CommandFailure::NotSent(_)) {
-                for child in chunk {
-                    child.reject(&submit::rejection_reason(&e), false);
-                }
+                let reason = submit::rejection_reason(&e);
+                reject_submissions(chunk, &reason);
             } else {
                 first.invalidate();
                 log::warn!("Kalshi batch submission requires recovery: {e}");
             }
 
+            let _ = first.refresh.send(PrivateStreamCommand::Refresh);
             return false;
         }
     };
@@ -316,7 +360,14 @@ fn resolve_submissions(
         log::warn!("Kalshi batch submission contains unresolved item outcomes");
     }
 
+    let _ = first.refresh.send(PrivateStreamCommand::Refresh);
     complete
+}
+
+fn reject_submissions(chunk: &[Submission], reason: &str) {
+    for child in chunk {
+        child.reject(reason, false);
+    }
 }
 
 fn resolve_submission(child: &Submission, item: &BatchCreateOrder, unique: bool) -> bool {
@@ -631,10 +682,14 @@ fn correlate<'a, T>(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
+    use nautilus_common::messages::ExecutionEvent;
+    use nautilus_model::events::OrderEventAny;
     use rstest::rstest;
 
     use super::*;
-    use crate::execution::submit::tests::pending;
+    use crate::execution::submit::tests::{pending, pending_with_id};
 
     #[rstest]
     #[case::whole_request("whole")]
@@ -668,12 +723,106 @@ mod tests {
         };
 
         let chunk = [submission];
+        let admission = BatchAdmissionBlock::new(&chunk[0]);
 
-        let complete = resolve_submissions(&chunk, response);
+        let complete = resolve_submissions(&chunk, response, &admission);
+        drop(admission);
 
         assert!(!complete);
         assert!(!chunk[0].ready.load(Ordering::Acquire));
         assert_eq!(chunk[0].state.lock().unwrap().epoch, None);
         assert!(output.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::healthy(true, true)]
+    #[case::amendment_blocks_readiness(false, true)]
+    #[case::invalidated(false, false)]
+    fn whole_batch_429_rejects_every_child_and_skips_refresh(
+        #[case] ready: bool,
+        #[case] recovered: bool,
+    ) {
+        let (mut first, mut first_output, mut first_refresh) = pending();
+        let (mut second, mut second_output, _) = pending();
+        for submission in [&mut first, &mut second] {
+            let mut state = submission.state.lock().unwrap();
+            state.ledger.refresh(Decimal::ONE, HashMap::new()).unwrap();
+            state
+                .submit(
+                    &mut submission.order,
+                    Decimal::new(75, 2),
+                    None,
+                    &submission.emitter,
+                )
+                .unwrap();
+            state.epoch = Some(submission.epoch);
+        }
+
+        let chunk = [first, second];
+        chunk[0].ready.store(true, Ordering::Release);
+        let admission = BatchAdmissionBlock::new(&chunk[0]);
+        let (mut other, _other_output, _other_refresh) = pending_with_id("overlapping-batch");
+        other.state = Arc::clone(&chunk[0].state);
+        other.ready = Arc::clone(&chunk[0].ready);
+        let other_admission = BatchAdmissionBlock::new(&other);
+
+        // A concurrent amendment can clear readiness without changing the epoch
+        chunk[0].ready.store(ready, Ordering::Release);
+        let epoch = recovered.then_some(chunk[0].epoch);
+        chunk[0].state.lock().unwrap().epoch = epoch;
+
+        assert!(resolve_submissions(
+            &chunk,
+            Err(KalshiHttpError::Status(429)),
+            &admission,
+        ));
+        drop(admission);
+
+        assert!(first_refresh.try_recv().is_err());
+        assert_eq!(chunk[0].ready.load(Ordering::Acquire), ready);
+
+        {
+            let state = chunk[0].state.lock().unwrap();
+            assert_eq!(state.epoch, epoch);
+            assert_eq!(
+                state.batches_blocking_admission,
+                HashSet::from([other.order.client_order_id()])
+            );
+        }
+
+        drop(other_admission);
+        assert!(
+            chunk[0]
+                .state
+                .lock()
+                .unwrap()
+                .batches_blocking_admission
+                .is_empty()
+        );
+
+        for (submission, output) in [
+            (&chunk[0], &mut first_output),
+            (&chunk[1], &mut second_output),
+        ] {
+            let id = submission.order.client_order_id();
+            let state = submission.state.lock().unwrap();
+            assert_eq!(state.orders[&id].order.status(), OrderStatus::Rejected);
+            assert_eq!(
+                state.ledger.balance().unwrap().locked.as_decimal(),
+                Decimal::ZERO
+            );
+
+            let rejected: Vec<_> = std::iter::from_fn(|| output.try_recv().ok())
+                .filter_map(|event| match event {
+                    ExecutionEvent::Order(OrderEventAny::Rejected(event)) => Some(event),
+                    _ => None,
+                })
+                .collect();
+
+            assert_eq!(rejected.len(), 1);
+            assert_eq!(rejected[0].client_order_id, id);
+            assert_eq!(rejected[0].reason.as_str(), "rate limited (HTTP 429)");
+            assert!(!rejected[0].due_post_only);
+        }
     }
 }

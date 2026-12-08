@@ -668,6 +668,16 @@ impl KalshiHttpClient {
             }
         }
 
+        // The execution path dispatches through `SubmitBatch` so a definitive
+        // 429 rejects every child as soon as the headers arrive, while the
+        // per-order quota charge is preserved. The public API keeps `Write`
+        // and reads the full response.
+        let operation = if complete {
+            Operation::Write
+        } else {
+            Operation::SubmitBatch
+        };
+
         let raw = self
             .send_raw(
                 Method::POST,
@@ -675,7 +685,7 @@ impl KalshiHttpClient {
                 &(),
                 Some(request),
                 true,
-                Operation::Write,
+                operation,
             )
             .await?;
         let response: BatchCreateResponse = decode_response(raw.clone())?;
@@ -1412,7 +1422,10 @@ impl KalshiHttpClient {
 
         dispatched.store(true, Ordering::Release);
 
-        if request.operation == Operation::SubmitOrder {
+        if matches!(
+            request.operation,
+            Operation::SubmitOrder | Operation::SubmitBatch
+        ) {
             // The order outcome is known as soon as the final 429 headers arrive
             return self
                 .client
@@ -1527,6 +1540,10 @@ enum Operation {
     Read,
     Write,
     SubmitOrder,
+    /// A batch order submission dispatched by the execution client. It keeps
+    /// the per-order write quota charge of `Write` while skipping the response
+    /// body on a definitive 429, like `SubmitOrder`.
+    SubmitBatch,
 }
 
 struct PreparedRequest {
@@ -1546,8 +1563,8 @@ fn request_charge(
     body: Option<&serde_json::Value>,
     operation: Operation,
 ) -> Result<Charge, KalshiHttpError> {
-    let batch =
-        operation == Operation::Write && path == ["portfolio", "events", "orders", "batched"];
+    let batch = matches!(operation, Operation::Write | Operation::SubmitBatch)
+        && path == ["portfolio", "events", "orders", "batched"];
 
     let items = if batch {
         u32::try_from(
@@ -1572,8 +1589,8 @@ fn request_charge(
     let bucket = match operation {
         Operation::Read if path == ["portfolio", "balance"] => Bucket::Balance,
         Operation::Read => Bucket::Read,
-        Operation::Write if batch => Bucket::Write(0),
-        Operation::Write | Operation::SubmitOrder => match shard {
+        Operation::Write | Operation::SubmitBatch if batch => Bucket::Write(0),
+        Operation::Write | Operation::SubmitOrder | Operation::SubmitBatch => match shard {
             Some(shard) => Bucket::Write(
                 u32::try_from(shard)
                     .map_err(|_| KalshiHttpError::Quota("invalid exchange shard"))?,
@@ -1753,6 +1770,16 @@ mod tests {
         .unwrap();
         assert_eq!(batch.bucket, Bucket::Write(0));
         assert_eq!(batch.items, 2);
+        let submit_batch = request_charge(
+            &Method::POST,
+            &["portfolio", "events", "orders", "batched"],
+            "",
+            Some(&requests["batch_create"]),
+            Operation::SubmitBatch,
+        )
+        .unwrap();
+        assert_eq!(submit_batch.bucket, Bucket::Write(0));
+        assert_eq!(submit_batch.items, 2);
         let cancel = request_charge(
             &Method::DELETE,
             &["portfolio", "events", "orders", "id"],
