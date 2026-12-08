@@ -98,6 +98,28 @@ mod tests {
         assert_eq!(reports.len(), usize::from(expected_retained));
     }
 
+    #[rstest]
+    #[case::start_only(Some(10), None, 9)]
+    #[case::end_only(None, Some(20), 21)]
+    fn test_retain_order_status_reports_filters_with_one_sided_bounds(
+        #[case] start: Option<u64>,
+        #[case] end: Option<u64>,
+        #[case] excluded_ts_last: u64,
+    ) {
+        let command = order_status_reports_command(
+            false,
+            start.map(UnixNanos::from),
+            end.map(UnixNanos::from),
+        );
+        let included = order_status_report(OrderStatus::Filled, UnixNanos::from(15));
+        let excluded = order_status_report(OrderStatus::Filled, UnixNanos::from(excluded_ts_last));
+        let mut reports = vec![excluded, included.clone()];
+
+        retain_order_status_reports(&mut reports, &command);
+
+        assert_eq!(reports, vec![included]);
+    }
+
     fn order_status_reports_command(
         open_only: bool,
         start: Option<UnixNanos>,

@@ -33,7 +33,7 @@ fn test_config_default_values() {
 
 #[rstest]
 fn test_config_with_trader_id() {
-    let trader_id = TraderId::from("TRADER-001");
+    let trader_id = TraderId::from("TRADER-042");
     let config = ExecutionManagerConfig::default().with_trader_id(trader_id);
 
     assert_eq!(config.trader_id, trader_id);

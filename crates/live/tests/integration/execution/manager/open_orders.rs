@@ -1482,8 +1482,12 @@ async fn test_check_open_orders_targeted_query_error_defers_resolution() {
 }
 
 #[rstest]
+#[case::order(false)]
+#[case::instrument(true)]
 #[tokio::test]
-async fn test_check_open_orders_mismatched_targeted_report_defers_resolution() {
+async fn test_check_open_orders_mismatched_targeted_report_defers_resolution(
+    #[case] mismatched_instrument: bool,
+) {
     let config = ExecutionManagerConfig {
         open_check_threshold_ns: DurationNanos::ZERO,
         open_check_missing_retries: 1,
@@ -1499,11 +1503,26 @@ async fn test_check_open_orders_mismatched_targeted_report_defers_resolution() {
     let venue_order_id = VenueOrderId::from("V-TARGETED-MISMATCH");
     insert_accepted_limit_order(&ctx, client_order_id, venue_order_id, test_client_id());
 
+    let (report_client_order_id, report_venue_order_id, report_instrument_id) =
+        if mismatched_instrument {
+            (
+                client_order_id,
+                venue_order_id,
+                InstrumentId::from("BTCUSDT.BINANCE"),
+            )
+        } else {
+            (
+                ClientOrderId::from("O-OTHER"),
+                VenueOrderId::from("V-OTHER"),
+                test_instrument_id(),
+            )
+        };
+
     let report = create_order_report(
-        Some(ClientOrderId::from("O-OTHER")),
-        VenueOrderId::from("V-OTHER"),
-        test_instrument_id(),
-        OrderStatus::Accepted,
+        Some(report_client_order_id),
+        report_venue_order_id,
+        report_instrument_id,
+        OrderStatus::Canceled,
         Quantity::from("10.0"),
         Quantity::zero(1),
     )

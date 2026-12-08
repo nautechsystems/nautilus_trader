@@ -1104,9 +1104,10 @@ async fn test_report_only_submission_confirmation_schedules() {
     let matching = ExecutionReport::Order(Box::new(matching));
     let other = ExecutionReport::Order(Box::new(other));
 
+    // Six steps allow registration, exhaustion, confirmation, a mismatched report, and re-registration
     for schedule in recovery_schedules(
         [Register, MatchingReport, OtherAccountReport, CheckInflight],
-        8,
+        6,
     ) {
         let mut ctx = TestContext::with_config(ExecutionManagerConfig {
             inflight_threshold_ms: 100,

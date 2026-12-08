@@ -33,7 +33,7 @@ async fn test_bulk_report_acceptance_applies_after_finalization_crosses_deadline
     states[0]
         .order_report_finish_ns
         .store(200_000_000, Ordering::Relaxed);
-    let mut node = bulk_acceptance_node(&states, None, 1.0, 1, RECONCILIATION_TIMEOUT);
+    let mut node = bulk_acceptance_node(&states, None, 1.0, 1, RECONCILIATION_TIMEOUT, None);
     let cache = node.kernel().cache();
     let handle = node.handle();
 
@@ -108,7 +108,14 @@ async fn test_bulk_report_acceptance_discards_ready_client_with_pending_batch(
         RECONCILIATION_TIMEOUT
     };
 
-    let mut node = bulk_acceptance_node(&states, Some(&releases), 1.0, 1, timeout);
+    let mut node = bulk_acceptance_node(
+        &states,
+        Some(&releases),
+        1.0,
+        1,
+        timeout,
+        (!shutdown).then_some(1.0),
+    );
     let cache = node.kernel().cache();
     let handle = node.handle();
 
@@ -133,7 +140,13 @@ async fn test_bulk_report_acceptance_discards_ready_client_with_pending_batch(
         }
 
         if !shutdown {
-            dst::time::sleep(Duration::from_millis(150)).await;
+            // Position polling can start only after the pending order-report batch expires
+            while !states
+                .iter()
+                .any(|state| state.position_report_requested.load(Ordering::Relaxed))
+            {
+                dst::time::sleep(Duration::from_millis(1)).await;
+            }
         }
 
         handle.stop();
@@ -183,7 +196,7 @@ async fn bulk_report_maintenance_latency() {
         state.report_cpu_repeated.store(true, Ordering::Relaxed);
     }
 
-    let mut node = bulk_acceptance_node(&states, None, 0.01, REPORTS, RECONCILIATION_TIMEOUT);
+    let mut node = bulk_acceptance_node(&states, None, 0.01, REPORTS, RECONCILIATION_TIMEOUT, None);
     let handle = node.handle();
     let snapshot = handle.metrics_snapshot();
 
@@ -260,10 +273,12 @@ fn bulk_acceptance_node(
     interval_secs: f64,
     reports_per_client: usize,
     timeout: Duration,
+    position_interval_secs: Option<f64>,
 ) -> LiveNode {
     let mut config = reconciliation_node_config(1);
     config.timeout_reconciliation = timeout;
     config.exec_engine.open_check_interval_secs = Some(interval_secs);
+    config.exec_engine.position_check_interval_secs = position_interval_secs;
     let mut builder = LiveNodeBuilder::from_config(config)
         .unwrap()
         .with_name("BulkAcceptance");

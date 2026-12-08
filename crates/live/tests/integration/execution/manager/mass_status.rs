@@ -1905,7 +1905,6 @@ async fn test_claim_external_orders_duplicate_fails_without_overwriting() {
         .manager
         .claim_external_orders(instrument_id, duplicate_strategy_id);
 
-    assert!(result.is_err());
     assert!(
         result
             .unwrap_err()
