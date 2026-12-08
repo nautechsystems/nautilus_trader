@@ -565,6 +565,7 @@ mod tests {
         let first_guard = AllocationGuard::acquire(first.clone()).unwrap();
         let second_guard = AllocationGuard::acquire(second.clone()).unwrap();
 
+        assert!(AllocationGuard::acquire(second.clone()).is_none());
         drop(first_guard);
         assert!(is_active());
         assert!(AllocationGuard::acquire(second.clone()).is_none());

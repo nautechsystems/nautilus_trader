@@ -1153,7 +1153,7 @@ mod tests {
             unreachable!("clearing must not deliver captured work")
         });
 
-        let (capacity, allocation) = DISPATCH.with_borrow(|state| {
+        let (capacity, position) = DISPATCH.with_borrow(|state| {
             let pending = &state.pending;
             assert_eq!(pending.len(), 1);
             assert!(pending.capacity() >= MAX_PENDING);
@@ -1170,8 +1170,22 @@ mod tests {
         reserve(0).unwrap().commit((), |()| true);
         DISPATCH.with_borrow(|state| {
             assert_eq!(state.pending.capacity(), capacity);
-            assert_eq!(state.pending.as_slices().0.as_ptr(), allocation);
+            assert_eq!(state.pending.as_slices().0.as_ptr(), position);
         });
+
+        reserve(0).unwrap().commit((), |()| true);
+        assert_eq!(drain(1).unwrap().delivered, 1);
+        let singleton_position = DISPATCH.with_borrow(|state| state.pending.as_slices().0.as_ptr());
+
+        // Retire a singleton with the idle slot occupied, then with it empty
+        for _ in 0..2 {
+            assert_eq!(drain(1).unwrap().delivered, 1);
+            reserve(0).unwrap().commit((), |()| true);
+            assert_eq!(
+                DISPATCH.with_borrow(|state| state.pending.as_slices().0.as_ptr()),
+                singleton_position
+            );
+        }
 
         assert_eq!(drain(1).unwrap().delivered, 1);
         clear().unwrap();
