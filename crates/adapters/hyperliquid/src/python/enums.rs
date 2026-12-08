@@ -26,8 +26,8 @@ use crate::common::enums::{
     HyperliquidTpSl, HyperliquidTrailingOffsetType,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl HyperliquidTpSl {
     /// Represents the take profit / stop loss type.
     #[new]
@@ -79,8 +79,8 @@ impl HyperliquidTpSl {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl HyperliquidConditionalOrderType {
     /// Represents conditional/trigger order types.
     ///
@@ -135,8 +135,8 @@ impl HyperliquidConditionalOrderType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl HyperliquidTrailingOffsetType {
     /// Represents trailing offset types for trailing stop orders.
     ///
@@ -193,8 +193,8 @@ impl HyperliquidTrailingOffsetType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl HyperliquidProductType {
     /// Hyperliquid product type.
     #[new]
@@ -250,8 +250,8 @@ impl HyperliquidProductType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl HyperliquidEnvironment {
     /// Hyperliquid API environment.
     #[new]

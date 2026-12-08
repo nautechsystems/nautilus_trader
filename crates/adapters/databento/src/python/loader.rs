@@ -35,8 +35,8 @@ use crate::{
 };
 
 #[expect(clippy::needless_pass_by_value)]
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DatabentoDataLoader {
     /// A Nautilus data loader for Databento Binary Encoding (DBN) format data.
     ///

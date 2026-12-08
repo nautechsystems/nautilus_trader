@@ -20,8 +20,8 @@ use pyo3::{IntoPyObjectExt, prelude::*};
 
 use crate::{enums::CurrencyType, python::currency_lookup_error_to_pyvalue_err, types::Currency};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl Currency {
     /// Represents a medium of exchange in a specified denomination with a fixed decimal precision.
     ///

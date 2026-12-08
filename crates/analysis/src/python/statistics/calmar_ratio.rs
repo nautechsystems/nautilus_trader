@@ -21,8 +21,8 @@ use pyo3::prelude::*;
 use super::transform_returns;
 use crate::{statistic::PortfolioStatistic, statistics::calmar_ratio::CalmarRatio};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl CalmarRatio {
     /// Calculates the Calmar Ratio for returns.
     ///

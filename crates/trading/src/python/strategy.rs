@@ -123,11 +123,12 @@ use crate::{
     },
 };
 
-#[pyo3::pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pyo3::pymethods]
 impl StrategyConfig {
     /// The base model for all trading strategy configurations.
     #[new]
+    #[gen_stub(override_return_type(type_repr = "typing.Self", imports = ("typing",)))]
     #[pyo3(signature = (
         strategy_id=None,
         order_id_tag=None,
@@ -274,8 +275,8 @@ impl StrategyConfig {
     }
 }
 
-#[pyo3::pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pyo3::pymethods]
 impl ImportableStrategyConfig {
     /// Configuration for creating strategies from importable paths.
     #[new]
@@ -973,6 +974,7 @@ impl Backend for PyStrategyInner {
 
 /// Python-facing wrapper for Strategy.
 #[allow(non_camel_case_types)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.trading")]
 #[pyo3::pyclass(
     module = "nautilus_trader.trading",
     name = "Strategy",
@@ -980,7 +982,6 @@ impl Backend for PyStrategyInner {
     subclass,
     weakref
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.trading")]
 pub struct PyStrategy {
     inner: Rc<UnsafeCell<PyStrategyInner>>,
 }
@@ -1314,8 +1315,8 @@ impl PyStrategy {
     }
 }
 
-#[pyo3::pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pyo3::pymethods]
 #[allow(
     clippy::large_types_passed_by_value,
     reason = "PyO3 callbacks accept Python-owned event values"
@@ -1333,6 +1334,7 @@ impl PyStrategy {
     /// so `.config` and registration see the config even when a subclass omits
     /// forwarding it to `super().__init__()`.
     #[new]
+    #[gen_stub(override_return_type(type_repr = "typing.Self", imports = ("typing",)))]
     #[pyo3(signature = (config=None))]
     fn py_new(config: Option<Py<PyAny>>) -> PyResult<Self> {
         let strategy_config = config

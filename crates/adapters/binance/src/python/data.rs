@@ -29,8 +29,8 @@ use serde::Deserialize;
 /// # Errors
 ///
 /// Returns an error if the file cannot be read, a row cannot be parsed, or a side is invalid.
-#[pyfunction(name = "load_binance_order_book_deltas", signature = (file_path, nrows=None))]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.binance")]
+#[pyfunction(name = "load_binance_order_book_deltas", signature = (file_path, nrows=None))]
 #[gen_stub(override_return_type(type_repr = "pd.DataFrame", imports = ("pandas as pd",)))]
 #[expect(
     clippy::needless_pass_by_value,

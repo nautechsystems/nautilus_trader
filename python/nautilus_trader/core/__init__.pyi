@@ -15,6 +15,7 @@ __all__ = [
     "NAUTILUS_VERSION",
     "UUID4",
     "convert_to_snake_case",
+    "dt_to_unix_nanos",
     "is_within_last_24_hours",
     "last_weekday_nanos",
     "mask_api_key",
@@ -25,25 +26,26 @@ __all__ = [
     "nanos_to_secs",
     "secs_to_millis",
     "secs_to_nanos",
+    "unix_nanos_to_dt",
     "unix_nanos_to_iso8601",
 ]
 
-NAUTILUS_VERSION: str
-NAUTILUS_USER_AGENT: str
 MILLISECONDS_IN_SECOND: int
-NANOSECONDS_IN_SECOND: int
-NANOSECONDS_IN_MILLISECOND: int
 NANOSECONDS_IN_MICROSECOND: int
+NANOSECONDS_IN_MILLISECOND: int
+NANOSECONDS_IN_SECOND: int
+NAUTILUS_USER_AGENT: str
+NAUTILUS_VERSION: str
 
 @typing.final
 class UUID4:
-    def __init__(self) -> None: ...
+    @property
+    def value(self) -> str: ...
+    def __new__(cls) -> UUID4: ...
     def __setstate__(self, state: typing.Any) -> None: ...
     def __getstate__(self) -> typing.Any: ...
     def __reduce__(self) -> typing.Any: ...
     def __hash__(self) -> int: ...
-    @property
-    def value(self) -> str: ...
     @staticmethod
     def from_str(value: str) -> UUID4: ...
 

@@ -20,7 +20,10 @@ pub mod enums;
 pub mod factories;
 
 use nautilus_common::factories::{ClientConfig, DataClientFactory, ExecutionClientFactory};
-use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
+use nautilus_core::{
+    python::{to_pyruntime_err, to_pyvalue_err},
+    register_pyo3_constants,
+};
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::prelude::*;
 
@@ -89,9 +92,13 @@ fn extract_coinbase_exec_config(
 /// Returns an error if any bindings fail to register with the Python module.
 #[pymodule]
 pub fn coinbase(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add(stringify!(COINBASE), COINBASE)?;
-    m.add(stringify!(COINBASE_CLIENT_ID), *COINBASE_CLIENT_ID)?;
-    m.add(stringify!(COINBASE_VENUE), *COINBASE_VENUE)?;
+    register_pyo3_constants!(
+        "nautilus_trader.adapters.coinbase",
+        m,
+        COINBASE,
+        COINBASE_CLIENT_ID = *COINBASE_CLIENT_ID,
+        COINBASE_VENUE = *COINBASE_VENUE,
+    );
     m.add_class::<crate::common::enums::CoinbaseEnvironment>()?;
     m.add_class::<crate::common::enums::CoinbaseMarginType>()?;
     m.add_class::<CoinbaseDataClientConfig>()?;

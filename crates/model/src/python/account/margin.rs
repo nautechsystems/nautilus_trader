@@ -35,8 +35,8 @@ use crate::{
     types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl MarginAccount {
     /// Represents a margin account that can hold leveraged positions.
     #[new]

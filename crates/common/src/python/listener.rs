@@ -23,8 +23,8 @@ use ustr::Ustr;
 
 use crate::live::listener::MessageBusListener;
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl MessageBusListener {
     /// Creates a new `MessageBusListener` instance.
     #[new]

@@ -25,40 +25,40 @@ use crate::{
     },
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl CandleBodySize {
     const fn __hash__(&self) -> isize {
         *self as isize
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl CandleDirection {
     const fn __hash__(&self) -> isize {
         *self as isize
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl CandleSize {
     const fn __hash__(&self) -> isize {
         *self as isize
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl CandleWickSize {
     const fn __hash__(&self) -> isize {
         *self as isize
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl FuzzyCandle {
     #[new]
     #[must_use]
@@ -110,8 +110,8 @@ impl FuzzyCandle {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl FuzzyCandlesticks {
     /// Creates a new `FuzzyCandlesticks` instance.
     ///

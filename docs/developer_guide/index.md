@@ -20,6 +20,7 @@ This approach combines Python's simplicity and ecosystem with Rust's performance
 - [Shell](shell.md)
 - [Rust](rust.md)
 - [Python](python.md)
+- [Python Stub Generation](spec_python_stubs.md)
 - [Testing](testing.md)
 - [Test Datasets](test_datasets.md)
 - [Docs Style](docs.md)

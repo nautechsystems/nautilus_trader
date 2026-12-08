@@ -19,8 +19,8 @@ use pyo3::prelude::*;
 
 use crate::factories::{DydxDataClientFactory, DydxExecutionClientFactory};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DydxDataClientFactory {
     /// Factory for creating dYdX data clients.
     #[new]
@@ -34,8 +34,8 @@ impl DydxDataClientFactory {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DydxExecutionClientFactory {
     /// Factory for creating dYdX execution clients.
     #[new]

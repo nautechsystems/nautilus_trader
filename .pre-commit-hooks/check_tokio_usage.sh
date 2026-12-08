@@ -14,6 +14,9 @@ if ! command -v rg &> /dev/null; then
   exit 0
 fi
 
+# shellcheck source=.pre-commit-hooks/workspace_search.bash
+source "$(dirname "${BASH_SOURCE[0]}")/workspace_search.bash" || exit 1
+
 # Color output
 RED='\033[0;31m'
 NC='\033[0m' # No Color
@@ -113,7 +116,7 @@ while IFS=: read -r file line_num line_content; do
   fi
   echo
   VIOLATIONS=$((VIOLATIONS + 1))
-done < <(rg -n "^[[:space:]]*use tokio::time::" crates --type rust 2> /dev/null || true)
+done < <(rg_workspace -n "^[[:space:]]*use tokio::time::" crates --type rust 2> /dev/null || true)
 
 # Check for use tokio::spawn imports
 while IFS=: read -r file line_num line_content; do
@@ -128,7 +131,7 @@ while IFS=: read -r file line_num line_content; do
   echo "  Use tokio::spawn(...) inline instead of importing"
   echo
   VIOLATIONS=$((VIOLATIONS + 1))
-done < <(rg -n "^[[:space:]]*use tokio::spawn" crates --type rust 2> /dev/null || true)
+done < <(rg_workspace -n "^[[:space:]]*use tokio::spawn" crates --type rust 2> /dev/null || true)
 
 # Check for use tokio::try_join imports
 while IFS=: read -r file line_num line_content; do
@@ -143,7 +146,7 @@ while IFS=: read -r file line_num line_content; do
   echo "  Use tokio::try_join!(...) inline instead of importing"
   echo
   VIOLATIONS=$((VIOLATIONS + 1))
-done < <(rg -n "^[[:space:]]*use tokio::try_join" crates --type rust 2> /dev/null || true)
+done < <(rg_workspace -n "^[[:space:]]*use tokio::try_join" crates --type rust 2> /dev/null || true)
 
 # Check for use tokio::sync::* imports (Mutex, RwLock, mpsc, etc.)
 while IFS=: read -r file line_num line_content; do
@@ -158,7 +161,7 @@ while IFS=: read -r file line_num line_content; do
   echo "  Use tokio::sync::Mutex, tokio::sync::RwLock, etc. inline instead of importing"
   echo
   VIOLATIONS=$((VIOLATIONS + 1))
-done < <(rg -n "^[[:space:]]*use tokio::sync::" crates --type rust 2> /dev/null || true)
+done < <(rg_workspace -n "^[[:space:]]*use tokio::sync::" crates --type rust 2> /dev/null || true)
 
 ################################################################################
 # Part 4: Enforce get_runtime().spawn() in adapter crates (not tokio::spawn)
@@ -210,7 +213,7 @@ while IFS=: read -r file line_num line_content; do
   echo "  Use: nautilus_common::live::get_runtime (not live::runtime::get_runtime)"
   echo
   VIOLATIONS=$((VIOLATIONS + 1))
-done < <(rg -n "live::runtime::get_runtime" crates --type rust 2> /dev/null || true)
+done < <(rg_workspace -n "live::runtime::get_runtime" crates --type rust 2> /dev/null || true)
 
 ################################################################################
 # Summary

@@ -5,6 +5,7 @@ set -euo pipefail
 
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$REPO_ROOT"
+source "$REPO_ROOT/.pre-commit-hooks/workspace_search.bash" || exit 1
 
 resolved_features() {
   cargo tree --locked -p "$1" -e features -i jiff@0.2 --prefix none |
@@ -43,14 +44,14 @@ check_workspace_dependency_declarations() {
       violations+=("$manifest:$line:$declaration")
     fi
   done < <(
-    rg -n --no-heading '^[[:space:]]*jiff[[:space:]]*=' crates --glob Cargo.toml 2> /dev/null || true
+    rg_workspace -n --no-heading '^[[:space:]]*jiff[[:space:]]*=' crates --glob Cargo.toml 2> /dev/null || true
   )
 
   while IFS= read -r violation; do
     [[ -z "$violation" ]] && continue
     violations+=("$violation")
   done < <(
-    rg -n --no-heading \
+    rg_workspace -n --no-heading \
       "^\\[[^]]*dependencies\\.(['\"]?jiff['\"]?)\\]|package[[:space:]]*=[[:space:]]*['\"]jiff['\"]|^[[:space:]]*['\"]jiff['\"][[:space:]]*=|jiff(?:\\?)?/" \
       crates --glob Cargo.toml 2> /dev/null || true
   )

@@ -35,6 +35,9 @@ if ! command -v rg &> /dev/null; then
   exit 0
 fi
 
+# shellcheck source=.pre-commit-hooks/workspace_search.bash
+source "$(dirname "${BASH_SOURCE[0]}")/workspace_search.bash" || exit 1
+
 RED='\033[0;31m'
 YELLOW='\033[1;33m'
 NC='\033[0m'
@@ -101,7 +104,7 @@ workspace_member_manifests() {
 
 # Check 1: Dependency ordering within groups
 # shellcheck disable=SC2016
-dep_violations=$(rg --files -g "Cargo.toml" --glob "!target/*" 2> /dev/null | sort | xargs awk '
+dep_violations=$(rg_workspace --files -g "Cargo.toml" --glob "!target/*" 2> /dev/null | sort | xargs awk '
 BEGIN {
   in_deps = 0
   section = ""
@@ -155,7 +158,7 @@ fi
 # Check 16: Optional crates must sit in their own blank-line group
 # Internal nautilus-* crates may mix optional and required in one group
 # shellcheck disable=SC2016
-optional_group_violations=$(rg --files -g "Cargo.toml" --glob "!target/*" 2> /dev/null | sort | xargs awk '
+optional_group_violations=$(rg_workspace --files -g "Cargo.toml" --glob "!target/*" 2> /dev/null | sort | xargs awk '
 BEGIN {
   group_n = 0
 }
@@ -282,7 +285,7 @@ fi
 # Check 2: Section ordering
 # Expected order (not all required): package, lints, lib, features, package.metadata.docs.rs,
 #                                    dependencies, dev-dependencies, build-dependencies, bench, bin, example, test
-section_violations=$(rg --files -g "Cargo.toml" --glob "!target/*" crates/ 2> /dev/null | while read -r file; do
+section_violations=$(rg_workspace --files -g "Cargo.toml" --glob "!target/*" crates/ 2> /dev/null | while read -r file; do
   is_cargo_fuzz_crate "$file" && continue
   awk '
   BEGIN {
@@ -329,7 +332,7 @@ fi
 
 # Check 3: [lints] workspace = true required for crates with [lib] or [[bin]]
 # Exclude placeholder manifests (crates/Cargo.toml)
-lints_violations=$(rg --files -g "Cargo.toml" --glob "!target/*" crates/ 2> /dev/null | while read -r file; do
+lints_violations=$(rg_workspace --files -g "Cargo.toml" --glob "!target/*" crates/ 2> /dev/null | while read -r file; do
   # Skip the placeholder manifest
   [[ "$file" == "crates/Cargo.toml" ]] && continue
   is_cargo_fuzz_crate "$file" && continue
@@ -360,7 +363,7 @@ if [[ -n "$lints_violations" ]]; then
 fi
 
 # Check 4: [[bin]] and [[example]] must have doc = false; [[bin]] must also have test = false
-doc_violations=$(rg --files -g "Cargo.toml" --glob "!target/*" crates/ 2> /dev/null | while read -r file; do
+doc_violations=$(rg_workspace --files -g "Cargo.toml" --glob "!target/*" crates/ 2> /dev/null | while read -r file; do
   is_cargo_fuzz_crate "$file" && continue
   awk '
   function check_pending() {
@@ -416,7 +419,7 @@ fi
 #                 authors.workspace, license.workspace, description, categories.workspace,
 #                 keywords.workspace, documentation.workspace, repository.workspace, homepage.workspace
 # Optional fields (publish, build, include) can appear after homepage.workspace
-package_violations=$(rg --files -g "Cargo.toml" --glob "!target/*" crates/ 2> /dev/null | while read -r file; do
+package_violations=$(rg_workspace --files -g "Cargo.toml" --glob "!target/*" crates/ 2> /dev/null | while read -r file; do
   # Skip placeholder manifest
   [[ "$file" == "crates/Cargo.toml" ]] && continue
   is_cargo_fuzz_crate "$file" && continue
@@ -518,7 +521,7 @@ if [[ -n "$package_violations" ]]; then
 fi
 
 # Check 6: [lib] crate-type ordering (rlib, staticlib, cdylib)
-crate_type_violations=$(rg --files -g "Cargo.toml" --glob "!target/*" crates/ 2> /dev/null | while read -r file; do
+crate_type_violations=$(rg_workspace --files -g "Cargo.toml" --glob "!target/*" crates/ 2> /dev/null | while read -r file; do
   is_cargo_fuzz_crate "$file" && continue
   grep -E '^crate-type[[:space:]]*=' "$file" 2> /dev/null | while read -r line; do
     # Check if the order is correct: rlib before staticlib before cdylib
@@ -679,7 +682,7 @@ fi
 
 # Check 10: cargo-machete ignored entries must reference declared dependencies
 # A stale ignore (dep removed but ignore retained) silently masks future drift; flag at commit time.
-stale_machete_violations=$(rg --files -g "Cargo.toml" --glob "!target/*" crates/ 2> /dev/null | while read -r file; do
+stale_machete_violations=$(rg_workspace --files -g "Cargo.toml" --glob "!target/*" crates/ 2> /dev/null | while read -r file; do
   is_cargo_fuzz_crate "$file" && continue
 
   awk '

@@ -33,8 +33,8 @@ use crate::{
     types::{Currency, Money, Price, Quantity},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BettingInstrument {
     /// Represents a betting instrument with complete market and selection details.
     #[expect(clippy::too_many_arguments, clippy::needless_pass_by_value)]

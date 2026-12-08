@@ -61,16 +61,16 @@ const HISTORICAL_TICK_DEFAULT_LIMIT: usize = 10_000;
 /// for backtesting and research purposes.
 #[cfg_attr(
     feature = "python",
-    pyo3::pyclass(
-        module = "nautilus_trader.adapters.interactive_brokers",
-        subclass,
-        from_py_object
+    pyo3_stub_gen::derive::gen_stub_pyclass(
+        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 #[cfg_attr(
     feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(
-        module = "nautilus_trader.adapters.interactive_brokers"
+    pyo3::pyclass(
+        module = "nautilus_trader.adapters.interactive_brokers",
+        subclass,
+        from_py_object
     )
 )]
 pub struct HistoricalInteractiveBrokersClient {

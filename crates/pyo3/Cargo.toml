@@ -125,6 +125,7 @@ high-precision = [
   "nautilus-tardis?/high-precision",
 ]
 hypersync = ["defi", "nautilus-blockchain/hypersync"]
+interactive-brokers-gateway = ["nautilus-interactive-brokers?/gateway"]
 mimalloc = ["dep:mimalloc"]
 postgres = ["nautilus-infrastructure/postgres"]
 redis = ["nautilus-infrastructure/redis"]
@@ -206,7 +207,6 @@ nautilus-tardis = { workspace = true, optional = true, features = [
 ] }
 
 pyo3 = { workspace = true }
-pyo3-stub-gen = { workspace = true }
 
 # local_dynamic_tls avoids exhausting static TLS space when the extension is dlopen'd
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -224,10 +224,3 @@ mimalloc = { workspace = true, features = [
 
 [dev-dependencies]
 rstest = { workspace = true }
-
-# Run with `cargo run --bin python-stub-gen`
-[[bin]]
-name = "python-stub-gen"
-path = "bin/stub_gen.rs"
-doc = false
-test = false

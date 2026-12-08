@@ -27,8 +27,8 @@ use crate::{
     config::{DeriveDataClientConfig, DeriveExecutionClientConfig},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DeriveDataClientConfig {
     /// Configuration for the Derive data client.
     #[new]
@@ -113,8 +113,8 @@ impl DeriveDataClientConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DeriveExecutionClientConfig {
     /// Configuration for the Derive execution client.
     #[new]

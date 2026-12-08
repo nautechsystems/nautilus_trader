@@ -22,8 +22,8 @@ use pyo3::prelude::*;
 
 use crate::{statistic::PortfolioStatistic, statistics::winner_avg::AvgWinner};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AvgWinner {
     /// Calculates the average winning trade from realized PnLs.
     ///

@@ -19,8 +19,8 @@ use pyo3::prelude::*;
 
 use crate::snapshot::PortfolioStatistics;
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PortfolioStatistics {
     #[getter]
     fn pnls(&self) -> BTreeMap<String, BTreeMap<String, f64>> {

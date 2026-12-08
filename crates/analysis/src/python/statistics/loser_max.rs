@@ -22,8 +22,8 @@ use pyo3::prelude::*;
 
 use crate::{statistic::PortfolioStatistic, statistics::loser_max::MaxLoser};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl MaxLoser {
     /// Calculates the largest losing trade (most negative PnL) from realized PnLs.
     ///

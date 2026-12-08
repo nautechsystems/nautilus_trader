@@ -22,8 +22,8 @@ use crate::data::greeks::{
 };
 
 #[cfg(feature = "python")]
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OptionGreekValues {
     #[getter]
     fn delta(&self) -> f64 {
@@ -52,8 +52,8 @@ impl OptionGreekValues {
 }
 
 #[cfg(feature = "python")]
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl GreeksData {
     #[classmethod]
     #[pyo3(name = "from_delta", signature = (instrument_id, delta, multiplier, ts_event=0))]
@@ -191,8 +191,8 @@ impl GreeksData {
 }
 
 #[cfg(feature = "python")]
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PortfolioGreeks {
     fn __rmul__(&self, scalar: f64) -> Self {
         scalar * self
@@ -249,8 +249,8 @@ impl PortfolioGreeks {
 }
 
 #[cfg(feature = "python")]
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl YieldCurve {
     #[new]
     fn py_new(
@@ -302,8 +302,8 @@ impl YieldCurve {
 }
 
 #[cfg(feature = "python")]
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BlackScholesGreeksResult {
     #[getter]
     fn price(&self) -> f64 {
@@ -359,8 +359,8 @@ The exact implementation is used when the fast result is nonfinite or inconsiste
 Returns an error if:
 - Model inputs are invalid.
 - Valuation results are nonfinite or inconsistent."]
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.model")]
+#[pyfunction]
 #[pyo3(name = "black_scholes_greeks", signature = (s, r, b, vol, is_call, k, t, db_dr=0.0))]
 #[expect(clippy::too_many_arguments)]
 pub fn py_black_scholes_greeks(
@@ -381,8 +381,8 @@ pub fn py_black_scholes_greeks(
 /// # Errors
 ///
 /// Returns an error if implied volatility calculation fails.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.model")]
+#[pyfunction]
 #[pyo3(name = "imply_vol")]
 pub fn py_imply_vol(
     s: f64,
@@ -411,8 +411,8 @@ Returns an error if:
 - Model inputs or the premium are invalid.
 - The premium has no finite positive implied volatility.
 - Results are nonfinite, inconsistent, or fail the 0.01 percent repricing tolerance."]
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.model")]
+#[pyfunction]
 #[pyo3(name = "imply_vol_and_greeks", signature = (s, r, b, is_call, k, t, price, db_dr=0.0))]
 #[expect(clippy::too_many_arguments)]
 pub fn py_imply_vol_and_greeks(
@@ -447,8 +447,8 @@ Returns an error if:
 - Model inputs or the premium are invalid.
 - The premium has no finite positive implied volatility.
 - Results are nonfinite, inconsistent, or fail the 0.01 percent repricing tolerance."]
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.model")]
+#[pyfunction]
 #[pyo3(name = "refine_vol_and_greeks", signature = (s, r, b, is_call, k, t, target_price, initial_vol, db_dr=0.0))]
 #[expect(clippy::too_many_arguments)]
 pub fn py_refine_vol_and_greeks(

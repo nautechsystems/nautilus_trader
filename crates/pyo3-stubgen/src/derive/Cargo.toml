@@ -1,0 +1,38 @@
+# Adapted by Nautech Systems for the unpublished Nautilus stub generator.
+[package]
+name = "pyo3-stub-gen-derive"
+version = "0.23.3"
+edition = "2021"
+description = "Procedural macros for Python stub metadata"
+repository = "https://github.com/Jij-Inc/pyo3-stub-gen"
+license = "MIT OR Apache-2.0"
+keywords = ["pyo3"]
+readme = "../../README.md"
+publish = false # Never publish to crates.io
+
+[lib]
+path = "lib.rs"
+proc-macro = true
+
+[dependencies]
+heck = "0.5"
+indexmap = ">=2.7.0"
+proc-macro2 = "1.0.106"
+quote = "1.0.45"
+rustpython-parser = { version = "0.4", default-features = false, features = [
+  "location",
+  "num-bigint",
+] }
+syn = { version = "3.0.6", features = ["full", "extra-traits"] }
+
+[dev-dependencies]
+insta = "1.47.2"
+prettyplease = "0.3.0"
+pyo3 = ">=0.27.0, <0.31.0"
+pyo3-stub-gen = { path = "../metadata" }
+trybuild = "1.0.116"
+
+[lints.clippy]
+nonminimal_bool = "allow"
+
+[workspace]

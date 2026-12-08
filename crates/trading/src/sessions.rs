@@ -49,6 +49,10 @@ static NEW_YORK_TIMEZONE: LazyLock<TimeZone> =
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.trading")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         eq,
         eq_int,
@@ -56,10 +60,6 @@ static NEW_YORK_TIMEZONE: LazyLock<TimeZone> =
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.trading")
 )]
 pub enum ForexSession {
     Sydney,

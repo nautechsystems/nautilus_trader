@@ -22,8 +22,8 @@ use pyo3::prelude::*;
 
 use crate::{statistic::PortfolioStatistic, statistics::expectancy::Expectancy};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl Expectancy {
     /// Calculates the expectancy of a trading strategy based on realized PnLs.
     ///

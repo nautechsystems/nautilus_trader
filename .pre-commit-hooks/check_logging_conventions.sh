@@ -20,6 +20,9 @@ if ! command -v rg &> /dev/null; then
   exit 0
 fi
 
+# shellcheck source=.pre-commit-hooks/workspace_search.bash
+source "$(dirname "${BASH_SOURCE[0]}")/workspace_search.bash" || exit 1
+
 # Color output
 RED='\033[0;31m'
 YELLOW='\033[1;33m'
@@ -32,7 +35,7 @@ VIOLATIONS=0
 FILE_PATTERN='^\s*(pub(\([^)]*\))?\s+)?use\s+(log|tracing)::([^;]|//[^\n]*(\n|$))*\b(trace|debug|info|warn|error)\b'
 
 # Find files containing potential violations
-candidate_files=$(rg -l -U "$FILE_PATTERN" crates --type rust 2> /dev/null || true)
+candidate_files=$(rg_workspace -l -U "$FILE_PATTERN" crates --type rust 2> /dev/null || true)
 
 # Process each candidate file to check for actual violations
 while IFS= read -r file; do
@@ -329,7 +332,7 @@ is_allowed_direct_output() {
   return 1
 }
 
-direct_output=$(rg -n --no-heading \
+direct_output=$(rg_workspace -n --no-heading \
   '\b(e?println|e?print)!\s*\(' \
   "${PRODUCTION_CODE_GLOBS[@]}" --type rust crates 2> /dev/null || true)
 
@@ -479,7 +482,7 @@ line_has_process_exit_call() {
   '
 }
 
-process_exit=$(rg -n --no-heading \
+process_exit=$(rg_workspace -n --no-heading \
   '\b(std::process::exit|process::exit|exit)\s*\(' \
   "${PRODUCTION_CODE_GLOBS[@]}" --type rust crates 2> /dev/null || true)
 
@@ -524,14 +527,14 @@ PERIOD_VIOLATIONS=0
 # Checks both single-line and multi-line macro calls
 
 # Single-line: log::info!("Message.")
-period_output=$(rg -n --no-heading \
+period_output=$(rg_workspace -n --no-heading \
   '(log|tracing)::(trace|debug|info|warn|error)!\(.*[^.]\."' \
   crates --type rust 2> /dev/null || true)
 
 # Multi-line: log::info!(\n    "Message.") and structured: log::info!(\n    field = val;\n    "Message.")
 # Allows zero or more field lines (ending with ; or ,) before the format string
 # Filter output to only lines containing the terminating period
-period_output_multi=$(rg -n --no-heading -U \
+period_output_multi=$(rg_workspace -n --no-heading -U \
   '(log|tracing)::(trace|debug|info|warn|error)!\(\s*\n(\s*[^\n]*[;,]\s*\n)*\s*"[^"]*[^.]\."' \
   crates --type rust 2> /dev/null | grep '[^.]\."' || true)
 

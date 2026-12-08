@@ -32,8 +32,8 @@ use crate::{
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl WalletAccount {
     /// Represents a blockchain wallet account holding native and ERC-20 token balances.
     #[new]

@@ -96,6 +96,10 @@ impl Display for ReconnectSocket {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.common")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         frozen,
         eq,
@@ -104,10 +108,6 @@ impl Display for ReconnectSocket {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.common")
 )]
 pub enum SocketState {
     /// The transport is available.

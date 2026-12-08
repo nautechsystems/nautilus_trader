@@ -29,8 +29,8 @@ use crate::{
     types::{AccountBalance, Currency, MarginBalance, Money},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PortfolioSnapshot {
     /// Represents a point-in-time snapshot of portfolio state for a single account.
     ///

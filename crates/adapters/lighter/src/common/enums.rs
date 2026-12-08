@@ -45,6 +45,10 @@ use strum::{AsRefStr, Display, EnumIter, EnumString};
 #[strum(ascii_case_insensitive, serialize_all = "lowercase")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.lighter")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         eq,
         eq_int,
@@ -52,10 +56,6 @@ use strum::{AsRefStr, Display, EnumIter, EnumString};
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.lighter")
 )]
 pub enum LighterDeployment {
     /// The Lighter deployment.
@@ -85,6 +85,10 @@ pub enum LighterDeployment {
 #[strum(ascii_case_insensitive, serialize_all = "lowercase")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.lighter")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         eq,
         eq_int,
@@ -92,10 +96,6 @@ pub enum LighterDeployment {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.lighter")
 )]
 pub enum LighterEnvironment {
     /// Mainnet trading environment.

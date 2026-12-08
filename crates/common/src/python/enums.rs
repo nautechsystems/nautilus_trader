@@ -24,8 +24,8 @@ use crate::enums::{
     SerializationEncoding,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl Environment {
     /// Represents the environment context for a Nautilus system.
     #[new]
@@ -68,8 +68,8 @@ impl Environment {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl LogLevel {
     /// The log level for log messages.
     #[new]
@@ -112,8 +112,8 @@ impl LogLevel {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl LogColor {
     /// The log color for log messages.
     #[new]
@@ -156,32 +156,32 @@ impl LogColor {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl ComponentState {
     const fn __hash__(&self) -> isize {
         *self as isize
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl ComponentTrigger {
     const fn __hash__(&self) -> isize {
         *self as isize
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl LogFormat {
     const fn __hash__(&self) -> isize {
         *self as isize
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SerializationEncoding {
     const fn __hash__(&self) -> isize {
         *self as isize

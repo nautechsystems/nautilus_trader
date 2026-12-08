@@ -102,8 +102,8 @@ use crate::{
 /// remainder of a hosted run. Every method then fails with a clear error rather than aliasing the
 /// node the run future is driving. Capture `cache`, `portfolio`, and `handle` before starting a
 /// hosted run; each is an independent handle that stays usable while the node runs.
-#[pyo3::pyclass(module = "nautilus_trader.live", name = "LiveNode", unsendable)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
+#[pyo3::pyclass(module = "nautilus_trader.live", name = "LiveNode", unsendable)]
 #[derive(Debug)]
 pub struct PyLiveNode {
     // Drop Python clients while the Rust node still owns the process slot
@@ -156,8 +156,8 @@ impl PyLiveNode {
 ///
 /// Stays valid for the node's whole lifetime, including while a hosted run owns the node, and is
 /// safe to call from any thread or from a signal handler.
-#[pyo3::pyclass(module = "nautilus_trader.live", name = "LiveNodeHandle", frozen)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
+#[pyo3::pyclass(module = "nautilus_trader.live", name = "LiveNodeHandle", frozen)]
 #[derive(Clone, Debug)]
 pub struct PyLiveNodeHandle {
     inner: LiveNodeHandle,
@@ -2211,8 +2211,8 @@ fn register_data_tester(node: &mut LiveNode, config: &Bound<'_, PyAny>) -> PyRes
 
 /// Python wrapper for `LiveNodeBuilder` that uses interior mutability
 /// to work around PyO3's shared ownership model.
-#[pyclass(name = "LiveNodeBuilder", module = "nautilus_trader.live", unsendable)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
+#[pyclass(name = "LiveNodeBuilder", module = "nautilus_trader.live", unsendable)]
 pub struct PyLiveNodeBuilder {
     clients: PythonClients,
     state: Rc<Cell<PyLiveNodeBuilderState>>,

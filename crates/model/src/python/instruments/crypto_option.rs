@@ -33,8 +33,8 @@ use crate::{
     types::{Currency, Money, Price, Quantity},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl CryptoOption {
     /// Represents a generic option contract instrument.
     #[expect(clippy::too_many_arguments)]

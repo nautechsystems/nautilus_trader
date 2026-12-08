@@ -20,12 +20,14 @@ from __future__ import annotations
 
 import ast
 import importlib
+import importlib.util
 import inspect
 import keyword
 import os
 import re
 import sys
 from pathlib import Path
+from types import ClassMethodDescriptorType
 
 import pytest
 
@@ -121,32 +123,16 @@ def test_python_libdir_env_does_not_mutate_os_environ(monkeypatch: pytest.Monkey
 
 
 @pytest.mark.parametrize(
-    ("profile", "expected"),
+    ("profile", "profile_args"),
     [
-        (
-            None,
-            ["cargo", "run", "--locked", "--bin", "python-stub-gen", "--features", "arrow,python"],
-        ),
-        (
-            "nextest",
-            [
-                "cargo",
-                "run",
-                "--locked",
-                "--bin",
-                "python-stub-gen",
-                "--profile",
-                "nextest",
-                "--features",
-                "arrow,python",
-            ],
-        ),
+        (None, []),
+        ("nextest", ["--profile", "nextest"]),
     ],
 )
 def test_stub_generator_command_uses_selected_profile(
     monkeypatch: pytest.MonkeyPatch,
-    profile: object,
-    expected: object,
+    profile: str | None,
+    profile_args: list[str],
 ) -> None:
     """
     Test stub generator command uses selected profile.
@@ -156,1489 +142,181 @@ def test_stub_generator_command_uses_selected_profile(
     else:
         monkeypatch.setenv("NAUTILUS_STUB_PROFILE", profile)
 
-    command = generate_stubs.stub_generator_command(["arrow", "python"])
+    command = generate_stubs.stub_generator_command(
+        ["extension-module", "arrow", "nautilus-pyo3/mimalloc"],
+    )
 
-    assert command == expected
+    assert command == [
+        "cargo",
+        "run",
+        "--locked",
+        "-p",
+        "nautilus-pyo3-stubgen",
+        *profile_args,
+        "--features",
+        "nautilus-pyo3/arrow,nautilus-pyo3/mimalloc,nautilus-pyo3/interactive-brokers-gateway",
+    ]
 
 
-def test_write_config_stub_uses_runtime_exports(tmp_path: Path) -> None:
+def test_assemble_package_exports_preserves_config_alias(tmp_path: Path) -> None:
     """
-    Test write config stub uses runtime exports.
+    Resolve a renamed facade export from the generated binding module.
     """
-    # Arrange
-    runtime_path = tmp_path / "config" / "__init__.py"
-    runtime_path.parent.mkdir()
-    runtime_path.write_text(
-        """
-from __future__ import annotations
-
-from nautilus_trader.analysis import TearsheetConfig
-from nautilus_trader.common import CacheConfig
-
-__all__ = [
-    "CacheConfig",
-    "TearsheetConfig",
-]
-""".lstrip(),
+    root = tmp_path / "source" / "nautilus_trader"
+    generated = tmp_path / "generated" / "nautilus_trader"
+    config = root / "config" / "__init__.py"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        "from ..portfolio import PortfolioConfig as RiskPortfolioConfig\n"
+        '__all__ = ["RiskPortfolioConfig"]\n',
+        encoding="utf-8",
+    )
+    (root / "__init__.py").touch()
+    (root / "portfolio").mkdir()
+    (root / "portfolio" / "__init__.py").touch()
+    owner = generated / "portfolio" / "__init__.pyi"
+    owner.parent.mkdir(parents=True)
+    owner.write_text(
+        '__all__ = ["PortfolioConfig"]\n\nclass PortfolioConfig: ...\n',
         encoding="utf-8",
     )
 
-    # Act
-    generate_stubs.write_config_stub(tmp_path)
+    generate_stubs._assemble_package_exports(root, generated)
 
-    # Assert
-    stub = runtime_path.with_suffix(".pyi").read_text(encoding="utf-8")
-    assert "from nautilus_trader.common import CacheConfig as CacheConfig" in stub
-    assert "from nautilus_trader.analysis import TearsheetConfig as TearsheetConfig" in stub
-    assert ast.literal_eval(
-        next(
-            node.value
-            for node in ast.parse(stub).body
-            if isinstance(node, ast.Assign)
-            and any(
-                isinstance(target, ast.Name) and target.id == "__all__" for target in node.targets
-            )
-        ),
-    ) == ["CacheConfig", "TearsheetConfig"]
+    stub = ast.parse((generated / "config" / "__init__.pyi").read_text(encoding="utf-8"))
+    reexport, exports = stub.body
+    assert isinstance(reexport, ast.ImportFrom)
+    assert reexport.module == "nautilus_trader.portfolio"
+    assert [(alias.name, alias.asname) for alias in reexport.names] == [
+        ("PortfolioConfig", "RiskPortfolioConfig"),
+    ]
+    assert isinstance(exports, ast.Assign)
+    assert ast.literal_eval(exports.value) == ["RiskPortfolioConfig"]
 
 
-def test_write_config_stub_rejects_export_drift(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        '__all__ = ["MissingSymbol"]',
+        'from .provider import MissingSymbol as MissingSymbol\n__all__ = ["MissingSymbol"]',
+    ],
+)
+def test_assemble_package_exports_rejects_unresolved_declaration(
+    tmp_path: Path,
+    declaration: str,
+) -> None:
     """
-    Test write config stub rejects export drift.
+    Report the module and public name when an export cannot be resolved.
     """
-    # Arrange
-    runtime_path = tmp_path / "config" / "__init__.py"
-    runtime_path.parent.mkdir()
-    runtime_path.write_text(
-        """
-from nautilus_trader.common import CacheConfig
+    root = tmp_path / "nautilus_trader"
+    facade = root / "adapters" / "example"
+    facade.mkdir(parents=True)
+    (root / "__init__.py").touch()
+    (facade / "__init__.py").write_text(declaration, encoding="utf-8")
+    (facade / "provider.py").write_text("class Present: ...", encoding="utf-8")
 
-__all__ = ["TearsheetConfig"]
-""".lstrip(),
-        encoding="utf-8",
-    )
-
-    # Act
     with pytest.raises(
         ValueError,
-        match=r"^Config facade imports and __all__ differ",
-    ) as exc_info:
-        generate_stubs.write_config_stub(tmp_path)
+        match=r"^nautilus_trader\.adapters\.example\.MissingSymbol: unresolved declared export$",
+    ):
+        generate_stubs._assemble_package_exports(root, tmp_path / "generated")
 
-    # Assert
-    assert str(exc_info.value) == (
-        "Config facade imports and __all__ differ: missing imports ['TearsheetConfig'], "
-        "unexported imports ['CacheConfig']"
-    )
 
-
-def test_collect_rust_class_fixups_reads_pymethods_and_identifier_macros(tmp_path: Path) -> None:
-    """
-    Test collect rust class fixups reads pymethods and identifier macros.
-    """
-    # Arrange
-    rust_file = tmp_path / "crates" / "model" / "src" / "python" / "sample.rs"
-    rust_file.parent.mkdir(parents=True)
-    rust_file.write_text(
-        """
-#[pymethods]
-#[pyo3_stub_gen::derive::gen_stub_pymethods]
-impl Sample {
-    #[getter]
-    #[pyo3(name = "value")]
-    fn py_value(&self) -> String {
-        todo!()
-    }
-
-    #[staticmethod]
-    #[pyo3(name = "from_str")]
-    fn py_from_str(value: &str) -> Self {
-        todo!()
-    }
-}
-
-#[pymethods]
-impl Sample {
-    #[staticmethod]
-    #[pyo3(name = "from_json")]
-    fn py_from_json(data: &[u8]) -> PyResult<Self> {
-        todo!()
-    }
-}
-
-identifier_for_python!(crate::identifiers::AccountId);
-""".strip(),
-        encoding="utf-8",
-    )
-
-    # Act
-    fixups = generate_stubs.collect_rust_class_fixups(tmp_path)
-
-    # Assert
-    assert fixups["Sample"].getters == {"value"}
-    assert fixups["Sample"].staticmethods == {"from_json", "from_str"}
-    assert (
-        fixups["Sample"].injected_staticmethods["from_json"]
-        == "    @staticmethod\n    def from_json(data: typing.Any) -> Sample: ..."
-    )
-    assert fixups["AccountId"].getters == {"value"}
-    assert fixups["AccountId"].staticmethods == {"_safe_constructor", "from_str"}
-
-
-def test_identifier_macro_fixups_suppress_renamed_constructor(tmp_path: Path) -> None:
-    """
-    Private constructor aliases stay hidden in generated stubs.
-    """
-    rust_file = tmp_path / "crates" / "model" / "src" / "python" / "account_id.rs"
-    rust_file.parent.mkdir(parents=True)
-    rust_file.write_text(
-        "identifier_for_python!(crate::identifiers::AccountId);\n",
-        encoding="utf-8",
-    )
-    content = """
-class AccountId:
-    def __init__(self, value: str) -> None: ...
-    def safe_constructor(self) -> AccountId: ...
-    def from_str(self, value: str) -> AccountId: ...
-""".strip()
-
-    fixups = generate_stubs.collect_rust_class_fixups(tmp_path)
-    updated = generate_stubs.apply_rust_class_fixups(content, fixups)
-
-    assert (
-        updated
-        == """
-class AccountId:
-    def __init__(self, value: str) -> None: ...
-    @staticmethod
-    def from_str(value: str) -> AccountId: ...
-""".strip()
-    )
-
-
-def test_collect_rust_class_fixups_keeps_fallback_name_when_pyo3_name_is_ignored(
-    tmp_path: Path,
-) -> None:
-    """
-    Test collect rust class fixups keeps fallback name when pyo3 name is ignored.
-    """
-    # Arrange
-    rust_file = tmp_path / "crates" / "model" / "src" / "python" / "sample.rs"
-    rust_file.parent.mkdir(parents=True)
-    rust_file.write_text(
-        """
-#[pymethods]
-#[pyo3_stub_gen::derive::gen_stub_pymethods]
-impl Currency {
-    #[staticmethod]
-    #[pyo3(name = "is_commodity_backed")]
-    fn py_is_commodidity_backed(code: &str) -> PyResult<bool> {
-        todo!()
-    }
-}
-""".strip(),
-        encoding="utf-8",
-    )
-
-    # Act
-    fixups = generate_stubs.collect_rust_class_fixups(tmp_path)
-
-    # Assert
-    assert fixups["Currency"].staticmethods == {"is_commodity_backed", "is_commodidity_backed"}
-    assert fixups["Currency"].renames == {"is_commodidity_backed": "is_commodity_backed"}
-
-
-def test_collect_rust_class_fixups_renames_get_prefixed_getter(tmp_path: Path) -> None:
-    """
-    Test collect rust class fixups renames get prefixed getter.
-    """
-    # Arrange
-    rust_file = tmp_path / "crates" / "adapter" / "src" / "python" / "config.rs"
-    rust_file.parent.mkdir(parents=True)
-    rust_file.write_text(
-        """
-#[pymethods]
-#[pyo3_stub_gen::derive::gen_stub_pymethods]
-impl ClientConfig {
-    #[getter]
-    fn get_ws_url(&self) -> Option<String> {
-        todo!()
-    }
-}
-""".strip(),
-        encoding="utf-8",
-    )
-
-    # Act
-    fixups = generate_stubs.collect_rust_class_fixups(tmp_path)
-
-    # Assert
-    assert fixups["ClientConfig"].getters == {"get_ws_url", "ws_url"}
-    assert fixups["ClientConfig"].renames == {"get_ws_url": "ws_url"}
-
-
-def test_collect_rust_class_fixups_detects_classmethods(tmp_path: Path) -> None:
-    """
-    Test collect rust class fixups detects classmethods.
-    """
-    # Arrange
-    rust_file = tmp_path / "crates" / "model" / "src" / "python" / "sample.rs"
-    rust_file.parent.mkdir(parents=True)
-    rust_file.write_text(
-        """
-#[pymethods]
-#[pyo3_stub_gen::derive::gen_stub_pymethods]
-impl PriceType {
-    #[classmethod]
-    fn variants(_: &Bound<'_, PyType>, py: Python<'_>) -> EnumIterator {
-        todo!()
-    }
-
-    #[classmethod]
-    #[pyo3(name = "from_str")]
-    fn py_from_str(_: &Bound<'_, PyType>, data: &Bound<'_, PyAny>) -> PyResult<Self> {
-        todo!()
-    }
-}
-""".strip(),
-        encoding="utf-8",
-    )
-
-    # Act
-    fixups = generate_stubs.collect_rust_class_fixups(tmp_path)
-
-    # Assert
-    assert fixups["PriceType"].classmethods == {"variants", "from_str"}
-    assert fixups["PriceType"].staticmethods == set()
-
-
-@pytest.mark.parametrize("receiver", ["slf", "this"])
-def test_bound_receiver_is_not_a_python_parameter(tmp_path: Path, receiver: str) -> None:
-    """
-    Test explicit bound receivers are omitted while ordinary arguments remain.
-    """
-    rust_file = tmp_path / "crates" / "common" / "src" / "python" / "sample.rs"
-    rust_file.parent.mkdir(parents=True)
-    rust_file.write_text(
-        """
-#[pymethods]
-impl Sample {
-    #[pyo3(name = "publish")]
-    fn py_publish(RECEIVER: &Bound<'_, Self>, topic: &str) {
-        todo!()
-    }
-
-    #[staticmethod]
-    fn consume(RECEIVER: &Bound<'_, Self>) {
-        todo!()
-    }
-
-    fn compare(&self, RECEIVER: &Bound<'_, Self>) {
-        todo!()
-    }
-}
-""".replace("RECEIVER", receiver),
-        encoding="utf-8",
-    )
-    source = (
-        "class Sample:\n"
-        f"    def publish(self, {receiver}: Sample, topic: str) -> None: ...\n"
-        f"    def consume(self, {receiver}: Sample) -> None: ...\n"
-        f"    def compare(self, {receiver}: Sample) -> None: ...\n"
-    )
-
-    fixups = generate_stubs.collect_rust_class_fixups(tmp_path)
-    updated = generate_stubs.apply_rust_class_fixups(source, fixups)
-
-    assert updated == (
-        "class Sample:\n"
-        "    def publish(self, topic: str) -> None: ...\n"
-        "    @staticmethod\n"
-        f"    def consume({receiver}: Sample) -> None: ...\n"
-        f"    def compare(self, {receiver}: Sample) -> None: ...\n"
-    )
-
-
-def test_signature_defaults_handle_lifetime_generic_methods(tmp_path: Path) -> None:
-    """
-    Test signature defaults handle lifetime generic methods.
-    """
-    # Arrange
-    rust_file = tmp_path / "crates" / "adapters" / "hyperliquid" / "src" / "python" / "http.rs"
-    rust_file.parent.mkdir(parents=True)
-    rust_file.write_text(
-        """
-#[pymethods]
-#[pyo3_stub_gen::derive::gen_stub_pymethods]
-impl HyperliquidHttpClient {
-    #[pyo3(name = "load_instrument_definitions", signature = (include_spot=true, include_perps=true, include_perps_hip3=false, include_outcomes=false))]
-    fn py_load_instrument_definitions<'py>(
-        &self,
-        py: Python<'py>,
-        include_spot: bool,
-        include_perps: bool,
-        include_perps_hip3: bool,
-        include_outcomes: bool,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        todo!()
-    }
-}
-""".strip(),
-        encoding="utf-8",
-    )
-    content = """
-class HyperliquidHttpClient:
-    def load_instrument_definitions(
-        self,
-        include_spot: bool,
-        include_perps: bool,
-        include_perps_hip3: bool,
-        include_outcomes: bool,
-    ) -> typing.Any: ...
-""".strip()
-
-    # Act
-    fixups = generate_stubs.collect_rust_class_fixups(tmp_path)
-    updated = generate_stubs.apply_signature_defaults(content, fixups)
-
-    # Assert
-    assert "include_spot: bool = True" in updated
-    assert "include_perps: bool = True" in updated
-    assert "include_perps_hip3: bool = False" in updated
-    assert "include_outcomes: bool = False" in updated
-
-
-def test_signature_defaults_ignore_var_kwargs_when_filtering_safe_defaults(tmp_path: Path) -> None:
-    """
-    Test signature defaults ignore var kwargs when filtering safe defaults.
-    """
-    rust_file = tmp_path / "crates" / "common" / "src" / "python" / "actor.rs"
-    rust_file.parent.mkdir(parents=True)
-    rust_file.write_text(
-        """
-#[pymethods]
-#[pyo3_stub_gen::derive::gen_stub_pymethods]
-impl DataActorConfig {
-    #[new]
-    #[pyo3(signature = (actor_id=None, log_events=true, log_commands=true, **_kwargs))]
-    fn py_new(
-        actor_id: Option<ActorId>,
-        log_events: bool,
-        log_commands: bool,
-        _kwargs: Option<&Bound<'_, PyDict>>,
-    ) -> Self {
-        todo!()
-    }
-}
-""".strip(),
-        encoding="utf-8",
-    )
-    content = """
-class DataActorConfig:
-    def __init__(
-        self,
-        actor_id: model.ActorId | None,
-        log_events: bool,
-        log_commands: bool,
-        _kwargs: dict | None = ...,
-    ) -> None: ...
-""".strip()
-
-    fixups = generate_stubs.collect_rust_class_fixups(tmp_path)
-    updated = generate_stubs.apply_signature_defaults(content, fixups)
-
-    assert "actor_id: model.ActorId | None = None" in updated
-    assert "log_events: bool = True" in updated
-    assert "log_commands: bool = True" in updated
-    assert "_kwargs: dict | None = ..." in updated
-
-
-def test_signature_defaults_replace_stale_stub_defaults(tmp_path: Path) -> None:
-    """
-    Test signature defaults replace stale stub defaults.
-    """
-    rust_file = tmp_path / "crates" / "trading" / "src" / "python" / "strategy.rs"
-    rust_file.parent.mkdir(parents=True)
-    rust_file.write_text(
-        """
-#[pymethods]
-#[pyo3_stub_gen::derive::gen_stub_pymethods]
-impl StrategyConfig {
-    #[new]
-    #[pyo3(signature = (log_events=false))]
-    fn py_new(log_events: bool) -> Self {
-        todo!()
-    }
-}
-""".strip(),
-        encoding="utf-8",
-    )
-    content = """
-class StrategyConfig:
-    def __init__(self, log_events: bool = True) -> None: ...
-""".strip()
-
-    fixups = generate_stubs.collect_rust_class_fixups(tmp_path)
-    updated = generate_stubs.apply_signature_defaults(content, fixups)
-
-    assert "log_events: bool = False" in updated
-
-
-@pytest.mark.parametrize("default", ["", " = ...", " = None", " = {}"])
-@pytest.mark.parametrize("scope", ["method", "function"])
-@pytest.mark.parametrize(
-    "annotation",
-    [
-        "typing.Mapping[\n        str, typing.Sequence[tuple[str, int]]\n    ]",
-        "tuple[\n        str, ...\n    ]",
-    ],
-    ids=["mapping", "variadic_tuple"],
-)
-def test_signature_defaults_preserve_multiline_annotations(
-    default: str,
-    scope: str,
-    annotation: str,
-) -> None:
-    """
-    Preserve wrapped generic annotations when adding or replacing defaults.
-    """
-    method_name = "__init__" if scope == "method" else "configure"
-    receiver = "    self,\n" if scope == "method" else ""
-    signature = (
-        f"def {method_name}(\n"
-        f"{receiver}"
-        f"    policies: {annotation}\n"
-        f"    | None{default},\n"
-        "    enabled: bool = True,\n"
-        ") -> None: ...\n"
-    )
-
-    if scope == "method":
-        content = "class SampleConfig:\n" + "".join(
-            f"    {line}\n" for line in signature.splitlines()
-        )
-        owner = "SampleConfig"
-    else:
-        content = signature
-        owner = generate_stubs._FREE_FUNCTIONS_KEY
-
-    fixups = {
-        owner: generate_stubs.ClassMethodFixup(
-            signature_defaults={method_name: {"policies": "None", "enabled": "False"}},
-        ),
-    }
-
-    updated = generate_stubs.apply_signature_defaults(content, fixups)
-    before = next(
-        node for node in ast.walk(ast.parse(content)) if isinstance(node, ast.FunctionDef)
-    )
-    after = next(node for node in ast.walk(ast.parse(updated)) if isinstance(node, ast.FunctionDef))
-    parameter_index = 1 if scope == "method" else 0
-
-    assert ast.dump(after.args.args[parameter_index].annotation) == ast.dump(
-        before.args.args[parameter_index].annotation,
-    )
-    assert [ast.literal_eval(value) for value in after.args.defaults] == [None, False]
-    assert generate_stubs.apply_signature_defaults(updated, fixups) == updated
-
-
-def test_signature_defaults_preserve_definition_after_type_ignore() -> None:
-    """
-    Apply both defaults when the first signature has a trailing comment.
-    """
-    content = (
-        "def first(value: int = ...) -> None: ...  # type: ignore[override]\n"
-        "def second(value: int = ...) -> None: ...\n"
-    )
-
-    fixups = {
-        generate_stubs._FREE_FUNCTIONS_KEY: generate_stubs.ClassMethodFixup(
-            signature_defaults={"first": {"value": "1"}, "second": {"value": "2"}},
-        ),
-    }
-
-    updated = generate_stubs.apply_signature_defaults(content, fixups)
-
-    assert updated == (
-        "def first(value: int = 1) -> None: ...  # type: ignore[override]\n"
-        "def second(value: int = 2) -> None: ...\n"
-    )
-
-
-@pytest.mark.parametrize("default", ["", " = ...", " = True", " = None"])
-def test_signature_defaults_preserve_closing_line_without_trailing_comma(default: str) -> None:
-    """
-    Preserve the closing line when replacing or adding the final parameter default.
-    """
-    content = (
-        "class SampleConfig:\n"
-        "    def __init__(\n"
-        f"        self, enabled: bool | None{default}\n"
-        "    ) -> None: ...\n"
-    )
-
-    fixups = {
-        "SampleConfig": generate_stubs.ClassMethodFixup(
-            signature_defaults={"__init__": {"enabled": "None"}},
-        ),
-    }
-
-    updated = generate_stubs.apply_signature_defaults(content, fixups)
-    ast.parse(updated)
-
-    assert updated == (
-        "class SampleConfig:\n"
-        "    def __init__(\n"
-        "        self, enabled: bool | None = None\n"
-        "    ) -> None: ...\n"
-    )
-    assert generate_stubs.apply_signature_defaults(updated, fixups) == updated
-
-
-def test_signature_defaults_translate_decimal_constants(tmp_path: Path) -> None:
-    """
-    Test signature defaults translate decimal constants.
-    """
-    rust_file = tmp_path / "crates" / "risk" / "src" / "python" / "sizing.rs"
-    rust_file.parent.mkdir(parents=True)
-    rust_file.write_text(
-        """
-#[pymethods]
-#[pyo3_stub_gen::derive::gen_stub_pymethods]
-impl FixedRiskSizer {
-    #[pyo3(signature = (
-        risk,
-        commission_rate=Decimal::ZERO,
-        exchange_rate=Decimal::ONE,
-    ))]
-    fn calculate(
-        risk: Decimal,
-        commission_rate: Decimal,
-        exchange_rate: Decimal,
-    ) -> Quantity {
-        todo!()
-    }
-}
-""".strip(),
-        encoding="utf-8",
-    )
-    content = """
-class FixedRiskSizer:
-    def calculate(
-        self,
-        risk: decimal.Decimal,
-        commission_rate: decimal.Decimal = ...,
-        exchange_rate: decimal.Decimal = ...,
-    ) -> model.Quantity: ...
-""".strip()
-
-    fixups = generate_stubs.collect_rust_class_fixups(tmp_path)
-    updated = generate_stubs.apply_signature_defaults(content, fixups)
-
-    assert "commission_rate: decimal.Decimal = decimal.Decimal(0)" in updated
-    assert "exchange_rate: decimal.Decimal = decimal.Decimal(1)" in updated
-
-
-def test_collect_rust_class_fixups_reads_custom_data_stub_module(tmp_path: Path) -> None:
-    """
-    Test collect rust class fixups reads custom data stub module.
-    """
-    # Arrange
-    rust_file = tmp_path / "crates" / "adapters" / "hyperliquid" / "src" / "data_types.rs"
-    rust_file.parent.mkdir(parents=True)
-    rust_file.write_text(
-        """
-#[custom_data(pyo3, no_arrow, stub_module = "nautilus_trader.adapters.hyperliquid")]
-pub struct HyperliquidAllMids {
-    #[custom_data_field(json)]
-    pub mids: HashMap<InstrumentId, Price>,
-    pub ts_event: UnixNanos,
-    pub ts_init: UnixNanos,
-}
-""".strip(),
-        encoding="utf-8",
-    )
-
-    # Act
-    fixups = generate_stubs.collect_rust_class_fixups(tmp_path)
-
-    # Assert
-    assert fixups["HyperliquidAllMids"].getters == {"mids", "ts_event", "ts_init"}
-    assert fixups["HyperliquidAllMids"].classmethods == {"from_json"}
-
-
-def test_collect_rust_class_fixups_detects_cfg_attr_wrapped_custom_data(tmp_path: Path) -> None:
-    """
-    Test collect rust class fixups detects cfg attr wrapped custom data.
-    """
-    # Arrange: mirrors the multi-line cfg_attr form used in
-    # crates/adapters/hyperliquid/src/data_types.rs
-    rust_file = tmp_path / "crates" / "adapters" / "hyperliquid" / "src" / "data_types.rs"
-    rust_file.parent.mkdir(parents=True)
-    rust_file.write_text(
-        """
-#[cfg_attr(
-    feature = "arrow",
-    custom_data(pyo3, stub_module = "nautilus_trader.adapters.hyperliquid")
-)]
-#[cfg_attr(
-    not(feature = "arrow"),
-    custom_data(pyo3, no_arrow, stub_module = "nautilus_trader.adapters.hyperliquid")
-)]
-pub struct HyperliquidAllMids {
-    #[custom_data_field(json)]
-    pub mids: HashMap<InstrumentId, Price>,
-    pub ts_event: UnixNanos,
-    pub ts_init: UnixNanos,
-}
-""".strip(),
-        encoding="utf-8",
-    )
-
-    # Act
-    fixups = generate_stubs.collect_rust_class_fixups(tmp_path)
-
-    # Assert
-    assert fixups["HyperliquidAllMids"].getters == {"mids", "ts_event", "ts_init"}
-    assert fixups["HyperliquidAllMids"].classmethods == {"from_json"}
-
-
-def test_collect_rust_class_fixups_ignores_custom_data_without_stub_module(tmp_path: Path) -> None:
-    """
-    Test collect rust class fixups ignores custom data without stub module.
-    """
-    # Arrange: DeribitVolatilityIndex pattern, cfg_attr-wrapped custom_data
-    # with no stub_module must not register stub fixups.
-    rust_file = tmp_path / "crates" / "adapters" / "deribit" / "src" / "data_types.rs"
-    rust_file.parent.mkdir(parents=True)
-    rust_file.write_text(
-        """
-#[cfg_attr(feature = "arrow", custom_data(pyo3))]
-#[cfg_attr(not(feature = "arrow"), custom_data(pyo3, no_arrow))]
-pub struct DeribitVolatilityIndex {
-    pub index_name: String,
-    pub volatility: f64,
-    pub ts_event: UnixNanos,
-    pub ts_init: UnixNanos,
-}
-""".strip(),
-        encoding="utf-8",
-    )
-
-    # Act
-    fixups = generate_stubs.collect_rust_class_fixups(tmp_path)
-
-    # Assert
-    assert "DeribitVolatilityIndex" not in fixups
-
-
-def test_collect_rust_class_fixups_preserves_attrs_across_doc_comments(tmp_path: Path) -> None:
-    """
-    Test collect rust class fixups preserves attrs across doc comments.
-    """
-    # Arrange
-    rust_file = tmp_path / "crates" / "model" / "src" / "python" / "sample.rs"
-    rust_file.parent.mkdir(parents=True)
-    rust_file.write_text(
-        """
-#[pymethods]
-#[pyo3_stub_gen::derive::gen_stub_pymethods]
-impl AccountState {
-    #[staticmethod]
-    /// Constructs an [`AccountState`] from a Python dict.
-    ///
-    /// # Errors
-    ///
-    /// Returns a `PyErr` if conversion fails.
-    #[pyo3(name = "from_dict")]
-    pub fn py_from_dict(values: &Bound<'_, PyDict>) -> PyResult<Self> {
-        todo!()
-    }
-}
-""".strip(),
-        encoding="utf-8",
-    )
-
-    # Act
-    fixups = generate_stubs.collect_rust_class_fixups(tmp_path)
-
-    # Assert
-    assert "from_dict" in fixups["AccountState"].staticmethods
-
-
-def test_collect_rust_class_fixups_handles_multiline_attributes(tmp_path: Path) -> None:
-    """
-    Test collect rust class fixups handles multiline attributes.
-    """
-    # Arrange
-    rust_file = tmp_path / "crates" / "core" / "src" / "python" / "sample.rs"
-    rust_file.parent.mkdir(parents=True)
-    rust_file.write_text(
-        """
-#[pymethods]
-#[pyo3_stub_gen::derive::gen_stub_pymethods]
-impl UUID4 {
-    #[staticmethod]
-    #[allow(
-        clippy::unnecessary_wraps,
-        reason = "Python FFI requires Result return type"
-    )]
-    fn _safe_constructor() -> PyResult<Self> {
-        todo!()
-    }
-}
-""".strip(),
-        encoding="utf-8",
-    )
-
-    # Act
-    fixups = generate_stubs.collect_rust_class_fixups(tmp_path)
-
-    # Assert
-    assert fixups["UUID4"].staticmethods == {"_safe_constructor"}
-
-
-def test_collect_rust_class_fixups_handles_multiline_attributes_before_impl(tmp_path: Path) -> None:
-    """
-    Test collect rust class fixups handles multiline attributes before impl.
-    """
-    # Arrange
-    rust_file = tmp_path / "crates" / "trading" / "src" / "python" / "sample.rs"
-    rust_file.parent.mkdir(parents=True)
-    rust_file.write_text(
-        """
-#[pyo3::pyclass(name = "Strategy")]
-struct PyStrategy {}
-
-#[pyo3::pymethods]
-#[pyo3_stub_gen::derive::gen_stub_pymethods]
-#[expect(
-    clippy::large_types_passed_by_value,
-    clippy::unused_self,
-    reason = "default PyO3 callbacks must remain instance methods"
-)]
-impl PyStrategy {
-    #[getter]
-    #[pyo3(name = "trader_id")]
-    fn py_trader_id(&self) -> Option<TraderId> {
-        todo!()
-    }
-}
-""".strip(),
-        encoding="utf-8",
-    )
-
-    # Act
-    fixups = generate_stubs.collect_rust_class_fixups(tmp_path)
-    updated = generate_stubs.apply_rust_class_fixups(
-        """
-@typing.final
-class PyStrategy:
-    def trader_id(self) -> model.TraderId | None: ...
-""".strip(),
-        fixups,
-    )
-    updated = generate_stubs.rename_stub_classes(updated, fixups)
-
-    # Assert
-    assert fixups["PyStrategy"].python_name == "Strategy"
-    assert fixups["PyStrategy"].getters == {"trader_id"}
-    assert "class Strategy:" in updated
-    assert "    @property\n    def trader_id(self) -> model.TraderId | None: ..." in updated
-
-
-def test_collect_rust_class_fixups_detects_cfg_attr_subclass_pyclass(tmp_path: Path) -> None:
-    """
-    Test collect rust class fixups detects cfg attr subclass pyclass.
-    """
-    # Arrange
-    rust_file = tmp_path / "crates" / "trading" / "src" / "strategy" / "config.rs"
-    rust_file.parent.mkdir(parents=True)
-    rust_file.write_text(
-        """
-#[cfg_attr(
-    feature = "python",
-    pyo3::pyclass(
-        module = "nautilus_trader.trading",
-        subclass,
-        from_py_object
-    )
-)]
-pub struct StrategyConfig {}
-""".strip(),
-        encoding="utf-8",
-    )
-
-    # Act
-    fixups = generate_stubs.collect_rust_class_fixups(tmp_path)
-
-    # Assert
-    assert fixups["StrategyConfig"].subclass is True
-
-
-def test_collect_rust_class_fixups_ignores_subclass_in_pyclass_string_values(
-    tmp_path: Path,
-) -> None:
-    """
-    Test collect rust class fixups ignores subclass in pyclass string values.
-    """
-    # Arrange
-    rust_file = tmp_path / "crates" / "test" / "src" / "config.rs"
-    rust_file.parent.mkdir(parents=True)
-    rust_file.write_text(
-        """
-#[cfg_attr(
-    feature = "python",
-    pyo3::pyclass(
-        module = "nautilus_trader.adapters.subclass",
-        name = "SubclassNamedConfig",
-        from_py_object
-    )
-)]
-pub struct RustConfig {}
-""".strip(),
-        encoding="utf-8",
-    )
-
-    # Act
-    fixups = generate_stubs.collect_rust_class_fixups(tmp_path)
-
-    # Assert
-    assert fixups["RustConfig"].python_name == "SubclassNamedConfig"
-    assert fixups["RustConfig"].subclass is False
-
-
-def test_remove_final_from_subclassable_classes() -> None:
-    """
-    Test remove final from subclassable classes.
-    """
-    # Arrange
-    content = """
-@typing.final
-class StrategyConfig:
-    pass
-
-@typing.final
-class NonSubclassable:
-    pass
-""".strip()
-
-    fixups = {
-        "StrategyConfig": generate_stubs.ClassMethodFixup(subclass=True),
-        "NonSubclassable": generate_stubs.ClassMethodFixup(subclass=False),
-    }
-
-    # Act
-    updated = generate_stubs.remove_final_from_subclassable_classes(content, fixups)
-
-    # Assert
-    assert "@typing.final\nclass StrategyConfig:" not in updated
-    assert "class StrategyConfig:" in updated
-    assert "@typing.final\nclass NonSubclassable:" in updated
-
-
-def test_apply_rust_class_fixups_restores_properties_and_staticmethods() -> None:
-    """
-    Test apply rust class fixups restores properties and staticmethods.
-    """
-    # Arrange
-    content = """
-@typing.final
-class Sample:
-    def value(self) -> builtins.str: ...
-    def from_str(self, value: builtins.str) -> Sample: ...
-    def get_metadata(
-        self, value: builtins.str
-    ) -> dict: ...
-""".strip()
-
-    fixups = {
-        "Sample": generate_stubs.ClassMethodFixup(
-            getters={"value"},
-            staticmethods={"from_str", "get_metadata"},
-        ),
-    }
-
-    # Act
-    updated = generate_stubs.apply_rust_class_fixups(content, fixups)
-
-    # Assert
-    assert "    @property\n    def value(self) -> builtins.str: ..." in updated
-    assert "    @staticmethod\n    def from_str(value: builtins.str) -> Sample: ..." in updated
-    assert "    @staticmethod\n    def get_metadata(\n        value: builtins.str" in updated
-    assert "def from_str(self, value: builtins.str)" not in updated
-    assert "def get_metadata(\n        self, value: builtins.str" not in updated
-
-
-def test_apply_rust_class_fixups_rewrites_setters_as_property_setters() -> None:
-    """
-    Test apply rust class fixups rewrites setters as property setters.
-    """
-    # Arrange
-    content = """
-class DataActorConfig:
-    @property
-    def actor_id(self) -> model.ActorId | None: ...
-    def set_actor_id(self, actor_id: model.ActorId | None = ...) -> None: ...
-""".strip()
-
-    fixups = {
-        "DataActorConfig": generate_stubs.ClassMethodFixup(
-            getters={"actor_id"},
-            setters={"set_actor_id": "actor_id"},
-        ),
-    }
-
-    # Act
-    updated = generate_stubs.apply_rust_class_fixups(content, fixups)
-
-    # Assert
-    assert "    @actor_id.setter\n    def actor_id(" in updated
-    assert "actor_id: model.ActorId | None) -> None: ..." in updated
-    assert "def set_actor_id" not in updated
-
-
-def test_add_optional_defaults_skips_property_setters() -> None:
-    """
-    Test add optional defaults skips property setters.
-    """
-    # Arrange
-    content = """
-class DataActorConfig:
-    def __init__(self, actor_id: model.ActorId | None) -> None: ...
-    @property
-    def actor_id(self) -> model.ActorId | None: ...
-    @actor_id.setter
-    def actor_id(self, actor_id: model.ActorId | None) -> None: ...
-""".strip()
-
-    # Act
-    updated = generate_stubs.add_optional_defaults(content)
-
-    # Assert
-    assert "def __init__(self, actor_id: model.ActorId | None = ...) -> None: ..." in updated
-    assert "def actor_id(self, actor_id: model.ActorId | None) -> None: ..." in updated
-
-
-def test_apply_rust_class_fixups_injects_missing_deserializers() -> None:
-    """
-    Test apply rust class fixups injects missing deserializers.
-    """
-    # Arrange
-    content = """
-@typing.final
-class Sample:
-    def to_json_bytes(self) -> typing.Any: ...
-
-@typing.final
-class Other:
-    pass
-""".strip()
-
-    fixups = {
-        "Sample": generate_stubs.ClassMethodFixup(
-            injected_staticmethods={
-                "from_json": "    @staticmethod\n    def from_json(data: typing.Any) -> Sample: ...",
-                "from_msgpack": "    @staticmethod\n    def from_msgpack(data: typing.Any) -> Sample: ...",
-            },
-        ),
-    }
-
-    # Act
-    updated = generate_stubs.apply_rust_class_fixups(content, fixups)
-
-    # Assert
-    assert "    @staticmethod\n    def from_json(data: typing.Any) -> Sample: ..." in updated
-    assert "    @staticmethod\n    def from_msgpack(data: typing.Any) -> Sample: ..." in updated
-    assert (
-        "def from_msgpack(data: typing.Any) -> Sample: ...\n\n@typing.final\nclass Other:"
-        in updated
-    )
-    assert updated.index("def from_msgpack(data: typing.Any) -> Sample: ...") < updated.index(
-        "@typing.final\nclass Other:",
-    )
-
-
-def test_apply_rust_class_fixups_suppresses_implementation_detail_methods() -> None:
-    """
-    Test apply rust class fixups suppresses implementation detail methods.
-    """
-    # Arrange
-    content = """
-@typing.final
-class Sample:
-    def __init__(self, value: str) -> None: ...
-    def _safe_constructor(self) -> Sample: ...
-    def __richcmp__(self, other: Sample, op: int) -> typing.Any: ...
-    def __hash__(self) -> int: ...
-    def value(self) -> str: ...
-""".strip()
-
-    fixups = {
-        "Sample": generate_stubs.ClassMethodFixup(
-            getters={"value"},
-        ),
-    }
-
-    # Act
-    updated = generate_stubs.apply_rust_class_fixups(content, fixups)
-
-    # Assert
-    assert "_safe_constructor" not in updated
-    assert "__richcmp__" not in updated
-    assert "__init__" in updated
-    assert "__hash__" in updated
-    assert "@property\n    def value" in updated
-
-
-def test_apply_rust_class_fixups_adds_classmethod_decorator() -> None:
-    """
-    Test apply rust class fixups adds classmethod decorator.
-    """
-    # Arrange
-    content = """
-class PriceType(Enum):
-    Bid = ...
-    Ask = ...
-    def variants(self) -> EnumIterator: ...
-    def from_str(self, data: str) -> PriceType: ...
-""".strip()
-
-    fixups = {
-        "PriceType": generate_stubs.ClassMethodFixup(
-            classmethods={"variants", "from_str"},
-        ),
-    }
-
-    # Act
-    updated = generate_stubs.apply_rust_class_fixups(content, fixups)
-
-    # Assert
-    assert "    @classmethod\n    def variants(cls) -> EnumIterator: ..." in updated
-    assert "    @classmethod\n    def from_str(cls, data: str) -> PriceType: ..." in updated
-    assert "def variants(self)" not in updated
-    assert "def from_str(self," not in updated
-
-
-def test_apply_rust_class_fixups_drops_extra_classmethod_cls_param() -> None:
-    """
-    Test apply rust class fixups drops extra classmethod cls param.
-    """
-    # Arrange
-    content = """
-@typing.final
-class HyperliquidAllMids:
-    def from_json(self, _cls: type, data: typing.Any) -> typing.Any: ...
-""".strip()
-
-    fixups = {
-        "HyperliquidAllMids": generate_stubs.ClassMethodFixup(
-            classmethods={"from_json"},
-        ),
-    }
-
-    # Act
-    updated = generate_stubs.apply_rust_class_fixups(content, fixups)
-
-    # Assert
-    assert "    @classmethod\n    def from_json(cls, data: typing.Any)" in updated
-    assert "_cls" not in updated
-
-
-def test_apply_rust_class_fixups_renames_methods() -> None:
-    """
-    Test apply rust class fixups renames methods.
-    """
-    # Arrange
-    content = """
-@typing.final
-class Currency:
-    @staticmethod
-    def is_commodidity_backed(code: str) -> bool: ...
-    @staticmethod
-    def arbitrum_chain() -> Chain: ...
-""".strip()
-
-    fixups = {
-        "Currency": generate_stubs.ClassMethodFixup(
-            staticmethods={
-                "is_commodity_backed",
-                "is_commodidity_backed",
-                "arbitrum_chain",
-                "ARBITRUM",
-            },
-            renames={
-                "is_commodidity_backed": "is_commodity_backed",
-                "arbitrum_chain": "ARBITRUM",
-            },
-        ),
-    }
-
-    # Act
-    updated = generate_stubs.apply_rust_class_fixups(content, fixups)
-
-    # Assert
-    assert "def is_commodity_backed(code: str) -> bool: ..." in updated
-    assert "is_commodidity_backed" not in updated
-    assert "def ARBITRUM() -> Chain: ..." in updated
-    assert "arbitrum_chain" not in updated
-
-
-def test_normalize_stub_content_strips_builtin_type_qualifiers() -> None:
-    """
-    Test normalize stub content strips builtin type qualifiers.
-    """
-    # Arrange
-    content = """
-import builtins
-import typing
-
-def parse(values: builtins.list[builtins.int]) -> builtins.dict[builtins.str, builtins.bool]: ...
-""".strip()
-
-    # Act
-    updated = generate_stubs.normalize_stub_content(content)
-
-    # Assert
-    assert "import builtins" not in updated
-    assert "def parse(values: list[int]) -> dict[str, bool]: ..." in updated
-    assert "builtins." not in updated
-
-
-def test_normalize_stub_content_preserves_builtins_import_when_still_needed() -> None:
-    """
-    Test normalize stub content preserves builtins import when still needed.
-    """
-    # Arrange
-    content = """
-import builtins
-
-def parse_error() -> builtins.Exception: ...
-""".strip()
-
-    # Act
-    updated = generate_stubs.normalize_stub_content(content)
-
-    # Assert
-    assert "import builtins" in updated
-    assert "builtins.Exception" in updated
-
-
-@pytest.mark.parametrize(
-    ("input_name", "expected"),
-    [
-        ("Cash", "CASH"),
-        ("Margin", "MARGIN"),
-        ("StableSwap", "STABLE_SWAP"),
-        ("WeightedPool", "WEIGHTED_POOL"),
-        ("CLAMEnhanced", "CLAM_ENHANCED"),
-        ("FluidDEX", "FLUID_DEX"),
-        ("UniswapV2", "UNISWAP_V2"),
-        ("PancakeSwapV3", "PANCAKE_SWAP_V3"),
-        ("AerodromeSlipstream", "AERODROME_SLIPSTREAM"),
-        ("NoOrderSide", "NO_ORDER_SIDE"),
-        ("CPAMM", "CPAMM"),
-        ("CLAMM", "CLAMM"),
-        ("L1_MBP", "L1_MBP"),
-        ("L2_MBP", "L2_MBP"),
-        ("Level1", "LEVEL1"),
-        ("BaseX", "BASE_X"),
-        ("A", "A"),
-        ("", ""),
-        ("CASH", "CASH"),
-        ("NO_ORDER_SIDE", "NO_ORDER_SIDE"),
-    ],
-)
-def test_to_screaming_snake_case(input_name: object, expected: object) -> None:
-    """
-    Test to screaming snake case.
-    """
-    assert generate_stubs.to_screaming_snake_case(input_name) == expected
-
-
-def test_rename_enum_variants_transforms_renamed_enums() -> None:
-    """
-    Test rename enum variants transforms renamed enums.
-    """
-    # Arrange
-    content = """
-class AccountType(Enum):
-    Cash = ...
-    Margin = ...
-    Betting = ...
-
-    def __init__(self, value: typing.Any) -> None: ...
-    @property
-    def name(self) -> str: ...
-
-class OtherClass:
-    def method(self) -> None: ...
-""".strip()
-    renamed_enums = {"AccountType"}
-
-    # Act
-    updated = generate_stubs.rename_enum_variants(content, renamed_enums)
-
-    # Assert
-    assert "    CASH = ..." in updated
-    assert "    MARGIN = ..." in updated
-    assert "    BETTING = ..." in updated
-    assert "    Cash" not in updated
-    assert "def __init__" in updated
-    assert "class OtherClass:" in updated
-
-
-def test_rename_enum_variants_skips_non_renamed_enums() -> None:
-    """
-    Test rename enum variants skips non renamed enums.
-    """
-    # Arrange
-    content = """
-class BookType(Enum):
-    L1_MBP = ...
-    L2_MBP = ...
-""".strip()
-    renamed_enums = set()
-
-    # Act
-    updated = generate_stubs.rename_enum_variants(content, renamed_enums)
-
-    # Assert
-    assert updated == content
-
-
-def test_rename_enum_variants_handles_enum_dot_enum_base() -> None:
-    """
-    Test rename enum variants handles enum dot enum base.
-    """
-    # Arrange
-    content = """
-class HyperliquidProductType(enum.Enum):
-    Perp = ...
-    Spot = ...
-
-    def __init__(self, value: typing.Any) -> None: ...
-""".strip()
-    renamed_enums = {"HyperliquidProductType"}
-
-    # Act
-    updated = generate_stubs.rename_enum_variants(content, renamed_enums)
-
-    # Assert
-    assert "    PERP = ..." in updated
-    assert "    SPOT = ..." in updated
-
-
-def test_rename_enum_variants_handles_multi_word_variants() -> None:
-    """
-    Test rename enum variants handles multi word variants.
-    """
-    # Arrange
-    content = """
-class DexType(Enum):
-    AerodromeSlipstream = ...
-    UniswapV2 = ...
-    PancakeSwapV3 = ...
-    FluidDEX = ...
-    CLAMEnhanced = ...
-""".strip()
-    renamed_enums = {"DexType"}
-
-    # Act
-    updated = generate_stubs.rename_enum_variants(content, renamed_enums)
-
-    # Assert
-    assert "    AERODROME_SLIPSTREAM = ..." in updated
-    assert "    UNISWAP_V2 = ..." in updated
-    assert "    PANCAKE_SWAP_V3 = ..." in updated
-    assert "    FLUID_DEX = ..." in updated
-    assert "    CLAM_ENHANCED = ..." in updated
-
-
-def test_rename_enum_variants_uses_source_variants_for_digit_boundaries() -> None:
-    """
-    Test rename enum variants uses source variants for digit boundaries.
-    """
-    # Arrange
-    content = """
-class Blockchain(Enum):
-    HarmonySharD0 = ...
-    MetalL2 = ...
-""".strip()
-    renamed_enums = {"Blockchain"}
-    renamed_enum_variants = {"Blockchain": ["HarmonyShard0", "Metall2"]}
-
-    # Act
-    updated = generate_stubs.rename_enum_variants(
-        content,
-        renamed_enums,
-        renamed_enum_variants,
-    )
-
-    # Assert
-    assert "    HARMONY_SHARD0 = ..." in updated
-    assert "    METALL2 = ..." in updated
-    assert "    HARMONY_SHAR_D0" not in updated
-    assert "    METAL_L2" not in updated
-
-
-def test_collect_renamed_enums_detects_rename_all(tmp_path: Path) -> None:
-    """
-    Test collect renamed enums detects rename all.
-    """
-    # Arrange
-    rust_file = tmp_path / "crates" / "model" / "src" / "enums.rs"
-    rust_file.parent.mkdir(parents=True)
-    rust_file.write_text(
-        """
-#[cfg_attr(
-    feature = "python",
-    pyo3::pyclass(
-        frozen,
-        eq,
-        eq_int,
-        rename_all = "SCREAMING_SNAKE_CASE",
-    )
-)]
-pub enum AccountType {
-    Cash = 1,
-    Margin = 2,
-}
-
-#[cfg_attr(
-    feature = "python",
-    pyo3::pyclass(frozen, eq, eq_int)
-)]
-pub enum PlainEnum {
-    Foo = 1,
-}
-
-pub struct NotAnEnum {
-    field: u8,
-}
-""".strip(),
-        encoding="utf-8",
-    )
-
-    # Act
-    result = generate_stubs.collect_renamed_enums(tmp_path)
-
-    # Assert
-    assert "AccountType" in result
-    assert "PlainEnum" not in result
-    assert "NotAnEnum" not in result
-
-
-def test_collect_module_constants_detects_m_add(tmp_path: Path) -> None:
-    """
-    Test collect module constants detects m add.
-    """
-    # Arrange
-    mod_rs = tmp_path / "crates" / "core" / "src" / "python" / "mod.rs"
-    mod_rs.parent.mkdir(parents=True)
-    mod_rs.write_text(
-        """
-#[pymodule]
-pub fn core(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add(stringify!(MY_VERSION), MY_VERSION)?;
-    m.add("MY_CONSTANT", crate::MY_CONSTANT)?;
-    m.add("MyException", m.py().get_type::<MyException>())?;
-    Ok(())
-}
-""".strip(),
-        encoding="utf-8",
-    )
-
-    const_rs = tmp_path / "crates" / "core" / "src" / "consts.rs"
-    const_rs.parent.mkdir(parents=True, exist_ok=True)
-    const_rs.write_text(
-        """
-pub static MY_VERSION: &str = "1.0.0";
-pub const MY_CONSTANT: u64 = 42;
-""".strip(),
-        encoding="utf-8",
-    )
-
-    # Act
-    result = generate_stubs.collect_module_constants(tmp_path)
-
-    # Assert
-    assert "core" in result
-    consts = result["core"]
-    names = [c.name for c in consts]
-    assert "MY_VERSION" in names
-    assert "MY_CONSTANT" in names
-    assert "MyException" not in names
-    assert consts[names.index("MY_VERSION")].python_type == "str"
-    assert consts[names.index("MY_CONSTANT")].python_type == "int"
-
-
-def test_collect_module_constants_uses_adapter_package_path(tmp_path: Path) -> None:
-    """
-    Test collect module constants uses adapter package path.
-    """
-    # Arrange
-    mod_rs = tmp_path / "crates" / "adapters" / "polymarket" / "src" / "python" / "mod.rs"
-    mod_rs.parent.mkdir(parents=True)
-    mod_rs.write_text(
-        """
-#[pymodule]
-pub fn polymarket(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add(stringify!(POLYMARKET), POLYMARKET)?;
-    Ok(())
-}
-""".strip(),
-        encoding="utf-8",
-    )
-
-    const_rs = tmp_path / "crates" / "adapters" / "polymarket" / "src" / "common" / "consts.rs"
-    const_rs.parent.mkdir(parents=True, exist_ok=True)
-    const_rs.write_text(
-        """
-pub const POLYMARKET: &str = "POLYMARKET";
-""".strip(),
-        encoding="utf-8",
-    )
-
-    # Act
-    result = generate_stubs.collect_module_constants(tmp_path)
-
-    # Assert
-    assert "adapters.polymarket" in result
-    assert "polymarket" not in result
-
-
-@pytest.mark.parametrize("python_type", ["str", "model.ClientId", "model.Venue"])
-@pytest.mark.parametrize("has_model_import", [False, True])
-def test_inject_module_constants_imports_model_types(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    python_type: str,
-    has_model_import: bool,
-) -> None:
+def test_assemble_package_exports_requires_adapter_all(tmp_path: Path) -> None:
     """
-    Test injected constants import model types without duplicate imports.
+    Reject an adapter facade that omits its public export list.
     """
-    stub = tmp_path / "adapters" / "example" / "__init__.pyi"
+    root = tmp_path / "nautilus_trader"
+    facade = root / "adapters" / "example"
+    facade.mkdir(parents=True)
+    (root / "__init__.py").touch()
+    (facade / "__init__.py").touch()
+    generated = tmp_path / "generated"
+    stub = generated / "adapters" / "example" / "__init__.pyi"
     stub.parent.mkdir(parents=True)
-    model_import = "from nautilus_trader import model"
-    imports = f"{model_import}\n\n" if has_model_import else ""
-    stub.write_text(f"{imports}__all__ = []\n", encoding="utf-8")
-    monkeypatch.setattr(
-        generate_stubs,
-        "collect_module_constants",
-        lambda _: {"adapters.example": [generate_stubs.ModuleConstant("EXAMPLE", python_type)]},
+    stub.write_text('__all__ = ["Internal"]\nclass Internal: ...\n', encoding="utf-8")
+
+    with pytest.raises(
+        ValueError,
+        match=r"^nautilus_trader\.adapters\.example\.__all__: adapter facade must define __all__$",
+    ):
+        generate_stubs._assemble_package_exports(root, generated)
+
+
+def test_assemble_package_exports_preserves_annotation_import(tmp_path: Path) -> None:
+    """
+    Retain a private import alias referenced by a public variable annotation.
+    """
+    root = tmp_path / "nautilus_trader"
+    root.mkdir()
+    (root / "__init__.py").write_text(
+        "from datetime import timedelta as _timedelta\n"
+        "DEFAULT_TIMEOUT: _timedelta = _timedelta(seconds=5)\n",
+        encoding="utf-8",
+    )
+    generated = tmp_path / "generated"
+
+    generate_stubs._assemble_package_exports(root, generated)
+
+    tree = ast.parse((generated / "__init__.pyi").read_text(encoding="utf-8"))
+    assert [ast.unparse(node) for node in tree.body] == [
+        "from datetime import timedelta as _timedelta",
+        "DEFAULT_TIMEOUT: _timedelta",
+        "__all__ = ['DEFAULT_TIMEOUT']",
+    ]
+
+
+@pytest.mark.parametrize("all_target", ["__all__", "__all__: list[str]"])
+def test_assemble_package_exports_preserves_wrapped_reexport(
+    tmp_path: Path,
+    all_target: str,
+) -> None:
+    """
+    Match a wrapped explicit import while applying the adapter's exact export list.
+    """
+    root = tmp_path / "nautilus_trader"
+    facade = root / "adapters" / "example"
+    facade.mkdir(parents=True)
+    (root / "__init__.py").touch()
+    reexport = "from nautilus_trader.adapters.example.provider import (\n    Public as Public,\n)\n"
+    (facade / "__init__.py").write_text(
+        reexport + f'\n{all_target} = ["CONSTANT", "Public"]\n',
+        encoding="utf-8",
+    )
+    (facade / "provider.py").write_text("def Public(): ...\n", encoding="utf-8")
+    generated = tmp_path / "generated"
+    stub = generated / "adapters" / "example" / "__init__.pyi"
+    stub.parent.mkdir(parents=True)
+    stub.write_text(
+        reexport + '\n__all__ = ["CONSTANT", "Internal", "Public"]\n'
+        "\nCONSTANT: str\n\nclass Internal: ...\n",
+        encoding="utf-8",
     )
 
-    generate_stubs.inject_module_constants(tmp_path, tmp_path)
+    generate_stubs._assemble_package_exports(root, generated)
 
-    content = stub.read_text(encoding="utf-8")
-    expected_imports = int(has_model_import or python_type.startswith("model."))
-    assert content.count(model_import) == expected_imports
-    assert f"EXAMPLE: {python_type}\n" in content
-    assert ast.literal_eval(
-        next(node.value for node in ast.parse(content).body if isinstance(node, ast.Assign)),
-    ) == ["EXAMPLE"]
+    assert stub.read_text(encoding="utf-8") == (
+        reexport + "\n__all__ = [\n    'CONSTANT',\n    'Public',\n]\n"
+        "\nCONSTANT: str\n\nclass Internal: ...\n"
+    )
+
+
+def test_publish_stubs_preserves_handwritten_stub(tmp_path: Path) -> None:
+    """
+    Refuse to overwrite a handwritten file at a generated stub path.
+    """
+    generated = tmp_path / "generated"
+    generated.mkdir()
+    (generated / "__init__.pyi").write_text(generate_stubs.STUB_HEADER, encoding="utf-8")
+    root = tmp_path / "nautilus_trader"
+    root.mkdir()
+    stub = root / "__init__.pyi"
+    stub.write_text("class Handwritten: ...\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match=r"^Cannot overwrite handwritten stub "):
+        generate_stubs._publish_stubs(generated, root)
+
+    assert stub.read_text(encoding="utf-8") == "class Handwritten: ...\n"
 
 
 def test_remove_stale_top_level_adapter_stubs_deletes_generated_aliases(tmp_path: Path) -> None:
@@ -1657,7 +335,7 @@ def test_remove_stale_top_level_adapter_stubs_deletes_generated_aliases(tmp_path
     stale_dir = root / "polymarket"
     stale_dir.mkdir()
     stale_init = stale_dir / "__init__.pyi"
-    stale_init.write_text("class Polymarket: ...\n", encoding="utf-8")
+    stale_init.write_text(generate_stubs.STUB_HEADER + "class Polymarket: ...\n", encoding="utf-8")
 
     (adapters_dir / "bybit").mkdir()
     (adapters_dir / "bybit" / "__init__.pyi").write_text("class Bybit: ...\n", encoding="utf-8")
@@ -1674,102 +352,16 @@ def test_remove_stale_top_level_adapter_stubs_deletes_generated_aliases(tmp_path
     assert non_stale_dir.exists()
 
 
-def test_sync_adapter_all_exports_copies_runtime_all_into_stub(tmp_path: Path) -> None:
+def test_package_exports_rejects_duplicate_names(tmp_path: Path) -> None:
     """
-    Test sync adapter all exports copies runtime all into stub.
+    Reject a facade that repeats a name in its declared export list.
     """
-    # Arrange: runtime facade declares a curated __all__; stub has the raw generated one.
     root = tmp_path / "nautilus_trader"
-    adapter_dir = root / "adapters" / "bybit"
-    adapter_dir.mkdir(parents=True)
-    (adapter_dir / "__init__.py").write_text(
-        """
-from nautilus_trader._libnautilus.bybit import *  # noqa: F403
+    root.mkdir()
+    (root / "__init__.py").write_text("__all__ = ['A', 'A']\n", encoding="utf-8")
 
-__all__ = [
-    "BYBIT",
-    "BybitDataClientConfig",
-]
-""".lstrip(),
-        encoding="utf-8",
-    )
-    (adapter_dir / "__init__.pyi").write_text(
-        """
-__all__ = [
-    "BYBIT",
-    "BybitDataClientConfig",
-    "BybitHttpClient",
-    "BybitWebSocketClient",
-]
-
-
-class BybitDataClientConfig: ...
-class BybitHttpClient: ...
-class BybitWebSocketClient: ...
-BYBIT: str
-""".lstrip(),
-        encoding="utf-8",
-    )
-
-    # Act
-    generate_stubs.sync_adapter_all_exports(root)
-
-    # Assert
-    stub = (adapter_dir / "__init__.pyi").read_text(encoding="utf-8")
-    exported = ast.literal_eval(
-        next(
-            node.value
-            for node in ast.parse(stub).body
-            if isinstance(node, ast.Assign)
-            and any(
-                isinstance(target, ast.Name) and target.id == "__all__" for target in node.targets
-            )
-        ),
-    )
-    assert exported == ["BYBIT", "BybitDataClientConfig"]
-    # Definitions for non-exported members remain for explicit typed imports.
-    assert "class BybitHttpClient: ..." in stub
-
-
-def test_sync_adapter_all_exports_rejects_runtime_name_absent_from_stub(tmp_path: Path) -> None:
-    """
-    Test sync adapter all exports rejects runtime name absent from stub.
-    """
-    # Arrange: runtime exports a name the stub does not define or import.
-    root = tmp_path / "nautilus_trader"
-    adapter_dir = root / "adapters" / "binance"
-    adapter_dir.mkdir(parents=True)
-    (adapter_dir / "__init__.py").write_text(
-        """
-__all__ = ["BINANCE", "MissingSymbol"]
-""".lstrip(),
-        encoding="utf-8",
-    )
-    (adapter_dir / "__init__.pyi").write_text(
-        """
-__all__ = ["BINANCE"]
-
-BINANCE: str
-""".lstrip(),
-        encoding="utf-8",
-    )
-
-    # Act / Assert
-    with pytest.raises(ValueError, match=r"runtime __all__ names missing from stub"):
-        generate_stubs.sync_adapter_all_exports(root)
-
-
-def test_read_runtime_all_rejects_non_static_or_duplicated_list(tmp_path: Path) -> None:
-    """
-    Test read runtime all rejects non static or duplicated list.
-    """
-    # Arrange
-    runtime_path = tmp_path / "__init__.py"
-    runtime_path.write_text("__all__ = ['A', 'A', 'B']\n", encoding="utf-8")
-
-    # Act / Assert
-    with pytest.raises(ValueError, match=r"__all__ must not contain duplicates"):
-        generate_stubs._read_runtime_all(runtime_path)
+    with pytest.raises(ValueError, match=r"nautilus_trader\.__all__ must not contain duplicates"):
+        generate_stubs._assemble_package_exports(root, tmp_path / "generated")
 
 
 def test_generated_stubs_do_not_expose_top_level_adapter_packages() -> None:
@@ -1789,53 +381,6 @@ def test_generated_stubs_do_not_expose_top_level_adapter_packages() -> None:
 
     # Assert
     assert not exposed
-
-
-def test_add_names_to_all_inserts_sorted() -> None:
-    """
-    Test add names to all inserts sorted.
-    """
-    # Arrange
-    content = """
-__all__ = [
-    "Bravo",
-    "Delta",
-]
-""".strip()
-
-    # Act
-    updated = generate_stubs._add_names_to_all(content, ["Alpha", "Charlie"])
-
-    # Assert
-    assert '"Alpha"' in updated
-    assert '"Charlie"' in updated
-    names = re.findall(r'"(\w+)"', updated)
-    assert names == sorted(names)
-
-
-def test_insert_constants_after_all() -> None:
-    """
-    Test insert constants after all.
-    """
-    # Arrange
-    content = """
-__all__ = [
-    "Foo",
-]
-
-class Foo:
-    pass
-""".strip()
-
-    # Act
-    updated = generate_stubs._insert_constants_after_all(content, "MY_CONST: int")
-
-    # Assert
-    assert "MY_CONST: int" in updated
-    all_pos = updated.index("__all__")
-    const_pos = updated.index("MY_CONST: int")
-    class_pos = updated.index("class Foo:")
-    assert all_pos < const_pos < class_pos
 
 
 def test_binance_stub_exposes_python_migration_surface() -> None:
@@ -1912,102 +457,10 @@ def test_binance_stub_exposes_python_migration_surface() -> None:
         assert function.body[0].value.value is Ellipsis
 
 
-def test_fix_enum_defaults_in_signatures() -> None:
-    """
-    Test fix enum defaults in signatures.
-    """
-    # Arrange
-    content = """
-class AggregationSource(Enum):
-    EXTERNAL = ...
-    INTERNAL = ...
-
-class BarType(Enum):
-    Standard = ...
-    Composite = ...
-
-    def __init__(
-        self,
-        instrument_id: InstrumentId,
-        spec: BarSpecification,
-        aggregation_source: AggregationSource = AggregationSource.External,
-    ) -> None: ...
-
-class Strategy:
-    def __init__(
-        self,
-        time_in_force: model.TimeInForce = model.TimeInForce.Gtc,
-    ) -> None: ...
-""".strip()
-    renamed_enums = {"AggregationSource", "TimeInForce"}
-
-    # Act
-    updated = generate_stubs.fix_enum_defaults_in_signatures(content, renamed_enums)
-
-    # Assert
-    assert "AggregationSource.EXTERNAL" in updated
-    assert "AggregationSource.External" not in updated
-    assert "model.TimeInForce.GTC" in updated
-    assert "model.TimeInForce.Gtc" not in updated
-    # Non-renamed enum variants unchanged
-    assert "Standard = ..." in updated
-
-
-def test_elide_forward_class_defaults_in_signatures() -> None:
-    """
-    Test elide forward class defaults in signatures.
-    """
-    content = """
-class Client:
-    def __init__(self, network: DydxNetwork = DydxNetwork.MAINNET) -> None: ...
-
-    @staticmethod
-    def from_env(
-        environment: HyperliquidEnvironment = HyperliquidEnvironment.MAINNET,
-        book_type: model.BookType = model.BookType.L1_MBP,
-    ) -> Client: ...
-
-class DydxNetwork(Enum):
-    MAINNET = ...
-
-class HyperliquidEnvironment(Enum):
-    MAINNET = ...
-""".strip()
-
-    updated = generate_stubs.elide_forward_class_defaults_in_signatures(content)
-
-    assert "network: DydxNetwork = ..." in updated
-    assert "environment: HyperliquidEnvironment = ..." in updated
-    assert "book_type: model.BookType = model.BookType.L1_MBP" in updated
-    assert "DydxNetwork.MAINNET" not in updated
-    assert "HyperliquidEnvironment.MAINNET" not in updated
-
-
-def test_elide_forward_class_defaults_in_signatures_keeps_earlier_local_defaults() -> None:
-    """
-    Test elide forward class defaults in signatures keeps earlier local defaults.
-    """
-    content = """
-class ExampleEnvironment(Enum):
-    MAINNET = ...
-
-class Client:
-    def __init__(
-        self,
-        environment: ExampleEnvironment = ExampleEnvironment.MAINNET,
-    ) -> None: ...
-""".strip()
-
-    updated = generate_stubs.elide_forward_class_defaults_in_signatures(content)
-
-    assert "environment: ExampleEnvironment = ExampleEnvironment.MAINNET" in updated
-
-
 STUB_ROOT = WORKSPACE_ROOT / "python" / "nautilus_trader"
 
 STUB_ENUM_CLASS_RE = re.compile(r"^class\s+(\w+)\s*\(\s*(?:enum\.)?Enum\s*\)\s*:")
 STUB_VARIANT_RE = re.compile(r"^\s+([A-Za-z_]\w*)\s*=\s*\.\.\.")
-STUB_CONFIG_CLASS_RE = re.compile(r"^class\s+([A-Za-z_]\w*Config)\b", re.MULTILINE)
 RUST_CONFIG_STRUCT_RE = re.compile(
     r"^\s*pub\s+struct\s+([A-Za-z_]\w*Config)\b",
     re.MULTILINE,
@@ -2195,9 +648,6 @@ def _parse_stub_enum_variants(stub_root: Path) -> dict[str, list[str]]:
     return result
 
 
-SCREAMING_SNAKE_RE = re.compile(r"^[A-Z][A-Z0-9]*(_[A-Z0-9]+)*_?$")
-
-
 def test_live_stub_exposes_native_live_node_config_signature() -> None:
     """
     Test live stub exposes native live node config signature.
@@ -2290,11 +740,13 @@ def test_stub_constructor_matches_runtime(module_name: object, class_name: objec
     )
     methods = {node.name: node for node in stub_class.body if isinstance(node, ast.FunctionDef)}
 
-    assert "__init__" in methods
+    assert "__init__" not in methods
     assert "new" not in methods
     assert "new_session" not in methods
 
-    constructor = methods["__init__"]
+    constructor = methods["__new__"]
+    assert constructor.args.args[0].arg == "cls"
+    assert ast.unparse(constructor.returns) == class_name
     stub_parameters = [argument.arg for argument in constructor.args.args[1:]]
     runtime_signature = inspect.signature(runtime_class)
     runtime_parameters = list(runtime_signature.parameters)
@@ -2672,10 +1124,9 @@ def test_pylist_construction_propagates_pyresult_collections() -> None:
 
 def test_stub_signatures_match_runtime() -> None:
     """
-    Test stub signatures match runtime.
+    Compare generated signatures with inspectable runtime callables.
     """
-    parameter_mismatches = []
-    default_mismatches = []
+    mismatches = []
 
     for stub_path in sorted(STUB_ROOT.rglob("__init__.pyi")):
         relative_package = stub_path.relative_to(STUB_ROOT).parent
@@ -2685,175 +1136,895 @@ def test_stub_signatures_match_runtime() -> None:
         module_name = _module_name_from_stub_path(relative_package)
         module = importlib.import_module(module_name)
         stub_module = ast.parse(stub_path.read_text(encoding="utf-8"))
-        parameter_errors, default_errors = _module_signature_mismatches(
-            module_name,
-            stub_module,
-            module,
-        )
-        parameter_mismatches.extend(parameter_errors)
-        default_mismatches.extend(default_errors)
 
+        mismatches.extend(_signature_mismatches(module_name, stub_module, module))
         for stub_class in (node for node in stub_module.body if isinstance(node, ast.ClassDef)):
             runtime_class = getattr(module, stub_class.name, None)
-            if not isinstance(runtime_class, type):
-                continue
+            if isinstance(runtime_class, type):
+                mismatches.extend(
+                    _signature_mismatches(
+                        f"{module_name}.{stub_class.name}",
+                        stub_class,
+                        runtime_class,
+                    ),
+                )
 
-            parameter_errors, default_errors = _method_signature_mismatches(
-                module_name,
-                stub_class,
-                runtime_class,
-            )
-            parameter_mismatches.extend(parameter_errors)
-            default_mismatches.extend(default_errors)
+    assert mismatches == []
 
-    assert not parameter_mismatches, "Stub parameter mismatches:\n" + "\n".join(
-        parameter_mismatches,
+
+@pytest.mark.parametrize(
+    ("module", "class_name", "callable_name", "parameter", "expected"),
+    [
+        ("common", "Logger", "__new__", "name", "'Python'"),
+        ("common", "DataActor", "subscribe_signal", "name", "''"),
+        ("core", None, "unix_nanos_to_iso8601", "nanos_precision", "True"),
+        ("adapters.okx", None, "get_okx_http_base_url", "region", "None"),
+        ("adapters.okx", None, "get_okx_ws_url_business", "region", "None"),
+        ("adapters.okx", None, "get_okx_ws_url_private", "region", "None"),
+        ("adapters.okx", None, "get_okx_ws_url_public", "region", "None"),
+        ("backtest", "BacktestEngine", "add_venue", "book_type", "model.BookType.L1_MBP"),
+        ("model", "BarType", "__new__", "aggregation_source", "AggregationSource.EXTERNAL"),
+        ("risk", "FixedRiskSizer", "calculate", "commission_rate", "decimal.Decimal(0)"),
+        ("risk", "FixedRiskSizer", "calculate", "exchange_rate", "decimal.Decimal(1)"),
+        ("trading", "DeltaNeutralVolConfig", "__new__", "target_put_delta", "-0.2"),
+        (
+            "trading",
+            "StrategyConfig",
+            "__new__",
+            "market_exit_time_in_force",
+            "model.TimeInForce.GTC",
+        ),
+        ("live", "LiveExecutionEngineConfig", "__new__", "open_check_lookback_mins", "60"),
+        ("live", "_ClientRuntime", "__new__", "capacity", "1024"),
+        ("persistence", "RotationConfig", "scheduled_dates", "timezone", "'UTC'"),
+    ],
+)
+def test_stub_preserves_concrete_defaults(
+    module: str,
+    class_name: str | None,
+    callable_name: str,
+    parameter: str,
+    expected: str,
+) -> None:
+    """
+    Preserve literals and Python-qualified values from binding defaults.
+    """
+    stub = _read_stub(*module.split("."))
+    owner = _stub_class(stub, class_name) if class_name is not None else stub
+    (function,) = _stub_methods_by_name(owner)[callable_name]
+    _, default = _stub_parameters(function.args)[parameter]
+
+    assert default is not None
+    assert ast.unparse(default) == expected
+
+
+@pytest.mark.parametrize(
+    ("adapter", "class_name", "callable_name", "parameter", "annotation"),
+    [
+        ("deribit", "DeribitHttpClient", "__new__", "environment", "DeribitEnvironment"),
+        ("dydx", "DydxHttpClient", "__new__", "network", "DydxNetwork"),
+        (
+            "hyperliquid",
+            "HyperliquidHttpClient",
+            "__new__",
+            "environment",
+            "HyperliquidEnvironment",
+        ),
+        (
+            "hyperliquid",
+            "HyperliquidHttpClient",
+            "from_credentials",
+            "environment",
+            "HyperliquidEnvironment",
+        ),
+        (
+            "hyperliquid",
+            "HyperliquidHttpClient",
+            "from_env",
+            "environment",
+            "HyperliquidEnvironment",
+        ),
+        ("okx", "OKXHttpClient", "__new__", "environment", "OKXEnvironment"),
+    ],
+)
+def test_stub_elides_forward_local_defaults(
+    adapter: str,
+    class_name: str,
+    callable_name: str,
+    parameter: str,
+    annotation: str,
+) -> None:
+    """
+    Preserve optionality when the enum definition follows the class using it.
+    """
+    stub = _read_stub("adapters", adapter)
+    cls = _stub_class(stub, class_name)
+    enum = _stub_class(stub, annotation)
+    (function,) = _stub_methods_by_name(cls)[callable_name]
+    _, default = _stub_parameters(function.args)[parameter]
+
+    assert cls.lineno < enum.lineno
+    assert isinstance(default, ast.Constant)
+    assert default.value is Ellipsis
+
+
+def test_stub_preserves_required_nullable_parameter() -> None:
+    """
+    Keep venue required even though the constructor accepts None.
+    """
+    from nautilus_trader.common import SocketStateChanged
+
+    stub = _stub_class(_read_stub("common"), "SocketStateChanged")
+    (constructor,) = _stub_methods_by_name(stub)["__new__"]
+    venue = next(arg for arg in constructor.args.args if arg.arg == "venue")
+
+    assert ast.unparse(venue.annotation) == "model.Venue | None"
+    assert _stub_parameters(constructor.args)["venue"] == (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        None,
     )
-    assert not default_mismatches, "Stub default mismatches:\n" + "\n".join(default_mismatches)
+    assert (
+        inspect.signature(SocketStateChanged).parameters["venue"].default is inspect.Parameter.empty
+    )
 
 
-def _module_signature_mismatches(module_name: object, stub_module: object, module) -> object:
-    parameter_mismatches = []
-    default_mismatches = []
+def test_generated_account_id_stub_matches_runtime() -> None:
+    """
+    Match the macro-generated identifier declarations to the runtime.
+    """
+    from nautilus_trader.model import AccountId
 
-    for function_name, functions in _stub_methods_by_name(stub_module).items():
-        if len(functions) != 1:
-            continue
+    stub_class = _stub_class(_read_stub("model"), "AccountId")
+    methods = _stub_methods_by_name(stub_class)
+    (constructor,) = methods["__new__"]
+    (value,) = methods["value"]
+    (from_str,) = methods["from_str"]
+    assert methods.keys().isdisjoint(
+        {"__init__", "__richcmp__", "_safe_constructor", "safe_constructor"},
+    )
+    assert _signature_mismatches("nautilus_trader.model.AccountId", stub_class, AccountId) == []
+    assert _stub_function_kind(value) == "property"
+    assert [ast.unparse(decorator) for decorator in from_str.decorator_list] == ["staticmethod"]
+    for method in (constructor, from_str):
+        parameter = method.args.args[-1]
+        assert parameter.annotation is not None
+        assert ast.unparse(parameter.annotation) == "str"
+        assert method.returns is not None
+        assert ast.unparse(method.returns) == "AccountId"
+    assert value.returns is not None
+    assert ast.unparse(value.returns) == "str"
 
-        function = functions[0]
-        runtime_function = getattr(module, function_name)
-        try:
-            runtime_signature = inspect.signature(runtime_function)
-        except (TypeError, ValueError):
-            continue
+    account_id = AccountId(value="SIM-001")
+    assert account_id.value == "SIM-001"
+    assert AccountId.from_str(value="SIM-001") == account_id
+    assert account_id.__reduce__() == (AccountId._safe_constructor, (), ("SIM-001",))
+    with pytest.raises(AttributeError):
+        account_id.value = "SIM-002"
 
-        stub_parameters, runtime_parameters = _normalized_parameter_names(
-            _stub_parameter_names(function),
-            list(runtime_signature.parameters),
-        )
-        label = f"{module_name}.{function_name}"
 
-        if stub_parameters != runtime_parameters:
-            parameter_mismatches.append(
-                f"{label}: stub={stub_parameters}, runtime={runtime_parameters}",
+@pytest.mark.parametrize(
+    ("class_name", "value", "constructor_types", "properties"),
+    [
+        (
+            "InstrumentId",
+            "ETH.DERIBIT",
+            ["Symbol", "Venue"],
+            {"symbol": "Symbol", "venue": "Venue", "value": "str"},
+        ),
+        (
+            "OptionSeriesId",
+            "DERIBIT:ETH:USDC:2023-11-14T22:13:20Z",
+            ["str", "str", "str", "int", "InstrumentId | None"],
+            {
+                "venue": "Venue",
+                "underlying": "str",
+                "underlying_instrument_id": "InstrumentId",
+                "settlement_currency": "str",
+                "expiration_ns": "int",
+                "value": "str",
+            },
+        ),
+        (
+            "Symbol",
+            "ETH.PERP",
+            ["str"],
+            {"value": "str", "is_composite": "bool", "root": "str", "topic": "str"},
+        ),
+        ("TradeId", "T-123456", ["str"], {"value": "str"}),
+    ],
+)
+def test_handwritten_identifier_stubs_match_runtime(
+    class_name: str,
+    value: str,
+    constructor_types: list[str],
+    properties: dict[str, str],
+) -> None:
+    """
+    Match identifier constructors, factories, and read-only properties to the runtime.
+    """
+    model = importlib.import_module("nautilus_trader.model")
+    runtime_class = getattr(model, class_name)
+    stub_class = _stub_class(_read_stub("model"), class_name)
+    methods = _stub_methods_by_name(stub_class)
+    (constructor,) = methods["__new__"]
+    (from_str,) = methods["from_str"]
+
+    assert methods.keys().isdisjoint(
+        {"__init__", "__richcmp__", "_safe_constructor", "safe_constructor"},
+    )
+    mismatches = _signature_mismatches(
+        f"nautilus_trader.model.{class_name}",
+        stub_class,
+        runtime_class,
+    )
+    assert mismatches == []
+    assert [ast.unparse(arg.annotation) for arg in constructor.args.args[1:]] == constructor_types
+    assert ast.unparse(constructor.returns) == class_name
+    assert ast.unparse(from_str.args.args[0].annotation) == "str"
+    assert ast.unparse(from_str.returns) == class_name
+    assert [ast.unparse(decorator) for decorator in from_str.decorator_list] == ["staticmethod"]
+
+    instance = runtime_class.from_str(value=value)
+
+    for name, annotation in properties.items():
+        (getter,) = methods[name]
+        assert _stub_function_kind(getter) == "property"
+        assert ast.unparse(getter.returns) == annotation
+        with pytest.raises(AttributeError):
+            setattr(instance, name, getattr(instance, name))
+
+
+def test_option_series_stub_preserves_reference_defaults() -> None:
+    """
+    Preserve the optional reference instrument on both construction paths.
+    """
+    stub_class = _stub_class(_read_stub("model"), "OptionSeriesId")
+    methods = _stub_methods_by_name(stub_class)
+    (constructor,) = methods["__new__"]
+    (from_expiry,) = methods["from_expiry"]
+
+    assert [ast.unparse(decorator) for decorator in from_expiry.decorator_list] == ["staticmethod"]
+    assert [ast.unparse(arg.annotation) for arg in from_expiry.args.args] == [
+        "str",
+        "str",
+        "str",
+        "str",
+        "InstrumentId | None",
+    ]
+    assert ast.unparse(from_expiry.returns) == "OptionSeriesId"
+    for method in (constructor, from_expiry):
+        assert method.args.args[-1].arg == "underlying_instrument_id"
+        (default,) = method.args.defaults
+        assert isinstance(default, ast.Constant)
+        assert default.value is None
+
+
+@pytest.mark.parametrize(
+    ("class_name", "constructor_types", "parameter_name", "expected_default"),
+    [
+        ("FixedTickScheme", ["str", "int", "Price | None"], "increment", None),
+        (
+            "TieredTickScheme",
+            ["str", "typing.Sequence[tuple[float, float, float]]", "int", "int"],
+            "max_ticks_per_tier",
+            100,
+        ),
+    ],
+)
+def test_tick_scheme_stub_defaults_match_runtime(
+    class_name: str,
+    constructor_types: list[str],
+    parameter_name: str,
+    expected_default: int | None,
+) -> None:
+    """
+    Preserve concrete constructor and price method defaults in the stub.
+    """
+    model = importlib.import_module("nautilus_trader.model")
+    runtime_class = getattr(model, class_name)
+    methods = _stub_methods_by_name(_stub_class(_read_stub("model"), class_name))
+    (constructor,) = methods["__new__"]
+    (default,) = constructor.args.defaults
+
+    assert "__init__" not in methods
+    assert [ast.unparse(arg.annotation) for arg in constructor.args.args[1:]] == constructor_types
+    assert ast.unparse(constructor.returns) == class_name
+    assert constructor.args.args[-1].arg == parameter_name
+    assert ast.literal_eval(default) == expected_default
+    assert inspect.signature(runtime_class).parameters[parameter_name].default == expected_default
+
+    for name in ("next_bid_price", "next_ask_price"):
+        (method,) = methods[name]
+        (default,) = method.args.defaults
+        assert method.args.args[-1].arg == "n"
+        assert ast.literal_eval(default) == 0
+        assert inspect.signature(getattr(runtime_class, name)).parameters["n"].default == 0
+
+
+@pytest.mark.parametrize("method_name", ["next_bid_price", "next_ask_price"])
+@pytest.mark.parametrize("remove_keyword_only", [False, True])
+def test_significant_figures_price_parameter_kinds(
+    method_name: str,
+    remove_keyword_only: bool,
+) -> None:
+    """
+    Require price_precision to be keyword-only and detect a lost separator.
+    """
+    model = importlib.import_module("nautilus_trader.model")
+    stub_class = _stub_class(_read_stub("model"), "SignificantFiguresTickScheme")
+    (method,) = _stub_methods_by_name(stub_class)[method_name]
+    if remove_keyword_only:
+        method.args.args.extend(method.args.kwonlyargs)
+        method.args.defaults.append(ast.Constant(value=Ellipsis))
+        method.args.kwonlyargs.clear()
+        method.args.kw_defaults.clear()
+
+    label = f"nautilus_trader.model.SignificantFiguresTickScheme.{method_name}"
+    mismatches = _compare_signature(
+        label,
+        method,
+        getattr(model.SignificantFiguresTickScheme, method_name),
+        ignore_receiver=True,
+    )
+
+    if remove_keyword_only:
+        assert mismatches == [
+            f"{label}.price_precision: stub kind POSITIONAL_OR_KEYWORD, runtime kind KEYWORD_ONLY",
+            f"{label}.price_precision: stub default present=True, runtime=False, stub value ...",
+        ]
+    else:
+        assert not mismatches, "\n".join(mismatches)
+        assert len(method.args.kwonlyargs) == 1
+        assert method.args.kwonlyargs[0].arg == "price_precision"
+        assert method.args.kw_defaults == [None]
+
+
+def test_transaction_stub_escapes_keyword_property() -> None:
+    """
+    Keep the stub spelling for the Transaction property exposed as a runtime keyword.
+    """
+    from nautilus_trader.model import Transaction
+
+    transaction = _stub_class(_read_stub("model"), "Transaction")
+    (getter,) = _stub_methods_by_name(transaction)["from_"]
+
+    assert ast.unparse(getter) == "@property\ndef from_(self) -> str:\n    ..."
+    assert inspect.getattr_static(Transaction, "from").__name__ == "from"
+    assert not hasattr(Transaction, "from_")
+
+
+def test_transaction_stub_escapes_keyword_parameter() -> None:
+    """
+    Keep the Transaction constructor signature with the keyword escaped in the stub.
+    """
+    from nautilus_trader.model import Transaction
+
+    transaction = _stub_class(_read_stub("model"), "Transaction")
+    (constructor,) = _stub_methods_by_name(transaction)["__new__"]
+
+    names = [
+        "chain",
+        "hash",
+        "block_hash",
+        "block_number",
+        "from",
+        "to",
+        "gas",
+        "gas_price",
+        "transaction_index",
+        "value",
+    ]
+
+    assert Transaction.__text_signature__ == f"({', '.join(names)})"
+
+    names[4] = "from_"
+    parameters = _stub_parameters(constructor.args)
+    assert list(parameters) == ["cls", *names]
+    assert parameters == dict.fromkeys(
+        ["cls", *names],
+        (inspect.Parameter.POSITIONAL_OR_KEYWORD, None),
+    )
+    assert [ast.unparse(arg.annotation) for arg in constructor.args.args[1:]] == [
+        "Chain",
+        "str",
+        "str",
+        "int",
+        "str",
+        "str",
+        "str",
+        "str",
+        "int",
+        "str",
+    ]
+
+
+def test_candle_direction_stub_escapes_keyword_variant() -> None:
+    """
+    Keep the stub spelling and enum base for the runtime None variant.
+    """
+    from nautilus_trader.indicators import CandleDirection
+
+    stub = _read_stub("indicators")
+    direction = _stub_class(stub, "CandleDirection")
+    variants = [ast.unparse(node) for node in direction.body if isinstance(node, ast.Assign)]
+
+    assert variants == ["Bull = ...", "None_ = ...", "Bear = ..."]
+    assert len(direction.bases) == 1
+    assert ast.unparse(direction.bases[0]) == "enum.Enum"
+    _assert_annotation(stub, direction.bases[0], "enum.Enum", package="nautilus_trader.indicators")
+    assert getattr(CandleDirection, "None") == 0
+    assert not hasattr(CandleDirection, "None_")
+
+
+def test_coinapi_trade_return_annotation() -> None:
+    """
+    Require the CoinAPI trade awaitable annotation and the imports that resolve it.
+    """
+    stub = _read_stub("adapters", "coinapi")
+    loader = _stub_class(stub, "CoinApiDataLoader")
+    signatures = _stub_methods_by_name(loader)["request_trades"]
+
+    assert len(signatures) == 1, "request_trades must have one stub signature"
+    method = signatures[0]
+    assert isinstance(method, ast.FunctionDef), "request_trades must return its awaitable directly"
+    assert ast.unparse(method.returns) == "typing.Awaitable[list[model.TradeTick]]"
+    package = "nautilus_trader.adapters.coinapi"
+    expected = "typing.Awaitable[list[nautilus_trader.model.TradeTick]]"
+    _assert_annotation(stub, method.returns, expected, package=package)
+
+    method.returns = None
+    with pytest.raises(AssertionError, match="Annotation resolved to None"):
+        _assert_annotation(stub, method.returns, expected, package=package)
+
+
+def test_blockchain_pool_snapshot_annotations() -> None:
+    """
+    Resolve both package aliases used by the pool snapshot loader.
+    """
+    stub = _read_stub("adapters", "blockchain")
+    (load_snapshot,) = _stub_methods_by_name(stub)["load_pool_snapshot"]
+    parameter = load_snapshot.args.args[0].annotation
+    package = "nautilus_trader.adapters.blockchain"
+
+    assert ast.unparse(parameter) == "infrastructure.PostgresConnectOptions"
+    assert ast.unparse(load_snapshot.returns) == "model.PoolSnapshot | None"
+    _assert_annotation(
+        stub,
+        parameter,
+        "nautilus_trader.infrastructure.PostgresConnectOptions",
+        package=package,
+    )
+    _assert_annotation(
+        stub,
+        load_snapshot.returns,
+        "nautilus_trader.model.PoolSnapshot | None",
+        package=package,
+    )
+
+
+def test_coinapi_config_properties_match_runtime() -> None:
+    """
+    Require the complete read-only property surface and its generated types.
+    """
+    from nautilus_trader.adapters.coinapi import CoinApiDataClientConfig
+    from nautilus_trader.adapters.coinapi import CoinApiInstrumentSelection
+    from nautilus_trader.model import InstrumentId
+
+    instrument_id = InstrumentId.from_str("BTC-USD.COINBASE")
+    selection = CoinApiInstrumentSelection("COINBASE", [instrument_id])
+    config = CoinApiDataClientConfig(instruments=[selection], min_request_interval_ms=43)
+    stub = _read_stub("adapters", "coinapi")
+
+    expected_properties = [
+        (
+            config,
+            {
+                "base_url_http": "str | None",
+                "base_url_ws": "str | None",
+                "book_snapshot_timeout_secs": "int",
+                "credit_budget": "int",
+                "has_proxy_url": "bool",
+                "http_timeout_secs": "int",
+                "instruments": "list[CoinApiInstrumentSelection]",
+                "max_concurrent_requests": "int",
+                "max_retries": "int",
+                "min_request_interval_ms": "int | None",
+                "price_precisions": "dict[model.InstrumentId, int]",
+                "retry_delay_initial_ms": "int",
+                "retry_delay_max_ms": "int",
+                "retry_max_elapsed_ms": "int",
+                "transport_backend": "network.TransportBackend",
+            },
+        ),
+        (
+            selection,
+            {
+                "exchange_id": "str",
+                "filter_asset_id": "str | None",
+                "filter_symbol_id": "str | None",
+                "instrument_ids": "list[model.InstrumentId]",
+            },
+        ),
+    ]
+
+    for instance, expected in expected_properties:
+        runtime_class = type(instance)
+        stub_class = _stub_class(stub, runtime_class.__name__)
+        accessors = {
+            name: declarations
+            for name, declarations in _stub_methods_by_name(stub_class).items()
+            if any(_stub_function_kind(node) != "method" for node in declarations)
+        }
+        assert accessors.keys() == expected.keys()
+
+        for name, declarations in accessors.items():
+            (getter,) = declarations
+            assert _stub_function_kind(getter) == "property", name
+            assert getter.returns is not None, name
+            assert ast.unparse(getter.returns) == expected[name], name
+            value = getattr(instance, name)
+            with pytest.raises(AttributeError):
+                setattr(instance, name, value)
+
+    assert config.min_request_interval_ms == 43
+    assert CoinApiDataClientConfig().min_request_interval_ms is None
+
+
+def test_fx_next_start_datetime_annotations() -> None:
+    """
+    Require the input and return annotations to resolve to datetime.datetime.
+    """
+    stub = _read_stub("trading")
+    (function,) = _stub_methods_by_name(stub)["fx_next_start"]
+    assert isinstance(function, ast.FunctionDef), "fx_next_start must return its datetime directly"
+    time_now = next(arg for arg in function.args.args if arg.arg == "time_now")
+
+    package = "nautilus_trader.trading"
+    _assert_annotation(stub, time_now.annotation, "datetime.datetime", package=package)
+    _assert_annotation(stub, function.returns, "datetime.datetime", package=package)
+
+
+def test_catalog_data_type_union_annotations() -> None:
+    """
+    Preserve all catalog selector types in input and output annotations.
+    """
+    stub = _read_stub("persistence")
+    package = "nautilus_trader.persistence"
+    union = (
+        "nautilus_trader.model.NautilusDataType | "
+        "nautilus_trader.model.NautilusRecordType | "
+        "nautilus_trader.model.NautilusInstrumentType"
+    )
+    catalog = _stub_class(stub, "ParquetDataCatalog")
+    (list_data_types,) = _stub_methods_by_name(catalog)["list_data_types"]
+    _assert_annotation(stub, list_data_types.returns, f"list[{union}]", package=package)
+
+    writer = _stub_class(stub, "StreamingFeatherWriter")
+    (get_next_rotation_time,) = _stub_methods_by_name(writer)["get_next_rotation_time"]
+    (data_type,) = (arg for arg in get_next_rotation_time.args.args if arg.arg == "data_type")
+    _assert_annotation(stub, data_type.annotation, union, package=package)
+
+
+def test_catalog_backend_omits_rich_compare_slot() -> None:
+    """
+    Keep the native comparison slot out of the public stub.
+    """
+    from nautilus_trader.persistence import CatalogBackend
+
+    stub_class = _stub_class(_read_stub("persistence"), "CatalogBackend")
+    assert "__richcmp__" not in _stub_methods_by_name(stub_class)
+    assert not hasattr(CatalogBackend, "__richcmp__")
+
+
+@pytest.mark.parametrize("method_name", ["from_json", "from_msgpack"])
+def test_quote_tick_deserializer_annotations(method_name: str) -> None:
+    """
+    Require bytes input and a quote result for both native deserializers.
+    """
+    stub_class = _stub_class(_read_stub("model"), "QuoteTick")
+    (method,) = _stub_methods_by_name(stub_class)[method_name]
+    (data,) = method.args.args
+    assert data.arg == "data"
+    assert ast.unparse(data.annotation) == "bytes"
+    assert ast.unparse(method.returns) == "QuoteTick"
+    assert [ast.unparse(decorator) for decorator in method.decorator_list] == ["staticmethod"]
+
+
+@pytest.mark.parametrize(
+    ("package", "class_name", "method_name", "parameter", "expected"),
+    [
+        (
+            "adapters.blockchain",
+            "BlockchainDataClientConfig",
+            "dex_ids",
+            None,
+            "list[nautilus_trader.model.DexType]",
+        ),
+        (
+            "common",
+            "DataActor",
+            "subscribe_blocks",
+            "chain",
+            "nautilus_trader.model.Blockchain",
+        ),
+        (
+            "common",
+            "DataActor",
+            "unsubscribe_blocks",
+            "chain",
+            "nautilus_trader.model.Blockchain",
+        ),
+    ],
+)
+def test_defi_stub_annotations_resolve_to_model(
+    package: str,
+    class_name: str,
+    method_name: str,
+    parameter: str | None,
+    expected: str,
+) -> None:
+    """
+    Resolve references to DeFi types through their owning stub.
+    """
+    stub = _read_stub(*package.split("."))
+    (method,) = _stub_methods_by_name(_stub_class(stub, class_name))[method_name]
+    annotation = method.returns
+    if parameter is not None:
+        annotation = next(arg.annotation for arg in method.args.args if arg.arg == parameter)
+
+    _assert_annotation(stub, annotation, expected, package=f"nautilus_trader.{package}")
+
+
+def test_stub_annotation_resolves_relative_import() -> None:
+    """
+    Resolve an equivalent relative type import in an adapter stub.
+    """
+    stub = ast.parse("from ... import model")
+    annotation = ast.parse("list[model.TradeTick]", mode="eval").body
+
+    _assert_annotation(
+        stub,
+        annotation,
+        "list[nautilus_trader.model.TradeTick]",
+        package="nautilus_trader.adapters.coinapi",
+    )
+
+
+def test_stub_new_rejects_optional_required_argument() -> None:
+    """
+    Detect a default added to a required constructor argument.
+    """
+    model = importlib.import_module("nautilus_trader.model")
+    stub_class = _stub_class(_read_stub("model"), "AccountBalance")
+    (constructor,) = _stub_methods_by_name(stub_class)["__new__"]
+    label = "nautilus_trader.model.AccountBalance"
+
+    assert _signature_mismatches(label, stub_class, model.AccountBalance) == []
+
+    constructor.args.defaults.append(ast.Constant(Ellipsis))
+
+    assert _signature_mismatches(label, stub_class, model.AccountBalance) == [
+        f"{label}.__new__.free: stub default present=True, runtime=False, stub value ...",
+    ]
+
+
+def _read_stub(*parts: str) -> ast.Module:
+    return ast.parse(STUB_ROOT.joinpath(*parts, "__init__.pyi").read_text(encoding="utf-8"))
+
+
+def _stub_class(stub: ast.Module, name: str) -> ast.ClassDef:
+    return next(node for node in stub.body if isinstance(node, ast.ClassDef) and node.name == name)
+
+
+def _assert_annotation(
+    stub: ast.Module,
+    node: ast.expr | None,
+    expected: str,
+    *,
+    package: str,
+) -> None:
+    imports = {}
+    module_imports = {}
+
+    for statement in stub.body:
+        if isinstance(statement, ast.Import):
+            for alias in statement.names:
+                root = alias.name.split(".")[0]
+                name = alias.asname or root
+                module_imports[name] = alias.name
+                imports[name] = alias.name if alias.asname else root
+        elif isinstance(statement, ast.ImportFrom):
+            source = "." * statement.level + (statement.module or "")
+            module = importlib.util.resolve_name(source, package)
+            imports.update(
+                (alias.asname or alias.name, f"{module}.{alias.name}") for alias in statement.names
             )
+
+    class QualifyNames(ast.NodeTransformer):
+        def visit_Name(self, name: ast.Name) -> ast.expr:
+            if name.id == "list" and name.id not in imports:
+                return name
+
+            assert name.id in imports, f"Missing import for annotation name {name.id}"
+            if name.id in module_imports:
+                importlib.import_module(module_imports[name.id])
+
+            return ast.parse(imports[name.id], mode="eval").body
+
+    resolved = ast.unparse(QualifyNames().visit(node)) if node is not None else None
+    assert resolved == expected, f"Annotation resolved to {resolved!r}, expected {expected}"
+
+
+def _signature_mismatches(
+    label: str,
+    stub: ast.ClassDef | ast.Module,
+    runtime: object,
+) -> list[str]:
+    mismatches = []
+    is_class = isinstance(stub, ast.ClassDef)
+    for name, functions in _stub_methods_by_name(stub).items():
+        is_constructor = is_class and name in {"__init__", "__new__"}
+        if name.startswith("__") and not is_constructor:
             continue
 
-        for name, stub_default in _concrete_stub_defaults(function).items():
-            runtime_default = runtime_signature.parameters[name].default
-            if runtime_default is Ellipsis:
+        methods = [function for function in functions if _stub_function_kind(function) == "method"]
+        if not methods:
+            continue
+
+        callable_name = f"{label}.{name}"
+        if len(methods) != 1:
+            mismatches.append(f"{callable_name}: multiple stub signatures")
+            continue
+
+        function = methods[0]
+        decorators = {ast.unparse(decorator) for decorator in function.decorator_list}
+
+        if is_class and not is_constructor:
+            stub_kind = next(
+                (kind for kind in ("classmethod", "staticmethod") if kind in decorators),
+                "instance method",
+            )
+            runtime_kind = _runtime_binding_kind(runtime, name)
+            if stub_kind != runtime_kind:
+                mismatches.append(
+                    f"{callable_name}: stub binding {stub_kind}, runtime binding {runtime_kind}",
+                )
                 continue
 
-            if runtime_default is inspect.Parameter.empty or stub_default != runtime_default:
-                default_mismatches.append(
-                    f"{label}.{name}: stub={stub_default!r}, runtime={runtime_default!r}",
-                )
-
-    return parameter_mismatches, default_mismatches
-
-
-def _method_signature_mismatches(
-    module_name: object,
-    stub_class: object,
-    runtime_class: object,
-) -> object:
-    parameter_mismatches = []
-    default_mismatches = []
-
-    for method_name, methods in _stub_methods_by_name(stub_class).items():
-        if len(methods) != 1 or (method_name.startswith("__") and method_name != "__init__"):
-            continue
-
-        method = methods[0]
-        decorators = {ast.unparse(decorator) for decorator in method.decorator_list}
-        if "property" in decorators or any(
-            decorator.endswith(".setter") for decorator in decorators
-        ):
-            continue
-
-        runtime_method = (
-            runtime_class
-            if method_name == "__init__"
-            else getattr(runtime_class, method_name, None)
+        callable_at_runtime = runtime if is_constructor else getattr(runtime, name, None)
+        mismatches.extend(
+            _compare_signature(
+                callable_name,
+                function,
+                callable_at_runtime,
+                ignore_receiver=is_constructor or (is_class and "staticmethod" not in decorators),
+            ),
         )
-        try:
-            runtime_signature = inspect.signature(runtime_method)
-        except (TypeError, ValueError):
-            continue
 
-        stub_parameters, runtime_parameters = _normalized_parameter_names(
-            _stub_parameter_names(method),
-            list(runtime_signature.parameters),
+    return mismatches
+
+
+def _runtime_binding_kind(runtime_class: object, name: str) -> str:
+    descriptor = inspect.getattr_static(runtime_class, name, None)
+    if isinstance(descriptor, (classmethod, ClassMethodDescriptorType)):
+        return "classmethod"
+
+    if isinstance(descriptor, staticmethod):
+        return "staticmethod"
+
+    return "instance method"
+
+
+def _compare_signature(
+    label: str,
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+    runtime: object,
+    *,
+    ignore_receiver: bool,
+) -> list[str]:
+    try:
+        runtime_parameters = dict(inspect.signature(runtime).parameters)
+    except (TypeError, ValueError):
+        return []
+
+    stub_parameters = _stub_parameters(function.args)
+    if ignore_receiver:
+        stub_first = next(iter(stub_parameters), None)
+        if stub_first not in {"self", "cls"}:
+            return [f"{label}: missing stub receiver"]
+
+        stub_parameters.pop(stub_first)
+
+        runtime_first = next(iter(runtime_parameters), None)
+        if runtime_first in {"self", "cls"}:
+            runtime_parameters.pop(runtime_first)
+
+    if list(stub_parameters) != list(runtime_parameters):
+        return [
+            f"{label}: stub parameters {list(stub_parameters)}, runtime {list(runtime_parameters)}",
+        ]
+
+    mismatches = []
+
+    for name, (kind, default) in stub_parameters.items():
+        parameter = runtime_parameters[name]
+        key = f"{label}.{name}"
+        if kind != parameter.kind:
+            mismatches.append(f"{key}: stub kind {kind.name}, runtime kind {parameter.kind.name}")
+
+        mismatch = _default_mismatch(key, default, parameter.default)
+        if mismatch:
+            mismatches.append(mismatch)
+
+    return mismatches
+
+
+def _default_mismatch(label: str, stub_default: ast.expr | None, runtime_default: object) -> str:
+    stub_has_default = stub_default is not None
+    runtime_has_default = runtime_default is not inspect.Parameter.empty
+    if stub_has_default != runtime_has_default:
+        mismatch = (
+            f"{label}: stub default present={stub_has_default}, runtime={runtime_has_default}"
         )
-        label = f"{module_name}.{stub_class.name}.{method_name}"
 
-        if stub_parameters != runtime_parameters:
-            parameter_mismatches.append(
-                f"{label}: stub={stub_parameters}, runtime={runtime_parameters}",
-            )
-            continue
+        if stub_default is not None:
+            mismatch += f", stub value {ast.unparse(stub_default)}"
 
-        for name, stub_default in _concrete_stub_defaults(method).items():
-            runtime_default = runtime_signature.parameters[name].default
-            if runtime_default is Ellipsis:
-                continue
+        return mismatch
 
-            if runtime_default is inspect.Parameter.empty or stub_default != runtime_default:
-                default_mismatches.append(
-                    f"{label}.{name}: stub={stub_default!r}, runtime={runtime_default!r}",
-                )
+    if stub_default is None or runtime_default is Ellipsis:
+        return ""
 
-    return parameter_mismatches, default_mismatches
+    try:
+        value = ast.literal_eval(stub_default)
+    except (TypeError, ValueError):
+        return ""
+
+    if value is not Ellipsis and value != runtime_default:
+        return f"{label}: stub default {value!r}, runtime {runtime_default!r}"
+
+    return ""
 
 
-def _stub_methods_by_name(stub_class: ast.ClassDef | ast.Module) -> object:
-    methods = {}
+def _stub_methods_by_name(
+    stub_class: ast.ClassDef | ast.Module,
+) -> dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]]:
+    methods: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
 
     for node in stub_class.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             methods.setdefault(node.name, []).append(node)
+
     return methods
 
 
-def _stub_parameter_names(method: ast.FunctionDef | ast.AsyncFunctionDef) -> object:
-    names = [argument.arg for argument in method.args.posonlyargs + method.args.args]
-    if method.args.vararg:
-        names.append(method.args.vararg.arg)
-    names.extend(argument.arg for argument in method.args.kwonlyargs)
-    if method.args.kwarg:
-        names.append(method.args.kwarg.arg)
-    return names
+def _stub_parameters(
+    args: ast.arguments,
+) -> dict[str, tuple[inspect._ParameterKind, ast.expr | None]]:
+    positional = args.posonlyargs + args.args
+    defaults = [None] * (len(positional) - len(args.defaults)) + list(args.defaults)
+    parameters = {
+        arg.arg: (
+            inspect.Parameter.POSITIONAL_ONLY
+            if index < len(args.posonlyargs)
+            else inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            default,
+        )
+        for index, (arg, default) in enumerate(zip(positional, defaults, strict=True))
+    }
 
+    if args.vararg:
+        parameters[args.vararg.arg] = (inspect.Parameter.VAR_POSITIONAL, None)
 
-def _normalized_parameter_names(stub_parameters: object, runtime_parameters: object) -> object:
-    if stub_parameters and stub_parameters[0] in {"self", "cls"}:
-        if not runtime_parameters or runtime_parameters[0] not in {"self", "cls"}:
-            stub_parameters = stub_parameters[1:]
-    elif runtime_parameters and runtime_parameters[0] in {"self", "cls"}:
-        runtime_parameters = runtime_parameters[1:]
-    return stub_parameters, runtime_parameters
-
-
-def _concrete_stub_defaults(method: ast.FunctionDef | ast.AsyncFunctionDef) -> object:
-    positional_arguments = method.args.posonlyargs + method.args.args
-    positional_defaults = [None] * (len(positional_arguments) - len(method.args.defaults)) + list(
-        method.args.defaults,
+    parameters.update(
+        (arg.arg, (inspect.Parameter.KEYWORD_ONLY, default))
+        for arg, default in zip(args.kwonlyargs, args.kw_defaults, strict=True)
     )
-    default_nodes = positional_defaults + list(method.args.kw_defaults)
-    default_names = [argument.arg for argument in positional_arguments + method.args.kwonlyargs]
-    defaults = {}
 
-    for name, default_node in zip(default_names, default_nodes, strict=True):
-        if default_node is None or (
-            isinstance(default_node, ast.Constant) and default_node.value is Ellipsis
-        ):
-            continue
-        try:
-            defaults[name] = ast.literal_eval(default_node)
-        except (TypeError, ValueError):
-            continue
+    if args.kwarg:
+        parameters[args.kwarg.arg] = (inspect.Parameter.VAR_KEYWORD, None)
 
-    return defaults
+    return parameters
 
 
 def test_infrastructure_stub_exposes_configs_and_factories() -> None:
@@ -2870,32 +2041,6 @@ def test_infrastructure_stub_exposes_configs_and_factories() -> None:
         "RedisMessageBusConfig",
         "RedisMessageBusFactory",
     }
-
-
-def test_generated_config_stubs_include_signature_defaults() -> None:
-    """
-    Test generated config stubs include signature defaults.
-    """
-    rust_fixups = generate_stubs.collect_rust_class_fixups(WORKSPACE_ROOT)
-    renamed_enums = generate_stubs.collect_renamed_enums(WORKSPACE_ROOT)
-    mismatches = []
-
-    for stub_file in sorted(STUB_ROOT.rglob("*.pyi")):
-        content = stub_file.read_text(encoding="utf-8")
-        config_fixups = _config_constructor_fixups_for_stub(content, rust_fixups)
-        if not config_fixups:
-            continue
-
-        updated = generate_stubs.apply_signature_defaults(content, config_fixups)
-        updated = generate_stubs.fix_enum_defaults_in_signatures(updated, renamed_enums)
-        updated = generate_stubs.elide_forward_class_defaults_in_signatures(updated)
-
-        if updated != content:
-            mismatches.append(stub_file.relative_to(WORKSPACE_ROOT).as_posix())
-
-    assert mismatches == [], "Run `make py-stubs`; stale config defaults in " + ", ".join(
-        mismatches,
-    )
 
 
 def _iter_supported_stub_configs(adapter: object) -> object:
@@ -3443,27 +2588,6 @@ def test_rust_function_signature_skips_visibility_parentheses() -> None:
     )
 
 
-def _config_constructor_fixups_for_stub(
-    content: str,
-    rust_fixups: dict[str, generate_stubs.ClassMethodFixup],
-) -> dict[str, generate_stubs.ClassMethodFixup]:
-    config_class_names = set(STUB_CONFIG_CLASS_RE.findall(content))
-    config_fixups = {}
-
-    for rust_class, fixup in rust_fixups.items():
-        python_class = fixup.python_name or rust_class
-        init_defaults = fixup.signature_defaults.get("__init__")
-        if python_class not in config_class_names or init_defaults is None:
-            continue
-
-        config_fixups[rust_class] = generate_stubs.ClassMethodFixup(
-            python_name=fixup.python_name,
-            signature_defaults={"__init__": init_defaults},
-        )
-
-    return config_fixups
-
-
 def _rust_config_source_inventory(config_names: object) -> object:
     (
         struct_blocks,
@@ -3583,9 +2707,10 @@ def _pyo3_constructor_param_names(impl_blocks: object) -> object:
         _, arguments, function_start = _rust_function_signature_after_position(block, new_pos)
         signature = PYO3_SIGNATURE_RE.search(block, new_pos, function_start)
         if signature is not None:
-            params.update(
-                name for name, _ in generate_stubs._resolve_signature_params(signature.group(1))
-            )
+            for parameter in _split_rust_parameters(signature.group(1)):
+                name = parameter.partition("=")[0].strip()
+                if name.isidentifier():
+                    params.add(name)
             continue
 
         params.update(_rust_argument_names(arguments))
@@ -3596,7 +2721,7 @@ def _pyo3_constructor_param_names(impl_blocks: object) -> object:
 def _rust_argument_names(arguments: object) -> object:
     names = set()
 
-    for argument in generate_stubs._split_signature_params(arguments):
+    for argument in _split_rust_parameters(arguments):
         name, separator, rust_type = argument.partition(":")
         name = name.strip().removeprefix("mut ").strip()
 
@@ -3611,6 +2736,29 @@ def _rust_argument_names(arguments: object) -> object:
         names.add(name)
 
     return names
+
+
+def _split_rust_parameters(params_str: str) -> list[str]:
+    params: list[str] = []
+    depth = 0
+    current: list[str] = []
+
+    for ch in params_str:
+        if ch in "(<[":
+            depth += 1
+            current.append(ch)
+        elif ch in ")>]":
+            depth -= 1
+            current.append(ch)
+        elif ch == "," and depth == 0:
+            params.append("".join(current))
+            current = []
+        else:
+            current.append(ch)
+
+    if current:
+        params.append("".join(current))
+    return params
 
 
 def _pyo3_getter_names(content: object) -> object:
@@ -3680,60 +2828,87 @@ def test_package_stub_exports_portfolio_module() -> None:
     assert '"portfolio"' in package_stub
 
 
-def test_stub_enum_variants_match_screaming_snake_case() -> None:
+@pytest.mark.parametrize(
+    ("package", "class_name"),
+    [
+        ("backtest", "SimulationModule"),
+        ("common", "DataActor"),
+        ("common", "DataActorConfig"),
+        ("execution", "FeeModel"),
+        ("execution", "FillModel"),
+        ("execution", "LatencyModel"),
+        ("live", "DataClientConfig"),
+        ("live", "ExecutionClientConfig"),
+        ("model", "MarginModel"),
+        ("risk", "PositionSizer"),
+        ("trading", "Controller"),
+        ("trading", "ExecutionAlgorithm"),
+        ("trading", "ExecutionAlgorithmConfig"),
+        ("trading", "Strategy"),
+        ("trading", "StrategyConfig"),
+        ("adapters.interactive_brokers", "DockerizedIBGatewayConfig"),
+        ("adapters.interactive_brokers", "HistoricalInteractiveBrokersClient"),
+        ("adapters.interactive_brokers", "InteractiveBrokersDataClientConfig"),
+        ("adapters.interactive_brokers", "InteractiveBrokersExecutionClientConfig"),
+        ("adapters.interactive_brokers", "InteractiveBrokersInstrumentProviderConfig"),
+    ],
+)
+def test_subclassable_pyclasses_are_not_final_in_stubs(package: str, class_name: str) -> None:
     """
-    Verify every renamed enum in .pyi stubs uses SCREAMING_SNAKE_CASE variants.
-
-    Some variants have per-variant name overrides for letter-digit boundaries (e.g.
-    LEVEL1), so we check the naming pattern rather than the exact heck conversion.
-
+    Preserve subclassability for classes with native subclass metadata.
     """
-    renamed_enums = generate_stubs.collect_renamed_enums(WORKSPACE_ROOT)
-    stub_enums = _parse_stub_enum_variants(STUB_ROOT)
+    stub_class = _stub_class(_read_stub(*package.split(".")), class_name)
+    runtime_module = importlib.import_module(f"nautilus_trader.{package}")
+    runtime_class = getattr(runtime_module, class_name)
 
-    violations = [
-        f"{enum_name}.{variant}"
-        for enum_name in sorted(renamed_enums)
-        for variant in stub_enums.get(enum_name, [])
-        if not SCREAMING_SNAKE_RE.match(variant)
-    ]
-
-    assert not violations, "Stub enum variants not in SCREAMING_SNAKE_CASE:\n" + "\n".join(
-        f"  {v}" for v in violations
+    assert issubclass(type("StubSubclass", (runtime_class,), {}), runtime_class)
+    assert {ast.unparse(decorator) for decorator in stub_class.decorator_list}.isdisjoint(
+        {"final", "typing.final"},
     )
 
 
-def test_subclassable_pyclasses_are_not_final_in_stubs() -> None:
+@pytest.mark.parametrize(
+    ("package", "class_name", "has_initializer"),
+    [
+        ("common", "DataActor", True),
+        ("common", "DataActorConfig", False),
+        ("trading", "ExecutionAlgorithm", True),
+        ("trading", "ExecutionAlgorithmConfig", False),
+        ("trading", "Strategy", True),
+        ("trading", "StrategyConfig", False),
+        ("adapters.interactive_brokers", "DockerizedIBGatewayConfig", False),
+        ("adapters.interactive_brokers", "HistoricalInteractiveBrokersClient", False),
+        ("adapters.interactive_brokers", "InteractiveBrokersDataClientConfig", False),
+        ("adapters.interactive_brokers", "InteractiveBrokersExecutionClientConfig", False),
+        ("adapters.interactive_brokers", "InteractiveBrokersInstrumentProviderConfig", False),
+    ],
+)
+def test_subclass_constructor_metadata(
+    package: str,
+    class_name: str,
+    has_initializer: bool,
+) -> None:
     """
-    Test subclassable pyclasses are not final in stubs.
+    Preserve subclass return typing and the native initializer signature.
     """
-    # Arrange
-    fixups = generate_stubs.collect_rust_class_fixups(WORKSPACE_ROOT)
-    subclassable = {
-        name
-        for rust_name, fixup in fixups.items()
-        if fixup.subclass
-        for name in {rust_name, fixup.python_name or rust_name}
-    }
-    violations: list[str] = []
+    stub_class = _stub_class(_read_stub(*package.split(".")), class_name)
+    runtime_module = importlib.import_module(f"nautilus_trader.{package}")
+    runtime_class = getattr(runtime_module, class_name)
+    methods = _stub_methods_by_name(stub_class)
+    (constructor,) = methods["__new__"]
 
-    # Act
-    for pyi in sorted(STUB_ROOT.rglob("*.pyi")):
-        lines = pyi.read_text(encoding="utf-8").splitlines()
-        for index, line in enumerate(lines[:-1]):
-            if line.strip() != "@typing.final":
-                continue
-
-            class_match = generate_stubs.STUB_CLASS_RE.match(lines[index + 1].strip())
-            if class_match is None or class_match.group(1) not in subclassable:
-                continue
-
-            relative_path = pyi.relative_to(WORKSPACE_ROOT)
-            violations.append(f"{relative_path}:{index + 1}:{class_match.group(1)}")
-
-    # Assert
-    assert not violations, "Subclassable pyclasses marked final:\n" + "\n".join(
-        f"  {violation}" for violation in violations
+    assert ast.unparse(constructor.returns) == "typing.Self"
+    assert ("__init__" in methods) == has_initializer
+    if has_initializer:
+        (initializer,) = methods["__init__"]
+        assert [arg.arg for arg in initializer.args.args] == ["self", "config"]
+    assert (
+        _signature_mismatches(
+            f"nautilus_trader.{package}.{class_name}",
+            stub_class,
+            runtime_class,
+        )
+        == []
     )
 
 
@@ -3741,27 +2916,19 @@ def test_stub_enum_variants_match_runtime() -> None:
     """
     Verify .pyi stub enum members match the importable runtime enum members.
     """
-    renamed_enums = generate_stubs.collect_renamed_enums(WORKSPACE_ROOT)
     stub_enums = _parse_stub_enum_variants(STUB_ROOT)
     runtime_enums = _collect_runtime_enum_variants(STUB_ROOT)
 
     mismatches: list[str] = []
 
     for name, runtime_members in sorted(runtime_enums.items()):
-        expected_runtime_members = runtime_members
-
-        if name in renamed_enums:
-            expected_runtime_members = [
-                generate_stubs.to_screaming_snake_case(variant) for variant in runtime_members
-            ]
-
         stub_members = stub_enums.get(name)
         if stub_members is None:
             continue
 
-        if set(expected_runtime_members) != set(stub_members):
-            runtime_only = set(expected_runtime_members) - set(stub_members)
-            stub_only = set(stub_members) - set(expected_runtime_members)
+        if set(runtime_members) != set(stub_members):
+            runtime_only = set(runtime_members) - set(stub_members)
+            stub_only = set(stub_members) - set(runtime_members)
             parts = [name]
             if runtime_only:
                 parts.append(f"runtime only: {sorted(runtime_only)}")
@@ -3784,10 +2951,9 @@ def _collect_runtime_enum_variants(stub_root: Path) -> dict[str, list[str]]:
             if not (isinstance(obj, type) and hasattr(obj, "variants")):
                 continue
 
-            try:
-                result[name] = [variant.name for variant in obj.variants()]
-            except Exception:  # noqa: S112
-                continue
+            members = [member for member, value in vars(obj).items() if isinstance(value, obj)]
+            if members:
+                result[name] = members
 
     if not result:
         pytest.skip("No importable runtime enum modules available")
@@ -3813,40 +2979,3 @@ def _module_name_from_stub_path(relative_package: Path) -> str:
         return "nautilus_trader"
 
     return f"nautilus_trader.{'.'.join(relative_package.parts)}"
-
-
-def test_injected_model_constant_imports_its_annotation_namespace(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    Keep constant annotations resolvable when no class imports the model module.
-    """
-    stub = tmp_path / "adapters" / "finfeed" / "__init__.pyi"
-    stub.parent.mkdir(parents=True)
-    stub.write_text(
-        '__all__ = ["FinFeedDataClientFactory"]\nclass FinFeedDataClientFactory: ...\n',
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(
-        generate_stubs,
-        "collect_module_constants",
-        lambda _: {
-            "adapters.finfeed": [
-                generate_stubs.ModuleConstant("FINFEED_CLIENT_ID", "model.ClientId"),
-            ],
-        },
-    )
-
-    generate_stubs.inject_module_constants(tmp_path, tmp_path)
-    content = stub.read_text(encoding="utf-8")
-    tree = ast.parse(content)
-    imports = [node for node in tree.body if isinstance(node, ast.ImportFrom)]
-    assert [
-        (node.module, [(name.name, name.asname) for name in node.names]) for node in imports
-    ] == [
-        ("nautilus_trader", [("model", None)]),
-    ]
-    assert "FINFEED_CLIENT_ID: model.ClientId" in content
-    generate_stubs.inject_module_constants(tmp_path, tmp_path)
-    assert stub.read_text(encoding="utf-8") == content

@@ -23,8 +23,8 @@ use strum::IntoEnumIterator;
 
 use crate::common::enums::{DeribitCurrency, DeribitEnvironment, DeribitProductType};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DeribitCurrency {
     /// Deribit currency.
     #[new]
@@ -76,8 +76,8 @@ impl DeribitCurrency {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DeribitProductType {
     /// Deribit product type.
     #[new]
@@ -129,8 +129,8 @@ impl DeribitProductType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DeribitEnvironment {
     /// Deribit API environment.
     #[new]

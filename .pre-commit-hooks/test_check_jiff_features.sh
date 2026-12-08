@@ -40,7 +40,7 @@ create_case() {
   esac
 
   mkdir -p "$workspace/.pre-commit-hooks"
-  cp "$HOOK" "$workspace/.pre-commit-hooks/"
+  cp "$HOOK" "$REPO_ROOT/.pre-commit-hooks/workspace_search.bash" "$workspace/.pre-commit-hooks/"
   cp "$REPO_ROOT/rust-toolchain.toml" "$workspace/"
   cat > "$workspace/Cargo.toml" << MANIFEST
 [workspace]
@@ -81,6 +81,11 @@ MANIFEST
 
   write_package "$workspace/crates/nautilus-trading" nautilus-trading 0.1.0
   printf '\n[dependencies]\n%s\n' "$jiff_declaration" >> "$workspace/crates/nautilus-trading/Cargo.toml"
+
+  write_package "$workspace/crates/pyo3-stubgen" nautilus-pyo3-stubgen 0.1.0
+  write_package "$workspace/crates/pyo3-stubgen/src/metadata" pyo3-stub-gen 0.1.0
+  printf '\n[dependencies]\njiff-02 = { package = "jiff", path = "../../../../../jiff-02" }\n' \
+    >> "$workspace/crates/pyo3-stubgen/src/metadata/Cargo.toml"
 
   write_package "$workspace/crates/nautilus-pyo3" nautilus-pyo3 0.1.0
   cat >> "$workspace/crates/nautilus-pyo3/Cargo.toml" << 'MANIFEST'

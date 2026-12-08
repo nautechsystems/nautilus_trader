@@ -21,8 +21,8 @@ use pyo3::prelude::*;
 
 use crate::redis::msgbus::{RedisMessageBusConfig, RedisMessageBusFactory};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl RedisMessageBusConfig {
     /// Configuration for a Redis-backed message bus backing.
     ///
@@ -116,18 +116,18 @@ impl RedisMessageBusConfig {
 }
 
 #[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.infrastructure")]
 #[pyclass(
     name = "RedisMessageBusFactory",
     module = "nautilus_trader.infrastructure",
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.infrastructure")]
 pub struct PyRedisMessageBusFactory {
     inner: RedisMessageBusFactory,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyRedisMessageBusFactory {
     /// Creates a Redis message bus backing factory.
     #[new]

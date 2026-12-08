@@ -26,8 +26,8 @@ use crate::{
     config::{HyperliquidDataClientConfig, HyperliquidExecutionClientConfig},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl HyperliquidDataClientConfig {
     /// Configuration for the Hyperliquid data client.
     ///
@@ -134,8 +134,8 @@ impl HyperliquidDataClientConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl HyperliquidExecutionClientConfig {
     /// Configuration for the Hyperliquid execution client.
     #[new]

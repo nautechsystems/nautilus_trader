@@ -1939,8 +1939,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
+ "js-sys",
  "num-traits",
  "serde",
+ "wasm-bindgen",
  "windows-link",
 ]
 
@@ -5400,6 +5402,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "maplit"
+version = "1.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e2e65a1a2e43cfcb47a895c4c8b10d1f4a61097f9f254f183aee60cad9c651d"
+
+[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7032,8 +7040,24 @@ dependencies = [
  "nautilus-testkit",
  "nautilus-trading",
  "pyo3",
+ "rstest",
+]
+
+[[package]]
+name = "nautilus-pyo3-stubgen"
+version = "0.70.0"
+dependencies = [
+ "anyhow",
+ "indexmap 2.14.2",
+ "itertools 0.15.0",
+ "log",
+ "nautilus-pyo3",
+ "pyo3",
  "pyo3-stub-gen",
  "rstest",
+ "serde",
+ "tempfile",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
@@ -8241,35 +8265,31 @@ dependencies = [
 
 [[package]]
 name = "pyo3-stub-gen"
-version = "0.20.0"
+version = "0.23.3"
 dependencies = [
  "anyhow",
+ "chrono",
  "indexmap 2.14.2",
  "inventory",
  "jiff 0.2.46",
- "log",
+ "maplit",
  "num-complex",
  "pyo3",
  "pyo3-stub-gen-derive",
  "rust_decimal",
- "serde",
- "serde_json",
  "time",
- "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
 name = "pyo3-stub-gen-derive"
-version = "0.20.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11633044267957aeda9569863a3a57b3aa2aeebc7144439423c1ddde3d00d887"
+version = "0.23.3"
 dependencies = [
  "heck",
  "indexmap 2.14.2",
  "proc-macro2",
  "quote",
  "rustpython-parser",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]

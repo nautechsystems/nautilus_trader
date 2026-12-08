@@ -30,8 +30,8 @@ use crate::{
     factories::DatabentoDataClientFactory,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DatabentoDataClientConfig {
     /// Configuration for the Databento data client.
     #[new]
@@ -86,8 +86,8 @@ impl DatabentoDataClientConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DatabentoDataClientFactory {
     /// Factory for creating Databento data clients.
     #[new]

@@ -27,8 +27,8 @@ use crate::{
     types::Money,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PositionAdjusted {
     /// Represents an adjustment to a position's quantity or realized PnL.
     ///

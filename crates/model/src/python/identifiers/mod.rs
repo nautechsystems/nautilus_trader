@@ -61,8 +61,8 @@ identifier_for_python!(crate::identifiers::VenueOrderId);
 /// - Fewer than two legs are given.
 /// - A ratio is zero or `i64::MIN`.
 /// - The legs have different venues.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.model")]
+#[pyfunction]
 #[pyo3(name = "new_generic_spread_id")]
 #[expect(clippy::needless_pass_by_value)]
 pub fn py_new_generic_spread_id(
@@ -79,8 +79,8 @@ pub fn py_new_generic_spread_id(
 /// # Errors
 ///
 /// Returns an error if `instrument_id` is not in the format `new_generic_spread_id` produces.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.model")]
+#[pyfunction]
 #[pyo3(name = "generic_spread_id_to_list")]
 pub fn py_generic_spread_id_to_list(
     instrument_id: InstrumentId,

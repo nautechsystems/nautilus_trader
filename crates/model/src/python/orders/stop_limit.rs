@@ -42,8 +42,8 @@ use crate::{
     types::{Price, Quantity},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl StopLimitOrder {
     /// Creates a new `StopLimitOrder` instance.
     #[new]

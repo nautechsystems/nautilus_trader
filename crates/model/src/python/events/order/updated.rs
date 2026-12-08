@@ -25,8 +25,8 @@ use crate::{
     types::{Price, Quantity},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OrderUpdated {
     /// Creates a new `OrderUpdated` instance.
     #[expect(clippy::too_many_arguments)]

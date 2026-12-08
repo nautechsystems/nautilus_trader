@@ -26,8 +26,8 @@ use crate::{
     config::{KalshiDataClientConfig, KalshiExecutionClientConfig},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl KalshiDataClientConfig {
     /// Configuration for the Kalshi data client.
     #[new]
@@ -106,8 +106,8 @@ impl KalshiDataClientConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl KalshiExecutionClientConfig {
     /// Configuration for the Kalshi execution client.
     #[new]

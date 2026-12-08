@@ -24,8 +24,8 @@ use crate::{
     instruments::FinFeedInstrumentSelection,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl FinFeedInstrumentSelection {
     /// Exact outcome IDs explicitly selected from one FinFeed exchange.
     ///
@@ -52,8 +52,8 @@ impl FinFeedInstrumentSelection {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl FinFeedDataClientConfig {
     /// Explicit startup selections and bounded REST, bootstrap, and polling controls.
     ///

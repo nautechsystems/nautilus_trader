@@ -22,8 +22,8 @@ use crate::{
     volatility::kp::KeltnerPosition,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl KeltnerPosition {
     /// Creates a new `KeltnerPosition` instance.
     #[new]

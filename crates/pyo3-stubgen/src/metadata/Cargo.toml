@@ -1,0 +1,49 @@
+# Adapted by Nautech Systems for the unpublished Nautilus stub generator.
+[package]
+name = "pyo3-stub-gen"
+version = "0.23.3"
+edition = "2021"
+description = "Python stub metadata for PyO3"
+readme = "../../README.md"
+repository = "https://github.com/Jij-Inc/pyo3-stub-gen"
+license = "MIT OR Apache-2.0"
+keywords = ["pyo3"]
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+anyhow = "1.0.102"
+chrono = "0.4.45"
+either = { version = "1.16.0", optional = true }
+indexmap = ">=2.7.0"
+inventory = "0.3.24"
+jiff-02 = { package = "jiff", version = "0.2", default-features = false, features = ["std"], optional = true }
+maplit = "1.0.2"
+num-complex = "0.4.6"
+numpy = { version = ">=0.27.0, <0.31.0", optional = true }
+ordered-float = { version = "5.3", default-features = false, optional = true }
+pyo3 = ">=0.27.0, <0.31.0"
+pyo3-stub-gen-derive = { path = "../derive", version = "=0.23.3" }
+rust_decimal = { version = "1.42", default-features = false, optional = true }
+time = "0.3.47"
+uuid = { version = "1.26.1", optional = true }
+
+[dev-dependencies]
+test-case = "3.3.1"
+
+[lints.clippy]
+nonminimal_bool = "allow"
+
+[features]
+default = ["either", "infer_signature", "numpy", "ordered-float"]
+either = ["dep:either"]
+infer_signature = []
+jiff-02 = ["dep:jiff-02"]
+numpy = ["dep:numpy"]
+ordered-float = ["dep:ordered-float"]
+rust_decimal = ["dep:rust_decimal"]
+uuid = ["dep:uuid"]
+
+[workspace]

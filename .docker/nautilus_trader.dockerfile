@@ -39,7 +39,6 @@ RUN cd python && uv sync --locked --group dev --no-install-project
 COPY .cargo/config.toml ./.cargo/
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-COPY patches ./patches
 COPY examples/tutorials ./examples/tutorials
 COPY README.md ./
 COPY scripts/package-version.sh ./scripts/

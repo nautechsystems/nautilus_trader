@@ -21,8 +21,8 @@ use crate::{
     average::MovingAverageType, indicator::Indicator, momentum::bias::Bias, python::float_precision,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl Bias {
     /// Percentage difference between price and its moving average.
     #[new]

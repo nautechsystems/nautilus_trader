@@ -19,7 +19,10 @@ pub mod config;
 pub mod factories;
 
 use nautilus_common::factories::{ClientConfig, DataClientFactory, ExecutionClientFactory};
-use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
+use nautilus_core::{
+    python::{to_pyruntime_err, to_pyvalue_err},
+    register_pyo3_constants,
+};
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::prelude::*;
 
@@ -91,9 +94,13 @@ fn extract_derive_exec_config(
 /// Returns an error if any bindings fail to register with the Python module.
 #[pymodule]
 pub fn derive(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add(stringify!(DERIVE), DERIVE)?;
-    m.add(stringify!(DERIVE_CLIENT_ID), *DERIVE_CLIENT_ID)?;
-    m.add(stringify!(DERIVE_VENUE), *DERIVE_VENUE)?;
+    register_pyo3_constants!(
+        "nautilus_trader.adapters.derive",
+        m,
+        DERIVE,
+        DERIVE_CLIENT_ID = *DERIVE_CLIENT_ID,
+        DERIVE_VENUE = *DERIVE_VENUE,
+    );
     m.add_class::<DeriveEnvironment>()?;
     m.add_class::<DeriveDataClientConfig>()?;
     m.add_class::<DeriveDataClientFactory>()?;

@@ -41,22 +41,6 @@ class CompositeMarketMakerConfig:
     def strategy_id(self) -> model.StrategyId | None: ...
     @property
     def order_id_tag(self) -> str | None: ...
-    def __init__(
-        self,
-        instrument_id: model.InstrumentId,
-        signal_instrument_id: model.InstrumentId,
-        max_position: model.Quantity,
-        strategy_id: model.StrategyId | None = None,
-        order_id_tag: str | None = None,
-        trade_size: model.Quantity | None = None,
-        half_spread_bps: int = 5,
-        inventory_skew_factor: float = 0.0,
-        signal_skew_factor: float = 0.0,
-        signal_baseline: float | None = None,
-        requote_threshold_bps: int = 5,
-        expire_time_secs: int | None = None,
-        on_cancel_resubmit: bool = False,
-    ) -> None: ...
     @property
     def instrument_id(self) -> model.InstrumentId: ...
     @property
@@ -79,6 +63,22 @@ class CompositeMarketMakerConfig:
     def expire_time_secs(self) -> int | None: ...
     @property
     def on_cancel_resubmit(self) -> bool: ...
+    def __new__(
+        cls,
+        instrument_id: model.InstrumentId,
+        signal_instrument_id: model.InstrumentId,
+        max_position: model.Quantity,
+        strategy_id: model.StrategyId | None = None,
+        order_id_tag: str | None = None,
+        trade_size: model.Quantity | None = None,
+        half_spread_bps: int = 5,
+        inventory_skew_factor: float = 0.0,
+        signal_skew_factor: float = 0.0,
+        signal_baseline: float | None = None,
+        requote_threshold_bps: int = 5,
+        expire_time_secs: int | None = None,
+        on_cancel_resubmit: bool = False,
+    ) -> CompositeMarketMakerConfig: ...
 
 class Controller(common.DataActor):
     def __new__(cls, config: typing.Any | None = None) -> typing.Self: ...
@@ -109,25 +109,6 @@ class DeltaNeutralVolConfig:
     def strategy_id(self) -> model.StrategyId | None: ...
     @property
     def order_id_tag(self) -> str | None: ...
-    def __init__(
-        self,
-        option_family: str,
-        hedge_instrument_id: model.InstrumentId,
-        client_id: model.ClientId,
-        strategy_id: model.StrategyId | None = None,
-        order_id_tag: str | None = None,
-        target_call_delta: float = 0.20,
-        target_put_delta: float = -0.20,
-        contracts: int = 1,
-        rehedge_delta_threshold: float = 0.5,
-        rehedge_interval_secs: int = 30,
-        expiry_filter: str | None = None,
-        enter_strangle: bool = True,
-        entry_iv_offset: float = 0.0,
-        entry_time_in_force: model.TimeInForce = model.TimeInForce.GTC,
-        entry_premium_offset_ticks: int | None = None,
-        iv_param_key: str = "px_vol",
-    ) -> None: ...
     @property
     def option_family(self) -> str: ...
     @property
@@ -156,6 +137,25 @@ class DeltaNeutralVolConfig:
     def entry_premium_offset_ticks(self) -> int | None: ...
     @property
     def iv_param_key(self) -> str: ...
+    def __new__(
+        cls,
+        option_family: str,
+        hedge_instrument_id: model.InstrumentId,
+        client_id: model.ClientId,
+        strategy_id: model.StrategyId | None = None,
+        order_id_tag: str | None = None,
+        target_call_delta: float = 0.20,
+        target_put_delta: float = -0.2,
+        contracts: int = 1,
+        rehedge_delta_threshold: float = 0.5,
+        rehedge_interval_secs: int = 30,
+        expiry_filter: str | None = None,
+        enter_strangle: bool = True,
+        entry_iv_offset: float = 0.0,
+        entry_time_in_force: model.TimeInForce = model.TimeInForce.GTC,
+        entry_premium_offset_ticks: int | None = None,
+        iv_param_key: str = "px_vol",
+    ) -> DeltaNeutralVolConfig: ...
 
 @typing.final
 class EmaCrossConfig:
@@ -163,15 +163,6 @@ class EmaCrossConfig:
     def strategy_id(self) -> model.StrategyId | None: ...
     @property
     def order_id_tag(self) -> str | None: ...
-    def __init__(
-        self,
-        instrument_id: model.InstrumentId,
-        trade_size: model.Quantity,
-        fast_period: int = 10,
-        slow_period: int = 50,
-        strategy_id: model.StrategyId | None = None,
-        order_id_tag: str | None = None,
-    ) -> None: ...
     @property
     def instrument_id(self) -> model.InstrumentId: ...
     @property
@@ -180,190 +171,23 @@ class EmaCrossConfig:
     def fast_period(self) -> int: ...
     @property
     def slow_period(self) -> int: ...
-
-class ExecutionAlgorithmConfig:
-    def __init__(
-        self,
-        exec_algorithm_id: model.ExecAlgorithmId | str | None = None,
-        use_hyphens_in_client_order_ids: bool | None = None,
-        log_events: bool = True,
-        log_commands: bool = True,
-        _kwargs: dict | None = ...,
-    ) -> None: ...
-    @property
-    def exec_algorithm_id(self) -> model.ExecAlgorithmId | None: ...
-    @property
-    def use_hyphens_in_client_order_ids(self) -> bool | None: ...
-    @property
-    def log_events(self) -> bool: ...
-    @property
-    def log_commands(self) -> bool: ...
-
-@typing.final
-class GridMarketMakerConfig:
-    @property
-    def strategy_id(self) -> model.StrategyId | None: ...
-    @property
-    def order_id_tag(self) -> str | None: ...
-    def __init__(
-        self,
+    def __new__(
+        cls,
         instrument_id: model.InstrumentId,
-        max_position: model.Quantity,
-        strategy_id: model.StrategyId | None = None,
-        order_id_tag: str | None = None,
-        trade_size: model.Quantity | None = None,
-        num_levels: int = 3,
-        grid_step_bps: int = 10,
-        skew_factor: float = 0.0,
-        requote_threshold_bps: int = 5,
-        expire_time_secs: int | None = None,
-        on_cancel_resubmit: bool = False,
-        use_uuid_client_order_ids: bool = False,
-        use_hyphens_in_client_order_ids: bool = True,
-    ) -> None: ...
-    @property
-    def instrument_id(self) -> model.InstrumentId: ...
-    @property
-    def max_position(self) -> model.Quantity: ...
-    @property
-    def trade_size(self) -> model.Quantity | None: ...
-    @property
-    def num_levels(self) -> int: ...
-    @property
-    def grid_step_bps(self) -> int: ...
-    @property
-    def skew_factor(self) -> float: ...
-    @property
-    def requote_threshold_bps(self) -> int: ...
-    @property
-    def expire_time_secs(self) -> int | None: ...
-    @property
-    def on_cancel_resubmit(self) -> bool: ...
-    @property
-    def use_uuid_client_order_ids(self) -> bool: ...
-    @property
-    def use_hyphens_in_client_order_ids(self) -> bool: ...
-
-@typing.final
-class HurstVpinDirectionalConfig:
-    @property
-    def strategy_id(self) -> model.StrategyId | None: ...
-    @property
-    def order_id_tag(self) -> str | None: ...
-    def __init__(
-        self,
-        instrument_id: model.InstrumentId,
-        bar_type: model.BarType,
         trade_size: model.Quantity,
+        fast_period: int = 10,
+        slow_period: int = 50,
         strategy_id: model.StrategyId | None = None,
         order_id_tag: str | None = None,
-        hurst_window: int = 128,
-        hurst_lags: typing.Sequence[int] | None = None,
-        hurst_enter: float = 0.55,
-        hurst_exit: float = 0.50,
-        vpin_window: int = 50,
-        vpin_threshold: float = 0.30,
-        max_holding_secs: int = 3600,
-    ) -> None: ...
-    @property
-    def instrument_id(self) -> model.InstrumentId: ...
-    @property
-    def bar_type(self) -> model.BarType: ...
-    @property
-    def trade_size(self) -> model.Quantity: ...
-    @property
-    def hurst_window(self) -> int: ...
-    @property
-    def hurst_lags(self) -> list[int]: ...
-    @property
-    def hurst_enter(self) -> float: ...
-    @property
-    def hurst_exit(self) -> float: ...
-    @property
-    def vpin_window(self) -> int: ...
-    @property
-    def vpin_threshold(self) -> float: ...
-    @property
-    def max_holding_secs(self) -> int: ...
-
-@typing.final
-class ImportableControllerConfig:
-    def __init__(self, controller_path: str, config_path: str, config: dict) -> None: ...
-    @property
-    def controller_path(self) -> str: ...
-    @property
-    def config_path(self) -> str: ...
-    @property
-    def config(self) -> dict: ...
-
-@typing.final
-class ImportableExecutionAlgorithmConfig:
-    def __init__(self, exec_algorithm_path: str, config_path: str, config: dict) -> None: ...
-    @property
-    def exec_algorithm_path(self) -> str: ...
-    @property
-    def config_path(self) -> str: ...
-    @property
-    def config(self) -> dict: ...
-
-@typing.final
-class ImportableStrategyConfig:
-    def __init__(self, strategy_path: str, config_path: str, config: dict) -> None: ...
-    @property
-    def strategy_path(self) -> str: ...
-    @property
-    def config_path(self) -> str: ...
-    @property
-    def config(self) -> dict: ...
-
-@typing.final
-class OrderBookImbalanceConfig:
-    @property
-    def strategy_id(self) -> model.StrategyId | None: ...
-    @property
-    def order_id_tag(self) -> str | None: ...
-    def __init__(
-        self,
-        instrument_id: model.InstrumentId,
-        max_trade_size: model.Quantity,
-        strategy_id: model.StrategyId | None = None,
-        order_id_tag: str | None = None,
-        trigger_min_size: decimal.Decimal | None = None,
-        trigger_imbalance_ratio: decimal.Decimal | None = None,
-        min_seconds_between_triggers: float = 1.0,
-        book_type: model.BookType = model.BookType.L2_MBP,
-        time_in_force: model.TimeInForce = model.TimeInForce.FOK,
-        log_interval: int = 0,
-        dry_run: bool = False,
-    ) -> None: ...
-    @property
-    def instrument_id(self) -> model.InstrumentId: ...
-    @property
-    def max_trade_size(self) -> model.Quantity: ...
-    @property
-    def trigger_min_size(self) -> decimal.Decimal: ...
-    @property
-    def trigger_imbalance_ratio(self) -> decimal.Decimal: ...
-    @property
-    def min_seconds_between_triggers(self) -> float: ...
-    @property
-    def book_type(self) -> model.BookType: ...
-    @property
-    def time_in_force(self) -> model.TimeInForce: ...
-    @property
-    def log_interval(self) -> int: ...
-    @property
-    def dry_run(self) -> bool: ...
+    ) -> EmaCrossConfig: ...
 
 class ExecutionAlgorithm:
-    def __init__(self, config: typing.Any | None = None) -> None: ...
     @property
     def trader_id(self) -> model.TraderId | None: ...
     @property
     def exec_algorithm_id(self) -> model.ExecAlgorithmId: ...
     @property
     def config(self) -> typing.Any | None: ...
-    def to_importable_config(self) -> ImportableExecutionAlgorithmConfig: ...
     @property
     def clock(self) -> common.Clock | None: ...
     @property
@@ -374,6 +198,9 @@ class ExecutionAlgorithm:
     def log(self) -> common.Logger: ...
     @property
     def state(self) -> common.ComponentState: ...
+    def __new__(cls, config: typing.Any | None = None) -> typing.Self: ...
+    def __init__(self, config: typing.Any | None = None) -> None: ...
+    def to_importable_config(self) -> ImportableExecutionAlgorithmConfig: ...
     def is_registered(self) -> bool: ...
     def is_ready(self) -> bool: ...
     def is_running(self) -> bool: ...
@@ -509,8 +336,187 @@ class ExecutionAlgorithm:
         self, topic: str, handler: collections.abc.Callable[[object], None]
     ) -> None: ...
 
+class ExecutionAlgorithmConfig:
+    @property
+    def exec_algorithm_id(self) -> model.ExecAlgorithmId | None: ...
+    @property
+    def use_hyphens_in_client_order_ids(self) -> bool | None: ...
+    @property
+    def log_events(self) -> bool: ...
+    @property
+    def log_commands(self) -> bool: ...
+    def __new__(
+        cls,
+        exec_algorithm_id: model.ExecAlgorithmId | str | None = None,
+        use_hyphens_in_client_order_ids: bool | None = None,
+        log_events: bool = True,
+        log_commands: bool = True,
+        **_kwargs: typing.Any,
+    ) -> typing.Self: ...
+
+@typing.final
+class GridMarketMakerConfig:
+    @property
+    def strategy_id(self) -> model.StrategyId | None: ...
+    @property
+    def order_id_tag(self) -> str | None: ...
+    @property
+    def instrument_id(self) -> model.InstrumentId: ...
+    @property
+    def max_position(self) -> model.Quantity: ...
+    @property
+    def trade_size(self) -> model.Quantity | None: ...
+    @property
+    def num_levels(self) -> int: ...
+    @property
+    def grid_step_bps(self) -> int: ...
+    @property
+    def skew_factor(self) -> float: ...
+    @property
+    def requote_threshold_bps(self) -> int: ...
+    @property
+    def expire_time_secs(self) -> int | None: ...
+    @property
+    def on_cancel_resubmit(self) -> bool: ...
+    @property
+    def use_uuid_client_order_ids(self) -> bool: ...
+    @property
+    def use_hyphens_in_client_order_ids(self) -> bool: ...
+    def __new__(
+        cls,
+        instrument_id: model.InstrumentId,
+        max_position: model.Quantity,
+        strategy_id: model.StrategyId | None = None,
+        order_id_tag: str | None = None,
+        trade_size: model.Quantity | None = None,
+        num_levels: int = 3,
+        grid_step_bps: int = 10,
+        skew_factor: float = 0.0,
+        requote_threshold_bps: int = 5,
+        expire_time_secs: int | None = None,
+        on_cancel_resubmit: bool = False,
+        use_uuid_client_order_ids: bool = False,
+        use_hyphens_in_client_order_ids: bool = True,
+    ) -> GridMarketMakerConfig: ...
+
+@typing.final
+class HurstVpinDirectionalConfig:
+    @property
+    def strategy_id(self) -> model.StrategyId | None: ...
+    @property
+    def order_id_tag(self) -> str | None: ...
+    @property
+    def instrument_id(self) -> model.InstrumentId: ...
+    @property
+    def bar_type(self) -> model.BarType: ...
+    @property
+    def trade_size(self) -> model.Quantity: ...
+    @property
+    def hurst_window(self) -> int: ...
+    @property
+    def hurst_lags(self) -> list[int]: ...
+    @property
+    def hurst_enter(self) -> float: ...
+    @property
+    def hurst_exit(self) -> float: ...
+    @property
+    def vpin_window(self) -> int: ...
+    @property
+    def vpin_threshold(self) -> float: ...
+    @property
+    def max_holding_secs(self) -> int: ...
+    def __new__(
+        cls,
+        instrument_id: model.InstrumentId,
+        bar_type: model.BarType,
+        trade_size: model.Quantity,
+        strategy_id: model.StrategyId | None = None,
+        order_id_tag: str | None = None,
+        hurst_window: int = 128,
+        hurst_lags: typing.Sequence[int] | None = None,
+        hurst_enter: float = 0.55,
+        hurst_exit: float = 0.50,
+        vpin_window: int = 50,
+        vpin_threshold: float = 0.30,
+        max_holding_secs: int = 3600,
+    ) -> HurstVpinDirectionalConfig: ...
+
+@typing.final
+class ImportableControllerConfig:
+    @property
+    def controller_path(self) -> str: ...
+    @property
+    def config_path(self) -> str: ...
+    @property
+    def config(self) -> dict: ...
+    def __new__(
+        cls, controller_path: str, config_path: str, config: dict
+    ) -> ImportableControllerConfig: ...
+
+@typing.final
+class ImportableExecutionAlgorithmConfig:
+    @property
+    def exec_algorithm_path(self) -> str: ...
+    @property
+    def config_path(self) -> str: ...
+    @property
+    def config(self) -> dict: ...
+    def __new__(
+        cls, exec_algorithm_path: str, config_path: str, config: dict
+    ) -> ImportableExecutionAlgorithmConfig: ...
+
+@typing.final
+class ImportableStrategyConfig:
+    @property
+    def strategy_path(self) -> str: ...
+    @property
+    def config_path(self) -> str: ...
+    @property
+    def config(self) -> dict: ...
+    def __new__(
+        cls, strategy_path: str, config_path: str, config: dict
+    ) -> ImportableStrategyConfig: ...
+
+@typing.final
+class OrderBookImbalanceConfig:
+    @property
+    def strategy_id(self) -> model.StrategyId | None: ...
+    @property
+    def order_id_tag(self) -> str | None: ...
+    @property
+    def instrument_id(self) -> model.InstrumentId: ...
+    @property
+    def max_trade_size(self) -> model.Quantity: ...
+    @property
+    def trigger_min_size(self) -> decimal.Decimal: ...
+    @property
+    def trigger_imbalance_ratio(self) -> decimal.Decimal: ...
+    @property
+    def min_seconds_between_triggers(self) -> float: ...
+    @property
+    def book_type(self) -> model.BookType: ...
+    @property
+    def time_in_force(self) -> model.TimeInForce: ...
+    @property
+    def log_interval(self) -> int: ...
+    @property
+    def dry_run(self) -> bool: ...
+    def __new__(
+        cls,
+        instrument_id: model.InstrumentId,
+        max_trade_size: model.Quantity,
+        strategy_id: model.StrategyId | None = None,
+        order_id_tag: str | None = None,
+        trigger_min_size: decimal.Decimal | None = None,
+        trigger_imbalance_ratio: decimal.Decimal | None = None,
+        min_seconds_between_triggers: float = 1.0,
+        book_type: model.BookType = model.BookType.L2_MBP,
+        time_in_force: model.TimeInForce = model.TimeInForce.FOK,
+        log_interval: int = 0,
+        dry_run: bool = False,
+    ) -> OrderBookImbalanceConfig: ...
+
 class Strategy:
-    def __init__(self, config: typing.Any | None = None) -> None: ...
     @property
     def trader_id(self) -> model.TraderId | None: ...
     @property
@@ -521,15 +527,19 @@ class Strategy:
     def clock(self) -> common.Clock: ...
     @property
     def cache(self) -> common.Cache: ...
-    def set_external_order_instrument_ids(
-        self, instrument_ids: typing.Sequence[model.InstrumentId]
-    ) -> None: ...
     @property
     def portfolio(self) -> portfolio.Portfolio: ...
     @property
     def order_factory(self) -> common.OrderFactory: ...
     @property
     def log(self) -> common.Logger: ...
+    @property
+    def registered_indicators(self) -> list: ...
+    def __new__(cls, config: typing.Any | None = None) -> typing.Self: ...
+    def __init__(self, config: typing.Any | None = None) -> None: ...
+    def set_external_order_instrument_ids(
+        self, instrument_ids: typing.Sequence[model.InstrumentId]
+    ) -> None: ...
     def state(self) -> common.ComponentState: ...
     def is_ready(self) -> bool: ...
     def is_running(self) -> bool: ...
@@ -553,8 +563,6 @@ class Strategy:
     def degrade(self) -> None: ...
     def fault(self) -> None: ...
     def shutdown_system(self, reason: str | None = None) -> None: ...
-    @property
-    def registered_indicators(self) -> list: ...
     def indicators_initialized(self) -> bool: ...
     def register_indicator_for_quotes(
         self, instrument_id: model.InstrumentId, indicator: typing.Any
@@ -594,7 +602,7 @@ class Strategy:
             tuple[
                 model.ClientOrderId, model.Quantity | None, model.Price | None, model.Price | None
             ]
-        ] = ...,
+        ],
         client_id: model.ClientId | None = None,
         params: dict | None = None,
     ) -> None: ...
@@ -1051,26 +1059,6 @@ class Strategy:
     ) -> None: ...
 
 class StrategyConfig:
-    def __init__(
-        self,
-        strategy_id: model.StrategyId | None = None,
-        order_id_tag: str | None = None,
-        oms_type: model.OmsType | None = None,
-        external_order_instrument_ids: typing.Sequence[model.InstrumentId] | None = None,
-        manage_contingent_orders: bool = False,
-        manage_gtd_expiry: bool = False,
-        manage_stop: bool = False,
-        market_exit_interval_ms: int = 100,
-        market_exit_max_attempts: int = 100,
-        market_exit_time_in_force: model.TimeInForce = model.TimeInForce.GTC,
-        market_exit_reduce_only: bool = True,
-        use_uuid_client_order_ids: bool = False,
-        use_hyphens_in_client_order_ids: bool = True,
-        log_events: bool = True,
-        log_commands: bool = True,
-        log_rejected_due_post_only_as_warning: bool = True,
-        _kwargs: dict | None = ...,
-    ) -> None: ...
     @property
     def strategy_id(self) -> model.StrategyId | None: ...
     @property
@@ -1103,6 +1091,26 @@ class StrategyConfig:
     def log_commands(self) -> bool: ...
     @property
     def log_rejected_due_post_only_as_warning(self) -> bool: ...
+    def __new__(
+        cls,
+        strategy_id: model.StrategyId | None = None,
+        order_id_tag: str | None = None,
+        oms_type: model.OmsType | None = None,
+        external_order_instrument_ids: typing.Sequence[model.InstrumentId] | None = None,
+        manage_contingent_orders: bool = False,
+        manage_gtd_expiry: bool = False,
+        manage_stop: bool = False,
+        market_exit_interval_ms: int = 100,
+        market_exit_max_attempts: int = 100,
+        market_exit_time_in_force: model.TimeInForce = model.TimeInForce.GTC,
+        market_exit_reduce_only: bool = True,
+        use_uuid_client_order_ids: bool = False,
+        use_hyphens_in_client_order_ids: bool = True,
+        log_events: bool = True,
+        log_commands: bool = True,
+        log_rejected_due_post_only_as_warning: bool = True,
+        **_kwargs: typing.Any,
+    ) -> typing.Self: ...
 
 @typing.final
 class ForexSession(enum.Enum):
@@ -1111,12 +1119,12 @@ class ForexSession(enum.Enum):
     LONDON = ...
     NEW_YORK = ...
 
-    def __init__(self, value: typing.Any) -> None: ...
-    def __hash__(self) -> int: ...
     @property
     def name(self) -> str: ...
     @property
     def value(self) -> int: ...
+    def __new__(cls, value: typing.Any) -> ForexSession: ...
+    def __hash__(self) -> int: ...
     @classmethod
     def variants(cls) -> model.EnumIterator: ...
     @classmethod

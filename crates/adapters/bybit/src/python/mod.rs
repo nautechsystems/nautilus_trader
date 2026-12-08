@@ -22,7 +22,10 @@ pub mod http;
 pub mod params;
 
 use nautilus_common::factories::{ClientConfig, DataClientFactory, ExecutionClientFactory};
-use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
+use nautilus_core::{
+    python::{to_pyruntime_err, to_pyvalue_err},
+    register_pyo3_constants,
+};
 use nautilus_model::{
     data::ensure_rust_extractor_registered,
     enums::{BarAggregation, OrderSide},
@@ -51,8 +54,8 @@ use crate::{
 /// - `"ETHUSDT-LINEAR"` → `"ETHUSDT"`
 /// - `"BTCUSDT-SPOT"` → `"BTCUSDT"`
 /// - `"ETHUSDT"` → `"ETHUSDT"` (no suffix)
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.bybit")]
+#[pyfunction]
 #[pyo3(name = "bybit_extract_raw_symbol")]
 fn py_bybit_extract_raw_symbol(symbol: &str) -> &str {
     extract_raw_symbol(symbol)
@@ -63,8 +66,8 @@ fn py_bybit_extract_raw_symbol(symbol: &str) -> &str {
 /// # Errors
 ///
 /// Returns an error if the aggregation type or step is not supported by Bybit.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.bybit")]
+#[pyfunction]
 #[pyo3(name = "bybit_bar_spec_to_interval")]
 fn py_bybit_bar_spec_to_interval(aggregation: BarAggregation, step: u64) -> PyResult<String> {
     let interval = bar_spec_to_bybit_interval(aggregation, step).map_err(to_pyvalue_err)?;
@@ -82,8 +85,8 @@ fn py_bybit_bar_spec_to_interval(aggregation: BarAggregation, step: u64) -> PyRe
 /// # Errors
 ///
 /// Returns an error if the symbol does not contain a valid Bybit product type suffix.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.bybit")]
+#[pyfunction]
 #[pyo3(name = "bybit_product_type_from_symbol")]
 fn py_bybit_product_type_from_symbol(
     symbol: &str,
@@ -97,8 +100,8 @@ fn py_bybit_product_type_from_symbol(
 /// Returns `None` when no position mode is configured. Otherwise returns the
 /// hedge-mode index for the position being affected (long or short), accounting
 /// for `is_reduce_only`. A `manual_override` always wins.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.bybit")]
+#[pyfunction]
 #[pyo3(name = "bybit_resolve_position_idx")]
 #[pyo3(signature = (position_mode, order_side, is_reduce_only, manual_override=None))]
 fn py_bybit_resolve_position_idx(
@@ -165,9 +168,13 @@ fn extract_bybit_exec_config(py: Python<'_>, config: Py<PyAny>) -> PyResult<Box<
 #[pymodule]
 #[rustfmt::skip]
 pub fn bybit(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add(stringify!(BYBIT), BYBIT)?;
-    m.add(stringify!(BYBIT_CLIENT_ID), *BYBIT_CLIENT_ID)?;
-    m.add(stringify!(BYBIT_VENUE), *BYBIT_VENUE)?;
+    register_pyo3_constants!(
+        "nautilus_trader.adapters.bybit",
+        m,
+        BYBIT,
+        BYBIT_CLIENT_ID = *BYBIT_CLIENT_ID,
+        BYBIT_VENUE = *BYBIT_VENUE,
+    );
     m.add_class::<crate::common::enums::BybitAccountType>()?;
     m.add_class::<crate::common::enums::BybitCancelType>()?;
     m.add_class::<crate::common::enums::BybitEnvironment>()?;

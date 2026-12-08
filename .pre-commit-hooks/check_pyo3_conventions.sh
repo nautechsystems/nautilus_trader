@@ -13,6 +13,9 @@ if ! command -v rg &> /dev/null; then
   exit 0
 fi
 
+# shellcheck source=.pre-commit-hooks/workspace_search.bash
+source "$(dirname "${BASH_SOURCE[0]}")/workspace_search.bash" || exit 1
+
 # Color output
 RED='\033[0;31m'
 NC='\033[0m' # No Color
@@ -40,7 +43,7 @@ while IFS=: read -r file line_num match; do
     echo
     VIOLATIONS=$((VIOLATIONS + 1))
   fi
-done < <(rg -U -n '#\[pyo3\(name = "[^"]+"\)\](\s*\n|\s*#[^\n]*\n)*\s*(pub\s+)?(async\s+)?fn\s+[a-zA-Z_][a-zA-Z0-9_]*' crates --type rust 2> /dev/null || true)
+done < <(rg_workspace -U -n '#\[pyo3\(name = "[^"]+"\)\](\s*\n|\s*#[^\n]*\n)*\s*(pub\s+)?(async\s+)?fn\s+[a-zA-Z_][a-zA-Z0-9_]*' crates --type rust 2> /dev/null || true)
 
 if [ $VIOLATIONS -gt 0 ]; then
   echo -e "${RED}Found $VIOLATIONS PyO3 naming convention violation(s)${NC}"
@@ -90,7 +93,7 @@ while IFS=: read -r file line_num match; do
   echo "  Use: $suggestion(...) instead"
   echo
   RAW_ERR_VIOLATIONS=$((RAW_ERR_VIOLATIONS + 1))
-done < <(rg -n 'PyErr::new::<(pyo3::exceptions::)?Py(Value|Type|Runtime|Key|NotImplemented)Error|Py(Value|Type|Runtime|Key|NotImplemented)Error::new_err|PyErr::new::<(pyo3::exceptions::)?PyException|PyException::new_err' crates --type rust 2> /dev/null || true)
+done < <(rg_workspace -n 'PyErr::new::<(pyo3::exceptions::)?Py(Value|Type|Runtime|Key|NotImplemented)Error|Py(Value|Type|Runtime|Key|NotImplemented)Error::new_err|PyErr::new::<(pyo3::exceptions::)?PyException|PyException::new_err' crates --type rust 2> /dev/null || true)
 
 if [ $RAW_ERR_VIOLATIONS -gt 0 ]; then
   echo -e "${RED}Found $RAW_ERR_VIOLATIONS raw PyO3 exception construction(s)${NC}"

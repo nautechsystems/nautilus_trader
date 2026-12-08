@@ -56,8 +56,8 @@ use crate::{
 const ERROR_MONOTONICITY: &str = "`data` was not monotonically increasing by the `ts_init` field";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-#[pyclass(frozen, name = "NautilusDataType", module = "nautilus_trader.model")]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")]
+#[pyclass(frozen, name = "NautilusDataType", module = "nautilus_trader.model")]
 pub struct PyNautilusDataType {
     inner: NautilusDataType,
 }
@@ -172,8 +172,8 @@ impl PyNautilusDataType {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-#[pyclass(frozen, name = "NautilusRecordType", module = "nautilus_trader.model")]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")]
+#[pyclass(frozen, name = "NautilusRecordType", module = "nautilus_trader.model")]
 pub struct PyNautilusRecordType {
     inner: NautilusRecordType,
 }
@@ -195,8 +195,8 @@ impl PyNautilusRecordType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyNautilusRecordType {
     #[new]
     fn py_new(value: &str) -> PyResult<Self> {
@@ -643,8 +643,8 @@ fn py_decode_record_batch_to_custom_data(
 /// register_custom_data_class(MarketTickPython)
 /// ```
 #[cfg(feature = "python")]
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.model")]
+#[pyfunction]
 pub fn register_custom_data_class(data_class: &Bound<'_, PyAny>) -> PyResult<()> {
     use std::sync::Arc;
 

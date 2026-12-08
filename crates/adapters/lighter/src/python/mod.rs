@@ -30,7 +30,10 @@ pub mod factories;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nautilus_common::factories::{ClientConfig, DataClientFactory, ExecutionClientFactory};
-use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
+use nautilus_core::{
+    python::{to_pyruntime_err, to_pyvalue_err},
+    register_pyo3_constants,
+};
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::prelude::*;
 
@@ -166,8 +169,8 @@ async fn submit_integrator_revocation(environment: LighterEnvironment) -> anyhow
 /// and `LIGHTER_ACCOUNT_INDEX`.
 ///
 /// Returns a status string on the awaitable; raises on failure.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.lighter")]
+#[pyfunction]
 #[pyo3(name = "revoke_lighter_integrator", signature = (environment = LighterEnvironment::Mainnet))]
 fn py_revoke_lighter_integrator(
     py: Python<'_>,
@@ -184,18 +187,16 @@ fn py_revoke_lighter_integrator(
 /// Exposed through `nautilus_trader.adapters.lighter`.
 #[pymodule]
 pub fn lighter(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add(stringify!(LIGHTER), LIGHTER)?;
-    m.add(stringify!(LIGHTER_CLIENT_ID), *LIGHTER_CLIENT_ID)?;
-    m.add(stringify!(LIGHTER_VENUE), *LIGHTER_VENUE)?;
-    m.add(stringify!(LIGHTER_ROBINHOOD), LIGHTER_ROBINHOOD)?;
-    m.add(
-        stringify!(LIGHTER_ROBINHOOD_CLIENT_ID),
-        *LIGHTER_ROBINHOOD_CLIENT_ID,
-    )?;
-    m.add(
-        stringify!(LIGHTER_ROBINHOOD_VENUE),
-        *LIGHTER_ROBINHOOD_VENUE,
-    )?;
+    register_pyo3_constants!(
+        "nautilus_trader.adapters.lighter",
+        m,
+        LIGHTER,
+        LIGHTER_CLIENT_ID = *LIGHTER_CLIENT_ID,
+        LIGHTER_VENUE = *LIGHTER_VENUE,
+        LIGHTER_ROBINHOOD,
+        LIGHTER_ROBINHOOD_CLIENT_ID = *LIGHTER_ROBINHOOD_CLIENT_ID,
+        LIGHTER_ROBINHOOD_VENUE = *LIGHTER_ROBINHOOD_VENUE,
+    );
     m.add_class::<LighterDeployment>()?;
     m.add_class::<LighterEnvironment>()?;
     m.add_class::<LighterDataClientConfig>()?;

@@ -22,8 +22,8 @@ use crate::{
     factories::{BinanceDataClientFactory, BinanceExecutionClientFactory},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BinanceDataClientFactory {
     /// Factory for creating Binance data clients.
     #[new]
@@ -37,8 +37,8 @@ impl BinanceDataClientFactory {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BinanceExecutionClientFactory {
     /// Factory for creating Binance Spot execution clients.
     #[new]

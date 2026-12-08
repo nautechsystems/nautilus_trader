@@ -30,7 +30,10 @@ pub mod urls;
 use std::str::FromStr;
 
 use nautilus_common::factories::{ClientConfig, DataClientFactory, ExecutionClientFactory};
-use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
+use nautilus_core::{
+    python::{to_pyruntime_err, to_pyvalue_err},
+    register_pyo3_constants,
+};
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::{prelude::*, types::PyDict};
 
@@ -118,9 +121,13 @@ fn extract_okx_exec_config(py: Python<'_>, config: Py<PyAny>) -> PyResult<Box<dy
 /// Returns an error if any bindings fail to register with the Python module.
 #[pymodule]
 pub fn okx(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add(stringify!(OKX), OKX)?;
-    m.add(stringify!(OKX_CLIENT_ID), *OKX_CLIENT_ID)?;
-    m.add(stringify!(OKX_VENUE), *OKX_VENUE)?;
+    register_pyo3_constants!(
+        "nautilus_trader.adapters.okx",
+        m,
+        OKX,
+        OKX_CLIENT_ID = *OKX_CLIENT_ID,
+        OKX_VENUE = *OKX_VENUE,
+    );
     m.add_class::<super::http::OKXHttpClient>()?;
     m.add_class::<crate::http::models::OKXBalanceDetail>()?;
     m.add_class::<crate::common::enums::OKXInstrumentType>()?;

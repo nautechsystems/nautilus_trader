@@ -23,7 +23,7 @@ repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
 
 # Check every tracked input because an edited target can break links from unchanged files
-git ls-files -- '*.md' 'docs/*.py' ':(exclude)patches/pyo3-stub-gen/**' |
+git ls-files -- '*.md' 'docs/*.py' |
   lychee \
     --no-progress \
     --offline \

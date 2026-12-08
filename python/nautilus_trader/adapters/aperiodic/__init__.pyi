@@ -37,19 +37,13 @@ class AperiodicAggregate:
 
 @typing.final
 class AperiodicChannel:
-    def __init__(self, dataset: AperiodicDataset, exchange: str, interval: str) -> None: ...
+    def __new__(
+        cls, dataset: AperiodicDataset, exchange: str, interval: str
+    ) -> AperiodicChannel: ...
     def data_type(self) -> model.DataType: ...
 
 @typing.final
 class AperiodicDataClientConfig:
-    def __init__(
-        self,
-        api_key: str | None = None,
-        base_url_http: str | None = None,
-        base_url_ws: str | None = None,
-        base_url_http_binance: str | None = None,
-        publish_instrument: bool | None = None,
-    ) -> None: ...
     @property
     def base_url_http(self) -> str: ...
     @property
@@ -58,11 +52,42 @@ class AperiodicDataClientConfig:
     def base_url_http_binance(self) -> str | None: ...
     @property
     def publish_instrument(self) -> bool: ...
+    def __new__(
+        cls,
+        api_key: str | None = None,
+        base_url_http: str | None = None,
+        base_url_ws: str | None = None,
+        base_url_http_binance: str | None = None,
+        publish_instrument: bool | None = None,
+    ) -> AperiodicDataClientConfig: ...
 
 @typing.final
 class AperiodicDataClientFactory:
-    def __init__(self) -> None: ...
+    def __new__(cls) -> AperiodicDataClientFactory: ...
     def name(self) -> str: ...
+
+@typing.final
+class AperiodicDataLoader:
+    def __new__(cls, config: AperiodicDataClientConfig) -> AperiodicDataLoader: ...
+    def catalog(self) -> typing.Awaitable[dict[str, typing.Any]]: ...
+    def symbols(self, exchange: str) -> typing.Awaitable[dict[str, typing.Any]]: ...
+    def describe(
+        self, series: AperiodicSeries, start_date: str, end_date: str
+    ) -> typing.Awaitable[dict[str, typing.Any]]: ...
+    def request_series(
+        self, series: AperiodicSeries, start: int, end: int, limit: int | None = None
+    ) -> typing.Awaitable[list[model.CustomData]]: ...
+    def request_archive_fields(
+        self, series: AperiodicSeries, start: int, end: int
+    ) -> typing.Awaitable[list[tuple[int, dict[str, decimal.Decimal | int | float | None]]]]: ...
+    def request_history(
+        self,
+        dataset: AperiodicDataset,
+        instrument_id: model.InstrumentId,
+        start: int,
+        end: int,
+        limit: int | None = None,
+    ) -> typing.Awaitable[list[model.CustomData]]: ...
 
 @typing.final
 class AperiodicFlow:
@@ -172,33 +197,10 @@ class AperiodicOhlcv:
 
 @typing.final
 class AperiodicSeries:
-    def __init__(
-        self, dataset: AperiodicDataset, exchange: str, symbol: str, interval: str, clock: str
-    ) -> None: ...
+    def __new__(
+        cls, dataset: AperiodicDataset, exchange: str, symbol: str, interval: str, clock: str
+    ) -> AperiodicSeries: ...
     def data_type(self) -> model.DataType: ...
-
-@typing.final
-class AperiodicDataLoader:
-    def __init__(self, config: AperiodicDataClientConfig) -> None: ...
-    def catalog(self) -> typing.Awaitable[dict[str, typing.Any]]: ...
-    def symbols(self, exchange: str) -> typing.Awaitable[dict[str, typing.Any]]: ...
-    def describe(
-        self, series: AperiodicSeries, start_date: str, end_date: str
-    ) -> typing.Awaitable[dict[str, typing.Any]]: ...
-    def request_series(
-        self, series: AperiodicSeries, start: int, end: int, limit: int | None = None
-    ) -> typing.Awaitable[list[model.CustomData]]: ...
-    def request_archive_fields(
-        self, series: AperiodicSeries, start: int, end: int
-    ) -> typing.Awaitable[list[tuple[int, dict[str, decimal.Decimal | int | float | None]]]]: ...
-    def request_history(
-        self,
-        dataset: AperiodicDataset,
-        instrument_id: model.InstrumentId,
-        start: int,
-        end: int,
-        limit: int | None = None,
-    ) -> typing.Awaitable[list[model.CustomData]]: ...
 
 @typing.final
 class AperiodicDataset(enum.Enum):

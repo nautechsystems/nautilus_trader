@@ -68,6 +68,10 @@ pub(crate) fn utc_date(time: UnixNanos) -> Date {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.aperiodic")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.aperiodic",
         frozen,
@@ -75,10 +79,6 @@ pub(crate) fn utc_date(time: UnixNanos) -> Date {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.aperiodic")
 )]
 pub enum AperiodicDataset {
     /// Open, high, low, close, and volume.
@@ -207,6 +207,10 @@ impl std::str::FromStr for AperiodicDataset {
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.aperiodic")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.aperiodic",
         frozen,
@@ -214,10 +218,6 @@ impl std::str::FromStr for AperiodicDataset {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.aperiodic")
 )]
 pub enum AperiodicRowSource {
     /// A row serialized before delivery sources were recorded.

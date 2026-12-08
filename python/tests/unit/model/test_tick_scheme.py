@@ -224,6 +224,7 @@ def test_significant_figures_scheme_requires_keyword_precision(
     with pytest.raises(TypeError, match="price_precision"):
         next_price(2600.0, 1)
 
+    assert next_price(2600.0, price_precision=2) == Price.from_str("2600.00")
     assert next_price(2600.0, 1, price_precision=2) == Price.from_str(expected)
 
 

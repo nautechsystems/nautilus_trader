@@ -23,8 +23,8 @@ use strum::IntoEnumIterator;
 
 use crate::common::enums::DydxNetwork;
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DydxNetwork {
     /// dYdX network environment (mainnet vs testnet).
     ///

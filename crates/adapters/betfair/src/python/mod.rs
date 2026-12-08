@@ -19,7 +19,10 @@ pub mod config;
 pub mod factories;
 
 use nautilus_common::factories::{ClientConfig, DataClientFactory, ExecutionClientFactory};
-use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
+use nautilus_core::{
+    python::{to_pyruntime_err, to_pyvalue_err},
+    register_pyo3_constants,
+};
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::prelude::*;
 
@@ -90,9 +93,13 @@ fn extract_betfair_exec_config(
 /// Returns an error if module initialization fails.
 #[pymodule]
 pub fn betfair(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add(stringify!(BETFAIR), BETFAIR)?;
-    m.add(stringify!(BETFAIR_CLIENT_ID), *BETFAIR_CLIENT_ID)?;
-    m.add(stringify!(BETFAIR_VENUE), *BETFAIR_VENUE)?;
+    register_pyo3_constants!(
+        "nautilus_trader.adapters.betfair",
+        m,
+        BETFAIR,
+        BETFAIR_CLIENT_ID = *BETFAIR_CLIENT_ID,
+        BETFAIR_VENUE = *BETFAIR_VENUE,
+    );
     m.add_class::<BetfairDataClientConfig>()?;
     m.add_class::<BetfairDataClientFactory>()?;
     m.add_class::<BetfairExecutionClientConfig>()?;

@@ -22,8 +22,8 @@ use crate::{
     python::float_precision,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl Pressure {
     /// Creates a new `Pressure` instance.
     #[new]

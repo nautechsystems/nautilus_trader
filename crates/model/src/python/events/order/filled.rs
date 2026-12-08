@@ -31,8 +31,8 @@ use crate::{
     types::{Currency, Money, Price, Quantity},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OrderFilled {
     /// Creates a new `OrderFilled` instance.
     #[expect(clippy::too_many_arguments)]

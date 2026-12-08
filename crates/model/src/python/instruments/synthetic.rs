@@ -24,8 +24,8 @@ use crate::{
     types::Price,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SyntheticInstrument {
     /// Represents a synthetic instrument with prices derived from component instruments using a
     /// formula.

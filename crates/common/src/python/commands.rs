@@ -61,8 +61,8 @@ use crate::{
     },
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubscribeCustomData {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -110,8 +110,8 @@ impl SubscribeCustomData {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubscribeInstruments {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -153,8 +153,8 @@ impl SubscribeInstruments {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubscribeInstrument {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -202,8 +202,8 @@ impl SubscribeInstrument {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubscribeBookDeltas {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -269,8 +269,8 @@ impl SubscribeBookDeltas {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubscribeBookDepth {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -336,8 +336,8 @@ impl SubscribeBookDepth {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubscribeQuotes {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -385,8 +385,8 @@ impl SubscribeQuotes {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubscribeTrades {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -434,8 +434,8 @@ impl SubscribeTrades {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubscribeMarkPrices {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -483,8 +483,8 @@ impl SubscribeMarkPrices {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubscribeIndexPrices {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -532,8 +532,8 @@ impl SubscribeIndexPrices {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubscribeFundingRates {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -581,8 +581,8 @@ impl SubscribeFundingRates {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubscribeBars {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -630,8 +630,8 @@ impl SubscribeBars {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubscribeInstrumentStatus {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -679,8 +679,8 @@ impl SubscribeInstrumentStatus {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubscribeInstrumentClose {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -728,8 +728,8 @@ impl SubscribeInstrumentClose {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubscribeOptionGreeks {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -777,8 +777,8 @@ impl SubscribeOptionGreeks {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UnsubscribeCustomData {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -826,8 +826,8 @@ impl UnsubscribeCustomData {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UnsubscribeInstruments {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -869,8 +869,8 @@ impl UnsubscribeInstruments {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UnsubscribeInstrument {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -918,8 +918,8 @@ impl UnsubscribeInstrument {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UnsubscribeBookDeltas {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -967,8 +967,8 @@ impl UnsubscribeBookDeltas {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UnsubscribeBookDepth {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -1016,8 +1016,8 @@ impl UnsubscribeBookDepth {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UnsubscribeQuotes {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -1065,8 +1065,8 @@ impl UnsubscribeQuotes {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UnsubscribeTrades {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -1114,8 +1114,8 @@ impl UnsubscribeTrades {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UnsubscribeMarkPrices {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -1163,8 +1163,8 @@ impl UnsubscribeMarkPrices {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UnsubscribeIndexPrices {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -1212,8 +1212,8 @@ impl UnsubscribeIndexPrices {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UnsubscribeFundingRates {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -1261,8 +1261,8 @@ impl UnsubscribeFundingRates {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UnsubscribeBars {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -1310,8 +1310,8 @@ impl UnsubscribeBars {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UnsubscribeInstrumentStatus {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -1359,8 +1359,8 @@ impl UnsubscribeInstrumentStatus {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UnsubscribeInstrumentClose {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -1408,8 +1408,8 @@ impl UnsubscribeInstrumentClose {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UnsubscribeOptionGreeks {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -1457,8 +1457,8 @@ impl UnsubscribeOptionGreeks {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubmitOrder {
     #[getter]
     #[pyo3(name = "command_id")]
@@ -1549,8 +1549,8 @@ impl SubmitOrder {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubmitOrderList {
     #[getter]
     #[pyo3(name = "command_id")]
@@ -1634,8 +1634,8 @@ impl SubmitOrderList {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl ModifyOrder {
     #[getter]
     #[pyo3(name = "command_id")]
@@ -1725,8 +1725,8 @@ impl ModifyOrder {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BatchModifyOrders {
     #[getter]
     #[pyo3(name = "command_id")]
@@ -1792,8 +1792,8 @@ impl BatchModifyOrders {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl CancelOrder {
     #[getter]
     #[pyo3(name = "command_id")]
@@ -1865,8 +1865,8 @@ impl CancelOrder {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl CancelAllOrders {
     #[getter]
     #[pyo3(name = "command_id")]
@@ -1932,8 +1932,8 @@ impl CancelAllOrders {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BatchCancelOrders {
     #[getter]
     #[pyo3(name = "command_id")]
@@ -1999,8 +1999,8 @@ impl BatchCancelOrders {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl QueryAccount {
     #[getter]
     #[pyo3(name = "command_id")]
@@ -2054,8 +2054,8 @@ impl QueryAccount {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl QueryOrder {
     #[getter]
     #[pyo3(name = "command_id")]
@@ -2127,8 +2127,8 @@ impl QueryOrder {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl GenerateOrderStatusReport {
     #[getter]
     #[pyo3(name = "command_id")]
@@ -2182,8 +2182,8 @@ impl GenerateOrderStatusReport {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl GenerateOrderStatusReports {
     #[getter]
     #[pyo3(name = "command_id")]
@@ -2249,8 +2249,8 @@ impl GenerateOrderStatusReports {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl GenerateFillReports {
     #[getter]
     #[pyo3(name = "command_id")]
@@ -2316,8 +2316,8 @@ impl GenerateFillReports {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl GeneratePositionStatusReports {
     #[getter]
     #[pyo3(name = "command_id")]

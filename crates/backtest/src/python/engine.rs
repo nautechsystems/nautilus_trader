@@ -80,12 +80,12 @@ use crate::{
 ///
 /// Exposes the backtest engine to Python as `BacktestEngine`.
 /// Uses `unsendable` because the inner engine holds `Rc<RefCell<...>>`.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.backtest")]
 #[pyo3::pyclass(
     module = "nautilus_trader.backtest",
     name = "BacktestEngine",
     unsendable
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.backtest")]
 #[derive(Debug)]
 pub struct PyBacktestEngine(BacktestEngine);
 

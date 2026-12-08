@@ -24,8 +24,8 @@ use crate::{
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OrderSubmitted {
     /// Represents an event where an order has been submitted by the system to the
     /// trading venue.

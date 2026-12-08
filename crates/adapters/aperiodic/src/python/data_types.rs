@@ -30,8 +30,8 @@ use crate::{
     instruments::AperiodicInstrument,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AperiodicDataset {
     /// Returns the custom data identity for this series.
     ///
@@ -45,8 +45,8 @@ impl AperiodicDataset {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AperiodicOhlcv {
     #[getter]
     const fn instrument_id(&self) -> InstrumentId {
@@ -104,8 +104,8 @@ impl AperiodicOhlcv {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AperiodicFlow {
     #[getter]
     const fn instrument_id(&self) -> InstrumentId {
@@ -313,8 +313,8 @@ impl AperiodicFlow {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AperiodicAggregate {
     #[getter]
     const fn instrument_id(&self) -> Option<InstrumentId> {

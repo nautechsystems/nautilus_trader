@@ -24,8 +24,8 @@ use crate::data::{
     registry::try_extract_from_py,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl CustomData {
     /// A wrapper for custom data including its data type.
     ///
@@ -100,21 +100,22 @@ impl CustomData {
     }
 }
 
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl CustomData {
     /// Deserializes `CustomData` from JSON bytes (full `CustomData` format).
     #[classmethod]
     #[pyo3(name = "from_json_bytes")]
     fn py_from_json_bytes_py(
-        _cls: pyo3::Bound<'_, pyo3::types::PyType>,
-        bytes: &[u8],
+        _cls: &pyo3::Bound<'_, pyo3::types::PyType>,
+        #[gen_stub(override_type(type_repr = "bytes"))] bytes: &[u8],
     ) -> PyResult<Self> {
         parse_custom_data_from_json_bytes(bytes).map_err(to_pyvalue_err)
     }
 }
 
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.model")]
+#[pyfunction]
 #[must_use]
 pub fn custom_data_backend_kind(custom: &CustomData) -> &'static str {
     if custom

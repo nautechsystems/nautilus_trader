@@ -130,15 +130,15 @@ fn reject_parquet_as_of(as_of: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
 }
 
 /// A catalog for writing data to Parquet files.
-#[pyclass(name = "ParquetDataCatalog", module = "nautilus_trader.persistence")]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.persistence")]
+#[pyclass(name = "ParquetDataCatalog", module = "nautilus_trader.persistence")]
 pub struct PyParquetDataCatalog {
     inner: ParquetDataCatalog,
     mutation_lock: Mutex<()>,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyParquetDataCatalog {
     /// Create a new `ParquetCatalog` with the given base path and optional parameters.
     ///

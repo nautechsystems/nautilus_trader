@@ -34,8 +34,8 @@ use crate::{
     types::{Price, Quantity},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OrderBook {
     /// Provides a high-performance, versatile order book.
     ///

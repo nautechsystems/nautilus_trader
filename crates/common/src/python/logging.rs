@@ -234,8 +234,8 @@ impl FileWriterConfig {
 /// # Errors
 ///
 /// Returns an error if the logging subsystem fails to initialize.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.common")]
+#[pyfunction]
 #[pyo3(name = "init_logging")]
 #[expect(clippy::too_many_arguments)]
 #[pyo3(signature = (trader_id, instance_id, level_stdout, level_file=None, component_levels=None, directory=None, file_name=None, file_format=None, file_rotate=None, is_colored=None, is_bypassed=None, print_config=None, log_components_only=None, fileout_sync_on_flush=None, buffered_stdout=None))]
@@ -293,8 +293,8 @@ pub fn py_init_logging(
     Ok(guard)
 }
 
-#[pyfunction()]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.common")]
+#[pyfunction()]
 #[pyo3(name = "logger_flush")]
 pub fn py_logger_flush() {
     log::logger().flush();
@@ -308,8 +308,8 @@ pub fn py_logger_flush() {
 ///
 /// Returns an error if the logging thread belongs to another process or the sync request cannot be
 /// delivered or acknowledged.
-#[pyfunction()]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.common")]
+#[pyfunction()]
 #[pyo3(name = "logging_sync_to_disk")]
 pub fn py_logging_sync_to_disk() -> PyResult<bool> {
     logging::logging_sync_to_disk()
@@ -347,48 +347,48 @@ const fn level_filter_to_log_level(level: LevelFilter) -> LogLevel {
 }
 
 /// Create a new log event.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.common")]
+#[pyfunction]
 #[pyo3(name = "logger_log")]
 pub fn py_logger_log(level: LogLevel, color: LogColor, component: &str, message: &str) {
     logger::log(level, color, Ustr::from(component), message);
 }
 
 /// Logs the Nautilus startup header with system, identifier, and version details.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.common")]
+#[pyfunction]
 #[pyo3(name = "log_header")]
 pub fn py_log_header(trader_id: TraderId, machine_id: &str, instance_id: UUID4, component: &str) {
     headers::log_header(trader_id, machine_id, instance_id, Ustr::from(component));
 }
 
 /// Logs current memory and swap usage.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.common")]
+#[pyfunction]
 #[pyo3(name = "log_sysinfo")]
 pub fn py_log_sysinfo(component: &str) {
     headers::log_sysinfo(Ustr::from(component));
 }
 
 /// Sets the global logging clock to static mode.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.common")]
+#[pyfunction]
 #[pyo3(name = "logging_clock_set_static_mode")]
 pub fn py_logging_clock_set_static_mode() {
     logging_clock_set_static_mode();
 }
 
 /// Sets the global logging clock to real-time mode.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.common")]
+#[pyfunction]
 #[pyo3(name = "logging_clock_set_realtime_mode")]
 pub fn py_logging_clock_set_realtime_mode() {
     logging_clock_set_realtime_mode();
 }
 
 /// Sets the global logging clock static time with the given UNIX timestamp (nanoseconds).
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.common")]
+#[pyfunction]
 #[pyo3(name = "logging_clock_set_static_time")]
 pub fn py_logging_clock_set_static_time(time_ns: u64) {
     logging_clock_set_static_time(time_ns);
@@ -396,8 +396,8 @@ pub fn py_logging_clock_set_static_time(time_ns: u64) {
 
 /// Returns whether the tracing subscriber has been initialized.
 #[cfg(feature = "tracing-bridge")]
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.common")]
+#[pyfunction]
 #[pyo3(name = "tracing_is_initialized")]
 #[must_use]
 pub fn py_tracing_is_initialized() -> bool {
@@ -420,8 +420,8 @@ pub fn py_tracing_is_initialized() -> bool {
 ///
 /// Returns an error if the tracing subscriber has already been initialized.
 #[cfg(feature = "tracing-bridge")]
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.common")]
+#[pyfunction]
 #[pyo3(name = "init_tracing")]
 pub fn py_init_tracing() -> PyResult<()> {
     crate::logging::bridge::init_tracing().map_err(to_pyvalue_err)
@@ -432,13 +432,13 @@ pub fn py_init_tracing() -> PyResult<()> {
 /// It mirrors the familiar Python `logging` interface while forwarding
 /// all records through the Nautilus logging infrastructure so that log levels
 /// and formatting remain consistent across Rust and Python.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")]
 #[pyclass(
     module = "nautilus_trader.common",
     name = "Logger",
     unsendable,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")]
 #[derive(Clone, Debug)]
 pub struct PyLogger {
     name: Ustr,
@@ -469,8 +469,8 @@ impl PyLogger {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyLogger {
     /// Create a new `Logger` instance.
     #[new]

@@ -36,8 +36,8 @@ use crate::config::{
     DexPoolFilters, QuoteSpendLimit,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods(module = "nautilus_trader.adapters.blockchain")]
+#[pymethods]
 impl DexPoolFilters {
     /// Defines filtering criteria for the DEX pool universe that the data client will operate on.
     #[new]
@@ -49,8 +49,8 @@ impl DexPoolFilters {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods(module = "nautilus_trader.adapters.blockchain")]
+#[pymethods]
 impl QuoteSpendLimit {
     /// Defines the maximum quote-token spend for a directed BUY swap pair.
     #[new]
@@ -72,8 +72,8 @@ impl QuoteSpendLimit {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods(module = "nautilus_trader.adapters.blockchain")]
+#[pymethods]
 impl BlockchainProviderIdentity {
     /// Stable local identity for one RPC provider and its failure domains.
     #[new]
@@ -87,8 +87,8 @@ impl BlockchainProviderIdentity {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods(module = "nautilus_trader.adapters.blockchain")]
+#[pymethods]
 impl BlockchainVerificationProviderConfig {
     /// Configuration for one read-only verification RPC provider.
     #[new]
@@ -108,8 +108,8 @@ impl BlockchainVerificationProviderConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods(module = "nautilus_trader.adapters.blockchain")]
+#[pymethods]
 impl BlockchainChainAnchorConfig {
     /// Locally trusted finalized chain checkpoint and freshness policy.
     #[new]
@@ -138,8 +138,8 @@ impl BlockchainChainAnchorConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods(module = "nautilus_trader.adapters.blockchain")]
+#[pymethods]
 impl BlockchainVerificationConfig {
     /// Independent verification topology and reviewed local deployment identity.
     #[new]
@@ -169,8 +169,8 @@ impl BlockchainVerificationConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods(module = "nautilus_trader.adapters.blockchain")]
+#[pymethods]
 impl BlockchainDataClientConfig {
     /// Configuration for blockchain data clients.
     #[new]
@@ -279,8 +279,8 @@ impl BlockchainDataClientConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods(module = "nautilus_trader.adapters.blockchain")]
+#[pymethods]
 impl BlockchainExecutionClientConfig {
     /// Configuration for blockchain execution clients.
     #[new]

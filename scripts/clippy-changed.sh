@@ -113,6 +113,12 @@ if [ ${#seen_list[@]} -eq 0 ]; then
   run_full
 fi
 
+# The stub generator uses the Python binding crate's feature flags.
+if [[ " $seen " == *" nautilus-pyo3-stubgen "* && " $seen " != *" nautilus-pyo3 "* ]]; then
+  seen="$seen nautilus-pyo3"
+  seen_list+=("nautilus-pyo3")
+fi
+
 # Build package args and resolve applicable features per package
 pkg_args=()
 feat_seen=""

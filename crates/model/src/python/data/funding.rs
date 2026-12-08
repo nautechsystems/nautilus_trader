@@ -39,8 +39,8 @@ use rust_decimal::Decimal;
 
 use crate::{data::FundingRateUpdate, identifiers::InstrumentId, python::common::PY_MODULE_MODEL};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl FundingRateUpdate {
     /// Represents a funding rate update for perpetual swap instruments.
     #[new]
@@ -314,17 +314,20 @@ impl FundingRateUpdate {
     }
 }
 
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl FundingRateUpdate {
     #[pyo3(name = "from_json")]
     #[staticmethod]
-    fn py_from_json(data: &[u8]) -> PyResult<Self> {
+    fn py_from_json(#[gen_stub(override_type(type_repr = "bytes"))] data: &[u8]) -> PyResult<Self> {
         Self::from_json_bytes(data).map_err(to_pyvalue_err)
     }
 
     #[pyo3(name = "from_msgpack")]
     #[staticmethod]
-    fn py_from_msgpack(data: &[u8]) -> PyResult<Self> {
+    fn py_from_msgpack(
+        #[gen_stub(override_type(type_repr = "bytes"))] data: &[u8],
+    ) -> PyResult<Self> {
         Self::from_msgpack_bytes(data).map_err(to_pyvalue_err)
     }
 }

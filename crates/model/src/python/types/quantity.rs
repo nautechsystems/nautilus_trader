@@ -32,8 +32,8 @@ use super::fixed::{
 };
 use crate::types::{Quantity, fixed::raw_scale, quantity::QuantityRaw};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl Quantity {
     /// Represents a quantity with a non-negative value and specified precision.
     ///

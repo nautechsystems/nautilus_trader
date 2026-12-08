@@ -27,8 +27,8 @@ fn stringify_ids(values: Option<Vec<u64>>) -> Option<Vec<String>> {
     values.map(|values| values.into_iter().map(|value| value.to_string()).collect())
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BetfairDataClientConfig {
     /// Configuration for the Betfair live data client.
     #[new]
@@ -145,8 +145,8 @@ impl BetfairDataClientConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BetfairExecutionClientConfig {
     /// Configuration for the Betfair live execution client.
     #[new]

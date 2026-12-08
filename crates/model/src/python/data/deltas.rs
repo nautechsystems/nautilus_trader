@@ -27,8 +27,8 @@ use crate::{
     python::common::PY_MODULE_MODEL,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OrderBookDeltas {
     /// Represents a grouped batch of `OrderBookDelta` updates for an `OrderBook`.
     ///

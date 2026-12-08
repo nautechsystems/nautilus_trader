@@ -32,8 +32,8 @@ use crate::{
     types::{Currency, Money, Price, Quantity},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl TokenizedAsset {
     /// Represents a tokenized real-world asset traded as a pair on a crypto venue.
     ///

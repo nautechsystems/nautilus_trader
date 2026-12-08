@@ -20,8 +20,8 @@ use crate::{
     average::vwap::VolumeWeightedAveragePrice, indicator::Indicator, python::float_precision,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl VolumeWeightedAveragePrice {
     /// Volume-weighted average price.
     #[new]

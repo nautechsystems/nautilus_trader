@@ -19,8 +19,8 @@ use pyo3::prelude::*;
 
 use crate::{indicator::Indicator, momentum::ichimoku::IchimokuCloud, python::float_precision};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl IchimokuCloud {
     /// Ichimoku Kinko Hyo: the five-line cloud chart.
     ///

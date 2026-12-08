@@ -1,4 +1,6 @@
-exclude: ^patches/pyo3-stub-gen/
+exclude: >-
+  (?x)^crates/pyo3-stubgen/
+  (src/((derive|generate|metadata)/|(generate|pyproject|rule_name)\.rs$)|tests/)
 default_install_hook_types: [pre-commit, commit-msg]
 default_stages: [pre-commit]
 

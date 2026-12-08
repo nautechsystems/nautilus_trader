@@ -1789,10 +1789,6 @@ criteria = "safe-to-deploy"
 version = "0.29.0"
 criteria = "safe-to-deploy"
 
-[[exemptions.pyo3-stub-gen-derive]]
-version = "0.20.0"
-criteria = "safe-to-deploy"
-
 [[exemptions.quick-xml]]
 version = "0.39.4"
 criteria = "safe-to-deploy"

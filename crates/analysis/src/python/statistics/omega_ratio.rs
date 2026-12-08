@@ -22,8 +22,8 @@ use pyo3::prelude::*;
 use super::transform_returns;
 use crate::{statistic::PortfolioStatistic, statistics::omega_ratio::OmegaRatio};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OmegaRatio {
     /// Calculates the Omega ratio of portfolio returns.
     ///

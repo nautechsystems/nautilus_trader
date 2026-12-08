@@ -26,8 +26,8 @@ use crate::common::enums::{
     OKXOrderStatus, OKXPositionMode, OKXRegion, OKXTradeMode, OKXVipLevel,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OKXInstrumentType {
     /// Represents instrument types on OKX.
     #[new]
@@ -79,8 +79,8 @@ impl OKXInstrumentType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OKXContractType {
     /// Represents an instrument contract type on OKX.
     #[new]
@@ -132,8 +132,8 @@ impl OKXContractType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OKXMarginMode {
     /// Represents the margin mode for OKX accounts.
     ///
@@ -191,8 +191,8 @@ impl OKXMarginMode {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OKXTradeMode {
     /// Represents the trading mode for OKX orders.
     #[new]
@@ -244,8 +244,8 @@ impl OKXTradeMode {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OKXPositionMode {
     /// Represents the position mode for OKX accounts.
     ///
@@ -301,8 +301,8 @@ impl OKXPositionMode {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OKXOrderStatus {
     /// Represents the possible states of an order throughout its lifecycle.
     #[new]
@@ -354,8 +354,8 @@ impl OKXOrderStatus {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OKXAlgoOrderStatus {
     /// Represents the state of an algo (trigger/OCO/conditional) order on OKX.
     #[new]
@@ -407,8 +407,8 @@ impl OKXAlgoOrderStatus {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OKXVipLevel {
     /// Represents OKX VIP level tiers for trading fee structure and API limits.
     ///
@@ -469,8 +469,8 @@ impl OKXVipLevel {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OKXEnvironment {
     /// OKX API environment.
     #[new]
@@ -513,8 +513,8 @@ impl OKXEnvironment {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OKXRegion {
     /// OKX API region.
     ///

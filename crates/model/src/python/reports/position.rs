@@ -27,8 +27,8 @@ use crate::{
     types::Quantity,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PositionStatusReport {
     /// Represents a position status at a point in time.
     ///

@@ -32,8 +32,8 @@ use crate::string::conversions::to_snake_case;
 /// -------
 /// str
 #[must_use]
-#[pyfunction(name = "convert_to_snake_case")]
 #[gen_stub_pyfunction(module = "nautilus_trader.core")]
+#[pyfunction(name = "convert_to_snake_case")]
 pub fn py_convert_to_snake_case(input: &str) -> String {
     to_snake_case(input)
 }

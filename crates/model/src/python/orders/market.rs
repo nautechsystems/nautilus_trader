@@ -45,8 +45,8 @@ use crate::{
     types::{Currency, Money, Quantity},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl MarketOrder {
     /// Creates a new `MarketOrder` instance.
     #[new]

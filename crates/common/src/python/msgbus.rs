@@ -114,8 +114,8 @@ pub fn get_global_msgbus_factory_registry() -> &'static MessageBusFactoryRegistr
     &GLOBAL_MSGBUS_FACTORY_REGISTRY
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BusMessage {
     #[getter]
     #[pyo3(name = "topic")]
@@ -150,8 +150,8 @@ impl BusMessage {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl MessageBusConfig {
     /// Configuration for `MessageBus` instances.
     #[new]
@@ -356,8 +356,8 @@ fn make_handler(py: Python<'_>, callable: Py<PyAny>) -> PyResult<ShareableMessag
 /// Publish, subscribe, and request/response calls from Python route through the
 /// single Rust bus. Python custom events travel through the Any-based dispatch
 /// path via [`PyMessage`] wrappers.
-#[pyclass(module = "nautilus_trader.common", name = "MessageBus", unsendable)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")]
+#[pyclass(module = "nautilus_trader.common", name = "MessageBus", unsendable)]
 pub struct PyMessageBus {
     trader_id: TraderId,
     instance_id: UUID4,
@@ -384,8 +384,8 @@ impl Debug for PyMessageBus {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyMessageBus {
     /// Creates a new `MessageBus` instance.
     ///

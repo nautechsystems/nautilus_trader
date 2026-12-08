@@ -30,19 +30,19 @@ use crate::{
 };
 
 /// Terminal result of a Polymarket split, merge, or redeem operation.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")]
 #[pyclass(
     module = "nautilus_trader.adapters.polymarket",
     name = "PolymarketPositionOutcome",
     frozen
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")]
 #[derive(Clone, Debug)]
 pub struct PyPolymarketPositionOutcome {
     inner: PolymarketPositionOutcome,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyPolymarketPositionOutcome {
     /// Relayer terminal status: `confirmed`, `failed`, or `invalid`.
     #[getter]
@@ -100,19 +100,19 @@ impl PyPolymarketPositionOutcome {
 }
 
 /// Submitted position operation that can be polled to a terminal Relayer state.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")]
 #[pyclass(
     module = "nautilus_trader.adapters.polymarket",
     name = "PolymarketPositionTransaction"
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")]
 #[derive(Debug)]
 pub struct PyPolymarketPositionTransaction {
     transaction_id: String,
     inner: Option<PolymarketPositionTransaction>,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyPolymarketPositionTransaction {
     /// Relayer transaction identifier returned at submit time.
     #[getter]
@@ -156,18 +156,18 @@ impl From<PolymarketPositionTransaction> for PyPolymarketPositionTransaction {
 }
 
 /// Deposit Wallet client for split, merge, and redeem position operations.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")]
 #[pyclass(
     module = "nautilus_trader.adapters.polymarket",
     name = "PolymarketPositionClient"
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")]
 #[derive(Debug)]
 pub struct PyPolymarketPositionClient {
     inner: Arc<PolymarketPositionClient>,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyPolymarketPositionClient {
     #[new]
     #[pyo3(signature = (

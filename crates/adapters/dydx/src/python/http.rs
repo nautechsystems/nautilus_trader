@@ -34,8 +34,8 @@ use crate::{
     http::client::DydxHttpClient,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DydxHttpClient {
     /// Provides a higher-level HTTP client for the [dYdX v4](https://dydx.trade) Indexer REST API.
     ///

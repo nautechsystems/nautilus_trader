@@ -20,8 +20,8 @@ use pyo3::{PyTypeInfo, prelude::*, types::PyType};
 
 use crate::enums::{DatabentoStatisticType, DatabentoStatisticUpdateAction};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DatabentoStatisticType {
     /// Represents a Databento statistic type.
     #[new]
@@ -68,8 +68,8 @@ impl DatabentoStatisticType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DatabentoStatisticUpdateAction {
     /// Represents a Databento statistic update action.
     #[new]

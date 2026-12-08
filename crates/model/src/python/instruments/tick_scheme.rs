@@ -30,15 +30,15 @@ use crate::{
 };
 
 #[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass]
 #[pyo3::pyclass(frozen, name = "FixedTickScheme", module = "nautilus_trader.model")]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")]
 pub struct PyFixedTickScheme {
     name: String,
     scheme: FixedTickScheme,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyFixedTickScheme {
     #[new]
     #[pyo3(signature = (name, price_precision, increment=None))]
@@ -71,8 +71,13 @@ impl PyFixedTickScheme {
         self.scheme.tick()
     }
 
+    // Integer type overrides retain the signature literals with infer_signature disabled
     #[pyo3(signature = (value, n=0))]
-    fn next_bid_price(&self, value: f64, n: i32) -> PyResult<Option<Price>> {
+    fn next_bid_price(
+        &self,
+        value: f64,
+        #[gen_stub(override_type(type_repr = "int"))] n: i32,
+    ) -> PyResult<Option<Price>> {
         check_tick_offset(n)?;
         Ok(self
             .scheme
@@ -80,7 +85,11 @@ impl PyFixedTickScheme {
     }
 
     #[pyo3(signature = (value, n=0))]
-    fn next_ask_price(&self, value: f64, n: i32) -> PyResult<Option<Price>> {
+    fn next_ask_price(
+        &self,
+        value: f64,
+        #[gen_stub(override_type(type_repr = "int"))] n: i32,
+    ) -> PyResult<Option<Price>> {
         check_tick_offset(n)?;
         Ok(self
             .scheme
@@ -89,15 +98,15 @@ impl PyFixedTickScheme {
 }
 
 #[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass]
 #[pyo3::pyclass(frozen, name = "TieredTickScheme", module = "nautilus_trader.model")]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")]
 pub struct PyTieredTickScheme {
     name: String,
     scheme: TieredTickScheme,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyTieredTickScheme {
     #[new]
     #[pyo3(signature = (name, tiers, price_precision, max_ticks_per_tier=100))]
@@ -109,7 +118,7 @@ impl PyTieredTickScheme {
         name: String,
         tiers: Vec<(f64, f64, f64)>,
         price_precision: u8,
-        max_ticks_per_tier: usize,
+        #[gen_stub(override_type(type_repr = "int"))] max_ticks_per_tier: usize,
     ) -> PyResult<Self> {
         let scheme = TieredTickScheme::new(&tiers, price_precision, max_ticks_per_tier)
             .map_err(to_pyvalue_err)?;
@@ -147,7 +156,11 @@ impl PyTieredTickScheme {
     }
 
     #[pyo3(signature = (value, n=0))]
-    fn next_bid_price(&self, value: f64, n: i32) -> PyResult<Option<Price>> {
+    fn next_bid_price(
+        &self,
+        value: f64,
+        #[gen_stub(override_type(type_repr = "int"))] n: i32,
+    ) -> PyResult<Option<Price>> {
         check_tick_offset(n)?;
         Ok(self
             .scheme
@@ -155,7 +168,11 @@ impl PyTieredTickScheme {
     }
 
     #[pyo3(signature = (value, n=0))]
-    fn next_ask_price(&self, value: f64, n: i32) -> PyResult<Option<Price>> {
+    fn next_ask_price(
+        &self,
+        value: f64,
+        #[gen_stub(override_type(type_repr = "int"))] n: i32,
+    ) -> PyResult<Option<Price>> {
         check_tick_offset(n)?;
         Ok(self
             .scheme
@@ -165,12 +182,12 @@ impl PyTieredTickScheme {
 
 /// A price grid with up to five significant figures for fractions and no digit cap for integers.
 #[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass]
 #[pyo3::pyclass(
     frozen,
     name = "SignificantFiguresTickScheme",
     module = "nautilus_trader.model"
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")]
 pub struct PySignificantFiguresTickScheme {
     name: String,
 }

@@ -22,8 +22,8 @@ use crate::{
     python::float_precision,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl KlingerVolumeOscillator {
     /// Stephen J. Klinger's Volume Oscillator: a fast/slow moving-average
     /// difference over the per-bar "volume force".

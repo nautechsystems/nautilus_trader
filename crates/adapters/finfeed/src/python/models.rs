@@ -30,19 +30,19 @@ use crate::http::{
 
 /// Provider exchange identity and metadata, retaining nullable fields.
 #[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 #[pyclass(
     name = "FinFeedExchange",
     module = "nautilus_trader.adapters.finfeed",
     frozen,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 pub struct PyFinFeedExchange {
     inner: Exchange,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyFinFeedExchange {
     /// Provider exchange identifier, retained verbatim.
     #[getter(exchange_id)]
@@ -71,19 +71,19 @@ impl From<Exchange> for PyFinFeedExchange {
 
 /// Provider outcome metadata, with exact decimals and a separate checked Nautilus mapping.
 #[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 #[pyclass(
     name = "FinFeedMarket",
     module = "nautilus_trader.adapters.finfeed",
     frozen,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 pub struct PyFinFeedMarket {
     inner: Market,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyFinFeedMarket {
     /// Provider exchange identifier for this outcome.
     #[getter(exchange_id)]
@@ -193,19 +193,19 @@ impl From<Market> for PyFinFeedMarket {
 
 /// A cursor listing envelope; a missing next cursor establishes termination.
 #[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 #[pyclass(
     name = "FinFeedMarketsPage",
     module = "nautilus_trader.adapters.finfeed",
     frozen,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 pub struct PyFinFeedMarketsPage {
     inner: MarketsPage,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyFinFeedMarketsPage {
     /// Outcome definitions for this page; absent or null data remains `None`.
     #[getter(data)]
@@ -231,19 +231,19 @@ impl From<MarketsPage> for PyFinFeedMarketsPage {
 
 /// A provider trade with exact price and quantity, without aggressor-side inference.
 #[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 #[pyclass(
     name = "FinFeedTrade",
     module = "nautilus_trader.adapters.finfeed",
     frozen,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 pub struct PyFinFeedTrade {
     inner: Trade,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyFinFeedTrade {
     /// Provider outcome identifier.
     #[getter(market_id)]
@@ -314,19 +314,19 @@ impl From<Trade> for PyFinFeedTrade {
 
 /// Exact quote prices and sizes, retaining both provider timestamps.
 #[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 #[pyclass(
     name = "FinFeedQuote",
     module = "nautilus_trader.adapters.finfeed",
     frozen,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 pub struct PyFinFeedQuote {
     inner: Quote,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyFinFeedQuote {
     /// Bid price, decoded exactly.
     #[getter(bid)]
@@ -373,19 +373,19 @@ impl From<Quote> for PyFinFeedQuote {
 
 /// The latest trade and quote, each independently optional.
 #[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 #[pyclass(
     name = "FinFeedActivityCurrent",
     module = "nautilus_trader.adapters.finfeed",
     frozen,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 pub struct PyFinFeedActivityCurrent {
     inner: ActivityCurrent,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyFinFeedActivityCurrent {
     /// Latest quote; absent or null values remain `None`.
     #[getter(quote)]
@@ -408,19 +408,19 @@ impl From<ActivityCurrent> for PyFinFeedActivityCurrent {
 
 /// Latest activity lists, retaining the distinction between absent and empty lists.
 #[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 #[pyclass(
     name = "FinFeedActivityBatch",
     module = "nautilus_trader.adapters.finfeed",
     frozen,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 pub struct PyFinFeedActivityBatch {
     inner: ActivityBatch,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyFinFeedActivityBatch {
     /// Quote list, independently bounded by the activity query limit.
     #[getter(quotes)]
@@ -449,19 +449,19 @@ impl From<ActivityBatch> for PyFinFeedActivityBatch {
 
 /// A snapshot price level with exact size.
 #[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 #[pyclass(
     name = "FinFeedBookLevel",
     module = "nautilus_trader.adapters.finfeed",
     frozen,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 pub struct PyFinFeedBookLevel {
     inner: BookLevel,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyFinFeedBookLevel {
     /// Price of the aggregated level, decoded exactly.
     #[getter(price)]
@@ -484,19 +484,19 @@ impl From<BookLevel> for PyFinFeedBookLevel {
 
 /// A raw current snapshot with nullable sides, without continuity or recovery inference.
 #[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 #[pyclass(
     name = "FinFeedBook",
     module = "nautilus_trader.adapters.finfeed",
     frozen,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 pub struct PyFinFeedBook {
     inner: Book,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyFinFeedBook {
     /// Provider exchange identifier.
     #[getter(exchange_id)]
@@ -549,19 +549,19 @@ impl From<Book> for PyFinFeedBook {
 
 /// A raw historical book event with uninterpreted numeric actions and provider ordering.
 #[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 #[pyclass(
     name = "FinFeedBookEvent",
     module = "nautilus_trader.adapters.finfeed",
     frozen,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 pub struct PyFinFeedBookEvent {
     inner: BookEvent,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyFinFeedBookEvent {
     /// Provider symbol identifier, retained verbatim.
     #[getter(symbol_id)]
@@ -620,19 +620,19 @@ impl From<BookEvent> for PyFinFeedBookEvent {
 
 /// A provider OHLCV period definition.
 #[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 #[pyclass(
     name = "FinFeedOhlcvPeriod",
     module = "nautilus_trader.adapters.finfeed",
     frozen,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 pub struct PyFinFeedOhlcvPeriod {
     inner: OhlcvPeriod,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyFinFeedOhlcvPeriod {
     /// Provider identifier accepted by DB-backed OHLCV queries.
     #[getter(period_id)]
@@ -679,19 +679,19 @@ impl From<OhlcvPeriod> for PyFinFeedOhlcvPeriod {
 
 /// A provider bar with nullable prices, exact aggregate volume, and an optional raw market identifier.
 #[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 #[pyclass(
     name = "FinFeedOhlcv",
     module = "nautilus_trader.adapters.finfeed",
     frozen,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 pub struct PyFinFeedOhlcv {
     inner: Ohlcv,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyFinFeedOhlcv {
     /// Raw outcome identifier; exchange-wide history can include unknown or missing IDs.
     #[getter(market_id_exchange)]
@@ -768,6 +768,7 @@ impl From<Ohlcv> for PyFinFeedOhlcv {
 
 /// Provider lifecycle labels, without settlement inference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.finfeed")]
 #[pyclass(
     module = "nautilus_trader.adapters.finfeed",
     frozen,
@@ -775,7 +776,6 @@ impl From<Ohlcv> for PyFinFeedOhlcv {
     eq,
     rename_all = "SCREAMING_SNAKE_CASE"
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.finfeed")]
 pub enum FinFeedMarketStatus {
     /// Provider labels the market open.
     Open,
@@ -803,6 +803,7 @@ impl From<MarketStatus> for FinFeedMarketStatus {
 
 /// Provider outcome classifications, independent of Nautilus mapping support.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.finfeed")]
 #[pyclass(
     module = "nautilus_trader.adapters.finfeed",
     frozen,
@@ -810,7 +811,6 @@ impl From<MarketStatus> for FinFeedMarketStatus {
     eq,
     rename_all = "SCREAMING_SNAKE_CASE"
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.finfeed")]
 pub enum FinFeedOutcomeType {
     /// Binary outcome contract.
     Binary,
@@ -835,6 +835,7 @@ impl From<OutcomeType> for FinFeedOutcomeType {
 
 /// Provider trade-side labels, without aggressor-side inference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.finfeed")]
 #[pyclass(
     module = "nautilus_trader.adapters.finfeed",
     frozen,
@@ -842,7 +843,6 @@ impl From<OutcomeType> for FinFeedOutcomeType {
     eq,
     rename_all = "SCREAMING_SNAKE_CASE"
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.finfeed")]
 pub enum FinFeedTradeSide {
     /// Provider buy-side label; does not identify the aggressor.
     Buy,

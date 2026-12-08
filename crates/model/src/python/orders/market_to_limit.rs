@@ -40,8 +40,8 @@ use crate::{
     types::{Currency, Money, Price, Quantity},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl MarketToLimitOrder {
     /// Creates a new `MarketToLimitOrder` instance.
     #[new]

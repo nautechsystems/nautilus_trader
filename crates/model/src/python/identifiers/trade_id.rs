@@ -28,8 +28,8 @@ use pyo3::{
 
 use crate::identifiers::TradeId;
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl TradeId {
     /// Represents a valid trade match ID (assigned by a trading venue).
     ///

@@ -47,18 +47,18 @@ use crate::{
 /// Local decoding failures raise `ValueError`; downloads and REST failures raise `RuntimeError`.
 /// Requested chunk sizes must be in `[1, 1_000_000]`.
 #[derive(Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.coinapi")]
 #[pyclass(
     name = "CoinApiDataLoader",
     module = "nautilus_trader.adapters.coinapi",
     frozen
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.coinapi")]
 pub struct PyCoinApiDataLoader {
     inner: Arc<CoinApiDataLoader>,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyCoinApiDataLoader {
     /// Creates a loader with optional credentials and HTTP controls.
     ///

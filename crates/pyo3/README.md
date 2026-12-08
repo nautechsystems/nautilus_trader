@@ -27,6 +27,7 @@ This crate provides feature flags to control source code inclusion during compil
 - `extension-module`: Builds as a Python extension module and is automatically enabled by `maturin`.
 - `high-precision`: Uses 128-bit value types throughout the workspace.
 - `hypersync`: Enables HyperSync support for the blockchain adapter.
+- `interactive-brokers-gateway`: Enables the Interactive Brokers gateway bindings for the stub generator.
 - `mimalloc`: Sets [mimalloc](https://crates.io/crates/mimalloc) as Rust's global allocator.
 - `postgres`: Enables PostgreSQL (sqlx) back-ends in dependent crates.
 - `redis`: Enables Redis based infrastructure in dependent crates.
@@ -39,8 +40,8 @@ All NautilusTrader dependencies must use the same source and revision to share t
 Enable `nautilus-live`'s `python` feature and leave `extension-module` disabled when embedding.
 For core bindings without the standard adapters, set `default-features = false` on `nautilus-pyo3`.
 
-In the host workspace's root `Cargo.toml`, add a `[patch.crates-io]` entry for `pyo3-stub-gen` with
-`path` pointing to this checkout's [patched crate](../../patches/pyo3-stub-gen).
+In the host workspace's root `Cargo.toml`, add a `[patch.crates-io]` entry for `pyo3-stub-gen`.
+Use this checkout's [in-tree metadata crate](../pyo3-stubgen/src/metadata) as its `path`.
 Cargo does not inherit patches from dependency workspaces.
 
 Add the directory containing the matching `nautilus_trader` Python package to Python's import path

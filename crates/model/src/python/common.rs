@@ -36,8 +36,8 @@ pub struct EnumIterator {
     iter: Box<dyn Iterator<Item = PyResult<Py<PyAny>>> + Send + Sync>,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl EnumIterator {
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf

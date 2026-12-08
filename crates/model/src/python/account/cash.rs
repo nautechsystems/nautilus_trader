@@ -32,8 +32,8 @@ use crate::{
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl CashAccount {
     /// Represents a cash account that cannot hold leveraged positions.
     #[new]

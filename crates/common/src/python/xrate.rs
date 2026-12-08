@@ -41,8 +41,8 @@ use crate::xrate::get_exchange_rate;
 /// - The bid or ask side of a pair is missing.
 /// - No rate is found, and a calculation for any supplied pair or searched path overflows or
 ///   underflows to zero.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.common")]
+#[pyfunction]
 #[pyo3(name = "get_exchange_rate")]
 #[pyo3(signature = (from_currency, to_currency, price_type, quotes_bid, quotes_ask))]
 pub fn py_get_exchange_rate(

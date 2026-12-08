@@ -22,8 +22,8 @@ use pyo3::prelude::*;
 
 use crate::sql::cache::PostgresCacheConfig;
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PostgresCacheConfig {
     /// Configuration for a Postgres-backed cache database.
     ///

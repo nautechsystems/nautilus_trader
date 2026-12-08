@@ -1376,6 +1376,8 @@ jobs:
           allowed-endpoints: >-
             ${{ vars.COMMON_ALLOWED_ENDPOINTS }}
             ${{ vars.CI_ALLOWED_ENDPOINTS }}
+            index.crates.io:443
+            static.crates.io:443
             pypi.org:443
             files.pythonhosted.org:443
 

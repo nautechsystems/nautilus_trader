@@ -27,8 +27,8 @@ use crate::{
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, VenueOrderId},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OrderModifyRejected {
     /// Represents an event where a `ModifyOrder` command has been rejected by the
     /// trading venue.

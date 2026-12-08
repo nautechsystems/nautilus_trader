@@ -43,6 +43,7 @@ members = [
   "crates/plugin",
   "crates/portfolio",
   "crates/pyo3",
+  "crates/pyo3-stubgen",
   "crates/risk",
   "crates/serialization",
   "crates/system",
@@ -85,6 +86,7 @@ nautilus-model = { path = "crates/model", version = "0.70.0" }
 nautilus-network = { path = "crates/network", version = "0.70.0", default-features = false }
 nautilus-persistence = { path = "crates/persistence", version = "0.70.0" }
 nautilus-portfolio = { path = "crates/portfolio", version = "0.70.0" }
+nautilus-pyo3 = { path = "crates/pyo3", version = "0.70.0" }
 nautilus-risk = { path = "crates/risk", version = "0.70.0" }
 nautilus-serialization = { path = "crates/serialization", version = "0.70.0" }
 nautilus-system = { path = "crates/system", version = "0.70.0" }
@@ -190,6 +192,7 @@ hyper-util = { version = "0.1.21", default-features = false, features = [
 implied-vol = { version = "2.1.0" }
 indexmap = { version = "2.14.2", features = ["serde"] }
 itchy = "0.3"
+itertools = "0.15.0"
 jiff = { version = "0.2.46", default-features = false, features = [
   "perf-inline",
   "serde",
@@ -231,8 +234,9 @@ pyo3-async-runtimes = { version = "0.30.0", default-features = false, features =
   "attributes",
   "tokio-runtime",
 ] }
-# Pinned: 0.21+ rejects generated package module paths outside the pymodule root.
-pyo3-stub-gen = { version = "=0.20.0", default-features = false, features = [
+# Published binding crates resolve the matching registry release.
+pyo3-stub-gen = { version = "=0.23.3", default-features = false, features = [
+  "jiff-02",
   "rust_decimal",
 ] }
 quote = "1.0.47"
@@ -391,8 +395,8 @@ tempfile = "3.27.0"
 turmoil = "0.7.2"
 
 [patch.crates-io]
-# Keep the pinned pyo3-stub-gen compatible with workspace PyO3 APIs and exception aliases.
-pyo3-stub-gen = { path = "patches/pyo3-stub-gen" }
+# Use the in-tree binding metadata and its matching derive macros for workspace builds.
+pyo3-stub-gen = { path = "crates/pyo3-stubgen/src/metadata" }
 
 # -----------------------------------------------------------------------------
 # Tools (for cargo install, used by Makefile and CI)

@@ -19,8 +19,8 @@ use pyo3::prelude::*;
 
 use crate::factories::{HyperliquidDataClientFactory, HyperliquidExecutionClientFactory};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl HyperliquidDataClientFactory {
     /// Factory for creating Hyperliquid data clients.
     #[new]
@@ -34,8 +34,8 @@ impl HyperliquidDataClientFactory {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl HyperliquidExecutionClientFactory {
     /// Factory for creating Hyperliquid execution clients.
     #[new]

@@ -35,8 +35,8 @@ macro_rules! impl_coinapi_stream_iterator {
             }
         }
 
-        #[pymethods]
         #[pyo3_stub_gen::derive::gen_stub_pymethods]
+        #[pymethods]
         impl $struct_name {
             const fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
                 slf

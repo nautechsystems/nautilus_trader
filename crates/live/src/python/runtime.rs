@@ -41,13 +41,13 @@ use super::INSTRUMENT_HANDLER_NAME;
 const COMMAND_CAPACITY: usize = 1024;
 
 /// Supervises a Python client's operations until their terminal results are retrieved.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
 #[pyclass(
     module = "nautilus_trader.live",
     name = "_ClientRuntime",
     frozen,
     weakref
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
 #[derive(Debug)]
 pub struct ClientRuntime {
     owner: ThreadId,

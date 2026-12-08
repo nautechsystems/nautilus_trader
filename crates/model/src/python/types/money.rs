@@ -31,8 +31,8 @@ use super::fixed::{
 };
 use crate::types::{Currency, Money, fixed::raw_scale, money::MoneyRaw};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl Money {
     /// Represents an amount of money in a specified currency denomination.
     ///

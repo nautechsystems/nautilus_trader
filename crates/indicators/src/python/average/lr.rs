@@ -19,8 +19,8 @@ use pyo3::prelude::*;
 
 use crate::{average::lr::LinearRegression, indicator::Indicator, python::float_precision};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl LinearRegression {
     /// Linear regression over a rolling price window.
     #[new]

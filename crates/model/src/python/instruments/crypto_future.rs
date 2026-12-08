@@ -32,8 +32,8 @@ use crate::{
     types::{Currency, Money, Price, Quantity},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl CryptoFuture {
     /// Represents a deliverable futures contract instrument, with crypto assets as underlying and for settlement.
     #[expect(clippy::too_many_arguments)]

@@ -30,8 +30,8 @@ use crate::{
     types::{Currency, Price, Quantity},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl IndexInstrument {
     /// Represents a generic index instrument.
     ///

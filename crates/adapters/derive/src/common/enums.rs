@@ -29,6 +29,10 @@ use strum::{AsRefStr, Display, EnumIter, EnumString};
 #[serde(rename_all = "lowercase")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.derive")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.derive",
         eq,
@@ -37,10 +41,6 @@ use strum::{AsRefStr, Display, EnumIter, EnumString};
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.derive")
 )]
 pub enum DeriveEnvironment {
     /// Production environment.

@@ -17,8 +17,8 @@ use pyo3::{prelude::*, types::PyBytes};
 
 use crate::data_types::HyperliquidPublicTrade;
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl HyperliquidPublicTrade {
     /// Encodes public Hyperliquid trades into Arrow IPC bytes for streaming persistence.
     ///

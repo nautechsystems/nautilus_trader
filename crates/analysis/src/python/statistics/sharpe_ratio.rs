@@ -21,8 +21,8 @@ use pyo3::prelude::*;
 use super::transform_returns;
 use crate::{statistic::PortfolioStatistic, statistics::sharpe_ratio::SharpeRatio};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SharpeRatio {
     /// Calculates the Sharpe ratio for portfolio returns.
     ///

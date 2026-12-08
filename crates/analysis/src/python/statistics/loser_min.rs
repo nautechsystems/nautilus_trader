@@ -22,8 +22,8 @@ use pyo3::prelude::*;
 
 use crate::{statistic::PortfolioStatistic, statistics::loser_min::MinLoser};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl MinLoser {
     /// Calculates the smallest losing trade (least negative PnL) from realized PnLs.
     ///

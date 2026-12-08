@@ -20,7 +20,7 @@
     reason = "errors documented on underlying Rust methods"
 )]
 
-use nautilus_core::python::to_pyvalue_err;
+use nautilus_core::{python::to_pyvalue_err, register_pyo3_constants};
 use pyo3::{PyErr, prelude::*};
 
 pub mod account;
@@ -47,7 +47,10 @@ use crate::{
         greeks::{GreeksData, PortfolioGreeks, YieldCurve},
     },
     identifiers::{InstrumentIdError, OptionSeriesIdError},
-    types::CurrencyLookupError,
+    types::{
+        CurrencyLookupError,
+        fixed::{FIXED_PRECISION, FIXED_SCALAR, HIGH_PRECISION_MODE, PRECISION_BYTES},
+    },
 };
 
 /// Converts an instrument ID validation failure to a Python `ValueError`.
@@ -102,10 +105,14 @@ pub fn model(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     }
 
     // Types
-    m.add("HIGH_PRECISION", crate::types::fixed::HIGH_PRECISION_MODE)?;
-    m.add("FIXED_SCALAR", crate::types::fixed::FIXED_SCALAR)?;
-    m.add("FIXED_PRECISION", crate::types::fixed::FIXED_PRECISION)?;
-    m.add("PRECISION_BYTES", crate::types::fixed::PRECISION_BYTES)?;
+    register_pyo3_constants!(
+        "nautilus_trader.model",
+        m,
+        HIGH_PRECISION = HIGH_PRECISION_MODE,
+        FIXED_SCALAR,
+        FIXED_PRECISION,
+        PRECISION_BYTES,
+    );
     m.add_class::<crate::types::currency::Currency>()?;
     m.add_class::<crate::types::money::Money>()?;
     m.add_class::<crate::types::price::Price>()?;

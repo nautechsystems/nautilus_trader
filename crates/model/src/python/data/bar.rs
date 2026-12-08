@@ -48,8 +48,8 @@ use crate::{
     },
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BarSpecification {
     /// Represents a bar aggregation specification including a step, aggregation
     /// method/rule and price type.
@@ -279,8 +279,8 @@ impl BarSpecification {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BarType {
     /// Represents a bar type including the instrument ID, bar specification and
     /// aggregation source.
@@ -424,8 +424,8 @@ impl BarType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 #[expect(clippy::too_many_arguments)]
 impl Bar {
     /// Represents an aggregated bar.
@@ -658,17 +658,20 @@ impl Bar {
     }
 }
 
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl Bar {
     #[staticmethod]
     #[pyo3(name = "from_json")]
-    fn py_from_json(data: &[u8]) -> PyResult<Self> {
+    fn py_from_json(#[gen_stub(override_type(type_repr = "bytes"))] data: &[u8]) -> PyResult<Self> {
         Self::from_json_bytes(data).map_err(to_pyvalue_err)
     }
 
     #[staticmethod]
     #[pyo3(name = "from_msgpack")]
-    fn py_from_msgpack(data: &[u8]) -> PyResult<Self> {
+    fn py_from_msgpack(
+        #[gen_stub(override_type(type_repr = "bytes"))] data: &[u8],
+    ) -> PyResult<Self> {
         Self::from_msgpack_bytes(data).map_err(to_pyvalue_err)
     }
 }

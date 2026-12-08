@@ -39,6 +39,7 @@
 //!   `maturin`.
 //! - `high-precision`: Uses 128-bit value types throughout the workspace.
 //! - `hypersync`: Enables HyperSync support for the blockchain adapter.
+//! - `interactive-brokers-gateway`: Enables the Interactive Brokers gateway bindings for the stub generator.
 //! - `mimalloc`: Sets [mimalloc](https://crates.io/crates/mimalloc) as Rust's global allocator.
 //! - `postgres`: Enables PostgreSQL (sqlx) back-ends in dependent crates.
 //! - `redis`: Enables Redis based infrastructure in dependent crates.
@@ -53,7 +54,7 @@
 #![deny(clippy::missing_panics_doc)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
-use std::{path::Path, time::Duration};
+use std::time::Duration;
 
 #[cfg(feature = "mimalloc")]
 use mimalloc::MiMalloc;
@@ -386,32 +387,4 @@ fn _libnautilus(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     atexit.call_method1("register", (shutdown_callable,))?;
 
     Ok(())
-}
-
-/// Generate Python type stub info for PyO3 bindings.
-///
-/// Assumes the pyproject.toml is located in the python/ directory relative to the workspace root.
-///
-/// # Panics
-///
-/// Panics if the path locating the pyproject.toml is incorrect.
-///
-/// # Errors
-///
-/// Returns an error if stub information generation fails.
-///
-/// # Reference
-///
-/// - <https://pyo3.rs/latest/python-typing-hints>
-/// - <https://crates.io/crates/pyo3-stub-gen>
-/// - <https://github.com/Jij-Inc/pyo3-stub-gen>
-pub fn stub_info() -> pyo3_stub_gen::Result<pyo3_stub_gen::StubInfo> {
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap();
-    let pyproject_path = workspace_root.join("python").join("pyproject.toml");
-
-    pyo3_stub_gen::StubInfo::from_pyproject_toml(&pyproject_path)
 }

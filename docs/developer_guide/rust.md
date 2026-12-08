@@ -819,6 +819,8 @@ Every Python-exposed type and function needs the matching `pyo3-stub-gen` annota
 
 ### Generated Python artifacts
 
+See [Python Stub Generation](spec_python_stubs.md) for the generator requirements.
+
 The Python surface commits generated `.pyi` files under `python/nautilus_trader/` and generated
 wrapper doc comments under `crates/**/src/python/`. Regenerate both with:
 

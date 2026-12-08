@@ -34,8 +34,8 @@ use crate::{
     },
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BinanceInstrumentProviderConfig {
     /// Configuration for Binance instrument loading.
     #[new]
@@ -115,8 +115,8 @@ impl BinanceInstrumentProviderConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BinanceDataClientConfig {
     /// Configuration for Binance data client.
     ///
@@ -205,8 +205,8 @@ impl BinanceDataClientConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BinanceExecutionClientConfig {
     /// Configuration for Binance execution client.
     ///

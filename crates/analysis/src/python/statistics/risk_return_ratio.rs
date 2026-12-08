@@ -21,8 +21,8 @@ use pyo3::prelude::*;
 use super::transform_returns;
 use crate::{statistic::PortfolioStatistic, statistics::risk_return_ratio::RiskReturnRatio};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl RiskReturnRatio {
     /// Calculates the risk-return ratio (mean/std) for portfolio returns.
     ///

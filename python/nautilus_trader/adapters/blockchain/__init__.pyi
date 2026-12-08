@@ -3,11 +3,9 @@
 
 import typing
 
-from nautilus_trader import _libnautilus
 from nautilus_trader import infrastructure
 from nautilus_trader import model
 from nautilus_trader import network
-from nautilus_trader.model import DexType
 
 __all__ = [
     "BlockchainChainAnchorConfig",
@@ -40,8 +38,8 @@ class BlockchainChainAnchorConfig:
     def max_head_age_secs(self) -> int: ...
     @property
     def max_head_skew_blocks(self) -> int: ...
-    def __init__(
-        self,
+    def __new__(
+        cls,
         chain_id: int,
         chain_name: str,
         checkpoint_height: int,
@@ -50,33 +48,18 @@ class BlockchainChainAnchorConfig:
         max_head_skew_blocks: int,
         max_head_age_secs: int,
         max_future_drift_secs: int,
-    ) -> None: ...
+    ) -> BlockchainChainAnchorConfig: ...
 
 @typing.final
 class BlockchainDataClientConfig:
     @property
-    def dex_ids(self) -> list[DexType]: ...
+    def dex_ids(self) -> list[model.DexType]: ...
     @property
     def multicall_calls_per_rpc_request(self) -> int: ...
     @property
     def pool_filters(self) -> DexPoolFilters: ...
     @property
     def transport_backend(self) -> network.TransportBackend: ...
-    def __init__(
-        self,
-        chain: model.Chain,
-        dex_ids: typing.Sequence[model.DexType],
-        http_rpc_url: str,
-        rpc_requests_per_second: int | None = None,
-        multicall_calls_per_rpc_request: int | None = None,
-        wss_rpc_url: str | None = None,
-        use_hypersync_for_live_data: bool = True,
-        from_block: int | None = None,
-        pool_filters: DexPoolFilters | None = None,
-        postgres_cache_database_config: infrastructure.PostgresConnectOptions | None = None,
-        proxy_url: str | None = None,
-        transport_backend: network.TransportBackend | None = None,
-    ) -> None: ...
     @property
     def chain(self) -> model.Chain: ...
     @property
@@ -89,10 +72,25 @@ class BlockchainDataClientConfig:
     def has_postgres_cache_database_config(self) -> bool: ...
     @property
     def has_proxy_url(self) -> bool: ...
+    def __new__(
+        cls,
+        chain: model.Chain,
+        dex_ids: typing.Sequence[model.DexType],
+        http_rpc_url: str,
+        rpc_requests_per_second: int | None = None,
+        multicall_calls_per_rpc_request: int | None = None,
+        wss_rpc_url: str | None = None,
+        use_hypersync_for_live_data: bool = True,
+        from_block: int | None = None,
+        pool_filters: DexPoolFilters | None = None,
+        postgres_cache_database_config: infrastructure.PostgresConnectOptions | None = None,
+        proxy_url: str | None = None,
+        transport_backend: network.TransportBackend | None = None,
+    ) -> BlockchainDataClientConfig: ...
 
 @typing.final
 class BlockchainDataClientFactory:
-    def __init__(self) -> None: ...
+    def __new__(cls) -> BlockchainDataClientFactory: ...
     def name(self) -> str: ...
     def config_type(self) -> str: ...
 
@@ -142,8 +140,18 @@ class BlockchainExecutionClientConfig:
     def wallet_address(self) -> str: ...
     @property
     def weth_address(self) -> str: ...
-    def __init__(
-        self,
+    @property
+    def allowed_token_pairs(self) -> list[tuple[str, str]] | None: ...
+    @property
+    def client_id(self) -> model.AccountId: ...
+    @property
+    def chain(self) -> model.Chain: ...
+    @property
+    def rpc_requests_per_second(self) -> int | None: ...
+    @property
+    def has_postgres_cache_database_config(self) -> bool: ...
+    def __new__(
+        cls,
         client_id: model.AccountId,
         chain: model.Chain,
         wallet_address: str,
@@ -160,6 +168,7 @@ class BlockchainExecutionClientConfig:
         unlimited_approval: bool = False,
         postgres_cache_database_config: infrastructure.PostgresConnectOptions | None = None,
         transport_backend: network.TransportBackend | None = None,
+        *,
         allowed_token_pairs: typing.Sequence[tuple[str, str]] | None = None,
         quote_spend_limits: typing.Sequence[QuoteSpendLimit] | None = None,
         slippage_bps: int | None = None,
@@ -172,17 +181,7 @@ class BlockchainExecutionClientConfig:
         payload_key_retired_env: typing.Sequence[str] | None = None,
         payload_deployment_id: str | None = None,
         verification: BlockchainVerificationConfig | None = None,
-    ) -> None: ...
-    @property
-    def allowed_token_pairs(self) -> list[tuple[str, str]] | None: ...
-    @property
-    def client_id(self) -> model.AccountId: ...
-    @property
-    def chain(self) -> model.Chain: ...
-    @property
-    def rpc_requests_per_second(self) -> int | None: ...
-    @property
-    def has_postgres_cache_database_config(self) -> bool: ...
+    ) -> BlockchainExecutionClientConfig: ...
 
 @typing.final
 class BlockchainProviderIdentity:
@@ -192,9 +191,9 @@ class BlockchainProviderIdentity:
     def operator_id(self) -> str: ...
     @property
     def provider_id(self) -> str: ...
-    def __init__(
-        self, provider_id: str, operator_id: str, failure_domain_ids: typing.Sequence[str]
-    ) -> None: ...
+    def __new__(
+        cls, provider_id: str, operator_id: str, failure_domain_ids: typing.Sequence[str]
+    ) -> BlockchainProviderIdentity: ...
 
 @typing.final
 class BlockchainVerificationConfig:
@@ -208,27 +207,29 @@ class BlockchainVerificationConfig:
     def manifest_version(self) -> str: ...
     @property
     def verifiers(self) -> list[BlockchainVerificationProviderConfig]: ...
-    def __init__(
-        self,
+    @property
+    def deployment_manifest_json(self) -> str: ...
+    def __new__(
+        cls,
         authoritative: BlockchainProviderIdentity,
         verifiers: typing.Sequence[BlockchainVerificationProviderConfig],
         chain_anchor: BlockchainChainAnchorConfig,
         manifest_version: str,
         manifest_digest: str,
         deployment_manifest_json: str,
-    ) -> None: ...
-    @property
-    def deployment_manifest_json(self) -> str: ...
+    ) -> BlockchainVerificationConfig: ...
 
 @typing.final
 class BlockchainVerificationProviderConfig:
     @property
     def identity(self) -> BlockchainProviderIdentity: ...
-    def __init__(self, identity: BlockchainProviderIdentity, http_rpc_url: str) -> None: ...
+    def __new__(
+        cls, identity: BlockchainProviderIdentity, http_rpc_url: str
+    ) -> BlockchainVerificationProviderConfig: ...
 
 @typing.final
 class DexPoolFilters:
-    def __init__(self, remove_pools_with_empty_erc20_fields: bool | None = ...) -> None: ...
+    def __new__(cls, remove_pools_with_empty_erc20_fields: bool | None) -> DexPoolFilters: ...
 
 @typing.final
 class QuoteSpendLimit:
@@ -242,14 +243,14 @@ class QuoteSpendLimit:
     def token_in(self) -> str: ...
     @property
     def token_out(self) -> str: ...
-    def __init__(
-        self,
+    def __new__(
+        cls,
         token_in: str,
         token_out: str,
         spend_token: str,
         spend_token_decimals: int,
         max_amount: str,
-    ) -> None: ...
+    ) -> QuoteSpendLimit: ...
 
 def load_pool_snapshot(
     pg_config: infrastructure.PostgresConnectOptions,

@@ -19,8 +19,8 @@ use pyo3::prelude::*;
 
 use crate::{common::consts::COINAPI, factories::CoinApiDataClientFactory};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl CoinApiDataClientFactory {
     /// Factory for creating CoinAPI data clients.
     #[new]

@@ -60,8 +60,8 @@ use crate::{
 };
 
 /// Historical response metadata with a lazily converted Python payload.
-#[pyclass(name = "DataResponse", module = "nautilus_trader.common", frozen)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")]
+#[pyclass(name = "DataResponse", module = "nautilus_trader.common", frozen)]
 pub struct PyDataResponse {
     envelope: DataResponseEnvelope,
     data: PyOnceLock<Py<PyAny>>,
@@ -84,8 +84,8 @@ impl Debug for PyDataResponse {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyDataResponse {
     #[getter]
     fn correlation_id(&self) -> String {

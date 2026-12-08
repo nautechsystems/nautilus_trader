@@ -35,8 +35,8 @@ use crate::{
     types::{Price, Quantity},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OrderStatusReport {
     /// Represents an order status at a point in time.
     #[new]

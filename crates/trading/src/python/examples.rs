@@ -58,8 +58,8 @@ impl_strategy_config_base_getters!(DeltaNeutralVolConfig);
 impl_strategy_config_base_getters!(HurstVpinDirectionalConfig);
 impl_strategy_config_base_getters!(OrderBookImbalanceConfig);
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl CompositeMarketMakerConfig {
     /// Configuration for the composite market making strategy.
     #[new]
@@ -175,8 +175,8 @@ impl CompositeMarketMakerConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl GridMarketMakerConfig {
     /// Configuration for the grid market making strategy.
     #[new]
@@ -293,8 +293,8 @@ impl GridMarketMakerConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl EmaCrossConfig {
     /// Configuration for the dual-EMA crossover strategy.
     #[new]
@@ -353,8 +353,8 @@ impl EmaCrossConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DeltaNeutralVolConfig {
     /// Configuration for the delta-neutral short volatility hedger.
     ///
@@ -499,8 +499,8 @@ impl DeltaNeutralVolConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl HurstVpinDirectionalConfig {
     /// Configuration for the Hurst/VPIN directional strategy.
     ///
@@ -615,8 +615,8 @@ impl HurstVpinDirectionalConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OrderBookImbalanceConfig {
     /// Configuration for the current-book imbalance strategy.
     #[new]

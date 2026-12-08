@@ -29,8 +29,8 @@ use crate::{
     http::query::SymbolsQuery,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl CoinApiInstrumentSelection {
     /// Native instruments to load from the active symbols of one CoinAPI exchange.
     ///
@@ -76,8 +76,8 @@ impl CoinApiInstrumentSelection {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl CoinApiDataClientConfig {
     /// Configuration for the CoinAPI live data client.
     ///

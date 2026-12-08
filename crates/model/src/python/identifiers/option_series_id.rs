@@ -27,8 +27,8 @@ use crate::{
     python::option_series_id_error_to_pyvalue_err,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OptionSeriesId {
     /// Identifies an option series and the instrument supplying its reference price.
     ///

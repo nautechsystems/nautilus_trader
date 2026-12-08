@@ -24,8 +24,8 @@ use crate::{
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, VenueOrderId},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OrderPendingUpdate {
     /// Represents an event where an `ModifyOrder` command has been sent to the
     /// trading venue.

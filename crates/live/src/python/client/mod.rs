@@ -130,15 +130,15 @@ thread_local! {
 }
 
 /// Read-only access to the owning node's cache.
-#[pyclass(name = "ClientCache", module = "nautilus_trader.live", frozen)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
+#[pyclass(name = "ClientCache", module = "nautilus_trader.live", frozen)]
 #[derive(Debug)]
 pub struct PyClientCache {
     id: u64,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyClientCache {
     #[pyo3(name = "instrument")]
     fn py_instrument(
@@ -433,13 +433,13 @@ impl PyClientCache {
 }
 
 /// Queues typed client output on its owner thread.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
 #[pyclass(
     name = "_ClientOutput",
     module = "nautilus_trader.live",
     frozen,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
 #[derive(Clone, Debug)]
 pub struct ClientOutput {
     state: Arc<Mutex<OutputState>>,
@@ -458,8 +458,8 @@ struct OutputState {
     venue: Option<Venue>,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl ClientOutput {
     #[new]
     fn py_new() -> Self {

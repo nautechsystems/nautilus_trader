@@ -24,8 +24,8 @@ use crate::sessions::{
     ForexSession, fx_local_from_utc, fx_next_end, fx_next_start, fx_prev_end, fx_prev_start,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 #[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "PyO3 enum methods must keep by-reference receivers for Python instance methods"
@@ -82,8 +82,8 @@ impl ForexSession {
 }
 
 /// Converts a UTC timestamp to the local time for the given Forex session.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.trading")]
+#[pyfunction]
 #[pyo3(name = "fx_local_from_utc")]
 pub fn py_fx_local_from_utc(session: ForexSession, time_now: Timestamp) -> PyResult<String> {
     let local = fx_local_from_utc(session, time_now);
@@ -94,32 +94,32 @@ pub fn py_fx_local_from_utc(session: ForexSession, time_now: Timestamp) -> PyRes
 }
 
 /// Returns the next session start time in UTC.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.trading")]
+#[pyfunction]
 #[pyo3(name = "fx_next_start")]
 pub fn py_fx_next_start(session: ForexSession, time_now: Timestamp) -> PyResult<Timestamp> {
     Ok(fx_next_start(session, time_now))
 }
 
 /// Returns the next session end time in UTC.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.trading")]
+#[pyfunction]
 #[pyo3(name = "fx_next_end")]
 pub fn py_fx_next_end(session: ForexSession, time_now: Timestamp) -> PyResult<Timestamp> {
     Ok(fx_next_end(session, time_now))
 }
 
 /// Returns the previous session start time in UTC.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.trading")]
+#[pyfunction]
 #[pyo3(name = "fx_prev_start")]
 pub fn py_fx_prev_start(session: ForexSession, time_now: Timestamp) -> PyResult<Timestamp> {
     Ok(fx_prev_start(session, time_now))
 }
 
 /// Returns the previous session end time in UTC.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.trading")]
+#[pyfunction]
 #[pyo3(name = "fx_prev_end")]
 pub fn py_fx_prev_end(session: ForexSession, time_now: Timestamp) -> PyResult<Timestamp> {
     Ok(fx_prev_end(session, time_now))

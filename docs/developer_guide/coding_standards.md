@@ -122,7 +122,7 @@ exports agree exactly.
 
 A venue adapter exposes its canonical identity constants plus the supported public surface:
 
-- `<VENUE>`, `<VENUE>_CLIENT_ID`, `<VENUE>_VENUE`, registered from Rust via `m.add` in the adapter's
+- `<VENUE>`, `<VENUE>_CLIENT_ID`, `<VENUE>_VENUE`, registered with `register_pyo3_constants!` in the adapter's
   `python/mod.rs`
 - data types, `*Config`, `*Factory`, user-facing enums (such as `*Environment` and `*ProductType`)
 - stateful provider `*DataLoader` classes

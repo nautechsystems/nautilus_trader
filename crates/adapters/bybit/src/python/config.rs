@@ -29,8 +29,8 @@ use crate::{
     config::{BybitDataClientConfig, BybitExecutionClientConfig},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BybitDataClientConfig {
     /// Configuration for the Bybit live data client.
     #[new]
@@ -126,8 +126,8 @@ impl BybitDataClientConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BybitExecutionClientConfig {
     /// Configuration for the Bybit live execution client.
     #[new]

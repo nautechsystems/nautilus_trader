@@ -19,7 +19,7 @@ Adapter, testkit, and example configurations remain in their owning packages.
 
 """
 
-from nautilus_trader.analysis import TearsheetConfig
+from nautilus_trader.analysis.config import TearsheetConfig
 from nautilus_trader.backtest import BacktestDataConfig
 from nautilus_trader.backtest import BacktestEngineConfig
 from nautilus_trader.backtest import BacktestRunConfig

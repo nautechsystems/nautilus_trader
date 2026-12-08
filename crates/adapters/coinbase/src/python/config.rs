@@ -26,8 +26,8 @@ use crate::{
     config::{CoinbaseDataClientConfig, CoinbaseExecutionClientConfig},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl CoinbaseDataClientConfig {
     /// Configuration for the Coinbase live data client.
     #[new]
@@ -90,8 +90,8 @@ impl CoinbaseDataClientConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl CoinbaseExecutionClientConfig {
     /// Configuration for the Coinbase live execution client.
     #[new]

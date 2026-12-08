@@ -24,8 +24,8 @@ use crate::http::query::{
     Pagination,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl ListingsQuery {
     /// Full listings use an opaque cursor, not a page number.
     #[new]
@@ -47,8 +47,8 @@ impl ListingsQuery {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl ActiveQuery {
     /// Active IDs use a one-based page number.
     #[new]
@@ -69,8 +69,8 @@ impl ActiveQuery {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl ActivityQuery {
     /// Per-list record limit for latest activity.
     #[new]
@@ -85,8 +85,8 @@ impl ActivityQuery {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl HistoryQuery {
     /// One historical response, selected by a date or a start and optional end time.
     ///
@@ -137,8 +137,8 @@ impl HistoryQuery {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl FlatFileOhlcvQuery {
     /// Flat-file OHLCV selected by a date or a start and optional end time.
     ///
@@ -192,8 +192,8 @@ impl FlatFileOhlcvQuery {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OhlcvQuery {
     /// OHLCV query; `get_ohlcv_latest` rejects time bounds locally.
     ///
@@ -241,8 +241,8 @@ impl OhlcvQuery {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl Pagination {
     /// Bounds on a complete discovery traversal; exceeding either returns an error.
     #[new]

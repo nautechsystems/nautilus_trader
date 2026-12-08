@@ -18,6 +18,9 @@ if ! command -v rg &> /dev/null; then
   exit 0
 fi
 
+# shellcheck source=.pre-commit-hooks/workspace_search.bash
+source "$(dirname "${BASH_SOURCE[0]}")/workspace_search.bash" || exit 1
+
 # Color output
 RED='\033[0;31m'
 YELLOW='\033[1;33m'
@@ -30,7 +33,7 @@ echo "Checking for fully qualified Nautilus types..."
 # Use rg with context (-B 5) to get surrounding lines in one pass
 # Format: file:line:content (with -- separators for context)
 # Exclude nautilus_macros: proc-macros generate code for other crates; fully qualified paths required
-output=$(rg -n -B 5 \
+output=$(rg_workspace -n -B 5 \
   --no-heading \
   --glob '!crates/macros/**' \
   'nautilus_[a-z_]+(?:::[a-z_]+)+::[A-Z][A-Za-z0-9_]+' \
@@ -134,7 +137,7 @@ fi # end of if [[ -z "$output" ]]
 echo "Checking for box-style banner comments..."
 
 BANNER_VIOLATIONS=0
-banner_output=$(rg -n --no-heading '^\s*// ={5,}' crates --type rust 2> /dev/null || true)
+banner_output=$(rg_workspace -n --no-heading '^\s*// ={5,}' crates --type rust 2> /dev/null || true)
 
 if [[ -n "$banner_output" ]]; then
   echo
@@ -165,7 +168,7 @@ echo "Checking for std::fmt convention violations..."
 FMT_VIOLATIONS=0
 
 # Check 1: impl std::fmt::Debug should be impl Debug
-fmt_debug_output=$(rg -n --no-heading 'impl\s+std::fmt::Debug' crates --type rust 2> /dev/null || true)
+fmt_debug_output=$(rg_workspace -n --no-heading 'impl\s+std::fmt::Debug' crates --type rust 2> /dev/null || true)
 
 if [[ -n "$fmt_debug_output" ]]; then
   echo
@@ -182,7 +185,7 @@ if [[ -n "$fmt_debug_output" ]]; then
 fi
 
 # Check 1b: impl std::fmt::Display should be impl Display
-fmt_display_output=$(rg -n --no-heading 'impl\s+std::fmt::Display' crates --type rust 2> /dev/null || true)
+fmt_display_output=$(rg_workspace -n --no-heading 'impl\s+std::fmt::Display' crates --type rust 2> /dev/null || true)
 
 if [[ -n "$fmt_display_output" ]]; then
   echo
@@ -200,7 +203,7 @@ fi
 
 # Check 2: Formatter and Result should not be imported from std::fmt
 # Match patterns like: use std::fmt::Formatter, use std::fmt::{..., Formatter, ...}
-fmt_import_output=$(rg -n --no-heading 'use\s+std::fmt::\{[^}]*(Formatter|Result)[^}]*\}|use\s+std::fmt::(Formatter|Result)\b' crates --type rust 2> /dev/null || true)
+fmt_import_output=$(rg_workspace -n --no-heading 'use\s+std::fmt::\{[^}]*(Formatter|Result)[^}]*\}|use\s+std::fmt::(Formatter|Result)\b' crates --type rust 2> /dev/null || true)
 
 if [[ -n "$fmt_import_output" ]]; then
   echo
@@ -219,7 +222,7 @@ fi
 
 # Check 3: fmt::Formatter and fmt::Result should be std::fmt::Formatter and std::fmt::Result
 # This catches the pattern where someone does `use std::fmt;` then uses `fmt::Formatter`
-fmt_shorthand_output=$(rg -n --no-heading '\bfmt::(Formatter|Result)\b' crates --type rust 2> /dev/null | grep -v 'std::fmt::' | grep -v '::core::fmt::' | grep -v 'core::fmt::' || true)
+fmt_shorthand_output=$(rg_workspace -n --no-heading '\bfmt::(Formatter|Result)\b' crates --type rust 2> /dev/null | grep -v 'std::fmt::' | grep -v '::core::fmt::' | grep -v 'core::fmt::' || true)
 
 if [[ -n "$fmt_shorthand_output" ]]; then
   echo
@@ -238,7 +241,7 @@ fi
 # Check 4: Bare Formatter< usage (not preceded by std::fmt:: or core::fmt:: or fmt::)
 # This catches direct usage like `f: &mut Formatter<'_>` without qualification
 # Excludes fmt::Formatter which is caught by Check 3
-bare_formatter_output=$(rg -n --no-heading '\bFormatter<' crates --type rust 2> /dev/null | grep -v 'std::fmt::Formatter' | grep -v '::core::fmt::Formatter' | grep -v 'core::fmt::Formatter' | grep -v 'fmt::Formatter' | grep -v '/generated/' || true)
+bare_formatter_output=$(rg_workspace -n --no-heading '\bFormatter<' crates --type rust 2> /dev/null | grep -v 'std::fmt::Formatter' | grep -v '::core::fmt::Formatter' | grep -v 'core::fmt::Formatter' | grep -v 'fmt::Formatter' | grep -v '/generated/' || true)
 
 if [[ -n "$bare_formatter_output" ]]; then
   echo
@@ -256,7 +259,7 @@ fi
 
 # Check 5: debug_struct should use stringify! macro, not string literals
 # Catches: debug_struct("TypeName") - should be debug_struct(stringify!(TypeName))
-debug_struct_output=$(rg -n --no-heading 'debug_struct\("[A-Z]' crates --type rust 2> /dev/null || true)
+debug_struct_output=$(rg_workspace -n --no-heading 'debug_struct\("[A-Z]' crates --type rust 2> /dev/null || true)
 
 if [[ -n "$debug_struct_output" ]]; then
   echo
@@ -290,7 +293,7 @@ fi
 echo "Checking for ', got' phrasing..."
 
 # Search for ", got" followed by space, punctuation, or end-of-line
-got_output=$(rg -n ', got[[:space:][:punct:]]|, got$' \
+got_output=$(rg_workspace -n ', got[[:space:][:punct:]]|, got$' \
   crates python examples \
   --type rust --type py \
   --glob '!docs/**' \
@@ -317,7 +320,7 @@ fi
 echo "Checking for fully qualified macro calls..."
 
 MACRO_VIOLATIONS=0
-macro_output=$(rg -n --no-heading \
+macro_output=$(rg_workspace -n --no-heading \
   'nautilus_(common|trading)::(nautilus_actor|nautilus_strategy)!' \
   crates examples \
   --type rust \
@@ -482,7 +485,7 @@ fi
 echo "Checking for deprecated fetch_update usage..."
 
 FETCH_UPDATE_VIOLATIONS=0
-fetch_update_output=$(rg -n --no-heading '\.fetch_update\b' crates examples --type rust 2> /dev/null | grep -v ':[0-9]*:[[:space:]]*//' || true)
+fetch_update_output=$(rg_workspace -n --no-heading '\.fetch_update\b' crates examples --type rust 2> /dev/null | grep -v ':[0-9]*:[[:space:]]*//' || true)
 
 if [[ -n "$fetch_update_output" ]]; then
   echo

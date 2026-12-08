@@ -19,8 +19,8 @@ use pyo3::prelude::*;
 
 use crate::{indicator::Indicator, momentum::aroon::AroonOscillator, python::float_precision};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AroonOscillator {
     /// The Aroon Oscillator calculates the Aroon Up and Aroon Down indicators to
     /// determine if an instrument is trending, and the strength of the trend.

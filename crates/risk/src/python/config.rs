@@ -94,8 +94,8 @@ fn coerce_max_notional_per_order(
     })
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl RiskEngineConfig {
     /// Configuration for `RiskEngine` instances.
     #[new]

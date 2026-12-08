@@ -55,8 +55,8 @@ use crate::{
     providers::{build_gamma_event_params_from_hashmap, build_gamma_params_from_hashmap},
 };
 
-#[pyclass(name = "PolymarketDataLoader")]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")]
+#[pyclass(name = "PolymarketDataLoader")]
 #[derive(Clone, Debug)]
 pub struct PyPolymarketDataLoader {
     instrument: BinaryOption,
@@ -66,8 +66,8 @@ pub struct PyPolymarketDataLoader {
     data_api_client: PolymarketDataApiHttpClient,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyPolymarketDataLoader {
     /// Queries one Gamma market by slug.
     #[staticmethod]

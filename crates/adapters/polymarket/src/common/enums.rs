@@ -46,8 +46,8 @@ pub enum PolymarketSignerType {
 }
 
 #[cfg(feature = "python")]
-#[pyo3::pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pyo3::pymethods]
 impl PolymarketSignerType {
     const fn __hash__(&self) -> isize {
         *self as isize

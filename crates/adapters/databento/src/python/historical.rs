@@ -58,8 +58,8 @@ impl Debug for DatabentoHistoricalClient {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DatabentoHistoricalClient {
     /// Core Databento historical client for fetching historical market data.
     ///

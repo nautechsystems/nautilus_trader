@@ -20,8 +20,8 @@ use pyo3::prelude::*;
 
 use crate::config::AperiodicDataClientConfig;
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AperiodicDataClientConfig {
     /// Configuration for Aperiodic live data and history.
     ///

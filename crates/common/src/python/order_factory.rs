@@ -36,13 +36,13 @@ use crate::{factories::OrderFactory, python::clock::PyClock};
 
 /// Wrapper providing shared access to [`OrderFactory`] from Python.
 #[allow(non_camel_case_types)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")]
 #[pyo3::pyclass(
     module = "nautilus_trader.common",
     name = "OrderFactory",
     unsendable,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")]
 #[derive(Clone, Debug)]
 pub struct PyOrderFactory(Rc<RefCell<OrderFactory>>);
 
@@ -60,8 +60,8 @@ impl PyOrderFactory {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 #[expect(
     clippy::too_many_arguments,
     reason = "factory methods mirror the Python order factory API"

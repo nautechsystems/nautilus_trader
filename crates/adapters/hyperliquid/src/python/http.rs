@@ -37,8 +37,8 @@ use crate::{
     http::{client::HyperliquidHttpClient, parse::HyperliquidMarketType},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl HyperliquidHttpClient {
     /// Provides a high-level HTTP client for the [Hyperliquid](https://hyperliquid.xyz/) REST API.
     ///

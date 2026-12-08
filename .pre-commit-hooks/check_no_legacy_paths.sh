@@ -7,10 +7,13 @@ if ! command -v rg &> /dev/null; then
   exit 0
 fi
 
+# shellcheck source=.pre-commit-hooks/workspace_search.bash
+source "$(dirname "${BASH_SOURCE[0]}")/workspace_search.bash" || exit 1
+
 echo "Checking for legacy paths and FFI surfaces..."
 
 if matches=$(
-  rg -n "nautilus_pyo3" . \
+  rg_workspace -n "nautilus_pyo3" . \
     --glob '*.py' \
     --glob '*.pyi' \
     --glob '*.ipynb' \
@@ -28,7 +31,7 @@ fi
 
 legacy_test_namespace='test'_'kit'
 if matches=$(
-  rg -n "$legacy_test_namespace" . \
+  rg_workspace -n "$legacy_test_namespace" . \
     --hidden \
     --glob '!.git/**' \
     --glob '!RELEASES.md' \
@@ -54,7 +57,7 @@ fi
 python3 -B scripts/check-example-imports.py
 
 if matches=$(
-  rg -n 'nautilus_trader\.core\.nautilus_pyo3|nautilus_pyo3\.' crates \
+  rg_workspace -n 'nautilus_trader\.core\.nautilus_pyo3|nautilus_pyo3\.' crates \
     --glob '*.rs' \
     2> /dev/null
 ); then
@@ -66,7 +69,7 @@ if matches=$(
   exit 1
 fi
 
-if matches=$(rg -n "cython-compat" crates python Cargo.toml Makefile 2> /dev/null); then
+if matches=$(rg_workspace -n "cython-compat" crates python Cargo.toml Makefile 2> /dev/null); then
   echo "Error: found removed cython-compat references"
   echo
   echo "$matches"
@@ -76,7 +79,7 @@ fi
 # Deliberately line-scoped: matching across adjacent comment lines cannot tell a wrapped
 # deferral from an unrelated TODO sitting next to an intentional historical reference.
 if matches=$(
-  rg -n -i '(TODO|FIXME).*cython|cython.*(TODO|FIXME)' . \
+  rg_workspace -n -i '(TODO|FIXME).*cython|cython.*(TODO|FIXME)' . \
     --glob '!RELEASES.md' \
     --glob '!MIGRATION_V2.md' \
     --glob '!.pre-commit-hooks/**' \
@@ -91,7 +94,7 @@ if matches=$(
   exit 1
 fi
 
-if matches=$(rg --files crates | rg '/cbindgen_cython\.toml$|\.(pyx|pxd|pxi)$'); then
+if matches=$(rg_workspace --files crates | rg '/cbindgen_cython\.toml$|\.(pyx|pxd|pxi)$'); then
   echo "Error: found removed Cython or Cython cbindgen files"
   echo
   echo "$matches"
@@ -99,7 +102,7 @@ if matches=$(rg --files crates | rg '/cbindgen_cython\.toml$|\.(pyx|pxd|pxi)$');
 fi
 
 expected_ffi_manifests=$(printf '%s\n' crates/core/Cargo.toml crates/model/Cargo.toml)
-actual_ffi_manifests=$(rg -l '^ffi[[:space:]]*=' crates --glob Cargo.toml | sort)
+actual_ffi_manifests=$(rg_workspace -l '^ffi[[:space:]]*=' crates --glob Cargo.toml | sort)
 if [[ "$actual_ffi_manifests" != "$expected_ffi_manifests" ]]; then
   echo "Error: ffi features must exist only in nautilus-core and nautilus-model"
   echo
@@ -109,7 +112,7 @@ fi
 
 expected_ffi_dependency_manifests=crates/model/Cargo.toml
 actual_ffi_dependency_manifests=$(
-  rg -l 'nautilus-(core|model)/ffi' crates --glob Cargo.toml | sort
+  rg_workspace -l 'nautilus-(core|model)/ffi' crates --glob Cargo.toml | sort
 )
 if [[ "$actual_ffi_dependency_manifests" != "$expected_ffi_dependency_manifests" ]]; then
   echo "Error: only nautilus-model may enable another crate's ffi feature"
@@ -130,7 +133,7 @@ if [[ "$actual_ffi_dirs" != "$expected_ffi_dirs" ]]; then
 fi
 
 expected_staticlib_manifests=$(printf '%s\n' crates/core/Cargo.toml crates/model/Cargo.toml)
-actual_staticlib_manifests=$(rg -l 'crate-type[[:space:]]*=.*"staticlib"' crates --glob Cargo.toml | sort)
+actual_staticlib_manifests=$(rg_workspace -l 'crate-type[[:space:]]*=.*"staticlib"' crates --glob Cargo.toml | sort)
 if [[ "$actual_staticlib_manifests" != "$expected_staticlib_manifests" ]]; then
   echo "Error: static library targets must exist only in nautilus-core and nautilus-model"
   echo
@@ -139,7 +142,7 @@ if [[ "$actual_staticlib_manifests" != "$expected_staticlib_manifests" ]]; then
 fi
 
 expected_cbindgen_configs=$(printf '%s\n' crates/core/cbindgen.toml crates/model/cbindgen.toml)
-actual_cbindgen_configs=$(rg --files crates | rg '/cbindgen\.toml$' | sort)
+actual_cbindgen_configs=$(rg_workspace --files crates | rg '/cbindgen\.toml$' | sort)
 if [[ "$actual_cbindgen_configs" != "$expected_cbindgen_configs" ]]; then
   echo "Error: cbindgen configuration must exist only in nautilus-core and nautilus-model"
   echo

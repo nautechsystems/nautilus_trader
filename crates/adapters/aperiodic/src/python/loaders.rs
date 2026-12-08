@@ -33,18 +33,18 @@ use crate::{
 };
 
 #[derive(Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.aperiodic")]
 #[pyclass(
     name = "AperiodicDataLoader",
     module = "nautilus_trader.adapters.aperiodic",
     frozen
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.aperiodic")]
 struct PyAperiodicDataLoader {
     inner: Arc<AperiodicDataLoader>,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyAperiodicDataLoader {
     /// Discovers aggregate series and loads typed Aperiodic history.
     ///
@@ -222,8 +222,8 @@ impl PyAperiodicDataLoader {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AperiodicChannel {
     /// Selects all symbols for an arrival-clock WebSocket channel.
     #[new]
@@ -239,8 +239,8 @@ impl AperiodicChannel {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AperiodicSeries {
     /// A provider series identified by its dataset, venue, Atlas symbol, interval, and clock.
     #[new]

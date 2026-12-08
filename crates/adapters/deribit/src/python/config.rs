@@ -27,8 +27,8 @@ use crate::{
     http::models::DeribitProductType,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DeribitDataClientConfig {
     /// Configuration for the Deribit data client.
     #[new]
@@ -119,8 +119,8 @@ impl DeribitDataClientConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DeribitExecutionClientConfig {
     /// Configuration for the Deribit execution client.
     #[new]

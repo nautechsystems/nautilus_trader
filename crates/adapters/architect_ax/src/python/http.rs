@@ -37,8 +37,8 @@ use crate::{
     http::{client::AxHttpClient, error::AxHttpError, models::PreviewAggressiveLimitOrderRequest},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AxHttpClient {
     /// High-level HTTP client for the Ax REST API.
     ///

@@ -26,8 +26,8 @@ use crate::{
 /// # Errors
 ///
 /// Returns an error if an event cannot be converted or the input `events` list is empty.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.model")]
+#[pyfunction]
 #[pyo3(signature = (events, calculate_account_state, allow_borrowing = false))]
 pub fn cash_account_from_account_events(
     events: Vec<Bound<'_, PyDict>>,
@@ -57,8 +57,8 @@ pub fn cash_account_from_account_events(
 /// # Errors
 ///
 /// Returns an error if the input `events` list is empty.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.model")]
+#[pyfunction]
 pub fn betting_account_from_account_events(
     events: Vec<Bound<'_, PyDict>>,
     calculate_account_state: bool,
@@ -86,8 +86,8 @@ pub fn betting_account_from_account_events(
 /// # Errors
 ///
 /// Returns an error if an event cannot be converted or the input `events` list is empty.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.model")]
+#[pyfunction]
 #[pyo3(signature = (events, calculate_account_state))]
 pub fn wallet_account_from_account_events(
     events: Vec<Bound<'_, PyDict>>,
@@ -120,8 +120,8 @@ pub fn wallet_account_from_account_events(
 /// # Errors
 ///
 /// Returns an error if an event cannot be converted or the input `events` list is empty.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.model")]
+#[pyfunction]
 pub fn margin_account_from_account_events(
     events: Vec<Bound<'_, PyDict>>,
     calculate_account_state: bool,

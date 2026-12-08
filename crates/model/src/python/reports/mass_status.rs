@@ -31,8 +31,8 @@ use crate::{
     },
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl ExecutionMassStatus {
     /// Represents an execution mass status report for an execution client - including
     /// status of all orders, trades for those orders and open positions.

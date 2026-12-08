@@ -32,8 +32,8 @@ use crate::{
     types::{Currency, Price, Quantity},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl Equity {
     /// Represents a generic equity instrument.
     #[expect(clippy::too_many_arguments)]

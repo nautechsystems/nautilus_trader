@@ -30,15 +30,15 @@ use crate::{
 };
 
 /// Python wrapper for `StrikeRange` (complex enum).
-#[pyclass(name = "StrikeRange", module = "nautilus_trader.model", from_py_object)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")]
+#[pyclass(name = "StrikeRange", module = "nautilus_trader.model", from_py_object)]
 #[derive(Clone, Debug)]
 pub struct PyStrikeRange {
     pub inner: StrikeRange,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyStrikeRange {
     /// Creates a `StrikeRange::Fixed` variant.
     #[staticmethod]
@@ -98,8 +98,8 @@ impl PyStrikeRange {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OptionGreeks {
     /// Exchange-provided option Greeks and implied volatility for a single instrument.
     #[new]
@@ -234,8 +234,8 @@ impl OptionGreeks {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OptionStrikeData {
     /// Combined quote and Greeks data for a single strike in an option chain.
     #[new]
@@ -264,8 +264,8 @@ impl OptionStrikeData {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OptionChainSlice {
     /// A point-in-time snapshot of an option chain for a single series.
     #[new]

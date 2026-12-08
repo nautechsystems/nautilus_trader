@@ -45,18 +45,18 @@ use crate::{
 /// sub-microsecond precision. Canceling an awaitable cancels that call; `cancel` permanently
 /// cancels all pending and future calls on this client.
 #[derive(Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 #[pyclass(
     name = "FinFeedHttpClient",
     module = "nautilus_trader.adapters.finfeed",
     frozen
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 pub struct PyFinFeedHttpClient {
     inner: Arc<FinFeedHttpClient>,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyFinFeedHttpClient {
     /// Authenticated read-only client returning provider models with exact decimal values.
     ///

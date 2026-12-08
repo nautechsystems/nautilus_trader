@@ -36,8 +36,8 @@ use crate::{
     identifiers::InstrumentId,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl Block {
     /// Represents an Ethereum-compatible blockchain block with essential metadata.
     #[new]
@@ -176,8 +176,8 @@ impl Block {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DefiData {
     /// Returns the block number associated with this DeFi data.
     #[getter]
@@ -228,8 +228,8 @@ impl DefiData {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PoolSwap {
     /// Represents a token swap transaction on a decentralized exchange (DEX).
     ///
@@ -416,8 +416,8 @@ impl PoolSwap {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PoolLiquidityUpdate {
     /// Represents a liquidity update event in a decentralized exchange (DEX) pool.
     #[new]
@@ -611,8 +611,8 @@ impl PoolLiquidityUpdate {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PoolFeeCollect {
     /// Represents a fee collection event in a decentralized exchange (DEX) pool.
     #[new]
@@ -777,8 +777,8 @@ impl PoolFeeCollect {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PoolFeeProtocolUpdate {
     /// Represents a protocol-fee configuration change in a Uniswap V3-style pool.
     ///
@@ -920,8 +920,8 @@ impl PoolFeeProtocolUpdate {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PoolFeeProtocolCollect {
     /// Represents a protocol-fee withdrawal from a Uniswap V3-style pool.
     ///
@@ -1083,8 +1083,8 @@ impl PoolFeeProtocolCollect {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PoolFlash {
     /// Represents a flash loan event from a Uniswap V3 pool.
     ///
@@ -1264,8 +1264,8 @@ impl PoolFlash {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl Transaction {
     /// Represents a transaction on an EVM based blockchain.
     #[new]

@@ -34,8 +34,8 @@ use crate::types::{
     price::{Price, PriceRaw},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl Price {
     /// Represents a price in a market with a specified precision.
     ///

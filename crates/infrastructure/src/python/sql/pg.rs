@@ -17,8 +17,8 @@ use pyo3::prelude::*;
 
 use crate::sql::pg::PostgresConnectOptions;
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods(module = "nautilus_trader.infrastructure")]
+#[pymethods]
 impl PostgresConnectOptions {
     /// Creates a new `PostgresConnectOptions` instance.
     #[new]

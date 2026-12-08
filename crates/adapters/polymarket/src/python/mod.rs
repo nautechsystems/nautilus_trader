@@ -33,6 +33,7 @@ pub mod sort;
 use nautilus_common::factories::{ClientConfig, DataClientFactory, ExecutionClientFactory};
 use nautilus_core::{
     python::{to_pyruntime_err, to_pytype_err, to_pyvalue_err},
+    register_pyo3_constants,
     string::secret::SecretString,
 };
 use nautilus_execution::{models::fee::FeeModel, python::fee::PyFeeModel};
@@ -538,9 +539,13 @@ fn extract_polymarket_exec_config(
 /// Exposed through `nautilus_trader.adapters.polymarket`.
 #[pymodule]
 pub fn polymarket(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add(stringify!(POLYMARKET), POLYMARKET)?;
-    m.add(stringify!(POLYMARKET_CLIENT_ID), *POLYMARKET_CLIENT_ID)?;
-    m.add(stringify!(POLYMARKET_VENUE), *POLYMARKET_VENUE)?;
+    register_pyo3_constants!(
+        "nautilus_trader.adapters.polymarket",
+        m,
+        POLYMARKET,
+        POLYMARKET_CLIENT_ID = *POLYMARKET_CLIENT_ID,
+        POLYMARKET_VENUE = *POLYMARKET_VENUE,
+    );
     m.add_class::<crate::common::enums::PolymarketSignatureType>()?;
     m.add_class::<crate::common::enums::PolymarketSignerType>()?;
     m.add_class::<PolymarketUpDownEventSlugConfig>()?;

@@ -123,11 +123,11 @@ use crate::{
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
-    pyo3::pyclass(module = "nautilus_trader.common", subclass, from_py_object)
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")
 )]
 #[cfg_attr(
     feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")
+    pyo3::pyclass(module = "nautilus_trader.common", subclass, from_py_object)
 )]
 pub struct DataActorConfig {
     /// The custom identifier for the Actor.

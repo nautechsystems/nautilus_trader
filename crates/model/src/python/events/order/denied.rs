@@ -27,8 +27,8 @@ use crate::{
     identifiers::{ClientOrderId, InstrumentId, StrategyId, TraderId},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OrderDenied {
     /// Represents an event where an order has been denied by the Nautilus system.
     ///

@@ -75,12 +75,12 @@ type ClockBridge = (Rc<RefCell<dyn Clock>>, Arc<AtomicU64>);
 ///
 /// This provides a streaming writer of Nautilus objects into feather files with rotation
 /// capabilities, matching the interface of Python's `StreamingFeatherWriter`.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.persistence")]
 #[pyclass(
     name = "StreamingFeatherWriter",
     module = "nautilus_trader.persistence",
     unsendable
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.persistence")]
 pub struct PyStreamingFeatherWriter {
     writer: Rc<RefCell<FeatherWriter>>,
     handler: Option<StreamingSinkSubscription>,
@@ -93,8 +93,8 @@ pub struct PyStreamingFeatherWriter {
     clock_bridge: Option<ClockBridge>,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyStreamingFeatherWriter {
     /// Creates a new `StreamingFeatherWriter` instance.
     ///

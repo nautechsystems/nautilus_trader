@@ -40,8 +40,8 @@ use crate::{
     http::KrakenSpotHttpClient,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl KrakenSpotHttpClient {
     /// High-level HTTP client for the Kraken Spot REST API.
     ///

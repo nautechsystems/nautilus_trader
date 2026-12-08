@@ -32,16 +32,16 @@ pub(crate) const HOUR_SECONDS: i64 = 3600;
 #[derive(Clone, Debug, Serialize)]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         name = "FinFeedListingsQuery",
         module = "nautilus_trader.adapters.finfeed",
         frozen,
         from_py_object
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
 )]
 pub struct ListingsQuery {
     /// Maximum records per page, in `[1, 10000]`.
@@ -67,16 +67,16 @@ impl ListingsQuery {
 #[derive(Clone, Debug, Serialize)]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         name = "FinFeedActiveQuery",
         module = "nautilus_trader.adapters.finfeed",
         frozen,
         from_py_object
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
 )]
 pub struct ActiveQuery {
     /// Maximum IDs per page, in `[1, 10000]`.
@@ -103,16 +103,16 @@ impl ActiveQuery {
 #[derive(Clone, Debug, Serialize)]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         name = "FinFeedActivityQuery",
         module = "nautilus_trader.adapters.finfeed",
         frozen,
         from_py_object
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
 )]
 pub struct ActivityQuery {
     /// Maximum records in each trade and quote list, independently, in `[1, 10000]`.
@@ -131,16 +131,16 @@ impl ActivityQuery {
 #[derive(Clone, Debug, Serialize)]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         name = "FinFeedHistoryQuery",
         module = "nautilus_trader.adapters.finfeed",
         frozen,
         from_py_object
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
 )]
 pub struct HistoryQuery {
     /// UTC date selector; mutually exclusive with time bounds.
@@ -188,16 +188,16 @@ impl HistoryQuery {
 #[derive(Clone, Debug, Serialize)]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         name = "FinFeedFlatFileOhlcvQuery",
         module = "nautilus_trader.adapters.finfeed",
         frozen,
         from_py_object
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
 )]
 pub struct FlatFileOhlcvQuery {
     /// Flat-file aggregation period: `1SEC`, `1MIN`, or `1HRS`.
@@ -231,16 +231,16 @@ impl FlatFileOhlcvQuery {
 #[derive(Clone, Debug, Serialize)]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         name = "FinFeedOhlcvQuery",
         module = "nautilus_trader.adapters.finfeed",
         frozen,
         from_py_object
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
 )]
 pub struct OhlcvQuery {
     /// Nonblank identifier from the provider period catalog.
@@ -300,16 +300,16 @@ impl OhlcvQuery {
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         name = "FinFeedPagination",
         module = "nautilus_trader.adapters.finfeed",
         frozen,
         from_py_object
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
 )]
 pub struct Pagination {
     /// Maximum requests in the traversal, including the terminal page; must be positive.

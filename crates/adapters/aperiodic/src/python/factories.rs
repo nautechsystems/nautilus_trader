@@ -20,8 +20,8 @@ use pyo3::prelude::*;
 
 use crate::factories::AperiodicDataClientFactory;
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AperiodicDataClientFactory {
     /// Factory for creating Aperiodic data clients.
     #[new]

@@ -22,8 +22,8 @@ use crate::{
     factories::{InteractiveBrokersDataClientFactory, InteractiveBrokersExecutionClientFactory},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl InteractiveBrokersDataClientFactory {
     /// Factory for creating Interactive Brokers data clients.
     #[new]
@@ -37,8 +37,8 @@ impl InteractiveBrokersDataClientFactory {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl InteractiveBrokersExecutionClientFactory {
     /// Factory for creating Interactive Brokers execution clients.
     #[new]

@@ -249,8 +249,8 @@ pub fn margin_model_any_to_pyobject(py: Python<'_>, model: &MarginModelAny) -> P
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl StandardMarginModel {
     /// Uses fixed margin percentages without leverage division.
     ///
@@ -267,8 +267,8 @@ impl StandardMarginModel {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl LeveragedMarginModel {
     /// Divides notional value by leverage before applying margin rates.
     ///

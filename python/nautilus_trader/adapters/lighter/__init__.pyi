@@ -25,10 +25,10 @@ __all__ = [
 
 LIGHTER: str
 LIGHTER_CLIENT_ID: model.ClientId
-LIGHTER_VENUE: model.Venue
 LIGHTER_ROBINHOOD: str
 LIGHTER_ROBINHOOD_CLIENT_ID: model.ClientId
 LIGHTER_ROBINHOOD_VENUE: model.Venue
+LIGHTER_VENUE: model.Venue
 
 @typing.final
 class LighterDataClientConfig:
@@ -58,8 +58,10 @@ class LighterDataClientConfig:
     def rest_quota_per_min(self) -> int | None: ...
     @property
     def transport_backend(self) -> network.TransportBackend: ...
-    def __init__(
-        self,
+    @property
+    def has_proxy_url(self) -> bool: ...
+    def __new__(
+        cls,
         base_url_http: str | None = None,
         base_url_ws: str | None = None,
         proxy_url: str | None = None,
@@ -75,13 +77,11 @@ class LighterDataClientConfig:
         deployment: LighterDeployment | None = None,
         venue: model.Venue | None = None,
         book_snapshot_timeout_secs: int | None = None,
-    ) -> None: ...
-    @property
-    def has_proxy_url(self) -> bool: ...
+    ) -> LighterDataClientConfig: ...
 
 @typing.final
 class LighterDataClientFactory:
-    def __init__(self) -> None: ...
+    def __new__(cls) -> LighterDataClientFactory: ...
     def name(self) -> str: ...
 
 @typing.final
@@ -118,8 +118,10 @@ class LighterExecutionClientConfig:
     def use_gtd(self) -> bool: ...
     @property
     def scheduled_cancel_timeout_secs(self) -> int | None: ...
-    def __init__(
-        self,
+    @property
+    def has_proxy_url(self) -> bool: ...
+    def __new__(
+        cls,
         account_id: model.AccountId,
         account_index: int | None = None,
         api_key_index: int | None = None,
@@ -138,13 +140,11 @@ class LighterExecutionClientConfig:
         venue: model.Venue | None = None,
         use_gtd: bool = True,
         scheduled_cancel_timeout_secs: int | None = None,
-    ) -> None: ...
-    @property
-    def has_proxy_url(self) -> bool: ...
+    ) -> LighterExecutionClientConfig: ...
 
 @typing.final
 class LighterExecutionClientFactory:
-    def __init__(self) -> None: ...
+    def __new__(cls) -> LighterExecutionClientFactory: ...
     def name(self) -> str: ...
 
 @typing.final

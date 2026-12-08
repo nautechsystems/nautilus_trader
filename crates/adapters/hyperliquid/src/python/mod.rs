@@ -29,7 +29,10 @@ pub mod http;
 pub mod arrow;
 
 use nautilus_common::factories::{ClientConfig, DataClientFactory, ExecutionClientFactory};
-use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
+use nautilus_core::{
+    python::{to_pyruntime_err, to_pyvalue_err},
+    register_pyo3_constants,
+};
 use nautilus_model::{data::ensure_rust_extractor_registered, identifiers::ClientOrderId};
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::prelude::*;
@@ -67,8 +70,8 @@ use crate::{
 /// # Errors
 ///
 /// Returns an error if the async runtime cannot be created.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.hyperliquid")]
+#[pyfunction]
 #[pyo3(name = "builder_fee_approve")]
 fn py_builder_fee_approve() -> PyResult<bool> {
     std::thread::spawn(move || {
@@ -96,8 +99,8 @@ fn py_builder_fee_approve() -> PyResult<bool> {
 /// # Errors
 ///
 /// Returns an error if the async runtime cannot be created.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.hyperliquid")]
+#[pyfunction]
 #[pyo3(name = "builder_fee_revoke")]
 fn py_builder_fee_revoke() -> PyResult<bool> {
     std::thread::spawn(move || {
@@ -116,8 +119,8 @@ fn py_builder_fee_revoke() -> PyResult<bool> {
 ///
 /// The CLOID is derived from a keccak256 hash of the `client_order_id`,
 /// truncated to 16 bytes, represented as a hex string with `0x` prefix.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.hyperliquid")]
+#[pyfunction]
 #[pyo3(name = "hyperliquid_cloid_from_client_order_id")]
 fn py_hyperliquid_cloid_from_client_order_id(client_order_id: ClientOrderId) -> String {
     Cloid::from_client_order_id(client_order_id).to_hex()
@@ -128,8 +131,8 @@ fn py_hyperliquid_cloid_from_client_order_id(client_order_id: ClientOrderId) -> 
 /// # Errors
 ///
 /// Returns an error if the symbol does not contain a valid Hyperliquid product type suffix.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.hyperliquid")]
+#[pyfunction]
 #[pyo3(name = "hyperliquid_product_type_from_symbol")]
 fn py_hyperliquid_product_type_from_symbol(symbol: &str) -> PyResult<HyperliquidProductType> {
     HyperliquidProductType::from_symbol(symbol).map_err(to_pyvalue_err)
@@ -140,8 +143,8 @@ fn py_hyperliquid_product_type_from_symbol(symbol: &str) -> PyResult<Hyperliquid
 /// # Errors
 ///
 /// Returns an error if the selected vault address or private key is invalid.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.hyperliquid")]
+#[pyfunction]
 #[pyo3(name = "hyperliquid_resolve_execution_account_address", signature = (private_key=None, vault_address=None, account_address=None, environment=HyperliquidEnvironment::Mainnet))]
 fn py_hyperliquid_resolve_execution_account_address(
     private_key: Option<&str>,
@@ -208,9 +211,13 @@ fn extract_hyperliquid_exec_config(
 /// Exposed through `nautilus_trader.adapters.hyperliquid`.
 #[pymodule]
 pub fn hyperliquid(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add(stringify!(HYPERLIQUID), HYPERLIQUID)?;
-    m.add(stringify!(HYPERLIQUID_CLIENT_ID), *HYPERLIQUID_CLIENT_ID)?;
-    m.add(stringify!(HYPERLIQUID_VENUE), *HYPERLIQUID_VENUE)?;
+    register_pyo3_constants!(
+        "nautilus_trader.adapters.hyperliquid",
+        m,
+        HYPERLIQUID,
+        HYPERLIQUID_CLIENT_ID = *HYPERLIQUID_CLIENT_ID,
+        HYPERLIQUID_VENUE = *HYPERLIQUID_VENUE,
+    );
     m.add_class::<HyperliquidHttpClient>()?;
     m.add_class::<HyperliquidProductType>()?;
     m.add_class::<HyperliquidTpSl>()?;

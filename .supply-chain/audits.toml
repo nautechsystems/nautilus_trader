@@ -5110,6 +5110,12 @@ criteria = "safe-to-deploy"
 delta = "0.14.1 -> 0.14.2"
 notes = "Published runtime source change is a comment about stabilization of the existing size optimization attribute."
 
+[[audits.maplit]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+version = "1.0.2"
+notes = "Reviewed the checksum-verified crate. Its macros build standard collections through safe insertion and apply caller-supplied conversions. The crate has no dependencies or build script."
+
 [[audits.mime]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"

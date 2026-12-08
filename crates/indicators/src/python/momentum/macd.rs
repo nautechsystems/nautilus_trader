@@ -27,8 +27,8 @@ use crate::{
     python::float_precision,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl MovingAverageConvergenceDivergence {
     /// Moving average convergence/divergence, signal, and histogram.
     #[new]

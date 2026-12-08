@@ -42,12 +42,12 @@ use crate::config::{
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.persistence")]
 #[pyo3::pyclass(
     frozen,
     name = "CatalogBackend",
     module = "nautilus_trader.persistence"
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.persistence")]
 pub struct PyCatalogBackend {
     inner: CatalogBackendType,
 }
@@ -160,13 +160,13 @@ impl PyCatalogBackend {
 }
 
 #[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.persistence")]
 #[pyo3::pyclass(
     frozen,
     name = "RotationConfig",
     module = "nautilus_trader.persistence",
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.persistence")]
 pub struct PyRotationConfig {
     inner: RotationConfig,
 }

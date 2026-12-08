@@ -103,11 +103,12 @@ use crate::{
     timer::{TimeEvent, TimeEventCallback},
 };
 
-#[pyo3::pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pyo3::pymethods]
 impl DataActorConfig {
     /// Common configuration for `DataActor` based components.
     #[new]
+    #[gen_stub(override_return_type(type_repr = "typing.Self", imports = ("typing",)))]
     #[pyo3(signature = (actor_id=None, log_events=true, log_commands=true, **_kwargs))]
     fn py_new(
         actor_id: Option<ActorId>,
@@ -153,8 +154,8 @@ impl DataActorConfig {
     }
 }
 
-#[pyo3::pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pyo3::pymethods]
 impl ImportableActorConfig {
     /// Configuration for creating actors from importable paths.
     #[new]
@@ -461,6 +462,7 @@ fn dict_to_params(
 /// Both Python (through this wrapper) and the global registries share the same
 /// underlying actor instance, ensuring mutations are visible from both sides.
 #[allow(non_camel_case_types)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")]
 #[pyo3::pyclass(
     module = "nautilus_trader.common",
     name = "DataActor",
@@ -468,7 +470,6 @@ fn dict_to_params(
     subclass,
     weakref
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")]
 pub struct PyDataActor {
     inner: Rc<UnsafeCell<PyDataActorInner>>,
 }
@@ -1067,8 +1068,8 @@ impl HookOwner for PyDataActorInner {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyDataActor {
     /// Creates a new [`PyDataActor`] instance.
     ///
@@ -1082,6 +1083,7 @@ impl PyDataActor {
     /// and registration see the config even when a subclass omits forwarding it to
     /// `super().__init__()`.
     #[new]
+    #[gen_stub(override_return_type(type_repr = "typing.Self", imports = ("typing",)))]
     #[pyo3(signature = (config=None))]
     fn py_new(config: Option<Py<PyAny>>) -> Self {
         Self::from_py_config(config)
@@ -2944,8 +2946,8 @@ impl PyDataActor {
 }
 
 #[cfg(feature = "defi")]
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyDataActor {
     #[pyo3(name = "on_block")]
     #[allow(unused_variables, clippy::needless_pass_by_value)]

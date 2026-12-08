@@ -46,12 +46,12 @@ type ClockBridge = (Rc<RefCell<dyn Clock>>, Arc<AtomicU64>);
 /// Appends Feather files under a local directory. With a `catalog`, the writer for that catalog's
 /// backend (`Parquet` or a registered name) also promotes the files into it; without one, the
 /// `Feather` writer keeps only the Feather files.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.persistence")]
 #[pyclass(
     name = "StreamingWriter",
     module = "nautilus_trader.persistence",
     unsendable
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.persistence")]
 pub struct PyStreamingWriter {
     sink: Rc<RefCell<StreamingDataSink>>,
     backend: String,
@@ -60,8 +60,8 @@ pub struct PyStreamingWriter {
     clock_bridge: Option<ClockBridge>,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyStreamingWriter {
     /// Creates a streaming writer for the local `path`, promoting into `catalog` when given.
     #[new]

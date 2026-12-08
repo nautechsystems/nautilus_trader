@@ -19,8 +19,8 @@ use pyo3::prelude::*;
 
 use crate::{indicator::Indicator, python::float_precision, volatility::dc::DonchianChannel};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DonchianChannel {
     /// Donchian channel over rolling high and low prices.
     #[new]

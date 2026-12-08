@@ -31,14 +31,31 @@ __all__ = [
 
 @typing.final
 class BarDataWrangler:
-    def __init__(self, bar_type: str, price_precision: int, size_precision: int) -> None: ...
     @property
     def bar_type(self) -> str: ...
     @property
     def price_precision(self) -> int: ...
     @property
     def size_precision(self) -> int: ...
+    def __new__(
+        cls, bar_type: str, price_precision: int, size_precision: int
+    ) -> BarDataWrangler: ...
     def process_record_batch_bytes(self, data: bytes) -> list[model.Bar]: ...
+
+@typing.final
+class CatalogBackend:
+    Parquet: CatalogBackend
+    @property
+    def name(self) -> str: ...
+    @property
+    def value(self) -> str: ...
+    @property
+    def external_name(self) -> str | None: ...
+    @staticmethod
+    def from_str(value: str) -> CatalogBackend: ...
+    @staticmethod
+    def External(name: str) -> CatalogBackend: ...
+    def __hash__(self) -> int: ...
 
 @typing.final
 class DataCatalogConfig:
@@ -69,7 +86,7 @@ class DataCatalogConfig:
         catalog_backend: CatalogBackend | None = None,
         params: dict | None = None,
         name: str | None = None,
-        read_only: bool = ...,
+        read_only: bool = False,
         fs_rust_storage_options: typing.Mapping[str, str] | None = None,
         batch_size: int | None = None,
         compression: str | None = None,
@@ -107,51 +124,40 @@ class MacroYieldCurveData:
 
 @typing.final
 class OrderBookDeltaDataWrangler:
-    def __init__(self, instrument_id: str, price_precision: int, size_precision: int) -> None: ...
     @property
     def instrument_id(self) -> str: ...
     @property
     def price_precision(self) -> int: ...
     @property
     def size_precision(self) -> int: ...
+    def __new__(
+        cls, instrument_id: str, price_precision: int, size_precision: int
+    ) -> OrderBookDeltaDataWrangler: ...
     def process_record_batch_bytes(self, data: bytes) -> list[model.OrderBookDelta]: ...
 
 @typing.final
 class OrderBookDepthDataWrangler:
-    def __init__(self, instrument_id: str, price_precision: int, size_precision: int) -> None: ...
     @property
     def instrument_id(self) -> str: ...
     @property
     def price_precision(self) -> int: ...
     @property
     def size_precision(self) -> int: ...
+    def __new__(
+        cls, instrument_id: str, price_precision: int, size_precision: int
+    ) -> OrderBookDepthDataWrangler: ...
     def process_record_batch_bytes(self, data: bytes) -> list[model.OrderBookDepth]: ...
 
 @typing.final
-class CatalogBackend:
-    Parquet: CatalogBackend
-    @property
-    def name(self) -> str: ...
-    @property
-    def value(self) -> str: ...
-    @property
-    def external_name(self) -> str | None: ...
-    @staticmethod
-    def from_str(value: str) -> CatalogBackend: ...
-    @staticmethod
-    def External(name: str) -> CatalogBackend: ...
-    def __hash__(self) -> int: ...
-
-@typing.final
 class ParquetDataCatalog:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         base_path: str,
         storage_options: typing.Mapping[str, str] | None = None,
         batch_size: int | None = None,
         compression: int | None = None,
         max_row_group_size: int | None = None,
-    ) -> None: ...
+    ) -> ParquetDataCatalog: ...
     def migrate_from_legacy_parquet_path(
         self,
         parquet_path: str,
@@ -263,7 +269,8 @@ class ParquetDataCatalog:
     def extend_file_name(
         self,
         data_type: model.NautilusDataType | model.NautilusRecordType | model.NautilusInstrumentType,
-        identifier: str | None,
+        identifier: str | None = None,
+        *,
         start: int,
         end: int,
     ) -> None: ...
@@ -526,6 +533,19 @@ class ParquetDataCatalog:
     ) -> list[typing.Any]: ...
 
 @typing.final
+class QuoteTickDataWrangler:
+    @property
+    def instrument_id(self) -> str: ...
+    @property
+    def price_precision(self) -> int: ...
+    @property
+    def size_precision(self) -> int: ...
+    def __new__(
+        cls, instrument_id: str, price_precision: int, size_precision: int
+    ) -> QuoteTickDataWrangler: ...
+    def process_record_batch_bytes(self, data: bytes) -> list[model.QuoteTick]: ...
+
+@typing.final
 class RotationConfig:
     @property
     def mode(self) -> RotationMode: ...
@@ -545,62 +565,8 @@ class RotationConfig:
     def interval(interval_ns: int) -> RotationConfig: ...
     @staticmethod
     def scheduled_dates(
-        interval_ns: int, schedule_ns: int, timezone: str = ...
+        interval_ns: int, schedule_ns: int, timezone: str = "UTC"
     ) -> RotationConfig: ...
-
-@typing.final
-class StreamingFeatherWriter:
-    def __init__(
-        self,
-        path: str,
-        cache: common.Cache,
-        clock: common.Clock,
-        include_types: typing.Sequence[typing.Any] | None = None,
-        record_types: typing.Any | None = None,
-        record_filters: typing.Any | None = None,
-        rotation_config: RotationConfig | None = None,
-        flush_interval_ms: int | None = None,
-        replace: bool = False,
-    ) -> None: ...
-    def subscribe(self) -> None: ...
-    def unsubscribe(self) -> None: ...
-    def write(self, data: typing.Any) -> None: ...
-    def flush(self) -> None: ...
-    def close(self) -> None: ...
-    @property
-    def is_closed(self) -> bool: ...
-    def get_current_file_info(
-        self,
-    ) -> dict[
-        model.NautilusDataType | model.NautilusRecordType | model.NautilusInstrumentType,
-        tuple[int, str],
-    ]: ...
-    def get_next_rotation_time(
-        self,
-        data_type: model.NautilusDataType | model.NautilusRecordType | model.NautilusInstrumentType,
-    ) -> int | None: ...
-
-@typing.final
-class StreamingWriter:
-    def __init__(
-        self, path: str, clock: common.Clock, catalog: DataCatalogConfig | None = None
-    ) -> None: ...
-    @property
-    def backend(self) -> str: ...
-    def write(self, data: typing.Any) -> None: ...
-    def flush(self) -> None: ...
-    def close(self) -> None: ...
-
-@typing.final
-class QuoteTickDataWrangler:
-    def __init__(self, instrument_id: str, price_precision: int, size_precision: int) -> None: ...
-    @property
-    def instrument_id(self) -> str: ...
-    @property
-    def price_precision(self) -> int: ...
-    @property
-    def size_precision(self) -> int: ...
-    def process_record_batch_bytes(self, data: bytes) -> list[model.QuoteTick]: ...
 
 @typing.final
 class RustTestCustomData:
@@ -835,13 +801,13 @@ class StreamingConfig:
         cls,
         writer_path: str,
         catalog: DataCatalogConfig | None = None,
-        flush_interval_ms: int = ...,
-        replace_existing: bool = ...,
+        flush_interval_ms: int = 1000,
+        replace_existing: bool = False,
         rotation_config: RotationConfig | None = None,
         promotion_interval_ms: int | None = None,
-        promote_on_close: bool = ...,
-        delete_feather_after_promotion: bool = ...,
-        use_ts_event_for_ts_init: bool = ...,
+        promote_on_close: bool = True,
+        delete_feather_after_promotion: bool = False,
+        use_ts_event_for_ts_init: bool = False,
         data_types: typing.Any | None = None,
         record_types: typing.Any | None = None,
         instrument_types: typing.Any | None = None,
@@ -850,14 +816,59 @@ class StreamingConfig:
     ) -> StreamingConfig: ...
 
 @typing.final
+class StreamingFeatherWriter:
+    @property
+    def is_closed(self) -> bool: ...
+    def __new__(
+        cls,
+        path: str,
+        cache: common.Cache,
+        clock: common.Clock,
+        include_types: typing.Sequence[typing.Any] | None = None,
+        record_types: typing.Any | None = None,
+        record_filters: typing.Any | None = None,
+        rotation_config: RotationConfig | None = None,
+        flush_interval_ms: int | None = None,
+        replace: bool = False,
+    ) -> StreamingFeatherWriter: ...
+    def subscribe(self) -> None: ...
+    def unsubscribe(self) -> None: ...
+    def write(self, data: typing.Any) -> None: ...
+    def flush(self) -> None: ...
+    def close(self) -> None: ...
+    def get_current_file_info(
+        self,
+    ) -> dict[
+        model.NautilusDataType | model.NautilusRecordType | model.NautilusInstrumentType,
+        tuple[int, str],
+    ]: ...
+    def get_next_rotation_time(
+        self,
+        data_type: model.NautilusDataType | model.NautilusRecordType | model.NautilusInstrumentType,
+    ) -> int | None: ...
+
+@typing.final
+class StreamingWriter:
+    @property
+    def backend(self) -> str: ...
+    def __new__(
+        cls, path: str, clock: common.Clock, catalog: DataCatalogConfig | None = None
+    ) -> StreamingWriter: ...
+    def write(self, data: typing.Any) -> None: ...
+    def flush(self) -> None: ...
+    def close(self) -> None: ...
+
+@typing.final
 class TradeTickDataWrangler:
-    def __init__(self, instrument_id: str, price_precision: int, size_precision: int) -> None: ...
     @property
     def instrument_id(self) -> str: ...
     @property
     def price_precision(self) -> int: ...
     @property
     def size_precision(self) -> int: ...
+    def __new__(
+        cls, instrument_id: str, price_precision: int, size_precision: int
+    ) -> TradeTickDataWrangler: ...
     def process_record_batch_bytes(self, data: bytes) -> list[model.TradeTick]: ...
 
 @typing.final

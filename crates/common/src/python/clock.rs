@@ -39,18 +39,18 @@ use crate::{
 /// It intentionally does **not** expose a `__new__` constructor to Python -
 /// clocks should be created from Rust and handed over to Python as needed.
 #[allow(non_camel_case_types)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")]
 #[pyo3::pyclass(
     module = "nautilus_trader.common",
     name = "Clock",
     unsendable,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")]
 #[derive(Clone, Debug)]
 pub struct PyClock(Rc<RefCell<dyn Clock>>);
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyClock {
     #[staticmethod]
     #[pyo3(name = "new_test")]

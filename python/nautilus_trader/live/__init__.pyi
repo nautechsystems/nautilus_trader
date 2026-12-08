@@ -33,6 +33,7 @@ __all__ = [
     "GenerateOrderStatusReport",
     "GenerateOrderStatusReports",
     "GeneratePositionStatusReports",
+    "InstrumentProvider",
     "InstrumentProviderConfig",
     "InstrumentResponse",
     "InstrumentsResponse",
@@ -96,8 +97,6 @@ __all__ = [
     "UnsubscribeOptionGreeks",
     "UnsubscribeQuotes",
     "UnsubscribeTrades",
-    "_ClientOutput",
-    "_ClientRuntime",
 ]
 
 @typing.final
@@ -315,142 +314,105 @@ class CancelOrder:
     def venue_order_id(self) -> model.VenueOrderId | None: ...
 
 @typing.final
-class _ClientOutput:
-    def __init__(self) -> None: ...
-    def instrument(self, instrument: typing.Any) -> None: ...
-    def data(self, data: typing.Any) -> None: ...
-    def response(
+class ClientCache:
+    def instrument(self, instrument_id: model.InstrumentId) -> typing.Any | None: ...
+    def quote(
+        self, instrument_id: model.InstrumentId, index: int = 0
+    ) -> model.QuoteTick | None: ...
+    def get(self, key: str) -> list[int] | None: ...
+    def instruments(self, venue: model.Venue | None = None) -> list[typing.Any]: ...
+    def instrument_ids(self, venue: model.Venue | None = None) -> list[model.InstrumentId]: ...
+    def account(self, account_id: model.AccountId) -> typing.Any | None: ...
+    def order(self, client_order_id: model.ClientOrderId) -> typing.Any | None: ...
+    def client_order_id(self, venue_order_id: model.VenueOrderId) -> model.ClientOrderId | None: ...
+    def venue_order_id(self, client_order_id: model.ClientOrderId) -> model.VenueOrderId | None: ...
+    def position_id(self, client_order_id: model.ClientOrderId) -> model.PositionId | None: ...
+    def strategy_id_for_order(
+        self, client_order_id: model.ClientOrderId
+    ) -> model.StrategyId | None: ...
+    def order_list(self, order_list_id: model.OrderListId) -> model.OrderList | None: ...
+    def order_book(self, instrument_id: model.InstrumentId) -> model.OrderBook | None: ...
+    def position(self, position_id: model.PositionId) -> model.Position | None: ...
+    def orders(
         self,
-        response: typing.Any,
-        completed: bool | None = None,
-        sub_correlation_id: core.UUID4 | None = None,
-    ) -> None: ...
-    def request_failed(
-        self, request_id: core.UUID4, reason: str, response: typing.Any | None = None
-    ) -> None: ...
-    def event(self, event: typing.Any) -> None: ...
-    def report(
-        self, report: typing.Any, fills: typing.Sequence[model.FillReport] | None = None
-    ) -> None: ...
-    def account_state(
+        venue: model.Venue | None = None,
+        instrument_id: model.InstrumentId | None = None,
+        strategy_id: model.StrategyId | None = None,
+        account_id: model.AccountId | None = None,
+        side: model.OrderSide | None = None,
+    ) -> list[typing.Any]: ...
+    def orders_open(
         self,
-        balances: typing.Sequence[model.AccountBalance],
-        margins: typing.Sequence[model.MarginBalance],
-        reported: bool,
-        ts_event: int,
-        ts_init: int,
-        info: dict | None = None,
-    ) -> None: ...
-    def order_submitted_batch(self, events: typing.Sequence[model.OrderSubmitted]) -> None: ...
-    def order_accepted_batch(self, events: typing.Sequence[model.OrderAccepted]) -> None: ...
-    def order_canceled_batch(self, events: typing.Sequence[model.OrderCanceled]) -> None: ...
-    def order_denied(self, order: typing.Any, reason: str, ts_init: int) -> None: ...
-    def order_submitted(self, order: typing.Any, ts_init: int) -> None: ...
-    def order_rejected(
-        self, order: typing.Any, reason: str, ts_event: int, ts_init: int, due_post_only: bool
-    ) -> None: ...
-    def order_accepted(
-        self, order: typing.Any, venue_order_id: model.VenueOrderId, ts_event: int, ts_init: int
-    ) -> None: ...
-    def order_modify_denied(
+        venue: model.Venue | None = None,
+        instrument_id: model.InstrumentId | None = None,
+        strategy_id: model.StrategyId | None = None,
+        account_id: model.AccountId | None = None,
+        side: model.OrderSide | None = None,
+    ) -> list[typing.Any]: ...
+    def orders_inflight(
         self,
-        order: typing.Any,
-        reason: str,
-        ts_event: int,
-        ts_init: int,
-        causation_id: core.UUID4 | None = None,
-    ) -> None: ...
-    def order_modify_rejected(
+        venue: model.Venue | None = None,
+        instrument_id: model.InstrumentId | None = None,
+        strategy_id: model.StrategyId | None = None,
+        account_id: model.AccountId | None = None,
+        side: model.OrderSide | None = None,
+    ) -> list[typing.Any]: ...
+    def orders_open_count(
         self,
-        order: typing.Any,
-        venue_order_id: model.VenueOrderId | None,
-        reason: str,
-        ts_event: int,
-        ts_init: int,
-        causation_id: core.UUID4 | None = None,
-    ) -> None: ...
-    def order_cancel_denied(
+        venue: model.Venue | None = None,
+        instrument_id: model.InstrumentId | None = None,
+        strategy_id: model.StrategyId | None = None,
+        account_id: model.AccountId | None = None,
+        side: model.OrderSide | None = None,
+    ) -> int: ...
+    def client_order_ids_open(
         self,
-        order: typing.Any,
-        reason: str,
-        ts_event: int,
-        ts_init: int,
-        causation_id: core.UUID4 | None = None,
-    ) -> None: ...
-    def order_cancel_rejected(
+        venue: model.Venue | None = None,
+        instrument_id: model.InstrumentId | None = None,
+        strategy_id: model.StrategyId | None = None,
+        account_id: model.AccountId | None = None,
+    ) -> list[model.ClientOrderId]: ...
+    def positions_open(
         self,
-        order: typing.Any,
-        venue_order_id: model.VenueOrderId | None,
-        reason: str,
-        ts_event: int,
-        ts_init: int,
-        causation_id: core.UUID4 | None = None,
-    ) -> None: ...
-    def order_updated(
-        self,
-        order: typing.Any,
-        venue_order_id: model.VenueOrderId,
-        quantity: model.Quantity,
-        price: model.Price | None,
-        trigger_price: model.Price | None,
-        protection_price: model.Price | None,
-        ts_event: int,
-        ts_init: int,
-    ) -> None: ...
-    def order_canceled(
-        self,
-        order: typing.Any,
-        venue_order_id: model.VenueOrderId | None,
-        ts_event: int,
-        ts_init: int,
-    ) -> None: ...
-    def order_triggered(
-        self,
-        order: typing.Any,
-        venue_order_id: model.VenueOrderId | None,
-        ts_event: int,
-        ts_init: int,
-    ) -> None: ...
-    def order_expired(
-        self,
-        order: typing.Any,
-        venue_order_id: model.VenueOrderId | None,
-        ts_event: int,
-        ts_init: int,
-    ) -> None: ...
-    def order_filled(
-        self,
-        order: typing.Any,
-        venue_order_id: model.VenueOrderId,
-        venue_position_id: model.PositionId | None,
-        trade_id: model.TradeId,
-        last_qty: model.Quantity,
-        last_px: model.Price,
-        quote_currency: model.Currency,
-        commission: model.Money | None,
-        liquidity_side: model.LiquiditySide,
-        ts_event: int,
-        ts_init: int,
-    ) -> None: ...
+        venue: model.Venue | None = None,
+        instrument_id: model.InstrumentId | None = None,
+        strategy_id: model.StrategyId | None = None,
+        account_id: model.AccountId | None = None,
+        side: model.PositionSide | None = None,
+    ) -> list[model.Position]: ...
 
 @typing.final
-class _ClientRuntime:
+class CustomDataResponse:
     @property
-    def connected(self) -> bool: ...
+    def client_id(self) -> model.ClientId: ...
     @property
-    def complete(self) -> bool: ...
+    def data_type(self) -> model.DataType: ...
     @property
-    def event_loop(self) -> typing.Any | None: ...
-    def __new__(cls, client: typing.Any, capacity: int = ...) -> _ClientRuntime: ...
-    def bind(self, event_loop: typing.Any) -> None: ...
-    def call(self, operation: str, args: tuple | None = None) -> typing.Any: ...
-    def call_awaited(self, operation: str, args: tuple | None = None) -> typing.Any: ...
-    def admit(self, operation: str, args: tuple | None = None) -> None: ...
-    def create_task(self, coroutine: typing.Any, operation: str = "background") -> typing.Any: ...
-    def lifecycle(self, operation: str) -> typing.Any: ...
-    def connect(self) -> typing.Any: ...
-    def abandon(self, task: typing.Any) -> None: ...
-    def dispose(self) -> None: ...
+    def venue(self) -> model.Venue | None: ...
+    @property
+    def data(self) -> list[model.CustomData]: ...
+    @property
+    def correlation_id(self) -> core.UUID4: ...
+    @property
+    def ts_init(self) -> int: ...
+    @property
+    def start(self) -> int | None: ...
+    @property
+    def end(self) -> int | None: ...
+    @property
+    def params(self) -> dict | None: ...
+    def __new__(
+        cls,
+        client_id: model.ClientId,
+        data_type: model.DataType,
+        venue: model.Venue | None,
+        data: typing.Sequence[model.CustomData],
+        correlation_id: core.UUID4,
+        ts_init: int,
+        start: int | None = None,
+        end: int | None = None,
+        params: dict | None = None,
+    ) -> CustomDataResponse: ...
 
 class DataClientConfig:
     @property
@@ -623,6 +585,66 @@ class InstrumentProviderConfig:
     ) -> InstrumentProviderConfig: ...
 
 @typing.final
+class InstrumentResponse:
+    @property
+    def client_id(self) -> model.ClientId: ...
+    @property
+    def instrument_id(self) -> model.InstrumentId: ...
+    @property
+    def data(self) -> typing.Any: ...
+    @property
+    def correlation_id(self) -> core.UUID4: ...
+    @property
+    def ts_init(self) -> int: ...
+    @property
+    def start(self) -> int | None: ...
+    @property
+    def end(self) -> int | None: ...
+    @property
+    def params(self) -> dict | None: ...
+    def __new__(
+        cls,
+        client_id: model.ClientId,
+        instrument_id: model.InstrumentId,
+        data: typing.Any,
+        correlation_id: core.UUID4,
+        ts_init: int,
+        start: int | None = None,
+        end: int | None = None,
+        params: dict | None = None,
+    ) -> InstrumentResponse: ...
+
+@typing.final
+class InstrumentsResponse:
+    @property
+    def client_id(self) -> model.ClientId: ...
+    @property
+    def venue(self) -> model.Venue: ...
+    @property
+    def data(self) -> list[typing.Any]: ...
+    @property
+    def correlation_id(self) -> core.UUID4: ...
+    @property
+    def ts_init(self) -> int: ...
+    @property
+    def start(self) -> int | None: ...
+    @property
+    def end(self) -> int | None: ...
+    @property
+    def params(self) -> dict | None: ...
+    def __new__(
+        cls,
+        client_id: model.ClientId,
+        venue: model.Venue,
+        data: typing.Sequence[typing.Any],
+        correlation_id: core.UUID4,
+        ts_init: int,
+        start: int | None = None,
+        end: int | None = None,
+        params: dict | None = None,
+    ) -> InstrumentsResponse: ...
+
+@typing.final
 class LiveDataEngineConfig:
     @property
     def time_bars_time_zone(self) -> str | None: ...
@@ -766,7 +788,7 @@ class LiveExecutionEngineConfig:
         inflight_check_threshold_ms: int | None = None,
         inflight_check_retries: int | None = None,
         open_check_interval_secs: float | None = None,
-        open_check_lookback_mins: int | None = ...,
+        open_check_lookback_mins: int | None = 60,
         open_check_threshold_ms: int | None = None,
         open_check_missing_retries: int | None = None,
         open_check_open_only: bool | None = None,
@@ -789,325 +811,6 @@ class LiveExecutionEngineConfig:
         submission_recovery_policy: SubmissionRecoveryPolicy | None = None,
         purge_from_database: bool | None = None,
     ) -> LiveExecutionEngineConfig: ...
-
-@typing.final
-class LiveNodeConfig:
-    @property
-    def data_clients(self) -> dict: ...
-    @property
-    def exec_clients(self) -> dict: ...
-    @property
-    def streaming(self) -> persistence.StreamingConfig | None: ...
-    @property
-    def catalogs(self) -> list[persistence.DataCatalogConfig]: ...
-    @property
-    def environment(self) -> common.Environment: ...
-    @property
-    def trader_id(self) -> model.TraderId: ...
-    @property
-    def load_state(self) -> bool: ...
-    @property
-    def save_state(self) -> bool: ...
-    @property
-    def shutdown_on_error(self) -> bool: ...
-    @property
-    def timeout_connection_secs(self) -> float: ...
-    @property
-    def timeout_reconciliation_secs(self) -> float: ...
-    @property
-    def timeout_portfolio_secs(self) -> float: ...
-    @property
-    def timeout_disconnection_secs(self) -> float: ...
-    @property
-    def delay_post_stop_secs(self) -> float: ...
-    @property
-    def logging(self) -> common.LoggerConfig: ...
-    @property
-    def instance_id(self) -> core.UUID4 | None: ...
-    @property
-    def cache(self) -> common.CacheConfig | None: ...
-    @property
-    def msgbus(self) -> common.MessageBusConfig | None: ...
-    @property
-    def portfolio(self) -> portfolio.PortfolioConfig | None: ...
-    @property
-    def queue_monitor(self) -> QueueMonitorConfig | None: ...
-    @property
-    def loop_debug(self) -> bool: ...
-    @property
-    def data_engine(self) -> LiveDataEngineConfig: ...
-    @property
-    def risk_engine(self) -> LiveRiskEngineConfig: ...
-    @property
-    def exec_engine(self) -> LiveExecutionEngineConfig: ...
-    @property
-    def plugins(self) -> list[PluginConfig]: ...
-    @property
-    def controller(self) -> trading.ImportableControllerConfig | None: ...
-    def __new__(
-        cls,
-        environment: common.Environment | None = None,
-        trader_id: model.TraderId | None = None,
-        load_state: bool | None = None,
-        save_state: bool | None = None,
-        shutdown_on_error: bool | None = None,
-        logging: common.LoggerConfig | None = None,
-        instance_id: core.UUID4 | None = None,
-        timeout_connection_secs: float | None = None,
-        timeout_reconciliation_secs: float | None = None,
-        timeout_portfolio_secs: float | None = None,
-        timeout_disconnection_secs: float | None = None,
-        delay_post_stop_secs: float | None = None,
-        cache: common.CacheConfig | None = None,
-        msgbus: common.MessageBusConfig | None = None,
-        portfolio: portfolio.PortfolioConfig | None = None,
-        queue_monitor: QueueMonitorConfig | None = None,
-        loop_debug: bool | None = None,
-        data_engine: LiveDataEngineConfig | None = None,
-        risk_engine: LiveRiskEngineConfig | None = None,
-        exec_engine: LiveExecutionEngineConfig | None = None,
-        controller: trading.ImportableControllerConfig | None = None,
-        plugins: typing.Sequence[PluginConfig] | None = None,
-        streaming: persistence.StreamingConfig | None = None,
-        catalogs: typing.Sequence[persistence.DataCatalogConfig] | None = None,
-        *,
-        data_clients: dict | None = None,
-        exec_clients: dict | None = None,
-    ) -> LiveNodeConfig: ...
-
-@typing.final
-class LiveRiskEngineConfig:
-    @property
-    def bypass(self) -> bool: ...
-    @property
-    def max_order_submit_rate(self) -> str: ...
-    @property
-    def max_order_modify_rate(self) -> str: ...
-    @property
-    def max_notional_per_order(self) -> dict[str, str]: ...
-    @property
-    def full_position_exit_venues(self) -> list[model.Venue]: ...
-    @property
-    def debug(self) -> bool: ...
-    def __new__(
-        cls,
-        bypass: bool | None = None,
-        max_order_submit_rate: str | None = None,
-        max_order_modify_rate: str | None = None,
-        max_notional_per_order: typing.Mapping[str, typing.Any] | None = None,
-        full_position_exit_venues: typing.Sequence[model.Venue] | None = None,
-        debug: bool | None = None,
-    ) -> LiveRiskEngineConfig: ...
-
-@typing.final
-class ModifyOrder:
-    @property
-    def command_id(self) -> core.UUID4: ...
-    @property
-    def ts_init(self) -> int: ...
-    @property
-    def correlation_id(self) -> core.UUID4 | None: ...
-    @property
-    def causation_id(self) -> core.UUID4 | None: ...
-    @property
-    def params(self) -> dict | None: ...
-    @property
-    def trader_id(self) -> model.TraderId: ...
-    @property
-    def client_id(self) -> model.ClientId | None: ...
-    @property
-    def strategy_id(self) -> model.StrategyId: ...
-    @property
-    def instrument_id(self) -> model.InstrumentId: ...
-    @property
-    def client_order_id(self) -> model.ClientOrderId: ...
-    @property
-    def venue_order_id(self) -> model.VenueOrderId | None: ...
-    @property
-    def quantity(self) -> model.Quantity | None: ...
-    @property
-    def price(self) -> model.Price | None: ...
-    @property
-    def trigger_price(self) -> model.Price | None: ...
-
-@typing.final
-class PluginConfig:
-    @property
-    def path(self) -> str: ...
-    @property
-    def type_name(self) -> str: ...
-    @property
-    def config(self) -> dict: ...
-    @property
-    def sha256(self) -> str | None: ...
-    def __new__(
-        cls,
-        path: str,
-        type_name: str,
-        config: typing.Mapping[str, typing.Any] | None = None,
-        sha256: str | None = None,
-    ) -> PluginConfig: ...
-
-@typing.final
-class ClientCache:
-    def instrument(self, instrument_id: model.InstrumentId) -> typing.Any | None: ...
-    def quote(
-        self, instrument_id: model.InstrumentId, index: int = 0
-    ) -> model.QuoteTick | None: ...
-    def get(self, key: str) -> list[int] | None: ...
-    def instruments(self, venue: model.Venue | None = None) -> list[typing.Any]: ...
-    def instrument_ids(self, venue: model.Venue | None = None) -> list[model.InstrumentId]: ...
-    def account(self, account_id: model.AccountId) -> typing.Any | None: ...
-    def order(self, client_order_id: model.ClientOrderId) -> typing.Any | None: ...
-    def client_order_id(self, venue_order_id: model.VenueOrderId) -> model.ClientOrderId | None: ...
-    def venue_order_id(self, client_order_id: model.ClientOrderId) -> model.VenueOrderId | None: ...
-    def position_id(self, client_order_id: model.ClientOrderId) -> model.PositionId | None: ...
-    def strategy_id_for_order(
-        self, client_order_id: model.ClientOrderId
-    ) -> model.StrategyId | None: ...
-    def order_list(self, order_list_id: model.OrderListId) -> model.OrderList | None: ...
-    def order_book(self, instrument_id: model.InstrumentId) -> model.OrderBook | None: ...
-    def position(self, position_id: model.PositionId) -> model.Position | None: ...
-    def orders(
-        self,
-        venue: model.Venue | None = None,
-        instrument_id: model.InstrumentId | None = None,
-        strategy_id: model.StrategyId | None = None,
-        account_id: model.AccountId | None = None,
-        side: model.OrderSide | None = None,
-    ) -> list[typing.Any]: ...
-    def orders_open(
-        self,
-        venue: model.Venue | None = None,
-        instrument_id: model.InstrumentId | None = None,
-        strategy_id: model.StrategyId | None = None,
-        account_id: model.AccountId | None = None,
-        side: model.OrderSide | None = None,
-    ) -> list[typing.Any]: ...
-    def orders_inflight(
-        self,
-        venue: model.Venue | None = None,
-        instrument_id: model.InstrumentId | None = None,
-        strategy_id: model.StrategyId | None = None,
-        account_id: model.AccountId | None = None,
-        side: model.OrderSide | None = None,
-    ) -> list[typing.Any]: ...
-    def orders_open_count(
-        self,
-        venue: model.Venue | None = None,
-        instrument_id: model.InstrumentId | None = None,
-        strategy_id: model.StrategyId | None = None,
-        account_id: model.AccountId | None = None,
-        side: model.OrderSide | None = None,
-    ) -> int: ...
-    def client_order_ids_open(
-        self,
-        venue: model.Venue | None = None,
-        instrument_id: model.InstrumentId | None = None,
-        strategy_id: model.StrategyId | None = None,
-        account_id: model.AccountId | None = None,
-    ) -> list[model.ClientOrderId]: ...
-    def positions_open(
-        self,
-        venue: model.Venue | None = None,
-        instrument_id: model.InstrumentId | None = None,
-        strategy_id: model.StrategyId | None = None,
-        account_id: model.AccountId | None = None,
-        side: model.PositionSide | None = None,
-    ) -> list[model.Position]: ...
-
-@typing.final
-class CustomDataResponse:
-    @property
-    def client_id(self) -> model.ClientId: ...
-    @property
-    def data_type(self) -> model.DataType: ...
-    @property
-    def venue(self) -> model.Venue | None: ...
-    @property
-    def data(self) -> list[model.CustomData]: ...
-    @property
-    def correlation_id(self) -> core.UUID4: ...
-    @property
-    def ts_init(self) -> int: ...
-    @property
-    def start(self) -> int | None: ...
-    @property
-    def end(self) -> int | None: ...
-    @property
-    def params(self) -> dict | None: ...
-    def __new__(
-        cls,
-        client_id: model.ClientId,
-        data_type: model.DataType,
-        venue: model.Venue | None,
-        data: typing.Sequence[model.CustomData],
-        correlation_id: core.UUID4,
-        ts_init: int,
-        start: int | None = None,
-        end: int | None = None,
-        params: dict | None = None,
-    ) -> CustomDataResponse: ...
-
-@typing.final
-class InstrumentResponse:
-    @property
-    def client_id(self) -> model.ClientId: ...
-    @property
-    def instrument_id(self) -> model.InstrumentId: ...
-    @property
-    def data(self) -> typing.Any: ...
-    @property
-    def correlation_id(self) -> core.UUID4: ...
-    @property
-    def ts_init(self) -> int: ...
-    @property
-    def start(self) -> int | None: ...
-    @property
-    def end(self) -> int | None: ...
-    @property
-    def params(self) -> dict | None: ...
-    def __new__(
-        cls,
-        client_id: model.ClientId,
-        instrument_id: model.InstrumentId,
-        data: typing.Any,
-        correlation_id: core.UUID4,
-        ts_init: int,
-        start: int | None = None,
-        end: int | None = None,
-        params: dict | None = None,
-    ) -> InstrumentResponse: ...
-
-@typing.final
-class InstrumentsResponse:
-    @property
-    def client_id(self) -> model.ClientId: ...
-    @property
-    def venue(self) -> model.Venue: ...
-    @property
-    def data(self) -> list[typing.Any]: ...
-    @property
-    def correlation_id(self) -> core.UUID4: ...
-    @property
-    def ts_init(self) -> int: ...
-    @property
-    def start(self) -> int | None: ...
-    @property
-    def end(self) -> int | None: ...
-    @property
-    def params(self) -> dict | None: ...
-    def __new__(
-        cls,
-        client_id: model.ClientId,
-        venue: model.Venue,
-        data: typing.Sequence[typing.Any],
-        correlation_id: core.UUID4,
-        ts_init: int,
-        start: int | None = None,
-        end: int | None = None,
-        params: dict | None = None,
-    ) -> InstrumentsResponse: ...
 
 @typing.final
 class LiveNode:
@@ -1211,6 +914,91 @@ class LiveNodeBuilder:
     def build(self) -> LiveNode: ...
 
 @typing.final
+class LiveNodeConfig:
+    @property
+    def data_clients(self) -> dict: ...
+    @property
+    def exec_clients(self) -> dict: ...
+    @property
+    def streaming(self) -> persistence.StreamingConfig | None: ...
+    @property
+    def catalogs(self) -> list[persistence.DataCatalogConfig]: ...
+    @property
+    def environment(self) -> common.Environment: ...
+    @property
+    def trader_id(self) -> model.TraderId: ...
+    @property
+    def load_state(self) -> bool: ...
+    @property
+    def save_state(self) -> bool: ...
+    @property
+    def shutdown_on_error(self) -> bool: ...
+    @property
+    def timeout_connection_secs(self) -> float: ...
+    @property
+    def timeout_reconciliation_secs(self) -> float: ...
+    @property
+    def timeout_portfolio_secs(self) -> float: ...
+    @property
+    def timeout_disconnection_secs(self) -> float: ...
+    @property
+    def delay_post_stop_secs(self) -> float: ...
+    @property
+    def logging(self) -> common.LoggerConfig: ...
+    @property
+    def instance_id(self) -> core.UUID4 | None: ...
+    @property
+    def cache(self) -> common.CacheConfig | None: ...
+    @property
+    def msgbus(self) -> common.MessageBusConfig | None: ...
+    @property
+    def portfolio(self) -> portfolio.PortfolioConfig | None: ...
+    @property
+    def queue_monitor(self) -> QueueMonitorConfig | None: ...
+    @property
+    def loop_debug(self) -> bool: ...
+    @property
+    def data_engine(self) -> LiveDataEngineConfig: ...
+    @property
+    def risk_engine(self) -> LiveRiskEngineConfig: ...
+    @property
+    def exec_engine(self) -> LiveExecutionEngineConfig: ...
+    @property
+    def plugins(self) -> list[PluginConfig]: ...
+    @property
+    def controller(self) -> trading.ImportableControllerConfig | None: ...
+    def __new__(
+        cls,
+        environment: common.Environment | None = None,
+        trader_id: model.TraderId | None = None,
+        load_state: bool | None = None,
+        save_state: bool | None = None,
+        shutdown_on_error: bool | None = None,
+        logging: common.LoggerConfig | None = None,
+        instance_id: core.UUID4 | None = None,
+        timeout_connection_secs: float | None = None,
+        timeout_reconciliation_secs: float | None = None,
+        timeout_portfolio_secs: float | None = None,
+        timeout_disconnection_secs: float | None = None,
+        delay_post_stop_secs: float | None = None,
+        cache: common.CacheConfig | None = None,
+        msgbus: common.MessageBusConfig | None = None,
+        portfolio: portfolio.PortfolioConfig | None = None,
+        queue_monitor: QueueMonitorConfig | None = None,
+        loop_debug: bool | None = None,
+        data_engine: LiveDataEngineConfig | None = None,
+        risk_engine: LiveRiskEngineConfig | None = None,
+        exec_engine: LiveExecutionEngineConfig | None = None,
+        controller: trading.ImportableControllerConfig | None = None,
+        plugins: typing.Sequence[PluginConfig] | None = None,
+        streaming: persistence.StreamingConfig | None = None,
+        catalogs: typing.Sequence[persistence.DataCatalogConfig] | None = None,
+        *,
+        data_clients: dict | None = None,
+        exec_clients: dict | None = None,
+    ) -> LiveNodeConfig: ...
+
+@typing.final
 class LiveNodeHandle:
     @property
     def is_stopping(self) -> bool: ...
@@ -1219,6 +1007,61 @@ class LiveNodeHandle:
     @property
     def state(self) -> NodeState: ...
     def stop(self) -> None: ...
+
+@typing.final
+class LiveRiskEngineConfig:
+    @property
+    def bypass(self) -> bool: ...
+    @property
+    def max_order_submit_rate(self) -> str: ...
+    @property
+    def max_order_modify_rate(self) -> str: ...
+    @property
+    def max_notional_per_order(self) -> dict[str, str]: ...
+    @property
+    def full_position_exit_venues(self) -> list[model.Venue]: ...
+    @property
+    def debug(self) -> bool: ...
+    def __new__(
+        cls,
+        bypass: bool | None = None,
+        max_order_submit_rate: str | None = None,
+        max_order_modify_rate: str | None = None,
+        max_notional_per_order: typing.Mapping[str, typing.Any] | None = None,
+        full_position_exit_venues: typing.Sequence[model.Venue] | None = None,
+        debug: bool | None = None,
+    ) -> LiveRiskEngineConfig: ...
+
+@typing.final
+class ModifyOrder:
+    @property
+    def command_id(self) -> core.UUID4: ...
+    @property
+    def ts_init(self) -> int: ...
+    @property
+    def correlation_id(self) -> core.UUID4 | None: ...
+    @property
+    def causation_id(self) -> core.UUID4 | None: ...
+    @property
+    def params(self) -> dict | None: ...
+    @property
+    def trader_id(self) -> model.TraderId: ...
+    @property
+    def client_id(self) -> model.ClientId | None: ...
+    @property
+    def strategy_id(self) -> model.StrategyId: ...
+    @property
+    def instrument_id(self) -> model.InstrumentId: ...
+    @property
+    def client_order_id(self) -> model.ClientOrderId: ...
+    @property
+    def venue_order_id(self) -> model.VenueOrderId | None: ...
+    @property
+    def quantity(self) -> model.Quantity | None: ...
+    @property
+    def price(self) -> model.Price | None: ...
+    @property
+    def trigger_price(self) -> model.Price | None: ...
 
 @typing.final
 class OptionChainReferencePriceResponse:
@@ -1243,6 +1086,24 @@ class OptionChainReferencePriceResponse:
         ts_init: int,
         params: dict | None = None,
     ) -> OptionChainReferencePriceResponse: ...
+
+@typing.final
+class PluginConfig:
+    @property
+    def path(self) -> str: ...
+    @property
+    def type_name(self) -> str: ...
+    @property
+    def config(self) -> dict: ...
+    @property
+    def sha256(self) -> str | None: ...
+    def __new__(
+        cls,
+        path: str,
+        type_name: str,
+        config: typing.Mapping[str, typing.Any] | None = None,
+        sha256: str | None = None,
+    ) -> PluginConfig: ...
 
 @typing.final
 class QueryAccount:
@@ -2174,6 +2035,144 @@ class UnsubscribeTrades:
     def params(self) -> dict | None: ...
     @property
     def instrument_ids(self) -> list[model.InstrumentId]: ...
+
+@typing.final
+class _ClientOutput:
+    def __new__(cls) -> _ClientOutput: ...
+    def instrument(self, instrument: typing.Any) -> None: ...
+    def data(self, data: typing.Any) -> None: ...
+    def response(
+        self,
+        response: typing.Any,
+        completed: bool | None = None,
+        sub_correlation_id: core.UUID4 | None = None,
+    ) -> None: ...
+    def request_failed(
+        self, request_id: core.UUID4, reason: str, response: typing.Any | None = None
+    ) -> None: ...
+    def event(self, event: typing.Any) -> None: ...
+    def report(
+        self, report: typing.Any, fills: typing.Sequence[model.FillReport] | None = None
+    ) -> None: ...
+    def account_state(
+        self,
+        balances: typing.Sequence[model.AccountBalance],
+        margins: typing.Sequence[model.MarginBalance],
+        reported: bool,
+        ts_event: int,
+        ts_init: int,
+        info: dict | None = None,
+    ) -> None: ...
+    def order_submitted_batch(self, events: typing.Sequence[model.OrderSubmitted]) -> None: ...
+    def order_accepted_batch(self, events: typing.Sequence[model.OrderAccepted]) -> None: ...
+    def order_canceled_batch(self, events: typing.Sequence[model.OrderCanceled]) -> None: ...
+    def order_denied(self, order: typing.Any, reason: str, ts_init: int) -> None: ...
+    def order_submitted(self, order: typing.Any, ts_init: int) -> None: ...
+    def order_rejected(
+        self, order: typing.Any, reason: str, ts_event: int, ts_init: int, due_post_only: bool
+    ) -> None: ...
+    def order_accepted(
+        self, order: typing.Any, venue_order_id: model.VenueOrderId, ts_event: int, ts_init: int
+    ) -> None: ...
+    def order_modify_denied(
+        self,
+        order: typing.Any,
+        reason: str,
+        ts_event: int,
+        ts_init: int,
+        causation_id: core.UUID4 | None = None,
+    ) -> None: ...
+    def order_modify_rejected(
+        self,
+        order: typing.Any,
+        venue_order_id: model.VenueOrderId | None,
+        reason: str,
+        ts_event: int,
+        ts_init: int,
+        causation_id: core.UUID4 | None = None,
+    ) -> None: ...
+    def order_cancel_denied(
+        self,
+        order: typing.Any,
+        reason: str,
+        ts_event: int,
+        ts_init: int,
+        causation_id: core.UUID4 | None = None,
+    ) -> None: ...
+    def order_cancel_rejected(
+        self,
+        order: typing.Any,
+        venue_order_id: model.VenueOrderId | None,
+        reason: str,
+        ts_event: int,
+        ts_init: int,
+        causation_id: core.UUID4 | None = None,
+    ) -> None: ...
+    def order_updated(
+        self,
+        order: typing.Any,
+        venue_order_id: model.VenueOrderId,
+        quantity: model.Quantity,
+        price: model.Price | None,
+        trigger_price: model.Price | None,
+        protection_price: model.Price | None,
+        ts_event: int,
+        ts_init: int,
+    ) -> None: ...
+    def order_canceled(
+        self,
+        order: typing.Any,
+        venue_order_id: model.VenueOrderId | None,
+        ts_event: int,
+        ts_init: int,
+    ) -> None: ...
+    def order_triggered(
+        self,
+        order: typing.Any,
+        venue_order_id: model.VenueOrderId | None,
+        ts_event: int,
+        ts_init: int,
+    ) -> None: ...
+    def order_expired(
+        self,
+        order: typing.Any,
+        venue_order_id: model.VenueOrderId | None,
+        ts_event: int,
+        ts_init: int,
+    ) -> None: ...
+    def order_filled(
+        self,
+        order: typing.Any,
+        venue_order_id: model.VenueOrderId,
+        venue_position_id: model.PositionId | None,
+        trade_id: model.TradeId,
+        last_qty: model.Quantity,
+        last_px: model.Price,
+        quote_currency: model.Currency,
+        commission: model.Money | None,
+        liquidity_side: model.LiquiditySide,
+        ts_event: int,
+        ts_init: int,
+    ) -> None: ...
+
+@typing.final
+class _ClientRuntime:
+    @property
+    def connected(self) -> bool: ...
+    @property
+    def complete(self) -> bool: ...
+    @property
+    def event_loop(self) -> typing.Any | None: ...
+    def __new__(cls, client: typing.Any, capacity: int = 1024) -> _ClientRuntime: ...
+    def bind(self, event_loop: typing.Any) -> None: ...
+    def call(self, operation: str, args: tuple | None = None) -> typing.Any: ...
+    def call_awaited(self, operation: str, args: tuple | None = None) -> typing.Any: ...
+    def admit(self, operation: str, args: tuple | None = None) -> None: ...
+    def create_task(self, coroutine: typing.Any, operation: str = "background") -> typing.Any: ...
+    def lifecycle(self, operation: str) -> typing.Any: ...
+    def connect(self) -> typing.Any: ...
+    def abandon(self, task: typing.Any) -> None: ...
+    def dispose(self) -> None: ...
 
 @typing.final
 class NodeState(enum.Enum):

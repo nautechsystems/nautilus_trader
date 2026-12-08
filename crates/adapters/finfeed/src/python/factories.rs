@@ -19,8 +19,8 @@ use pyo3::prelude::*;
 
 use crate::{common::consts::FINFEED, factories::FinFeedDataClientFactory};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl FinFeedDataClientFactory {
     /// Factory for creating FinFeed data clients.
     #[new]

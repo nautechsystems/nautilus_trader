@@ -154,6 +154,7 @@ impl Debug for PyExecutionAlgorithmInner {
 
 /// Python-facing wrapper for execution algorithms.
 #[allow(non_camel_case_types)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.trading")]
 #[pyo3::pyclass(
     module = "nautilus_trader.trading",
     name = "ExecutionAlgorithm",
@@ -161,7 +162,6 @@ impl Debug for PyExecutionAlgorithmInner {
     subclass,
     weakref
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.trading")]
 #[derive(Clone)]
 pub struct PyExecutionAlgorithm {
     inner: Rc<UnsafeCell<PyExecutionAlgorithmInner>>,
@@ -681,8 +681,8 @@ impl Backend for PyExecutionAlgorithmInner {
     }
 }
 
-#[pyo3::pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pyo3::pymethods]
 #[allow(
     clippy::large_types_passed_by_value,
     reason = "PyO3 callbacks accept Python-owned event values"
@@ -690,6 +690,7 @@ impl Backend for PyExecutionAlgorithmInner {
 impl PyExecutionAlgorithm {
     /// Creates a new [`PyExecutionAlgorithm`] instance.
     #[new]
+    #[gen_stub(override_return_type(type_repr = "typing.Self", imports = ("typing",)))]
     #[pyo3(signature = (config=None))]
     fn py_new(config: Option<Py<PyAny>>) -> Self {
         let algorithm_config = config
@@ -1483,11 +1484,12 @@ impl PyExecutionAlgorithm {
     }
 }
 
-#[pyo3::pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pyo3::pymethods]
 impl ExecutionAlgorithmConfig {
     /// Configuration for an execution algorithm.
     #[new]
+    #[gen_stub(override_return_type(type_repr = "typing.Self", imports = ("typing",)))]
     #[pyo3(signature = (
         exec_algorithm_id=None,
         use_hyphens_in_client_order_ids=None,
@@ -1543,8 +1545,8 @@ impl ExecutionAlgorithmConfig {
     }
 }
 
-#[pyo3::pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pyo3::pymethods]
 impl ImportableExecutionAlgorithmConfig {
     /// Configuration for creating execution algorithms from importable paths.
     #[new]

@@ -32,8 +32,8 @@ use pyo3::{
 use super::{IntoPyObjectNautilusExt, to_pyvalue_err};
 use crate::uuid::{UUID4, UUID4_LEN};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UUID4 {
     /// Represents a Universally Unique Identifier (UUID)
     /// version 4 based on a 128-bit label as specified in RFC 4122.

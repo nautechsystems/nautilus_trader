@@ -27,7 +27,10 @@ mod instruments;
 pub mod arrow;
 
 use nautilus_common::factories::{ClientConfig, DataClientFactory, ExecutionClientFactory};
-use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
+use nautilus_core::{
+    python::{to_pyruntime_err, to_pyvalue_err},
+    register_pyo3_constants,
+};
 use nautilus_model::data::ensure_rust_extractor_registered;
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::prelude::*;
@@ -113,8 +116,8 @@ fn extract_binance_exec_config(
 /// attribution. This function reverses that encoding.
 ///
 /// Strings without the integration prefix are returned unchanged.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.binance")]
+#[pyfunction]
 #[pyo3(name = "decode_binance_spot_client_order_id")]
 fn py_decode_binance_spot_client_order_id(encoded: &str) -> String {
     decode_broker_id(encoded, BINANCE_NAUTILUS_SPOT_BROKER_ID)
@@ -127,8 +130,8 @@ fn py_decode_binance_spot_client_order_id(encoded: &str) -> String {
 /// attribution. This function reverses that encoding.
 ///
 /// Strings without the integration prefix are returned unchanged.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.binance")]
+#[pyfunction]
 #[pyo3(name = "decode_binance_futures_client_order_id")]
 fn py_decode_binance_futures_client_order_id(encoded: &str) -> String {
     decode_broker_id(encoded, BINANCE_NAUTILUS_FUTURES_BROKER_ID)
@@ -143,9 +146,13 @@ fn py_decode_binance_futures_client_order_id(encoded: &str) -> String {
 /// Returns an error if module initialization fails.
 #[pymodule]
 pub fn binance(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add(stringify!(BINANCE), BINANCE)?;
-    m.add(stringify!(BINANCE_CLIENT_ID), *BINANCE_CLIENT_ID)?;
-    m.add(stringify!(BINANCE_VENUE), *BINANCE_VENUE)?;
+    register_pyo3_constants!(
+        "nautilus_trader.adapters.binance",
+        m,
+        BINANCE,
+        BINANCE_CLIENT_ID = *BINANCE_CLIENT_ID,
+        BINANCE_VENUE = *BINANCE_VENUE,
+    );
     m.add_class::<BinanceProductType>()?;
     m.add_class::<BinanceEnvironment>()?;
     m.add_class::<BinanceMarginType>()?;

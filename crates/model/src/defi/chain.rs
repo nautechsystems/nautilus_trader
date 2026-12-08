@@ -45,6 +45,10 @@ use crate::types::Currency;
 #[strum(ascii_case_insensitive)]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.model")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         frozen,
         eq,
@@ -54,7 +58,6 @@ use crate::types::Currency;
         rename_all = "SCREAMING_SNAKE_CASE",
     )
 )]
-#[cfg_attr(feature = "python", pyo3_stub_gen::derive::gen_stub_pyclass_enum)]
 pub enum Blockchain {
     Abstract,
     Arbitrum,
@@ -136,7 +139,10 @@ pub enum Blockchain {
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
 )]
-#[cfg_attr(feature = "python", pyo3_stub_gen::derive::gen_stub_pyclass)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")
+)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Chain {
     /// The blockchain network type.

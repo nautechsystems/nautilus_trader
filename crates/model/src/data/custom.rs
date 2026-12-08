@@ -375,11 +375,11 @@ pub fn ensure_custom_data_json_registered<T: CustomDataTrait + Sized>() -> anyho
 /// Custom data is always Rust-defined (optionally with PyO3 bindings).
 #[cfg_attr(
     feature = "python",
-    pyclass(module = "nautilus_trader.model", name = "CustomData", from_py_object)
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")
 )]
 #[cfg_attr(
     feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")
+    pyclass(module = "nautilus_trader.model", name = "CustomData", from_py_object)
 )]
 #[derive(Clone, Debug)]
 pub struct CustomData {

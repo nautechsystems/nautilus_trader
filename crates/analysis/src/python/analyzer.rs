@@ -29,8 +29,8 @@ use crate::{
     python::statistic::statistic_from_pyobject,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PortfolioAnalyzer {
     /// Analyzes portfolio performance and calculates various statistics.
     ///

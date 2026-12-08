@@ -35,8 +35,8 @@ use crate::{
     http::KrakenFuturesHttpClient,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl KrakenFuturesHttpClient {
     /// High-level HTTP client for the Kraken Futures REST API.
     ///

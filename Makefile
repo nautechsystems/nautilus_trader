@@ -148,7 +148,6 @@ PY_STUB_INPUT_LIST_COMMAND = { \
 	printf '%s\n' .cargo/config.toml Cargo.lock Cargo.toml Makefile rust-toolchain.toml \
 		python/generate_docstrings.py python/generate_stubs.py python/pyproject.toml python/uv.lock; \
 	find crates -type f \( -name '*.rs' -o -name Cargo.toml \); \
-	find patches/pyo3-stub-gen -type f; \
 	find python/nautilus_trader -type f \( -name '*.py' -o -name '*.pyi' \); \
 }
 # Collect stub prerequisites only when Make can reach the stamp
@@ -289,7 +288,7 @@ ADAPTER_CRATES := nautilus-aperiodic nautilus-architect-ax nautilus-betfair naut
     nautilus-coinapi nautilus-coinbase nautilus-databento nautilus-deribit nautilus-derive \
     nautilus-dydx nautilus-finfeed nautilus-hyperliquid nautilus-interactive-brokers nautilus-kalshi \
     nautilus-kraken nautilus-lighter nautilus-okx nautilus-polymarket nautilus-pyo3 \
-    nautilus-sandbox nautilus-tardis
+    nautilus-pyo3-stubgen nautilus-sandbox nautilus-tardis
 
 # Workspace members without Rust test functions:
 # nautilus-trader is the container library, and nautilus-tutorials has a binary
@@ -768,11 +767,8 @@ MARKDOWNLINT_VERSION := $(shell awk '\
 	found && /^[[:space:]]*rev:[[:space:]]*/ { sub(/^v/, "", $$2); print $$2; exit } \
 ' .pre-commit-config.yaml)
 MARKDOWNLINT ?= npx --yes markdownlint-cli2@$(MARKDOWNLINT_VERSION)
-# File sets mirror the pre-commit scopes: the global patches exclusion for both,
-# plus the markdownlint hook's own exclusions for the linter.
-MARKDOWN_FILES = $(shell git ls-files '*.md' | grep -v '^patches/pyo3-stub-gen/')
-MARKDOWNLINT_FILES = $(shell git ls-files '*.md' | \
-	grep -vE '^(patches/pyo3-stub-gen/|CLA\.md$$|RELEASES\.md$$)')
+MARKDOWN_FILES = $(shell git ls-files '*.md')
+MARKDOWNLINT_FILES = $(filter-out CLA.md RELEASES.md,$(MARKDOWN_FILES))
 
 .PHONY: check-markdown
 check-markdown:  #-- Lint Markdown with markdownlint-cli2 and check table delimiter padding
@@ -798,7 +794,10 @@ LYCHEE_FLAGS = \
 .PHONY: check-docs-links
 check-docs-links:  #-- Check for broken links in documentation (periodic audit)
 	$(info $(M) Checking documentation links)
-	@git ls-files -- '*.rs' ':(exclude)patches/**' \
+	@git ls-files -- '*.rs' ':(exclude)patches/**' ':(exclude)crates/pyo3-stubgen/src/derive/**' \
+		':(exclude)crates/pyo3-stubgen/src/generate/**' ':(exclude)crates/pyo3-stubgen/src/metadata/**' \
+		':(exclude)crates/pyo3-stubgen/src/generate.rs' ':(exclude)crates/pyo3-stubgen/src/pyproject.rs' \
+		':(exclude)crates/pyo3-stubgen/src/rule_name.rs' ':(exclude)crates/pyo3-stubgen/tests/**' \
 		| python3 -B scripts/extract-doc-links.py $(DOC_LINKS)
 	@status=0; \
 	lychee $(LYCHEE_FLAGS) \

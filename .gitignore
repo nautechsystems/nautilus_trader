@@ -50,6 +50,8 @@ perf.data.old
 # Rust related
 *target/
 **/*.rs.bk
+/crates/pyo3-stubgen/src/derive/Cargo.lock
+/crates/pyo3-stubgen/src/metadata/Cargo.lock
 
 # Fuzz testing artifacts (cargo-fuzz)
 **/fuzz/**/corpus/
