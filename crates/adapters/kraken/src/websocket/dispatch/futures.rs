@@ -350,7 +350,7 @@ fn cancel_tracked(
         };
 
         release_removal(
-            removal,
+            &removal,
             client_order_id,
             venue_order_id,
             identity,
@@ -394,7 +394,7 @@ fn cancel_tracked(
 /// event time.
 #[expect(clippy::too_many_arguments)]
 fn release_removal(
-    removal: PendingRemoval,
+    removal: &PendingRemoval,
     client_order_id: ClientOrderId,
     venue_order_id: VenueOrderId,
     identity: &OrderIdentity,
@@ -440,7 +440,7 @@ pub fn fill_applied(
 
     if let Some(removal) = state.take_covered_removal(&client_order_id, filled_qty) {
         release_removal(
-            removal,
+            &removal,
             client_order_id,
             venue_order_id,
             &identity,
@@ -691,7 +691,7 @@ fn single_fill(
 
             if let Some(removal) = state.take_covered_removal(&client_order_id, cumulative) {
                 release_removal(
-                    removal,
+                    &removal,
                     client_order_id,
                     report.venue_order_id,
                     &identity,
