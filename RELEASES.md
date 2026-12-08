@@ -16,24 +16,25 @@ Released on TBD (UTC).
 
 ### Breaking Changes
 
+- Removed Architect AX `AxInstrument.state`; use `delisted_at` for delisting and `InstrumentStatus` for trading state
 - Changed backtest and live runs to queue actor, strategy, and execution algorithm callbacks; calls return before them
 - Changed handlers to read a cache that can hold later events; use the event payload for what the event did
 - Changed `Trader::add_py_execution_algorithm_instance` to drop `wrapper`; call `set_python_instance` first
 - Changed `PyExecutionAlgorithm` actor and algorithm traits to `PyExecutionAlgorithmInner`; use it in trait bounds
 - Changed Python components to reject most direct Rust lifecycle, state, market exit, and order list calls; use `Trader`
-- Removed Architect AX `AxInstrument.state`; use `delisted_at` for delisting and `InstrumentStatus` for trading state
 - Changed Architect AX `AxPosition` and `AxPerSymbolRisk` to require `signed_cost_basis`; `signed_notional` is optional
 - Changed blockchain `HyperSyncClient::current_block` to return `Result`. Handle height lookup errors
-- Changed Bybit startup to require a successful configured `margin_mode` request and read back the
-  account mode. Startup fails on a read error or a mismatch. Leave `margin_mode` unset to keep the
-  current mode. Portfolio margin skips the Rust `futures_leverages` setting
+- Changed Bybit startup to require reading the account mode. A configured `margin_mode` must be applied and verified
+- Changed Bybit startup to skip Rust `futures_leverages` in portfolio margin. Omit `margin_mode` to keep the mode
 - Changed Deribit `DeribitHttpError` to add `retry_after` and retry-control variants. Update exhaustive matches
 - Changed Deribit `parse_position_status_report` to return `Result` for an unknown direction or zero-rounded size
 - Changed IB option setup. Use one instrument ID per OCC contract for data and execution (#5623), thanks @jweltmer
 - Changed Kalshi to leave funding and trading status checks to the venue; expect `OrderRejected`, not `OrderDenied`
-- Changed Lighter `DAY` orders to expire at UTC midnight. Submit at least five minutes and one second
-  before midnight and use matching expiries across nonzero-expiry legs in native order groups
-- Changed price-derived and Kraken L3 order IDs in non-AES builds. Use Kraken L3 snapshots and deltas from one version
+- Changed Lighter `DAY` expiry to UTC midnight. Submit at least 301 s early and match nonzero expiries in native groups
+- Changed Lighter client order indexes from upgrading `ahash`. Reconcile submissions and save venue order IDs first
+- Changed price-derived order IDs from upgrading `ahash`. Replay old market-by-price data on its original build
+- Changed Kraken L3 order IDs from upgrading `ahash`. Use snapshots and deltas from one build
+- Changed `NO_PROXY` CIDRs from upgrading `ipnet`. Drop IPv4 leading zeros. IPv6 `::` must omit at least one group
 - Changed built-in Redis ingress to reject `AccountState`. Use custom ingress with account authorization
 - Changed catalog consolidation to bound each merge. Pass narrower `start` and `end` bounds for large directories
 - Changed new `EXTERNAL` NETTING IDs from `{instrument_id}-EXTERNAL` to account-scoped IDs. Read IDs from the cache
@@ -117,20 +118,23 @@ Released on TBD (UTC).
 - Upgraded Rust (MSRV) to 1.100.1
 - Upgraded `cargo-binstall` tool to v1.29.0
 - Upgraded `cargo-deny` tool to v0.22.2
+- Upgraded `Miri` and `Rust nightly` tools to v1.102.0-nightly (2026-12-05)
 - Upgraded `prek` tool to v0.6.0
 - Upgraded `uv` tool and pre-commit hook to v0.13.10
 - Upgraded `shfmt` pre-commit hook to v3.15.0
 - Upgraded `typos` pre-commit hook to v1.53.0
 - Upgraded `zizmor` pre-commit hook to v1.33.1
-- Upgraded `ahash` crate to v0.8.15
+- Upgraded `ahash` crate to v0.8.16
 - Upgraded `alloy` crate to v2.7.0
 - Upgraded `blake3` crate to v1.8.9
 - Upgraded `bollard` crate to v0.22.0
 - Upgraded `http` crate to v1.6.0
+- Upgraded `rcgen` crate to v0.14.11
 - Upgraded `redb` crate to v5.0.1
 - Upgraded `rstest` crate to v0.29.1
 - Upgraded `rustls` crate to v0.23.48
 - Upgraded `serde_json` crate to v1.0.157
+- Upgraded `sockudo-ws` crate to v3.2.0
 - Upgraded `sysinfo` crate to v0.40.5
 - Upgraded `toml` crate to v1.2.3
 - Upgraded `plotly` package to v7.2.0

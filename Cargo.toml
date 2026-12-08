@@ -127,7 +127,7 @@ nautilus-tardis = { path = "crates/adapters/tardis", version = "0.70.0", default
 # - arrow, parquet major versions must stay in line with datafusion
 # - object_store must stay in line with datafusion (pre-1.0: minor bumps can break)
 # -----------------------------------------------------------------------------
-ahash = { version = "0.8.15", features = ["serde"] }
+ahash = { version = "0.8.16", features = ["serde"] }
 alloy-primitives = { version = "1.7.3", default-features = false, features = [
   "std",
   "serde",
@@ -282,7 +282,7 @@ serde_json = { version = "1.0.157", default-features = false, features = [
 serde_urlencoded = "0.7.1"
 smallvec = { version = "1.16.6", features = ["serde"] }
 socket2 = { version = "0.6.5", features = ["all"] }
-sockudo-ws = { version = "3.1.1", default-features = false, features = [
+sockudo-ws = { version = "3.2.0", default-features = false, features = [
   "simd",
   "fastrand",
   "rustls-webpki-roots",
@@ -385,7 +385,7 @@ cucumber = "0.23.0"
 iai = "0.1.1"
 pretty_assertions = "1.4.1"
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
-rcgen = { version = "0.14.10", default-features = false, features = [
+rcgen = { version = "0.14.11", default-features = false, features = [
   "aws_lc_rs",
   "crypto",
   "pem",

@@ -9,15 +9,15 @@ user-login = "epage"
 user-name = "Ed Page"
 
 [[publisher.anstyle]]
-version = "1.0.14"
-when = "2026-03-13"
+version = "1.0.15"
+when = "2026-12-02"
 user-id = 6743
 user-login = "epage"
 user-name = "Ed Page"
 
 [[publisher.anstyle-parse]]
-version = "1.0.0"
-when = "2026-02-11"
+version = "1.0.1"
+when = "2026-12-02"
 user-id = 6743
 user-login = "epage"
 user-name = "Ed Page"
@@ -65,8 +65,8 @@ user-login = "epage"
 user-name = "Ed Page"
 
 [[publisher.colorchoice]]
-version = "1.0.5"
-when = "2026-03-13"
+version = "1.0.6"
+when = "2026-12-02"
 user-id = 6743
 user-login = "epage"
 user-name = "Ed Page"
