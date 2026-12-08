@@ -187,8 +187,7 @@ pub(super) fn reserve<T: 'static>(heap_bytes: usize) -> Option<Admission<T>> {
                 })
             };
 
-            let position = state.pending.partition_point(|(queued, _)| queued < &key);
-            state.pending.insert(position, (key, slot.clone()));
+            state.insert_pending(key, slot.clone());
             Some(Admission {
                 slot,
                 marker: std::marker::PhantomData,
@@ -583,6 +582,18 @@ impl Dispatcher {
         }
 
         Some(chain)
+    }
+
+    fn insert_pending(&mut self, key: (u64, u64), slot: Rc<Slot>) {
+        match self.pending.back() {
+            // Keep the ring position stable across an empty-queue insert and pop
+            None => self.pending.push_front((key, slot)),
+            Some((last, _)) if last < &key => self.pending.push_back((key, slot)),
+            Some(_) => {
+                let position = self.pending.partition_point(|(queued, _)| queued < &key);
+                self.pending.insert(position, (key, slot));
+            }
+        }
     }
 
     fn retire(&mut self) -> Option<((u64, u64), Rc<Slot>)> {
