@@ -17,7 +17,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
     },
 };
 
@@ -34,6 +34,8 @@ pub(super) struct Peer {
     pub(super) revision: Arc<AtomicUsize>,
     pub(super) market: Arc<Mutex<Option<Value>>>,
     pub(super) requests: Arc<AtomicUsize>,
+    pub(super) fail_requests: Arc<AtomicUsize>,
+    pub(super) fail_status: Arc<AtomicU16>,
     pub(super) request_paths: Arc<Mutex<Vec<String>>>,
     pub(super) confirm: Arc<AtomicBool>,
     pub(super) early: Arc<AtomicBool>,
@@ -42,7 +44,13 @@ pub(super) struct Peer {
     pub(super) release: Arc<tokio::sync::Notify>,
     requested: Arc<tokio::sync::Notify>,
     pub(super) response_gate: Arc<tokio::sync::Semaphore>,
+    pub(super) request_gate: Arc<Mutex<Option<RequestGate>>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+pub(super) struct RequestGate {
+    pub(super) path: String,
+    pub(super) permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl Peer {
@@ -68,6 +76,10 @@ impl Peer {
         let market = Arc::new(Mutex::new(None::<Value>));
         let definition = Arc::clone(&market);
         let requests = Arc::new(AtomicUsize::new(0));
+        let fail_requests = Arc::new(AtomicUsize::new(0));
+        let failing = Arc::clone(&fail_requests);
+        let fail_status = Arc::new(AtomicU16::new(503));
+        let failing_status = Arc::clone(&fail_status);
         let request_paths = Arc::new(Mutex::new(Vec::new()));
         let paths = Arc::clone(&request_paths);
         let version = Arc::clone(&revision);
@@ -82,6 +94,8 @@ impl Peer {
         ));
 
         let responses = Arc::clone(&response_gate);
+        let request_gate = Arc::new(Mutex::new(None::<RequestGate>));
+        let gated_request = Arc::clone(&request_gate);
 
         let http_task = tokio::spawn(async move {
             let mut pending = tokio::task::JoinSet::new();
@@ -94,9 +108,12 @@ impl Peer {
                         let definition = Arc::clone(&definition);
                         let version = Arc::clone(&version);
                         let count = Arc::clone(&count);
+                        let failing = Arc::clone(&failing);
+                        let failing_status = Arc::clone(&failing_status);
                         let response_release = Arc::clone(&response_release);
                         let request_observed = Arc::clone(&request_observed);
                         let responses = Arc::clone(&responses);
+                        let gated_request = Arc::clone(&gated_request);
 
                         pending.spawn(async move {
                             let request = read_headers(&mut stream).await;
@@ -112,6 +129,32 @@ impl Peer {
                             }
                             responses.acquire().await.unwrap().forget();
 
+                            if failing
+                                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                                .is_ok()
+                            {
+                                let status = failing_status.load(Ordering::SeqCst);
+                                let reason = match status {
+                                    400 => "Bad Request",
+                                    401 => "Unauthorized",
+                                    403 => "Forbidden",
+                                    404 => "Not Found",
+                                    429 => "Too Many Requests",
+                                    _ => "Service Unavailable",
+                                };
+                                let body = r#"{"error":{"code":"service_unavailable","message":"temporary outage"}}"#;
+                                let _ = stream
+                                    .write_all(
+                                        format!(
+                                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                            body.len()
+                                        )
+                                        .as_bytes(),
+                                    )
+                                    .await;
+                                return;
+                            }
+
                             let path = request
                                 .lines()
                                 .next()
@@ -119,6 +162,17 @@ impl Peer {
                                 .split_whitespace()
                                 .nth(1)
                                 .unwrap();
+                            let gate = gated_request
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .filter(|gate| gate.path == path)
+                                .map(|gate| Arc::clone(&gate.permits));
+
+                            if let Some(gate) = gate {
+                                gate.acquire().await.unwrap().forget();
+                            }
+
                             paths.lock().unwrap().push(path.to_owned());
                             let fixtures: Value =
                                 serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
@@ -337,6 +391,8 @@ impl Peer {
             revision,
             market,
             requests,
+            fail_requests,
+            fail_status,
             request_paths,
             confirm,
             early,
@@ -345,6 +401,7 @@ impl Peer {
             release,
             requested,
             response_gate,
+            request_gate,
             tasks: vec![http_task, ws_task],
         }
     }
