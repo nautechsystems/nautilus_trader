@@ -205,7 +205,7 @@ currency for quanto legs.
   outside a leg's cost currency. Margin accounts also need an entry for each leg's cost currency.
 - **Conversion rates**: Calculated accounts with a base currency need rates for each leg's cost and fee currencies.
 
-:::warning Cash-account limitations
+:::warning[Cash-account limitations]
 Spread legs bypass equity and binary-option short-sale inventory checks and can open short positions.
 Avoid cash spreads containing these legs.
 

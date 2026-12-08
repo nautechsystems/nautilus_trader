@@ -583,7 +583,7 @@ The HTTP URL policy controls the URL context added by `HttpClient`. Diagnostic m
 lower layers are unchanged. For example, TLS certificate verification can include the hostname
 in its errors and dependency logs, even when `redact_url(true)` is set.
 
-:::warning Disable redirects for authenticated requests
+:::warning[Disable redirects for authenticated requests]
 
 Clients that send credentials or signed payloads must set `HttpRedirectPolicy::Reject`. Use an
 equivalent no-redirect policy with other HTTP transports so redirects cannot forward credentials

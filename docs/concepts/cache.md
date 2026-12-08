@@ -155,7 +155,7 @@ For queued backings, persistence attempts can fail at writer-channel admission o
 worker. Both failures are logged. Cache success confirms the cache operation, not queue admission or
 durable storage. Restored state can therefore differ from the running cache.
 
-:::note Shut down on persistence errors
+:::note[Shut down on persistence errors]
 To request a normal shutdown when a persistence error is logged, set `shutdown_on_error=True` in
 [`LiveNodeConfig`](live.md#shutdown-on-error) or
 [`BacktestEngineConfig`](backtesting/apis-and-runs.md#shutdown-on-error). This setting responds to Rust error
@@ -224,7 +224,7 @@ connecting to a new cache database or using an existing one after upgrading Naut
 The schema includes the `greeks` and `yield_curve` tables, which are required even with
 `save_market_data = false`.
 
-:::warning Legacy position OMS metadata
+:::warning[Legacy position OMS metadata]
 Legacy keys omit the trader ID. Postgres skips unscoped `position_oms:` keys when loading application
 data. A position with only a matching legacy key restores as
 `UNSPECIFIED`, even in a single-trader database or when the ID would normally imply `NETTING`.
@@ -246,7 +246,7 @@ nautilus database assign-account --account-id <ACCOUNT_ID> --trader-id <TRADER_I
 
 :::
 
-:::warning Legacy betting instruments
+:::warning[Legacy betting instruments]
 Earlier versions stored betting instruments without their event, market, or selection metadata.
 Recovery stops with `Invalid betting instrument row <ID>` if the matching `betting_instrument`
 row is missing or its metadata is invalid.

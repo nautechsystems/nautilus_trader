@@ -8,7 +8,7 @@ The [design principles](design_principles.md#queued-callback-dispatch-requiremen
 For the behavior that authors of these components rely on, see
 [Callback Queueing](../concepts/callback_queueing.md).
 
-:::info Delivery by runtime
+:::info[Delivery by runtime]
 A backtest queues canonical callbacks during `BacktestEngine.run()` and `end()`. Between streaming
 batches, signals reach their subscribers before publication returns. Live nodes queue canonical
 callbacks while their event loop runs.
@@ -110,7 +110,7 @@ Safe boundary: drain callbacks
   |
   +-- S1(A) runs                                          root R
   |     |
-  |     +-- publish B --> queue S3(B) after S2(A)          root R
+  |     +-- publish B --> queue S3(B) after S2(A)         root R
   |     |                (no recursive S3 invocation)
   |     |
   |     +-- send C -----> command transport retains C     root R
@@ -165,7 +165,7 @@ budget. Sending from a foreign thread or an unrelated task does not inherit R au
 
 ## Ordering and reentrancy
 
-:::tip What is reentrancy?
+:::tip[What is reentrancy?]
 Reentrancy occurs when code is entered again before an earlier call to that code returns. For example, a
 message-bus subscriber publishes another message, causing nested delivery before the original publication
 finishes. This can happen on one thread. It does not require parallel execution.
@@ -555,7 +555,7 @@ and normal shutdown processes buffered events afterward. The `start`/`stop` path
 whereas `run_with_mode` owns receivers locally. The terminal cleanup owner is `LiveNode::dispose`,
 not normal stop or the end of the running loop.
 
-:::info Terminal ownership cleanup
+:::info[Terminal ownership cleanup]
 `LiveNode::dispose` performs callback cleanup in this order:
 
 1. Dispose the kernel. Ensure no engine or component borrow remains before releasing the runner.
@@ -958,7 +958,7 @@ An empty queue does not imply that all retained roots have released. Ownership a
 not a reason to keep draining. The boundary drain preserves the first fatal error and leaves queued
 captures owned until explicit teardown.
 
-:::warning Release enclosing borrows before draining
+:::warning[Release enclosing borrows before draining]
 Guard destruction only releases access. It does not drain callbacks. The caller must also end enclosing
 engine, cache, and other untracked borrows before draining.
 :::
@@ -1054,7 +1054,7 @@ the slot before it copies the event. Delivery then depends on the route:
 - **Unsupported payloads**: If the driver of the destination backend cannot carry the payload type,
   admission logs an error and drops the event.
 
-:::warning Preparation still publishes
+:::warning[Preparation still publishes]
 Contingent-order handling, the restore of an expired GTD order, and the GTD expiry of a strategy timer
 cancel or modify orders during preparation. Those calls publish to the strategy's own order event topic
 under checked access. While that topic has a synchronous subscriber, the publication reenters the strategy
@@ -1363,7 +1363,7 @@ next drain before that command. Command entries do not consume the callback reta
 command payloads and queue capacity are excluded from known callback storage. Each root allocation is
 charged once.
 
-:::warning Command transport is not callback budgeting
+:::warning[Command transport is not callback budgeting]
 These limits do not bound command-queue memory or loops that generate only commands.
 :::
 
@@ -1478,7 +1478,7 @@ Other shared storage, such as request metadata, can count toward more than one c
 names, topics, and identifiers expose string slices, so their charges cover lengths and exclude
 inaccessible spare capacity. Charges remain held while delivery is in flight.
 
-:::warning Not a total-process memory cap
+:::warning[Not a total-process memory cap]
 This accounting is not a bound on total process memory. It excludes:
 
 - Allocator bookkeeping.
@@ -1486,6 +1486,7 @@ This accounting is not a bound on total process memory. It excludes:
 - Intern-pool storage and registered actor allocations.
 - Opaque custom-data payloads.
 - Python object graphs and dynamic-module storage.
+
 :::
 
 Callers must supply the known heap charge for their capture type. The generic reservation cannot inspect

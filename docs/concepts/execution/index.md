@@ -12,7 +12,9 @@ Use the execution guides according to the question you need to answer:
 | Which statuses and transitions can an order have?    | [Orders: order state flow](../orders/index.md#order-state-flow).   |
 | Which policies govern venue-boundary execution?      | [Execution policies](policies.md).                                 |
 | How do execution algorithms split and manage orders? | [Execution algorithms](algorithms.md).                             |
-| How does live state recover and stay consistent?     | [Execution reconciliation](reconciliation.md).                     |
+| How does live state recover and stay consistent?     | [Execution Reconciliation](reconciliation.md).                     |
+| How does startup recover venue state?                | [Startup Reconciliation](reconciliation_startup.md).               |
+| How do runtime checks resolve discrepancies?         | [Runtime Reconciliation](reconciliation_runtime.md).               |
 | How do I configure a live node?                      | [Live node configuration](../../how_to/configure_live_trading.md). |
 | How does a live node schedule and monitor execution? | [Live trading](../live.md).                                        |
 
@@ -697,7 +699,9 @@ The supported adapters and sources are:
 - [Events](../events/): Order and position event types and dispatch.
 - [Execution algorithms](algorithms.md): TWAP, custom algorithms, and spawned orders.
 - [Execution policies](policies.md): Delivery, state, persistence, and recovery boundaries.
-- [Execution reconciliation](reconciliation.md): Live state recovery and runtime consistency checks.
+- [Execution Reconciliation](reconciliation.md): Shared report model, configuration, and invariants.
+- [Startup Reconciliation](reconciliation_startup.md): Recovery before actors and strategies start.
+- [Runtime Reconciliation](reconciliation_runtime.md): Polling, late evidence, and query limits.
 - [Order book](../order_book.md): Public and own order book behavior.
 - [Orders](../orders/): Order types and management.
 - [Positions](../positions.md): Position tracking from executions.

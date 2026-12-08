@@ -469,7 +469,7 @@ Cache snapshots are owned by the cache. The event store stores only the snapshot
 high-watermark at snapshot time, an opaque cache-owned `blob_ref` naming the snapshot, and the cache-owned
 `content_hash` for that blob.
 
-:::note Cache writes do not confirm durability
+:::note[Cache writes do not confirm durability]
 Cache writes use [best-effort persistence](cache.md#persistence-failure-policy). A successful cache call
 does not acknowledge database storage, and recording a durable anchor does not make its referenced blob
 durable. Recovery fails if that blob is unavailable. Confirmed blob storage and blob-before-anchor

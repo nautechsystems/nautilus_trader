@@ -149,7 +149,7 @@ Configure the environment with the `DeriveEnvironment` enum on either client con
 | Mainnet     | `DeriveEnvironment::Mainnet` | `https://api.derive.xyz/v3`         | `wss://api.derive.xyz/v3/ws`         |
 | Testnet     | `DeriveEnvironment::Testnet` | `https://testnet.api.derive.xyz/v3` | `wss://testnet.api.derive.xyz/v3/ws` |
 
-:::important
+:::warning
 Testnet uses Ethereum Sepolia with its own session keys and balances. **Mainnet and testnet API
 keys are not interchangeable.**
 :::
@@ -384,7 +384,7 @@ The quantity fields map as follows for perpetuals, options, and spot:
 | `amount_step`    | `size_increment`         | Order quantity increment.                               |
 | `maximum_amount` | `max_quantity`           | Maximum order quantity.                                 |
 
-:::important
+:::warning
 Derive can fill taker orders below `minimum_amount`, while orders that would rest on the book
 can be rejected with `11012: Invalid amount`. **Derive decides whether a sub-minimum order is valid.**
 :::
@@ -522,7 +522,7 @@ The adapter supports ordinary `private/order` requests: `LIMIT` and `MARKET` ord
 Nautilus-native stop and if-touched order types listed below. Unsupported Nautilus order
 types are denied locally with `OrderDenied` before submission, so they cannot fill at the venue.
 
-:::important
+:::warning
 **Market orders require a cached quote before submission.** Without one, the adapter emits
 `OrderDenied` and never signs.
 :::
@@ -1375,7 +1375,7 @@ and publishes new or changed definitions. Subscribe to the funding rate stream f
 A failed refresh leaves cached definitions available and retries at the next interval. Empty `currencies`
 disables periodic refresh.
 
-:::important
+:::warning
 **`auto_load_missing_instruments` covers subscribe commands only.** Before requesting quotes,
 trades, bars, or funding rates, bulk-load the instrument's currency or subscribe first.
 :::
@@ -1423,7 +1423,7 @@ original error without retrying.
 
 #### Order signing and pricing
 
-:::important
+:::warning
 `max_fee_per_contract` is required and must be greater than zero. Execution-client construction
 fails before creating venue clients when the field is missing or non-positive.
 :::

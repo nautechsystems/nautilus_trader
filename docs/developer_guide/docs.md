@@ -147,6 +147,9 @@ Use admonition blocks to highlight important information:
 | `:::warning` | Potential pitfalls or important caveats.                      |
 | `:::danger`  | Critical issues that could cause data loss or system failure. |
 
+Put a title in brackets on the opening line: `:::warning[Check the venue clock]`. A title after a
+space, such as `:::warning Check the venue clock`, is shown as plain text.
+
 Avoid overusing admonitions. Too many diminish their impact.
 
 ## MDX components

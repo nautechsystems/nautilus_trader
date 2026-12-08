@@ -266,7 +266,7 @@ The Signal messaging approach works well when you need:
   receive `signal.value` as a `str`. Complex data structures are not preserved.
 - Differentiate between signals in the `on_signal` handler with `signal.name`.
 
-:::warning Signal callback reentry
+:::warning[Signal callback reentry]
 During a backtest or live run, signal callbacks are [queued](callback_queueing.md) and cannot reenter
 an actor. Under [synchronous delivery](callback_queueing.md#synchronous-delivery), signal publication
 can reenter an active actor, directly or through another subscriber, causing undefined behavior in

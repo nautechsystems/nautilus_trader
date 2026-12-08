@@ -59,7 +59,7 @@ duplicate ID is rejected at registration (a `RuntimeError` in Python).
 Treat configuration as construction data for the actor. Read user-supplied settings through
 `self.config`, and keep runtime state on the actor itself.
 
-:::info Rust implementation
+:::info[Rust implementation]
 Rust actors store runtime identity and state in `DataActorCore`. Read the runtime ID through
 `actor_id()` rather than expecting a generated ID to be written back into `DataActorConfig`.
 A Rust actor without a configured `actor_id` registers as `DataActor` whatever its type, so give
