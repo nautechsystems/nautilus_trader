@@ -92,7 +92,7 @@ use crate::{
     },
     websocket::{
         dispatch::{
-            self, OrderIdentity, StartupReadFill, WsDispatchState,
+            self, OrderIdentity, StartupReadFill, UntrackedSpotAck, WsDispatchState,
             spot_orders::{OrderRequestState, PendingOperation, PendingRequest},
         },
         spot_v2::{
@@ -1165,9 +1165,10 @@ struct SubmittedOrder {
 /// A tracked order is accepted only while dispatch tracks it and has sent no acceptance for it, so
 /// no acceptance follows one of its stream events or its close, and is then marked accepted once
 /// the acceptance is sent. A quote-quantity order, which dispatch does not track, is accepted only
-/// while dispatch holds neither a client order ID nor a shape for the venue order ID, so none
-/// follows a report of the order while it is open. `lock` is the one the stream dispatcher holds
-/// for each message, so dispatch cannot act on the order between the check and the send.
+/// while the stream has sent no report of the venue order ID, which dispatch remembers past the
+/// order's close, so none follows a report of the order. Once its acceptance is sent, dispatch
+/// withholds the order's placement reports. `lock` is the one the stream dispatcher holds for each
+/// message, so dispatch cannot act on the order between the check and the send.
 fn accept_submitted_order(
     lock: &Mutex<()>,
     state: &WsDispatchState,
@@ -1191,9 +1192,8 @@ fn accept_submitted_order(
 
     let unreported = if order.is_quote_quantity {
         state
-            .lookup_order_client_id(venue_order_id.as_str())
+            .untracked_spot_ack(venue_order_id.as_str())
             .is_none()
-            && state.spot_order_shape(venue_order_id.as_str()).is_none()
     } else {
         tracked && !state.emitted_accepted.contains(&client_order_id)
     };
@@ -1221,7 +1221,12 @@ fn accept_submitted_order(
 
     match emitter.try_send_order_event(OrderEventAny::Accepted(accepted)) {
         Ok(()) => {
-            if !order.is_quote_quantity {
+            if order.is_quote_quantity {
+                state.record_untracked_spot_ack(
+                    venue_order_id.as_str(),
+                    UntrackedSpotAck::RestSubmit,
+                );
+            } else {
                 state.insert_accepted(client_order_id);
             }
         }

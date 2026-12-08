@@ -59,6 +59,15 @@ pub(crate) struct SpotOrderShape {
     triggered: bool,
 }
 
+/// What first told the engine of a spot order this client does not track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UntrackedSpotAck {
+    /// A report the stream sent of the order.
+    Stream,
+    /// The acceptance its REST submit response sent.
+    RestSubmit,
+}
+
 /// Dispatches a Kraken Spot v2 execution message.
 #[expect(clippy::too_many_arguments)]
 pub fn execution(
@@ -268,8 +277,15 @@ fn execution_inner(
                     account_id,
                     ts_init,
                 );
+            } else if restates_rest_acceptance(exec, &report, state) {
+                log::debug!(
+                    "Skipping placement report of Kraken Spot order {}: its REST submit response \
+                     accepted it",
+                    exec.order_id,
+                );
             } else {
                 emitter.send_order_status_report(report);
+                state.record_untracked_spot_ack(&exec.order_id, UntrackedSpotAck::Stream);
             }
         }
         Err(e) => log::error!("Failed to parse order status report: {e}"),
@@ -418,6 +434,16 @@ fn route_shaped_report(
     state: &WsDispatchState,
     emitter: &ExecutionEventEmitter,
 ) {
+    if fill.is_none() && restates_rest_acceptance(exec, &status, state) {
+        log::debug!(
+            "Skipping placement report of Kraken Spot order {}: its REST submit response accepted \
+             it",
+            exec.order_id,
+        );
+        state.store_spot_order_shape(&exec.order_id, shape);
+        return;
+    }
+
     let trade_id = fill.as_ref().map(|fill| fill.trade_id);
     // Apply order terms before fills even when REST has already booked fills this stream missed
     let report = ExecutionReport::OrderWithFills(Box::new(status), fill.into_iter().collect());
@@ -428,10 +454,32 @@ fn route_shaped_report(
     };
 
     match result {
-        Ok(true) => state.store_spot_order_shape(&exec.order_id, shape),
+        Ok(true) => {
+            state.store_spot_order_shape(&exec.order_id, shape);
+            state.record_untracked_spot_ack(&exec.order_id, UntrackedSpotAck::Stream);
+        }
         Ok(false) => log::debug!("Skipping duplicate external spot fill: {trade_id:?}"),
         Err(e) => log::warn!("{e}"),
     }
+}
+
+/// Returns whether a report of an untracked order only restates the placement of an order its REST
+/// submit response accepted. The engine holds that order accepted under the same venue order ID,
+/// and a placement frame can state a quote-quantity order's quantity in base units, which the
+/// engine would apply as a change of terms that ends a pending cancel.
+fn restates_rest_acceptance(
+    exec: &KrakenWsExecutionData,
+    report: &OrderStatusReport,
+    state: &WsDispatchState,
+) -> bool {
+    matches!(
+        exec.exec_type,
+        KrakenExecType::PendingNew | KrakenExecType::New
+    ) && matches!(
+        report.order_status,
+        OrderStatus::Submitted | OrderStatus::Accepted
+    ) && report.filled_qty.is_zero()
+        && state.untracked_spot_ack(&exec.order_id) == Some(UntrackedSpotAck::RestSubmit)
 }
 
 /// Returns the shape of an untracked order from its `pending_new` frame or its open-orders

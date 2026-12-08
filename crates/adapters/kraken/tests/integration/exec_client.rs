@@ -83,6 +83,7 @@ use nautilus_live::{
 };
 use nautilus_model::{
     accounts::{AccountAny, CashAccount, MarginAccount},
+    data::QuoteTick,
     enums::{
         AccountType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, PositionSide,
         TimeInForce, TrailingOffsetType, TriggerType,
@@ -12302,6 +12303,228 @@ async fn test_spot_rest_quote_quantity_response_after_its_close_leaves_it_closed
                 OrderEventType::Accepted,
                 close,
             ],
+        ),
+    );
+}
+
+/// `client_order_id`, a market BUY of 100 USDT of `instrument`, sized in quote units.
+fn rest_quote_market_buy(instrument: &InstrumentAny, client_order_id: &str) -> OrderAny {
+    OrderTestBuilder::new(OrderType::Market)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(instrument.id())
+        .client_order_id(ClientOrderId::from(client_order_id))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from_decimal_dp(dec!(100), instrument.size_precision()).unwrap())
+        .quote_quantity(true)
+        .build()
+}
+
+/// Caches a quote of `instrument` at 26599.9 / 26600.0, which the risk engine needs to check a
+/// quote-sized market order.
+fn cache_quote(harness: &ExecutionHarness, instrument: &InstrumentAny) {
+    let price = |value| Price::from_decimal_dp(value, instrument.price_precision()).unwrap();
+    let size = Quantity::from_decimal_dp(dec!(1), instrument.size_precision()).unwrap();
+    let quote = QuoteTick::new(
+        instrument.id(),
+        price(dec!(26599.9)),
+        price(dec!(26600.0)),
+        size,
+        size,
+        UnixNanos::default(),
+        UnixNanos::default(),
+    );
+    harness.cache().borrow_mut().add_quote(quote).unwrap();
+}
+
+/// Kraken's documented `pending_new` frame, then its `new` frame, for the placement of the market
+/// buy `rest_quote_market_buy` builds as `cl_ord_id`, naming it `SPOT_REST_TXID` and stating
+/// `order_qty` when given one.
+fn quote_market_buy_placement_frames(
+    instrument: &InstrumentAny,
+    cl_ord_id: &str,
+    order_qty: Option<Decimal>,
+) -> [String; 2] {
+    let [pending_new, new] = restored_order_placement_frames(instrument, cl_ord_id);
+    let mut frame: Value = serde_json::from_str(&pending_new).unwrap();
+    let exec = frame["data"][0].as_object_mut().unwrap();
+    exec.insert("side".to_string(), json!("buy"));
+    exec.insert("order_type".to_string(), json!("market"));
+
+    for field in ["limit_price", "limit_price_type", "stop_price", "order_qty"] {
+        exec.remove(field);
+    }
+
+    if let Some(qty) = order_qty {
+        exec.insert(
+            "order_qty".to_string(),
+            json!(qty.to_string().parse::<f64>().unwrap()),
+        );
+    }
+    [
+        naming_rest_txid(&frame.to_string()),
+        naming_rest_txid(&new),
+    ]
+}
+
+/// Kraken's documented `trade` frame as a buy of `last_qty` at market by the order
+/// `rest_quote_market_buy` builds, naming it `SPOT_REST_TXID`, bringing `cum_qty` to `cum_qty`.
+fn quote_market_buy_trade(instrument: &InstrumentAny, last_qty: Decimal, cum_qty: Decimal) -> String {
+    let mut frame: Value = serde_json::from_str(&restored_order_trade(
+        instrument,
+        RESTORED_TRADE_ID,
+        last_qty,
+        cum_qty,
+    ))
+    .unwrap();
+    let exec = &mut frame["data"][0];
+    exec["side"] = json!("buy");
+    exec["order_type"] = json!("market");
+    naming_rest_txid(&frame.to_string())
+}
+
+/// The response to a REST submit of a quote-sized market buy sends no acceptance once the stream
+/// has filled the order, which leaves the order partly filled when its frames state its quantity
+/// in quote units, or in base units above what it filled, and closes the order in dispatch.
+#[rstest]
+#[case::quote_units(Some(dec!(100)))]
+#[case::base_units(Some(dec!(0.004)))]
+#[tokio::test]
+async fn test_spot_rest_quote_market_buy_response_after_its_fill_sends_nothing(
+    #[case] order_qty: Option<Decimal>,
+) {
+    let (mut harness, state, _addr, instrument) = rest_txid_node().await;
+    cache_quote(&harness, &instrument);
+    let order = rest_quote_market_buy(&instrument, "O-REST-QUOTE-BUY");
+    let [pending_new, _] =
+        quote_market_buy_placement_frames(&instrument, "O-REST-QUOTE-BUY", order_qty);
+    let frames = [
+        pending_new,
+        quote_market_buy_trade(&instrument, dec!(0.003), dec!(0.003)),
+        naming_rest_txid(&restored_order_filled_frame(dec!(0.003))),
+    ];
+
+    let after_response = submit_with_frames_ahead_of_the_response(
+        &mut harness,
+        &state,
+        &order,
+        &frames,
+        OrderStatus::PartiallyFilled,
+    )
+    .await;
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&order.client_order_id()).unwrap();
+    assert_eq!(
+        (
+            cached.status(),
+            cached.filled_qty().as_decimal(),
+            acceptances(&cached),
+            after_response.contains(&RoutedKind::Order),
+        ),
+        (
+            OrderStatus::PartiallyFilled,
+            dec!(0.003),
+            vec![VenueOrderId::from(SPOT_REST_TXID)],
+            false,
+        ),
+    );
+}
+
+/// A cancel sent after the response to a REST submit accepted a quote-sized market buy stays
+/// pending through the order's placement frames, which state its quantity in base units or not at
+/// all, and the order's `canceled` frame then closes it.
+#[rstest]
+#[case::base_units(Some(dec!(0.004)))]
+#[case::no_order_qty(None)]
+#[tokio::test]
+async fn test_spot_rest_accepted_quote_market_buy_keeps_a_pending_cancel_through_its_placement(
+    #[case] order_qty: Option<Decimal>,
+) {
+    let (mut harness, state, _addr, instrument) = rest_txid_node().await;
+    cache_quote(&harness, &instrument);
+    let order = rest_quote_market_buy(&instrument, "O-REST-QUOTE-BUY");
+    let client_order_id = order.client_order_id();
+    harness.submit_via_risk(&order);
+    pump_until_accepted(&mut harness, client_order_id).await;
+    harness.cancel_via_execution(&order);
+    wait_for_count(&state.cancel_request_count, 1).await;
+
+    for frame in quote_market_buy_placement_frames(&instrument, "O-REST-QUOTE-BUY", order_qty) {
+        state.ws_message_tx.send(frame).unwrap();
+    }
+    harness.pump_for(Duration::from_millis(500)).await;
+    let pending = event_types(&harness.cache().borrow().order(&client_order_id).unwrap());
+    let canceled = naming_rest_txid(&captured_restored_order_frame(4, |_| {}));
+    state.ws_message_tx.send(canceled).unwrap();
+    let closed = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.status() == OrderStatus::Canceled)
+        })
+        .await;
+
+    assert_eq!(
+        (pending, closed),
+        (
+            vec![
+                OrderEventType::Initialized,
+                OrderEventType::Submitted,
+                OrderEventType::Accepted,
+                OrderEventType::PendingCancel,
+            ],
+            true,
+        ),
+    );
+}
+
+/// A quote-sized market buy a REST submit accepted takes its trades after its placement frames,
+/// whose reports dispatch withholds: the order holds the trade's fill, and the `filled` frame that
+/// states fewer base units than the order's quote-unit size leaves it partly filled.
+#[rstest]
+#[tokio::test]
+async fn test_spot_rest_accepted_quote_market_buy_takes_its_trade_after_its_placement() {
+    let (mut harness, state, _addr, instrument) = rest_txid_node().await;
+    cache_quote(&harness, &instrument);
+    let order = rest_quote_market_buy(&instrument, "O-REST-QUOTE-BUY");
+    let client_order_id = order.client_order_id();
+    harness.submit_via_risk(&order);
+    pump_until_accepted(&mut harness, client_order_id).await;
+    let [pending_new, new] =
+        quote_market_buy_placement_frames(&instrument, "O-REST-QUOTE-BUY", Some(dec!(100)));
+    let frames = [
+        pending_new,
+        new,
+        quote_market_buy_trade(&instrument, dec!(0.003), dec!(0.003)),
+        naming_rest_txid(&restored_order_filled_frame(dec!(0.003))),
+    ];
+
+    state.ws_message_tx.send(executions_update(&frames)).unwrap();
+    harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.status() == OrderStatus::PartiallyFilled)
+        })
+        .await;
+    harness.pump_for(Duration::from_millis(300)).await;
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&client_order_id).unwrap();
+    assert_eq!(
+        (
+            fill_state(&cache, &client_order_id),
+            acceptances(&cached),
+        ),
+        (
+            FillState::new(
+                OrderStatus::PartiallyFilled,
+                dec!(100),
+                dec!(0.003),
+                &[RESTORED_TRADE_ID],
+            ),
+            vec![VenueOrderId::from(SPOT_REST_TXID)],
         ),
     );
 }

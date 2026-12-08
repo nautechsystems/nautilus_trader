@@ -63,6 +63,7 @@ use nautilus_model::{
 };
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
+pub(crate) use spot::UntrackedSpotAck;
 use spot::SpotOrderShape;
 
 use crate::common::enums::KrakenOrderType;
@@ -312,6 +313,11 @@ pub struct WsDispatchState {
     /// its `filled`, `canceled` or `expired` frame. Beyond `DEDUP_CAPACITY` the oldest entry is evicted, and that order's later
     /// frames are reported from what they state.
     spot_order_shapes: Mutex<FifoCacheMap<String, SpotOrderShape, DEDUP_CAPACITY>>,
+    /// What first told the engine of each spot order this client does not track, keyed by venue
+    /// `order_id`. Unlike the order's shape, the entry outlives the order's close and a reconnect,
+    /// so a REST submit response that arrives after the stream closed the order sends no
+    /// acceptance. Beyond `DEDUP_CAPACITY` the oldest entry is evicted.
+    untracked_spot_acks: Mutex<FifoCacheMap<String, UntrackedSpotAck, DEDUP_CAPACITY>>,
     /// The client's startup read, open from connect until the client's startup mass status takes
     /// it, or a failed mass status or a trading command, which the trader sends only after startup
     /// reconciliation, ends it. The node holds the stream's events back while it reconciles, so a
@@ -366,6 +372,7 @@ impl Default for WsDispatchState {
             pending_removals: DashMap::new(),
             emitted_trades: Mutex::new(IndexSet::with_capacity(DEDUP_CAPACITY)),
             spot_order_shapes: Mutex::new(FifoCacheMap::new()),
+            untracked_spot_acks: Mutex::new(FifoCacheMap::new()),
             startup_read: Mutex::new(StartupReadState::default()),
             connect_snapshot: AtomicBool::new(false),
             venue_order_types: DashMap::new(),
@@ -739,6 +746,24 @@ impl WsDispatchState {
     /// Removes every kept spot order shape.
     pub(crate) fn forget_spot_order_shapes(&self) {
         self.spot_order_shapes.lock().clear();
+    }
+
+    /// Returns what first told the engine of an untracked spot order, if anything has.
+    pub(crate) fn untracked_spot_ack(&self, order_id: &str) -> Option<UntrackedSpotAck> {
+        self.untracked_spot_acks
+            .lock()
+            .get(&order_id.to_string())
+            .copied()
+    }
+
+    /// Records what told the engine of an untracked spot order, unless something already has.
+    pub(crate) fn record_untracked_spot_ack(&self, order_id: &str, ack: UntrackedSpotAck) {
+        let mut acks = self.untracked_spot_acks.lock();
+        let order_id = order_id.to_string();
+
+        if !acks.contains_key(&order_id) {
+            acks.insert(order_id, ack);
+        }
     }
 
     /// Starts the startup read, during which tracked fills, amendments and triggers reach the
