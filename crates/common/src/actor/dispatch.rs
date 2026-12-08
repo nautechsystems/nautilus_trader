@@ -37,6 +37,7 @@ const MAX_PENDING: usize = 65_536;
 const MAX_KNOWN_BYTES: usize = 128 * 1024 * 1024;
 const MAX_CHAIN: usize = 1_048_576;
 const CHAIN_BYTES: usize = size_of::<Chain>() + 2 * size_of::<usize>();
+const SLOT_BYTES: usize = size_of::<Slot>() + 2 * size_of::<usize>();
 
 thread_local! {
     static COMMAND_CONTEXTS: RefCell<Option<CommandContexts>> = const { RefCell::new(None) };
@@ -143,10 +144,18 @@ pub(super) fn reserve<T: 'static>(heap_bytes: usize) -> Option<Admission<T>> {
                 return None;
             }
 
-            let chain = state.chain()?;
+            let reusable = state.can_reuse_storage();
+
+            let chain = state.chain_with_storage(reusable)?;
+            let idle_slot = if reusable {
+                state.idle_slot.take()
+            } else {
+                None
+            };
+
             let bytes = heap_bytes
                 .checked_add(size_of::<Delivery<T>>())
-                .and_then(|bytes| bytes.checked_add(size_of::<Slot>() + 2 * size_of::<usize>()));
+                .and_then(|bytes| bytes.checked_add(SLOT_BYTES));
             let (bytes, capacity) = state.plan_admission(bytes)?;
             let publication = match state.publication {
                 Some(value) => value,
@@ -163,12 +172,20 @@ pub(super) fn reserve<T: 'static>(heap_bytes: usize) -> Option<Admission<T>> {
                 .reservations
                 .set(accounting.reservations.get() + 1);
 
-            let slot = Rc::new(Slot {
-                state: RefCell::new(SlotState::Reserved),
-                chain,
-                bytes,
-                accounting,
-            });
+            let slot = if let Some(mut idle_slot) = idle_slot {
+                let idle = Rc::get_mut(&mut idle_slot).expect("idle slot is uniquely owned");
+                idle.chain = Some(chain);
+                idle.bytes = bytes;
+                idle.accounting = accounting;
+                idle_slot
+            } else {
+                Rc::new(Slot {
+                    chain: Some(chain),
+                    accounting,
+                    state: RefCell::new(SlotState::Reserved),
+                    bytes,
+                })
+            };
 
             let position = state.pending.partition_point(|(queued, _)| queued < &key);
             state.pending.insert(position, (key, slot.clone()));
@@ -291,7 +308,7 @@ fn drain_with_start(budget: usize, start: impl FnOnce()) -> Result<DrainResult, 
             break;
         };
 
-        let _chain = ChainScope::enter(Some(slot.chain.clone()));
+        let _chain = ChainScope::enter(Some(slot.chain().clone()));
         let pending = std::mem::replace(&mut *slot.state.borrow_mut(), SlotState::Reserved);
         match pending {
             SlotState::Reserved => {
@@ -300,7 +317,7 @@ fn drain_with_start(budget: usize, start: impl FnOnce()) -> Result<DrainResult, 
             }
             SlotState::Cancelled => {}
             SlotState::Ready(mut delivery) => {
-                if slot.chain.delivered.get() >= MAX_CHAIN {
+                if slot.chain().delivered.get() >= MAX_CHAIN {
                     *slot.state.borrow_mut() = SlotState::Ready(delivery);
                     record_failure(DispatchError::Runaway);
                     return Err(DispatchError::Runaway);
@@ -315,14 +332,14 @@ fn drain_with_start(budget: usize, start: impl FnOnce()) -> Result<DrainResult, 
                 // Callback-local guards end before the owned capture is destroyed
                 drop(delivery);
                 delivered += 1;
-                slot.chain.delivered.set(slot.chain.delivered.get() + 1);
+                slot.chain().delivered.set(slot.chain().delivered.get() + 1);
             }
         }
 
         processed += 1;
-        let removed = DISPATCH.with_borrow_mut(|state| state.pending.pop_front());
-        drop(removed);
         drop(slot);
+        let removed = DISPATCH.with_borrow_mut(Dispatcher::retire);
+        drop(removed);
     }
 
     DISPATCH.with_borrow_mut(|state| {
@@ -445,21 +462,36 @@ enum SlotState {
 }
 
 struct Slot {
-    chain: Rc<Chain>,
+    chain: Option<Rc<Chain>>,
+    accounting: Rc<Accounting>,
     state: RefCell<SlotState>,
     bytes: usize,
-    accounting: Rc<Accounting>,
 }
 
-impl Drop for Slot {
-    fn drop(&mut self) {
-        // Drop captures before returning their storage charge, without borrowing shared state
-        let pending = std::mem::replace(self.state.get_mut(), SlotState::Cancelled);
+impl Slot {
+    fn chain(&self) -> &Rc<Chain> {
+        self.chain.as_ref().expect("active slot has a root")
+    }
+
+    fn release(&mut self) {
+        let Some(chain) = self.chain.take() else {
+            return;
+        };
+
+        // Drop captures before returning their charge
+        let pending = std::mem::replace(self.state.get_mut(), SlotState::Reserved);
         drop(pending);
         self.accounting.count.set(self.accounting.count.get() - 1);
         self.accounting
             .bytes
             .set(self.accounting.bytes.get() - self.bytes);
+        drop(chain);
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -474,6 +506,8 @@ struct Accounting {
 #[derive(Default)]
 struct Dispatcher {
     pending: VecDeque<((u64, u64), Rc<Slot>)>,
+    idle_slot: Option<Rc<Slot>>,
+    idle_root: Option<Rc<Chain>>,
     accounting: Rc<Accounting>,
     sequence: u64,
     publication: Option<u64>,
@@ -486,13 +520,41 @@ struct Dispatcher {
 }
 
 impl Dispatcher {
+    fn can_reuse_storage(&mut self) -> bool {
+        !self.draining
+            && self.pending.is_empty()
+            && self.current.is_none()
+            && self
+                .idle_root
+                .as_mut()
+                .is_none_or(|root| Rc::get_mut(root).is_some())
+    }
+
     fn chain(&mut self) -> Option<Rc<Chain>> {
+        self.chain_with_storage(false)
+    }
+
+    fn chain_with_storage(&mut self, reusable: bool) -> Option<Rc<Chain>> {
         if self.error.is_some() || self.clearing {
             return None;
         }
 
         if let Some(chain) = &self.current {
             return Some(chain.clone());
+        }
+
+        if reusable
+            && self.accounting.count.get() < MAX_PENDING
+            && let Some(root) = self.idle_root.as_mut()
+            && let Some(unique) = Rc::get_mut(root)
+        {
+            unique.delivered.set(0);
+            let root = root.clone();
+            if self.depth != 0 || self.chain_depth != 0 {
+                self.current = Some(root.clone());
+            }
+
+            return Some(root);
         }
 
         if !self.fits(CHAIN_BYTES, self.pending.capacity()) {
@@ -509,11 +571,30 @@ impl Dispatcher {
             accounting: self.accounting.clone(),
         });
 
+        if reusable && self.idle_root.is_none() {
+            self.idle_root = Some(chain.clone());
+        }
+
         if self.depth != 0 || self.chain_depth != 0 {
             self.current = Some(chain.clone());
         }
 
         Some(chain)
+    }
+
+    fn retire(&mut self) -> Option<((u64, u64), Rc<Slot>)> {
+        let mut removed = self.pending.pop_front()?;
+
+        if self.idle_slot.is_none()
+            && let Some(slot) = Rc::get_mut(&mut removed.1)
+        {
+            debug_assert!(matches!(*slot.state.borrow(), SlotState::Reserved));
+            slot.release();
+            self.idle_slot = Some(removed.1);
+            return None;
+        }
+
+        Some(removed)
     }
 
     fn plan_admission(&mut self, bytes: Option<usize>) -> Option<(usize, usize)> {
@@ -559,13 +640,39 @@ impl Dispatcher {
         }
     }
 
-    fn fits(&self, bytes: usize, capacity: usize) -> bool {
+    fn fits(&mut self, bytes: usize, capacity: usize) -> bool {
+        if self.has_capacity(bytes, capacity) {
+            return true;
+        }
+
+        if self.accounting.count.get() >= MAX_PENDING {
+            return false;
+        }
+
+        self.idle_slot = None;
+
+        if self
+            .idle_root
+            .as_ref()
+            .is_some_and(|root| Rc::strong_count(root) == 1)
+        {
+            self.idle_root = None;
+        }
+
+        self.has_capacity(bytes, capacity)
+    }
+
+    fn has_capacity(&self, bytes: usize, capacity: usize) -> bool {
         self.accounting.count.get() < MAX_PENDING
             && bytes
                 <= MAX_KNOWN_BYTES.saturating_sub(
-                    self.accounting.bytes.get().saturating_add(
-                        capacity.saturating_mul(size_of::<((u64, u64), Rc<Slot>)>()),
-                    ),
+                    self.accounting
+                        .bytes
+                        .get()
+                        .saturating_add(
+                            capacity.saturating_mul(size_of::<((u64, u64), Rc<Slot>)>()),
+                        )
+                        .saturating_add(usize::from(self.idle_slot.is_some()) * SLOT_BYTES),
                 )
     }
 
@@ -829,6 +936,163 @@ mod tests {
     }
 
     #[rstest]
+    fn boxed_callback_recycles_slot_and_root_after_delivery() {
+        clear().unwrap();
+        let first = reserve::<u32>(0).unwrap();
+        let slot = Rc::as_ptr(&first.slot);
+        let root = Rc::as_ptr(first.slot.chain());
+        first.slot.chain().delivered.set(MAX_CHAIN - 1);
+        first.commit(42, |value| {
+            assert_eq!(*value, 42);
+            true
+        });
+
+        assert_eq!(drain(1).unwrap().delivered, 1);
+
+        let publication = PublicationScope::enter();
+        let second = reserve::<u64>(0).unwrap();
+        assert_eq!(Rc::as_ptr(&second.slot), slot);
+        assert_eq!(Rc::as_ptr(second.slot.chain()), root);
+        assert_eq!(second.slot.chain().delivered.get(), 0);
+        let sibling = reserve::<()>(0).unwrap();
+        assert!(Rc::ptr_eq(second.slot.chain(), sibling.slot.chain()));
+
+        second.commit(84, |value| {
+            assert_eq!(*value, 84);
+            true
+        });
+
+        sibling.commit((), |()| true);
+        drop(publication);
+        assert_eq!(drain(2).unwrap().delivered, 2);
+        clear().unwrap();
+        assert_eq!(known_bytes(), 0);
+    }
+
+    #[rstest]
+    fn retirement_pools_a_later_slot_when_the_first_is_still_owned() {
+        clear().unwrap();
+        let first = reserve(0).unwrap();
+        let retained_slot = first.slot.clone();
+        first.commit((), |()| true);
+        let second = reserve(0).unwrap();
+        let second_slot = Rc::as_ptr(&second.slot);
+        second.commit((), |()| true);
+
+        assert_eq!(drain(1).unwrap().delivered, 1);
+        assert!(DISPATCH.with_borrow(|state| state.idle_slot.is_none()));
+        assert_eq!(drain(1).unwrap().delivered, 1);
+        let idle_slot = DISPATCH.with_borrow(|state| state.idle_slot.as_ref().map(Rc::as_ptr));
+        assert_eq!(idle_slot, Some(second_slot));
+
+        drop(retained_slot);
+        clear().unwrap();
+        assert_eq!(known_bytes(), 0);
+    }
+
+    #[rstest]
+    fn pooled_storage_waits_for_retained_root() {
+        clear().unwrap();
+        let first = reserve::<()>(0).unwrap();
+        let slot = Rc::as_ptr(&first.slot);
+        let root = Rc::as_ptr(first.slot.chain());
+        first.slot.chain().delivered.set(MAX_CHAIN);
+
+        let old_root = {
+            let _scope = ChainScope::enter(Some(first.slot.chain().clone()));
+            ChainContext::capture()
+        };
+
+        drop(first);
+        assert_eq!(drain(1).unwrap().delivered, 0);
+
+        let second = reserve(0).unwrap();
+        assert_ne!(Rc::as_ptr(&second.slot), slot);
+        assert_ne!(Rc::as_ptr(second.slot.chain()), root);
+        second.commit((), |()| true);
+        assert_eq!(drain(1).unwrap().delivered, 1);
+        assert_eq!(old_root.chain().delivered.get(), MAX_CHAIN);
+        drop(old_root);
+
+        let third = reserve::<()>(0).unwrap();
+        assert_eq!(Rc::as_ptr(&third.slot), slot);
+        assert_eq!(Rc::as_ptr(third.slot.chain()), root);
+        assert_eq!(third.slot.chain().delivered.get(), 0);
+        drop(third);
+        assert_eq!(drain(1).unwrap().delivered, 0);
+        clear().unwrap();
+        assert_eq!(known_bytes(), 0);
+    }
+
+    #[rstest]
+    fn idle_storage_yields_to_admission() {
+        clear().unwrap();
+        drop(reserve::<()>(0).unwrap());
+        assert_eq!(drain(1).unwrap().delivered, 0);
+        let capacity = DISPATCH.with_borrow(|state| state.pending.capacity());
+        let queue_bytes = capacity * size_of::<((u64, u64), Rc<Slot>)>();
+        assert_eq!(known_bytes(), queue_bytes + CHAIN_BYTES + SLOT_BYTES);
+        let context = rooted_context();
+        context.with_chain(|| {
+            let heap_bytes = MAX_KNOWN_BYTES
+                - queue_bytes
+                - CHAIN_BYTES
+                - SLOT_BYTES
+                - size_of::<Delivery<()>>();
+            let admission = reserve::<()>(heap_bytes).unwrap();
+            assert_eq!(known_bytes(), MAX_KNOWN_BYTES);
+            assert!(
+                DISPATCH.with_borrow(|state| {
+                    state.idle_slot.is_none() && state.idle_root.is_none()
+                })
+            );
+            drop(admission);
+        });
+
+        drop(context);
+        clear().unwrap();
+    }
+
+    #[rstest]
+    fn retained_root_stays_charged_when_admission_evicts_idle_storage() {
+        clear().unwrap();
+        let reservation = reserve::<()>(0).unwrap();
+
+        let retained = {
+            let _scope = ChainScope::enter(Some(reservation.slot.chain().clone()));
+            ChainContext::capture()
+        };
+
+        drop(reservation);
+        assert_eq!(drain(1).unwrap().delivered, 0);
+
+        let queue_bytes = known_bytes() - CHAIN_BYTES - SLOT_BYTES;
+        let independent = rooted_context();
+        independent.with_chain(|| {
+            let heap_bytes = MAX_KNOWN_BYTES
+                - queue_bytes
+                - CHAIN_BYTES
+                - SLOT_BYTES
+                - size_of::<Delivery<()>>();
+            let admission = reserve::<()>(heap_bytes);
+            assert!(admission.is_none());
+            assert_eq!(failure(), Some(DispatchError::Overflow));
+            assert_eq!(known_bytes(), queue_bytes + 2 * CHAIN_BYTES);
+            assert!(DISPATCH.with_borrow(|state| {
+                state.idle_slot.is_none()
+                    && state
+                        .idle_root
+                        .as_ref()
+                        .is_some_and(|root| Rc::ptr_eq(root, retained.chain()))
+            }));
+        });
+
+        drop((independent, retained));
+        clear().unwrap();
+        assert_eq!(known_bytes(), 0);
+    }
+
+    #[rstest]
     fn queued_admission_preallocates_even_with_spare_capacity() {
         reserve(0).unwrap().commit((), |()| true);
         assert_eq!(drain(1).unwrap().delivered, 1);
@@ -890,6 +1154,7 @@ mod tests {
         DISPATCH.with_borrow(|state| {
             state.accounting.bytes.get()
                 + state.pending.capacity() * size_of::<((u64, u64), Rc<Slot>)>()
+                + usize::from(state.idle_slot.is_some()) * SLOT_BYTES
         })
     }
 
@@ -1713,7 +1978,8 @@ bus.subscribe('dispatch.*', raw, priority=100)
     #[rstest]
     fn cancelled_reservation_releases_storage_at_explicit_drain() {
         clear().unwrap();
-        drop(reserve::<u64>(113).unwrap());
+        let admission = reserve::<u64>(113).unwrap();
+        drop(admission);
         assert!(has_pending());
         assert_eq!(
             drain(1),
@@ -1722,10 +1988,19 @@ bus.subscribe('dispatch.*', raw, priority=100)
                 delivered: 0
             })
         );
-        assert_eq!(
-            DISPATCH.with_borrow(|state| state.accounting.bytes.get()),
-            0
-        );
+        assert!(!has_pending());
+
+        let (accounting, queue_bytes) = DISPATCH.with_borrow(|state| {
+            (
+                state.accounting.clone(),
+                state.pending.capacity() * size_of::<((u64, u64), Rc<Slot>)>(),
+            )
+        });
+
+        assert_eq!(known_bytes(), queue_bytes + CHAIN_BYTES + SLOT_BYTES);
+        assert_eq!(accounting.bytes.get(), CHAIN_BYTES);
+        clear().unwrap();
+        assert_eq!(accounting.bytes.get(), 0);
     }
 
     #[rstest]
@@ -2005,7 +2280,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
         }
 
         let busy = reserve(0).unwrap();
-        let chain = Rc::downgrade(&busy.slot.chain);
+        let chain = Rc::downgrade(busy.slot.chain());
         busy.commit((), |()| false);
         reserve(0).unwrap().commit((received.clone(), 23), record);
 
@@ -2170,13 +2445,13 @@ bus.subscribe('dispatch.*', raw, priority=100)
         clear().unwrap();
         let scope = publication.then(PublicationScope::enter);
         let first = reserve(0).unwrap();
-        let first_chain = Rc::downgrade(&first.slot.chain);
-        first.slot.chain.delivered.set(MAX_CHAIN - 1);
+        let first_chain = Rc::downgrade(first.slot.chain());
+        first.slot.chain().delivered.set(MAX_CHAIN - 1);
         first.commit((), |()| true);
         drop(scope);
         let scope = publication.then(PublicationScope::enter);
         let second = reserve(0).unwrap();
-        let second_chain = second.slot.chain.clone();
+        let second_chain = second.slot.chain().clone();
         second.commit((), |()| true);
         drop(scope);
         assert_eq!(
@@ -2187,21 +2462,21 @@ bus.subscribe('dispatch.*', raw, priority=100)
             })
         );
         assert_eq!(second_chain.delivered.get(), 1);
-        assert_eq!(first_chain.strong_count(), 0);
+        assert_eq!(first_chain.strong_count(), 1);
         assert_eq!(failure(), None);
         drop(second_chain);
-        assert_eq!(
-            DISPATCH.with_borrow(|state| state.accounting.bytes.get()),
-            0
-        );
+        let accounting = DISPATCH.with_borrow(|state| state.accounting.clone());
+        assert_eq!(accounting.bytes.get(), CHAIN_BYTES);
         clear().unwrap();
+        assert_eq!(accounting.bytes.get(), 0);
+        assert_eq!(first_chain.strong_count(), 0);
     }
 
     #[rstest]
     fn nested_callback_publication_inherits_root() {
         clear().unwrap();
         let root = reserve(0).unwrap();
-        let chain = root.slot.chain.clone();
+        let chain = root.slot.chain().clone();
         chain.delivered.set(MAX_CHAIN - 1);
         root.commit((), |()| {
             let _publication = PublicationScope::enter();
@@ -2218,7 +2493,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
                 delivered: 1
             })
         );
-        assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(&state.pending[0].1.chain, &chain)));
+        assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(state.pending[0].1.chain(), &chain)));
         assert_eq!(chain.delivered.get(), MAX_CHAIN);
         assert_eq!(drain(1), Err(DispatchError::Runaway));
         drop(chain);
@@ -2236,7 +2511,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
         clear().unwrap();
         let continuation = Rc::new(RefCell::new(None));
         let root = reserve(0).unwrap();
-        root.slot.chain.delivered.set(delivered);
+        root.slot.chain().delivered.set(delivered);
         root.commit(continuation.clone(), |continuation| {
             *continuation.borrow_mut() = Some(ChainContext::capture());
             true
@@ -2272,7 +2547,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
         });
 
         drop(continuation);
-        assert_eq!(chain.strong_count(), 1);
+        assert_eq!(chain.strong_count(), 2);
         let result = drain(1);
 
         let expected = if exhausted {
@@ -2298,12 +2573,12 @@ bus.subscribe('dispatch.*', raw, priority=100)
     fn cancelled_and_busy_slots_do_not_charge_chain() {
         clear().unwrap();
         let cancelled = reserve::<()>(0).unwrap();
-        let cancelled_chain = Rc::downgrade(&cancelled.slot.chain);
-        cancelled.slot.chain.delivered.set(MAX_CHAIN);
+        let cancelled_chain = Rc::downgrade(cancelled.slot.chain());
+        cancelled.slot.chain().delivered.set(MAX_CHAIN);
         drop(cancelled);
         let busy = Rc::new(Cell::new(true));
         let admission = reserve(0).unwrap();
-        let chain = admission.slot.chain.clone();
+        let chain = admission.slot.chain().clone();
         admission.commit(busy.clone(), |busy| !busy.get());
         assert_eq!(
             drain(2),
@@ -2312,7 +2587,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
                 delivered: 0
             })
         );
-        assert_eq!(cancelled_chain.strong_count(), 0);
+        assert_eq!(cancelled_chain.strong_count(), 1);
         assert_eq!(chain.delivered.get(), 0);
         busy.set(false);
         assert_eq!(
@@ -2325,6 +2600,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
         assert_eq!(chain.delivered.get(), 1);
         drop(chain);
         clear().unwrap();
+        assert_eq!(cancelled_chain.strong_count(), 0);
     }
 
     #[rstest]
@@ -2395,7 +2671,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
 
         clear().unwrap();
         let admission = reserve(0).unwrap();
-        let chain = Rc::downgrade(&admission.slot.chain);
+        let chain = Rc::downgrade(admission.slot.chain());
         admission.commit((Capture(chain.clone()), unwind), |value| {
             assert!(!value.1, "callback failed");
             true
@@ -2405,7 +2681,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
         assert_eq!(result.is_err(), unwind);
         assert_eq!(failure(), unwind.then_some(DispatchError::DeliveryUnwound));
         assert!(DISPATCH.with_borrow(|state| state.current.is_none()));
-        assert_eq!(chain.strong_count(), if unwind { 2 } else { 1 });
+        assert_eq!(chain.strong_count(), 2 + usize::from(unwind));
         clear().unwrap();
         assert_eq!(chain.strong_count(), 0);
         assert!(!has_pending());
@@ -2447,10 +2723,11 @@ bus.subscribe('dispatch.*', raw, priority=100)
         clear().unwrap();
         let payload = Vec::<u8>::with_capacity(137);
         let capacity = payload.capacity();
-        reserve(capacity).unwrap().commit(payload, |payload| {
-            assert!(
-                DISPATCH.with_borrow(|state| state.accounting.bytes.get())
-                    >= payload.capacity() + size_of::<Delivery<Vec<u8>>>()
+        let admission = reserve(capacity).unwrap();
+        admission.commit(payload, |payload| {
+            assert_eq!(
+                DISPATCH.with_borrow(|state| state.accounting.bytes.get()),
+                CHAIN_BYTES + SLOT_BYTES + payload.capacity() + size_of::<Delivery<Vec<u8>>>()
             );
             true
         });
@@ -2462,10 +2739,10 @@ bus.subscribe('dispatch.*', raw, priority=100)
                 delivered: 1
             })
         );
-        assert_eq!(
-            DISPATCH.with_borrow(|state| state.accounting.bytes.get()),
-            0
-        );
+        let accounting = DISPATCH.with_borrow(|state| state.accounting.clone());
+        assert_eq!(accounting.bytes.get(), CHAIN_BYTES);
+        clear().unwrap();
+        assert_eq!(accounting.bytes.get(), 0);
     }
 
     #[rstest]
@@ -2500,8 +2777,8 @@ bus.subscribe('dispatch.*', raw, priority=100)
         );
 
         let root = reserve(0).unwrap();
-        root.slot.chain.delivered.set(delivered);
-        let chain = Rc::downgrade(&root.slot.chain);
+        root.slot.chain().delivered.set(delivered);
+        let chain = Rc::downgrade(root.slot.chain());
         let accounting = root.slot.accounting.clone();
         root.commit((), |()| {
             SyncDataCommandSender.execute(data_command(1));
@@ -2592,12 +2869,12 @@ bus.subscribe('dispatch.*', raw, priority=100)
                 assert!(DISPATCH.with_borrow(|state| state.current.is_none()));
                 let callback = reserve(0).unwrap();
                 if command == data_command(1) {
-                    callback.slot.chain.delivered.set(MAX_CHAIN - 1);
+                    callback.slot.chain().delivered.set(MAX_CHAIN - 1);
                 } else {
                     assert_eq!(command, data_command(2));
                 }
 
-                observed.borrow_mut().push(callback.slot.chain.clone());
+                observed.borrow_mut().push(callback.slot.chain().clone());
                 callback.commit((), |()| true);
             }),
         );
@@ -2825,7 +3102,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
         );
 
         {
-            let _scope = ChainScope::enter(Some(admission.slot.chain.clone()));
+            let _scope = ChainScope::enter(Some(admission.slot.chain().clone()));
             SyncDataCommandSender.execute(data_command(1));
         }
 
@@ -3029,7 +3306,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
                             }
                         }
                         let callback = reserve(0).unwrap();
-                        assert!(observed.borrow_mut()[index].replace(callback.slot.chain.clone()).is_none());
+                        assert!(observed.borrow_mut()[index].replace(callback.slot.chain().clone()).is_none());
                         callback.commit((), |()| true);
                         drop(scope);
                     }),
@@ -3092,7 +3369,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
 
                         for _ in 0..amounts[root] {
                             let admission = reserve(0).unwrap();
-                            chains.borrow_mut().push(admission.slot.chain.clone());
+                            chains.borrow_mut().push(admission.slot.chain().clone());
                             admission.commit((values.clone(), index as u32), record);
                         }
                         observed.borrow_mut().push(command);
@@ -3230,8 +3507,8 @@ bus.subscribe('dispatch.*', raw, priority=100)
         );
 
         let root = reserve(0).unwrap();
-        root.slot.chain.delivered.set(delivered);
-        let chain = Rc::downgrade(&root.slot.chain);
+        root.slot.chain().delivered.set(delivered);
+        let chain = Rc::downgrade(root.slot.chain());
         let accounting = root.slot.accounting.clone();
         root.commit((), |()| {
             SyncTradingCommandSender.execute(trading_message(1));
@@ -3317,7 +3594,9 @@ bus.subscribe('dispatch.*', raw, priority=100)
                     }
 
                     let callback = reserve(0).unwrap();
-                    chains.borrow_mut().push((id, callback.slot.chain.clone()));
+                    chains
+                        .borrow_mut()
+                        .push((id, callback.slot.chain().clone()));
                     callback.commit((), |()| true);
                 }),
             );
@@ -3614,7 +3893,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
         };
 
         if limit_count {
-            let _scope = ChainScope::enter(Some(admission.slot.chain.clone()));
+            let _scope = ChainScope::enter(Some(admission.slot.chain().clone()));
 
             for _ in 1..MAX_PENDING {
                 drop(reserve::<()>(0).unwrap());
@@ -3626,7 +3905,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
         let count = if limit_count { MAX_PENDING } else { 1 };
         assert_eq!(accounting.count.get(), count);
         let bytes = accounting.bytes.get();
-        let root = Rc::downgrade(&admission.slot.chain);
+        let root = Rc::downgrade(admission.slot.chain());
         let received = Rc::new(RefCell::new(Vec::new()));
         let observed = received.clone();
         msgbus::register_trading_command_endpoint(
@@ -3649,7 +3928,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
         );
 
         {
-            let _scope = ChainScope::enter(Some(admission.slot.chain.clone()));
+            let _scope = ChainScope::enter(Some(admission.slot.chain().clone()));
             SyncTradingCommandSender.execute(trading_message(1));
         }
 
@@ -3736,7 +4015,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
             TypedIntoHandler::from(move |command| {
                 assert_eq!(command, trading_command(2));
                 let callback = reserve(0).unwrap();
-                assert!(Rc::ptr_eq(&callback.slot.chain, &expected));
+                assert!(Rc::ptr_eq(callback.slot.chain(), &expected));
                 callback.commit((), |()| true);
             }),
         );
@@ -3859,7 +4138,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
                             }
                         }
                         let callback = reserve(0).unwrap();
-                        assert!(chains.borrow_mut()[index].replace(callback.slot.chain.clone()).is_none());
+                        assert!(chains.borrow_mut()[index].replace(callback.slot.chain().clone()).is_none());
                         observed.borrow_mut().push(index);
                         callback.commit((), |()| true);
                         drop(scope);
@@ -4137,10 +4416,10 @@ bus.subscribe('dispatch.*', raw, priority=100)
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let root = reserve(0).unwrap();
             root.slot
-                .chain
+                .chain()
                 .delivered
                 .set(MAX_CHAIN - if exhausted { 1 } else { 2 });
-            let chain = Rc::downgrade(&root.slot.chain);
+            let chain = Rc::downgrade(root.slot.chain());
             let accounting = root.slot.accounting.clone();
             root.commit(tx, |tx| {
                 tx.send(DispatchMessage::new(
@@ -4245,7 +4524,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
                     assert_eq!(command, 23);
                     assert!(DISPATCH.with_borrow(|state| state.current.is_none()));
                     let next = reserve::<()>(0).unwrap();
-                    assert!(!Rc::ptr_eq(&next.slot.chain, enclosing.chain()));
+                    assert!(!Rc::ptr_eq(next.slot.chain(), enclosing.chain()));
                 });
             });
 
@@ -4553,10 +4832,10 @@ bus.subscribe('dispatch.*', raw, priority=100)
             let sender = EventSender::new(tx);
             let root = reserve(0).unwrap();
             root.slot
-                .chain
+                .chain()
                 .delivered
                 .set(MAX_CHAIN - if exhausted { 1 } else { 2 });
-            let chain = Rc::downgrade(&root.slot.chain);
+            let chain = Rc::downgrade(root.slot.chain());
             let accounting = root.slot.accounting.clone();
             msgbus::register_trading_command_endpoint(
                 MessagingSwitchboard::exec_engine_execute(),

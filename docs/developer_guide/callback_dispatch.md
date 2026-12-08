@@ -152,7 +152,7 @@ budget. Sending from a foreign thread or an unrelated task does not inherit R au
 
 ## Implementation limits
 
-| Area                                                  | Implemented                                                                       | Limit                                                                   |
+| Area                                                  | Mechanism                                                                         | Limit                                                                   |
 | ----------------------------------------------------- | --------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
 | Actor delivery                                        | Ordered-delivery primitives. [Queue-capable routes](#private-dispatch-primitives) | Queued during backtest runs, backtest finalization, and live node runs  |
 | [Root propagation](#callback-roots-and-budgets)       | Causal roots through retained work and command/event channels                     | Owner-thread ancestry. Independent scheduled firings                    |
@@ -386,7 +386,7 @@ and releases, and the sequences that its tests must assert.
 | Backtest normal stop            | Settles due work, stops trader, settles stop-generated commands, then stops engines     | Trader and engine borrows end before callback delivery                               | Exact stop-generated command and callback sequence                                                          |
 | Backtest failure and teardown   | Abort cleanup and guarded callback clearing                                             | Owned synchronous work releases before captures are cleared                          | Fatal-abort discard and rejection while external roots remain                                               |
 | Live startup                    | Settles before each mass status and after each step, then the first running-loop drain  | Connection and mass-status futures retain borrows until completion or cancellation   | Instruments precede execution connection. Native and Python callbacks run after enclosing borrows end       |
-| Live event settlement           | Bounded running-loop passes with yield and stop checks                                  | Synchronous event-handler borrows end before the next drain                          | Exact callback sequence, batch continuation, stop eligibility, and unchanged channel-only scheduling        |
+| Live event settlement           | Bounded running-loop passes with yield and stop checks                                  | Synchronous event-handler borrows end before the next drain                          | Exact callback sequence, batch continuation, stop eligibility, and no added yield for channel-only work     |
 | Live report requests            | Serializes report families. Commands use shared client access. Instrument updates defer | Shared client borrows span loop iterations and end before deferred instruments flush | Hold a report pending while exercising the real callback route. Prove access safety and subsequent progress |
 | Live normal stop                | Residual deadline and final buffered dispatch. Standalone runner retains channels       | Report futures drop before deferred-instrument flush and client disconnection        | Pending-report completion, timeout, and shutdown cancellation preserve ordering                             |
 | Live fatal failure and disposal | Node shutdown handles failure. Disposal clears without delivery                         | Kernel disposal precedes retained-runner release and guarded clearing                | Stop-generated work is discarded. External roots still reject clearing                                      |
@@ -589,7 +589,7 @@ Boundary changes require exact sequence assertions for:
 - Live startup reconciliation: a callback admitted before a mass status runs before its first
   correction, and the callbacks of each step run before the next step publishes.
 - Same-timestamp timers and callback-generated commands before the next timer or time advance.
-- Continuation across bounded passes, live stop eligibility, and unchanged channel-only scheduling.
+- Continuation across bounded passes, live stop eligibility, and no added yield for channel-only work.
 - Normal stop-generated work versus fatal-abort discard, plus cleanup rejection while roots remain.
 - Rejection of queued delivery with standalone live startup before callback admission, while
   preserving synchronous standalone behavior and handle-driven shutdown of a running node.
@@ -674,7 +674,7 @@ Live data and execution event channels also preserve roots through mixed channel
 Backtests call the boundary drain after startup data-command batches, command and execution-event settlement,
 and timer handlers. Each callback pass processes a bounded number of slots. Settlement continues while
 callbacks or synchronous commands are pending before simulated time advances. Retained roots alone do not keep
-settlement running. Startup continues to leave trading commands queued until normal settlement.
+settlement running. Startup leaves trading commands queued until normal settlement.
 
 Backtests also run the [completed-operation turns](#completed-operation-boundaries).
 
@@ -796,7 +796,8 @@ route, moves a boundary, or selects queued delivery in another runtime must keep
 
 Public trading messages and their direct `dispatch()` path carry no callback context across threads. The
 synchronous queue owns its contexts privately. Live command channels use the envelopes described below.
-Runtime drains alone prove neither live lifecycle integration nor backend parity.
+When a change adds a route or boundary, runtime drains alone prove neither live lifecycle integration
+nor backend parity.
 
 ### Shared enforcement points
 
@@ -895,8 +896,8 @@ finish or discard pending work before resuming synchronous publication. Otherwis
 can overtake work queued before the change. `clear_callbacks` does not reset the selection.
 
 A runtime that selects queued delivery needs native and Python ownership support at its boundaries.
-The primitives and runtime drains alone prove neither runtime ownership safety nor native, direct,
-and dynamic callback parity.
+When a change adds a runtime or route, the primitives and runtime drains alone prove neither runtime
+ownership safety nor native, direct, and dynamic callback parity.
 
 ### Publication and admission
 
@@ -1335,7 +1336,8 @@ A command drain processes the batch collected at entry, in order. Commands enque
 sender by its handlers remain queued for a subsequent drain. Trading handlers can also capture deferred
 children: these run depth-first, in capture order, before the next command in the collected batch. Each
 child captures the root active at capture time, including a temporary nested context, rather than using
-the parent's context after its handler returns. Direct endpoint routing stays unchanged.
+the parent's context after its handler returns. Every command, including a child, goes to the direct
+endpoint it carries.
 
 A latched callback failure stops a command drain before the next command in its collected batch. Deferred
 children still run, because they complete their command. Commands that were not dispatched stay queued,
@@ -1419,7 +1421,7 @@ thread-local context registry capacity, and cleanup-queue storage remain outside
 
 The private limits are:
 
-- **Retained units**: At most 65,536. Each callback slot counts once, including reserved, cancelled, and in-flight slots.
+- **Retained units**: At most 65,536. Each admitted slot counts once, including reserved, ready, cancelled, and in-flight slots.
 - **Known storage**: At most 128 MiB per dispatcher thread.
 - **Callback chain**: At most 1,048,576 completed deliveries per root.
 
@@ -1427,9 +1429,29 @@ These limits are defensive safety fuses, not workload-sizing recommendations. Th
 callback chains. They do not establish a sustainable event rate or safe process-memory budget. The limits are
 internal and expose no user configuration.
 
+The dispatcher can cache one idle slot and one root allocation. Both count toward known storage.
+Only admitted slots count toward the retained-unit limit. To admit new work, the dispatcher can
+evict the idle slot and the cached root if no other work retains it. A new chain can reuse the
+root allocation when no other work retains it, with a fresh delivery budget.
+
+```mermaid
+flowchart TD
+    Reserve[Reserve callback] --> Root[Select an active, cached, or new root]
+    Root -->|Cache a new eligible root| IdleRoot[Cached root allocation]
+    IdleRoot -->|Reuse with a fresh budget| Root
+    Root --> Slot[Reserve a slot in the ordered queue]
+    IdleSlot[Cached empty slot] -->|Reuse when eligible| Slot
+    Slot -->|Commit boxed capture or cancel| Drain[Drain at a safe boundary]
+    Drain -->|Completed or cancelled| Retire[Retire slot]
+    Retire -->|Sole owner and no idle slot| IdleSlot
+```
+
+Admission can reuse storage when the queue is empty, the dispatcher is outside a drain, no root is
+active, and the cached root, if any, has no other owners.
+
 The first admission under queued delivery reserves queue capacity for the full retained-unit limit.
-A successful clear releases pending captures and retains the buffer and its known storage charge
-for reuse on that thread.
+A successful clear releases pending captures and the cache. It retains the preallocated buffer
+and its known storage charge for reuse on that thread.
 
 ### Included storage
 
@@ -1468,8 +1490,8 @@ arbitrary owned fields.
 ## Backend compatibility
 
 Private allocation guards reject overlapping checked access. **Unchecked access and enclosing
-engine/cache borrows remain outside those guards.** The contract does not guarantee parity between
-native, Python, and dynamic backends.
+engine/cache borrows remain outside those guards.** Beyond the requirements below, the contract does
+not guarantee parity between native, Python, and dynamic backends.
 
 Direct and dynamic backends must preserve the same callback ordering, exclusive component access,
 and lifecycle eligibility requirements. Facade effects remain synchronous. The
