@@ -711,11 +711,9 @@ pub(crate) enum ParsedOrderEvent {
 
 /// Inputs that the consumption-loop dispatcher hands to
 /// [`parse_lighter_order_event`] for an acknowledged `Pending` or `Open`
-/// frame. The dispatcher precomputes the accept/trigger gates and the
-/// modify-detection diff against
-/// [`crate::websocket::dispatch::WsDispatchState::order_snapshots`]. The parser
-/// uses the flags to pick the correct typed event without dispatch state
-/// lookups.
+/// frame. The dispatcher precomputes the acceptance and trigger flags and
+/// compares the frame with the stored order snapshot. The parser uses the
+/// flags to pick the event without reading dispatch state.
 ///
 /// `shape_changed` compares quantity, price, and trigger price with the stored
 /// snapshot and is meaningful only after `OrderAccepted` has been emitted.
@@ -1019,8 +1017,8 @@ pub(crate) fn order_updated_from_shape(
 ///
 /// Returns `Ok(None)` if the trade does not involve `account_index` (the
 /// venue forwards crossed pairs the account is not part of on the same
-/// channel). The caller dedupes by `TradeId` against
-/// `WsDispatchState::seen_trade_ids` to drop repeats on reconnect.
+/// channel). The caller deduplicates by `TradeId` to drop repeats on
+/// reconnect.
 ///
 /// # Errors
 ///

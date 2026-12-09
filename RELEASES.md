@@ -100,6 +100,7 @@ Released on TBD (UTC).
 - Fixed Kalshi market data stalls during periodic metadata refresh (#5726), thanks for reporting @wangschien
 - Fixed Kalshi order submissions denied during account recovery (#5811), thanks for reporting @wangschien
 - Fixed Kalshi cold startup accepting cash updated in an earlier second than a fill during startup
+- Fixed Lighter order creates stuck after another transaction consumes their nonce (#5867), thanks for reporting @aaurix
 - Fixed OKX REST order amendments retrying after ambiguous HTTP failures
 - Fixed Polymarket stale tick sizes after Gamma refreshes, reconnects, and resets (#5776), thanks @SoYuCry
 - Fixed Polymarket market orders using stale ticks and market BUY sizing that understated taker fees

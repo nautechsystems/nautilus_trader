@@ -85,6 +85,7 @@ pub enum NautilusWsMessage {
         connection_epoch: u64,
         tx_hash: Option<String>,
         code: i64,
+        metadata: SendTxResponseMetadata,
     },
     SendTxRejected {
         connection_epoch: u64,
@@ -99,6 +100,7 @@ pub enum NautilusWsMessage {
         code: i64,
         message: String,
         tx_hashes: Vec<String>,
+        metadata: SendTxResponseMetadata,
     },
     AccountTx {
         connection_epoch: u64,
@@ -118,44 +120,44 @@ pub enum NautilusWsMessage {
 
 impl NautilusWsMessage {
     #[must_use]
-    pub(crate) fn with_connection_epoch(self, connection_epoch: u64) -> Self {
-        match self {
-            Self::AccountTx { txs, .. } => Self::AccountTx {
-                connection_epoch,
-                txs,
-            },
-            Self::SendTxAck { tx_hash, code, .. } => Self::SendTxAck {
-                connection_epoch,
-                tx_hash,
-                code,
-            },
-            Self::SendTxRejected {
-                source,
-                code,
-                message,
-                tx_hash,
+    pub(crate) fn with_connection_epoch(mut self, connection_epoch: u64) -> Self {
+        match &mut self {
+            Self::AccountTx {
+                connection_epoch: epoch,
                 ..
-            } => Self::SendTxRejected {
-                connection_epoch,
-                source,
-                code,
-                message,
-                tx_hash,
-            },
-            Self::SendTxBatchResult {
-                id,
-                code,
-                message,
-                tx_hashes,
+            }
+            | Self::SendTxAck {
+                connection_epoch: epoch,
                 ..
-            } => Self::SendTxBatchResult {
-                connection_epoch,
-                id,
-                code,
-                message,
-                tx_hashes,
-            },
-            other => other,
+            }
+            | Self::SendTxRejected {
+                connection_epoch: epoch,
+                ..
+            }
+            | Self::SendTxBatchResult {
+                connection_epoch: epoch,
+                ..
+            } => *epoch = connection_epoch,
+            _ => {}
+        }
+
+        self
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SendTxResponseMetadata {
+    pub predicted_execution_time_ms: Option<i64>,
+    pub volume_quota_remaining: Option<i64>,
+    pub remaining_send_tx: Option<i64>,
+}
+
+impl SendTxResponseMetadata {
+    pub(super) fn from_json(value: &serde_json::Value) -> Self {
+        Self {
+            predicted_execution_time_ms: value["predicted_execution_time_ms"].as_i64(),
+            volume_quota_remaining: value["volume_quota_remaining"].as_i64(),
+            remaining_send_tx: value["remaining_send_tx"].as_i64(),
         }
     }
 }
@@ -484,6 +486,41 @@ pub struct LighterWsTx {
     pub hash: String,
     pub status: LighterTxStatus,
     pub event_info: String,
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_tx_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tx_type: Option<u8>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_tx_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub account_index: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_tx_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub api_key_index: Option<u8>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_tx_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub nonce: Option<i64>,
+}
+
+fn deserialize_tx_number<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: TryFrom<i64>,
+{
+    Ok(serde_json::Value::deserialize(deserializer)?
+        .as_i64()
+        .and_then(|value| T::try_from(value).ok()))
 }
 
 /// A venue WebSocket data or account frame.

@@ -144,7 +144,7 @@ use crate::{
         tx::{
             ApproveIntegratorTxInfo, CancelAllOrdersTxInfo, CancelOrderTxInfo,
             CreateGroupedOrdersTxInfo, CreateOrderTxInfo, L2TxAttributes, ModifyOrderTxInfo,
-            OrderInfo, TxContext, TxInfoJson, UpdateLeverageTxInfo, sign_tx,
+            OrderInfo, TX_HASH_BYTES, TxContext, TxInfoJson, UpdateLeverageTxInfo, sign_tx,
         },
     },
     websocket::{
@@ -736,6 +736,7 @@ impl LighterExecutionClient {
 
         let stale = self.dispatch.take_pending_sendtx();
         warn_pending_sendtx_unknown(&stale, "session shutdown");
+        self.dispatch.clear_unanswered_creates();
         self.nonce_recovery_inflight.store(false, Ordering::Release);
 
         if !self.shutdown_errors.is_empty() {
@@ -1495,6 +1496,7 @@ impl LighterExecutionClient {
                                             spawn_order_probe(pending, context.clone(), true);
                                         }
                                     }
+                                    dispatch.retain_unanswered_creates(stale);
                                 }
 
                                 if let Some(credential) = &credential_for_loop {
@@ -1536,10 +1538,10 @@ impl LighterExecutionClient {
                             Some(message @ (NautilusWsMessage::SendTxAck { .. } | NautilusWsMessage::SendTxBatchResult { .. })) => {
                                 let account_index = credential_for_loop.as_ref().map(|c| c.account_index());
                                 let acked = match message {
-                                    NautilusWsMessage::SendTxAck { connection_epoch, tx_hash, code } => {
+                                    NautilusWsMessage::SendTxAck { connection_epoch, tx_hash, code, .. } => {
                                         handle_send_tx_ack_for_connection(&dispatch, account_index, connection_epoch, code, tx_hash.as_deref()).into_iter().collect()
                                     }
-                                    NautilusWsMessage::SendTxBatchResult { connection_epoch, id, code, message, tx_hashes } => {
+                                    NautilusWsMessage::SendTxBatchResult { connection_epoch, id, code, message, tx_hashes, .. } => {
                                         let (acked, resync) = handle_send_tx_batch_result(
                                             &dispatch, &emitter, account_index, connection_epoch,
                                             clock_for_loop.get_time_ns(), &id, code, &message, &tx_hashes,
@@ -3530,6 +3532,29 @@ impl FanoutDispatchContext {
                             continue;
                         }
 
+                        if tx.status == LighterTxStatus::Executed {
+                            let matches = tx_hash_matches(&tx.hash, &tx_hash)
+                                && tx.tx_type == LighterTxType::CancelAllOrders as u8
+                                && tx.account_index == self.credential.account_index()
+                                && tx.api_key_index == context.api_key_index
+                                && tx.nonce == context.nonce;
+                            anyhow::ensure!(
+                                !require_execution || matches,
+                                "Lighter scheduled cancellation transaction identity mismatch",
+                            );
+
+                            if matches {
+                                reject_superseded_creates(
+                                    &self.dispatch,
+                                    &self.emitter,
+                                    context.api_key_index,
+                                    context.nonce,
+                                    &tx_hash,
+                                    self.clock.get_time_ns(),
+                                );
+                            }
+                        }
+
                         let event = parse_acked_tx_event(&tx.event_info).with_context(|| {
                             format!("failed to parse Lighter account cancellation transaction {tx_hash} event")
                         })?;
@@ -3540,15 +3565,6 @@ impl FanoutDispatchContext {
                             event.app_error,
                         );
 
-                        anyhow::ensure!(
-                            !require_execution
-                                || (tx_hash_matches(&tx.hash, &tx_hash)
-                                    && tx.tx_type == LighterTxType::CancelAllOrders as u8
-                                    && tx.account_index == self.credential.account_index()
-                                    && tx.api_key_index == self.credential.api_key_index()
-                                    && tx.nonce == context.nonce),
-                            "Lighter scheduled cancellation transaction identity mismatch",
-                        );
                         return Ok(tx_hash.clone());
                     }
                     Err(LighterHttpError::Venue { code: 21500, .. }) => {}
@@ -4796,6 +4812,7 @@ async fn run_acked_action_probe(pending: &PendingSendTx, context: &AckedOrderPro
     let result = if let PendingSendTxKind::Cancel {
         client_order_id, ..
     } = pending.kind
+        && !action_can_settle_create(pending, context)
     {
         let Some(token) = context.dispatch.pending_cancel_token(
             &client_order_id,
@@ -4812,7 +4829,11 @@ async fn run_acked_action_probe(pending: &PendingSendTx, context: &AckedOrderPro
             result = probe_acked_action(pending, context) => result,
         }
     } else {
-        probe_acked_action(pending, context).await
+        tokio::select! {
+            biased;
+            () = context.cancellation_token.cancelled() => return,
+            result = probe_acked_action(pending, context) => result,
+        }
     };
 
     if let Err(e) = result {
@@ -4835,11 +4856,12 @@ struct AckedOrderProbeContext {
 }
 
 fn handle_account_tx(connection_epoch: u64, txs: &[LighterWsTx], context: &AckedOrderProbeContext) {
-    if connection_epoch != context.connection_epoch.load(Ordering::Acquire) {
-        return;
-    }
-
     for tx in txs {
+        apply_create_supersession(tx, context);
+        if connection_epoch != context.connection_epoch.load(Ordering::Acquire) {
+            continue;
+        }
+
         let Some(pending) = context.dispatch.pending_modify_by_hash(&tx.hash) else {
             continue;
         };
@@ -4898,6 +4920,82 @@ fn handle_account_tx(connection_epoch: u64, txs: &[LighterWsTx], context: &Acked
     }
 }
 
+fn apply_create_supersession(tx: &LighterWsTx, context: &AckedOrderProbeContext) {
+    let Some((api_key_index, nonce)) = tx.api_key_index.zip(tx.nonce) else {
+        return;
+    };
+
+    if tx.status != LighterTxStatus::Executed
+        || tx.account_index != Some(context.credential.account_index())
+        || !matches!(tx.tx_type, Some(kind) if [
+            LighterTxType::CreateOrder as u8,
+            LighterTxType::CreateGroupedOrders as u8,
+            LighterTxType::CancelOrder as u8,
+            LighterTxType::CancelAllOrders as u8,
+            LighterTxType::ModifyOrder as u8,
+        ].contains(&kind))
+    {
+        return;
+    }
+
+    let hash = tx
+        .hash
+        .strip_prefix("0x")
+        .or_else(|| tx.hash.strip_prefix("0X"))
+        .unwrap_or(&tx.hash);
+
+    if hash.len() == TX_HASH_BYTES * 2 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        reject_superseded_creates(
+            &context.dispatch,
+            &context.emitter,
+            api_key_index,
+            nonce,
+            hash,
+            context.clock.get_time_ns(),
+        );
+    }
+}
+
+fn reject_superseded_creates(
+    dispatch: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    api_key_index: u8,
+    nonce: i64,
+    executed_hash: &str,
+    ts_event: UnixNanos,
+) {
+    let unanswered = dispatch.take_unanswered_creates(api_key_index, nonce);
+    if unanswered.is_empty() {
+        return;
+    }
+
+    let _events = dispatch.order_events.lock();
+
+    for tx in unanswered {
+        if tx_hash_matches(&tx.tx_hash, executed_hash)
+            || tx.kind.creates().any(|(order, index)| {
+                !dispatch.create_submission_is_pending(&order.client_order_id(), index, nonce)
+            })
+        {
+            continue;
+        }
+
+        for (order, index) in tx.kind.creates() {
+            reject_create_order(
+                dispatch,
+                emitter,
+                order,
+                index,
+                nonce,
+                "Lighter create not applied: another transaction executed at its nonce",
+                ts_event,
+                false,
+                None,
+            );
+        }
+    }
+}
+
 fn confirm_executed_modify(order: &LighterOrder, context: &AckedOrderProbeContext) -> bool {
     let venue_order_id = VenueOrderId::new(&order.order_id);
 
@@ -4926,7 +5024,8 @@ async fn probe_acked_action(
 ) -> anyhow::Result<()> {
     let (client_order_id, _) = acked_action_identity(pending)?;
     for attempt in 1..=ACKED_ORDER_PROBE_ATTEMPTS {
-        if !acked_action_is_pending(pending, context) {
+        if !acked_action_is_pending(pending, context) && !action_can_settle_create(pending, context)
+        {
             return Ok(());
         }
 
@@ -5199,6 +5298,14 @@ fn acked_action_is_pending(pending: &PendingSendTx, context: &AckedOrderProbeCon
     }
 }
 
+fn action_can_settle_create(pending: &PendingSendTx, context: &AckedOrderProbeContext) -> bool {
+    context.dispatch.has_other_unanswered_create(
+        pending.api_key_index,
+        pending.nonce,
+        &pending.tx_hash,
+    )
+}
+
 async fn resolve_acked_action(
     pending: &PendingSendTx,
     context: &AckedOrderProbeContext,
@@ -5214,10 +5321,21 @@ async fn resolve_acked_action(
         "Lighter transaction lookup did not match acknowledged action identity"
     );
 
+    if tx.status == LighterTxStatus::Executed {
+        reject_superseded_creates(
+            &context.dispatch,
+            &context.emitter,
+            pending.api_key_index,
+            pending.nonce,
+            &pending.tx_hash,
+            context.clock.get_time_ns(),
+        );
+    }
+
     let is_modify = tx_type == LighterTxType::ModifyOrder;
 
     if !acked_action_is_pending(pending, context) {
-        return Ok(true);
+        return Ok(!action_can_settle_create(pending, context));
     }
 
     if let Some(detail) = tx_application_error(tx.status, &tx.event_info)? {
@@ -5708,6 +5826,7 @@ async fn probe_acked_create(
         client_order_index,
         connection_epoch,
         nonce,
+        api_key_index,
         ..
     } = probe;
 
@@ -5725,15 +5844,19 @@ async fn probe_acked_create(
             return Ok(());
         }
 
-        if !context.dispatch.create_submission_is_pending(
+        let pending = context.dispatch.create_submission_is_pending(
             &client_order_id,
             *client_order_index,
             *nonce,
-        ) {
-            return Ok(());
-        }
+        );
+        let resolved =
+            !pending || (!unanswered && probe_acked_create_report(probe, context, attempt).await);
 
-        if !unanswered && probe_acked_create_report(probe, context, attempt).await {
+        if resolved
+            && !context
+                .dispatch
+                .has_other_unanswered_create(*api_key_index, *nonce, &probe.tx_hash)
+        {
             return Ok(());
         }
 
@@ -5889,12 +6012,8 @@ async fn probe_acked_create_tx(
 
     let executed = tx.status == LighterTxStatus::Executed;
     let unanswered_execution = unanswered && executed;
-    if unanswered_execution {
-        let _ = context.dispatch.nonce_manager.sync_from_venue(
-            context.credential.account_index(),
-            *api_key_index,
-            nonce.saturating_add(1),
-        );
+    if executed {
+        apply_executed_create_receipt(probe, context);
     }
 
     // Serde also accepts positional arrays for derived structs
@@ -5952,6 +6071,25 @@ async fn probe_acked_create_tx(
     }
 
     Ok(ControlFlow::Continue(executed))
+}
+
+fn apply_executed_create_receipt(probe: &AckedOrderProbe, context: &AckedOrderProbeContext) {
+    if probe.connection_epoch.is_none() {
+        let _ = context.dispatch.nonce_manager.sync_from_venue(
+            context.credential.account_index(),
+            probe.api_key_index,
+            probe.nonce.saturating_add(1),
+        );
+    }
+
+    reject_superseded_creates(
+        &context.dispatch,
+        &context.emitter,
+        probe.api_key_index,
+        probe.nonce,
+        &probe.tx_hash,
+        context.clock.get_time_ns(),
+    );
 }
 
 fn parse_create_receipt(
@@ -12687,7 +12825,6 @@ mod tests {
             },
         },
         http::models::{LighterNextNonce, LighterOrders, LighterTx},
-        signing::tx::TX_HASH_BYTES,
     };
 
     const TEST_PRIVATE_KEY: &str =
@@ -21361,10 +21498,10 @@ mod tests {
                 drain_events(&mut rig.rx).is_empty(),
                 "unconfirmed amend fill must wait"
             );
-            assert!(
-                !rig.dispatch
-                    .seen_trade_ids
-                    .contains(&parse_lighter_trade_id(&trade).unwrap())
+            assert_eq!(
+                rig.dispatch
+                    .trade_source(parse_lighter_trade_id(&trade).unwrap()),
+                None,
             );
         }
 
@@ -21756,7 +21893,7 @@ mod tests {
 
         assert!(drain_events(&mut rig.rx).is_empty());
         assert!(!rig.dispatch.accepted_was_emitted(&rig.cloid));
-        assert!(!rig.dispatch.seen_trade_ids.contains(&trade_id));
+        assert_eq!(rig.dispatch.trade_source(trade_id), None);
         assert!(
             !rig.dispatch
                 .order_identity(&rig.cloid)
@@ -21806,7 +21943,10 @@ mod tests {
         assert_eq!(actual.commission, Some(Money::from("0.00880109 USDC")));
         assert_eq!(actual.info, None);
         assert_eq!(actual.causation_id, None);
-        assert!(rig.dispatch.seen_trade_ids.contains(&trade_id));
+        assert_eq!(
+            rig.dispatch.trade_source(trade_id),
+            Some(TradeDedupSource::Live)
+        );
     }
 
     #[rstest]
@@ -21848,10 +21988,10 @@ mod tests {
             .count();
 
         assert_eq!(fills, 1);
-        assert!(
+        assert_eq!(
             rig.dispatch
-                .seen_trade_ids
-                .contains(&parse_lighter_trade_id(&original).unwrap())
+                .trade_source(parse_lighter_trade_id(&original).unwrap()),
+            Some(TradeDedupSource::Live),
         );
     }
 
@@ -21965,10 +22105,10 @@ mod tests {
             UnixNanos::from(4),
         );
         assert!(drain_events(&mut rig.rx).is_empty());
-        assert!(
-            !rig.dispatch
-                .seen_trade_ids
-                .contains(&parse_lighter_trade_id(&trade).unwrap())
+        assert_eq!(
+            rig.dispatch
+                .trade_source(parse_lighter_trade_id(&trade).unwrap()),
+            None,
         );
 
         let pending = PendingSendTx {
@@ -22007,6 +22147,10 @@ mod tests {
                             LighterTxStatus::Failed
                         },
                         event_info: String::new(),
+                        tx_type: None,
+                        account_index: None,
+                        api_key_index: None,
+                        nonce: None,
                     }],
                     &context,
                 );
@@ -22090,10 +22234,10 @@ mod tests {
         );
         assert_eq!(rig.dispatch.pending_modify_nonce(&rig.cloid), None);
         assert_eq!(rig.dispatch.pending_cancel_nonce(&rig.cloid), None);
-        assert!(
+        assert_eq!(
             rig.dispatch
-                .seen_trade_ids
-                .contains(&parse_lighter_trade_id(&trade).unwrap())
+                .trade_source(parse_lighter_trade_id(&trade).unwrap()),
+            Some(TradeDedupSource::Live),
         );
     }
 
@@ -22238,7 +22382,7 @@ mod tests {
 
         assert!(withheld.reports.is_empty());
         assert!(!withheld.covers_window);
-        assert!(!client.dispatch.seen_trade_ids.contains(&fill.trade_id));
+        assert_eq!(client.dispatch.trade_source(fill.trade_id), None);
         confirm_modify_order(&pending, &acked_probe_context(&client), &raw).unwrap();
         let events = drain_events(&mut rx);
         assert_eq!(events.len(), 2);
@@ -22283,7 +22427,10 @@ mod tests {
 
         assert!(still_withheld.reports.is_empty());
         assert!(!still_withheld.covers_window);
-        assert!(client.dispatch.seen_trade_ids.contains(&fill.trade_id));
+        assert_eq!(
+            client.dispatch.trade_source(fill.trade_id),
+            Some(TradeDedupSource::Live)
+        );
         cache.borrow_mut().update_order(&update).unwrap();
         assert!(order_shape_pending(&client.core, &client.dispatch, &cloid));
         cache.borrow_mut().update_order(&delivered_fill).unwrap();
@@ -22686,11 +22833,7 @@ mod tests {
             events.is_empty(),
             "foreign trade must produce no event, was {events:?}"
         );
-        assert!(
-            !rig.dispatch
-                .seen_trade_ids
-                .contains(&TradeId::new("19209006902"),)
-        );
+        assert_eq!(rig.dispatch.trade_source(TradeId::new("19209006902")), None);
     }
 
     #[rstest]
@@ -23552,6 +23695,95 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::matching_hash(false, 'A', [true, true])]
+    #[case::already_confirmed(true, 'b', [false, true])]
+    #[case::different_transaction(false, 'b', [false, false])]
+    fn grouped_create_supersession_uses_the_transaction_identity(
+        #[case] one_leg_confirmed: bool,
+        #[case] executed_hash_digit: char,
+        #[case] expected_pending: [bool; 2],
+    ) {
+        let (client, cache, mut rx) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let mut factory = test_order_factory();
+        let nonce = TEST_SUBMISSION_NONCE;
+
+        let orders = ["O-GROUP-FIRST", "O-GROUP-SECOND"].map(|id| {
+            let order = test_limit_order(&mut factory, instrument_id, id);
+            let index = client.dispatch.register_create_identity(&order).unwrap();
+            (order, index)
+        });
+
+        client.dispatch.enqueue_pending_sendtx(PendingSendTx {
+            batch_id: None,
+            connection_epoch: 0,
+            kind: PendingSendTxKind::CreateGroup {
+                orders: orders.to_vec(),
+            },
+            submitted_at: UnixNanos::default(),
+            nonce,
+            nonce_allocation_id: 0,
+            api_key_index: TEST_API_KEY_INDEX,
+            tx_hash: "a".repeat(TX_HASH_BYTES * 2),
+        });
+
+        let drained = client.dispatch.drain_pending_sendtx(0);
+        client.dispatch.retain_unanswered_creates(drained);
+
+        if one_leg_confirmed {
+            let (order, index) = &orders[0];
+            assert!(client.dispatch.observe_create_submission(
+                &order.client_order_id(),
+                *index,
+                nonce,
+                VenueOrderId::new("281476929510557"),
+            ));
+        }
+
+        let context = acked_probe_context(&client);
+
+        let proof = LighterWsTx {
+            hash: format!(
+                "0X{}",
+                executed_hash_digit.to_string().repeat(TX_HASH_BYTES * 2)
+            ),
+            status: LighterTxStatus::Executed,
+            event_info: String::new(),
+            tx_type: Some(LighterTxType::CancelAllOrders as u8),
+            account_index: Some(TEST_ACCOUNT_INDEX_I64),
+            api_key_index: Some(TEST_API_KEY_INDEX),
+            nonce: Some(nonce),
+        };
+
+        apply_create_supersession(&proof, &context);
+        apply_create_supersession(&proof, &context);
+
+        let rejected: Vec<_> = drain_events(&mut rx)
+            .into_iter()
+            .map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Rejected(event)) => event.client_order_id,
+                other => panic!("unexpected execution event: {other:?}"),
+            })
+            .collect();
+
+        let expected_rejected = if expected_pending == [false, false] {
+            vec![orders[0].0.client_order_id(), orders[1].0.client_order_id()]
+        } else {
+            Vec::new()
+        };
+
+        assert_eq!(rejected, expected_rejected);
+        assert_eq!(
+            orders.map(|(order, index)| {
+                client
+                    .dispatch
+                    .create_submission_is_pending(&order.client_order_id(), index, nonce)
+            }),
+            expected_pending,
+        );
+    }
+
     fn failed_modify_tx(pending: &PendingSendTx) -> LighterTx {
         LighterTx {
             code: 200,
@@ -23565,6 +23797,84 @@ mod tests {
             nonce: pending.nonce,
             api_key_index: pending.api_key_index,
         }
+    }
+
+    #[rstest]
+    #[case::cancel(LighterTxType::CancelOrder)]
+    #[case::modify(LighterTxType::ModifyOrder)]
+    #[tokio::test]
+    async fn acknowledged_action_receipt_settles_unanswered_create(#[case] tx_type: LighterTxType) {
+        let (client, cache, mut rx) = create_execution_client();
+        let instrument = register_test_instrument(&client, &cache);
+        let original = test_limit_order(&mut test_order_factory(), instrument, "O-UNANSWERED");
+        let cloid = original.client_order_id();
+        let nonce = TEST_SUBMISSION_NONCE;
+        let index = enqueue_create(&client, &original, nonce);
+        client
+            .dispatch
+            .retain_unanswered_creates(client.dispatch.drain_pending_sendtx(0));
+
+        let action_id = ClientOrderId::from("O-ACTION");
+        let venue_id = VenueOrderId::from("789");
+
+        if tx_type == LighterTxType::CancelOrder {
+            enqueue_cancel_pending(
+                &client,
+                instrument,
+                action_id,
+                venue_id,
+                nonce,
+                UUID4::new(),
+            );
+        } else {
+            enqueue_modify(&client, instrument, action_id, venue_id, nonce);
+        }
+
+        let mut action = client.dispatch.pop_pending_sendtx_head().unwrap();
+        action.tx_hash = "b".repeat(TX_HASH_BYTES * 2);
+        client.dispatch.clear_pending_order_action(&action_id);
+
+        let tx = LighterTx {
+            tx_type: tx_type as u8,
+            status: LighterTxStatus::Pending,
+            event_info: r#"{"ae":""}"#.to_owned(),
+            ..failed_modify_tx(&action)
+        };
+
+        let mut context = acked_probe_context(&client);
+
+        assert!(
+            !resolve_acked_action(&action, &context, tx.clone())
+                .await
+                .unwrap()
+        );
+        assert!(drain_events(&mut rx).is_empty());
+        assert!(
+            client
+                .dispatch
+                .create_submission_is_pending(&cloid, index, nonce)
+        );
+
+        let (http_client, server) = spawn_create_probe_server(&LighterTx {
+            status: LighterTxStatus::Executed,
+            ..tx
+        })
+        .await;
+
+        context.http_client = http_client;
+        run_acked_action_probe(&action, &context).await;
+        server.abort();
+
+        let events = drain_events(&mut rx);
+        assert!(
+            matches!(events.as_slice(), [ExecutionEvent::Order(OrderEventAny::Rejected(event))] if event.client_order_id == cloid),
+            "expected only a rejection of {cloid}, received {events:?}"
+        );
+        assert!(
+            !client
+                .dispatch
+                .create_submission_is_pending(&cloid, index, nonce)
+        );
     }
 
     #[rstest]
@@ -23785,6 +24095,10 @@ mod tests {
                 hash: hash.to_owned(),
                 status,
                 event_info: event_info.to_owned(),
+                tx_type: None,
+                account_index: None,
+                api_key_index: None,
+                nonce: None,
             }],
             &acked_probe_context(&client),
         );
@@ -23835,6 +24149,10 @@ mod tests {
                 hash: format!("hash{nonce_a:02x}"),
                 status,
                 event_info: String::new(),
+                tx_type: None,
+                account_index: None,
+                api_key_index: None,
+                nonce: None,
             }],
             &acked_probe_context(&client),
         );
@@ -24227,6 +24545,79 @@ mod tests {
         assert!(!client.dispatch.accepted_was_emitted(&cloid));
         assert!(!client.dispatch.venue_id_map.contains_key(&cloid));
         assert!(drain_events(&mut rx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn acknowledged_replacement_receipt_settles_unanswered_create_after_acceptance() {
+        let (client, cache, mut rx) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let mut factory = test_order_factory();
+        let nonce = TEST_SUBMISSION_NONCE;
+        let original = test_limit_order(&mut factory, instrument_id, "O-ORIGINAL");
+        let original_index = enqueue_create(&client, &original, nonce);
+        let drained = client.dispatch.drain_pending_sendtx(0);
+        client.dispatch.retain_unanswered_creates(drained);
+
+        let replacement = test_limit_order(&mut factory, instrument_id, "O-REPLACEMENT");
+        let replacement_index = enqueue_create(&client, &replacement, nonce);
+        let mut submitted = client
+            .dispatch
+            .remove_pending_sendtx_by_nonce(0, nonce)
+            .unwrap();
+        submitted.tx_hash = "b".repeat(TX_HASH_BYTES * 2);
+        let probe = AckedOrderProbe::from_pending(&submitted).unwrap();
+        let venue_id = VenueOrderId::new("281476929510558");
+        assert!(client.dispatch.observe_create_submission(
+            &replacement.client_order_id(),
+            replacement_index,
+            nonce,
+            venue_id,
+        ));
+
+        let receipt = LighterTx {
+            code: 200,
+            message: None,
+            hash: submitted.tx_hash,
+            tx_type: LighterTxType::CreateOrder as u8,
+            info: serde_json::json!({"ClientOrderIndex": replacement_index}).to_string(),
+            event_info: r#"{"ae":""}"#.to_owned(),
+            status: LighterTxStatus::Executed,
+            account_index: TEST_ACCOUNT_INDEX_I64,
+            nonce,
+            api_key_index: TEST_API_KEY_INDEX,
+        };
+
+        let (http_client, server) = spawn_create_probe_server(&receipt).await;
+        let mut context = acked_probe_context(&client);
+        context.http_client = http_client;
+        let result = probe_acked_create(&probe, &context).await;
+        server.abort();
+        let _ = server.await;
+        result.unwrap();
+
+        let events = drain_events(&mut rx);
+
+        let [ExecutionEvent::Order(OrderEventAny::Rejected(event))] = events.as_slice() else {
+            panic!("expected exactly one superseded create rejection");
+        };
+
+        assert_eq!(event.client_order_id, original.client_order_id());
+        assert_eq!(
+            event.reason.as_str(),
+            "Lighter create not applied: another transaction executed at its nonce",
+        );
+        assert!(!event.due_post_only);
+        assert!(!client.dispatch.create_submission_is_pending(
+            &original.client_order_id(),
+            original_index,
+            nonce
+        ));
+        assert_eq!(
+            client
+                .dispatch
+                .lookup_venue_order_id(&replacement.client_order_id()),
+            Some(venue_id)
+        );
     }
 
     async fn spawn_create_probe_server(
@@ -26876,7 +27267,7 @@ mod tests {
                 .cloid_map
                 .contains_key(&frame.client_order_index)
         );
-        assert!(!rig.dispatch.order_snapshots.contains_key(&rig.cloid));
+        assert_eq!(rig.dispatch.snapshot_for(&rig.cloid), None);
         assert!(identity.has_publication());
         assert!(
             rig.dispatch
@@ -28320,6 +28711,10 @@ mod tests {
                     hash: pending.tx_hash.clone(),
                     status: LighterTxStatus::Executed,
                     event_info: String::new(),
+                    tx_type: None,
+                    account_index: None,
+                    api_key_index: None,
+                    nonce: None,
                 }],
                 &acked_probe_context(&client),
             );
@@ -28623,6 +29018,10 @@ mod tests {
                     hash: tx.hash,
                     status: tx.status,
                     event_info: tx.event_info,
+                    tx_type: None,
+                    account_index: None,
+                    api_key_index: None,
+                    nonce: None,
                 }],
                 &context,
             );

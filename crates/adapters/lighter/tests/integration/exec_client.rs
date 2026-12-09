@@ -125,7 +125,7 @@ use crate::{
             LIGHTER_VENUE, SCHEDULED_CANCEL_REQUEST_TIMEOUT,
         },
         credential::Credential,
-        enums::{LighterDeployment, LighterEnvironment},
+        enums::{LighterDeployment, LighterEnvironment, LighterTxType},
     },
     config::LighterExecutionClientConfig,
     execution::{ACKED_ORDER_LOOKUP_DELAY, BatchOrderPlan, LighterExecutionClient},
@@ -3792,6 +3792,128 @@ async fn test_reconnect_checks_unanswered_create_receipt(
     assert_eq!(state.active_orders_calls.load(Ordering::Relaxed), 0);
     assert_eq!(state.trades_calls.load(Ordering::Relaxed), 0);
     client.disconnect().await.expect("disconnect");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_reconnect_rejects_create_superseded_at_its_nonce() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.unwrap();
+
+    let original = make_limit_order(
+        "O-UNANSWERED",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Ioc,
+        false,
+        false,
+    );
+    let original_id = original.client_order_id();
+    let original_index = client.dispatch.derive_client_order_index(&original_id);
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    state.close_after_next_frame.store(true, Ordering::Release);
+    cache_order(&cache, original.clone());
+    client.submit_order(submit_command(&original)).unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(event)) if event.client_order_id == original_id,
+    ));
+    await_tx_calls(&state, 3).await;
+
+    let replacement = make_limit_order(
+        "O-REPLACEMENT",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    let replacement_id = replacement.client_order_id();
+    let replacement_index = client.dispatch.derive_client_order_index(&replacement_id);
+    cache_order(&cache, replacement.clone());
+    client.submit_order(submit_command(&replacement)).unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(event)) if event.client_order_id == replacement_id,
+    ));
+    await_send_tx_count(&state, 2).await;
+    let frames = state.send_txs().await;
+    let chain_id = state.chain_id.load(Ordering::Relaxed);
+    let original_info = send_tx_info(&frames[0]);
+    let replacement_info = send_tx_info(&frames[1]);
+    let nonce = original_info["Nonce"].as_i64().unwrap();
+    assert_eq!(replacement_info["Nonce"], nonce);
+    let original_hash = order_tx_hash(send_tx_type(&frames[0]), &original_info, chain_id);
+    let replacement_hash = order_tx_hash(send_tx_type(&frames[1]), &replacement_info, chain_id);
+    assert_ne!(original_hash, replacement_hash);
+
+    let proof = json!({
+        "type": "update/account_tx",
+        "channel": format!("account_tx:{TEST_ACCOUNT_INDEX}"),
+        "txs": [{
+            "type": send_tx_type(&frames[1]),
+            "status": 2,
+            "hash": replacement_hash,
+            "account_index": TEST_ACCOUNT_INDEX,
+            "api_key_index": TEST_API_KEY_INDEX,
+            "nonce": nonce,
+            "event_info": r#"{"ae":""}"#,
+        }],
+    });
+
+    for (field, value) in [
+        ("account_index", json!(TEST_ACCOUNT_INDEX + 1)),
+        ("api_key_index", json!(TEST_API_KEY_INDEX + 1)),
+        ("nonce", json!(nonce + 1)),
+        ("status", json!(1)),
+        ("type", json!(7)),
+        ("hash", json!("0x")),
+        ("nonce", json!("not a nonce")),
+    ] {
+        let mut unproven = proof.clone();
+        unproven["txs"][0][field] = value;
+        state.push_frame(&unproven);
+    }
+
+    let venue_id = VenueOrderId::new("281476929510556");
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": {"0": [account_all_orders_open_entry(
+            replacement_index,
+            venue_id.as_str(),
+            &replacement_index.to_string(),
+            TEST_ORDER_NONCE,
+        )]},
+    }));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Accepted(event))
+            if event.client_order_id == replacement_id && event.venue_order_id == venue_id,
+    ));
+    assert!(
+        client
+            .dispatch
+            .create_submission_is_pending(&original_id, original_index, nonce)
+    );
+
+    state.push_frame(&proof);
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Rejected(event))
+            if event.client_order_id == original_id
+                && event.reason.as_str() == "Lighter create not applied: another transaction executed at its nonce"
+                && !event.due_post_only,
+    ));
+    assert!(
+        !client
+            .dispatch
+            .create_submission_is_pending(&original_id, original_index, nonce)
+    );
+    assert_eq!(state.send_txs().await.len(), 2);
+    client.disconnect().await.unwrap();
 }
 
 #[rstest]
@@ -14456,6 +14578,79 @@ async fn test_scheduled_cancel_startup_waits_for_execution(#[case] status: i64) 
     client.disconnect().await.unwrap();
     assert!(client.pending_tasks_all_finished());
     assert_eq!(state.send_txs().await.len(), 1);
+}
+
+#[rstest]
+#[case::scheduled(true, false)]
+#[case::immediate(false, false)]
+#[case::executed_with_application_error(true, true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_account_cancel_receipt_settles_unanswered_create(
+    #[case] scheduled: bool,
+    #[case] application_error: bool,
+) {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.unwrap();
+    state.close_after_next_frame.store(true, Ordering::Release);
+    let (cloid, index, nonce) = submit_unanswered_ioc(&client, &mut rx, &cache, &state).await;
+    await_tx_calls(&state, 3).await;
+    assert!(
+        client
+            .dispatch
+            .create_submission_is_pending(&cloid, index, nonce)
+    );
+
+    if application_error {
+        state.tx_responses_by_nonce.lock().await.insert(
+            nonce,
+            json!({
+                "type": LighterTxType::CancelAllOrders as u8,
+                "status": 2,
+                "event_info": r#"{"ae":"rejected schedule"}"#,
+            }),
+        );
+    }
+
+    let result = if scheduled {
+        let context = client
+            .fanout_dispatch_context(client.credential.as_ref().unwrap())
+            .unwrap();
+        context.refresh_scheduled_cancel(420).await
+    } else {
+        client.cancel_all_orders_account().await.map(|_| ())
+    };
+
+    if application_error {
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .ends_with("failed: rejected schedule")
+        );
+    } else {
+        result.unwrap();
+    }
+
+    let frames = state.send_txs().await;
+    assert_eq!(frames.len(), 2);
+    let info = send_tx_info(&frames[1]);
+    let kind = send_tx_type(&frames[1]);
+    assert_eq!(kind, LighterTxType::CancelAllOrders as u8);
+    assert_eq!(info["Nonce"], nonce);
+    assert_eq!(info["TimeInForce"], u8::from(scheduled));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Rejected(event))
+            if event.client_order_id == cloid
+                && event.reason.as_str() == "Lighter create not applied: another transaction executed at its nonce"
+    ));
+    assert!(
+        !client
+            .dispatch
+            .create_submission_is_pending(&cloid, index, nonce)
+    );
+    client.disconnect().await.unwrap();
 }
 
 #[rstest]

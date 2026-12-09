@@ -60,7 +60,7 @@ use super::{
         AccountStream, ExecutionReport, LighterAsset, LighterPosition, LighterUserStats,
         LighterWsCandle, LighterWsChannel, LighterWsChannelKind, LighterWsFrame,
         LighterWsOrderBook, LighterWsRequest, LighterWsTx, NautilusWsMessage,
-        SendTxRejectionSource, TX_BATCH_ID_PREFIX, TX_ID_PREFIX,
+        SendTxRejectionSource, SendTxResponseMetadata, TX_BATCH_ID_PREFIX, TX_ID_PREFIX,
     },
     parse::{
         parse_ws_bar, parse_ws_funding_rate_update, parse_ws_index_price_update,
@@ -1158,6 +1158,7 @@ impl FeedHandler {
                         .get("tx_hash")
                         .and_then(|v| serde_json::from_value(v.clone()).ok())
                         .unwrap_or_default(),
+                    metadata: SendTxResponseMetadata::from_json(value),
                 }),
             );
         }
@@ -1246,6 +1247,7 @@ impl FeedHandler {
                                 connection_epoch: 0,
                                 tx_hash,
                                 code: 200,
+                                metadata: SendTxResponseMetadata::from_json(value),
                             }),
                         )
                     }
@@ -3458,6 +3460,10 @@ mod tests {
                     hash: "abc123".to_string(),
                     status: LighterTxStatus::Executed,
                     event_info: "{\"ae\":\"\"}".to_string(),
+                    tx_type: None,
+                    account_index: None,
+                    api_key_index: None,
+                    nonce: None,
                 }]
             );
         } else {
@@ -3930,13 +3936,38 @@ mod tests {
     }
 
     #[rstest]
-    #[case::ack(serde_json::json!({"type":"jsonapi/sendtxbatch","id":"tx-batch:abc","code":200,"tx_hash":["abc","def"]}), 200, "batch rejected", vec!["abc", "def"])]
-    #[case::error(serde_json::json!({"id":"tx-batch:abc","error":{"code":21104,"message":"invalid nonce"}}), 21104, "invalid nonce", vec![])]
+    #[case::ack(
+        serde_json::json!({
+            "type": "jsonapi/sendtxbatch",
+            "id": "tx-batch:abc",
+            "code": 200,
+            "tx_hash": ["abc", "def"],
+            "predicted_execution_time_ms": 1_751_465_475_i64,
+            "volume_quota_remaining": 122,
+            "remaining_send_tx": 9,
+        }),
+        200,
+        "batch rejected",
+        vec!["abc", "def"],
+        SendTxResponseMetadata {
+            predicted_execution_time_ms: Some(1_751_465_475),
+            volume_quota_remaining: Some(122),
+            remaining_send_tx: Some(9),
+        },
+    )]
+    #[case::error(
+        serde_json::json!({"id":"tx-batch:abc","error":{"code":21104,"message":"invalid nonce"}}),
+        21104,
+        "invalid nonce",
+        vec![],
+        SendTxResponseMetadata::default(),
+    )]
     fn batch_response_preserves_correlation_and_epoch(
         #[case] value: serde_json::Value,
         #[case] expected_code: i64,
         #[case] expected_message: &str,
         #[case] expected_hashes: Vec<&str>,
+        #[case] expected_metadata: SendTxResponseMetadata,
     ) {
         let mut handler = make_handler_with_account();
         let (matched, message) = handler.handle_control_value(&value);
@@ -3949,32 +3980,65 @@ mod tests {
                 code,
                 message,
                 tx_hashes,
+                metadata,
             } => {
                 assert_eq!(connection_epoch, 7);
                 assert_eq!(id, "tx-batch:abc");
                 assert_eq!(code, expected_code);
                 assert_eq!(message, expected_message);
                 assert_eq!(tx_hashes, expected_hashes);
+                assert_eq!(metadata, expected_metadata);
             }
             message => panic!("expected batch response, was {message:?}"),
         }
     }
 
     #[rstest]
-    fn handle_control_text_sendtx_success_emits_typed_ack() {
+    #[case::complete(
+        serde_json::json!(1_751_465_474_i64),
+        serde_json::json!(123),
+        SendTxResponseMetadata {
+            predicted_execution_time_ms: Some(1_751_465_474),
+            volume_quota_remaining: Some(123),
+            remaining_send_tx: Some(0),
+        },
+    )]
+    #[case::malformed_optional_fields(
+        serde_json::json!("1751465474"),
+        serde_json::Value::Null,
+        SendTxResponseMetadata {
+            remaining_send_tx: Some(0),
+            ..Default::default()
+        },
+    )]
+    fn handle_control_text_sendtx_success_emits_typed_ack(
+        #[case] execution_time: serde_json::Value,
+        #[case] volume_quota: serde_json::Value,
+        #[case] expected_metadata: SendTxResponseMetadata,
+    ) {
         let mut handler = make_handler_with_account();
         let payload = serde_json::json!({
             "type": "jsonapi/sendtx",
             "code": 200,
             "tx_hash": "0000abcd",
+            "predicted_execution_time_ms": execution_time,
+            "volume_quota_remaining": volume_quota,
+            "remaining_send_tx": 0,
         })
         .to_string();
 
         let (_, msg) = handle_control_text(&mut handler, &payload);
-        match msg.expect("SendTxAck emitted") {
-            NautilusWsMessage::SendTxAck { tx_hash, code, .. } => {
+        match msg.expect("SendTxAck emitted").with_connection_epoch(7) {
+            NautilusWsMessage::SendTxAck {
+                connection_epoch,
+                tx_hash,
+                code,
+                metadata,
+            } => {
+                assert_eq!(connection_epoch, 7);
                 assert_eq!(code, 200);
                 assert_eq!(tx_hash.as_deref(), Some("0000abcd"));
+                assert_eq!(metadata, expected_metadata);
             }
             other => panic!("expected SendTxAck, was {other:?}"),
         }
@@ -4176,9 +4240,15 @@ mod tests {
         assert!(matched);
 
         match msg.expect("SendTxAck emitted") {
-            NautilusWsMessage::SendTxAck { tx_hash, code, .. } => {
+            NautilusWsMessage::SendTxAck {
+                tx_hash,
+                code,
+                metadata,
+                ..
+            } => {
                 assert_eq!(code, 200);
                 assert_eq!(tx_hash.as_deref(), Some("0000abcd"));
+                assert_eq!(metadata, SendTxResponseMetadata::default());
             }
             other => panic!("expected SendTxAck, was {other:?}"),
         }

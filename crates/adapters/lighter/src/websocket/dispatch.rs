@@ -666,7 +666,7 @@ struct RetiredOrderIdentity {
 }
 
 #[derive(Debug)]
-pub(crate) struct RetiredOrderCache {
+struct RetiredOrderCache {
     inner: Mutex<RetiredOrderCacheInner>,
     capacity: usize,
 }
@@ -978,7 +978,7 @@ impl DeferredOrderEvents {
 }
 
 #[derive(Debug)]
-pub(crate) struct TradeDedupCache {
+struct TradeDedupCache {
     inner: Mutex<TradeDedupCacheInner>,
     capacity: usize,
 }
@@ -1072,26 +1072,29 @@ struct PositionSnapshot {
 #[derive(Clone, Debug)]
 pub(crate) struct WsDispatchState {
     pub(crate) cloid_map: Arc<DashMap<i64, ClientOrderId>>,
-    pub(crate) retired_orders: Arc<RetiredOrderCache>,
+    retired_orders: Arc<RetiredOrderCache>,
     pub(crate) venue_id_map: Arc<DashMap<ClientOrderId, VenueOrderId>>,
     pub(crate) nonce_manager: Arc<NonceManager>,
-    pub(crate) last_account_state: Arc<Mutex<Option<AccountState>>>,
+    last_account_state: Arc<Mutex<Option<AccountState>>>,
     pub(crate) active_markets: Arc<DashSet<i64>>,
     position_snapshot: Arc<Mutex<PositionSnapshot>>,
     pub(crate) order_identities: Arc<DashMap<ClientOrderId, OrderIdentity>>,
     order_restorations: Arc<DashMap<VenueOrderId, OrderAny>>,
     create_registry: Arc<Mutex<()>>,
-    pub(crate) seen_trade_ids: Arc<TradeDedupCache>,
-    pub(crate) triggered_emitted: Arc<DashSet<ClientOrderId>>,
-    pub(crate) order_snapshots: Arc<DashMap<ClientOrderId, OrderShapeSnapshot>>,
+    seen_trade_ids: Arc<TradeDedupCache>,
+    triggered_emitted: Arc<DashSet<ClientOrderId>>,
+    order_snapshots: Arc<DashMap<ClientOrderId, OrderShapeSnapshot>>,
     pub(crate) order_events: Arc<Mutex<AHashMap<ClientOrderId, DeferredOrderEvents>>>,
     pub(crate) terminals_pending: Arc<Mutex<AHashMap<ClientOrderId, PendingTerminal>>>,
     pub(crate) terminals_recover: Arc<tokio::sync::Notify>,
     fill_sequence: Arc<AtomicU64>,
     pending_order_actions: Arc<DashMap<ClientOrderId, PendingOrderActionState>>,
+    unanswered_creates: Arc<Mutex<UnansweredCreates>>,
     pub(crate) pending_sendtx: Arc<Mutex<VecDeque<PendingSendTx>>>,
     pub(crate) account_streams_ready: Arc<AccountStreamsReady>,
 }
+
+type UnansweredCreates = AHashMap<(u8, i64), Vec<PendingSendTx>>;
 
 /// Compact snapshot of the mutable shape of a tracked order used by the
 /// consumption loop to detect real modifies vs unchanged echoes.
@@ -1307,6 +1310,7 @@ impl WsDispatchState {
             terminals_recover: Arc::new(tokio::sync::Notify::new()),
             fill_sequence: Arc::new(AtomicU64::new(0)),
             pending_order_actions: Arc::new(DashMap::new()),
+            unanswered_creates: Arc::new(Mutex::new(AHashMap::new())),
             pending_sendtx: Arc::new(Mutex::new(VecDeque::new())),
             account_streams_ready: Arc::new(AccountStreamsReady::new()),
         }
@@ -1426,6 +1430,55 @@ impl WsDispatchState {
 
     pub(crate) fn take_pending_sendtx(&self) -> Vec<PendingSendTx> {
         std::mem::take(&mut *self.pending_sendtx.lock()).into()
+    }
+
+    pub(crate) fn retain_unanswered_creates(&self, drained: Vec<PendingSendTx>) {
+        let is_unresolved = |tx: &PendingSendTx| {
+            tx.kind.creates().next().is_some()
+                && tx.kind.creates().all(|(order, index)| {
+                    self.create_submission_is_pending(&order.client_order_id(), index, tx.nonce)
+                })
+        };
+
+        let mut unanswered = self.unanswered_creates.lock();
+        unanswered.retain(|_, txs| {
+            txs.retain(is_unresolved);
+            !txs.is_empty()
+        });
+
+        for tx in drained.into_iter().filter(is_unresolved) {
+            unanswered
+                .entry((tx.api_key_index, tx.nonce))
+                .or_default()
+                .push(tx);
+        }
+    }
+
+    pub(crate) fn take_unanswered_creates(
+        &self,
+        api_key_index: u8,
+        nonce: i64,
+    ) -> Vec<PendingSendTx> {
+        self.unanswered_creates
+            .lock()
+            .remove(&(api_key_index, nonce))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn has_other_unanswered_create(
+        &self,
+        api_key_index: u8,
+        nonce: i64,
+        tx_hash: &str,
+    ) -> bool {
+        self.unanswered_creates
+            .lock()
+            .get(&(api_key_index, nonce))
+            .is_some_and(|txs| txs.iter().any(|tx| !tx_hash_matches(&tx.tx_hash, tx_hash)))
+    }
+
+    pub(crate) fn clear_unanswered_creates(&self) {
+        self.unanswered_creates.lock().clear();
     }
 
     /// First-time check for an `OrderTriggered` event for `cloid`. Returns
@@ -3730,7 +3783,7 @@ mod tests {
     }
 
     impl TradeDedupCache {
-        pub(crate) fn contains(&self, trade_id: &TradeId) -> bool {
+        fn contains(&self, trade_id: &TradeId) -> bool {
             self.inner.lock().entries.contains_key(trade_id)
         }
     }

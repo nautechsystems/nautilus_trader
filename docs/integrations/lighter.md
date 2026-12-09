@@ -957,6 +957,10 @@ transaction's receipt identifies the order, the adapter emits `OrderAccepted` wi
 For post-only creates, the receipt supplies the venue order ID and the usual order updates determine
 acceptance. Grouped creates, subsequent order status, and fills recover through the usual execution paths.
 
+The adapter also rejects an unanswered create after reconnect when a transaction update or receipt
+confirms that a different order transaction executed with the same account, API key, and signed nonce.
+If every leg of a group is still unresolved, the adapter rejects the legs together.
+
 While the WebSocket stays connected, `query_order` checks the signed transaction hash of an unanswered
 market or IOC limit order without a venue order ID. It uses the receipt to find the exact terminal
 order and recover its outcome. If the terminal row or a fully filled order's trade history is still
