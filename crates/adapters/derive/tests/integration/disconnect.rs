@@ -231,6 +231,7 @@ async fn test_live_execution_cancel_on_disconnect() {
         None,
         cache.clone(),
     );
+
     let config = DeriveExecutionClientConfig::builder()
         .environment(environment)
         .wallet_address(credential.wallet_address().to_string())

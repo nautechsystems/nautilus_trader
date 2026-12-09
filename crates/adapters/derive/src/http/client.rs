@@ -190,6 +190,7 @@ impl DeriveHttpClient {
             None,
             None,
         ));
+
         client.credentials = Some(credentials);
         Ok(client)
     }
@@ -896,7 +897,6 @@ fn decode_envelope<R: DeserializeOwned>(
 
     let is_success_status = (200..300).contains(&status);
     let body = response.body;
-
     let envelope: JsonRpcResponse<R> = match serde_json::from_slice(&body) {
         Ok(env) => env,
         Err(e) => {

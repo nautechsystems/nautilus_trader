@@ -313,6 +313,7 @@ mod tests {
                 kwargs
                     .set_item("session_key", "SESSION_KEY_SENTINEL")
                     .unwrap();
+
                 (
                     py.get_type::<DeriveExecutionClientConfig>(),
                     "DeriveExecutionClientConfig",

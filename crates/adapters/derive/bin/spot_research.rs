@@ -79,7 +79,6 @@ async fn main() -> anyhow::Result<()> {
     nautilus_common::logging::ensure_logging_initialized();
 
     let environment = parse_environment_from_args()?;
-
     let out_dir = match environment {
         DeriveEnvironment::Mainnet => "/tmp/derive_spot_probe_mainnet",
         DeriveEnvironment::Testnet => "/tmp/derive_spot_probe",
@@ -198,7 +197,6 @@ async fn main() -> anyhow::Result<()> {
     )
     .await;
     write_outcome(out_dir, "q4_submit_buy", &buy_response);
-
     if let Ok(resp) = &buy_response
         && let Some(order_id) = extract_order_id(resp)
     {

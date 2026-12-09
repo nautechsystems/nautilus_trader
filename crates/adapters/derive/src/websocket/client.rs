@@ -356,6 +356,7 @@ impl DeriveWebSocketClient {
         let connection_mode = Arc::new(ArcSwap::new(Arc::new(AtomicU8::new(
             ConnectionMode::Closed as u8,
         ))));
+
         let connection_epoch = Arc::new(ArcSwap::new(Arc::new(AtomicU64::new(0))));
 
         // Placeholder channel; replaced by connect() before commands are issued.
@@ -2324,7 +2325,6 @@ async fn login_via_handler(
 ) -> Result<u64> {
     let _receiver = auth_tracker.begin();
     let expected_epoch = connection_epoch.load(Ordering::Acquire);
-
     match send_login_request(rate_limiter, cmd_tx, creds, timeout, expected_epoch).await {
         Ok(())
             if complete_session_authentication(
@@ -2842,6 +2842,7 @@ mod tests {
             TransportBackend::default(),
             None,
         );
+
         let mode = Arc::clone(&ws_client.connection_mode);
         let (response_tx, _response_rx) = tokio::sync::oneshot::channel();
 
@@ -2903,6 +2904,7 @@ mod tests {
             TransportBackend::default(),
             None,
         );
+
         let debug = format!("{client:?}");
         assert!(debug.contains(&format!("url: {origin:?}")));
         assert!(!debug.contains("SYN-"));
@@ -2930,6 +2932,7 @@ mod tests {
             RateLimits::new(None, None),
             MonotonicClock,
         ));
+
         handle.connection_epoch.load().store(1, Ordering::Release);
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         *handle.cmd_tx.write().await = cmd_tx;
@@ -3010,6 +3013,7 @@ mod tests {
             RateLimits::new(None, None),
             MonotonicClock,
         ));
+
         handle.connection_epoch.load().store(2, Ordering::Release);
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         *handle.cmd_tx.write().await = cmd_tx;
@@ -3399,6 +3403,7 @@ mod tests {
             TransportBackend::default(),
             None,
         );
+
         ws.connect().await.unwrap();
         let cmd_tx = ws.cmd_tx.read().await.clone();
         let params = serde_json::json!({"channels": ["ticker_slim.ETH-PERP.1000"]});
@@ -3566,6 +3571,7 @@ mod tests {
             TransportBackend::default(),
             None,
         );
+
         assert_eq!(client.url(), "wss://api.derive.xyz/v3/ws");
         assert!(!client.is_authenticated());
         assert!(!client.is_active());
@@ -3759,6 +3765,7 @@ mod tests {
             TransportBackend::default(),
             None,
         );
+
         assert_eq!(client.url(), "wss://testnet.api.derive.xyz/v3/ws");
     }
 
@@ -3914,6 +3921,7 @@ mod tests {
             TransportBackend::default(),
             None,
         );
+
         let mut handle = client.execution_handle();
         handle.auth_tracker.succeed();
 
@@ -3921,6 +3929,7 @@ mod tests {
             RateLimits::new(None, None),
             MonotonicClock,
         ));
+
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         *handle.cmd_tx.write().await = cmd_tx;
         for _ in 0..crate::common::rate_limit::DERIVE_WEBSOCKET_NON_MATCHING_TPS

@@ -29,7 +29,6 @@ fuzz_target!(|data: &[u8]| {
 
 fn decode_text(text: &str) {
     decode_frame(text);
-
     if serde_json::from_str::<serde_json::Value>(text).is_err() {
         return;
     }

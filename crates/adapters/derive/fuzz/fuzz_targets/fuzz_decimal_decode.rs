@@ -53,7 +53,6 @@ fn probe_value(data: &[u8]) -> Option<Value> {
 
 fn decode_value(value: &Value) {
     let object = json!({ "value": value });
-
     if let Ok(probe) = serde_json::from_value::<DecimalProbe>(object.clone()) {
         assert!(probe.value.scale() <= 28, "decimal scale exceeds 28");
         let reparsed = Decimal::from_str(&probe.value.to_string()).expect("decimal must reparse");

@@ -246,6 +246,7 @@ async fn test_public_v3_discovery_and_market_data() {
             TransportBackend::default(),
             None,
         );
+
         ws.connect().await.unwrap();
         let mut events = ws.take_event_receiver().unwrap();
         ws.subscribe_ticker("ETH-PERP", "1000").await.unwrap();

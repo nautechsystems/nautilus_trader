@@ -826,6 +826,7 @@ impl DeriveExecutionClient {
             .collect();
 
         let mut pending = Vec::with_capacity(instruments.len());
+
         let result: anyhow::Result<()> = (|| {
             for instrument in &instruments {
                 let definition = Self::native_instrument(instrument)?;
@@ -875,6 +876,7 @@ impl DeriveExecutionClient {
             )
             .filter(|name| instrument_in_scope(name.as_str(), self.config.load_ids.as_deref()))
             .collect();
+
         {
             let cache = self.core.cache();
             for order in cache.orders_refs(
@@ -1007,7 +1009,6 @@ impl DeriveExecutionClient {
                 let (orders, _) = cached_order_bindings(&core, &context.dispatch_state);
                 let current = DeriveReconciliationContext { orders, ..context };
                 let observations = observations.lock();
-
                 for (client_order_id, binding) in &observations.bindings {
                     anyhow::ensure!(
                         current.order_binding(*client_order_id) == *binding,
@@ -1085,7 +1086,6 @@ impl DeriveExecutionClient {
     // before strategies can issue orders against the portfolio.
     async fn await_account_registered(&self, timeout_secs: f64) -> anyhow::Result<()> {
         let account_id = self.core.account_id;
-
         if self.core.cache().account(&account_id).is_some() {
             log::info!("Account {account_id} registered");
             return Ok(());
@@ -1267,6 +1267,7 @@ impl DeriveExecutionClient {
             cancellation.clone(),
             timeout,
         );
+
         *self.reconciliation_request.lock() = request.clone();
         let is_connected = Arc::clone(&self.is_connected);
         let reconnect = Arc::new(tokio::sync::Notify::new());
@@ -1381,7 +1382,6 @@ impl DeriveExecutionClient {
             side_filter,
         );
         let mut cancels = Vec::with_capacity(orders.len());
-
         for order in orders {
             let client_order_id = order.client_order_id();
             if cache.client_id(&client_order_id) != Some(&self.core.client_id) {
@@ -1855,7 +1855,6 @@ impl ExecutionClient for DeriveExecutionClient {
 
     fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
         let order = self.core.cache().try_order_owned(&cmd.client_order_id)?;
-
         if order.is_closed() {
             log::warn!("Cannot submit closed order {}", order.client_order_id());
             return Ok(());
@@ -2673,7 +2672,6 @@ fn deduplicate_order_status_reports(
 ) -> anyhow::Result<Vec<OrderStatusReport>> {
     let mut indices = AHashMap::new();
     let mut unique: Vec<OrderReportEvidence> = Vec::with_capacity(reports.len());
-
     for report in reports {
         let Some(&index) = indices.get(&report.venue_order_id) else {
             indices.insert(report.venue_order_id, unique.len());
@@ -3475,7 +3473,6 @@ impl DeriveReconciliationContext {
         let mut reports = Vec::with_capacity(orders.len());
 
         let known_orders: Vec<_> = orders.iter().chain(ancestors).collect();
-
         for order in &orders {
             self.observe_order_binding(order)?;
             ensure_bindings_resolved(&self.dispatch_state, cmd.instrument_id)?;
@@ -3642,7 +3639,6 @@ impl DeriveReconciliationContext {
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<Vec<DeriveOrder>> {
         let instrument_name = cmd.instrument_id.map(|id| id.symbol.as_str().to_string());
-
         let orders = if cmd.open_only {
             let mut orders = self
                 .http_client
@@ -4099,7 +4095,6 @@ impl DeriveReconciliationContext {
         let ts_init = self.clock.get_time_ns();
         let mut reports = Vec::with_capacity(positions.len());
         let mut instruments = AHashSet::with_capacity(positions.len());
-
         for position in positions {
             if !instrument_in_scope(position.instrument_name.as_str(), self.load_ids.as_deref()) {
                 continue;
@@ -4163,6 +4158,7 @@ impl DeriveReconciliationContext {
             None,
             None,
         );
+
         let fill_cmd =
             GenerateFillReports::new(UUID4::new(), ts_now, None, None, start, None, None, None);
         let position_cmd =
@@ -7187,7 +7183,6 @@ fn emit_expiry_or_rejection(
 ) {
     let venue_order_id = report.venue_order_id;
     let ts_event = report.ts_last;
-
     let (event, status) = if report.order_status == OrderStatus::Rejected {
         if dispatch_state.identity(&client_order_id).is_none() {
             return;
@@ -7212,6 +7207,7 @@ fn emit_expiry_or_rejection(
             false,
             due_post_only,
         );
+
         (OrderEventAny::Rejected(event), "rejected")
     } else {
         let event = OrderExpired::new(
@@ -7226,6 +7222,7 @@ fn emit_expiry_or_rejection(
             Some(venue_order_id),
             Some(account_id),
         );
+
         (OrderEventAny::Expired(event), "expired")
     };
 
@@ -8309,6 +8306,7 @@ mod tests {
             None,
             cache.clone(),
         );
+
         let client = DeriveExecutionClient::new(core, test_config()).unwrap();
         let stale = client.reconciliation_context();
         let (time_sender, mut time_events) = tokio::sync::mpsc::unbounded_channel();
@@ -8466,6 +8464,7 @@ mod tests {
             None,
             None,
         );
+
         let error = fresh
             .generate_order_status_report(&empty_query)
             .await
@@ -8490,6 +8489,7 @@ mod tests {
             None,
             cache.clone(),
         );
+
         let client = DeriveExecutionClient::new(core, test_config()).unwrap();
         let (sender, _events) = tokio::sync::mpsc::unbounded_channel();
         nautilus_common::runner::set_time_event_sender(Arc::new(ReconciliationTimeSender(sender)));
@@ -8524,6 +8524,7 @@ mod tests {
             UnixNanos::from(0),
             UnixNanos::from(0),
         );
+
         // 50 bps; raw = 3501 * 1.005 = 3518.505; tick 0.01 rounds up to 3518.51.
         let price = market_order_limit_price(&quote, OrderSide::Buy, 50, dec!(0.01)).unwrap();
         assert_eq!(price, dec!(3518.51));
@@ -8540,6 +8541,7 @@ mod tests {
             UnixNanos::from(0),
             UnixNanos::from(0),
         );
+
         // 50 bps; raw = 3500 * 0.995 = 3482.5; tick 0.01 stays at 3482.5.
         let price = market_order_limit_price(&quote, OrderSide::Sell, 50, dec!(0.01)).unwrap();
         assert_eq!(price, dec!(3482.5));
@@ -8803,6 +8805,7 @@ mod tests {
             UnixNanos::from(0),
             UnixNanos::from(0),
         );
+
         let buy = market_order_limit_price(&quote, OrderSide::Buy, 50, dec!(1)).unwrap();
         assert_eq!(buy, dec!(3519));
         let sell = market_order_limit_price(&quote, OrderSide::Sell, 50, dec!(1)).unwrap();
@@ -8940,6 +8943,7 @@ mod tests {
             None,
             cache.clone(),
         );
+
         let client = DeriveExecutionClient::new(core, test_config()).unwrap();
         let expected = sample_derive_instrument();
         let instrument_id = format_instrument_id(expected.instrument_name).unwrap();
@@ -8974,6 +8978,7 @@ mod tests {
             None,
             cache.clone(),
         );
+
         let client = DeriveExecutionClient::new(core, test_config()).unwrap();
         let perp = sample_derive_instrument();
         let option: DeriveInstrument =
@@ -9269,6 +9274,7 @@ mod tests {
             AccountType::Margin,
             Some(Currency::USDC()),
         );
+
         emitter.set_sender(tx);
         (emitter, rx)
     }
@@ -9404,6 +9410,7 @@ mod tests {
             None,
             cache.clone(),
         );
+
         let cid = ClientOrderId::from("RESTORED-1");
         let instrument_id = InstrumentId::from("ETH-PERP.DERIVE");
         let account_id = AccountId::from(account);
@@ -11257,6 +11264,7 @@ mod tests {
             None,
             None,
         );
+
         assert!(client.generate_order_status_report_task(&single).is_none());
         assert!(client.generate_order_status_reports_task(&orders).is_none());
         assert!(client.generate_fill_reports_task(&fills).is_none());

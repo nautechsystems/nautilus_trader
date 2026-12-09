@@ -617,6 +617,7 @@ mod tests {
         #[derive(Serialize)]
         #[serde(transparent)]
         struct NumericParams(Params);
+
         impl ToMsgPack for NumericParams {}
 
         let params = Params::new(
@@ -626,6 +627,7 @@ mod tests {
             ]
             .into(),
         );
+
         let encoded = NumericParams(params).to_msgpack_bytes().unwrap();
 
         assert_eq!(
@@ -817,6 +819,7 @@ mod tests {
     ) {
         let mut instrument: DeriveInstrument = serde_json::from_value(load_json(filename)).unwrap();
         instrument.instrument_name = symbol.into();
+
         let result = std::panic::catch_unwind(|| {
             parse_derive_instrument_any(&instrument, UnixNanos::from(17))
         });

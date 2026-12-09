@@ -1164,6 +1164,7 @@ impl<'de> Deserialize<'de> for DeriveTradesResult {
             pagination: DerivePaginationInfo,
             subaccount_id: i64,
         }
+
         #[derive(Deserialize)]
         struct TradeFee {
             #[serde(rename = "trade_fee", deserialize_with = "deserialize_decimal_token")]

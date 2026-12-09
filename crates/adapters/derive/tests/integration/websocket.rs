@@ -292,6 +292,7 @@ async fn reply_unsubscribe(
     id: u64,
 ) -> bool {
     state.unsubscribe_frames.lock().await.push(payload.clone());
+
     let result = state
         .unsubscribe_result
         .lock()
@@ -709,6 +710,7 @@ async fn test_subscribe_ticker_sends_jsonrpc_subscribe_and_tracks_channel() {
         TransportBackend::default(),
         None,
     );
+
     client.connect().await.expect("connect failed");
     wait_for_active(&client, Duration::from_secs(2)).await;
 
@@ -741,6 +743,7 @@ async fn test_subscribe_accepts_current_subscriptions_ack_and_tracks_channel() {
         TransportBackend::default(),
         None,
     );
+
     client.connect().await.expect("connect failed");
     wait_for_active(&client, Duration::from_secs(2)).await;
 
@@ -773,6 +776,7 @@ async fn test_subscribe_orderbook_sends_jsonrpc_subscribe_and_tracks_channel() {
         TransportBackend::default(),
         None,
     );
+
     client.connect().await.expect("connect failed");
     wait_for_active(&client, Duration::from_secs(2)).await;
 
@@ -805,6 +809,7 @@ async fn test_subscribe_trades_sends_jsonrpc_subscribe_and_tracks_channel() {
         TransportBackend::default(),
         None,
     );
+
     client.connect().await.expect("connect failed");
     wait_for_active(&client, Duration::from_secs(2)).await;
 
@@ -848,6 +853,7 @@ async fn test_subscribe_requires_successful_topic_acknowledgement(
         TransportBackend::default(),
         None,
     );
+
     client.connect().await.unwrap();
     wait_for_active(&client, Duration::from_secs(2)).await;
     let result = if bulk {
@@ -892,6 +898,7 @@ async fn test_subscribe_failure_does_not_track_channel() {
         TransportBackend::default(),
         None,
     );
+
     client.connect().await.expect("connect failed");
     wait_for_active(&client, Duration::from_secs(2)).await;
 
@@ -931,6 +938,7 @@ async fn test_bulk_subscribe_records_only_channels_with_ok_status() {
         TransportBackend::default(),
         None,
     );
+
     client.connect().await.expect("connect failed");
 
     let err = client
@@ -968,6 +976,7 @@ async fn test_subscription_notification_yields_message() {
         TransportBackend::default(),
         None,
     );
+
     client.connect().await.expect("connect failed");
     wait_for_active(&client, Duration::from_secs(2)).await;
     client
@@ -1010,6 +1019,7 @@ async fn test_double_connect_is_idempotent_when_healthy() {
         TransportBackend::default(),
         None,
     );
+
     client.connect().await.expect("first connect failed");
     wait_for_active(&client, Duration::from_secs(2)).await;
 
@@ -1038,6 +1048,7 @@ async fn test_disconnect_resets_state_and_allows_reconnect() {
         TransportBackend::default(),
         None,
     );
+
     client.connect().await.expect("connect failed");
     wait_for_active(&client, Duration::from_secs(2)).await;
 
@@ -1205,6 +1216,7 @@ async fn test_reconnect_restores_public_session_without_credentials() {
         TransportBackend::default(),
         None,
     );
+
     client.connect().await.expect("connect failed");
     client
         .subscribe_ticker("ETH-PERP", "1000")
@@ -1251,6 +1263,7 @@ async fn test_reconnect_replays_pending_and_confirmed_subscribe_intent_in_order(
         TransportBackend::default(),
         None,
     );
+
     client.connect().await.unwrap();
     let error = client
         .subscribe_channels(vec![
@@ -1311,6 +1324,7 @@ async fn test_reconnect_accepts_already_subscribed_replay_status() {
         TransportBackend::default(),
         None,
     );
+
     client.connect().await.expect("connect failed");
     client
         .subscribe_ticker("ETH-PERP", "1000")
@@ -1720,6 +1734,7 @@ async fn test_subscribe_waits_for_recovery_after_second_connection_loss() {
         TransportBackend::default(),
         None,
     );
+
     client.set_request_timeout(Duration::from_secs(2));
     let subscriptions = client.subscription_handle();
     client.connect().await.expect("connect failed");
@@ -1916,6 +1931,7 @@ async fn test_unsubscribe_checks_topic_acknowledgement(
         TransportBackend::default(),
         None,
     );
+
     client.connect().await.unwrap();
     wait_for_active(&client, Duration::from_secs(2)).await;
     client.subscribe_ticker("ETH-PERP", "1000").await.unwrap();
@@ -1960,6 +1976,7 @@ async fn test_unsubscribe_ticker_removes_from_tracked_set() {
         TransportBackend::default(),
         None,
     );
+
     client.connect().await.expect("connect failed");
     wait_for_active(&client, Duration::from_secs(2)).await;
 
@@ -1998,6 +2015,7 @@ async fn test_unsubscribe_orderbook_removes_from_tracked_set() {
         TransportBackend::default(),
         None,
     );
+
     client.connect().await.expect("connect failed");
     wait_for_active(&client, Duration::from_secs(2)).await;
 
@@ -2036,6 +2054,7 @@ async fn test_unsubscribe_trades_removes_from_tracked_set() {
         TransportBackend::default(),
         None,
     );
+
     client.connect().await.expect("connect failed");
     wait_for_active(&client, Duration::from_secs(2)).await;
 
@@ -2251,6 +2270,7 @@ async fn test_cancel_on_disconnect_requires_credentials_and_authentication() {
         TransportBackend::default(),
         None,
     );
+
     assert!(
         matches!(client.set_cancel_on_disconnect(true).await.unwrap_err(), DeriveWsError::MissingCredentials { operation } if operation == "private/set_cancel_on_disconnect")
     );

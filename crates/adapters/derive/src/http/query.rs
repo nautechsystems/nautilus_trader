@@ -1099,7 +1099,6 @@ mod tests {
         let price: Decimal = trade["limit_price"].as_str().unwrap().parse().unwrap();
         let amount: Decimal = trade["amount"].as_str().unwrap().parse().unwrap();
         let fee: Decimal = trade["max_fee"].as_str().unwrap().parse().unwrap();
-
         let side = if trade["is_bid"].as_bool().unwrap() {
             OrderSide::Buy
         } else {

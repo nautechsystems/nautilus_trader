@@ -219,7 +219,6 @@ pub(crate) fn parse_instrument_definitions(
 ) -> Vec<InstrumentAny> {
     let ts_init = get_atomic_clock_realtime().get_time_ns();
     let mut instruments = Vec::with_capacity(definitions.len());
-
     for definition in definitions {
         match parse_derive_instrument_any(&definition, ts_init) {
             Ok(Some(instrument)) => instruments.push(instrument),

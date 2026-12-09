@@ -193,6 +193,7 @@ mod tests {
             TEST_SESSION_KEY.to_string(),
             TEST_SUBACCOUNT,
         );
+
         let debug = format!("{cred:?}");
         assert!(debug.contains("redacted"));
         assert!(!debug.contains(TEST_SESSION_KEY));
@@ -207,6 +208,7 @@ mod tests {
             TEST_SESSION_KEY.to_string(),
             TEST_SUBACCOUNT,
         );
+
         let display = format!("{cred}");
         assert!(display.contains(TEST_WALLET));
         assert!(!display.contains(TEST_SESSION_KEY));
@@ -235,6 +237,7 @@ mod tests {
             TEST_SESSION_KEY.to_string(),
             TEST_SUBACCOUNT,
         );
+
         assert_eq!(cred.wallet_address(), TEST_WALLET);
         assert_eq!(cred.session_key(), TEST_SESSION_KEY);
         assert_eq!(cred.subaccount_id(), TEST_SUBACCOUNT);
@@ -258,6 +261,7 @@ mod tests {
     fn test_resolve_environment_and_incomplete_credentials() {
         const CASE_VAR: &str = "NAUTILUS_DERIVE_CREDENTIAL_TEST_CASE";
         let environments = [DeriveEnvironment::Mainnet, DeriveEnvironment::Testnet];
+
         let cases = [
             "fallback",
             "explicit",
@@ -385,6 +389,7 @@ mod tests {
             TEST_SESSION_KEY.to_string(),
             TEST_SUBACCOUNT,
         );
+
         credential.zeroize();
 
         assert_eq!(credential.wallet_address(), "");

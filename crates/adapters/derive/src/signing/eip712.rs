@@ -110,6 +110,7 @@ pub fn compute_action_hash(
         ctx.owner,
         ctx.signer,
     );
+
     keccak256(tuple.abi_encode())
 }
 
@@ -594,7 +595,6 @@ mod tests {
         // from mistyped generator constants would otherwise pass the
         // equivalence test while diverging from live configuration.
         let oracle = parse_oracle();
-
         for (i, v) in oracle.vectors.iter().enumerate() {
             let environment = match v.environment.as_str() {
                 "mainnet" => DeriveEnvironment::Mainnet,
@@ -630,7 +630,6 @@ mod tests {
         // upstream signer uses RFC 6979 deterministic nonces, so signature
         // equality is meaningful across implementations.
         let oracle = parse_oracle();
-
         for (i, v) in oracle.vectors.iter().enumerate() {
             let trade = TradeModuleData {
                 asset_address: v.trade.asset_address.parse().unwrap(),

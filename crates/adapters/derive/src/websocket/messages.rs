@@ -216,7 +216,6 @@ impl DeriveWsChannel {
     #[must_use]
     pub fn from_topic(topic: impl Into<String>) -> Self {
         let topic = topic.into();
-
         if let Some(rest) = topic.strip_prefix("ticker_slim.")
             && let Some((instrument_name, interval)) = rest.rsplit_once('.')
             && !instrument_name.is_empty()
@@ -878,7 +877,6 @@ impl ParsedFrame<Box<RawValue>> {
 
 fn parse_frame<R: serde::de::DeserializeOwned>(text: &str) -> serde_json::Result<ParsedFrame<R>> {
     let frame: InboundFrame<R> = serde_json::from_str(text)?;
-
     if let Some(id) = frame.id {
         return Ok(ParsedFrame::Response {
             id,
@@ -1357,7 +1355,6 @@ mod tests {
         })
         .to_string();
         let frame = DeriveWsFrame::parse(&text).unwrap();
-
         match frame {
             DeriveWsFrame::UncorrelatedError(error) => {
                 assert_eq!(error.code, -32700);

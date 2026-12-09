@@ -253,7 +253,6 @@ async fn handle_get_tradingview_chart_data(
     let end_ts = parsed.get("end_timestamp").and_then(Value::as_i64);
     let period = parsed.get("period").and_then(Value::as_i64);
     state.candles_calls.lock().await.push(parsed);
-
     if let Some(per_call) = *state.candles_generated_per_call.lock().await
         && let (Some(end_ts), Some(period)) = (end_ts, period)
     {
@@ -420,7 +419,6 @@ async fn handle_ws(socket: WebSocket, state: WsState) {
 
                 let id = payload.get("id").and_then(Value::as_u64).unwrap_or(0);
                 let method = payload.get("method").and_then(Value::as_str).unwrap_or("");
-
                 match method {
                     "subscribe" => {
                         state.subscribe_frames.lock().await.push(payload.clone());
@@ -823,6 +821,7 @@ async fn wait_for_subscribe(state: &WsState, channel: &str) {
         || {
             let state = state.clone();
             let channel = channel.to_string();
+
             async move {
                 state.subscribes().await.iter().any(|frame| {
                     frame["params"]["channels"]
@@ -841,6 +840,7 @@ async fn wait_for_subscribe_count(state: &WsState, channel: &str, expected: usiz
         || {
             let state = state.clone();
             let channel = channel.to_string();
+
             async move {
                 state
                     .subscribes()
@@ -865,6 +865,7 @@ async fn wait_for_unsubscribe(state: &WsState, channel: &str) {
         || {
             let state = state.clone();
             let channel = channel.to_string();
+
             async move {
                 state.unsubscribes().await.iter().any(|frame| {
                     frame["params"]["channels"]
@@ -2481,6 +2482,7 @@ async fn test_request_trades_filters_original_time_bounds(
         before,
         Some(params.clone()),
     );
+
     client.request_trades(request).unwrap();
 
     let DataResponse::Trades(response) = recv_response(&mut rx).await else {
@@ -3153,6 +3155,7 @@ async fn test_request_funding_rates_filters_original_time_bounds(
         before,
         Some(params.clone()),
     );
+
     client.request_funding_rates(request).unwrap();
 
     let DataResponse::FundingRates(response) = recv_response(&mut rx).await else {
@@ -5105,6 +5108,7 @@ async fn test_request_instruments_refreshes_v3_metadata() {
             UnixNanos::default(),
             None,
         );
+
         let request_id = request.request_id;
         client.request_instruments(request).unwrap();
 
@@ -5200,7 +5204,6 @@ async fn connect_with_refresh(client: &mut DeriveDataClient) {
     client.config.update_instruments_interval_mins = 0;
     client.connect().await.unwrap();
     client.config.update_instruments_interval_mins = minutes;
-
     if let Some(future) = client.instrument_refresh() {
         let (ready, started) = tokio::sync::oneshot::channel();
         let mut tasks = tokio::task::JoinSet::new();

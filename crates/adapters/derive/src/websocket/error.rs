@@ -145,7 +145,6 @@ impl DeriveWsError {
             expiries.split_once("s but the signing session key expires at ")?;
         let signature_expiry = signature_expiry.parse::<u64>().ok()?;
         let key_expiry = key_expiry.strip_suffix('s')?.parse::<u64>().ok()?;
-
         if signature_expiry <= key_expiry {
             return None;
         }

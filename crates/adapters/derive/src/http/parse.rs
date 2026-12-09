@@ -270,7 +270,6 @@ pub(crate) fn parse_derive_trade_to_fill_report_with_precision(
     );
     let last_px = price_from_decimal(trade.trade_price, price_precision, "trade_price")?;
     let commission = commission_from_decimal(trade.trade_fee, fee_currency)?;
-
     let liquidity_side = match trade.liquidity_role {
         DeriveLiquidityRole::Maker => LiquiditySide::Maker,
         DeriveLiquidityRole::Taker => LiquiditySide::Taker,
@@ -324,7 +323,6 @@ pub(crate) fn parse_derive_position_to_report_with_precision(
 ) -> anyhow::Result<PositionStatusReport> {
     let instrument_id = format_instrument_id(position.instrument_name)?;
     let signed_amount = position.amount;
-
     let side = if signed_amount > Decimal::ZERO {
         PositionSide::Long
     } else if signed_amount < Decimal::ZERO {

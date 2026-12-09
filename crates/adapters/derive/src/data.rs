@@ -1694,7 +1694,6 @@ impl DataClient for DeriveDataClient {
 
             let ts_init = clock.get_time_ns();
             let mut updates = Vec::with_capacity(result.funding_rate_history.len());
-
             for record in &result.funding_rate_history {
                 match parse_funding_rate_history_record(record, instrument_id, None, ts_init) {
                     Ok(update) => {
@@ -2097,7 +2096,6 @@ impl DataClient for DeriveDataClient {
             };
 
             let ts_init = clock.get_time_ns();
-
             let instrument = match parse_derive_instrument_any(&definition, ts_init) {
                 Ok(Some(instrument)) => instrument,
                 Ok(None) => {
@@ -3482,6 +3480,7 @@ mod tests {
             UnixNanos::from(1),
             UnixNanos::from(1),
         );
+
         ctx.quote_cache.lock().insert(instrument_id, cached_quote);
         install_ticker(&ctx, instrument_id, channel);
         ctx.active_quote_subs.insert(instrument_id);
@@ -3627,6 +3626,7 @@ mod tests {
                 UnixNanos::from(1),
                 UnixNanos::from(1),
             );
+
             quote_cache.insert(instrument_id, seed);
             let mut published = 0;
             let mut suppressed = 0;
@@ -3711,6 +3711,7 @@ mod tests {
             UnixNanos::from(1),
             UnixNanos::from(1),
         );
+
         ctx.quote_cache.lock().insert(instrument_id, cached_quote);
         install_ticker(&ctx, instrument_id, channel);
         ctx.active_quote_subs.insert(instrument_id);
