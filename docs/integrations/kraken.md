@@ -764,13 +764,15 @@ the order pending still ends the command. A command that reaches the client
 while the engine holds the order submitted holds no acceptance, as with a
 `CancelAllOrders` command, which marks no order pending; a strategy-only
 cancel-all sends each order's cancel, which does. A refused command releases
-the acceptance. An
-`amended` frame applies its terms and leaves a later cancel pending, and a fill
-leaves the command pending while it gives the engine the `txid`. A `canceled`
-or `expired` frame accepts the order before closing it unless a fill has
-reached the engine, so the closed order keeps its `txid`. A trigger accepts the
-order and ends its pending command, since the engine cannot trigger an order
-pending cancel.
+the acceptance unless a fill has reached the engine, which leaves the order
+partly filled. An `amended` frame applies its terms and leaves a later cancel
+pending, and a fill leaves the command pending while it gives the engine the
+`txid`. A quote-quantity order's trade reaches the engine with its frame's
+report, from which alone the engine would infer the fill a second time. A
+`canceled` or `expired` frame accepts the order before closing it unless a fill
+has reached the engine, so the closed order keeps its `txid`. A trigger accepts
+the order and ends its pending command, since the engine cannot trigger an
+order pending cancel.
 
 When the command's confirmation is lost, the in-flight check's `query_order`
 finds the order by the held `txid` among open orders and orders closed since a
