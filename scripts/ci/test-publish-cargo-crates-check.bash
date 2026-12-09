@@ -54,6 +54,9 @@ if [[ "$*" == "metadata --no-deps --format-version=1" ]]; then
 fi
 
 if [[ "${1:-}" == "metadata" && "$*" == "metadata --format-version=1 --manifest-path "* ]]; then
+  if [[ -n "${MOCK_COOLDOWN_LOG:-}" ]]; then
+    printf 'metadata\n' >> "$MOCK_COOLDOWN_LOG"
+  fi
   if [[ -n "${CARGO_REGISTRY_TOKEN:-}" || -n "${CARGO_REGISTRIES_CRATES_IO_TOKEN:-}" ]]; then
     echo "consumer metadata inherited a crates.io token" >&2
     exit 2
@@ -62,6 +65,13 @@ if [[ "${1:-}" == "metadata" && "$*" == "metadata --format-version=1 --manifest-
   if [[ "$*" != *" --features blockchain" ]]; then
     if ! grep -Fxq 'exclude = ["packages"]' "$4"; then
       echo "consumer workspace must exclude the extracted packages" >&2
+      exit 2
+    fi
+    consumer_lock="${4%/*}/Cargo.lock"
+    if [[ -n "${MOCK_EXPECT_CONSUMER_LOCK:-}" ]]; then
+      diff -u "$MOCK_EXPECT_CONSUMER_LOCK" "$consumer_lock"
+    elif [[ -e "$consumer_lock" ]]; then
+      echo "consumer should resolve from scratch without cooldown exceptions" >&2
       exit 2
     fi
 
@@ -112,10 +122,16 @@ JSON
 fi
 
 if [[ "${1:-}" == "check" && "$*" == "check --locked --manifest-path "* ]]; then
+  if [[ -n "${MOCK_COOLDOWN_LOG:-}" ]]; then
+    printf 'check\n' >> "$MOCK_COOLDOWN_LOG"
+  fi
   exit 0
 fi
 
 if [[ "$*" == "package --locked --no-verify --package "* ]]; then
+  if [[ -n "${MOCK_COOLDOWN_LOG:-}" ]]; then
+    printf 'package\n' >> "$MOCK_COOLDOWN_LOG"
+  fi
   if [[ -n "${CARGO_REGISTRY_TOKEN:-}" || -n "${CARGO_REGISTRIES_CRATES_IO_TOKEN:-}" ]]; then
     echo "cargo package inherited a crates.io token" >&2
     exit 2
@@ -302,6 +318,11 @@ case "$url" in
     ;;
   https://index.crates.io/*)
     crate_name=${url##*/}
+    if [[ "$crate_name" == mock-approved ]]; then
+      printf '{"vers":"1.2.3","yanked":%s}\n' "${MOCK_COOLDOWN_YANKED:-false}" > "$output"
+      printf '200'
+      exit 0
+    fi
     if [[ "${MOCK_TRANSFER_FAILURE:-}" == index && "$crate_name" == mock-dev ]]; then
       printf '{"vers":"0.9.0"}\n' > "$output"
       printf '200'
@@ -315,7 +336,7 @@ case "$url" in
     if awk -v name="$crate_name" '$1 == name { found = 1 } END { exit !found }' \
       "${MOCK_CRATES_IO_EXISTS_FILE:?}"; then
       awk -v name="$crate_name" \
-        '$1 == name { printf "{\"vers\":\"%s\"}\n", $2 }' \
+        '$1 == name { printf "{\"vers\":\"%s\",\"yanked\":false}\n", $2 }' \
         "${MOCK_CRATES_IO_EXISTS_FILE:?}" > "$output"
       printf '200'
     else
@@ -699,6 +720,123 @@ assert_not_contains "$dry_run_output" "CARGO_REGISTRY_TOKEN not set." \
 
 assert_contains "$dry_run_curl_log" "https://crates.io/api/v1/crates/mock-root/1.0.0" \
   "--dry-run mode must select pending packages using the registry."
+
+(
+  source_script_dir=$script_dir
+  repo_root="${work_dir}/cooldown-repo"
+  script_dir="${repo_root}/scripts/ci"
+  mkdir -p "$script_dir" "${repo_root}/.supply-chain"
+  cp "${source_script_dir}/publish-cargo-crates.sh" \
+    "${source_script_dir}/check-cargo-publish-consumer.bash" "$script_dir"
+
+  cat > "${repo_root}/scripts/check-cargo-cooldown.sh" << 'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$*" == "--all --lock Cargo.lock" ]]
+printf 'audit\n' >> "${MOCK_COOLDOWN_LOG:?}"
+if [[ "${MOCK_COOLDOWN_REJECT:-false}" == true ]]; then
+  echo "Cooldown audit rejected the workspace lock"
+  exit 1
+fi
+echo "OK: 3 audited exception(s) inside the 3-day cooldown:"
+echo "  - mock-approved 1.2.3"
+echo "  - mock-unlisted 5.0.0"
+echo "  - mock-misaudited 7.0.0"
+MOCK
+
+  expected_lock="${work_dir}/expected-consumer.lock"
+  cat > "$expected_lock" << 'LOCK'
+version = 4
+
+[[package]]
+name = "mock-approved"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22ac3c20c7a2e1ac97c5c37300bc71652de9a74b73c1c0208ac83c518f06a610"
+LOCK
+  cat "$expected_lock" > "${repo_root}/Cargo.lock"
+  cat >> "${repo_root}/Cargo.lock" << 'LOCK'
+dependencies = ["mock-unapproved"]
+
+[[package]]
+name = "mock-approved"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "25e598864cea966a1a0135b4ea19fde1ece8319a85484ca4826831aa91cc7fe01"
+
+[[package]]
+name="mock-unapproved"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488be01cea48fdc239e26a1c432678cf31d7ea735cde00bd0c8b71d8bfbf356f9"
+
+[[package]]
+name = "mock-local"
+version = "4.0.0"
+
+[[package]]
+name = "mock-unlisted"
+version = "5.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1e23f19fa7c91f71e719406e59be31cfc48dff12401d558f31eec1553f869ed"
+
+[[package]]
+name = "mock-misaudited"
+version = "7.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b00cc6160bb64d94a359a17e7f560821a60119ffa4353f92e0bbae63c26511043"
+LOCK
+  cat > "${repo_root}/.supply-chain/audits.toml" << 'AUDITS'
+[[audits.mock-approved]]
+delta = "1.2.0 -> 1.2.3"
+
+[[audits.mock-unapproved]]
+version = "3.0.0"
+
+[[audits.mock-unlisted]]
+version = "5.0.0"
+
+[[audits.mock-misaudited]]
+delta = "6.0.0 -> 6.1.0" # "6.0.0 -> 7.0.0"
+AUDITS
+  cooldown_metadata="${work_dir}/cooldown-metadata.json"
+  jq '.metadata.vet.store.path = ".supply-chain" | .metadata.cooldown.allow = {
+    "mock-approved": "1.2.3", "mock-unapproved": "3.0.0", "mock-local": "4.0.0",
+    "mock-unlisted": "6.0.0", "mock-misaudited": "7.0.0"
+  }' \
+    "$dev_build_metadata" > "$cooldown_metadata"
+  cooldown_exists_file="${work_dir}/cooldown-existing-crates.txt"
+  printf '%s\n' 'mock-unapproved 3.0.0' 'mock-unlisted 5.0.0' 'mock-misaudited 7.0.0' > "$cooldown_exists_file"
+
+  cooldown_output="${work_dir}/cooldown-output.txt"
+  export MOCK_COOLDOWN_LOG="${work_dir}/cooldown-calls.log"
+  MOCK_EXPECT_CONSUMER_LOCK="$expected_lock" run_publish_script --dry-run \
+    "$cooldown_metadata" "$cooldown_exists_file" "$dry_run_curl_log" \
+    > "$cooldown_output" 2>&1
+  if [[ "$(cat "$MOCK_COOLDOWN_LOG")" != $'audit\npackage\nmetadata\nmetadata\ncheck' ]]; then
+    fail "consumer cooldown exceptions must pass the audit before resolution."
+  fi
+  assert_contains "$cooldown_output" "Cargo published consumer graph is valid" \
+    "consumer should resolve with exactly the approved registry release."
+
+  : > "$MOCK_COOLDOWN_LOG"
+  if MOCK_COOLDOWN_REJECT=true \
+    run_publish_script --dry-run "$cooldown_metadata" "$cooldown_exists_file" "$dry_run_curl_log" \
+    > "$cooldown_output" 2>&1; then
+    fail "consumer should fail when the cooldown audit rejects the workspace lock."
+  fi
+  assert_contains "$cooldown_output" "Cooldown audit rejected the workspace lock" \
+    "consumer must report a rejected cooldown audit."
+  if [[ "$(cat "$MOCK_COOLDOWN_LOG")" != audit ]]; then
+    fail "consumer must stop before resolution when the audit fails."
+  fi
+
+  MOCK_COOLDOWN_YANKED=true run_publish_script --dry-run \
+    "$cooldown_metadata" "$cooldown_exists_file" "$dry_run_curl_log" \
+    > "$cooldown_output" 2>&1
+  assert_contains "$cooldown_output" "Cargo published consumer graph is valid" \
+    "consumer must resolve without a seed lockfile when the audited exception is yanked."
+)
 
 for graph in local-arrow duplicate-arrow duplicate-parquet missing-arrow missing-parquet thrift \
   cli-standard-precision cli-defi cli-blockchain; do

@@ -11,6 +11,7 @@ main() {
   local package_target_dir
   local extracted_dir
   local publish_plan_file
+  local consumer_seed_lock
   local crate_name
   local package_args=()
   local metadata_file
@@ -19,11 +20,12 @@ main() {
   local blockchain_version
   local cli_version
 
-  if [[ "$#" -ne 1 ]]; then
-    echo "Usage: $0 PUBLISH_PLAN" >&2
+  if [[ "$#" -ne 2 ]]; then
+    echo "Usage: $0 PUBLISH_PLAN CONSUMER_SEED_LOCK" >&2
     exit 1
   fi
   publish_plan_file=$1
+  consumer_seed_lock=$2
 
   script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
   repo_root="$(cd -- "${script_dir}/../.." && pwd)"
@@ -62,6 +64,10 @@ main() {
     --arg path "${extracted_dir}/nautilus-blockchain-${blockchain_version}" '$path')"
   cli_path="$(jq -Rn --arg path "${extracted_dir}/nautilus-cli-${cli_version}" '$path')"
   write_consumer "$publish_plan_file" "$extracted_dir" "$blockchain_path" "$cli_path"
+
+  if [[ -f "$consumer_seed_lock" ]]; then
+    cp "$consumer_seed_lock" "${consumer_work_dir}/Cargo.lock"
+  fi
 
   metadata_file="${consumer_work_dir}/metadata.json"
   CARGO_TARGET_DIR="$target_dir" cargo metadata \
