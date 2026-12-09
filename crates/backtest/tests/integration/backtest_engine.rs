@@ -5117,6 +5117,206 @@ fn test_streaming_shutdown_on_last_tick_finalizes_engine(
     );
 }
 
+const SKIPPED_PRECISION_MISMATCH: &str = "execution.skipped_precision_mismatch";
+
+fn engine_with_perpetual(instrument: CryptoPerpetual) -> BacktestEngine {
+    let mut engine = create_engine();
+    engine
+        .add_instrument(&InstrumentAny::CryptoPerpetual(instrument))
+        .unwrap();
+    engine
+}
+
+fn skipped_precision_mismatch(engine: &BacktestEngine) -> Option<String> {
+    engine
+        .get_result()
+        .summary
+        .get(SKIPPED_PRECISION_MISMATCH)
+        .cloned()
+}
+
+fn assert_canonical_omits_skipped_precision_mismatch(engine: &BacktestEngine) {
+    let canonical = engine.get_canonical_result().unwrap();
+    assert!(
+        canonical.as_value()["summary"]
+            .get(SKIPPED_PRECISION_MISMATCH)
+            .is_none()
+    );
+}
+
+#[rstest]
+fn test_skipped_precision_mismatch_counts_each_event(crypto_perpetual_ethusdt: CryptoPerpetual) {
+    let id = crypto_perpetual_ethusdt.id;
+    let mut engine = engine_with_perpetual(crypto_perpetual_ethusdt.clone());
+
+    let mut updated = crypto_perpetual_ethusdt;
+    updated.price_precision = 1;
+    updated.price_increment = Price::from("0.1");
+    updated.ts_event = 6.into();
+    updated.ts_init = 6.into();
+    let bar = |bar_type: &str, volume: &str, ts: u64| {
+        let price = Price::from("1000.00");
+        Data::Bar(Bar::new(
+            BarType::from(bar_type),
+            price,
+            price,
+            price,
+            price,
+            Quantity::from(volume),
+            ts.into(),
+            ts.into(),
+        ))
+    };
+    let data = vec![
+        bar("ETHUSDT-PERP.BINANCE-1-MINUTE-LAST-EXTERNAL", "10.0", 1),
+        quote_with_size(id, "1000.0", "1001.0", "1.0", 2),
+        trade(id, "1000.00", "1.0", 3),
+        // The fourth consecutive rejection is skipped without a warning
+        quote(id, "1000.0", "1001.0", 4),
+        bar("ETHUSDT-PERP.BINANCE-1-MINUTE-MARK-EXTERNAL", "10.000", 5),
+        InstrumentAny::CryptoPerpetual(updated).into(),
+        quote(id, "1000.0", "1001.0", 7),
+    ];
+    engine.add_data(data, None, true, true).unwrap();
+    engine.run(None, None, None, false).unwrap();
+
+    assert_eq!(skipped_precision_mismatch(&engine).as_deref(), Some("4"));
+    assert_canonical_omits_skipped_precision_mismatch(&engine);
+}
+
+#[rstest]
+#[case::matching_size("1.000", None)]
+#[case::mismatched_size("1.0", Some("1"))]
+fn test_skipped_precision_mismatch_for_stale_trade(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[case] size: &str,
+    #[case] expected: Option<&str>,
+) {
+    let id = crypto_perpetual_ethusdt.id;
+    let mut engine = engine_with_perpetual(crypto_perpetual_ethusdt);
+    // The trade arrives after a newer quote, so only a precision rejection counts
+    let late_trade = TradeTick::new(
+        id,
+        Price::from("1000.00"),
+        Quantity::from(size),
+        AggressorSide::NoAggressor,
+        TradeId::from("T-001"),
+        1.into(),
+        3.into(),
+    );
+    let data = vec![quote(id, "1000.00", "1001.00", 2), Data::Trade(late_trade)];
+    engine.add_data(data, None, true, true).unwrap();
+    engine.run(None, None, None, false).unwrap();
+
+    assert_eq!(skipped_precision_mismatch(&engine).as_deref(), expected);
+}
+
+#[rstest]
+fn test_skipped_precision_mismatch_post_run_warning() {
+    // The logger is process-wide, so the runs log in an isolated child process
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "backtest_engine::skipped_precision_mismatch_warning_child",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let warnings: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.contains(SKIPPED_PRECISION_MISMATCH))
+        .collect();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings.iter().all(|line| line.contains("[WARN]")));
+    assert!(warnings[0].contains("Skipped 4 market data events"));
+    assert!(warnings[1].contains("Skipped 1 market data events"));
+}
+
+#[rstest]
+#[ignore = "runs only in an isolated child process"]
+fn skipped_precision_mismatch_warning_child(crypto_perpetual_ethusdt: CryptoPerpetual) {
+    let id = crypto_perpetual_ethusdt.id;
+    let mut engine = engine_with_perpetual(crypto_perpetual_ethusdt);
+    // The valid quote ends the consecutive streak, the warning still reports the total
+    let mut data: Vec<Data> = (1..=4)
+        .map(|ts| quote(id, "1000.0", "1001.0", ts))
+        .collect();
+    data.push(quote(id, "1000.00", "1001.00", 5));
+    engine.add_data(data, None, true, true).unwrap();
+    engine.run(None, None, None, false).unwrap();
+    assert_eq!(skipped_precision_mismatch(&engine).as_deref(), Some("4"));
+
+    // Ending again after a streaming shutdown repeats neither the count nor the warning
+    engine.reset().unwrap();
+    engine.clear_data();
+    engine.add_strategy(ShutdownOnTick::new(id, 2)).unwrap();
+    let data = vec![
+        quote(id, "1000.0", "1001.0", 1),
+        quote(id, "1000.00", "1001.00", 2),
+    ];
+    engine.add_data(data, None, true, true).unwrap();
+    engine.run(None, None, None, true).unwrap();
+    assert!(engine.run_finished().is_some());
+    engine.clear_data();
+    engine.end().unwrap();
+    assert_eq!(skipped_precision_mismatch(&engine).as_deref(), Some("1"));
+    assert_canonical_omits_skipped_precision_mismatch(&engine);
+}
+
+#[rstest]
+fn test_skipped_precision_mismatch_across_venues_and_batches(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+) {
+    let mut engine = create_engine();
+    let venue = Venue::from("OKX");
+    engine
+        .add_venue(
+            SimulatedVenueConfig::builder()
+                .venue(venue)
+                .oms_type(OmsType::Netting)
+                .account_type(AccountType::Margin)
+                .book_type(BookType::L1_MBP)
+                .starting_balances(vec![Money::from("1_000_000 USDT")])
+                .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+    let other_venue = perpetual_with_venue(&crypto_perpetual_ethusdt, venue);
+    let mut other_symbol = crypto_perpetual_ethusdt.clone();
+    other_symbol.id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
+    let ids = [crypto_perpetual_ethusdt.id, other_symbol.id, other_venue.id];
+    for instrument in [crypto_perpetual_ethusdt, other_symbol, other_venue] {
+        engine
+            .add_instrument(&InstrumentAny::CryptoPerpetual(instrument))
+            .unwrap();
+    }
+
+    let first = vec![
+        quote(ids[0], "1000.0", "1001.0", 1),
+        quote(ids[1], "1000.0", "1001.0", 2),
+    ];
+    engine.add_data(first, None, true, true).unwrap();
+    engine.run(None, None, None, true).unwrap();
+    engine.clear_data();
+    let second = vec![
+        quote(ids[2], "1000.0", "1001.0", 3),
+        quote(ids[0], "1000.00", "1001.00", 4),
+    ];
+    engine.add_data(second, None, true, true).unwrap();
+    engine.run(None, None, None, false).unwrap();
+
+    assert_eq!(skipped_precision_mismatch(&engine).as_deref(), Some("3"));
+}
+
 #[rstest]
 fn test_streaming_mode_processes_data_in_batches(crypto_perpetual_ethusdt: CryptoPerpetual) {
     let mut engine = create_engine();

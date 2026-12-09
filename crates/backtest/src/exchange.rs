@@ -696,6 +696,13 @@ impl SimulatedExchange {
         &self.matching_engines
     }
 
+    pub(crate) fn skipped_precision_mismatch(&self) -> u64 {
+        self.matching_engines
+            .values()
+            .map(OrderMatchingEngine::skipped_precision_mismatch)
+            .sum()
+    }
+
     /// Returns all order books keyed by instrument ID.
     #[must_use]
     pub fn get_books(&self) -> AHashMap<InstrumentId, OrderBook> {

@@ -162,6 +162,7 @@ pub struct OrderMatchingEngine {
     last_quote_ask: Option<Price>,
     trailing_reopen_prices: ReopenPrices,
     precision_mismatch_streak: u32,
+    skipped_precision_mismatch: u64,
     instrument_close: Option<InstrumentClose>,
 
     // Retains the venue status while expiration blocks trading pending resolution
@@ -264,6 +265,7 @@ impl OrderMatchingEngine {
             last_quote_ask: None,
             trailing_reopen_prices: ReopenPrices::default(),
             precision_mismatch_streak: 0,
+            skipped_precision_mismatch: 0,
             instrument_close: None,
             pending_resolution: None,
             expiration_processed: false,
@@ -372,6 +374,7 @@ impl OrderMatchingEngine {
         self.last_bar_bid = None;
         self.last_bar_ask = None;
         self.precision_mismatch_streak = 0;
+        self.skipped_precision_mismatch = 0;
         self.instrument_close = None;
         self.market_status = MarketStatus::Open;
         self.pending_resolution = None;
@@ -1586,12 +1589,19 @@ impl OrderMatchingEngine {
         Ok(())
     }
 
+    /// Returns the number of market data events skipped for precision mismatches since reset.
+    #[must_use]
+    pub const fn skipped_precision_mismatch(&self) -> u64 {
+        self.skipped_precision_mismatch
+    }
+
     fn log_precision_mismatch(
         &mut self,
         data_type: &str,
         instrument_id: InstrumentId,
         err: &anyhow::Error,
     ) {
+        self.skipped_precision_mismatch = self.skipped_precision_mismatch.saturating_add(1);
         self.precision_mismatch_streak = self.precision_mismatch_streak.saturating_add(1);
         let streak = self.precision_mismatch_streak;
 
