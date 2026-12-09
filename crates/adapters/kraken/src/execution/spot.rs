@@ -1491,8 +1491,9 @@ impl KrakenSpotExecutionClient {
     /// the order neither pending cancel nor pending update.
     ///
     /// On release, an order still submitted takes the acceptance held back, unless the stream has
-    /// reported it meanwhile or a fill has reached the engine, and a tracked order the engine
-    /// accepted otherwise, as reconciliation can, is marked accepted in dispatch.
+    /// reported it meanwhile, and a tracked order the engine accepted otherwise, as reconciliation
+    /// can, is marked accepted in dispatch. An order a fill has reached is not submitted: the engine
+    /// restores it partly filled once the command fails.
     fn on_order_event(
         core: &ExecutionClientCore,
         instruments: &AtomicMap<InstrumentId, InstrumentAny>,
@@ -1549,7 +1550,7 @@ impl KrakenSpotExecutionClient {
         let releases = held
             .venue_order_id
             .or(venue_order_id)
-            .filter(|_| status == OrderStatus::Submitted && !held.filled);
+            .filter(|_| status == OrderStatus::Submitted);
 
         if let Some(venue_order_id) = releases {
             if state.acceptance_unreported(&held.order, venue_order_id) {

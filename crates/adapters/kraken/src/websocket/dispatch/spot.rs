@@ -283,6 +283,14 @@ fn execution_inner(
                      its acceptance",
                     exec.order_id,
                 );
+            } else if exec.exec_id.is_some()
+                && resolved_id.is_some_and(|cid| state.has_command_before_acceptance(&cid))
+            {
+                settle_held_acceptance(&report, true, state, emitter);
+                route_held_fill(
+                    exec, report, instrument, state, emitter, account_id, ts_init,
+                );
+                return;
             } else {
                 settle_held_acceptance(&report, exec.exec_id.is_some(), state, emitter);
                 emitter.send_order_status_report(report);
@@ -325,6 +333,37 @@ fn execution_inner(
             }
             Err(e) => log::error!("Failed to parse fill report: {e}"),
         }
+    }
+}
+
+/// Sends the engine the trade of an untracked order whose acceptance dispatch holds together with
+/// the frame's report of the order. The engine holds such an order pending a command without its
+/// venue order ID, so from the report alone it would infer the fill, which the trade's own report
+/// would then add again.
+fn route_held_fill(
+    exec: &KrakenWsExecutionData,
+    report: OrderStatusReport,
+    instrument: &InstrumentAny,
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    account_id: AccountId,
+    ts_init: UnixNanos,
+) {
+    let mut fill = match parse_ws_fill_report(exec, instrument, account_id, ts_init) {
+        Ok(fill) => fill,
+        Err(e) => {
+            log::error!("Failed to parse fill report: {e}");
+            return;
+        }
+    };
+    fill.client_order_id = report.client_order_id;
+    let trade_id = fill.trade_id;
+    let bundled = ExecutionReport::OrderWithFills(Box::new(report), vec![fill]);
+
+    match state.route_trade(trade_id, || emitter.try_send_execution_report(bundled)) {
+        Ok(true) => state.record_untracked_spot_ack(&exec.order_id, UntrackedSpotAck::Stream),
+        Ok(false) => log::debug!("Skipping duplicate spot fill: trade_id={trade_id}"),
+        Err(e) => log::warn!("{e}"),
     }
 }
 
@@ -1165,18 +1204,16 @@ fn fill_tracked_as_report(
     let trade_id = report.trade_id;
     let last_qty = report.last_qty;
 
-    if !state.record_held_fill(&client_order_id, report.venue_order_id) {
-        ensure_accepted_emitted(
-            client_order_id,
-            report.venue_order_id,
-            account_id,
-            identity,
-            state,
-            emitter,
-            report.ts_event,
-            ts_init,
-        );
-    }
+    ensure_accepted_emitted(
+        client_order_id,
+        report.venue_order_id,
+        account_id,
+        identity,
+        state,
+        emitter,
+        report.ts_event,
+        ts_init,
+    );
 
     let route = || emitter.try_send_execution_report(ExecutionReport::Fill(Box::new(report)));
     match state.route_trade(trade_id, route) {
