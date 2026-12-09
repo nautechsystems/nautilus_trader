@@ -22,8 +22,7 @@
 //! }
 //! ```
 
-use ::pyo3::prelude::*;
-use ::pyo3::types::PyModule;
+use ::pyo3::{prelude::*, types::PyModule};
 
 /// Trait for Rust types that can be converted to Python type objects at runtime.
 ///
@@ -226,8 +225,9 @@ impl PyModuleTypeAliasExt for Bound<'_, PyModule> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use ::pyo3::type_object::PyTypeInfo;
+
+    use super::*;
 
     #[test]
     fn test_union_type_empty() {

@@ -2,18 +2,11 @@ mod builtins;
 mod collections;
 mod pyo3;
 
-#[cfg(feature = "numpy")]
-mod numpy;
-
-#[cfg(feature = "either")]
-mod either;
-
 #[cfg(feature = "rust_decimal")]
 mod rust_decimal;
 
-use maplit::hashset;
-use std::cmp::Ordering;
 use std::{
+    cmp::Ordering,
     collections::{HashMap, HashSet},
     fmt, ops,
 };
@@ -177,7 +170,7 @@ impl TypeInfo {
         Self {
             name: "typing.Any".to_string(),
             source_module: None,
-            import: hashset! { "typing".into() },
+            import: HashSet::from(["typing".into()]),
             type_refs: HashMap::new(),
         }
     }
@@ -188,25 +181,25 @@ impl TypeInfo {
         // Build type_refs from inner type
         let mut type_refs = HashMap::new();
 
-        if let Some(ref source_module) = inner.source_module {
-            if let Some(_module_name) = source_module.get() {
-                // Extract bare type identifier from the (potentially qualified) name
-                let bare_name = inner
-                    .name
-                    .split('[')
-                    .next()
-                    .unwrap_or(&inner.name)
-                    .split('.')
-                    .next_back()
-                    .unwrap_or(&inner.name);
-                type_refs.insert(
-                    bare_name.to_string(),
-                    TypeIdentifierRef {
-                        module: source_module.clone(),
-                        import_kind: ImportKind::Module,
-                    },
-                );
-            }
+        if let Some(ref source_module) = inner.source_module
+            && let Some(_module_name) = source_module.get()
+        {
+            // Extract bare type identifier from the (potentially qualified) name
+            let bare_name = inner
+                .name
+                .split('[')
+                .next()
+                .unwrap_or(&inner.name)
+                .split('.')
+                .next_back()
+                .unwrap_or(&inner.name);
+            type_refs.insert(
+                bare_name.to_string(),
+                TypeIdentifierRef {
+                    module: source_module.clone(),
+                    import_kind: ImportKind::Module,
+                },
+            );
         }
 
         type_refs.extend(inner.type_refs);
@@ -225,24 +218,24 @@ impl TypeInfo {
         // Build type_refs from inner type
         let mut type_refs = HashMap::new();
 
-        if let Some(ref source_module) = inner.source_module {
-            if let Some(_module_name) = source_module.get() {
-                let bare_name = inner
-                    .name
-                    .split('[')
-                    .next()
-                    .unwrap_or(&inner.name)
-                    .split('.')
-                    .next_back()
-                    .unwrap_or(&inner.name);
-                type_refs.insert(
-                    bare_name.to_string(),
-                    TypeIdentifierRef {
-                        module: source_module.clone(),
-                        import_kind: ImportKind::Module,
-                    },
-                );
-            }
+        if let Some(ref source_module) = inner.source_module
+            && let Some(_module_name) = source_module.get()
+        {
+            let bare_name = inner
+                .name
+                .split('[')
+                .next()
+                .unwrap_or(&inner.name)
+                .split('.')
+                .next_back()
+                .unwrap_or(&inner.name);
+            type_refs.insert(
+                bare_name.to_string(),
+                TypeIdentifierRef {
+                    module: source_module.clone(),
+                    import_kind: ImportKind::Module,
+                },
+            );
         }
 
         type_refs.extend(inner.type_refs);
@@ -266,24 +259,24 @@ impl TypeInfo {
         let mut type_refs = HashMap::new();
 
         for inner in [&inner_k, &inner_v] {
-            if let Some(ref source_module) = inner.source_module {
-                if let Some(_module_name) = source_module.get() {
-                    let bare_name = inner
-                        .name
-                        .split('[')
-                        .next()
-                        .unwrap_or(&inner.name)
-                        .split('.')
-                        .next_back()
-                        .unwrap_or(&inner.name);
-                    type_refs.insert(
-                        bare_name.to_string(),
-                        TypeIdentifierRef {
-                            module: source_module.clone(),
-                            import_kind: ImportKind::Module,
-                        },
-                    );
-                }
+            if let Some(ref source_module) = inner.source_module
+                && let Some(_module_name) = source_module.get()
+            {
+                let bare_name = inner
+                    .name
+                    .split('[')
+                    .next()
+                    .unwrap_or(&inner.name)
+                    .split('.')
+                    .next_back()
+                    .unwrap_or(&inner.name);
+                type_refs.insert(
+                    bare_name.to_string(),
+                    TypeIdentifierRef {
+                        module: source_module.clone(),
+                        import_kind: ImportKind::Module,
+                    },
+                );
             }
 
             type_refs.extend(inner.type_refs.clone());
@@ -300,7 +293,10 @@ impl TypeInfo {
     /// A type annotation for a Python builtin, such as `int` or `dict[str, str]`.
     pub fn builtin(name: &str) -> Self {
         let base = name.split('[').next().unwrap_or(name);
-        if matches!(base, "bool" | "dict" | "float" | "int" | "list" | "set" | "str") {
+        if matches!(
+            base,
+            "bool" | "dict" | "float" | "int" | "list" | "set" | "str"
+        ) {
             let mut type_info = Self::unqualified(name);
             if name.contains("builtins.") {
                 type_info.import.insert("builtins".into());
@@ -312,7 +308,7 @@ impl TypeInfo {
         Self {
             name: format!("builtins.{name}"),
             source_module: None,
-            import: hashset! { "builtins".into() },
+            import: HashSet::from(["builtins".into()]),
             type_refs: HashMap::new(),
         }
     }
@@ -322,7 +318,7 @@ impl TypeInfo {
         Self {
             name: name.to_string(),
             source_module: None,
-            import: hashset! {},
+            import: HashSet::new(),
             type_refs: HashMap::new(),
         }
     }
@@ -527,7 +523,7 @@ impl ops::BitOr for TypeInfo {
 ///
 /// ```rust
 /// use pyo3::*;
-/// use pyo3_stub_gen::{impl_stub_type, derive::*};
+/// use pyo3_stub_gen::{derive::*, impl_stub_type};
 ///
 /// #[gen_stub_pyclass]
 /// #[pyclass]
@@ -547,8 +543,8 @@ impl ops::BitOr for TypeInfo {
 /// impl_stub_type!(X = A);
 ///
 /// struct Y {
-///    a: A,
-///    b: B,
+///     a: A,
+///     b: B,
 /// }
 /// impl_stub_type!(Y = (A, B));
 /// ```
@@ -608,33 +604,35 @@ pub trait PyStubType {
 
 #[cfg(test)]
 mod test {
-    use super::*;
-    use maplit::hashset;
     use std::collections::HashMap;
-    use test_case::test_case;
 
-    #[test_case(bool::type_input(), "bool", hashset! {} ; "bool_input")]
-    #[test_case(<&str>::type_input(), "str", hashset! {} ; "str_input")]
-    #[test_case(Vec::<u32>::type_input(), "typing.Sequence[int]", hashset! { "typing".into() } ; "Vec_u32_input")]
-    #[test_case(Vec::<u32>::type_output(), "list[int]", hashset! {} ; "Vec_u32_output")]
-    #[test_case(HashMap::<u32, String>::type_input(), "typing.Mapping[int, str]", hashset! { "typing".into() } ; "HashMap_u32_String_input")]
-    #[test_case(HashMap::<u32, String>::type_output(), "dict[int, str]", hashset! {} ; "HashMap_u32_String_output")]
-    #[test_case(indexmap::IndexMap::<u32, String>::type_input(), "typing.Mapping[int, str]", hashset! { "typing".into() } ; "IndexMap_u32_String_input")]
-    #[test_case(indexmap::IndexMap::<u32, String>::type_output(), "dict[int, str]", hashset! {} ; "IndexMap_u32_String_output")]
-    #[test_case(HashMap::<u32, Vec<u32>>::type_input(), "typing.Mapping[int, typing.Sequence[int]]", hashset! { "typing".into() } ; "HashMap_u32_Vec_u32_input")]
-    #[test_case(HashMap::<u32, Vec<u32>>::type_output(), "dict[int, list[int]]", hashset! {} ; "HashMap_u32_Vec_u32_output")]
-    #[test_case(HashSet::<u32>::type_input(), "set[int]", hashset! {} ; "HashSet_u32_input")]
-    #[test_case(indexmap::IndexSet::<u32>::type_input(), "set[int]", hashset! {} ; "IndexSet_u32_input")]
-    #[test_case(TypeInfo::dict_of::<u32, String>(), "dict[int, str]", hashset! {} ; "dict_of_u32_String")]
-    #[test_case(TypeInfo::builtin("Exception"), "builtins.Exception", hashset! { "builtins".into() } ; "qualified_builtin")]
-    #[test_case(TypeInfo::builtin("list[builtins.Exception]"), "list[builtins.Exception]", hashset! { "builtins".into() } ; "qualified_generic_element")]
-    fn test(tinfo: TypeInfo, name: &str, import: HashSet<ImportRef>) {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case(bool::type_input(), "bool", HashSet::new())]
+    #[case(<&str>::type_input(), "str", HashSet::new())]
+    #[case(Vec::<u32>::type_input(), "typing.Sequence[int]", HashSet::from(["typing".into()]))]
+    #[case(Vec::<u32>::type_output(), "list[int]", HashSet::new())]
+    #[case(HashMap::<u32, String>::type_input(), "typing.Mapping[int, str]", HashSet::from(["typing".into()]))]
+    #[case(HashMap::<u32, String>::type_output(), "dict[int, str]", HashSet::new())]
+    #[case(indexmap::IndexMap::<u32, String>::type_input(), "typing.Mapping[int, str]", HashSet::from(["typing".into()]))]
+    #[case(indexmap::IndexMap::<u32, String>::type_output(), "dict[int, str]", HashSet::new())]
+    #[case(HashMap::<u32, Vec<u32>>::type_input(), "typing.Mapping[int, typing.Sequence[int]]", HashSet::from(["typing".into()]))]
+    #[case(HashMap::<u32, Vec<u32>>::type_output(), "dict[int, list[int]]", HashSet::new())]
+    #[case(HashSet::<u32>::type_input(), "set[int]", HashSet::new())]
+    #[case(indexmap::IndexSet::<u32>::type_input(), "set[int]", HashSet::new())]
+    #[case(TypeInfo::dict_of::<u32, String>(), "dict[int, str]", HashSet::new())]
+    #[case(TypeInfo::builtin("Exception"), "builtins.Exception", HashSet::from(["builtins".into()]))]
+    #[case(TypeInfo::builtin("list[builtins.Exception]"), "list[builtins.Exception]", HashSet::from(["builtins".into()]))]
+    fn test_type_info(
+        #[case] tinfo: TypeInfo,
+        #[case] name: &str,
+        #[case] import: HashSet<ImportRef>,
+    ) {
         assert_eq!(tinfo.name, name);
 
-        if import.is_empty() {
-            assert!(tinfo.import.is_empty());
-        } else {
-            assert_eq!(tinfo.import, import);
-        }
+        assert_eq!(tinfo.import, import);
     }
 }

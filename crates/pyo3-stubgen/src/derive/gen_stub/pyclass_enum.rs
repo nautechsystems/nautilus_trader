@@ -1,8 +1,8 @@
 use proc_macro2::TokenStream as TokenStream2;
-use quote::{quote, ToTokens, TokenStreamExt};
-use syn::{parse_quote, Error, ItemEnum, Result, Type};
+use quote::{ToTokens, TokenStreamExt, quote};
+use syn::{Error, ItemEnum, Result, Type, parse_quote};
 
-use super::{extract_documents, parse_pyo3_attrs, util::quote_option, Attr, PyClassAttr, StubType};
+use super::{Attr, PyClassAttr, StubType, extract_documents, parse_pyo3_attrs, util::quote_option};
 
 pub struct PyEnumInfo {
     pyclass_name: String,
@@ -59,17 +59,16 @@ impl PyEnumInfo {
         // Validate: inline and standalone gen_stub modules must not conflict
         if let (Some(inline_mod), Some(standalone_mod)) =
             (&attr.module, &gen_stub_standalone_module)
+            && inline_mod != standalone_mod
         {
-            if inline_mod != standalone_mod {
-                return Err(Error::new(
-                    ident.span(),
-                    format!(
-                        "Conflicting module specifications: #[gen_stub_pyclass_enum(module = \"{}\")] \
+            return Err(Error::new(
+                ident.span(),
+                format!(
+                    "Conflicting module specifications: #[gen_stub_pyclass_enum(module = \"{}\")] \
                          and #[gen_stub(module = \"{}\")]. Please use only one.",
-                        inline_mod, standalone_mod
-                    ),
-                ));
-            }
+                    inline_mod, standalone_mod
+                ),
+            ));
         }
 
         // Priority: inline > standalone > pyo3 > default

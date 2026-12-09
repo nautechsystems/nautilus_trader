@@ -107,10 +107,10 @@ pub fn fmt_py_parameter_default<T: for<'py> pyo3::IntoPyObjectExt<'py>>(obj: T) 
                 return special;
             }
 
-            if all_builtin_types(&any) || valid_external_repr(&any).is_some_and(|valid| valid) {
-                if let Ok(py_str) = any.repr() {
-                    return py_str.to_string();
-                }
+            if (all_builtin_types(&any) || valid_external_repr(&any).is_some_and(|valid| valid))
+                && let Ok(py_str) = any.repr()
+            {
+                return py_str.to_string();
             }
         }
 

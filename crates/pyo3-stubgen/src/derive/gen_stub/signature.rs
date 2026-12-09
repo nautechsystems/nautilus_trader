@@ -1,8 +1,8 @@
 use syn::{
-    parenthesized,
+    Expr, Ident, Result, Token, parenthesized,
     parse::{Parse, ParseStream},
     punctuated::Punctuated,
-    token, Expr, Ident, Result, Token,
+    token,
 };
 
 #[derive(Clone, Debug, PartialEq)]

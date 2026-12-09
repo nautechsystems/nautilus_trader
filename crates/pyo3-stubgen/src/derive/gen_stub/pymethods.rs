@@ -1,8 +1,8 @@
 use proc_macro2::TokenStream as TokenStream2;
-use quote::{quote, ToTokens, TokenStreamExt};
+use quote::{ToTokens, TokenStreamExt, quote};
 use syn::{Error, FnArg, ImplItem, ItemImpl, Result, Type};
 
-use super::{attr::parse_gen_stub_skip, MemberInfo, MethodInfo};
+use super::{MemberInfo, MethodInfo, attr::parse_gen_stub_skip};
 
 #[derive(Debug)]
 pub struct PyMethodsInfo {
@@ -111,7 +111,7 @@ pub fn prune_attrs(item_impl: &mut ItemImpl) {
         if let ImplItem::Fn(item_fn) = inner {
             super::attr::prune_attrs(&mut item_fn.attrs);
             for arg in item_fn.sig.inputs.iter_mut() {
-                if let FnArg::Typed(ref mut pat_type) = arg {
+                if let FnArg::Typed(pat_type) = arg {
                     super::attr::prune_attrs(&mut pat_type.attrs);
                 }
             }

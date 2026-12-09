@@ -296,27 +296,17 @@ impl StubInfoBuilder {
         // Clone default_module_name to avoid borrow checker issues
         let default_module_name = self.default_module_name.clone();
 
-        let target = self
-            .get_module(info.module)
-            .function
-            .entry(info.name)
-            .or_default();
-
-        // Validation: Check for multiple non-overload functions
-        let mut new_func = FunctionDef::from(info);
-        new_func.resolve_default_modules(&default_module_name);
-        if !new_func.is_overload {
-            let non_overload_count = target.iter().filter(|f| !f.is_overload).count();
-            if non_overload_count > 0 {
-                anyhow::bail!(
-                    "Multiple functions with name '{}' found without @overload decorator. \
-                     Please add @overload decorator to all variants.",
-                    info.name
-                );
-            }
+        let functions = &mut self.get_module(info.module).function;
+        if functions.contains_key(info.name) {
+            anyhow::bail!(
+                "Multiple functions with name '{}' in the same module",
+                info.name
+            );
         }
 
-        target.push(new_func);
+        let mut function = FunctionDef::from(info);
+        function.resolve_default_modules(&default_module_name);
+        functions.insert(info.name, function);
         Ok(())
     }
 
@@ -497,22 +487,15 @@ impl StubInfoBuilder {
 
                 for method in info.methods {
                     let entries = entry.methods.entry(method.name.to_string()).or_default();
-
-                    // Validation: Check for multiple non-overload methods
-                    let new_method = MethodDef::from(method);
-                    if !new_method.is_overload {
-                        let non_overload_count = entries.iter().filter(|m| !m.is_overload).count();
-                        if non_overload_count > 0 {
-                            anyhow::bail!(
-                                "Multiple methods with name '{}' in class '{}' found without @overload decorator. \
-                                 Please add @overload decorator to all variants.",
-                                method.name,
-                                entry.name
-                            );
-                        }
+                    if !entries.is_empty() {
+                        anyhow::bail!(
+                            "Multiple methods with name '{}' in class '{}'",
+                            method.name,
+                            entry.name
+                        );
                     }
 
-                    entries.push(new_method);
+                    entries.push(MethodDef::from(method));
                 }
 
                 return Ok(());
@@ -548,26 +531,15 @@ impl StubInfoBuilder {
                 }
 
                 for method in info.methods {
-                    // Validation: Check for multiple non-overload methods
-                    let new_method = MethodDef::from(method);
-                    if !new_method.is_overload {
-                        let non_overload_count = entry
-                            .methods
-                            .iter()
-                            .filter(|m| m.name == method.name && !m.is_overload)
-                            .count();
-
-                        if non_overload_count > 0 {
-                            anyhow::bail!(
-                                "Multiple methods with name '{}' in enum '{}' found without @overload decorator. \
-                                 Please add @overload decorator to all variants.",
-                                method.name,
-                                entry.name
-                            );
-                        }
+                    if entry.methods.iter().any(|m| m.name == method.name) {
+                        anyhow::bail!(
+                            "Multiple methods with name '{}' in enum '{}'",
+                            method.name,
+                            entry.name
+                        );
                     }
 
-                    entry.methods.push(new_method);
+                    entry.methods.push(MethodDef::from(method));
                 }
 
                 return Ok(());

@@ -1,10 +1,11 @@
-use super::{
-    extract_documents, member::MemberKind, parse_pyo3_attrs, util::quote_option, Attr, MemberInfo,
-    PyClassAttr, StubType,
-};
 use proc_macro2::TokenStream as TokenStream2;
-use quote::{quote, ToTokens, TokenStreamExt};
-use syn::{parse_quote, Error, ItemStruct, Result, Type};
+use quote::{ToTokens, TokenStreamExt, quote};
+use syn::{Error, ItemStruct, Result, Type, parse_quote};
+
+use super::{
+    Attr, MemberInfo, PyClassAttr, StubType, extract_documents, member::MemberKind,
+    parse_pyo3_attrs, util::quote_option,
+};
 
 pub struct PyClassInfo {
     pyclass_name: String,
@@ -84,17 +85,16 @@ impl PyClassInfo {
         // Validate: inline and standalone gen_stub modules must not conflict
         if let (Some(inline_mod), Some(standalone_mod)) =
             (&attr.module, &gen_stub_standalone_module)
+            && inline_mod != standalone_mod
         {
-            if inline_mod != standalone_mod {
-                return Err(Error::new(
-                    ident.span(),
-                    format!(
-                        "Conflicting module specifications: #[gen_stub_pyclass(module = \"{}\")] \
+            return Err(Error::new(
+                ident.span(),
+                format!(
+                    "Conflicting module specifications: #[gen_stub_pyclass(module = \"{}\")] \
                          and #[gen_stub(module = \"{}\")]. Please use only one.",
-                        inline_mod, standalone_mod
-                    ),
-                ));
-            }
+                    inline_mod, standalone_mod
+                ),
+            ));
         }
 
         // Priority: inline > standalone > pyo3 > default
@@ -197,8 +197,9 @@ pub fn prune_attrs(item_struct: &mut ItemStruct) {
 
 #[cfg(test)]
 mod test {
-    use super::*;
     use syn::parse_str;
+
+    use super::*;
 
     #[test]
     fn test_pyclass() -> Result<()> {
@@ -220,44 +221,45 @@ mod test {
             "#,
         )?;
         let out = PyClassInfo::try_from(input)?.to_token_stream();
-        insta::assert_snapshot!(format_as_value(out), @r###"
-        ::pyo3_stub_gen::type_info::PyClassInfo {
-            pyclass_name: "Placeholder",
-            struct_id: std::any::TypeId::of::<PyPlaceholder>,
-            getters: &[
-                ::pyo3_stub_gen::type_info::MemberInfo {
-                    name: "name",
-                    r#type: <String as ::pyo3_stub_gen::PyStubType>::type_output,
-                    doc: "",
-                    default: None,
-                    deprecated: None,
-                },
-                ::pyo3_stub_gen::type_info::MemberInfo {
-                    name: "ndim",
-                    r#type: <usize as ::pyo3_stub_gen::PyStubType>::type_output,
-                    doc: "",
-                    default: None,
-                    deprecated: None,
-                },
-                ::pyo3_stub_gen::type_info::MemberInfo {
-                    name: "description",
-                    r#type: <Option<String> as ::pyo3_stub_gen::PyStubType>::type_output,
-                    doc: "",
-                    default: None,
-                    deprecated: None,
-                },
-            ],
-            setters: &[],
-            module: Some("my_module"),
+        let expected = r###"
+::pyo3_stub_gen::type_info::PyClassInfo {
+    pyclass_name: "Placeholder",
+    struct_id: std::any::TypeId::of::<PyPlaceholder>,
+    getters: &[
+        ::pyo3_stub_gen::type_info::MemberInfo {
+            name: "name",
+            r#type: <String as ::pyo3_stub_gen::PyStubType>::type_output,
             doc: "",
-            bases: &[],
-            has_eq: false,
-            has_ord: false,
-            has_hash: false,
-            has_str: false,
-            subclass: false,
-        }
-        "###);
+            default: None,
+            deprecated: None,
+        },
+        ::pyo3_stub_gen::type_info::MemberInfo {
+            name: "ndim",
+            r#type: <usize as ::pyo3_stub_gen::PyStubType>::type_output,
+            doc: "",
+            default: None,
+            deprecated: None,
+        },
+        ::pyo3_stub_gen::type_info::MemberInfo {
+            name: "description",
+            r#type: <Option<String> as ::pyo3_stub_gen::PyStubType>::type_output,
+            doc: "",
+            default: None,
+            deprecated: None,
+        },
+    ],
+    setters: &[],
+    module: Some("my_module"),
+    doc: "",
+    bases: &[],
+    has_eq: false,
+    has_ord: false,
+    has_hash: false,
+    has_str: false,
+    subclass: false,
+}
+"###;
+        assert_eq!(format_as_value(out), expected.trim());
         Ok(())
     }
 

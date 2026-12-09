@@ -1,8 +1,11 @@
-use crate::runtime::PyRuntimeType;
-use crate::stub_type::*;
-use ::pyo3::types::{PyList, PyNone};
-use ::pyo3::{Bound, PyAny, PyResult, Python};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use ::pyo3::{
+    Bound, PyAny, PyResult, Python,
+    types::{PyList, PyNone},
+};
+
+use crate::{runtime::PyRuntimeType, stub_type::*};
 
 /// Extract type identifier from a pre-qualified type name
 ///
@@ -30,18 +33,18 @@ fn build_type_refs_from_inner(inner: &TypeInfo) -> HashMap<String, TypeIdentifie
     let mut type_refs = HashMap::new();
 
     // If inner type is locally defined with a module, track it
-    if let Some(ref source_module) = inner.source_module {
-        if let Some(_module_name) = source_module.get() {
-            // Extract bare type identifier from the (potentially qualified) name
-            if let Some(bare_name) = extract_type_identifier(&inner.name) {
-                type_refs.insert(
-                    bare_name.to_string(),
-                    TypeIdentifierRef {
-                        module: source_module.clone(),
-                        import_kind: ImportKind::Module,
-                    },
-                );
-            }
+    if let Some(ref source_module) = inner.source_module
+        && let Some(_module_name) = source_module.get()
+    {
+        // Extract bare type identifier from the (potentially qualified) name
+        if let Some(bare_name) = extract_type_identifier(&inner.name) {
+            type_refs.insert(
+                bare_name.to_string(),
+                TypeIdentifierRef {
+                    module: source_module.clone(),
+                    import_kind: ImportKind::Module,
+                },
+            );
         }
     }
 

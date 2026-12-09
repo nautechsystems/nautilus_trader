@@ -33,7 +33,6 @@ pub(super) fn get_variant_methods(
             is_async: false,
             deprecated: None,
             type_ignored: None,
-            is_overload: false,
         });
 
     if let VariantForm::Tuple = info.form {
@@ -50,7 +49,6 @@ pub(super) fn get_variant_methods(
                 is_async: false,
                 deprecated: None,
                 type_ignored: None,
-                is_overload: false,
             });
 
         let getitem_name = "__getitem__";
@@ -74,7 +72,6 @@ pub(super) fn get_variant_methods(
                 is_async: false,
                 deprecated: None,
                 type_ignored: None,
-                is_overload: false,
             });
     }
 

@@ -29,7 +29,7 @@ pub struct Module {
     pub doc: String,
     pub class: BTreeMap<TypeId, ClassDef>,
     pub enum_: BTreeMap<TypeId, EnumDef>,
-    pub function: BTreeMap<&'static str, Vec<FunctionDef>>,
+    pub function: BTreeMap<&'static str, FunctionDef>,
     pub variables: BTreeMap<&'static str, VariableDef>,
     pub type_aliases: BTreeMap<&'static str, TypeAliasDef>,
     pub name: String,
@@ -137,16 +137,6 @@ impl Module {
                     }));
                 }
 
-                // Check for overload decorator
-                let any_overloaded = self.module.function.values().any(|functions| {
-                    let has_overload = functions.iter().any(|func| func.is_overload);
-                    functions.len() > 1 && has_overload
-                });
-
-                if any_overloaded {
-                    imports.insert("typing".into());
-                }
-
                 // Generate imports (same logic as Display impl)
                 let mut type_ref_grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
@@ -239,21 +229,8 @@ impl Module {
                 self.module.write_class_definitions(f)?;
 
                 // Generate functions
-                for functions in self.module.function.values() {
-                    let has_overload = functions.iter().any(|func| func.is_overload);
-                    let should_add_overload = functions.len() > 1 && has_overload;
-
-                    let mut sorted_functions = functions.clone();
-                    sorted_functions
-                        .sort_by_key(|func| (func.file, func.line, func.column, func.index));
-
-                    for function in sorted_functions {
-                        if should_add_overload {
-                            writeln!(f, "@typing.overload")?;
-                        }
-
-                        function.fmt_for_module(&self.module.name, f)?;
-                    }
+                for function in self.module.function.values() {
+                    function.fmt_for_module(&self.module.name, f)?;
                 }
 
                 Ok(())
@@ -454,7 +431,7 @@ impl Import for Module {
             imports.extend(enum_.import());
         }
 
-        for function in self.function.values().flatten() {
+        for function in self.function.values() {
             imports.extend(function.import());
         }
 
@@ -474,17 +451,7 @@ impl fmt::Display for Module {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         writeln!(f, "{STUB_HEADER}")?;
 
-        let mut imports = self.import();
-
-        // Check if any function group needs @overload decorator
-        let any_overloaded = self.function.values().any(|functions| {
-            let has_overload = functions.iter().any(|f| f.is_overload);
-            functions.len() > 1 && has_overload
-        });
-
-        if any_overloaded {
-            imports.insert("typing".into());
-        }
+        let imports = self.import();
 
         // To gather `from submod import A, B, C` style imports
         let mut type_ref_grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -568,22 +535,8 @@ impl fmt::Display for Module {
         }
 
         self.write_class_definitions(f)?;
-
-        for functions in self.function.values() {
-            // Check if we should add @overload to all functions
-            let has_overload = functions.iter().any(|func| func.is_overload);
-            let should_add_overload = functions.len() > 1 && has_overload;
-
-            // Sort by source location and index for deterministic ordering
-            let mut sorted_functions = functions.clone();
-            sorted_functions.sort_by_key(|func| (func.file, func.line, func.column, func.index));
-            for function in sorted_functions {
-                if should_add_overload {
-                    writeln!(f, "@typing.overload")?;
-                }
-
-                function.fmt_for_module(&self.name, f)?;
-            }
+        for function in self.function.values() {
+            function.fmt_for_module(&self.name, f)?;
         }
 
         Ok(())

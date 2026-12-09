@@ -34,7 +34,7 @@ command[1] = "test"
 subprocess.run([*command, "--lib", "--test", "nautilus_properties"], check=True, env=env)
 subprocess.run(
     [
-        "cargo", "test", "--manifest-path", "crates/pyo3-stubgen/src/metadata/Cargo.toml",
+        "cargo", "test", "--locked", "-p", "pyo3-stub-gen",
         "--profile", "dev", "--no-default-features", "--features", "jiff-02,rust_decimal", "--lib",
     ],
     check=True,
@@ -42,11 +42,11 @@ subprocess.run(
 )
 subprocess.run(
     [
-        "cargo", "test", "--manifest-path", "crates/pyo3-stubgen/src/derive/Cargo.toml",
+        "cargo", "test", "--locked", "-p", "pyo3-stub-gen-derive",
         "--profile", "dev", "--lib", "default_value",
     ],
     check=True,
-    env=env | {"INSTA_UPDATE": "no"},
+    env=env,
 )
 PYTHON
 

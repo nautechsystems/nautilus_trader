@@ -60,11 +60,6 @@ impl Import for ClassDef {
         }
 
         for method in self.methods.values() {
-            if method.len() > 1 {
-                // for @typing.overload
-                import.insert("typing".into());
-            }
-
             for method in method {
                 import.extend(method.import());
             }
@@ -222,7 +217,6 @@ impl ClassDef {
             is_async: false,
             deprecated: None,
             type_ignored: None,
-            is_overload: false,
         };
 
         self.methods
@@ -251,7 +245,6 @@ impl ClassDef {
                 is_async: false,
                 deprecated: None,
                 type_ignored: None,
-                is_overload: false,
             };
 
             self.methods
@@ -271,7 +264,6 @@ impl ClassDef {
             is_async: false,
             deprecated: None,
             type_ignored: None,
-            is_overload: false,
         };
 
         self.methods
@@ -290,7 +282,6 @@ impl ClassDef {
             is_async: false,
             deprecated: None,
             type_ignored: None,
-            is_overload: false,
         };
 
         self.methods
@@ -418,17 +409,8 @@ impl fmt::Display for ClassDef {
             }
         }
 
-        for (_method_name, methods) in &self.methods {
-            // Check if we should add @overload to all methods
-            let has_overload = methods.iter().any(|m| m.is_overload);
-            let should_add_overload = methods.len() > 1 && has_overload;
-            for method in methods {
-                if should_add_overload {
-                    writeln!(f, "{indent}@typing.overload")?;
-                }
-
-                method.fmt(f)?;
-            }
+        for method in self.methods.values().flatten() {
+            method.fmt(f)?;
         }
 
         for class in &self.classes {
@@ -519,16 +501,8 @@ impl ClassDef {
         }
 
         // Format methods with qualified types
-        for (_method_name, methods) in &self.methods {
-            let has_overload = methods.iter().any(|m| m.is_overload);
-            let should_add_overload = methods.len() > 1 && has_overload;
-            for method in methods {
-                if should_add_overload {
-                    writeln!(f, "{indent}@typing.overload")?;
-                }
-
-                method.fmt_for_module(target_module, pending_classes, f, indent)?;
-            }
+        for method in self.methods.values().flatten() {
+            method.fmt_for_module(target_module, pending_classes, f, indent)?;
         }
 
         // Format nested classes recursively

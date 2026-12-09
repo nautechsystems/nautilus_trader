@@ -1,9 +1,5 @@
 //! Define PyStubType for built-in types based on <https://pyo3.rs/v0.22.2/conversions/tables#argument-types>
 
-use crate::runtime::{union_type, PyRuntimeType};
-use crate::stub_type::*;
-use ::pyo3::prelude::*;
-use ::pyo3::types::{PyBool, PyComplex, PyFloat, PyInt, PyString};
 use std::{
     borrow::Cow,
     ffi::{OsStr, OsString},
@@ -11,6 +7,16 @@ use std::{
     rc::Rc,
     sync::Arc,
     time::SystemTime,
+};
+
+use ::pyo3::{
+    prelude::*,
+    types::{PyBool, PyComplex, PyFloat, PyInt, PyString},
+};
+
+use crate::{
+    runtime::{PyRuntimeType, union_type},
+    stub_type::*,
 };
 
 macro_rules! impl_builtin {
@@ -105,26 +111,16 @@ impl_builtin!(Cow<'_, [u8]>, "bytes", ::pyo3::types::PyBytes);
 mod impl_jiff_02 {
     use super::*;
 
-    impl_with_module!(jiff_02::Timestamp, "datetime.datetime", "datetime");
-    impl_with_module!(jiff_02::Zoned, "datetime.datetime", "datetime");
-    impl_with_module!(jiff_02::civil::DateTime, "datetime.datetime", "datetime");
-    impl_with_module!(jiff_02::civil::Date, "datetime.date", "datetime");
-    impl_with_module!(jiff_02::civil::Time, "datetime.time", "datetime");
-    impl_with_module!(jiff_02::civil::ISOWeekDate, "datetime.date", "datetime");
-    impl_with_module!(jiff_02::tz::Offset, "datetime.tzinfo", "datetime");
-    impl_with_module!(jiff_02::tz::TimeZone, "datetime.tzinfo", "datetime");
-    impl_with_module!(jiff_02::SignedDuration, "datetime.timedelta", "datetime");
-    impl_with_module!(jiff_02::Span, "datetime.timedelta", "datetime");
-}
-
-#[cfg(feature = "ordered-float")]
-mod impl_ordered_float {
-    use super::*;
-    use ::pyo3::types::PyFloat;
-    impl_builtin!(ordered_float::NotNan<f32>, "float", PyFloat);
-    impl_builtin!(ordered_float::NotNan<f64>, "float", PyFloat);
-    impl_builtin!(ordered_float::OrderedFloat<f32>, "float", PyFloat);
-    impl_builtin!(ordered_float::OrderedFloat<f64>, "float", PyFloat);
+    impl_with_module!(jiff::Timestamp, "datetime.datetime", "datetime");
+    impl_with_module!(jiff::Zoned, "datetime.datetime", "datetime");
+    impl_with_module!(jiff::civil::DateTime, "datetime.datetime", "datetime");
+    impl_with_module!(jiff::civil::Date, "datetime.date", "datetime");
+    impl_with_module!(jiff::civil::Time, "datetime.time", "datetime");
+    impl_with_module!(jiff::civil::ISOWeekDate, "datetime.date", "datetime");
+    impl_with_module!(jiff::tz::Offset, "datetime.tzinfo", "datetime");
+    impl_with_module!(jiff::tz::TimeZone, "datetime.tzinfo", "datetime");
+    impl_with_module!(jiff::SignedDuration, "datetime.timedelta", "datetime");
+    impl_with_module!(jiff::Span, "datetime.timedelta", "datetime");
 }
 
 impl PyStubType for PathBuf {
@@ -146,27 +142,8 @@ impl PyRuntimeType for PathBuf {
     }
 }
 
-impl<Tz: chrono::TimeZone> PyStubType for chrono::DateTime<Tz> {
-    fn type_output() -> TypeInfo {
-        TypeInfo::with_module("datetime.datetime", "datetime".into())
-    }
-}
-
-impl<Tz: chrono::TimeZone> PyRuntimeType for chrono::DateTime<Tz> {
-    fn runtime_type_object(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
-        let datetime = py.import("datetime")?;
-        datetime.getattr("datetime")
-    }
-}
-
 impl_with_module!(SystemTime, "datetime.datetime", "datetime");
-impl_with_module!(chrono::NaiveDateTime, "datetime.datetime", "datetime");
-impl_with_module!(chrono::NaiveDate, "datetime.date", "datetime");
-impl_with_module!(chrono::NaiveTime, "datetime.time", "datetime");
-impl_with_module!(chrono::FixedOffset, "datetime.tzinfo", "datetime");
-impl_with_module!(chrono::Utc, "datetime.tzinfo", "datetime");
 impl_with_module!(std::time::Duration, "datetime.timedelta", "datetime");
-impl_with_module!(chrono::Duration, "datetime.timedelta", "datetime");
 impl_with_module!(time::Duration, "datetime.timedelta", "datetime");
 impl_with_module!(time::Date, "datetime.date", "datetime");
 impl_with_module!(time::OffsetDateTime, "datetime.datetime", "datetime");
@@ -195,13 +172,6 @@ impl PyRuntimeType for std::net::IpAddr {
         let type_v4 = module.getattr("IPv4Address")?;
         let type_v6 = module.getattr("IPv6Address")?;
         union_type(py, &[type_v4, type_v6])
-    }
-}
-
-#[cfg(feature = "uuid")]
-impl PyStubType for uuid::Uuid {
-    fn type_output() -> TypeInfo {
-        TypeInfo::with_module("uuid.UUID", "uuid".into())
     }
 }
 

@@ -1,6 +1,7 @@
+use ::pyo3::prelude::*;
+
 use super::{PyStubType, TypeInfo};
 use crate::runtime::PyRuntimeType;
-use ::pyo3::prelude::*;
 
 impl PyStubType for rust_decimal::Decimal {
     fn type_output() -> TypeInfo {

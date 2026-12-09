@@ -1,6 +1,6 @@
 use indexmap::IndexSet;
 use proc_macro2::TokenStream as TokenStream2;
-use quote::{quote, ToTokens};
+use quote::{ToTokens, quote};
 use syn::{
     Attribute, GenericArgument, PathArguments, PathSegment, Result, ReturnType, Type, TypePath,
 };
@@ -74,7 +74,6 @@ pub fn extract_return_type(
             r#type: ret.clone(),
             type_repr: attr.type_repr,
             imports: attr.imports,
-            rust_type_markers: vec![],
         }));
     }
 
@@ -82,16 +81,14 @@ pub fn extract_return_type(
 }
 
 fn unwrap_pyresult(ty: &Type) -> &Type {
-    if let Type::Path(TypePath { path, .. }) = ty {
-        if let Some(last) = path.segments.last() {
-            if last.ident == "PyResult" {
-                if let PathArguments::AngleBracketed(inner) = &last.arguments {
-                    for arg in &inner.args {
-                        if let GenericArgument::Type(ty) = arg {
-                            return ty;
-                        }
-                    }
-                }
+    if let Type::Path(TypePath { path, .. }) = ty
+        && let Some(last) = path.segments.last()
+        && last.ident == "PyResult"
+        && let PathArguments::AngleBracketed(inner) = &last.arguments
+    {
+        for arg in &inner.args {
+            if let GenericArgument::Type(ty) = arg {
+                return ty;
             }
         }
     }
@@ -108,16 +105,14 @@ pub enum TypeOrOverride {
         r#type: Type,
         type_repr: String,
         imports: IndexSet<String>,
-        /// List of Rust type names found in RustType markers within this type expression.
-        /// Used to generate code that collects type_refs from those types.
-        rust_type_markers: Vec<String>,
     },
 }
 
 #[cfg(test)]
 mod test {
+    use syn::{Result, parse_str};
+
     use super::*;
-    use syn::{parse_str, Result};
 
     #[test]
     fn test_unwrap_pyresult() -> Result<()> {

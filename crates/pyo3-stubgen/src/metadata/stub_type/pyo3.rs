@@ -1,21 +1,21 @@
-use crate::runtime::PyRuntimeType;
-use crate::stub_type::*;
+use std::collections::{HashMap, HashSet};
+
 use ::pyo3::{
+    Bound, Py, PyClass, PyClassInitializer, PyRef, PyRefMut, PyResult, Python,
     basic::CompareOp,
     pybacked::{PyBackedBytes, PyBackedStr},
     pyclass::boolean_struct::False,
     types::*,
-    Bound, Py, PyClass, PyClassInitializer, PyRef, PyRefMut, PyResult, Python,
 };
-use maplit::hashset;
-use std::collections::HashMap;
+
+use crate::{runtime::PyRuntimeType, stub_type::*};
 
 impl PyStubType for PyAny {
     fn type_output() -> TypeInfo {
         TypeInfo {
             name: "typing.Any".to_string(),
             source_module: None,
-            import: hashset! { "typing".into() },
+            import: HashSet::from(["typing".into()]),
             type_refs: HashMap::new(),
         }
     }
@@ -202,7 +202,7 @@ macro_rules! impl_simple {
                 TypeInfo {
                     name: concat!($mod, ".", $pytype).to_string(),
                     source_module: None,
-                    import: hashset! { $mod.into() },
+                    import: HashSet::from([$mod.into()]),
                     type_refs: HashMap::new(),
                 }
             }

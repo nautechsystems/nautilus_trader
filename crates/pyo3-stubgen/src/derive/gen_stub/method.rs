@@ -1,16 +1,15 @@
-use crate::gen_stub::util::TypeOrOverride;
-
-use super::{
-    arg::parse_args, attr::IgnoreTarget, extract_deprecated, extract_documents,
-    extract_return_type, parameter::Parameters, parse_gen_stub_type_ignore, parse_pyo3_attrs,
-    ArgInfo, Attr, DeprecatedInfo, Signature,
-};
-
 use proc_macro2::TokenStream as TokenStream2;
-use quote::{quote, ToTokens, TokenStreamExt};
+use quote::{ToTokens, TokenStreamExt, quote};
 use syn::{
     Error, GenericArgument, ImplItemFn, PathArguments, Result, Type, TypePath, TypeReference,
 };
+
+use super::{
+    ArgInfo, Attr, DeprecatedInfo, Signature, arg::parse_args, attr::IgnoreTarget,
+    extract_deprecated, extract_documents, extract_return_type, parameter::Parameters,
+    parse_gen_stub_type_ignore, parse_pyo3_attrs,
+};
+use crate::gen_stub::util::TypeOrOverride;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MethodType {
@@ -30,7 +29,6 @@ pub struct MethodInfo {
     pub(super) is_async: bool,
     pub(super) deprecated: Option<DeprecatedInfo>,
     pub(super) type_ignored: Option<IgnoreTarget>,
-    pub(super) is_overload: bool,
 }
 
 fn replace_inner(ty: &mut Type, self_: &Type) {
@@ -62,17 +60,11 @@ impl MethodInfo {
         for param in self.parameters.iter_mut() {
             let arg_info = &mut param.arg_info;
             let (ArgInfo {
-                r#type:
-                    TypeOrOverride::RustType {
-                        r#type: ref mut ty, ..
-                    },
+                r#type: TypeOrOverride::RustType { r#type: ty, .. },
                 ..
             }
             | ArgInfo {
-                r#type:
-                    TypeOrOverride::OverrideType {
-                        r#type: ref mut ty, ..
-                    },
+                r#type: TypeOrOverride::OverrideType { r#type: ty, .. },
                 ..
             }) = arg_info;
             replace_inner(ty, self_);
@@ -137,7 +129,6 @@ impl TryFrom<ImplItemFn> for MethodInfo {
             is_async: sig.asyncness.is_some(),
             deprecated,
             type_ignored,
-            is_overload: false,
         })
     }
 }
@@ -153,7 +144,6 @@ impl ToTokens for MethodInfo {
             is_async,
             deprecated,
             type_ignored,
-            is_overload,
         } = self;
 
         let ret_tt = if let Some(ret) = ret {
@@ -163,62 +153,12 @@ impl ToTokens for MethodInfo {
                     quote! { <#ty as pyo3_stub_gen::PyStubType>::type_output }
                 }
                 TypeOrOverride::OverrideType {
-                    type_repr,
-                    imports,
-                    rust_type_markers,
-                    ..
+                    type_repr, imports, ..
                 } => {
                     let imports = imports.iter().collect::<Vec<&String>>();
 
-                    // Generate code to process RustType markers
-                    let (type_name_code, type_refs_code) = if rust_type_markers.is_empty() {
-                        (
-                            quote! { #type_repr.to_string() },
-                            quote! { ::std::collections::HashMap::new() },
-                        )
-                    } else {
-                        let marker_types: Vec<syn::Type> = rust_type_markers
-                            .iter()
-                            .filter_map(|s| syn::parse_str(s).ok())
-                            .collect();
-
-                        let rust_names = rust_type_markers.iter().collect::<Vec<_>>();
-
-                        (
-                            quote! {
-                                {
-                                    let mut type_name = #type_repr.to_string();
-                                    #(
-                                        let type_info = <#marker_types as ::pyo3_stub_gen::PyStubType>::type_input();
-                                        type_name = type_name.replace(#rust_names, &type_info.name);
-                                    )*
-                                    type_name
-                                }
-                            },
-                            quote! {
-                                {
-                                    let mut type_refs = ::std::collections::HashMap::new();
-                                    #(
-                                        let type_info = <#marker_types as ::pyo3_stub_gen::PyStubType>::type_input();
-                                        if let Some(module) = type_info.source_module {
-                                            type_refs.insert(
-                                                type_info.name.split('[').next().unwrap_or(&type_info.name).split('.').last().unwrap_or(&type_info.name).to_string(),
-                                                ::pyo3_stub_gen::TypeIdentifierRef {
-                                                    module: module.into(),
-                                                    import_kind: ::pyo3_stub_gen::ImportKind::Module,
-                                                }
-                                            );
-                                        }
-                                        type_refs.extend(type_info.type_refs);
-                                    )*
-                                    type_refs
-                                }
-                            },
-                        )
-                    };
-
                     quote! {
-                        || ::pyo3_stub_gen::TypeInfo { name: #type_name_code, source_module: None, import: ::std::collections::HashSet::from([#(#imports.into(),)*]), type_refs: #type_refs_code }
+                        || ::pyo3_stub_gen::TypeInfo { name: #type_repr.to_string(), source_module: None, import: ::std::collections::HashSet::from([#(#imports.into(),)*]), type_refs: ::std::collections::HashMap::new() }
                     }
                 }
             }
@@ -266,7 +206,6 @@ impl ToTokens for MethodInfo {
                 is_async: #is_async,
                 deprecated: #deprecated_tt,
                 type_ignored: #type_ignored_tt,
-                is_overload: #is_overload,
             }
         })
     }

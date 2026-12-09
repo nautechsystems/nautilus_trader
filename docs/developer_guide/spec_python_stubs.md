@@ -68,11 +68,15 @@ The publish step uses this marker to protect handwritten stubs.
 
 ## Cargo packaging
 
-The generator is an **unpublished workspace tool**. Set `publish = false` on its executable crate.
+The executable, metadata library, and procedural macros are **unpublished workspace members**.
 
 **Published binding crates** must build with their supported features using registry dependencies.
 If a binding uses a shared annotation crate, registry consumers must be able to obtain it.
-A workspace Cargo patch applies only to builds that use that workspace.
+Keep the local `pyo3-stub-gen` and `pyo3-stub-gen-derive` package versions at the upstream
+annotation release pinned in the root `Cargo.toml`. Cargo selects the local metadata patch only
+when its version satisfies that pin. The exported Python source distribution omits the internal
+crates and removes the patch, so its lockfile resolves the same annotation release from crates.io.
+The generator executable inherits the NautilusTrader workspace version.
 
 ## Acceptance checks
 

@@ -1,7 +1,7 @@
 use quote::ToTokens;
 use syn::{
-    spanned::Spanned, FnArg, GenericArgument, PatType, PathArguments, Result, Type, TypePath,
-    TypeReference,
+    FnArg, GenericArgument, PatType, PathArguments, Result, Type, TypePath, TypeReference,
+    spanned::Spanned,
 };
 
 use crate::gen_stub::{attr::parse_gen_stub_override_type, util::TypeOrOverride};
@@ -26,20 +26,20 @@ pub fn parse_args(iter: impl IntoIterator<Item = FnArg>) -> Result<Vec<ArgInfo>>
 
         // Regard the first argument with `&Bound<'_, PyType>` (classmethod
         // `cls`) or `&Bound<'_, Self>` (explicit borrowed self) as a receiver.
-        if let Type::Reference(TypeReference { elem, .. }) = &r#type {
-            if let Type::Path(TypePath { path, .. }) = elem.as_ref() {
-                let last = path.segments.last().unwrap();
-                if n == 0 && last.ident == "Bound" {
-                    if let PathArguments::AngleBracketed(args, ..) = &last.arguments {
-                        if let Some(GenericArgument::Type(Type::Path(TypePath { path, .. }))) =
-                            args.args.last()
-                        {
-                            let inner_last = path.segments.last().unwrap();
-                            if inner_last.ident == "PyType" || inner_last.ident == "Self" {
-                                continue;
-                            }
-                        }
-                    }
+        if let Type::Reference(TypeReference { elem, .. }) = &r#type
+            && let Type::Path(TypePath { path, .. }) = elem.as_ref()
+        {
+            let last = path.segments.last().unwrap();
+
+            if n == 0
+                && last.ident == "Bound"
+                && let PathArguments::AngleBracketed(args, ..) = &last.arguments
+                && let Some(GenericArgument::Type(Type::Path(TypePath { path, .. }))) =
+                    args.args.last()
+            {
+                let inner_last = path.segments.last().unwrap();
+                if inner_last.ident == "PyType" || inner_last.ident == "Self" {
+                    continue;
                 }
             }
         }
@@ -58,16 +58,13 @@ pub fn parse_args(iter: impl IntoIterator<Item = FnArg>) -> Result<Vec<ArgInfo>>
                     || last.ident == "PyRefMut"
                     || last.ident == "Bound"
                     || last.ident == "Py")
+                && let PathArguments::AngleBracketed(inner) = &last.arguments
+                && let GenericArgument::Type(Type::Path(TypePath { path, .. })) =
+                    &inner.args[inner.args.len() - 1]
             {
-                if let PathArguments::AngleBracketed(inner) = &last.arguments {
-                    if let GenericArgument::Type(Type::Path(TypePath { path, .. })) =
-                        &inner.args[inner.args.len() - 1]
-                    {
-                        let last = path.segments.last().unwrap();
-                        if last.ident == "Self" {
-                            continue;
-                        }
-                    }
+                let last = path.segments.last().unwrap();
+                if last.ident == "Self" {
+                    continue;
                 }
             }
         }
@@ -101,7 +98,6 @@ impl TryFrom<FnArg> for ArgInfo {
                             r#type: (*ty).clone(),
                             type_repr: attr.type_repr,
                             imports: attr.imports,
-                            rust_type_markers: vec![],
                         },
                     });
                 }

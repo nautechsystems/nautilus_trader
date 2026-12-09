@@ -1,8 +1,10 @@
 # Adapted by Nautech Systems for the unpublished Nautilus stub generator.
 [package]
 name = "pyo3-stub-gen"
+# Match the registry pin so Cargo selects this patch in workspace builds
 version = "0.23.3"
-edition = "2021"
+edition.workspace = true
+rust-version.workspace = true
 description = "Python stub metadata for PyO3"
 readme = "../../README.md"
 repository = "https://github.com/Jij-Inc/pyo3-stub-gen"
@@ -10,40 +12,29 @@ license = "MIT OR Apache-2.0"
 keywords = ["pyo3"]
 publish = false
 
+[lints.clippy]
+nonminimal_bool = "allow"
+
 [lib]
 path = "lib.rs"
 
 [dependencies]
-anyhow = "1.0.102"
-chrono = "0.4.45"
-either = { version = "1.16.0", optional = true }
-indexmap = ">=2.7.0"
-inventory = "0.3.24"
-jiff-02 = { package = "jiff", version = "0.2", default-features = false, features = ["std"], optional = true }
-maplit = "1.0.2"
+anyhow = { workspace = true }
+indexmap = { workspace = true }
+inventory = "0.3.25"
 num-complex = "0.4.6"
-numpy = { version = ">=0.27.0, <0.31.0", optional = true }
-ordered-float = { version = "5.3", default-features = false, optional = true }
-pyo3 = ">=0.27.0, <0.31.0"
+pyo3 = { workspace = true }
 pyo3-stub-gen-derive = { path = "../derive", version = "=0.23.3" }
-rust_decimal = { version = "1.42", default-features = false, optional = true }
-time = "0.3.47"
-uuid = { version = "1.26.1", optional = true }
+time = { workspace = true }
+
+jiff = { workspace = true, optional = true }
+rust_decimal = { workspace = true, optional = true }
 
 [dev-dependencies]
-test-case = "3.3.1"
-
-[lints.clippy]
-nonminimal_bool = "allow"
+rstest = { workspace = true }
 
 [features]
-default = ["either", "infer_signature", "numpy", "ordered-float"]
-either = ["dep:either"]
+default = []
 infer_signature = []
-jiff-02 = ["dep:jiff-02"]
-numpy = ["dep:numpy"]
-ordered-float = ["dep:ordered-float"]
+jiff-02 = ["dep:jiff"]
 rust_decimal = ["dep:rust_decimal"]
-uuid = ["dep:uuid"]
-
-[workspace]

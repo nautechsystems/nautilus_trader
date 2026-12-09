@@ -1,6 +1,6 @@
-The renderer, metadata, and derive code is based on Jij Inc.'s pyo3-stub-gen at
-a91a68c34f8ee22ae1faf34a9204b25a7fdab93f.
-https://github.com/Jij-Inc/pyo3-stub-gen/tree/a91a68c34f8ee22ae1faf34a9204b25a7fdab93f
+The renderer, metadata, and derive code is based on Jij Inc.'s pyo3-stub-gen 0.23.3 at
+4c722f3c0e823c9eb3bb70d836ce07d034cbb55b.
+https://github.com/Jij-Inc/pyo3-stub-gen/tree/4c722f3c0e823c9eb3bb70d836ce07d034cbb55b
 
 Copyright (c) 2024 Jij Inc.
 Licensed under MIT OR Apache-2.0. See LICENSE-MIT and LICENSE-APACHE.

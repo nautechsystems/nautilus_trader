@@ -9,7 +9,9 @@ mod stub_type;
 pub mod type_info;
 pub mod util;
 
-pub use stub_type::{ImportKind, ImportRef, ModuleRef, PyStubType, TypeIdentifierRef, TypeInfo, TypeRef};
+pub use stub_type::{
+    ImportKind, ImportRef, ModuleRef, PyStubType, TypeIdentifierRef, TypeInfo, TypeRef,
+};
 
 pub type Result<T> = anyhow::Result<T>;
 
@@ -18,10 +20,10 @@ pub type Result<T> = anyhow::Result<T>;
 /// the second and followings are a format string, same to `format!`.
 /// ```rust
 /// pyo3_stub_gen::module_doc!(
-///   "module.name",
-///   "Document for {} v{} ...",
-///   env!("CARGO_PKG_NAME"),
-///   env!("CARGO_PKG_VERSION")
+///     "module.name",
+///     "Document for {} v{} ...",
+///     env!("CARGO_PKG_NAME"),
+///     env!("CARGO_PKG_VERSION")
 /// );
 /// ```
 #[macro_export]

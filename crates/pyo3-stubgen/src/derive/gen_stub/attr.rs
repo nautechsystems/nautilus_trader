@@ -1,15 +1,15 @@
 use indexmap::IndexSet;
-
-use super::{RenamingRule, Signature};
 use proc_macro2::{Delimiter, TokenStream as TokenStream2, TokenTree};
-use quote::{quote, ToTokens, TokenStreamExt};
+use quote::{ToTokens, TokenStreamExt, quote};
 use syn::{
+    Attribute, Expr, ExprLit, Ident, Lit, LitStr, Meta, MetaList, Result, Token, Type,
     ext::IdentExt,
     parenthesized,
     parse::{Parse, ParseStream},
     punctuated::Punctuated,
-    Attribute, Expr, ExprLit, Ident, Lit, LitStr, Meta, MetaList, Result, Token, Type,
 };
+
+use super::{RenamingRule, Signature};
 
 /// Represents the target of type ignore comments during parsing
 #[derive(Clone, Debug, PartialEq)]
@@ -27,28 +27,28 @@ pub fn extract_documents(attrs: &[Attribute]) -> TokenStream2 {
     let mut first = true;
 
     for attr in attrs {
-        if attr.path().is_ident("doc") {
-            if let Meta::NameValue(syn::MetaNameValue { value, .. }) = &attr.meta {
-                if !first {
-                    literal.push('\n');
-                }
+        if attr.path().is_ident("doc")
+            && let Meta::NameValue(syn::MetaNameValue { value, .. }) = &attr.meta
+        {
+            if !first {
+                literal.push('\n');
+            }
 
-                first = false;
+            first = false;
 
-                if let Expr::Lit(ExprLit {
-                    lit: Lit::Str(doc), ..
-                }) = value
-                {
-                    // Match PyO3: strip one leading space from literal doc attributes
-                    // (including `///` comments), but preserve macro output verbatim.
-                    let doc = doc.value();
-                    literal.push_str(doc.strip_prefix(' ').unwrap_or(&doc));
-                } else {
-                    parts.push(quote! { #literal });
-                    literal.clear();
-                    // Keep the original spans so include_str! paths remain source-relative.
-                    parts.push(value.to_token_stream());
-                }
+            if let Expr::Lit(ExprLit {
+                lit: Lit::Str(doc), ..
+            }) = value
+            {
+                // Match PyO3: strip one leading space from literal doc attributes
+                // (including `///` comments), but preserve macro output verbatim.
+                let doc = doc.value();
+                literal.push_str(doc.strip_prefix(' ').unwrap_or(&doc));
+            } else {
+                parts.push(quote! { #literal });
+                literal.clear();
+                // Keep the original spans so include_str! paths remain source-relative.
+                parts.push(value.to_token_stream());
             }
         }
     }
@@ -67,28 +67,28 @@ pub fn extract_documents(attrs: &[Attribute]) -> TokenStream2 {
 /// Extract `#[deprecated(...)]` attribute
 pub fn extract_deprecated(attrs: &[Attribute]) -> Option<DeprecatedInfo> {
     for attr in attrs {
-        if attr.path().is_ident("deprecated") {
-            if let Ok(list) = attr.meta.require_list() {
-                let mut since = None;
-                let mut note = None;
+        if attr.path().is_ident("deprecated")
+            && let Ok(list) = attr.meta.require_list()
+        {
+            let mut since = None;
+            let mut note = None;
 
-                list.parse_nested_meta(|meta| {
-                    if meta.path.is_ident("since") {
-                        let value = meta.value()?;
-                        let lit: LitStr = value.parse()?;
-                        since = Some(lit.value());
-                    } else if meta.path.is_ident("note") {
-                        let value = meta.value()?;
-                        let lit: LitStr = value.parse()?;
-                        note = Some(lit.value());
-                    }
+            list.parse_nested_meta(|meta| {
+                if meta.path.is_ident("since") {
+                    let value = meta.value()?;
+                    let lit: LitStr = value.parse()?;
+                    since = Some(lit.value());
+                } else if meta.path.is_ident("note") {
+                    let value = meta.value()?;
+                    let lit: LitStr = value.parse()?;
+                    note = Some(lit.value());
+                }
 
-                    Ok(())
-                })
-                .ok()?;
+                Ok(())
+            })
+            .ok()?;
 
-                return Some(DeprecatedInfo { since, note });
-            }
+            return Some(DeprecatedInfo { since, note });
         }
     }
 
@@ -106,7 +106,6 @@ pub fn extract_deprecated(attrs: &[Attribute]) -> Option<DeprecatedInfo> {
 /// `#[pyclass(name = "MyClass", module = "MyModule")]` will be decomposed into
 /// `#[pyclass]` + `#[pyo3(name = "MyClass")]` + `#[pyo3(module = "MyModule")]`,
 /// i.e. two `Attr`s will be created for this case.
-///
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeprecatedInfo {
     pub since: Option<String>,
@@ -290,10 +289,8 @@ pub fn parse_pyo3_attr(attr: &Attribute) -> Result<Vec<Attr>> {
                                 .push(Attr::Constructor(syn::parse2(group.to_token_stream())?));
                         }
                     }
-                    [Ident(ident), Punct(_), Ident(ident2)] => {
-                        if ident == "extends" {
-                            pyo3_attrs.push(Attr::Extends(syn::parse2(ident2.to_token_stream())?));
-                        }
+                    [Ident(ident), Punct(_), Ident(ident2)] if ident == "extends" => {
+                        pyo3_attrs.push(Attr::Extends(syn::parse2(ident2.to_token_stream())?));
                     }
                     _ => {}
                 }
@@ -693,8 +690,9 @@ impl Parse for PyClassAttr {
 
 #[cfg(test)]
 mod test {
+    use syn::{Fields, ItemFn, ItemStruct, PatType, parse_str};
+
     use super::*;
-    use syn::{parse_str, Fields, ItemFn, ItemStruct, PatType};
 
     #[test]
     fn test_parse_pyo3_attr() -> Result<()> {

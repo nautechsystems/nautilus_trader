@@ -1,8 +1,9 @@
-use super::{extract_documents, parse_pyo3_attrs, util::quote_option, Attr, PyClassAttr, StubType};
-use crate::gen_stub::variant::VariantInfo;
 use proc_macro2::TokenStream as TokenStream2;
-use quote::{quote, ToTokens, TokenStreamExt};
-use syn::{parse_quote, Error, ItemEnum, Result, Type};
+use quote::{ToTokens, TokenStreamExt, quote};
+use syn::{Error, ItemEnum, Result, Type, parse_quote};
+
+use super::{Attr, PyClassAttr, StubType, extract_documents, parse_pyo3_attrs, util::quote_option};
+use crate::gen_stub::variant::VariantInfo;
 
 pub struct PyComplexEnumInfo {
     pyclass_name: String,
@@ -60,17 +61,16 @@ impl PyComplexEnumInfo {
         // Validate: inline and standalone gen_stub modules must not conflict
         if let (Some(inline_mod), Some(standalone_mod)) =
             (&attr.module, &gen_stub_standalone_module)
+            && inline_mod != standalone_mod
         {
-            if inline_mod != standalone_mod {
-                return Err(Error::new(
-                    ident.span(),
-                    format!(
-                        "Conflicting module specifications: #[gen_stub_pyclass_complex_enum(module = \"{}\")] \
+            return Err(Error::new(
+                ident.span(),
+                format!(
+                    "Conflicting module specifications: #[gen_stub_pyclass_complex_enum(module = \"{}\")] \
                          and #[gen_stub(module = \"{}\")]. Please use only one.",
-                        inline_mod, standalone_mod
-                    ),
-                ));
-            }
+                    inline_mod, standalone_mod
+                ),
+            ));
         }
 
         // Priority: inline > standalone > pyo3 > default
@@ -135,8 +135,9 @@ impl ToTokens for PyComplexEnumInfo {
 
 #[cfg(test)]
 mod test {
-    use super::*;
     use syn::parse_str;
+
+    use super::*;
 
     #[test]
     fn test_complex_enum() -> Result<()> {
@@ -157,123 +158,115 @@ mod test {
             "#,
         )?;
         let out = PyComplexEnumInfo::try_from(input)?.to_token_stream();
-        insta::assert_snapshot!(format_as_value(out), @r###"
-        ::pyo3_stub_gen::type_info::PyComplexEnumInfo {
-            pyclass_name: "Placeholder",
-            enum_id: std::any::TypeId::of::<PyPlaceholder>,
-            variants: &[
-                ::pyo3_stub_gen::type_info::VariantInfo {
-                    pyclass_name: "Name",
-                    fields: &[
-                        ::pyo3_stub_gen::type_info::MemberInfo {
-                            name: "_0",
-                            r#type: <String as ::pyo3_stub_gen::PyStubType>::type_output,
-                            doc: "",
-                            default: None,
-                            deprecated: None,
-                        },
-                    ],
-                    module: None,
+        let expected = r###"
+::pyo3_stub_gen::type_info::PyComplexEnumInfo {
+    pyclass_name: "Placeholder",
+    enum_id: std::any::TypeId::of::<PyPlaceholder>,
+    variants: &[
+        ::pyo3_stub_gen::type_info::VariantInfo {
+            pyclass_name: "Name",
+            fields: &[
+                ::pyo3_stub_gen::type_info::MemberInfo {
+                    name: "_0",
+                    r#type: <String as ::pyo3_stub_gen::PyStubType>::type_output,
                     doc: "",
-                    form: &pyo3_stub_gen::type_info::VariantForm::Tuple,
-                    constr_args: &[
-                        ::pyo3_stub_gen::type_info::ParameterInfo {
-                            name: "_0",
-                            kind: ::pyo3_stub_gen::type_info::ParameterKind::PositionalOrKeyword,
-                            type_info: <String as ::pyo3_stub_gen::PyStubType>::type_input,
-                            default: ::pyo3_stub_gen::type_info::ParameterDefault::None,
-                        },
-                    ],
-                },
-                ::pyo3_stub_gen::type_info::VariantInfo {
-                    pyclass_name: "twonum",
-                    fields: &[
-                        ::pyo3_stub_gen::type_info::MemberInfo {
-                            name: "_0",
-                            r#type: <i32 as ::pyo3_stub_gen::PyStubType>::type_output,
-                            doc: "",
-                            default: None,
-                            deprecated: None,
-                        },
-                        ::pyo3_stub_gen::type_info::MemberInfo {
-                            name: "_1",
-                            r#type: <f64 as ::pyo3_stub_gen::PyStubType>::type_output,
-                            doc: "",
-                            default: None,
-                            deprecated: None,
-                        },
-                    ],
-                    module: None,
-                    doc: "",
-                    form: &pyo3_stub_gen::type_info::VariantForm::Tuple,
-                    constr_args: &[
-                        ::pyo3_stub_gen::type_info::ParameterInfo {
-                            name: "_0",
-                            kind: ::pyo3_stub_gen::type_info::ParameterKind::PositionalOrKeyword,
-                            type_info: <i32 as ::pyo3_stub_gen::PyStubType>::type_input,
-                            default: ::pyo3_stub_gen::type_info::ParameterDefault::None,
-                        },
-                        ::pyo3_stub_gen::type_info::ParameterInfo {
-                            name: "_1",
-                            kind: ::pyo3_stub_gen::type_info::ParameterKind::PositionalOrKeyword,
-                            type_info: <f64 as ::pyo3_stub_gen::PyStubType>::type_input,
-                            default: ::pyo3_stub_gen::type_info::ParameterDefault::Expr {
-                                value: {
-                                    fn _fmt() -> String {
-                                        {
-                                            let v: f64 = 1.0;
-                                            ::pyo3_stub_gen::util::fmt_py_obj(v)
-                                        }
-                                    }
-                                    _fmt
-                                },
-                                source_module: Some({
-                                    fn _get_module() -> Option<::pyo3_stub_gen::ModuleRef> {
-                                        <f64 as ::pyo3_stub_gen::PyStubType>::type_output()
-                                            .source_module
-                                    }
-                                    _get_module
-                                }),
-                            },
-                        },
-                    ],
-                },
-                ::pyo3_stub_gen::type_info::VariantInfo {
-                    pyclass_name: "ndim",
-                    fields: &[
-                        ::pyo3_stub_gen::type_info::MemberInfo {
-                            name: "count",
-                            r#type: <usize as ::pyo3_stub_gen::PyStubType>::type_output,
-                            doc: "",
-                            default: None,
-                            deprecated: None,
-                        },
-                    ],
-                    module: None,
-                    doc: "",
-                    form: &pyo3_stub_gen::type_info::VariantForm::Struct,
-                    constr_args: &[
-                        ::pyo3_stub_gen::type_info::ParameterInfo {
-                            name: "count",
-                            kind: ::pyo3_stub_gen::type_info::ParameterKind::PositionalOrKeyword,
-                            type_info: <usize as ::pyo3_stub_gen::PyStubType>::type_input,
-                            default: ::pyo3_stub_gen::type_info::ParameterDefault::None,
-                        },
-                    ],
-                },
-                ::pyo3_stub_gen::type_info::VariantInfo {
-                    pyclass_name: "description",
-                    fields: &[],
-                    module: None,
-                    doc: "",
-                    form: &pyo3_stub_gen::type_info::VariantForm::Unit,
-                    constr_args: &[],
+                    default: None,
+                    deprecated: None,
                 },
             ],
-            module: Some("my_module"),
+            module: None,
             doc: "",
-        }
-        "###);
+            form: &pyo3_stub_gen::type_info::VariantForm::Tuple,
+            constr_args: &[
+                ::pyo3_stub_gen::type_info::ParameterInfo {
+                    name: "_0",
+                    kind: ::pyo3_stub_gen::type_info::ParameterKind::PositionalOrKeyword,
+                    type_info: <String as ::pyo3_stub_gen::PyStubType>::type_input,
+                    default: ::pyo3_stub_gen::type_info::ParameterDefault::None,
+                },
+            ],
+        },
+        ::pyo3_stub_gen::type_info::VariantInfo {
+            pyclass_name: "twonum",
+            fields: &[
+                ::pyo3_stub_gen::type_info::MemberInfo {
+                    name: "_0",
+                    r#type: <i32 as ::pyo3_stub_gen::PyStubType>::type_output,
+                    doc: "",
+                    default: None,
+                    deprecated: None,
+                },
+                ::pyo3_stub_gen::type_info::MemberInfo {
+                    name: "_1",
+                    r#type: <f64 as ::pyo3_stub_gen::PyStubType>::type_output,
+                    doc: "",
+                    default: None,
+                    deprecated: None,
+                },
+            ],
+            module: None,
+            doc: "",
+            form: &pyo3_stub_gen::type_info::VariantForm::Tuple,
+            constr_args: &[
+                ::pyo3_stub_gen::type_info::ParameterInfo {
+                    name: "_0",
+                    kind: ::pyo3_stub_gen::type_info::ParameterKind::PositionalOrKeyword,
+                    type_info: <i32 as ::pyo3_stub_gen::PyStubType>::type_input,
+                    default: ::pyo3_stub_gen::type_info::ParameterDefault::None,
+                },
+                ::pyo3_stub_gen::type_info::ParameterInfo {
+                    name: "_1",
+                    kind: ::pyo3_stub_gen::type_info::ParameterKind::PositionalOrKeyword,
+                    type_info: <f64 as ::pyo3_stub_gen::PyStubType>::type_input,
+                    default: ::pyo3_stub_gen::type_info::ParameterDefault::Expr {
+                        value: {
+                            fn _fmt() -> String {
+                                "1.0".to_string()
+                            }
+                            _fmt
+                        },
+                        source_module: None,
+                    },
+                },
+            ],
+        },
+        ::pyo3_stub_gen::type_info::VariantInfo {
+            pyclass_name: "ndim",
+            fields: &[
+                ::pyo3_stub_gen::type_info::MemberInfo {
+                    name: "count",
+                    r#type: <usize as ::pyo3_stub_gen::PyStubType>::type_output,
+                    doc: "",
+                    default: None,
+                    deprecated: None,
+                },
+            ],
+            module: None,
+            doc: "",
+            form: &pyo3_stub_gen::type_info::VariantForm::Struct,
+            constr_args: &[
+                ::pyo3_stub_gen::type_info::ParameterInfo {
+                    name: "count",
+                    kind: ::pyo3_stub_gen::type_info::ParameterKind::PositionalOrKeyword,
+                    type_info: <usize as ::pyo3_stub_gen::PyStubType>::type_input,
+                    default: ::pyo3_stub_gen::type_info::ParameterDefault::None,
+                },
+            ],
+        },
+        ::pyo3_stub_gen::type_info::VariantInfo {
+            pyclass_name: "description",
+            fields: &[],
+            module: None,
+            doc: "",
+            form: &pyo3_stub_gen::type_info::VariantForm::Unit,
+            constr_args: &[],
+        },
+    ],
+    module: Some("my_module"),
+    doc: "",
+}
+"###;
+        assert_eq!(format_as_value(out), expected.trim());
         Ok(())
     }
 

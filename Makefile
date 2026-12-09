@@ -288,7 +288,7 @@ ADAPTER_CRATES := nautilus-aperiodic nautilus-architect-ax nautilus-betfair naut
     nautilus-coinapi nautilus-coinbase nautilus-databento nautilus-deribit nautilus-derive \
     nautilus-dydx nautilus-finfeed nautilus-hyperliquid nautilus-interactive-brokers nautilus-kalshi \
     nautilus-kraken nautilus-lighter nautilus-okx nautilus-polymarket nautilus-pyo3 \
-    nautilus-pyo3-stubgen nautilus-sandbox nautilus-tardis
+    nautilus-pyo3-stubgen nautilus-sandbox nautilus-tardis pyo3-stub-gen pyo3-stub-gen-derive
 
 # Workspace members without Rust test functions:
 # nautilus-trader is the container library, and nautilus-tutorials has a binary

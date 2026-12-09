@@ -8,14 +8,12 @@
 //!    - e.g. [PyClassInfo] is converted from [ItemStruct], [PyMethodsInfo] is converted from [ItemImpl], and so on.
 //! 3. Generate token streams using implementation of [quote::ToTokens] trait for `*Info` structs.
 //!    - [quote::quote!] macro uses this trait.
-//!
 
 mod arg;
 mod attr;
 mod member;
 mod method;
 mod parameter;
-mod parse_python;
 mod pyclass;
 mod pyclass_complex_enum;
 mod pyclass_enum;
@@ -31,18 +29,17 @@ use arg::*;
 use attr::*;
 use member::*;
 use method::*;
+use proc_macro2::TokenStream as TokenStream2;
 use pyclass::*;
 use pyclass_complex_enum::*;
 use pyclass_enum::*;
 use pymethods::*;
+use quote::quote;
 use renaming::*;
 use signature::*;
 use stub_type::*;
+use syn::{ItemEnum, ItemFn, ItemImpl, ItemStruct, Result, parse2};
 use util::*;
-
-use proc_macro2::TokenStream as TokenStream2;
-use quote::quote;
-use syn::{parse2, ItemEnum, ItemFn, ItemImpl, ItemStruct, LitStr, Result};
 
 pub fn pyclass(attr: TokenStream2, item: TokenStream2) -> Result<TokenStream2> {
     let attr = parse2::<attr::PyClassAttr>(attr)?;
@@ -127,33 +124,18 @@ pub fn pymethods(item: TokenStream2) -> Result<TokenStream2> {
 }
 
 pub fn pyfunction(attr: TokenStream2, item: TokenStream2) -> Result<TokenStream2> {
-    // Step 1: Parse TokenStream to syn types
-    let item_fn = parse2::<ItemFn>(item)?;
+    let mut item_fn = parse2::<ItemFn>(item)?;
     let attr = parse2::<pyfunction::PyFunctionAttr>(attr)?;
+    let info = pyfunction::PyFunctionInfo::from_item(&item_fn, attr)?;
+    pyfunction::prune_attrs(&mut item_fn);
 
-    // Step 2: Convert to intermediate representation
-    let infos = pyfunction::PyFunctionInfos::from_parts(item_fn, attr)?;
-
-    // Step 3: Generate output TokenStream via ToTokens
-    Ok(quote! { #infos })
-}
-
-pub fn gen_function_from_python_impl(input: TokenStream2) -> Result<TokenStream2> {
-    let parsed: parse_python::GenFunctionFromPythonInput = parse2(input)?;
-    let inner = parse_python::parse_gen_function_from_python_input(parsed)?;
-    Ok(quote! { #inner })
-}
-
-pub fn gen_methods_from_python_impl(input: TokenStream2) -> Result<TokenStream2> {
-    let stub_str: LitStr = parse2(input)?;
-    let inner = parse_python::parse_python_methods_stub(&stub_str)?;
-    Ok(quote! { #inner })
-}
-
-pub fn gen_type_alias_from_python_impl(input: TokenStream2) -> Result<TokenStream2> {
-    let parsed: parse_python::GenTypeAliasFromPythonInput = parse2(input)?;
-    let inner = parse_python::parse_python_type_alias_stub(&parsed)?;
-    Ok(quote! { #inner })
+    Ok(quote! {
+        #[automatically_derived]
+        pyo3_stub_gen::inventory::submit! {
+            #info
+        }
+        #item_fn
+    })
 }
 
 pub fn prune_gen_stub(item: TokenStream2) -> Result<TokenStream2> {
@@ -173,8 +155,9 @@ pub fn prune_gen_stub(item: TokenStream2) -> Result<TokenStream2> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use quote::quote;
+
+    use super::*;
 
     fn format_tokens(tokens: TokenStream2) -> String {
         let formatted = prettyplease::unparse(&syn::parse_file(&tokens.to_string()).unwrap());
@@ -182,69 +165,7 @@ mod tests {
     }
 
     #[test]
-    fn test_overload_example_1_expansion() {
-        // Test the overload_example_1 case: python_overload + auto-generated
-        // This should generate TWO PyFunctionInfo:
-        // 1. From python_overload: int -> int with is_overload: true
-        // 2. From Rust signature: f64 -> f64 with is_overload: true
-        let attr = quote! {
-            python_overload = r#"
-            @overload
-            def overload_example_1(x: int) -> int: ...
-            "#
-        };
-
-        let item = quote! {
-            #[pyfunction]
-            pub fn overload_example_1(x: f64) -> f64 {
-                x + 1.0
-            }
-        };
-
-        let result = pyfunction(attr, item).unwrap();
-        let formatted = format_tokens(result);
-
-        insta::assert_snapshot!(formatted);
-    }
-
-    #[test]
-    fn test_overload_example_2_expansion() {
-        // Test the overload_example_2 case: python_overload with no_default_overload
-        // This should generate TWO PyFunctionInfo (both from python_overload):
-        // 1. int -> int with is_overload: true
-        // 2. float -> float with is_overload: true
-        // Should NOT generate overload from Rust signature (Bound<PyAny>)
-        let attr = quote! {
-            python_overload = r#"
-            @overload
-            def overload_example_2(ob: int) -> int:
-                """Increments integer by 1"""
-
-            @overload
-            def overload_example_2(ob: float) -> float:
-                """Increments float by 1"""
-            "#,
-            no_default_overload = true
-        };
-
-        let item = quote! {
-            #[pyfunction]
-            pub fn overload_example_2(ob: Bound<PyAny>) -> PyResult<Py<PyAny>> {
-                let py = ob.py();
-                Ok(ob.into_py_any(py)?)
-            }
-        };
-
-        let result = pyfunction(attr, item).unwrap();
-        let formatted = format_tokens(result);
-
-        insta::assert_snapshot!(formatted);
-    }
-
-    #[test]
     fn test_regular_function_no_overload() {
-        // Test a regular function without python_overload
-        // This should generate ONE PyFunctionInfo with is_overload: false
         let attr = quote! {};
 
         let item = quote! {
@@ -257,7 +178,13 @@ mod tests {
         let result = pyfunction(attr, item).unwrap();
         let formatted = format_tokens(result);
 
-        insta::assert_snapshot!(formatted);
+        assert_eq!(
+            formatted,
+            include_str!(
+                "snapshots/pyo3_stub_gen_derive__gen_stub__tests__regular_function_no_overload.snap"
+            )
+            .trim_end(),
+        );
     }
 
     #[test]
@@ -276,7 +203,10 @@ mod tests {
         let result = pyfunction(attr, item).unwrap();
         let formatted = format_tokens(result);
 
-        insta::assert_snapshot!(formatted);
+        assert_eq!(
+            formatted,
+            include_str!("snapshots/pyo3_stub_gen_derive__gen_stub__tests__function_with_enum_default_value.snap").trim_end(),
+        );
     }
 
     #[test]
@@ -299,6 +229,25 @@ mod tests {
         let result = pyfunction(attr, item).unwrap();
         let formatted = format_tokens(result);
 
-        insta::assert_snapshot!(formatted);
+        assert_eq!(
+            formatted,
+            include_str!("snapshots/pyo3_stub_gen_derive__gen_stub__tests__function_with_literal_default_value.snap").trim_end(),
+        );
+    }
+
+    #[test]
+    fn test_function_rejects_empty_type_ignore() {
+        let item = quote! {
+            #[pyfunction]
+            #[gen_stub(type_ignore = [])]
+            fn invalid_type_ignore() {}
+        };
+
+        let error = pyfunction(quote! {}, item).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "type_ignore with empty array is not allowed. Use type_ignore without equals for catch-all, or specify rules in the array.",
+        );
     }
 }

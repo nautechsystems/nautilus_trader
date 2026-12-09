@@ -1189,10 +1189,6 @@ criteria = "safe-to-deploy"
 version = "0.14.7"
 criteria = "safe-to-deploy"
 
-[[exemptions.getopts]]
-version = "0.2.24"
-criteria = "safe-to-deploy"
-
 [[exemptions.getrandom]]
 version = "0.2.2"
 criteria = "safe-to-deploy"
@@ -1349,10 +1345,6 @@ criteria = "safe-to-deploy"
 version = "2.12.0"
 criteria = "safe-to-deploy"
 
-[[exemptions.is-macro]]
-version = "0.3.7"
-criteria = "safe-to-deploy"
-
 [[exemptions.is-terminal]]
 version = "0.4.16"
 criteria = "safe-to-run"
@@ -1363,10 +1355,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.itertools]]
 version = "0.10.3"
-criteria = "safe-to-deploy"
-
-[[exemptions.itertools]]
-version = "0.11.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.itertools]]
@@ -1443,10 +1431,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.konst_macro_rules]]
 version = "0.2.19"
-criteria = "safe-to-deploy"
-
-[[exemptions.lalrpop-util]]
-version = "0.20.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.lexical-core]]
@@ -1953,22 +1937,6 @@ criteria = "safe-to-deploy"
 version = "0.103.12"
 criteria = "safe-to-deploy"
 
-[[exemptions.rustpython-ast]]
-version = "0.4.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.rustpython-parser]]
-version = "0.4.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.rustpython-parser-core]]
-version = "0.4.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.rustpython-parser-vendored]]
-version = "0.4.0"
-criteria = "safe-to-deploy"
-
 [[exemptions.rustversion]]
 version = "1.0.23"
 criteria = "safe-to-deploy"
@@ -2385,24 +2353,12 @@ criteria = "safe-to-deploy"
 version = "0.9.4"
 criteria = "safe-to-deploy"
 
-[[exemptions.unic-emoji-char]]
-version = "0.9.0"
-criteria = "safe-to-deploy"
-
 [[exemptions.unicode-ident]]
 version = "1.0.24"
 criteria = "safe-to-deploy"
 
 [[exemptions.unicode-properties]]
 version = "0.1.4"
-criteria = "safe-to-deploy"
-
-[[exemptions.unicode_names2]]
-version = "1.3.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.unicode_names2_generator]]
-version = "1.3.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.unsafe-libyaml]]

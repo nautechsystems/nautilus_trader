@@ -1,7 +1,3 @@
----
-source: pyo3-stub-gen-derive/src/gen_stub.rs
-expression: formatted
----
 #[automatically_derived]
 pyo3_stub_gen::inventory::submit! {
     ::pyo3_stub_gen::type_info::PyFunctionInfo { name : "function_with_literal_defaults",
@@ -23,8 +19,7 @@ pyo3_stub_gen::inventory::submit! {
     ::pyo3_stub_gen::type_info::ParameterDefault::Expr { value : { fn _fmt() -> String {
     "42".to_string() } _fmt }, source_module : None, }, }], r#return : < i32 as
     pyo3_stub_gen::PyStubType > ::type_output, doc : "", module : None, is_async : false,
-    deprecated : None, type_ignored : None, is_overload : false, file : file!(), line :
-    line!(), column : column!(), index : 0usize, }
+    deprecated : None, type_ignored : None, }
 }
 #[pyfunction(signature = (a = None, b = true, c = 42))]
 pub fn function_with_literal_defaults(a: Option<i32>, b: bool, c: i32) -> i32 {

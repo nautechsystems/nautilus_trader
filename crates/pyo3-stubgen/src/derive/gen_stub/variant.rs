@@ -1,14 +1,16 @@
-use crate::gen_stub::arg::ArgInfo;
-use crate::gen_stub::attr::{extract_documents, parse_pyo3_attrs, Attr};
-use crate::gen_stub::member::{MemberInfo, MemberKind};
-use crate::gen_stub::parameter::Parameters;
-use crate::gen_stub::renaming::RenamingRule;
-use crate::gen_stub::signature::Signature;
-use crate::gen_stub::util::quote_option;
 use proc_macro2::{Ident, Span, TokenStream as TokenStream2};
-use quote::{quote, ToTokens, TokenStreamExt};
-use syn::spanned::Spanned;
-use syn::{Fields, Result, Variant};
+use quote::{ToTokens, TokenStreamExt, quote};
+use syn::{Fields, Result, Variant, spanned::Spanned};
+
+use crate::gen_stub::{
+    arg::ArgInfo,
+    attr::{Attr, extract_documents, parse_pyo3_attrs},
+    member::{MemberInfo, MemberKind},
+    parameter::Parameters,
+    renaming::RenamingRule,
+    signature::Signature,
+    util::quote_option,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub enum VariantForm {

@@ -53,7 +53,7 @@ pub fn gen_stub_pyclass_enum(attr: TokenStream, item: TokenStream) -> TokenStrea
 /// #[derive(Debug, Clone)]
 /// pub enum PyDataType {
 ///     #[pyo3(name = "FLOAT")]
-///     Float{f: f64},
+///     Float { f: f64 },
 ///     #[pyo3(name = "INTEGER")]
 ///     Integer(i64),
 /// }
@@ -77,7 +77,7 @@ pub fn gen_stub_pyclass_complex_enum(attr: TokenStream, item: TokenStream) -> To
 /// impl A {
 ///     #[getter]
 ///     fn f(&self) -> Vec<u32> {
-///        todo!()
+///         todo!()
 ///     }
 /// }
 /// ```
@@ -110,6 +110,15 @@ pub fn gen_stub_pymethods(_attr: TokenStream, item: TokenStream) -> TokenStream 
 ///     todo!()
 /// }
 /// ```
+///
+/// `type_ignore` accepts a nonempty list of rules or a bare flag that ignores all rules.
+///
+/// ```compile_fail
+/// #[pyo3_stub_gen_derive::gen_stub_pyfunction]
+/// #[pyo3::pyfunction]
+/// #[gen_stub(type_ignore = [])]
+/// fn invalid_type_ignore() {}
+/// ```
 #[proc_macro_attribute]
 pub fn gen_stub_pyfunction(attr: TokenStream, item: TokenStream) -> TokenStream {
     gen_stub::pyfunction(attr.into(), item.into())
@@ -123,112 +132,6 @@ pub fn gen_stub_pyfunction(attr: TokenStream, item: TokenStream) -> TokenStream 
 #[proc_macro_attribute]
 pub fn remove_gen_stub(_attr: TokenStream, item: TokenStream) -> TokenStream {
     gen_stub::prune_gen_stub(item.into())
-        .unwrap_or_else(|err| err.to_compile_error())
-        .into()
-}
-
-/// Generate PyFunctionInfo from Python stub string
-///
-/// This proc-macro parses Python stub syntax and generates a PyFunctionInfo structure.
-/// It should be used inside `inventory::submit!` blocks.
-///
-/// ```ignore
-/// submit! {
-///     gen_function_from_python! {
-///         r#"
-///             import collections.abc
-///             import typing
-///
-///             def fn_override_type(cb: collections.abc.Callable[[str], typing.Any]) -> collections.abc.Callable[[str], typing.Any]: ...
-///         "#
-///     }
-/// }
-/// ```
-#[proc_macro]
-pub fn gen_function_from_python(input: TokenStream) -> TokenStream {
-    gen_stub::gen_function_from_python_impl(input.into())
-        .unwrap_or_else(|err| err.to_compile_error())
-        .into()
-}
-
-/// Generate PyMethodsInfo from Python class definition
-///
-/// This proc-macro parses Python class definition syntax and generates a PyMethodsInfo structure.
-/// It should be used inside `inventory::submit!` blocks.
-///
-/// Supports single or multiple method definitions within a class:
-///
-/// ```ignore
-/// // Single method
-/// submit! {
-///     gen_methods_from_python! {
-///         r#"
-///         class Incrementer:
-///             def increment_1(self, x: int) -> int:
-///                 """Increment by one"""
-///         "#
-///     }
-/// }
-///
-/// // Multiple methods
-/// submit! {
-///     gen_methods_from_python! {
-///         r#"
-///         class Incrementer2:
-///             def increment_2(self, x: float) -> float:
-///                 """Increment by two (float version)"""
-///
-///             def __new__(cls) -> Incrementer2:
-///                 """Constructor"""
-///
-///             def increment_2(self, x: int) -> int:
-///                 """Increment by two (int version)"""
-///         "#
-///     }
-/// }
-/// ```
-#[proc_macro]
-pub fn gen_methods_from_python(input: TokenStream) -> TokenStream {
-    gen_stub::gen_methods_from_python_impl(input.into())
-        .unwrap_or_else(|err| err.to_compile_error())
-        .into()
-}
-
-/// Generate TypeAliasInfo from Python type alias syntax
-///
-/// This proc-macro parses Python type alias syntax and generates TypeAliasInfo structures.
-/// It supports multiple type alias definitions in a single invocation.
-///
-/// # Examples
-///
-/// ```ignore
-/// // Single type alias
-/// pyo3_stub_gen::derive::gen_type_alias_from_python!(
-///     "mymodule",
-///     r#"
-///     from typing import TypeAlias
-///     import collections.abc
-///
-///     ComplexAlias: TypeAlias = collections.abc.Sequence[int] | None
-///     "#
-/// );
-///
-/// // Multiple type aliases
-/// pyo3_stub_gen::derive::gen_type_alias_from_python!(
-///     "mymodule",
-///     r#"
-///     from typing import TypeAlias
-///     import collections.abc
-///
-///     StrList: TypeAlias = list[str]
-///     IntDict: TypeAlias = dict[str, int]
-///     Callback: TypeAlias = collections.abc.Callable[[str], None]
-///     "#
-/// );
-/// ```
-#[proc_macro]
-pub fn gen_type_alias_from_python(input: TokenStream) -> TokenStream {
-    gen_stub::gen_type_alias_from_python_impl(input.into())
         .unwrap_or_else(|err| err.to_compile_error())
         .into()
 }

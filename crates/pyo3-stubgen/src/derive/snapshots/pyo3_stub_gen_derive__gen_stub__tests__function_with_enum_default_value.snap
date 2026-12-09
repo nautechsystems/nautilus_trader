@@ -1,7 +1,3 @@
----
-source: pyo3-stub-gen-derive/src/gen_stub.rs
-expression: formatted
----
 #[automatically_derived]
 pyo3_stub_gen::inventory::submit! {
     ::pyo3_stub_gen::type_info::PyFunctionInfo { name : "function_with_enum_default",
@@ -14,8 +10,7 @@ pyo3_stub_gen::inventory::submit! {
     ::pyo3_stub_gen::ModuleRef > { < MyEnum as ::pyo3_stub_gen::PyStubType >
     ::type_output().source_module } _get_module }), }, }], r#return : < MyEnum as
     pyo3_stub_gen::PyStubType > ::type_output, doc : "", module : None, is_async : false,
-    deprecated : None, type_ignored : None, is_overload : false, file : file!(), line :
-    line!(), column : column!(), index : 0usize, }
+    deprecated : None, type_ignored : None, }
 }
 #[pyfunction(signature = (c = MyEnum::Value1))]
 pub fn function_with_enum_default(c: MyEnum) -> MyEnum {

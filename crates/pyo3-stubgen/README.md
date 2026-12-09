@@ -4,10 +4,10 @@
 It collects metadata from the Rust bindings in [`nautilus-pyo3`](../pyo3/README.md) and writes `.pyi`
 files. The crate sets `publish = false`.
 
-The workspace Cargo patch selects the local [`pyo3-stub-gen` metadata crate](src/metadata/).
+The workspace Cargo patch selects the unpublished [`pyo3-stub-gen` metadata crate](src/metadata/).
 It provides the binding inventory and re-exports the procedural macros from
 [`pyo3-stub-gen-derive`](src/derive/). The renderer in [`src/generate/`](src/generate/) reads the
-inventory from the linked bindings.
+inventory from the linked bindings. All three crates are workspace members.
 
 The [attribution notice](NOTICE) records the revision of Jij Inc.'s `pyo3-stub-gen` and the local
 adaptations. The imported code is available under the [MIT](LICENSE-MIT) or

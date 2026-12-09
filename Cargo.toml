@@ -44,6 +44,8 @@ members = [
   "crates/portfolio",
   "crates/pyo3",
   "crates/pyo3-stubgen",
+  "crates/pyo3-stubgen/src/derive",
+  "crates/pyo3-stubgen/src/metadata",
   "crates/risk",
   "crates/serialization",
   "crates/system",
