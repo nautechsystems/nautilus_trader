@@ -190,10 +190,12 @@ fn new_market_dedupe_key(nm: &PolymarketNewMarket) -> String {
     if !condition_id.is_empty() {
         return format!("cond:{condition_id}");
     }
+
     let market_id = nm.market.trim();
     if !market_id.is_empty() {
         return format!("market:{market_id}");
     }
+
     format!("slug:{}", nm.slug.trim())
 }
 
@@ -365,7 +367,6 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
     match message {
         MarketWsMessage::Book(snap) => {
             let token_id = snap.asset_id;
-
             let meta = match ctx.subscriptions.token_meta.get(&token_id) {
                 Some(m) => *m,
                 None => {
@@ -496,7 +497,6 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
             };
 
             let ts_init = ctx.clock.get_time_ns();
-
             if ctx.subscriptions.active_delta_subs.contains(&instrument_id) {
                 // Only a usable snapshot may complete recovery: parse and apply
                 // first, then record. Recording an unusable snapshot would let
@@ -593,10 +593,12 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
             if ctx.subscriptions.active_quote_subs.contains(&instrument_id) {
                 let price_increment = {
                     let instruments = ctx.instruments.load();
+
                     let Some(instrument) = instruments.get(&instrument_id) else {
                         log::error!("No instrument for {instrument_id}");
                         return;
                     };
+
                     instrument.price_increment()
                 };
 
@@ -618,6 +620,7 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
 
         MarketWsMessage::PriceChange(quotes) => {
             let ts_init = ctx.clock.get_time_ns();
+
             let ts_event = match parse_timestamp_ms(&quotes.timestamp) {
                 Ok(ts) => ts,
                 Err(e) => {
@@ -629,10 +632,8 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
             let mut resolved = Vec::with_capacity(quotes.price_changes.len());
             let mut groups: Vec<Vec<&PolymarketQuote>> = Vec::new();
             let mut group_indices = AHashMap::with_capacity(quotes.price_changes.len());
-
             for change in &quotes.price_changes {
                 let token_id = change.asset_id;
-
                 let meta = match ctx.subscriptions.token_meta.get(&token_id) {
                     Some(m) => *m,
                     None => {
@@ -640,6 +641,7 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                         continue;
                     }
                 };
+
                 let group_index = match group_indices.get(&meta.instrument_id) {
                     Some(index) => *index,
                     None => {
@@ -728,7 +730,6 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
 
         MarketWsMessage::LastTradePrice(trade) => {
             let token_id = trade.asset_id;
-
             let meta = match ctx.subscriptions.token_meta.get(&token_id) {
                 Some(m) => *m,
                 None => {
@@ -777,6 +778,7 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                     return;
                 }
             };
+
             let ts_event = match parse_timestamp_ms(&change.timestamp) {
                 Ok(ts) => ts,
                 Err(e) => {
@@ -791,7 +793,6 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
             }
 
             let mut update_state = ctx.instrument_update_state.lock();
-
             if update_state.is_stale_tick(&token_id, ts_event) {
                 log::debug!(
                     "Ignoring stale tick size change for {} at {}",
@@ -841,6 +842,7 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
             );
 
             let ts_init = ctx.clock.get_time_ns();
+
             let rebuilt = match rebuild_instrument_with_tick_size(
                 &current,
                 &change.new_tick_size,
@@ -919,6 +921,7 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                 tasks: ctx.tasks.clone(),
                 book_timeout: ctx.book_snapshot_timeout,
             };
+
             let gamma_client = ctx.gamma_client.clone();
             let filters = ctx.filters.clone();
             let token_meta = ctx.subscriptions.token_meta.clone();
@@ -963,6 +966,7 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                             condition_ids: Some(vec![condition_id.clone()]),
                             ..Default::default()
                         };
+
                         let fetch =
                             gamma_client.request_instruments_by_params_with_transient(params);
 
@@ -985,11 +989,13 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
 
                                 if attempt < NEW_MARKET_EMPTY_RECHECK_MAX_ATTEMPTS {
                                     attempt += 1;
+
                                     let reason = if transient_hit {
                                         "transient hydration"
                                     } else {
                                         "empty result"
                                     };
+
                                     log::debug!(
                                         "New market empty fetch retry {attempt}/{NEW_MARKET_EMPTY_RECHECK_MAX_ATTEMPTS} for key='{dedupe_key}' slug='{slug}' ({reason})",
                                     );
@@ -1088,11 +1094,13 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
 
                                     // Emit instrument status based on WS active flag
                                     let ts_now = clock.get_time_ns();
+
                                     let action = if active {
                                         MarketStatusAction::Trading
                                     } else {
                                         MarketStatusAction::PreOpen
                                     };
+
                                     let status = InstrumentStatus::new(
                                         instrument_id,
                                         action,
@@ -1123,6 +1131,7 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                     }
                 }
             };
+
             spawn_task(&tasks, future);
         }
 
@@ -1130,7 +1139,6 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
 
         MarketWsMessage::BestBidAsk(bba) => {
             let token_id = bba.asset_id;
-
             let meta = match ctx.subscriptions.token_meta.get(&token_id) {
                 Some(m) => *m,
                 None => {
@@ -1147,6 +1155,7 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
             }
 
             let ts_init = ctx.clock.get_time_ns();
+
             let ts_event = match parse_timestamp_ms(&bba.timestamp) {
                 Ok(ts) => ts,
                 Err(e) => {
@@ -1359,7 +1368,6 @@ fn claim_market_resolution(
     }
 
     let watch_entry = ctx.resolve_poll_watchlist.read().get(condition_id).cloned();
-
     if watch_entry.as_ref().is_some_and(|entry| {
         entry
             .tracked
@@ -1455,6 +1463,7 @@ fn emit_quote_if_changed(
         .last_quotes
         .get(&instrument_id)
         .map(|existing| *existing);
+
     if existing.is_some_and(|existing| existing.ts_event > quote.ts_event) {
         log::trace!("Ignoring stale quote for {instrument_id}");
         return;
@@ -1526,7 +1535,6 @@ fn handle_book_changes(
     }
 
     let result = apply_book_changes(ctx, meta, changes, ts_event, ts_init, state);
-
     match result {
         Ok(Some(deltas)) => {
             state.record_publication(ts_event);
@@ -1665,7 +1673,6 @@ fn apply_price_change(
     size_precision: u8,
 ) -> OrderBookDeltas {
     let instrument_id = deltas.instrument_id;
-
     if let Err(e) = book.apply_deltas(&deltas) {
         log::error!("Failed to apply book deltas for {instrument_id}: {e}");
         return deltas;
@@ -1692,7 +1699,6 @@ fn apply_price_change(
     };
 
     let mut stale = Vec::new();
-
     if let Some(best_bid) = best_bid {
         stale.extend(
             book.bids(None)
@@ -1903,12 +1909,12 @@ mod tests {
     ) {
         while let Some(result) = socket.next().await {
             let Ok(message) = result else { break };
-
             match message {
                 AxumWsMessage::Text(text) => {
                     let Ok(payload) = serde_json::from_str::<Value>(&text) else {
                         continue;
                     };
+
                     received_payloads.lock().await.push(payload);
                 }
                 AxumWsMessage::Ping(data) => {
@@ -1930,7 +1936,6 @@ mod tests {
     async fn handle_polybolt_socket(mut socket: WebSocket, state: PolyBoltTestServerState) {
         while let Some(result) = socket.next().await {
             let Ok(message) = result else { break };
-
             match message {
                 AxumWsMessage::Text(text) => {
                     let Ok(payload) = serde_json::from_str::<Value>(&text) else {
@@ -1994,6 +1999,7 @@ mod tests {
             .filter(|event| matches!(event, DataEvent::Data(NautilusData::InstrumentClose(_))))
             .count()
     }
+
     async fn collect_events_until<F>(
         data_rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
         timeout: StdDuration,
@@ -2057,6 +2063,7 @@ mod tests {
         tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
     ) {
         let (data_tx, data_rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+
         let gamma_client = PolymarketGammaHttpClient::new(
             Some(gamma_base_url.to_string()),
             2,
@@ -2072,6 +2079,7 @@ mod tests {
             },
         )
         .expect("gamma client");
+
         let default_config = PolymarketDataClientConfig::default();
         let tasks = TaskGroup::new();
         let task_spawner = tasks.spawner().expect("open task group");
@@ -2140,6 +2148,7 @@ mod tests {
     ) {
         make_ws_ctx_with_gamma_base_url("http://localhost")
     }
+
     fn seed_instrument(
         ctx: &WsMessageContext,
         raw_symbol: &str,
@@ -2351,7 +2360,6 @@ mod tests {
             .to_datetime(Timestamp::now() + SignedDuration::from_hours(24 * 365))
             .date();
         let end_date = format!("{}T00:00:00Z", future_date.strftime("%Y-%m-%d"));
-
         if let Some(root) = value.as_object_mut() {
             root.insert("endDate".to_string(), Value::String(end_date.clone()));
             root.insert(
@@ -2452,6 +2460,7 @@ mod tests {
             if pair_key != key {
                 return None;
             }
+
             Some(parts.next().unwrap_or("").to_string())
         })
     }
@@ -2467,7 +2476,6 @@ mod tests {
 
         state.seen_condition_ids.lock().push(condition_id.clone());
         state.seen_slugs.lock().push(slug);
-
         loop {
             let prev = state.max_inflight_requests.load(Ordering::SeqCst);
             if inflight <= prev {
@@ -2496,7 +2504,6 @@ mod tests {
             };
 
             let target_cid = state.empty_then_success_condition_id.lock().clone();
-
             if target_cid.as_deref() == Some(cid.as_str()) && next_count >= 2 {
                 state
                     .empty_then_success_payload
@@ -2561,6 +2568,7 @@ mod tests {
             vec![ScriptedAutoLoadReply::ok(serde_json::json!([market]))],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, mut data_rx) = create_test_client(addr);
         client.config.auto_load_debounce_ms = 0;
@@ -2616,6 +2624,7 @@ mod tests {
             vec![ScriptedAutoLoadReply::ok(serde_json::json!([]))],
             vec![ScriptedAutoLoadReply::ok(serde_json::json!([market]))],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, mut data_rx) = create_test_client(addr);
         client.config.auto_load_debounce_ms = 0;
@@ -2676,6 +2685,7 @@ mod tests {
             if done {
                 break;
             }
+
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "timed out waiting for empty-then-success recheck flow",
@@ -2706,6 +2716,7 @@ mod tests {
                 break;
             }
         }
+
         assert!(
             emitted_instrument,
             "expected emitted DataEvent::Data(NautilusData::Instrument(...)) after successful recheck"
@@ -2716,10 +2727,12 @@ mod tests {
     #[tokio::test]
     async fn new_market_does_not_restore_terminal_condition_live_state() {
         let market = gamma_market_recheck_fixture_value();
+
         let state = ScriptedAutoLoadServerState::new(
             vec![ScriptedAutoLoadReply::ok(serde_json::json!([market]))],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (client, mut data_rx) = create_test_client(addr);
         let mut ctx = make_client_ws_ctx(&client);
@@ -2865,6 +2878,7 @@ mod tests {
             vec![ScriptedAutoLoadReply::ok(serde_json::json!([market]))],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (client, mut data_rx) = create_test_client(addr);
         let mut ctx = make_client_ws_ctx(&client);
@@ -2920,6 +2934,7 @@ mod tests {
             vec![ScriptedAutoLoadReply::ok(serde_json::json!([market]))],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state).await;
         let (client, mut data_rx) = create_test_client(addr);
         let instrument_id = fixture_yes_instrument_id();
@@ -3108,6 +3123,7 @@ mod tests {
             vec![ScriptedAutoLoadReply::ok(serde_json::json!([market]))],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state).await;
         let (client, mut data_rx) = create_test_client(addr);
         if retired {
@@ -3377,6 +3393,7 @@ mod tests {
                 Json(serde_json::json!({"tick_size": "0.01", "timestamp": RECOVERY_BOOK_TIMESTAMP}))
             }),
         );
+
         let dates = ["2099-01-01T00:00:00Z", "2099-02-01T00:00:00Z"];
 
         let markets = [
@@ -3574,6 +3591,7 @@ mod tests {
                     query_param(query, "token_id").as_deref(),
                     Some(TEST_TOKEN_ID_YES)
                 );
+
                 let tick = if count.fetch_add(1, Ordering::SeqCst) == 0 {
                     first_clob_tick.clone()
                 } else {
@@ -3583,6 +3601,7 @@ mod tests {
                 async move { Json(serde_json::json!({"tick_size": tick, "timestamp": RECOVERY_BOOK_TIMESTAMP})) }
             }),
         );
+
         let (client, mut rx) =
             gamma_recovery_client(&[0.01, 0.001, 0.001, 0.001, 0.001, 0.001], router).await;
         let clock = client.clock;
@@ -3614,12 +3633,14 @@ mod tests {
                     .contains_key(&fixture_yes_instrument_id())
             );
         }
+
         assert_eq!(request_fixture_tick(&client, &mut rx).await, coarse);
         clock.increment_time(DurationNanos::from_secs(599)).unwrap();
         assert_eq!(request_fixture_tick(&client, &mut rx).await, coarse);
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
         clock.increment_time(DurationNanos::from_secs(2)).unwrap();
+
         let expected = if confirmed { fine } else { coarse };
         assert_eq!(request_fixture_tick(&client, &mut rx).await, expected);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
@@ -3661,6 +3682,7 @@ mod tests {
                 )
             }),
         );
+
         let (client, mut rx) = gamma_recovery_client(&[0.01, 0.001, 0.001], router).await;
         let clock = client.clock;
         let id = fixture_yes_instrument_id();
@@ -3679,9 +3701,11 @@ mod tests {
             ) else {
                 panic!("expected snapshot");
             };
+
             snapshot.timestamp = (timestamp.as_u64() / 1_000_000).to_string();
             MarketWsMessage::Book(snapshot)
         };
+
         let buffered = snapshot_at(clock.get_time_ns());
         ctx.subscriptions.active_quote_subs.insert(id);
         if active_book {
@@ -3975,6 +3999,7 @@ mod tests {
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let hits = Arc::new(AtomicUsize::new(0));
+
         let router = {
             let started = started.clone();
             let release = release.clone();
@@ -3985,6 +4010,7 @@ mod tests {
                     let release = release.clone();
                     let first = hits.fetch_add(1, Ordering::SeqCst) == 0;
                     started.notify_one();
+
                     async move {
                         if first {
                             release.notified().await;
@@ -3995,6 +4021,7 @@ mod tests {
                 }),
             )
         };
+
         let overlap_tick = if websocket { 0.001 } else { 0.01 };
         let (client, mut rx) =
             gamma_recovery_client(&[0.01, 0.001, 0.001, overlap_tick, 0.001, 0.001], router).await;
@@ -4035,9 +4062,11 @@ mod tests {
         let events =
             collect_data_events_until_response(&mut rx, request_id, StdDuration::from_secs(3))
                 .await;
+
         let Some(DataEvent::Response(DataResponse::Instrument(response))) = events.last() else {
             panic!("expected instrument response")
         };
+
         assert_eq!(response.data.price_increment(), coarse);
         assert_eq!(request_fixture_tick(&client, &mut rx).await, coarse);
         clock.increment_time(DurationNanos::from_secs(601)).unwrap();
@@ -4053,6 +4082,7 @@ mod tests {
     async fn gamma_recovery_superseded_response_invalidates_lookup() {
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
+
         let router = {
             let started = started.clone();
             let release = release.clone();
@@ -4061,6 +4091,7 @@ mod tests {
                 get(move || {
                     let release = release.clone();
                     started.notify_one();
+
                     async move {
                         release.notified().await;
                         Json(serde_json::json!({"tick_size": "0.001", "timestamp": RECOVERY_BOOK_TIMESTAMP}))
@@ -4068,6 +4099,7 @@ mod tests {
                 }),
             )
         };
+
         let (client, mut rx) = gamma_recovery_client(&[0.01, 0.001, 0.001], router).await;
         let coarse = Price::from("0.01");
         let id = fixture_yes_instrument_id();
@@ -4101,9 +4133,11 @@ mod tests {
         let events =
             collect_data_events_until_response(&mut rx, request_id, StdDuration::from_secs(3))
                 .await;
+
         let Some(DataEvent::Response(DataResponse::Instrument(response))) = events.last() else {
             panic!("expected instrument response")
         };
+
         assert_eq!(response.data.price_increment(), coarse);
         assert_eq!(client.instruments.load()[&id].price_increment(), coarse);
     }
@@ -4119,14 +4153,17 @@ mod tests {
                 )
             }),
         );
+
         let market = |tick: f64| {
             let mut market = gamma_market_recheck_fixture_value();
             market["orderPriceMinTickSize"] = serde_json::json!(tick);
             market
         };
+
         let mut refreshed = market(0.001);
         refreshed["question"] = serde_json::json!("Refreshed question");
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
+
         let state = ScriptedAutoLoadServerState::new(
             vec![
                 ScriptedAutoLoadReply::ok(serde_json::json!([market(0.01)])),
@@ -4136,6 +4173,7 @@ mod tests {
             ],
             vec![],
         );
+
         let queries = state.queries.clone();
         let addr = start_scripted_auto_load_test_server(state).await;
         let (mut client, mut rx) = create_test_client(addr);
@@ -4147,6 +4185,7 @@ mod tests {
         let clob_addr = listener.local_addr().unwrap();
         client.clob_public_client =
             PolymarketClobPublicClient::new(Some(format!("http://{clob_addr}")), 2).unwrap();
+
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
         let id = fixture_yes_instrument_id();
@@ -4169,6 +4208,7 @@ mod tests {
         while queries.lock().len() < 3 {
             tokio::task::yield_now().await;
         }
+
         assert_eq!(
             request_fixture_tick(&client, &mut rx).await,
             Price::from("0.001")
@@ -4178,9 +4218,11 @@ mod tests {
         let events =
             collect_data_events_until_response(&mut rx, fresh_request, StdDuration::from_secs(3))
                 .await;
+
         let Some(DataEvent::Response(DataResponse::Instrument(response))) = events.last() else {
             panic!("expected instrument response")
         };
+
         let cached = client.instruments.load()[&id].clone();
         assert_eq!(response.data.price_increment(), Price::from("0.001"));
         assert_eq!(cached.price_increment(), Price::from("0.001"));
@@ -4226,9 +4268,11 @@ mod tests {
         let events =
             collect_data_events_until_response(&mut rx, request_id, StdDuration::from_secs(3))
                 .await;
+
         let Some(DataEvent::Response(DataResponse::Instruments(response))) = events.last() else {
             panic!("expected instruments response");
         };
+
         assert_eq!(response.data.len(), 1);
         let returned = &response.data[0];
         assert_eq!(
@@ -4250,6 +4294,7 @@ mod tests {
             market["orderPriceMinTickSize"] = serde_json::json!(tick);
             ScriptedAutoLoadReply::ok(serde_json::json!([market]))
         });
+
         let addr = start_scripted_auto_load_test_server(ScriptedAutoLoadServerState::new(
             replies.into(),
             vec![],
@@ -4277,10 +4322,12 @@ mod tests {
             let events =
                 collect_data_events_until_response(&mut rx, request_id, StdDuration::from_secs(3))
                     .await;
+
             let Some(DataEvent::Response(DataResponse::Instrument(response))) = events.last()
             else {
                 panic!("expected instrument response");
             };
+
             assert_eq!(response.data.price_increment(), Price::from("0.01"));
             assert_eq!(
                 client.instruments.load()[&id].price_increment(),
@@ -4317,9 +4364,11 @@ mod tests {
             make_tick_change(TEST_CONDITION_ID, TEST_TOKEN_ID_YES, "0.01", "0.001"),
             &ctx,
         );
+
         let DataEvent::Data(NautilusData::Instrument(updated)) = rx.try_recv().unwrap() else {
             panic!("expected instrument update");
         };
+
         assert_eq!(updated.id(), id);
         assert_eq!(updated.price_increment(), Price::from("0.001"));
         assert_eq!(
@@ -4349,10 +4398,12 @@ mod tests {
     #[tokio::test]
     async fn instrument_request_composes_live_tick_into_event_and_response() {
         let market = gamma_market_recheck_fixture_value();
+
         let state = ScriptedAutoLoadServerState::new(
             vec![ScriptedAutoLoadReply::ok(serde_json::json!([market]))],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state).await;
         let (client, mut data_rx) = create_test_client(addr);
         let instrument_id = fixture_yes_instrument_id();
@@ -4393,6 +4444,7 @@ mod tests {
             DataEvent::Data(NautilusData::Instrument(instrument)) => Some(instrument.as_ref()),
             _ => None,
         });
+
         let response = events.iter().find_map(|event| match event {
             DataEvent::Response(DataResponse::Instrument(response)) => Some(&response.data),
             _ => None,
@@ -4410,10 +4462,12 @@ mod tests {
     #[tokio::test]
     async fn instruments_request_composes_live_tick_into_response_and_cache() {
         let market = gamma_market_recheck_fixture_value();
+
         let state = ScriptedAutoLoadServerState::new(
             vec![ScriptedAutoLoadReply::ok(serde_json::json!([market]))],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state).await;
         let (client, mut data_rx) = create_test_client(addr);
         let instrument_id = fixture_yes_instrument_id();
@@ -4472,10 +4526,12 @@ mod tests {
     #[tokio::test]
     async fn instruments_request_skips_invalid_live_tick_and_responds() {
         let market = gamma_market_recheck_fixture_value();
+
         let state = ScriptedAutoLoadServerState::new(
             vec![ScriptedAutoLoadReply::ok(serde_json::json!([market]))],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state).await;
         let (client, mut data_rx) = create_test_client(addr);
         client.instrument_update_state.lock().record_live_tick(
@@ -4588,6 +4644,7 @@ mod tests {
             response_delay_ms: 150,
             ..NewMarketFetchTestServerState::default()
         };
+
         let addr = start_new_market_test_server(state.clone()).await;
         let gamma_base_url = format!("http://{addr}");
         let (mut ctx, _data_rx) = make_ws_ctx_with_gamma_base_url(&gamma_base_url);
@@ -4611,6 +4668,7 @@ mod tests {
             if done {
                 break;
             }
+
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "timed out waiting for new market fetch tasks to complete"
@@ -4632,6 +4690,7 @@ mod tests {
             response_delay_ms: 50,
             ..NewMarketFetchTestServerState::default()
         };
+
         let addr = start_new_market_test_server(state.clone()).await;
         let gamma_base_url = format!("http://{addr}");
         let (mut ctx, _data_rx) = make_ws_ctx_with_gamma_base_url(&gamma_base_url);
@@ -4653,6 +4712,7 @@ mod tests {
             if first_done {
                 break;
             }
+
             assert!(
                 tokio::time::Instant::now() < deadline_first,
                 "timed out waiting for first slug fetch to complete"
@@ -4672,6 +4732,7 @@ mod tests {
             if second_done {
                 break;
             }
+
             assert!(
                 tokio::time::Instant::now() < deadline_second,
                 "timed out waiting for second slug fetch to complete"
@@ -4692,6 +4753,7 @@ mod tests {
             response_delay_ms: 500,
             ..NewMarketFetchTestServerState::default()
         };
+
         let addr = start_new_market_test_server(state.clone()).await;
         let gamma_base_url = format!("http://{addr}");
         let (mut ctx, _data_rx) = make_ws_ctx_with_gamma_base_url(&gamma_base_url);
@@ -4711,6 +4773,7 @@ mod tests {
             if started {
                 break;
             }
+
             assert!(
                 tokio::time::Instant::now() < deadline_started,
                 "timed out waiting for in-flight fetch to begin"
@@ -4726,6 +4789,7 @@ mod tests {
             if ctx.new_market_inflight_keys.is_empty() {
                 break;
             }
+
             assert!(
                 tokio::time::Instant::now() < deadline_cleanup,
                 "expected in-flight key cleanup after cancellation during fetch"
@@ -4752,6 +4816,7 @@ mod tests {
             ctx.clock,
             ctx.data_sender.clone(),
         );
+
         ctx.polybolt_feed
             .track_subscribe(DataType::new(
                 "PolymarketCryptoPrice",
@@ -4784,6 +4849,7 @@ mod tests {
             Duration::from_secs(2),
         )
         .await;
+
         state.received_payloads.lock().await.clear();
 
         handle_ws_message(PolymarketWsMessage::Reconnected { shard_id: None }, &ctx);
@@ -4812,6 +4878,7 @@ mod tests {
             ctx.clock,
             ctx.data_sender.clone(),
         );
+
         ctx.polybolt_feed
             .track_subscribe(DataType::new(
                 "PolymarketCryptoPrice",
@@ -4864,6 +4931,7 @@ mod tests {
             ctx.clock,
             ctx.data_sender.clone(),
         );
+
         ctx.polybolt_feed
             .track_subscribe(DataType::new(
                 "PolymarketCryptoPrice",
@@ -4941,6 +5009,7 @@ mod tests {
             if done {
                 break;
             }
+
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "timed out waiting for condition_id query fetch to complete"
@@ -4992,6 +5061,7 @@ mod tests {
             if done {
                 break;
             }
+
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "timed out waiting for slug fallback fetch to complete"
@@ -5144,7 +5214,6 @@ mod tests {
         State(state): State<TestServerState>,
     ) -> axum::response::Response {
         let cache_probe = state.market_cache_probe.lock().clone();
-
         if let Some(cache_probe) = cache_probe {
             state.market_cache_at_connect.lock().push(cache_probe());
         }
@@ -5165,6 +5234,7 @@ mod tests {
                         let Ok(payload) = serde_json::from_str::<Value>(&text) else {
                             continue;
                         };
+
                         let resolution = state.resolution_on_subscribe.lock().clone();
                         let delivers_resolution = payload["custom_feature_enabled"] == true
                             && payload["operation"] != "unsubscribe"
@@ -5362,6 +5432,7 @@ mod tests {
         } else {
             &state.open_replies
         };
+
         replies
             .lock()
             .pop_front()
@@ -5373,7 +5444,6 @@ mod tests {
         State(state): State<ScriptedAutoLoadServerState>,
     ) -> Response {
         let reply = next_scripted_auto_load_reply(raw_query, &state).await;
-
         if !reply.delay.is_zero() {
             tokio::time::sleep(reply.delay).await;
         }
@@ -5385,6 +5455,7 @@ mod tests {
                 .expect("scripted reply release")
                 .forget();
         }
+
         state.completed_replies.fetch_add(1, Ordering::SeqCst);
 
         (reply.status, Json(reply.body)).into_response()
@@ -5395,7 +5466,6 @@ mod tests {
         State(state): State<ScriptedAutoLoadServerState>,
     ) -> Response {
         let reply = next_scripted_auto_load_reply(raw_query, &state).await;
-
         if !reply.delay.is_zero() {
             tokio::time::sleep(reply.delay).await;
         }
@@ -5407,6 +5477,7 @@ mod tests {
                 .expect("scripted reply release")
                 .forget();
         }
+
         state.completed_replies.fetch_add(1, Ordering::SeqCst);
 
         let body = serde_json::json!({"markets": reply.body});
@@ -5467,6 +5538,7 @@ mod tests {
             PolymarketClobPublicClient::new(Some(base_url.clone()), 5).expect("clob client");
         let data_api =
             PolymarketDataApiHttpClient::new(Some(base_url.clone()), 5).expect("data api client");
+
         let ws = PolymarketMarketConnectionPool::new(
             Some(format!("ws://{addr}/ws/market")),
             subscribe_new_markets,
@@ -5511,6 +5583,7 @@ mod tests {
             .expect("clob client");
         let data_api = PolymarketDataApiHttpClient::new(Some("http://localhost".to_string()), 5)
             .expect("data api client");
+
         let ws = PolymarketMarketConnectionPool::new(
             Some("ws://localhost/ws/market".to_string()),
             false,
@@ -5635,6 +5708,7 @@ mod tests {
             })],
             vec![ScriptedAutoLoadReply::ok(serde_json::json!([market]))],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (ctx, mut data_rx) = make_ws_ctx_with_gamma_base_url(&format!("http://{addr}"));
         cache_instrument_unchecked(&ctx.instruments, &ctx.subscriptions.token_meta, &instrument);
@@ -5718,6 +5792,7 @@ mod tests {
     async fn market_resolved_emits_grouped_close_and_removes_watch_entry() {
         let (ctx, mut data_rx) = make_ws_ctx();
         let expiration_ns = UnixNanos::from(1_000_000_000);
+
         let yes = seed_instrument_with_context(
             &ctx,
             "101",
@@ -5733,6 +5808,7 @@ mod tests {
                 market_closed: None,
             },
         );
+
         let no = seed_instrument_with_context(
             &ctx,
             "202",
@@ -5845,6 +5921,7 @@ mod tests {
         for _ in 0..8 {
             handle_market_message(resolved.clone(), &ctx);
         }
+
         handle_market_message(
             make_best_bid_ask("0xCOND-BTC", asset_id, "0.49", "0.51"),
             &ctx,
@@ -5865,6 +5942,7 @@ mod tests {
     #[tokio::test]
     async fn market_resolved_clears_pending_claim_when_forced_cancelled() {
         let (ctx, _data_rx) = make_ws_ctx();
+
         let instrument = seed_instrument_with_context(
             &ctx,
             "101",
@@ -5944,6 +6022,7 @@ mod tests {
     #[tokio::test]
     async fn market_resolved_rolls_back_pending_claim_when_task_admission_is_closed() {
         let (ctx, mut data_rx) = make_ws_ctx();
+
         let instrument = seed_instrument_with_context(
             &ctx,
             "101",
@@ -5989,6 +6068,7 @@ mod tests {
     #[tokio::test]
     async fn market_resolved_rejects_winner_outside_payload_assets() {
         let (ctx, mut data_rx) = make_ws_ctx();
+
         let instrument = seed_instrument_with_context(
             &ctx,
             "101",
@@ -6008,11 +6088,13 @@ mod tests {
             &ctx.resolve_poll_watchlist,
             &instrument,
         ));
+
         let MarketWsMessage::MarketResolved(mut resolved) =
             make_market_resolved("0xCOND-BTC", "101", "202")
         else {
             panic!("expected market_resolved")
         };
+
         resolved.winning_asset_id = "0xTOKEN_FOREIGN".to_string();
 
         handle_market_message(MarketWsMessage::MarketResolved(resolved), &ctx);
@@ -6037,6 +6119,7 @@ mod tests {
     #[tokio::test]
     async fn market_resolved_rejects_assets_unrelated_to_local_condition() {
         let (ctx, mut data_rx) = make_ws_ctx();
+
         let instrument = seed_instrument_with_context(
             &ctx,
             "101",
@@ -6056,11 +6139,13 @@ mod tests {
             &ctx.resolve_poll_watchlist,
             &instrument,
         ));
+
         let MarketWsMessage::MarketResolved(mut resolved) =
             make_market_resolved("0xCOND-BTC", "0xTOKEN_FOREIGN_A", "0xTOKEN_FOREIGN_B")
         else {
             panic!("expected market_resolved")
         };
+
         resolved.winning_asset_id = "0xTOKEN_FOREIGN_A".to_string();
 
         handle_market_message(MarketWsMessage::MarketResolved(resolved), &ctx);
@@ -6088,11 +6173,11 @@ mod tests {
         let (ctx, mut data_rx, instrument_id) = resolution_context(yes_token);
         let instrument = ctx.instruments.get_cloned(&instrument_id).unwrap();
         let missing = InstrumentId::from("0xCOND-BTC-0xTOKEN_MISSING.POLYMARKET");
-
         for id in [instrument_id, missing] {
             ctx.subscriptions.active_instrument_status_subs.insert(id);
             ctx.subscriptions.active_instrument_close_subs.insert(id);
         }
+
         upsert_data_resolve_watch_entry_from_instrument(&ctx.resolve_poll_watchlist, &instrument);
         handle_market_message(make_market_resolved("0xCOND-BTC", yes_token, "202"), &ctx);
         ctx.wait_for_tasks().await;
@@ -6130,6 +6215,7 @@ mod tests {
             .active_instrument_close_subs
             .insert(instrument_id);
         upsert_data_resolve_watch_entry_from_instrument(&ctx.resolve_poll_watchlist, &yes);
+
         let add_sibling = || {
             let no = seed_instrument_with_context(
                 &ctx,
@@ -6141,6 +6227,7 @@ mod tests {
                     ..SeedInstrumentContext::default()
                 },
             );
+
             let _guard = ctx.resolve_watch_apply_mutex.lock();
             upsert_resolve_watch_entry_from_instrument(
                 &ctx.resolve_poll_watchlist,
@@ -6169,6 +6256,7 @@ mod tests {
             assert!(ctx.pending_resolutions.contains_key("0xCOND-BTC"));
             add_sibling();
         }
+
         drop(guard);
         ctx.wait_for_tasks().await;
 
@@ -6201,6 +6289,7 @@ mod tests {
             else {
                 panic!("expected close for the known losing leg")
             };
+
             assert_eq!(close.instrument_id, instrument_id);
             assert_eq!(close.close_price.as_decimal(), rust_decimal::Decimal::ZERO);
             assert!(
@@ -6353,6 +6442,7 @@ mod tests {
     #[tokio::test]
     async fn duplicate_market_resolved_after_watch_removal_is_a_noop() {
         let (ctx, mut data_rx) = make_ws_ctx();
+
         let yes = seed_instrument_with_context(
             &ctx,
             "101",
@@ -6388,6 +6478,7 @@ mod tests {
     async fn market_resolved_emit_failure_merges_watch_entry_back() {
         let (ctx, data_rx) = make_ws_ctx();
         let expiration_ns = UnixNanos::from(1_000_000_000);
+
         let yes = seed_instrument_with_context(
             &ctx,
             "101",
@@ -6403,6 +6494,7 @@ mod tests {
                 market_closed: None,
             },
         );
+
         let no = seed_instrument_with_context(
             &ctx,
             "202",
@@ -6466,6 +6558,7 @@ mod tests {
         let ws_ctx = make_client_ws_ctx(&client);
 
         let expiration_ns = UnixNanos::from(1_000_000_000);
+
         let inst_yes = seed_instrument_with_context(
             &ws_ctx,
             "101",
@@ -6477,6 +6570,7 @@ mod tests {
                 ..SeedInstrumentContext::default()
             },
         );
+
         let inst_no = seed_instrument_with_context(
             &ws_ctx,
             "202",
@@ -6524,6 +6618,7 @@ mod tests {
             UnixNanos::default(),
             None,
         );
+
         client.request_data(request).expect("request_data");
 
         wait_until_async(
@@ -6546,6 +6641,7 @@ mod tests {
             events.iter().any(is_resolve_response),
             "expected custom data response, received: {events:?}"
         );
+
         let response = events
             .iter()
             .find_map(|event| match event {
@@ -6553,6 +6649,7 @@ mod tests {
                 _ => None,
             })
             .expect("expected custom data response");
+
         let custom = response
             .data
             .as_ref()
@@ -6615,6 +6712,7 @@ mod tests {
                 .as_u64()
                 .saturating_sub(60_000_000_000),
         );
+
         let inst_yes = seed_instrument_with_context(
             &ws_ctx,
             "101",
@@ -6626,6 +6724,7 @@ mod tests {
                 ..SeedInstrumentContext::default()
             },
         );
+
         let inst_no = seed_instrument_with_context(
             &ws_ctx,
             "202",
@@ -6659,6 +6758,7 @@ mod tests {
             UnixNanos::default(),
             None,
         );
+
         client.request_data(request).expect("request_data");
 
         wait_until_async(
@@ -6761,6 +6861,7 @@ mod tests {
                 PositionId::new(instrument.raw_symbol().as_str()),
             );
         }
+
         let poll = async |backoff_clob| {
             let condition_ids = ctx.watchlist.read().keys().cloned().collect::<Vec<_>>();
             fetch_and_apply_resolutions_by_condition_ids(
@@ -6780,7 +6881,6 @@ mod tests {
         assert_eq!(stats.failed_condition_ids, vec!["0xMISSING"]);
         *state.gamma_response.lock().await = None;
         let second = DurationNanos::from_secs(1);
-
         for (attempt, delay) in [60, 120, 240, 480, 900, 900].into_iter().enumerate() {
             clock.increment_time(second * (delay - 1)).unwrap();
             poll(true).await;
@@ -6804,11 +6904,13 @@ mod tests {
                 clock.increment_time(second * 900).unwrap();
                 assert!(poll(true).await.emitted_condition_ids.is_empty());
             }
+
             state.clob_market_by_condition.lock().await.insert(
                 "0xMISSING".into(),
                 make_clob_market_value("0xMISSING", "101", "202", true),
             );
         }
+
         assert_eq!(
             poll(recovery != "manual").await.emitted_condition_ids,
             vec!["0xMISSING"]
@@ -6849,6 +6951,7 @@ mod tests {
                 .as_u64()
                 .saturating_sub(60_000_000_000),
         );
+
         let inst_yes = seed_instrument_with_context(
             &ws_ctx,
             "101",
@@ -6860,6 +6963,7 @@ mod tests {
                 ..SeedInstrumentContext::default()
             },
         );
+
         let inst_no = seed_instrument_with_context(
             &ws_ctx,
             "202",
@@ -6893,6 +6997,7 @@ mod tests {
             UnixNanos::default(),
             None,
         );
+
         client.request_data(request).expect("request_data");
 
         wait_until_async(
@@ -6918,6 +7023,7 @@ mod tests {
                 _ => None,
             })
             .expect("expected custom data response");
+
         let custom = response
             .data
             .as_ref()
@@ -6960,6 +7066,7 @@ mod tests {
                 .as_u64()
                 .saturating_sub(60_000_000_000),
         );
+
         let inst_yes = seed_instrument_with_context(
             &ws_ctx,
             "101",
@@ -6971,6 +7078,7 @@ mod tests {
                 ..SeedInstrumentContext::default()
             },
         );
+
         let inst_no = seed_instrument_with_context(
             &ws_ctx,
             "202",
@@ -6982,6 +7090,7 @@ mod tests {
                 ..SeedInstrumentContext::default()
             },
         );
+
         upsert_resolve_watch_entry_from_instrument(
             &client.resolve_poll_watchlist,
             &inst_yes,
@@ -7052,6 +7161,7 @@ mod tests {
         let ws_ctx = make_client_ws_ctx(&client);
 
         let expiration_ns = UnixNanos::from(1_000_000_000);
+
         let instruments = [
             seed_instrument_with_context(
                 &ws_ctx,
@@ -7114,6 +7224,7 @@ mod tests {
             )]
             .into(),
         );
+
         let request = RequestCustomData::new(
             ClientId::from("POLYMARKET"),
             DataType::new(RESOLVE_REQUEST_TYPE_NAME, None, None),
@@ -7124,6 +7235,7 @@ mod tests {
             UnixNanos::default(),
             Some(params),
         );
+
         client.request_data(request).expect("request_data");
 
         wait_until_async(
@@ -7147,6 +7259,7 @@ mod tests {
                 _ => None,
             })
             .expect("expected custom data response");
+
         let custom = response
             .data
             .as_ref()
@@ -7189,6 +7302,7 @@ mod tests {
         let ws_ctx = make_client_ws_ctx(&client);
 
         let expiration_ns = UnixNanos::from(1_000_000_000);
+
         let inst_yes = seed_instrument_with_context(
             &ws_ctx,
             "101",
@@ -7200,6 +7314,7 @@ mod tests {
                 ..SeedInstrumentContext::default()
             },
         );
+
         let inst_no = seed_instrument_with_context(
             &ws_ctx,
             "202",
@@ -7211,6 +7326,7 @@ mod tests {
                 ..SeedInstrumentContext::default()
             },
         );
+
         upsert_resolve_watch_entry_from_instrument(
             &client.resolve_poll_watchlist,
             &inst_yes,
@@ -7235,6 +7351,7 @@ mod tests {
             )]
             .into(),
         );
+
         let request = RequestCustomData::new(
             ClientId::from("POLYMARKET"),
             DataType::new(RESOLVE_REQUEST_TYPE_NAME, None, None),
@@ -7245,6 +7362,7 @@ mod tests {
             UnixNanos::default(),
             Some(params),
         );
+
         client.request_data(request).expect("request_data");
 
         let events = collect_events_until(&mut data_rx, StdDuration::from_secs(2), |events| {
@@ -7259,6 +7377,7 @@ mod tests {
                 _ => None,
             })
             .expect("expected custom data response");
+
         let custom = response
             .data
             .as_ref()
@@ -7354,6 +7473,7 @@ mod tests {
             StdDuration::from_secs(5),
         )
         .await;
+
         state.gamma_response.lock().await.as_mut().unwrap()[0]["outcomePrices"] =
             serde_json::json!("[1,0]");
 
@@ -7378,6 +7498,7 @@ mod tests {
             count_instrument_close_events(events) >= 2
         })
         .await;
+
         let closes = count_instrument_close_events(&events);
 
         assert_eq!(closes, 2);
@@ -7434,6 +7555,7 @@ mod tests {
                 None,
             ))
         };
+
         result.expect("subscription should queue auto-load");
 
         wait_until_async(
@@ -7598,12 +7720,14 @@ mod tests {
     #[tokio::test]
     async fn auto_load_closed_future_instrument_retires_without_retrying() {
         let filter_calls = Arc::new(AtomicUsize::new(0));
+
         let state = ExpiredAutoLoadServerState {
             queries: Arc::new(Mutex::new(Vec::new())),
             open_response: serde_json::json!([]),
             closed_response: serde_json::json!([gamma_market_future_closed_fixture_value()]),
             market_payloads: Arc::new(tokio::sync::Mutex::new(Vec::new())),
         };
+
         let addr = start_expired_auto_load_test_server(state.clone()).await;
         let (mut client, mut data_rx) = create_test_client(addr);
         let filter_calls_clone = filter_calls.clone();
@@ -7614,6 +7738,7 @@ mod tests {
                 true
             },
         )));
+
         client.config.auto_load_debounce_ms = 0;
         client.config.auto_load_max_retries = 3;
         client.config.auto_load_retry_delay_initial_secs = 0.0;
@@ -7689,6 +7814,7 @@ mod tests {
                 Duration::from_millis(200),
             )],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, _data_rx) = create_test_client(addr);
         client.config.auto_load_debounce_ms = 0;
@@ -7835,6 +7961,7 @@ mod tests {
                 None,
             ));
         }
+
         // Quiet period: terminal resubscriptions must not enqueue a later auto-load or WS payload.
         tokio::time::sleep(Duration::from_millis(100)).await;
 
@@ -8041,12 +8168,14 @@ mod tests {
     #[tokio::test]
     async fn auto_load_normal_response_explicit_closed_is_terminal() {
         let filter_calls = Arc::new(AtomicUsize::new(0));
+
         let state = ScriptedAutoLoadServerState::new(
             vec![ScriptedAutoLoadReply::ok(serde_json::json!([
                 gamma_market_future_closed_fixture_value()
             ]))],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, mut data_rx) = create_test_client(addr);
         let filter_calls_clone = filter_calls.clone();
@@ -8057,6 +8186,7 @@ mod tests {
                 true
             },
         )));
+
         client.config.auto_load_debounce_ms = 0;
         client.config.auto_load_max_retries = 3;
         client.config.auto_load_retry_delay_initial_secs = 0.0;
@@ -8118,6 +8248,7 @@ mod tests {
             ]))],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state).await;
         let (mut client, _data_rx) = create_test_client(addr);
         client.add_instrument_filter(Arc::new(crate::filters::PredicateFilter::new(
@@ -8179,6 +8310,7 @@ mod tests {
             ]))],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, mut data_rx) = create_test_client(addr);
         client.add_instrument_filter(Arc::new(crate::filters::PredicateFilter::new(
@@ -8260,6 +8392,7 @@ mod tests {
             ],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, _data_rx) = create_test_client(addr);
         let sibling_id = fixture_no_instrument_id();
@@ -8506,6 +8639,7 @@ mod tests {
                 gamma_market_future_closed_fixture_value()
             ]))],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, mut data_rx) = create_test_client(addr);
         client.config.auto_load_debounce_ms = 0;
@@ -8564,6 +8698,7 @@ mod tests {
             make_market_resolved(TEST_CONDITION_ID, TEST_TOKEN_ID_YES, TEST_TOKEN_ID_NO),
             &ws_ctx,
         );
+
         let status = tokio::time::timeout(StdDuration::from_secs(2), async {
             loop {
                 match data_rx.recv().await {
@@ -8592,6 +8727,7 @@ mod tests {
             ]))],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, mut data_rx) = create_test_client_with_new_markets(addr, true);
         client.config.auto_load_debounce_ms = 0;
@@ -8640,6 +8776,7 @@ mod tests {
             StdDuration::from_secs(3),
         )
         .await;
+
         assert!(
             client
                 .subscriptions
@@ -8652,6 +8789,7 @@ mod tests {
             make_market_resolved(TEST_CONDITION_ID, TEST_TOKEN_ID_YES, TEST_TOKEN_ID_NO),
             &ws_ctx,
         );
+
         let status = tokio::time::timeout(StdDuration::from_secs(2), async {
             loop {
                 match data_rx.recv().await {
@@ -8667,6 +8805,7 @@ mod tests {
         })
         .await
         .expect("timed out waiting for resolution status");
+
         wait_until_async(
             || {
                 let client = &client;
@@ -8704,6 +8843,7 @@ mod tests {
         let mut transient = gamma_market_future_closed_fixture_value();
         transient["clobTokenIds"] = Value::String("[]".to_string());
         let transient_reply = ScriptedAutoLoadReply::ok(serde_json::json!([transient]));
+
         let state = ScriptedAutoLoadServerState::new(
             vec![
                 transient_reply.clone(),
@@ -8714,6 +8854,7 @@ mod tests {
             ],
             vec![transient_reply],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, mut data_rx) = create_test_client(addr);
         client.config.auto_load_debounce_ms = 0;
@@ -8771,10 +8912,12 @@ mod tests {
             make_market_resolved(TEST_CONDITION_ID, TEST_TOKEN_ID_YES, TEST_TOKEN_ID_NO),
             &ws_ctx,
         );
+
         let events = collect_events_until(&mut data_rx, StdDuration::from_secs(3), |events| {
             count_instrument_close_events(events) == 1
         })
         .await;
+
         wait_until_async(
             || {
                 let client = &client;
@@ -8812,6 +8955,7 @@ mod tests {
             StdDuration::from_secs(2),
         )
         .await;
+
         let events = std::iter::from_fn(|| data_rx.try_recv().ok()).collect::<Vec<_>>();
         assert!(
             matches!(events.as_slice(), [DataEvent::Data(NautilusData::Instrument(_)), DataEvent::Data(NautilusData::InstrumentStatus(status))]
@@ -8830,6 +8974,7 @@ mod tests {
     #[tokio::test]
     async fn auto_load_resolution_watch_insert_rechecks_intent_under_owner_lock() {
         let reply_release = Arc::new(tokio::sync::Semaphore::new(0));
+
         let state = ScriptedAutoLoadServerState::new(
             vec![ScriptedAutoLoadReply::gated(
                 serde_json::json!([gamma_market_recheck_fixture_value()]),
@@ -8837,6 +8982,7 @@ mod tests {
             )],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, _data_rx) = create_test_client(addr);
         client.config.auto_load_debounce_ms = 0;
@@ -8866,11 +9012,13 @@ mod tests {
         let owner_lock = client.resolve_watch_apply_mutex.clone();
         let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel(1);
         let (unlock_tx, unlock_rx) = std::sync::mpsc::sync_channel(1);
+
         let lock_thread = std::thread::spawn(move || {
             let _guard = owner_lock.lock();
             locked_tx.send(()).expect("report owner lock acquired");
             unlock_rx.recv().expect("wait to release owner lock");
         });
+
         locked_rx
             .recv_timeout(StdDuration::from_secs(1))
             .expect("owner lock should be acquired");
@@ -8919,14 +9067,15 @@ mod tests {
     ) {
         let mut market = gamma_market_recheck_fixture_value();
         market["closed"] = Value::Bool(closed);
-
         if resolved {
             market["outcomePrices"] = Value::String("[\"1\",\"0\"]".to_string());
         }
+
         let state = ScriptedAutoLoadServerState::new(
             vec![ScriptedAutoLoadReply::ok(serde_json::json!([market]))],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state).await;
         let (mut client, mut data_rx) = create_test_client(addr);
         client.config.auto_load_max_retries = 0;
@@ -8940,13 +9089,14 @@ mod tests {
                 filter_entered.notify_one();
                 let (lock, condition) = &*filter_release;
                 let mut released = lock.lock();
-
                 while !*released {
                     condition.wait(&mut released);
                 }
+
                 true
             },
         )));
+
         subscribe_test_resolution(&mut client, fixture_yes_instrument_id());
         tokio::time::timeout(StdDuration::from_secs(3), entered.notified())
             .await
@@ -9027,6 +9177,7 @@ mod tests {
     #[tokio::test]
     async fn reset_isolates_delayed_auto_load_generation() {
         let old_reply_release = Arc::new(tokio::sync::Semaphore::new(0));
+
         let state = ScriptedAutoLoadServerState::new(
             vec![
                 ScriptedAutoLoadReply::gated(
@@ -9039,12 +9190,14 @@ mod tests {
             ],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, mut data_rx) = create_test_client(addr);
         client.config.auto_load_debounce_ms = 0;
         client.config.auto_load_max_retries = 0;
 
         let instrument_id = fixture_yes_instrument_id();
+
         let subscribe = |client: &mut PolymarketDataClient| {
             client.subscribe_quotes(SubscribeQuotes::new(
                 instrument_id,
@@ -9056,6 +9209,7 @@ mod tests {
                 None,
             ))
         };
+
         subscribe(&mut client).expect("old-generation subscription");
         wait_until_async(
             || {
@@ -9138,6 +9292,7 @@ mod tests {
     #[tokio::test]
     async fn reset_isolates_closed_application_after_http_completion() {
         let reply_release = Arc::new(tokio::sync::Semaphore::new(0));
+
         let state = ScriptedAutoLoadServerState::new(
             vec![ScriptedAutoLoadReply::gated(
                 serde_json::json!([gamma_market_future_closed_fixture_value()]),
@@ -9145,6 +9300,7 @@ mod tests {
             )],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, _data_rx) = create_test_client(addr);
         client.config.auto_load_debounce_ms = 0;
@@ -9174,6 +9330,7 @@ mod tests {
         let old_pending = client.subscriptions.pending_auto_loads.clone();
         let (pending_locked_tx, pending_locked_rx) = std::sync::mpsc::sync_channel(1);
         let (pending_release_tx, pending_release_rx) = std::sync::mpsc::sync_channel(1);
+
         let pending_lock_thread = std::thread::spawn(move || {
             let _guard = old_pending.lock();
             pending_locked_tx
@@ -9183,6 +9340,7 @@ mod tests {
                 .recv()
                 .expect("release pending auto-load gate");
         });
+
         pending_locked_rx
             .recv_timeout(StdDuration::from_secs(3))
             .expect("pending auto-load gate");
@@ -9236,6 +9394,7 @@ mod tests {
         let reply_release = Arc::new(tokio::sync::Semaphore::new(0));
         let mut closed_market = gamma_market_expired_fixture_value();
         closed_market["closed"] = Value::Bool(true);
+
         let state = ScriptedAutoLoadServerState::new(
             vec![ScriptedAutoLoadReply::gated(
                 serde_json::json!([closed_market]),
@@ -9243,6 +9402,7 @@ mod tests {
             )],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, mut data_rx) = create_test_client(addr);
         client.config.resolve_poll_interval_secs = 1;
@@ -9252,6 +9412,7 @@ mod tests {
             binary.expiration_ns = UnixNanos::from(1);
             crate::filters::set_market_closed(binary, false);
         }
+
         let instrument_id = instrument.id();
         client.instruments.insert(instrument_id, instrument);
         client.register_resolve_poll_task().unwrap();
@@ -9267,11 +9428,13 @@ mod tests {
         let closed_condition_ids = client.subscriptions.closed_condition_ids.clone();
         let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel(1);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+
         let lock_thread = std::thread::spawn(move || {
             let _guard = closed_condition_ids.lock();
             locked_tx.send(()).expect("signal closure application gate");
             release_rx.recv().expect("release closure application gate");
         });
+
         locked_rx
             .recv_timeout(StdDuration::from_secs(3))
             .expect("closure application gate");
@@ -9318,6 +9481,7 @@ mod tests {
     async fn auto_load_unusable_closed_market_skips_hydration_retry(#[case] token_ids: &str) {
         let mut closed_unusable = gamma_market_future_closed_fixture_value();
         closed_unusable["clobTokenIds"] = Value::String(token_ids.to_string());
+
         let state = ScriptedAutoLoadServerState::new(
             vec![ScriptedAutoLoadReply::ok(serde_json::json!([
                 closed_unusable.clone()
@@ -9326,6 +9490,7 @@ mod tests {
                 closed_unusable
             ]))],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, mut data_rx) = create_test_client(addr);
         client.config.auto_load_debounce_ms = 0;
@@ -9414,6 +9579,7 @@ mod tests {
         } else {
             gamma_market_future_closed_fixture_value()
         };
+
         market["closed"] = Value::Bool(true);
         market["outcomePrices"] = Value::String("[\"1\",\"0\"]".to_string());
 
@@ -9421,9 +9587,12 @@ mod tests {
             for key in ["endDate", "endDateIso"] {
                 market[key] = Value::Null;
             }
+
             market["events"] = serde_json::json!([]);
         }
+
         let reply = ScriptedAutoLoadReply::ok(serde_json::json!([market]));
+
         let state = if positive_probe {
             ScriptedAutoLoadServerState::new(
                 vec![ScriptedAutoLoadReply::ok(serde_json::json!([]))],
@@ -9432,9 +9601,11 @@ mod tests {
         } else {
             ScriptedAutoLoadServerState::new(vec![reply], vec![])
         };
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, mut data_rx) = create_test_client(addr);
         client.config.auto_load_max_retries = 0;
+
         let instrument_ids = [
             fixture_yes_instrument_id(),
             fixture_instrument_id(TEST_CONDITION_ID, TEST_TOKEN_ID_NO),
@@ -9502,8 +9673,10 @@ mod tests {
                 _ => {}
             }
         }
+
         assert_eq!(statuses.len(), usize::from(status_intent) * 2);
         assert_eq!(closes.len(), usize::from(close_intent) * 2);
+
         if status_intent {
             assert_eq!(
                 statuses
@@ -9535,9 +9708,11 @@ mod tests {
             } else {
                 rust_decimal::Decimal::ZERO
             };
+
             assert_eq!(close.close_price.as_decimal(), expected);
             assert_eq!(close.close_type, InstrumentCloseType::ContractExpired);
         }
+
         assert_eq!(
             state.queries.lock().len(),
             if positive_probe { 2 } else { 1 }
@@ -9568,6 +9743,7 @@ mod tests {
             ]))],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, _data_rx) = create_test_client(addr);
         client.config.auto_load_debounce_ms = 0;
@@ -9613,18 +9789,21 @@ mod tests {
     ) {
         let mut market = gamma_market_future_closed_fixture_value();
         market["outcomePrices"] = Value::String("[\"1\",\"0\"]".to_string());
+
         let state = ScriptedAutoLoadServerState::new(
             vec![],
             vec![ScriptedAutoLoadReply::ok(serde_json::json!([
                 market.clone()
             ]))],
         );
+
         let addr = start_scripted_auto_load_test_server(state).await;
         let (mut client, mut data_rx) = create_test_client(addr);
         client.config.resolve_poll_enabled = true;
         client.config.resolve_poll_grace_secs = 0;
         client.config.resolve_poll_max_wait_secs = 300;
         let mut instrument = instrument_from_gamma_fixture(market);
+
         let expiration = if timed_out {
             UnixNanos::from(1)
         } else {
@@ -9637,6 +9816,7 @@ mod tests {
                 crate::filters::set_market_closed(binary, closed);
             }
         }
+
         let instrument_id = instrument.id();
         cache_instrument_unchecked(
             &client.instruments,
@@ -9671,6 +9851,7 @@ mod tests {
                 ))
                 .expect("expired metadata still supports a close owner");
         }
+
         assert_eq!(
             client
                 .resolve_poll_watchlist
@@ -9707,6 +9888,7 @@ mod tests {
                 StdDuration::from_secs(3),
             )
             .await;
+
             assert_eq!(
                 client
                     .resolve_poll_watchlist
@@ -9730,6 +9912,7 @@ mod tests {
                 ))
                 .unwrap();
         }
+
         let events = collect_events_until(&mut data_rx, StdDuration::from_secs(3), |events| {
             if timed_out {
                 events.iter().any(is_resolve_response)
@@ -9745,6 +9928,7 @@ mod tests {
             }
         })
         .await;
+
         client.stop_client();
         client
             .await_tasks_with_timeout(StdDuration::from_secs(2))
@@ -9791,6 +9975,7 @@ mod tests {
         client.config.resolve_poll_max_wait_secs = 300;
         client.connect().await.unwrap();
         assert_eq!(client.ws_client.connection_count(), 0);
+
         let instrument_ids = [
             fixture_yes_instrument_id(),
             fixture_instrument_id(TEST_CONDITION_ID, TEST_TOKEN_ID_NO),
@@ -9799,6 +9984,7 @@ mod tests {
         for instrument_id in instrument_ids {
             subscribe_test_resolution(&mut client, instrument_id);
         }
+
         wait_until_async(
             || async {
                 client
@@ -9826,7 +10012,9 @@ mod tests {
         } else {
             market["outcomePrices"] = Value::String("[\"1\",\"0\"]".to_string());
         }
+
         *state.gamma_response.lock().await = Some(serde_json::json!([market]));
+
         {
             let mut entries = client.resolve_poll_watchlist.write();
             let entry = entries.get_mut(TEST_CONDITION_ID).unwrap();
@@ -9844,6 +10032,7 @@ mod tests {
             count_instrument_close_events(events) == 2
         })
         .await;
+
         client.disconnect().await.unwrap();
 
         assert_eq!(
@@ -9854,6 +10043,7 @@ mod tests {
             2
         );
         assert_eq!(count_instrument_close_events(&events), 2);
+
         for event in events {
             if let DataEvent::Data(NautilusData::InstrumentClose(close)) = event {
                 assert_eq!(close.close_type, InstrumentCloseType::ContractExpired);
@@ -9867,6 +10057,7 @@ mod tests {
                 );
             }
         }
+
         assert!(client.resolve_poll_watchlist.read().is_empty());
         assert!(
             client
@@ -9927,6 +10118,7 @@ mod tests {
                 market.clone()
             ]))],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (client, mut data_rx) = create_test_client(addr);
         let instrument = instrument_from_gamma_fixture(market);
@@ -10160,6 +10352,7 @@ mod tests {
             open_replies,
             vec![ScriptedAutoLoadReply::failed(); attempts],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (client, mut data_rx) = create_test_client(addr);
 
@@ -10266,6 +10459,7 @@ mod tests {
             ],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut ctx, mut data_rx) = make_ws_ctx();
         ctx.gamma_client = PolymarketGammaHttpClient::new(
@@ -10420,6 +10614,7 @@ mod tests {
         let release = Arc::new(tokio::sync::Semaphore::new(0));
         let mut resolved = gamma_market_future_closed_fixture_value();
         resolved["outcomePrices"] = Value::String("[\"1\",\"0\"]".to_string());
+
         let state = ScriptedAutoLoadServerState::new(
             vec![ScriptedAutoLoadReply::gated(
                 serde_json::json!([gamma_market_recheck_fixture_value()]),
@@ -10429,6 +10624,7 @@ mod tests {
                 resolved.clone()
             ]))],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, mut data_rx) = create_test_client(addr);
         // Zero debounce would let the auto-load task drain between the paired
@@ -10475,10 +10671,12 @@ mod tests {
             StdDuration::from_secs(3),
         )
         .await;
+
         let mut events = collect_events_until(&mut data_rx, StdDuration::from_secs(3), |events| {
             count_instrument_close_events(events) >= 1
         })
         .await;
+
         assert!(
             matches!(events.as_slice(), [DataEvent::Data(NautilusData::InstrumentStatus(status)), DataEvent::Data(NautilusData::InstrumentClose(close))]
             if status.instrument_id == sibling.id() && close.instrument_id == sibling.id())
@@ -10496,6 +10694,7 @@ mod tests {
             StdDuration::from_secs(3),
         )
         .await;
+
         let admitted_id = fixture_yes_instrument_id();
         assert!(!client.instruments.contains_key(&admitted_id));
         assert!(!client.subscriptions.is_token_open(TEST_TOKEN_ID_YES));
@@ -10513,6 +10712,7 @@ mod tests {
             else {
                 panic!("Expected admitted instrument, status and close events, was {events:?}");
             };
+
             let observed_at = status.ts_init;
             assert!(observed_at > admission_started_at);
             assert_eq!(published.id(), admitted_id);
@@ -10552,6 +10752,7 @@ mod tests {
     ) {
         let release = Arc::new(tokio::sync::Semaphore::new(0));
         let market = gamma_market_recheck_fixture_value();
+
         let state = ScriptedAutoLoadServerState::new(
             vec![
                 ScriptedAutoLoadReply::gated(serde_json::json!([market.clone()]), release.clone()),
@@ -10560,6 +10761,7 @@ mod tests {
             ],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, mut data_rx) = create_test_client_with_new_markets(addr, true);
         // Zero debounce would let the auto-load task drain between the paired
@@ -10589,6 +10791,7 @@ mod tests {
                 &instrument,
             );
         }
+
         let ctx = make_client_ws_ctx(&client);
 
         for _ in 0..2 {
@@ -10597,6 +10800,7 @@ mod tests {
                 &ctx,
             );
         }
+
         wait_until_async(
             || async {
                 client.deferred_resolutions.contains_key(&instrument_id)
@@ -10605,6 +10809,7 @@ mod tests {
             StdDuration::from_secs(3),
         )
         .await;
+
         assert!(data_rx.try_recv().is_err());
 
         match action {
@@ -10653,10 +10858,12 @@ mod tests {
                 release.add_permits(1);
             }
         }
+
         let expected_closes = usize::from(matches!(
             action,
             DeferredResolutionAction::Reconnect | DeferredResolutionAction::Retire
         ));
+
         let events = collect_events_until(&mut data_rx, StdDuration::from_secs(3), |events| {
             if expected_closes == 1 {
                 count_instrument_close_events(events) == 1
@@ -10665,6 +10872,7 @@ mod tests {
             }
         })
         .await;
+
         client.disconnect().await.unwrap();
 
         assert_eq!(count_instrument_close_events(&events), expected_closes);
@@ -10693,6 +10901,7 @@ mod tests {
     #[tokio::test]
     async fn websocket_resolution_waits_for_instrument_filter_admission(#[case] accepted: bool) {
         let release = Arc::new(tokio::sync::Semaphore::new(0));
+
         let state = ScriptedAutoLoadServerState::new(
             vec![
                 ScriptedAutoLoadReply::gated(
@@ -10705,6 +10914,7 @@ mod tests {
             ],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, mut data_rx) = create_test_client_with_new_markets(addr, true);
         client.config.auto_load_debounce_ms = 0;
@@ -10718,6 +10928,7 @@ mod tests {
                 accepted
             },
         )));
+
         subscribe_test_resolution(&mut client, fixture_yes_instrument_id());
         wait_until_async(
             || async { !state.queries.lock().is_empty() },
@@ -10750,6 +10961,7 @@ mod tests {
             StdDuration::from_secs(3),
         )
         .await;
+
         client.disconnect().await.unwrap();
         let events = std::iter::from_fn(|| data_rx.try_recv().ok()).collect::<Vec<_>>();
 
@@ -10782,7 +10994,9 @@ mod tests {
         } else {
             gamma_market_recheck_fixture_value()
         };
+
         let release = Arc::new(tokio::sync::Semaphore::new(0));
+
         let state = ScriptedAutoLoadServerState::new(
             vec![
                 ScriptedAutoLoadReply::ok(serde_json::json!([resolved])),
@@ -10790,6 +11004,7 @@ mod tests {
             ],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, mut data_rx) = create_test_client(addr);
         // Zero debounce would let the auto-load task drain between the paired
@@ -10811,10 +11026,12 @@ mod tests {
         )
         .await;
         drop(guard);
+
         let mut events = collect_events_until(&mut data_rx, StdDuration::from_secs(3), |events| {
             count_instrument_close_events(events) == 1
         })
         .await;
+
         assert_eq!(count_instrument_close_events(&events), 1);
 
         release.add_permits(1);
@@ -10824,7 +11041,9 @@ mod tests {
             })
             .await,
         );
+
         client.disconnect().await.unwrap();
+
         let mut closes = events
             .iter()
             .filter_map(|event| match event {
@@ -10836,6 +11055,7 @@ mod tests {
                 _ => None,
             })
             .collect::<Vec<_>>();
+
         closes.sort_unstable_by_key(|close| close.0);
         let mut expected = vec![
             (
@@ -10883,6 +11103,7 @@ mod tests {
         } else {
             serde_json::json!([gamma_market_recheck_fixture_value()])
         });
+
         *state.resolution_on_subscribe.lock() = Some(
             serde_json::to_value(make_market_resolved(
                 TEST_CONDITION_ID,
@@ -10909,6 +11130,7 @@ mod tests {
             count_instrument_close_events(events) == 1
         })
         .await;
+
         wait_until_async(
             || async {
                 state
@@ -10921,6 +11143,7 @@ mod tests {
             StdDuration::from_secs(3),
         )
         .await;
+
         let payloads = state.market_payloads.lock().await.clone();
         client.disconnect().await.unwrap();
 
@@ -10980,6 +11203,7 @@ mod tests {
                 ))
                 .unwrap();
         }
+
         wait_until_async(
             || async {
                 state
@@ -10992,10 +11216,12 @@ mod tests {
             StdDuration::from_secs(3),
         )
         .await;
+
         {
             let mut entries = client.resolve_poll_watchlist.write();
             entries.get_mut(TEST_CONDITION_ID).unwrap().expiration_ns = UnixNanos::default();
         }
+
         wait_until_async(
             || async {
                 client
@@ -11023,6 +11249,7 @@ mod tests {
             )
             .await;
         }
+
         assert_eq!(
             client
                 .subscriptions
@@ -11058,10 +11285,12 @@ mod tests {
                 None,
             ))
             .unwrap();
+
         let events = collect_events_until(&mut data_rx, StdDuration::from_secs(5), |events| {
             events.iter().any(is_resolve_response)
         })
         .await;
+
         client.disconnect().await.unwrap();
 
         assert_eq!(count_instrument_close_events(&events), 1);
@@ -11127,6 +11356,7 @@ mod tests {
                 PositionId::new("P-1"),
             );
         }
+
         client.instruments.remove(&instrument_id);
         client
             .unsubscribe_instrument_status(&UnsubscribeInstrumentStatus::new(
@@ -11151,6 +11381,7 @@ mod tests {
             StdDuration::from_secs(3),
         )
         .await;
+
         client.disconnect().await.unwrap();
 
         let watch = client
@@ -11183,7 +11414,6 @@ mod tests {
         let instrument_id = instrument.id();
         client.instruments.insert(instrument_id, instrument);
         subscribe_test_resolution(&mut client, instrument_id);
-
         if evict_cache {
             client.instruments.remove(&instrument_id);
         }
@@ -11266,6 +11496,7 @@ mod tests {
                 _ => {}
             }
         }
+
         assert_eq!(statuses, usize::from(!remove_status));
         assert_eq!(closes, usize::from(remove_status));
         assert!(client.resolve_poll_watchlist.read().is_empty());
@@ -11295,6 +11526,7 @@ mod tests {
             StdDuration::from_secs(3),
         )
         .await;
+
         {
             let mut entries = client.resolve_poll_watchlist.write();
             entries.get_mut(TEST_CONDITION_ID).unwrap().expiration_ns = UnixNanos::default();
@@ -11312,10 +11544,12 @@ mod tests {
                 None,
             ))
             .unwrap();
+
         let events = collect_events_until(&mut data_rx, StdDuration::from_secs(5), |events| {
             events.iter().any(is_resolve_response)
         })
         .await;
+
         wait_until_async(
             || async {
                 state
@@ -11328,6 +11562,7 @@ mod tests {
             StdDuration::from_secs(3),
         )
         .await;
+
         client.disconnect().await.unwrap();
 
         let watch = client
@@ -11371,11 +11606,12 @@ mod tests {
     ) {
         let mut market = gamma_market_future_closed_fixture_value();
         market["outcomePrices"] = Value::String("[\"1\",\"0\"]".to_string());
-
         if invalid_tick {
             market["orderPriceMinTickSize"] = serde_json::json!(0);
         }
+
         let reply = ScriptedAutoLoadReply::ok(serde_json::json!([market]));
+
         let state = if positive_probe {
             ScriptedAutoLoadServerState::new(
                 vec![ScriptedAutoLoadReply::ok(serde_json::json!([]))],
@@ -11384,6 +11620,7 @@ mod tests {
         } else {
             ScriptedAutoLoadServerState::new(vec![reply.clone()], vec![reply])
         };
+
         let addr = start_scripted_auto_load_test_server(state).await;
         let (mut client, mut data_rx) = create_test_client(addr);
         client.config.auto_load_max_retries = 0;
@@ -11396,11 +11633,13 @@ mod tests {
                 false
             },
         )));
+
         let instrument_id = if missing_token {
             fixture_instrument_id(TEST_CONDITION_ID, "MISSING_TOKEN")
         } else {
             fixture_yes_instrument_id()
         };
+
         subscribe_test_resolution(&mut client, instrument_id);
         wait_until_async(
             || async { client.tasks.all_finished() },
@@ -11450,10 +11689,10 @@ mod tests {
         let mut market = gamma_market_future_closed_fixture_value();
         market["outcomePrices"] = Value::String("[\"1\",\"0\"]".to_string());
         let instrument = instrument_from_gamma_fixture(market.clone());
-
         if invalid_tick {
             market["orderPriceMinTickSize"] = serde_json::json!(0);
         }
+
         let reply = ScriptedAutoLoadReply::ok(serde_json::json!([market]));
         let state = ScriptedAutoLoadServerState::new(vec![reply.clone()], vec![reply]);
         let addr = start_scripted_auto_load_test_server(state).await;
@@ -11474,6 +11713,7 @@ mod tests {
         } else {
             subscribe_test_resolution(&mut client, instrument.id());
         }
+
         subscribe_test_resolution(
             &mut client,
             fixture_instrument_id(TEST_CONDITION_ID, "MISSING_TOKEN"),
@@ -11522,6 +11762,7 @@ mod tests {
         unusable["clobTokenIds"] = Value::String("[]".to_string());
         let mut resolved = gamma_market_future_closed_fixture_value();
         resolved["outcomePrices"] = Value::String("[\"1\",\"0\"]".to_string());
+
         let state = ScriptedAutoLoadServerState::new(
             vec![
                 ScriptedAutoLoadReply::ok(serde_json::json!([unusable.clone()])),
@@ -11529,6 +11770,7 @@ mod tests {
             ],
             vec![ScriptedAutoLoadReply::ok(serde_json::json!([unusable]))],
         );
+
         let addr = start_scripted_auto_load_test_server(state).await;
         let (mut client, mut data_rx) = create_test_client(addr);
         client.config.auto_load_max_retries = 0;
@@ -11558,6 +11800,7 @@ mod tests {
             )]
             .into(),
         );
+
         client
             .request_data(RequestCustomData::new(
                 client.client_id,
@@ -11570,6 +11813,7 @@ mod tests {
                 Some(params),
             ))
             .unwrap();
+
         let events = collect_events_until(&mut data_rx, StdDuration::from_secs(5), |events| {
             events.iter().any(is_resolve_response)
         })
@@ -11620,6 +11864,7 @@ mod tests {
 
         let transient_reply = ScriptedAutoLoadReply::ok(serde_json::json!([transient]));
         let hydration_release = Arc::new(tokio::sync::Semaphore::new(0));
+
         let state = ScriptedAutoLoadServerState::new(
             vec![
                 transient_reply.clone(),
@@ -11630,6 +11875,7 @@ mod tests {
             ],
             vec![transient_reply],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, mut data_rx) = create_test_client(addr);
         // Zero debounce would let the auto-load task drain between the paired
@@ -11675,6 +11921,7 @@ mod tests {
         )
         .await;
         let events = std::iter::from_fn(|| data_rx.try_recv().ok()).collect::<Vec<_>>();
+
         let statuses = events
             .iter()
             .filter_map(|event| match event {
@@ -11682,6 +11929,7 @@ mod tests {
                 _ => None,
             })
             .collect::<Vec<_>>();
+
         let closes = events
             .iter()
             .filter_map(|event| match event {
@@ -11742,10 +11990,12 @@ mod tests {
         let mut transient = gamma_market_future_closed_fixture_value();
         transient["clobTokenIds"] = Value::String("[]".to_string());
         let transient_reply = ScriptedAutoLoadReply::ok(serde_json::json!([transient]));
+
         let state = ScriptedAutoLoadServerState::new(
             vec![transient_reply.clone(), transient_reply.clone()],
             vec![transient_reply.clone(), transient_reply],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, mut data_rx) = create_test_client(addr);
         // Zero debounce would let the auto-load task drain between the paired
@@ -11816,10 +12066,12 @@ mod tests {
     async fn auto_load_resolution_cancellation_clears_pending_barrier() {
         let mut market = gamma_market_future_closed_fixture_value();
         market["outcomePrices"] = Value::String("[\"1\",\"0\"]".to_string());
+
         let state = ScriptedAutoLoadServerState::new(
             vec![ScriptedAutoLoadReply::ok(serde_json::json!([market]))],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state).await;
         let (mut client, mut data_rx) = create_test_client(addr);
         client.config.auto_load_debounce_ms = 0;
@@ -11859,6 +12111,7 @@ mod tests {
     #[tokio::test]
     async fn resolution_unsubscribe_does_not_subscribe_quotes_before_auto_load() {
         let release = Arc::new(tokio::sync::Semaphore::new(0));
+
         let state = ScriptedAutoLoadServerState::new(
             vec![ScriptedAutoLoadReply::gated(
                 serde_json::json!([gamma_market_recheck_fixture_value()]),
@@ -11866,6 +12119,7 @@ mod tests {
             )],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, _data_rx) = create_test_client(addr);
         let instrument_id = fixture_yes_instrument_id();
@@ -11967,6 +12221,7 @@ mod tests {
             ]))],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state).await;
         let (client, _data_rx) = create_test_client(addr);
         let mut instrument = instrument_from_gamma_fixture(cached);
@@ -12019,8 +12274,10 @@ mod tests {
         } else {
             ScriptedAutoLoadReply::ok(serde_json::json!([gamma_market_expired_fixture_value()]))
         };
+
         let mut closed_market = gamma_market_expired_fixture_value();
         closed_market["closed"] = Value::Bool(true);
+
         let state = ScriptedAutoLoadServerState::new(
             vec![
                 open_reply,
@@ -12028,6 +12285,7 @@ mod tests {
             ],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, mut data_rx) = create_test_client(addr);
         client.config.auto_load_debounce_ms = 0;
@@ -12038,6 +12296,7 @@ mod tests {
             binary.expiration_ns = UnixNanos::from(1);
             crate::filters::set_market_closed(binary, false);
         }
+
         let instrument_id = carried.id();
         client.instruments.insert(instrument_id, carried);
         client.subscriptions.active_quote_subs.insert(instrument_id);
@@ -12132,12 +12391,14 @@ mod tests {
     #[tokio::test]
     async fn auto_load_expired_open_instrument_is_cached_and_subscribed() {
         let filter_calls = Arc::new(AtomicUsize::new(0));
+
         let state = ExpiredAutoLoadServerState {
             queries: Arc::new(Mutex::new(Vec::new())),
             open_response: serde_json::json!([gamma_market_expired_fixture_value()]),
             closed_response: serde_json::json!([]),
             market_payloads: Arc::new(tokio::sync::Mutex::new(Vec::new())),
         };
+
         let addr = start_expired_auto_load_test_server(state.clone()).await;
         let (mut client, mut data_rx) = create_test_client(addr);
         let filter_calls_clone = filter_calls.clone();
@@ -12148,6 +12409,7 @@ mod tests {
                 true
             },
         )));
+
         client.config.auto_load_debounce_ms = 0;
         client.config.auto_load_max_retries = 3;
         client.config.auto_load_retry_delay_initial_secs = 0.0;
@@ -12187,6 +12449,7 @@ mod tests {
             || {
                 let state = state.clone();
                 let auto_load_scheduled = auto_load_scheduled.clone();
+
                 async move {
                     !state.market_payloads.lock().await.is_empty()
                         && !auto_load_scheduled.load(Ordering::Acquire)
@@ -12257,11 +12520,14 @@ mod tests {
         } else {
             gamma_market_recheck_fixture_value()
         };
+
         market["acceptingOrders"] = Value::Bool(accepting_orders);
+
         let state = ScriptedAutoLoadServerState::new(
             vec![ScriptedAutoLoadReply::ok(serde_json::json!([market]))],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, mut data_rx) = create_test_client(addr);
         client.config.auto_load_debounce_ms = 0;
@@ -12315,6 +12581,7 @@ mod tests {
         while let Ok(DataEvent::Data(NautilusData::Instrument(instrument))) = data_rx.try_recv() {
             published_requested |= instrument.id() == instrument_id;
         }
+
         assert!(published_requested);
     }
 
@@ -12324,6 +12591,7 @@ mod tests {
         const MISSING_TOKEN: &str =
             "99999999999999999999999999999999999999999999999999999999999999999";
         let market = gamma_market_recheck_fixture_value();
+
         let state = ScriptedAutoLoadServerState::new(
             vec![
                 ScriptedAutoLoadReply::ok(serde_json::json!([market.clone()])),
@@ -12332,6 +12600,7 @@ mod tests {
             ],
             vec![],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, _data_rx) = create_test_client(addr);
         client.config.auto_load_debounce_ms = 0;
@@ -12407,6 +12676,7 @@ mod tests {
         } else {
             serde_json::json!([])
         };
+
         let state = ScriptedAutoLoadServerState::new(
             vec![
                 ScriptedAutoLoadReply::ok(normal_response.clone()),
@@ -12419,6 +12689,7 @@ mod tests {
                 ScriptedAutoLoadReply::ok(serde_json::json!([])),
             ],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, _data_rx) = create_test_client(addr);
         client.config.auto_load_debounce_ms = 0;
@@ -12450,6 +12721,7 @@ mod tests {
 
         let queries = state.queries.lock().clone();
         assert_eq!(queries.len(), 6);
+
         for (index, query) in queries.iter().enumerate() {
             assert_eq!(query.condition_ids.as_deref(), Some(TEST_CONDITION_ID));
             assert_eq!(query.closed.as_deref(), (index % 2 == 1).then_some("true"));
@@ -12499,6 +12771,7 @@ mod tests {
             "22222222222222222222222222222222222222222222222222222222222222223",
             true,
         );
+
         let state = ScriptedAutoLoadServerState::new(
             vec![
                 ScriptedAutoLoadReply::ok(serde_json::json!([open_market])),
@@ -12509,6 +12782,7 @@ mod tests {
                 ScriptedAutoLoadReply::ok(serde_json::json!([])),
             ],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, _data_rx) = create_test_client(addr);
         client.config.auto_load_debounce_ms = 0;
@@ -12529,6 +12803,7 @@ mod tests {
                 .lock()
                 .insert(instrument_id);
         }
+
         client.queue_pending_load(open_id);
 
         wait_until_async(
@@ -12608,10 +12883,12 @@ mod tests {
             "44444444444444444444444444444444444444444444444444444444444444446",
             false,
         );
+
         let state = ScriptedAutoLoadServerState::new(
             vec![ScriptedAutoLoadReply::ok(serde_json::json!([open_market]))],
             vec![ScriptedAutoLoadReply::failed(); 4],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, _data_rx) = create_test_client(addr);
         client.config.auto_load_debounce_ms = 100;
@@ -12687,6 +12964,7 @@ mod tests {
             true,
         );
         let delay = Duration::from_millis(250);
+
         let (open_replies, closed_replies, queries_before_second_load) = if open_completes_last {
             (
                 vec![
@@ -12711,6 +12989,7 @@ mod tests {
                 2,
             )
         };
+
         let state = ScriptedAutoLoadServerState::new(open_replies, closed_replies);
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, mut data_rx) = create_test_client(addr);
@@ -12738,6 +13017,7 @@ mod tests {
             StdDuration::from_secs(3),
         )
         .await;
+
         client.queue_pending_load(instrument_id);
 
         wait_until_async(
@@ -12780,6 +13060,7 @@ mod tests {
                 .contains(&Ustr::from(TOKEN))
         );
         let payloads = state.market_payloads.lock().await.clone();
+
         if open_completes_last {
             assert!(payloads.is_empty());
         }
@@ -12811,6 +13092,7 @@ mod tests {
                 gamma_market_future_closed_fixture_value()
             ]))],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, _data_rx) = create_test_client(addr);
         client.config.auto_load_debounce_ms = 0;
@@ -12843,6 +13125,7 @@ mod tests {
             StdDuration::from_secs(3),
         )
         .await;
+
         let query_count = state.queries.lock().len();
 
         let _ = client.subscribe_quotes(SubscribeQuotes::new(
@@ -12876,12 +13159,14 @@ mod tests {
         #[case] resolution_intents: bool,
     ) {
         let closed_market = gamma_market_future_closed_fixture_value();
+
         let state = ScriptedAutoLoadServerState::new(
             vec![ScriptedAutoLoadReply::ok(serde_json::json!([]))],
             vec![ScriptedAutoLoadReply::ok(serde_json::json!([
                 closed_market.clone()
             ]))],
         );
+
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, mut data_rx) =
             create_test_client_with_new_markets(addr, resolution_intents);
@@ -13102,6 +13387,7 @@ mod tests {
                 None,
             ));
         }
+
         // Quiet period: retained settlement metadata must not trigger a delayed live reload.
         tokio::time::sleep(Duration::from_millis(100)).await;
 
@@ -13166,6 +13452,7 @@ mod tests {
             open_replies.push(ScriptedAutoLoadReply::ok(serde_json::json!([last_market])));
             vec![ScriptedAutoLoadReply::failed(); 4]
         };
+
         let state = ScriptedAutoLoadServerState::new(open_replies, closed_replies);
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, _data_rx) = create_test_client(addr);
@@ -13192,6 +13479,7 @@ mod tests {
                 .lock()
                 .insert(instrument_id);
         }
+
         client.queue_pending_load(first_id);
 
         wait_until_async(
@@ -13307,6 +13595,7 @@ mod tests {
         #[values(None, Some(true), Some(false))] market_closed: Option<bool>,
     ) {
         let mut client = make_local_test_client();
+
         let expired = seed_instrument_with_context(
             &make_client_ws_ctx(&client),
             raw_symbol,
@@ -13670,6 +13959,7 @@ mod tests {
             UnixNanos::from(1_700_000_002_000_000_000_u64),
             UnixNanos::default(),
         );
+
         ctx.subscriptions
             .last_quotes
             .insert(instrument_id, last_quote);
@@ -13723,9 +14013,11 @@ mod tests {
             asset_id,
             &[("0.48", "20"), ("0.51", "5"), ("0.52", "6"), ("0.54", "12")],
         );
+
         let MarketWsMessage::Book(snapshot) = &mut stale else {
             unreachable!("make_snapshot must return a book message");
         };
+
         snapshot.hash = hash.map(str::to_string);
         handle_market_message(stale, &ctx);
         assert!(
@@ -13817,6 +14109,7 @@ mod tests {
             }),
             &ctx,
         );
+
         assert!(
             data_rx.try_recv().is_err(),
             "stale price change must not emit book or quote data",
@@ -13841,6 +14134,7 @@ mod tests {
         let asset_id = "0xTOKEN_BBA4";
         let market = "0xMARKET";
         let (ctx, mut data_rx, instrument_id) = quote_context(asset_id);
+
         let latest = QuoteTick::new(
             instrument_id,
             Price::from("0.49"),
@@ -13850,6 +14144,7 @@ mod tests {
             UnixNanos::from(1_700_000_004_000_000_000_u64),
             UnixNanos::default(),
         );
+
         ctx.subscriptions.last_quotes.insert(instrument_id, latest);
 
         handle_market_message(make_best_bid_ask(market, asset_id, "0.50", "0.52"), &ctx);
@@ -13956,6 +14251,7 @@ mod tests {
                 timestamp: "1700000002000".to_string(),
             }),
         };
+
         handle_market_message(stale, &ctx);
 
         assert!(emitted_quotes(&mut data_rx).is_empty());
@@ -14233,6 +14529,7 @@ mod tests {
             UnixNanos::default(),
             UnixNanos::default(),
         );
+
         ctx.subscriptions
             .last_quotes
             .insert(instrument_id, prior_quote);
@@ -14326,6 +14623,7 @@ mod tests {
         if let MarketWsMessage::PriceChange(change) = &mut pc {
             change.price_changes[0].hash = hash.to_string();
         }
+
         handle_market_message(pc, &ctx);
 
         assert!(!ctx.subscriptions.order_books.contains_key(&instrument_id));
@@ -14356,6 +14654,7 @@ mod tests {
                 if message == "Book snapshot predates an update"
             ));
         }
+
         assert!(!recovery.is_accepted());
         assert!(ctx.subscriptions.book_sync.book_gated(instrument_id));
         assert!(!ctx.subscriptions.order_books.contains_key(&instrument_id));
@@ -14394,6 +14693,7 @@ mod tests {
         handle_book_reconnect(&ctx, None);
         snapshot.timestamp = "1794388079083".to_string();
         hash_snapshot(&mut snapshot);
+
         let MarketWsMessage::PriceChange(mut pc) =
             integrity_change(&snapshot, "0.5", "23", snapshot.hash.as_deref().unwrap())
         else {
@@ -14607,6 +14907,7 @@ mod tests {
             .instruments
             .get_cloned(&gamma_instrument.id())
             .expect("effective instrument");
+
         let published = std::iter::from_fn(|| data_rx.try_recv().ok())
             .filter_map(|event| match event {
                 DataEvent::Data(NautilusData::Instrument(instrument)) => Some(instrument),
@@ -14738,6 +15039,7 @@ mod tests {
         let market = "0xMARKET";
 
         let (ctx, mut data_rx) = make_ws_ctx();
+
         let inst = seed_instrument_with_context(
             &ctx,
             asset_id_str,
@@ -14748,6 +15050,7 @@ mod tests {
                 ..SeedInstrumentContext::default()
             },
         );
+
         let instrument_id = inst.id();
 
         handle_market_message(
@@ -14770,6 +15073,7 @@ mod tests {
         let DataEvent::Data(NautilusData::Instrument(published)) = event else {
             panic!("Expected instrument event, was {event:?}");
         };
+
         assert_eq!(published.id(), instrument_id);
         assert_eq!(published.price_increment(), Price::from("0.01"));
         assert_eq!(crate::filters::market_closed(&published), Some(closed));
@@ -14837,6 +15141,7 @@ mod tests {
             last_trade_price: None,
             version: None,
         });
+
         handle_market_message(snap, &ctx);
 
         assert!(ctx.subscriptions.book_sync.book_gated(instrument_id));
@@ -14870,6 +15175,7 @@ mod tests {
                 ..SeedInstrumentContext::default()
             },
         );
+
         let instrument_id = inst.id();
         ctx.subscriptions.active_delta_subs.insert(instrument_id);
         ctx.subscriptions.active_quote_subs.insert(instrument_id);
@@ -15986,6 +16292,7 @@ mod tests {
 
         let asset_id = snapshot.asset_id.as_str();
         let (ctx, mut data_rx) = make_ws_ctx();
+
         let instrument = seed_instrument_with_context(
             &ctx,
             asset_id,
@@ -15997,6 +16304,7 @@ mod tests {
                 ..SeedInstrumentContext::default()
             },
         );
+
         let instrument_id = instrument.id();
         ctx.subscriptions.active_delta_subs.insert(instrument_id);
         ctx.subscriptions.active_quote_subs.insert(instrument_id);
@@ -16355,6 +16663,7 @@ mod tests {
             ),
         })
         .collect();
+
         handle_market_message(
             MarketWsMessage::PriceChange(PolymarketQuotes {
                 market,
@@ -16365,6 +16674,7 @@ mod tests {
         );
 
         let events: Vec<DataEvent> = std::iter::from_fn(|| data_rx.try_recv().ok()).collect();
+
         let batches: Vec<_> = events
             .iter()
             .filter_map(|event| match event {
@@ -16372,6 +16682,7 @@ mod tests {
                 _ => None,
             })
             .collect();
+
         let quote_instruments: Vec<_> = events
             .iter()
             .filter_map(|event| match event {
@@ -16379,6 +16690,7 @@ mod tests {
                 _ => None,
             })
             .collect();
+
         let event_sequence: Vec<_> = events
             .iter()
             .filter_map(|event| match event {
@@ -16669,6 +16981,7 @@ mod tests {
         );
 
         let events: Vec<DataEvent> = std::iter::from_fn(|| data_rx.try_recv().ok()).collect();
+
         let batches: Vec<_> = events
             .iter()
             .filter_map(|event| match event {
@@ -16789,6 +17102,7 @@ mod tests {
             UnixNanos::default(),
             UnixNanos::default(),
         );
+
         ctx.subscriptions.last_quotes.insert(instrument_id, prior);
 
         let pc = MarketWsMessage::PriceChange(PolymarketQuotes {
@@ -16804,6 +17118,7 @@ mod tests {
             }],
             timestamp: "1700000003000".to_string(),
         });
+
         handle_market_message(pc, &ctx);
 
         let events: Vec<DataEvent> = std::iter::from_fn(|| data_rx.try_recv().ok()).collect();
@@ -16813,6 +17128,7 @@ mod tests {
                 .any(|e| matches!(e, DataEvent::Data(NautilusData::BookDeltas(_)))),
             "delta must be dropped while pending: {events:?}",
         );
+
         let emitted_quote = events
             .iter()
             .find_map(|e| match e {
@@ -16820,6 +17136,7 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("expected quote event, found: {events:?}"));
+
         assert_eq!(emitted_quote.bid_size, Quantity::from("20.00"));
         assert_eq!(emitted_quote.instrument_id, instrument_id);
         assert_eq!(emitted_quote.bid_price, Price::from("0.50"));
@@ -16855,6 +17172,7 @@ mod tests {
             }],
             timestamp: "1700000003000".to_string(),
         });
+
         handle_market_message(pc, &ctx);
 
         let events: Vec<DataEvent> = std::iter::from_fn(|| data_rx.try_recv().ok()).collect();
@@ -16891,6 +17209,7 @@ mod tests {
         handle_market_message(pc, &ctx);
 
         let events: Vec<DataEvent> = std::iter::from_fn(|| data_rx.try_recv().ok()).collect();
+
         let emitted_quote = events
             .iter()
             .find_map(|e| match e {
@@ -16898,6 +17217,7 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("expected quote event, found: {events:?}"));
+
         assert_eq!(emitted_quote.bid_price, Price::from("0.0025"));
         assert_eq!(emitted_quote.bid_size, Quantity::from("0.00"));
         assert_eq!(emitted_quote.ask_price, Price::from("0.9975"));
@@ -16921,6 +17241,7 @@ mod tests {
         );
         let id = coarse.id();
         ctx.subscriptions.active_quote_subs.insert(id);
+
         let message = if best_bid_ask {
             make_best_bid_ask(market, asset_id_str, "0.5", "")
         } else {
@@ -16953,6 +17274,7 @@ mod tests {
         let Ok(DataEvent::Data(NautilusData::Instrument(updated))) = data_rx.try_recv() else {
             panic!("expected instrument before quote");
         };
+
         assert_eq!(updated.price_increment(), Price::from("0.001"));
         let quotes = emitted_quotes(&mut data_rx);
         assert_eq!(quotes.len(), 1);
@@ -17260,7 +17582,6 @@ mod tests {
 
                     let price = change.price.parse::<rust_decimal::Decimal>().unwrap();
                     let size = change.size.parse::<rust_decimal::Decimal>().unwrap();
-
                     if size.is_zero() {
                         levels.remove(&price);
                     } else {
@@ -17555,7 +17876,6 @@ mod tests {
 
         let batches = collect_delta_batches(&mut data_rx);
         let last = expected.len() - 1;
-
         let expected = expected
             .into_iter()
             .enumerate()
@@ -17881,9 +18201,11 @@ mod tests {
             asset_id_str,
             &[("0.45", "5"), ("0.49", "10"), ("0.51", "8"), ("0.55", "12")],
         );
+
         let MarketWsMessage::Book(book_snapshot) = &mut snapshot else {
             unreachable!("make_snapshot must return a book message");
         };
+
         book_snapshot.timestamp = "1700000003000".to_string();
         handle_market_message(snapshot, &ctx);
 
@@ -17900,6 +18222,7 @@ mod tests {
                 && delta.ts_event == ts_event
                 && delta.ts_init == ts_init
         }));
+
         let actual: Vec<_> = batch
             .deltas
             .iter()
@@ -17913,6 +18236,7 @@ mod tests {
                 )
             })
             .collect();
+
         assert_eq!(
             actual,
             vec![
@@ -18199,6 +18523,7 @@ mod tests {
         let batch = &batches[0];
         let ts_event = UnixNanos::from(1_700_000_003_000_000_000_u64);
         let ts_init = batch.ts_init;
+
         let actual: Vec<_> = batch
             .deltas
             .iter()
@@ -18217,6 +18542,7 @@ mod tests {
                 )
             })
             .collect();
+
         assert_eq!(
             actual,
             vec![
@@ -18326,6 +18652,7 @@ mod tests {
         let batch = &batches[0];
         let ts_event = UnixNanos::from(1_700_000_000_000_000_000_u64);
         let ts_init = batch.ts_init;
+
         let actual: Vec<_> = batch
             .deltas
             .iter()
@@ -18344,6 +18671,7 @@ mod tests {
                 )
             })
             .collect();
+
         assert_eq!(
             actual,
             vec![
@@ -18472,6 +18800,7 @@ mod tests {
         let batch = &batches[0];
         let ts_event = UnixNanos::from(1_700_000_000_000_000_000_u64);
         let ts_init = batch.ts_init;
+
         let actual: Vec<_> = batch
             .deltas
             .iter()
@@ -18487,6 +18816,7 @@ mod tests {
                 )
             })
             .collect();
+
         assert_eq!(
             actual,
             vec![
@@ -18605,6 +18935,7 @@ mod tests {
         else {
             panic!("expected snapshot");
         };
+
         reseed.timestamp = "1700000002000".to_string();
         handle_market_message(MarketWsMessage::Book(reseed), &ctx);
 
@@ -18656,6 +18987,7 @@ mod tests {
                 UnixNanos::from(1_u64),
             )],
         );
+
         let seeded = apply_snapshot_and_diff(&mut book, &seed).expect("seed applies");
         assert!(seeded.is_some());
         assert_eq!(book.best_bid_price(), Some(Price::from("0.49")));
@@ -18672,6 +19004,7 @@ mod tests {
                 UnixNanos::from(2_u64),
             )],
         );
+
         let result = apply_snapshot_and_diff(&mut book, &mismatched);
 
         assert!(result.is_err());

@@ -477,7 +477,6 @@ impl DataSubscriptions {
         };
 
         let closed = self.closed_condition_ids.lock();
-
         if closed.contains(&condition_id) {
             log::debug!(
                 "Ignoring live subscription for terminally closed Polymarket condition {condition_id}"
@@ -551,6 +550,7 @@ mod tests {
         tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
     ) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
+
         (
             PolymarketMarketPoolHandle::test_single_shard(tx, assigned),
             rx,
@@ -598,6 +598,7 @@ mod tests {
                 clob_retry: None,
             },
         );
+
         watchlist
     }
 
@@ -625,6 +626,7 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+
         assert!(rx.try_recv().is_err());
     }
 
@@ -768,6 +770,7 @@ mod tests {
                     clob_retry: None,
                 },
             );
+
             targets.push((instrument_id, token_id));
         }
 
@@ -781,6 +784,7 @@ mod tests {
                 .map(|(_, token_id)| Ustr::from(token_id.as_str()))
                 .collect(),
         );
+
         let started = std::time::Instant::now();
 
         for (instrument_id, token_id) in &targets {

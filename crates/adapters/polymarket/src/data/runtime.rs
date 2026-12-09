@@ -69,7 +69,6 @@ impl DataSubscriptions {
 
     pub(super) fn seed_token_meta(&self, now_ns: UnixNanos) {
         let loaded = self.instruments.load();
-
         for instrument in loaded.values() {
             if is_instrument_expired_and_not_reported_open(instrument, now_ns) {
                 continue;
@@ -264,7 +263,6 @@ impl DataSubscriptions {
             .collect::<AHashSet<_>>();
 
         retiring_ids.extend(collect_live_ids());
-
         for instrument_id in retiring_ids {
             let retirement = self.retire_instrument(instrument_id);
 
@@ -446,6 +444,7 @@ mod tests {
             ]
             .into(),
         );
+
         binary.info = Some(info);
 
         InstrumentAny::BinaryOption(binary)
@@ -622,6 +621,7 @@ mod tests {
             }
             other => panic!("unexpected WS command: {other:?}"),
         }
+
         assert!(rx.try_recv().is_err());
         assert!(
             subscriptions
@@ -677,6 +677,7 @@ mod tests {
             ws_client,
             false,
         );
+
         subscriptions.subscribe_new_markets = true;
         let instrument = seed_expired_instrument("0xTOKEN_WATCHED", "0xCOND-WATCHED");
         let instrument_id = instrument.id();

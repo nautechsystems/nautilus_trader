@@ -134,6 +134,7 @@ fn non_reopened_voided_before_leg(
         .fold(Quantity::zero(order.quantity().precision), |total, void| {
             total + void.voided_qty
         });
+
     voided.checked_sub(leg_voided)
 }
 
@@ -151,6 +152,7 @@ fn latest_leg_voids(
             voids.insert(event.trade_id, event);
         }
     }
+
     voids
 }
 
@@ -193,6 +195,7 @@ impl FillReportScope {
         } else {
             None
         };
+
         self
     }
 }
@@ -208,6 +211,7 @@ fn validate_expected_order_side(
             "{evidence} side {actual} does not match known order side {expected}",
         );
     }
+
     Ok(())
 }
 
@@ -225,6 +229,7 @@ fn validate_target_trade_role(
     if !target_is_taker && !target_is_maker {
         return Ok(false);
     }
+
     anyhow::ensure!(
         usize::from(target_is_taker) + target_maker_occurrences == 1,
         "target order {venue_order_id} appears more than once in trade {}",
@@ -271,6 +276,7 @@ fn validate_cached_execution_market(instrument: &InstrumentAny) -> anyhow::Resul
             instrument.raw_symbol().as_str(),
         );
     }
+
     validate_execution_market(
         info.and_then(|info| info.get_str(MARKET_VERSION_KEY)),
         instrument.raw_symbol().as_str(),
@@ -326,6 +332,7 @@ pub(crate) fn validate_quantity_evidence(
     let quantity = Quantity::from_decimal_dp(value, precision).with_context(|| {
         format!("failed to represent {field} {value} with quantity precision {precision}")
     })?;
+
     anyhow::ensure!(
         quantity.as_decimal() == value,
         "{field} {value} is not exactly representable with quantity precision {precision}",
@@ -342,9 +349,11 @@ pub(crate) fn validate_price_evidence(
         value > Decimal::ZERO && value < Decimal::ONE,
         "{field} {value} must be greater than zero and less than one",
     );
+
     let price = Price::from_decimal_dp(value, precision).with_context(|| {
         format!("failed to represent {field} {value} with price precision {precision}")
     })?;
+
     anyhow::ensure!(
         price.as_decimal() == value,
         "{field} {value} is not exactly representable with price precision {precision}",
@@ -372,6 +381,7 @@ fn parse_provider_order_expiration(
             if seconds == 0 {
                 return Ok(None);
             }
+
             seconds
                 .checked_mul(NANOSECONDS_IN_SECOND)
                 .map(UnixNanos::from)
@@ -405,6 +415,7 @@ fn validate_order_row_values(
         price_precision,
         &format!("provider order {} price", order.id),
     )?;
+
     let ts_accepted = order
         .created_at
         .checked_mul(NANOSECONDS_IN_SECOND)
@@ -414,6 +425,7 @@ fn validate_order_row_values(
                 order.id, order.created_at,
             )
         })?;
+
     let expire_time = parse_provider_order_expiration(order)?;
     anyhow::ensure!(
         TimeInForce::from(order.order_type) != TimeInForce::Gtd || expire_time.is_some(),
@@ -451,6 +463,7 @@ fn resolve_target_instrument(
             instrument.id(),
         );
     }
+
     Ok(instrument)
 }
 
@@ -653,6 +666,7 @@ fn build_order_report_from_order(
                         collection_load_ids,
                     ));
                 }
+
                 log::debug!("Dropping out-of-scope unmapped open order instrument {instrument_id}");
                 return Ok(OrderRowResult {
                     report: None,
@@ -661,6 +675,7 @@ fn build_order_report_from_order(
             }
         },
     };
+
     let instrument_id = instrument.id();
 
     if let OrderEvidenceScope::Collection {
@@ -694,6 +709,7 @@ fn build_order_report_from_order(
         instrument.price_precision(),
         instrument.size_precision(),
     )?;
+
     let (client_order_id, cached_order, expected_quantity) = match scope {
         OrderEvidenceScope::Collection { .. } => (None, None, None),
         OrderEvidenceScope::Target {
@@ -728,6 +744,7 @@ fn build_order_report_from_order(
             ts_init,
         },
     )?;
+
     Ok(OrderRowResult {
         report: Some(report),
         counted_filtered: false,
@@ -762,6 +779,7 @@ pub(crate) fn build_target_order_report(
     let expected_quantity = scope
         .expected_quantity
         .or_else(|| logical_fill_offset.map(|(_, _, leg_quantity)| leg_quantity));
+
     let mut report = build_order_report_from_order(
         order,
         instruments,
@@ -1242,6 +1260,7 @@ pub(crate) fn build_order_reports_from_orders(
                 );
                 continue;
             }
+
             selected_orders.insert(report.venue_order_id, order);
             reports.push(report);
         } else {
@@ -1368,7 +1387,6 @@ pub(crate) fn build_reconciliation_position_reports(
 ) -> anyhow::Result<Vec<PositionStatusReport>> {
     let collection_load_ids = instrument_filter.is_none().then_some(load_ids).flatten();
     let mut reports = Vec::with_capacity(positions.len());
-
     for position in positions {
         if let Some(report) = build_reconciliation_position_report(
             position,
@@ -1396,7 +1414,6 @@ fn build_reconciliation_position_report(
     resolved_balances: &ResolvedBalanceScope,
 ) -> anyhow::Result<Option<PositionStatusReport>> {
     let instrument_id = instrument_id_from_market_token(&position.condition_id, &position.asset);
-
     if !position_in_report_scope(position, instrument_filter, collection_load_ids)
         || resolved_balances.excludes(position, instrument_id)
     {
@@ -1844,7 +1861,6 @@ async fn recover_open_order_fills(
             let composite = trade_id
                 .is_ascii()
                 .then(|| composite_trade_id_value(trade_id, report.venue_order_id.as_str()));
-
             if cached.contains(trade_id) || composite.as_ref().is_some_and(|id| cached.contains(id))
             {
                 continue;
@@ -2153,7 +2169,6 @@ fn eligible_cached_order(
 
 fn incompleteness_reason(gaps: &BoundedWindowGaps) -> Option<String> {
     let mut parts = Vec::new();
-
     if gaps.in_scope_historical > 0 {
         parts.push(format!(
             "{} in-scope historical fill(s) are unmapped",
@@ -2188,6 +2203,7 @@ fn incompleteness_reason(gaps: &BoundedWindowGaps) -> Option<String> {
         } else {
             String::new()
         };
+
         parts.push(format!(
             "{} venue order(s) have no eligible order report or in-scope cached order ({sample}{more})",
             gaps.unbacked_order_ids.len(),
@@ -2298,6 +2314,7 @@ fn build_closed_order_report(
         ts_init,
         None,
     );
+
     report.avg_px = weighted_average_price(fills, filled);
     Ok(report)
 }
@@ -2355,6 +2372,7 @@ fn align_position_reports_to_fills(
             report.venue_position_id,
             Some(avg_px),
         );
+
         aligned_instrument_ids.insert(report.instrument_id);
     }
 
@@ -2366,7 +2384,6 @@ fn align_position_reports_to_fills(
 fn long_position_from_fills(fills: &[&FillReport]) -> Option<(Decimal, Decimal)> {
     let mut sorted_fills = fills.to_vec();
     sorted_fills.sort_by_key(|fill| fill.ts_event);
-
     if sorted_fills.windows(2).any(|pair| {
         matches!(pair, [left, right]
             if left.ts_event == right.ts_event && left.order_side != right.order_side)
@@ -2379,7 +2396,6 @@ fn long_position_from_fills(fills: &[&FillReport]) -> Option<(Decimal, Decimal)>
 
     for fill in sorted_fills {
         let last_qty = fill.last_qty.as_decimal();
-
         match fill.order_side {
             OrderSide::Buy => {
                 qty += last_qty;
@@ -2446,6 +2462,7 @@ pub(super) fn polymarket_instrument_ids_equivalent(
     let Some((left_condition, left_token)) = left.symbol.as_str().rsplit_once('-') else {
         return false;
     };
+
     let Some((right_condition, right_token)) = right.symbol.as_str().rsplit_once('-') else {
         return false;
     };
@@ -2493,7 +2510,6 @@ pub(super) fn position_in_report_scope(
 
 fn position_is_dust(position: &DataApiPosition) -> bool {
     let is_dust = position.size < DUST_POSITION_THRESHOLD;
-
     if is_dust && position.size > Decimal::ZERO {
         log::debug!(
             "Filtering dust position: {}-{}, size={}",
@@ -2527,6 +2543,7 @@ fn trade_in_lookback_window(
                     "Dropping out-of-scope historical trade {trade_id} with unparsable match_time"
                 );
             }
+
             false
         }
     }
@@ -2576,6 +2593,7 @@ fn cap_order_reports_to_confirmed_fills<'a>(
         }
 
         let zero = Quantity::zero(report.quantity.precision);
+
         let cached_order = current_orders.get(&report.venue_order_id).filter(|order| {
             order.account_id() == Some(report.account_id) && order.venue_order_ids().len() > 1
         });
@@ -2847,6 +2865,7 @@ mod tests {
         let InstrumentAny::BinaryOption(mut binary) = test_instrument() else {
             unreachable!()
         };
+
         let mut info = IndexMap::clone(binary.info.as_ref().unwrap());
         info.shift_remove(MARKET_VERSION_KEY);
         let saved = serde_json::json!({
@@ -2886,10 +2905,12 @@ mod tests {
             .unwrap();
             assert!(!reports.is_empty());
             assert_eq!(reports.len(), expected.len());
+
             // Report IDs are generated independently; all economic and routing fields must match.
             for (actual, baseline) in reports.iter().zip(&mut expected) {
                 baseline.report_id = actual.report_id;
             }
+
             assert_eq!(
                 serde_json::to_value(reports).unwrap(),
                 serde_json::to_value(expected).unwrap()
@@ -2897,6 +2918,7 @@ mod tests {
         } else {
             assert!(result.is_err());
         }
+
         assert_eq!(serde_json::to_value(&instrument).unwrap(), original);
     }
 
@@ -2908,9 +2930,11 @@ mod tests {
         #[case] saved: Option<serde_json::Value>,
     ) {
         let raw = saved.map_or_else(|| "{".to_string(), |value| value.to_string());
+
         let InstrumentAny::BinaryOption(mut binary) = test_instrument() else {
             unreachable!()
         };
+
         let mut info = IndexMap::clone(binary.info.as_ref().unwrap());
         info.shift_remove(MARKET_VERSION_KEY);
         info.insert("gamma_market".into(), serde_json::json!(raw));
@@ -3199,11 +3223,13 @@ mod tests {
         use nautilus_model::orders::{builder::OrderTestBuilder, stubs::TestOrderEventStubs};
 
         let instrument = test_instrument();
+
         let instruments = if instrument_state == "missing" {
             AtomicMap::default()
         } else {
             test_instruments()
         };
+
         let ctx = test_fill_context();
         let venue_order_id = VenueOrderId::from("V-PARTIAL");
         let filled_quantity = Quantity::from(filled_quantity);
@@ -3280,6 +3306,7 @@ mod tests {
             assert_eq!(report.quantity, Quantity::from("5"));
             assert_eq!(report.filled_qty, filled_quantity);
         }
+
         assert_eq!(serde_json::to_value(&cached).unwrap(), before);
     }
 
@@ -3507,7 +3534,6 @@ mod tests {
 
         let mut cache = Cache::default();
         cache.add_instrument(instrument.clone()).unwrap();
-
         for instrument_close in [
             close(settled_id, InstrumentCloseType::ContractExpired),
             close(
@@ -3749,6 +3775,7 @@ mod tests {
             size_matched: matched.parse().unwrap(),
             ..unmapped_open_order()
         };
+
         let now = ctx.clock.get_time_ns();
         let (mut reports, _) =
             build_order_reports_from_orders(&[row], &test_instruments(), &ctx, None, now, None)
@@ -4371,6 +4398,7 @@ mod tests {
     #[rstest]
     fn order_report_backs_fill_without_a_cached_order() {
         let fill = window_fill("V-OPEN", OrderSide::Buy, dec!(1), dec!(0.5), 10);
+
         let order = OrderStatusReport::new(
             fill.account_id,
             fill.instrument_id,
@@ -4576,6 +4604,7 @@ mod tests {
             window_fill("V-3", OrderSide::Buy, dec!(1), dec!(0.5), 30),
             window_fill("V-4", OrderSide::Buy, dec!(1), dec!(0.5), 40),
         ];
+
         let discards = FillBuildDiscards {
             in_scope_historical: 1,
             unowned_maker_trades: 1,

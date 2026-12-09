@@ -92,6 +92,7 @@ impl FeeModel for PolymarketFeeModel {
             .and_then(|value| value.checked_mul(fill_price))
             .and_then(|value| value.checked_mul(Decimal::ONE - fill_price))
             .context("commission calculation overflow")?;
+
         let commission = match liquidity_side {
             LiquiditySide::Maker => -fee_equivalent
                 .checked_mul(schedule.rebate_rate)
@@ -126,6 +127,7 @@ fn validate_schedule(schedule: &FeeSchedule) -> anyhow::Result<()> {
     if !schedule.taker_only {
         anyhow::bail!("PolymarketFeeModel requires a taker-only fee schedule");
     }
+
     Ok(())
 }
 
@@ -166,9 +168,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(commission.as_decimal(), dec!(925925917592.59259));
+
         let InstrumentAny::BinaryOption(binary) = &instrument else {
             unreachable!()
         };
+
         let restored: FeeSchedule = serde_json::from_value(
             binary
                 .info
@@ -401,6 +405,7 @@ mod tests {
             taker_only,
             rebate_rate,
         };
+
         let instrument = instrument_with_schedule(Some(schedule));
         let order = fill_order(&instrument, LiquiditySide::Taker);
 

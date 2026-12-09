@@ -202,6 +202,7 @@ impl ExecutionClientFactory for PolymarketExecutionClientFactory {
         let account_type = AccountType::Cash;
 
         let client_id = ClientId::from(name);
+
         let core = ExecutionClientCore::new(
             trader_id,
             client_id,
@@ -334,12 +335,15 @@ mod tests {
     fn data_factory_invalid_proxy_error_redacts_credentials() {
         const SECRET: &str = "data-factory-proxy-secret";
         let factory = PolymarketDataClientFactory;
+
         let config = PolymarketDataClientConfig {
             proxy_url: Some(format!("http://proxy-user:{SECRET}@[::1").into()),
             ..PolymarketDataClientConfig::default()
         };
+
         let cache = Rc::new(RefCell::new(Cache::default()));
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
+
         let Err(e) = factory.create(POLYMARKET, &config, cache.into(), clock) else {
             panic!("malformed proxy URL should fail");
         };
@@ -351,11 +355,14 @@ mod tests {
     fn execution_factory_invalid_proxy_error_redacts_credentials() {
         const SECRET: &str = "execution-factory-proxy-secret";
         let factory = PolymarketExecutionClientFactory;
+
         let config = PolymarketExecutionClientConfig {
             proxy_url: Some(format!("http://proxy-user:{SECRET}@[::1").into()),
             ..PolymarketExecutionClientConfig::default()
         };
+
         let cache = Rc::new(RefCell::new(Cache::default()));
+
         let Err(e) = factory.create(
             TraderId::from("TRADER-001"),
             POLYMARKET,
@@ -382,6 +389,7 @@ mod tests {
         let proxy_url = format!("http://{USERNAME}:{SECRET}@{proxy_addr}");
         let (data_tx, _data_rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
         replace_data_event_sender(data_tx);
+
         let mut config = PolymarketDataClientConfig {
             base_url_http: Some("https://clob-public.fixture".to_string()),
             base_url_ws: Some("wss://market.fixture/ws".to_string()),
@@ -392,6 +400,7 @@ mod tests {
             http_timeout_secs: 2,
             ..PolymarketDataClientConfig::default()
         };
+
         config.gamma_http_max_retries = max_retries.unwrap_or(config.gamma_http_max_retries);
         let client = PolymarketDataClientFactory::create_client(POLYMARKET, &config).unwrap();
 
@@ -432,6 +441,7 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
         ];
+
         let configured_proxy = client.config().validated_proxy_url().unwrap().unwrap();
 
         assert_eq!(client.ws_client().proxy_url().unwrap().expose(), proxy_url);
@@ -467,6 +477,7 @@ mod tests {
                         .then_some(value.trim())
                 })
                 .expect("Proxy-Authorization header");
+
             assert_eq!(auth, expected_auth);
         }
 

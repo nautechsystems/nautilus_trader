@@ -97,7 +97,6 @@ impl PolymarketOrderBuilder {
         loop {
             let prev = self.last_timestamp_ms.load(Ordering::Relaxed);
             let candidate = prev.saturating_add(1).max(now_ms);
-
             if self
                 .last_timestamp_ms
                 .compare_exchange_weak(prev, candidate, Ordering::Relaxed, Ordering::Relaxed)
@@ -262,6 +261,7 @@ impl PolymarketOrderBuilder {
             validate_buy_price_rounding(price, maker_amount, taker_amount)
                 .map_err(anyhow::Error::msg)?;
         }
+
         self.build_and_sign(token_id, side, maker_amount, taker_amount, None, context)
     }
 
@@ -310,6 +310,7 @@ impl PolymarketOrderBuilder {
             } else {
                 "shares"
             };
+
             return Err(validation_failed(format!(
                 "Polymarket limit order amount {} {denomination} truncates to zero at {LOT_SIZE_SCALE} decimal places",
                 order.quantity(),
@@ -324,7 +325,6 @@ impl PolymarketOrderBuilder {
             .map_err(|_| OrderDeniedReason::UnsupportedTimeInForce(order.time_in_force()))?;
 
         let side = PolymarketOrderSide::from(order.order_side());
-
         if order.is_post_only()
             && !matches!(order.time_in_force(), TimeInForce::Gtc | TimeInForce::Gtd)
         {
@@ -386,7 +386,6 @@ impl PolymarketOrderBuilder {
         let now_secs = ts_now.as_seconds();
         let expire_secs = expire_time.as_seconds();
         let minimum_expire_secs = now_secs.saturating_add(GTD_EXPIRATION_BUFFER_SECS);
-
         if expire_secs < minimum_expire_secs {
             return Err(validation_failed(format!(
                 "Polymarket GTD expiry must be at least {GTD_EXPIRATION_BUFFER_SECS} seconds in the future"
@@ -513,7 +512,6 @@ fn validate_price(
 ) -> Result<(), String> {
     let tick = tick.normalize();
     let max_price = Decimal::ONE - tick;
-
     if price < tick || price > max_price {
         return Err(format!(
             "{label} {price_display} outside Polymarket range [{tick}, {max_price}]"
@@ -707,6 +705,7 @@ fn compute_quote_buy_maker_taker_amounts(
     let precision = tick_decimals + LOT_SIZE_SCALE;
     let maker_amount = amount.trunc_with_scale(LOT_SIZE_SCALE);
     let taker_amount = (maker_amount / price).trunc_with_scale(precision);
+
     (
         to_fixed_decimal(maker_amount),
         to_fixed_decimal(taker_amount),
@@ -792,6 +791,7 @@ mod tests {
         } else {
             None
         };
+
         OrderAny::Limit(LimitOrder::new(
             TraderId::from("TESTER-001"),
             StrategyId::from("S-001"),
@@ -825,6 +825,7 @@ mod tests {
         let OrderAny::Limit(limit) = &mut order else {
             unreachable!("test order is limit")
         };
+
         limit.expire_time = expire_time;
         order
     }
@@ -1224,6 +1225,7 @@ mod tests {
         let signer = OrderSigner::new(&pk).unwrap();
         let signer_address = format!("{:#x}", signer.address());
         let deposit_wallet = "0x1111111111111111111111111111111111111111".to_string();
+
         let builder = PolymarketOrderBuilder::new(
             signer,
             signer_address,
@@ -1312,6 +1314,7 @@ mod tests {
             4 => (dec!(0.9612), dec!(25), dec!(24_030_000)),
             _ => unreachable!(),
         };
+
         let quantity_amount = to_fixed_decimal(quantity);
 
         let expiration = if order_type == PolymarketOrderType::GTD {
@@ -1319,6 +1322,7 @@ mod tests {
         } else {
             None
         };
+
         let builder = make_test_builder();
 
         let order = builder
@@ -1338,6 +1342,7 @@ mod tests {
             PolymarketOrderSide::Buy => (notional, quantity_amount),
             PolymarketOrderSide::Sell => (quantity_amount, notional),
         };
+
         assert_eq!((order.maker_amount, order.taker_amount), expected);
     }
 

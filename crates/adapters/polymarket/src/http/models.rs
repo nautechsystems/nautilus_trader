@@ -791,6 +791,7 @@ mod tests {
         } else {
             serde_json::to_string(&serde_json::from_str::<GammaMarket>(raw).unwrap()).unwrap()
         };
+
         let expected: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
             serde_json::from_str(raw).unwrap();
         let actual: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =

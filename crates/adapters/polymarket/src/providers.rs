@@ -194,6 +194,7 @@ impl PolymarketInstrumentProvider {
             self.token_index
                 .insert(Ustr::from(inst.raw_symbol().as_str()), inst.id());
         }
+
         self.store.add_bulk(instruments);
     }
 
@@ -233,13 +234,13 @@ impl PolymarketInstrumentProvider {
 
         let should_load_all = has_bootstrap_scope(&self.config, &self.filters);
         let has_load_ids = self.config.has_load_ids();
-
         if !should_load_all && !has_load_ids {
             if self.config.log_warnings {
                 log::warn!(
                     "No Polymarket instrument bootstrap configured: set instrument_config.load_all, instrument_config.load_ids, instrument_config.filters, instrument_config.event_slugs, instrument_config.market_slugs, instrument_config.event_slug_builder, or instrument_config.series_ids, or register an instrument filter"
                 );
             }
+
             return Ok(());
         }
 
@@ -264,7 +265,6 @@ impl PolymarketInstrumentProvider {
         // accept-only filter loads nothing while `should_load_all()` still reports true. Latching
         // empty would strand the provider against a later `initialize(false)`.
         let sourced_by_registered_filters = !has_load_ids && !self.filters.is_empty();
-
         if sourced_by_registered_filters && self.store.count() == 0 {
             return Ok(());
         }
@@ -731,7 +731,6 @@ pub fn build_gamma_params_from_hashmap(
     }
 
     let mut params = GetGammaMarketsParams::default();
-
     if map
         .get("is_active")
         .map(|value| parse_gamma_filter_bool("market", "is_active", value))
@@ -920,7 +919,6 @@ pub fn build_gamma_event_params_from_hashmap(
     }
 
     let mut params = GetGammaEventsParams::default();
-
     if map
         .get("is_active")
         .map(|value| parse_gamma_filter_bool("event", "is_active", value))
@@ -1104,6 +1102,7 @@ fn parse_gamma_filter_string(scope: &str, key: &str, value: &str) -> anyhow::Res
     if value.trim().is_empty() {
         anyhow::bail!("Gamma {scope} filter '{key}' cannot be empty")
     }
+
     Ok(value.to_string())
 }
 
@@ -1167,7 +1166,6 @@ impl InstrumentProvider for PolymarketInstrumentProvider {
             .collect::<anyhow::Result<_>>()?;
         condition_ids.sort();
         condition_ids.dedup();
-
         if condition_ids.is_empty() {
             return Ok(());
         }
@@ -1182,6 +1180,7 @@ impl InstrumentProvider for PolymarketInstrumentProvider {
                 condition_ids: Some(chunk.to_vec()),
                 ..base_params.clone()
             };
+
             let instruments = self
                 .http_client
                 .request_instruments_by_params(params)

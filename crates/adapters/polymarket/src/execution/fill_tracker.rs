@@ -141,6 +141,7 @@ impl OrderFillTrackerMap {
                     correction: Some(correction),
                 },
             );
+
             None
         }
     }
@@ -248,7 +249,6 @@ impl OrderFillTrackerMap {
         F: FnOnce(OrderFilled, Option<Quantity>),
     {
         let mut guard = self.inner.lock();
-
         if !authorize() {
             reverse_fill_in(&mut guard.orders, &fill.venue_order_id, fill.last_qty);
             return false;
@@ -304,8 +304,8 @@ impl OrderFillTrackerMap {
         if s.cumulative_filled >= s.submitted_qty {
             return None;
         }
-        let leaves = s.submitted_qty.as_decimal() - s.cumulative_filled.as_decimal();
 
+        let leaves = s.submitted_qty.as_decimal() - s.cumulative_filled.as_decimal();
         if leaves > Decimal::ZERO && leaves < DUST_SNAP_THRESHOLD_DEC {
             let filled_qty = s.prior_filled + s.cumulative_filled;
 
@@ -325,6 +325,7 @@ impl OrderFillTrackerMap {
                     s.submitted_qty,
                 );
             }
+
             None
         }
     }
@@ -420,6 +421,7 @@ fn take_and_prepare_fills(
     let Some(buffered) = inner.pending_fills.remove(&venue_order_id) else {
         return Vec::new();
     };
+
     buffered
         .into_iter()
         .map(|mut buffered| {
@@ -664,6 +666,7 @@ mod tests {
         let tracker = OrderFillTrackerMap::new();
         let venue_order_id = VenueOrderId::from("order-failed-before-drain");
         let instrument_id = InstrumentId::from("TEST.POLYMARKET");
+
         let report = FillReport {
             account_id: AccountId::from("POLY-001"),
             instrument_id,
@@ -702,6 +705,7 @@ mod tests {
             OrderSide::Buy,
         );
         let buffered = &drained[0];
+
         let fill = OrderFilled::new(
             TraderId::from("TESTER-001"),
             StrategyId::from("S-001"),
@@ -724,6 +728,7 @@ mod tests {
             Some(report.commission),
             None,
         );
+
         let was_emitted = Cell::new(false);
 
         let emitted = tracker.emit_buffered_fill(
@@ -916,6 +921,7 @@ mod tests {
                 3,
             );
         }
+
         tracker.record_fill(&filled, Quantity::from("20.000000"));
 
         assert!(tracker.take_terminal_ioc_remainder(&unfilled).is_none());
@@ -1265,6 +1271,7 @@ mod tests {
             Some(report.commission),
             None,
         );
+
         let emitted_qty = Cell::new(None);
         let emitted = tracker.emit_buffered_fill(
             fill,

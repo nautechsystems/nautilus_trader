@@ -177,6 +177,7 @@ impl PolymarketUpDownEventSlugConfig {
             if asset.is_empty() {
                 continue;
             }
+
             assets.push(asset);
         }
 
@@ -1161,10 +1162,12 @@ load_ids = ["0xabc-123.POLYMARKET"]
     #[rstest]
     fn test_invalid_proxy_url_error_redacts_credentials() {
         const SECRET: &str = "invalid-proxy-secret";
+
         let config = PolymarketDataClientConfig {
             proxy_url: Some(format!("http://proxy-user:{SECRET}@[::1").into()),
             ..PolymarketDataClientConfig::default()
         };
+
         let error = config
             .validated_proxy_url()
             .expect_err("malformed proxy URL should fail");
@@ -1178,6 +1181,7 @@ load_ids = ["0xabc-123.POLYMARKET"]
             proxy_url: Some("socks5://127.0.0.1:1080".into()),
             ..PolymarketExecutionClientConfig::default()
         };
+
         let error = config
             .validated_proxy_url()
             .expect_err("SOCKS proxy should fail validation");

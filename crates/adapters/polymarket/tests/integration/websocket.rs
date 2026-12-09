@@ -126,7 +126,6 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>, is_us
 
     while let Some(result) = socket.next().await {
         let Ok(msg) = result else { break };
-
         match msg {
             Message::Text(text) => {
                 if !is_user {
@@ -141,6 +140,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>, is_us
                     if socket.send(Message::Text("PONG".into())).await.is_err() {
                         break;
                     }
+
                     continue;
                 }
 
@@ -168,7 +168,6 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>, is_us
                         .lock()
                         .await
                         .push(payload.clone());
-
                     if let Some(ids) = payload.get("assets_ids").and_then(Value::as_array) {
                         let mut assets = state.subscribed_assets.lock().await;
 
@@ -233,7 +232,6 @@ async fn start_ws_server(state: Arc<TestServerState>) -> SocketAddr {
         .expect("failed to bind");
     let addr = listener.local_addr().expect("missing local addr");
     let router = create_test_router(state);
-
     tokio::spawn(async move {
         axum::serve(listener, router)
             .await
@@ -967,6 +965,7 @@ async fn test_disconnect_connect_replays_discovery_without_assets() {
     .await;
 
     let payloads = state.received_market_payloads.lock().await;
+
     let discovery_payloads: Vec<Value> = payloads
         .iter()
         .filter(|payload| {
@@ -977,6 +976,7 @@ async fn test_disconnect_connect_replays_discovery_without_assets() {
         })
         .cloned()
         .collect();
+
     let expected = json!({
         "assets_ids": [],
         "type": "market",
@@ -1184,6 +1184,7 @@ async fn connect_market_pool(
         TransportBackend::default(),
         max_subscriptions,
     );
+
     pool.connect().await.expect("pool connect failed");
     pool
 }
@@ -1228,12 +1229,14 @@ async fn count_discovery_payloads(state: &TestServerState) -> usize {
 async fn pool_shards_assets_across_two_connections_at_cap() {
     let state = Arc::new(TestServerState::default());
     let addr = start_ws_server(state.clone()).await;
+
     let pool = PolymarketMarketConnectionPool::new(
         Some(format!("ws://{addr}/ws/market")),
         false,
         TransportBackend::default(),
         200,
     );
+
     pool.connect().await.expect("pool connect failed");
     wait_for_connection_count(&state, 1, Duration::from_secs(5)).await;
 
@@ -1418,6 +1421,7 @@ async fn pool_new_market_discovery_subscribed_once() {
         "discovery must be sent exactly once across all shards",
     );
     let payloads = state.received_market_payloads.lock().await;
+
     let asset_payloads: Vec<&Value> = payloads
         .iter()
         .filter(|payload| {
@@ -1427,6 +1431,7 @@ async fn pool_new_market_discovery_subscribed_once() {
                 .is_some_and(|ids| !ids.is_empty())
         })
         .collect();
+
     assert_eq!(asset_payloads.len(), 2);
     assert!(asset_payloads.iter().all(|payload| {
         payload
@@ -1461,6 +1466,7 @@ async fn pool_primary_reconnect_replays_discovery_without_assets() {
     .await;
 
     let payloads = state.received_market_payloads.lock().await.clone();
+
     let discovery_payloads: Vec<Value> = payloads
         .iter()
         .filter(|payload| {
@@ -1471,6 +1477,7 @@ async fn pool_primary_reconnect_replays_discovery_without_assets() {
         })
         .cloned()
         .collect();
+
     let expected = json!({
         "assets_ids": [],
         "type": "market",
@@ -1556,6 +1563,7 @@ async fn pool_primary_reconnect_replays_assets_and_discovery_together() {
     .await;
 
     let payloads = state.received_market_payloads.lock().await;
+
     let replay = payloads
         .iter()
         .find(|payload| {
@@ -1563,6 +1571,7 @@ async fn pool_primary_reconnect_replays_assets_and_discovery_together() {
                 && payload.get("assets_ids") == Some(&json!(["a", "b", "c"]))
         })
         .expect("combined reconnect replay payload");
+
     assert_eq!(
         replay,
         &json!({

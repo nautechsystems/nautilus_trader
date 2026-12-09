@@ -263,6 +263,7 @@ impl OrderSubmitter {
                     let http_client = http_client.clone();
                     let poly_order = poly_order.clone();
                     let saw_unknown_outcome = saw_unknown_outcome.clone();
+
                     async move {
                         let result = http_client
                             .post_order_guarded(&poly_order, order_type, false, || {
@@ -362,6 +363,7 @@ impl OrderSubmitter {
                 || {
                     let http_client = http_client.clone();
                     let asset_id = asset_id.clone();
+
                     async move {
                         http_client
                             .cancel_market_orders(CancelMarketOrdersParams {
@@ -428,6 +430,7 @@ impl OrderSubmitter {
                 }
             }
         }
+
         Ok(response)
     }
 
@@ -447,6 +450,7 @@ impl OrderSubmitter {
                     let http_client = http_client.clone();
                     let order_ids = order_ids.clone();
                     let attempted = &attempted;
+
                     async move {
                         let refs: Vec<&str> = order_ids.iter().map(String::as_str).collect();
                         let result = http_client.cancel_orders(&refs).await;
@@ -534,6 +538,7 @@ impl OrderSubmitter {
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
         let signed_base_qty = signed_base_quantity(order.maker_amount, order.taker_amount, side);
+
         let expected_base_qty =
             Quantity::from_decimal_dp(signed_base_qty, request.size_precision).map_err(|e| {
                 anyhow::anyhow!(
@@ -541,6 +546,7 @@ impl OrderSubmitter {
                     request.size_precision,
                 )
             })?;
+
         anyhow::ensure!(
             expected_base_qty.as_decimal() == signed_base_qty,
             "Signed limit order share quantity {signed_base_qty} cannot be represented exactly at instrument size precision {}",
@@ -577,6 +583,7 @@ impl OrderSubmitter {
                     let http_client = http_client.clone();
                     let submission = submission.clone();
                     let saw_unknown_outcome = saw_unknown_outcome.clone();
+
                     async move {
                         let result = http_client
                             .post_order_guarded(
@@ -606,7 +613,6 @@ impl OrderSubmitter {
                 let time_in_force = TimeInForce::from(submission.order_type);
                 let earlier_attempt_unknown = saw_unknown_outcome.load(Ordering::Acquire);
                 let outcome = submit_response_outcome(&response, time_in_force);
-
                 if outcome == SubmitResponseOutcome::Unknown
                     || (earlier_attempt_unknown
                         && !submit_response_confirms_expected(
@@ -1366,6 +1372,7 @@ mod tests {
             message: "rate limit exceeded".to_string(),
             signer_limited: true,
         };
+
         let bare_rate_limit = Error::rate_limit("/order", 1, Some(2_000));
 
         assert!(!submit_outcome_is_unknown(&signer_limited, false));
@@ -1538,6 +1545,7 @@ mod tests {
     #[rstest]
     fn test_submit_response_matched_fok_confirms_expected_order_id() {
         let expected_venue_order_id = VenueOrderId::from("0xmatched-fok");
+
         let response = OrderResponse {
             success: true,
             order_id: Some(expected_venue_order_id.to_string()),
@@ -1566,6 +1574,7 @@ mod tests {
     #[rstest]
     fn test_submit_response_confirms_only_expected_order_id() {
         let expected_venue_order_id = VenueOrderId::from("0xexpected");
+
         let mut response = OrderResponse {
             success: true,
             order_id: Some(expected_venue_order_id.to_string()),

@@ -168,6 +168,7 @@ impl TickRecovery {
                     {
                         state.disagreements.remove(&token);
                     }
+
                     return None;
                 }
 
@@ -226,13 +227,14 @@ impl TickRecovery {
         let proposed = gamma.price_increment().as_decimal();
         let now = self.ctx.clock.get_time_ns();
         let next_check = now.saturating_add(TICK_RECOVERY_GRACE);
+
         let fresh = || TickDisagreement {
             proposed,
             next_check,
             request: Weak::new(),
         };
-        let pending = state.disagreements.entry(token).or_insert_with(fresh);
 
+        let pending = state.disagreements.entry(token).or_insert_with(fresh);
         if pending.proposed != proposed {
             *pending = fresh();
         }
@@ -298,6 +300,7 @@ impl TickRecovery {
         let _owners = self.ctx.apply_mutex.lock();
         let terminal = self.ctx.subscriptions.lock_closed_conditions();
         let current = self.ctx.instruments.load();
+
         let Some(cached) = current.get(&id) else {
             return;
         };

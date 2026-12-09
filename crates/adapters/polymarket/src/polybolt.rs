@@ -153,7 +153,6 @@ impl PolyBoltTaskSlots {
 
     fn take_shutdown_result(&self) -> anyhow::Result<()> {
         let mut errors = self.shutdown_errors.lock();
-
         if errors.is_empty() {
             Ok(())
         } else {
@@ -563,13 +562,13 @@ impl PolymarketPolyBoltFeed {
 
     pub(crate) fn track_unsubscribe(&self, data_type: &DataType) -> anyhow::Result<bool> {
         let parsed = ParsedSubscription::from_data_type(data_type)?;
-
         let mut entry = match self.inner.subscriptions.entry(parsed.key.clone()) {
             dashmap::mapref::entry::Entry::Occupied(entry) => entry,
             dashmap::mapref::entry::Entry::Vacant(_) => return Ok(false),
         };
 
         let data_type_key = data_type.topic().to_string();
+
         {
             let subscription = entry.get_mut();
 
@@ -784,7 +783,6 @@ impl PolymarketPolyBoltFeed {
         let expected = previous.map(|seq| seq.saturating_add(1));
         let discontinuity = expected.is_some_and(|seq| envelope.seq != seq);
         let dropped = envelope.dropped.is_some_and(|count| count != 0);
-
         if !discontinuity && !dropped {
             return;
         }
@@ -836,7 +834,6 @@ impl PolymarketPolyBoltFeed {
         };
 
         let mut ws = PolyBoltWebSocketGuard::take(&self.inner.ws_client);
-
         if let Some(client) = ws.ws.as_ref() {
             client.disconnect().await;
         }
@@ -1227,7 +1224,6 @@ impl PolymarketPolyBoltFeed {
 
         let spawn_result = {
             let generation_guard = self.inner.shutdown_generation.lock();
-
             if *generation_guard != generation || self.inner.closing.load(Ordering::Acquire) {
                 None
             } else {
@@ -1411,6 +1407,7 @@ impl PolymarketPolyBoltFeed {
     /// Sends the auth frame and waits for `authed` unless the session is already authenticated.
     async fn ensure_authenticated_locked(&self, ws: &Arc<WebSocketClient>) -> anyhow::Result<()> {
         let connection_epoch = ws.connection_epoch();
+
         {
             let mut budget = self.inner.auth_budget.lock();
             if connection_epoch < budget.epoch {
@@ -1761,6 +1758,7 @@ impl PolymarketPolyBoltFeed {
                     ts_event,
                     ts_init,
                 ));
+
                 self.emit_custom_payload(&custom_payload, data_types);
             }
             PolyBoltChannel::CryptoPrice | PolyBoltChannel::CryptoTwap => {
@@ -1773,6 +1771,7 @@ impl PolymarketPolyBoltFeed {
                     ts_event,
                     ts_init,
                 ));
+
                 self.emit_custom_payload(&custom_payload, data_types);
             }
         }
@@ -1843,6 +1842,7 @@ impl PolymarketPolyBoltFeed {
                         ts_event,
                         ts_init,
                     ));
+
                     self.emit_custom_payload(&custom_payload, data_types.clone());
                 }
                 PolyBoltChannel::CryptoPrice | PolyBoltChannel::CryptoTwap => {
@@ -1855,6 +1855,7 @@ impl PolymarketPolyBoltFeed {
                         ts_event,
                         ts_init,
                     ));
+
                     self.emit_custom_payload(&custom_payload, data_types.clone());
                 }
             }
@@ -1912,7 +1913,6 @@ impl PolymarketPolyBoltFeed {
         check_twap_window(window_seconds)?;
         unix_nanos_from_millis("envelope.ts", envelope.ts)?;
         let symbol_lower = payload.symbol.to_ascii_lowercase();
-
         for point in payload.data {
             let exact = point.full_accuracy_value.as_deref().context(
                 "invalid PolyBolt crypto TWAP snapshot point: missing full_accuracy_value",
@@ -1938,6 +1938,7 @@ impl PolymarketPolyBoltFeed {
                 ts_event,
                 ts_init,
             ));
+
             self.emit_custom_payload(&custom_payload, data_types);
         }
 
@@ -2097,7 +2098,6 @@ impl ParsedSubscription {
                 "{type_name} subscriptions require metadata['symbol']"
             ))?;
         let symbol_lower = normalize_symbol(type_name, symbol_value)?;
-
         let (channel, window_seconds) = match type_name {
             POLYMARKET_CRYPTO_PRICE_TYPE_NAME => (PolyBoltChannel::CryptoPrice, None),
             POLYMARKET_EQUITY_PRICE_TYPE_NAME => (PolyBoltChannel::EquityPrice, None),
@@ -2144,7 +2144,6 @@ impl ParsedSubscription {
 /// nothing (or, for `usdt`, change the quote currency), so they fail loudly instead.
 fn normalize_symbol(type_name: &str, symbol: &str) -> anyhow::Result<String> {
     let symbol_lower = symbol.to_ascii_lowercase();
-
     if symbol_lower.contains('/') || symbol_lower.ends_with("usdt") {
         anyhow::bail!(
             "{type_name} metadata['symbol']='{symbol}' uses the legacy RTDS format; PolyBolt \
@@ -2376,6 +2375,7 @@ mod tests {
             get_atomic_clock_realtime(),
             tx.into(),
         );
+
         (feed, rx)
     }
 
@@ -2971,6 +2971,7 @@ mod tests {
             twap_payload(&next_custom(&mut rx)).value,
             twap_payload(&next_custom(&mut rx)).value,
         ];
+
         assert_eq!(values[0], dec!(84291.577380840025358336));
         assert_eq!(values[1], dec!(84291.577380840025358337));
         assert_ne!(values[0], values[1]);
@@ -3667,6 +3668,7 @@ mod tests {
             get_atomic_clock_realtime(),
             tx.into(),
         );
+
         (feed, rx)
     }
 
@@ -3793,6 +3795,7 @@ mod tests {
                 .await
                 .expect("connect epoch socket"),
         );
+
         ws.set_auth_tracker(feed.inner.auth.clone(), false);
         *feed.inner.ws_client.lock() = Some(Arc::clone(&ws));
         state.close_all_connections().await;
@@ -3953,6 +3956,7 @@ mod tests {
                 ts_event,
                 old_feed.inner.clock.get_time_ns(),
             ));
+
             old_feed.emit_custom_payload(&custom_payload, data_types);
         });
 
@@ -4258,6 +4262,7 @@ mod tests {
             .await
             .insert(tokio::spawn({
                 let started = started.clone();
+
                 async move {
                     let _notify = NotifyOnDrop(Some(message_tx));
                     started.wait().await;
@@ -4272,6 +4277,7 @@ mod tests {
             .await
             .insert(tokio::spawn({
                 let started = started.clone();
+
                 async move {
                     let _notify = NotifyOnDrop(Some(reconcile_tx));
                     started.wait().await;

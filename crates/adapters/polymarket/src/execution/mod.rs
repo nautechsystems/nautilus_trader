@@ -222,6 +222,7 @@ impl PolymarketExecutionClient {
 
         let clock = get_atomic_clock_realtime();
         let pusd = get_pusd_currency();
+
         let emitter = ExecutionEventEmitter::new(
             clock,
             core.trader_id,
@@ -667,7 +668,6 @@ mod tests {
     #[tokio::test]
     async fn test_gate_report_rechecks_settlement_after_venue_reads() {
         let settlement = SettlementRegistry::new(AccountId::from("POLYMARKET-001"));
-
         let result = gate_report(|| settlement.ensure_resolved(None, "mass status"), async {
             settlement.quarantine_invalid_trade("trade-quarantined-during-read");
             Ok(())

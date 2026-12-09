@@ -106,6 +106,7 @@ async fn submit_routes_to_accepted_in_cache() {
     let order = harness::limit_order(h.instrument_id(), "O-1");
 
     h.submit_via_risk(&order);
+
     let accepted = h
         .pump_until(DEADLINE, |cache| {
             order_reached(cache, &order, OrderStatus::Accepted)
@@ -236,9 +237,11 @@ async fn tracked_cancel_emits_event_and_shrinks_own_book() {
         DEADLINE,
     )
     .await;
+
     h.mock_state
         .feed_user("ws_user_order_cancellation.json")
         .await;
+
     let canceled = h
         .pump_until(DEADLINE, |cache| {
             order_reached(cache, &order, OrderStatus::Canceled)
@@ -277,6 +280,7 @@ async fn tracked_full_fill_emits_event_and_closes() {
     );
 
     h.mock_state.feed_user("ws_user_trade_full.json").await;
+
     let filled = h
         .pump_until(DEADLINE, |cache| {
             order_reached(cache, &order, OrderStatus::Filled)
@@ -436,6 +440,7 @@ async fn confirmed_buy_releases_collateral_after_offsetting_credit(
         Money::from("37.5 pUSD"),
         total - Money::from("37.5 pUSD"),
     );
+
     assert!(
         h.pump_until(DEADLINE, |cache| cache
             .account(&AccountId::from(harness::ACCOUNT_ID))
@@ -491,6 +496,7 @@ async fn failed_collateral_refresh_keeps_confirmed_buy_locked(#[case] update_fai
         Money::from("50 pUSD"),
         Money::from("962 pUSD"),
     );
+
     assert!(
         h.pump_until(DEADLINE, |cache| cache
             .account(&AccountId::from(harness::ACCOUNT_ID))
@@ -555,6 +561,7 @@ async fn failed_collateral_refresh_keeps_confirmed_buy_locked(#[case] update_fai
         Money::from("37.5 pUSD"),
         Money::from("974.5 pUSD"),
     );
+
     assert!(
         h.pump_until(DEADLINE, |cache| cache
             .account(&AccountId::from(harness::ACCOUNT_ID))
@@ -598,6 +605,7 @@ async fn collateral_refresh_rechecks_confirmation_after_balance_read() {
         Money::from("50 pUSD"),
         Money::from("962 pUSD"),
     );
+
     assert!(
         h.pump_until(DEADLINE, |cache| cache
             .account(&AccountId::from(harness::ACCOUNT_ID))
@@ -687,6 +695,7 @@ async fn multilevel_taker_fill_preserves_economics_through_settlement(#[case] fa
     );
 
     let cached = cached_order(&h, &order);
+
     let fills: Vec<_> = cached
         .events()
         .into_iter()
@@ -695,6 +704,7 @@ async fn multilevel_taker_fill_preserves_economics_through_settlement(#[case] fa
             _ => None,
         })
         .collect();
+
     assert_eq!(fills.len(), 1);
     assert_eq!(fills[0].trade_id, TradeId::from("trade-0xfull"));
     assert_eq!(fills[0].last_qty, Quantity::from("100"));
@@ -820,6 +830,7 @@ async fn submit_venue_error_rejects_and_stays_out_of_book() {
     let order = harness::limit_order(h.instrument_id(), "O-1");
 
     h.submit_via_risk(&order);
+
     let rejected = h
         .pump_until(DEADLINE, |cache| {
             order_reached(cache, &order, OrderStatus::Rejected)
@@ -886,6 +897,7 @@ async fn cancel_replace_rotates_venue_id_and_updates_exact_values(
         Some(Price::from("0.6000")),
         Some(Quantity::from("120.0000")),
     );
+
     let updated = h
         .pump_until(DEADLINE, |cache| {
             cache.order(&order.client_order_id()).is_some_and(|cached| {
@@ -896,6 +908,7 @@ async fn cancel_replace_rotates_venue_id_and_updates_exact_values(
             })
         })
         .await;
+
     let open_order_ids = h.mock_state.open_order_ids.lock().await.clone();
 
     assert!(updated, "replacement did not update the cached order");
@@ -1223,7 +1236,6 @@ async fn stalled_submit_query_and_buffered_trade_apply_fill_once(
     let mut trade = user_trade("ws_user_trade.json", "CONFIRMED");
     trade["taker_order_id"] = json!(venue_order_id);
     serve_rest_trades(&h, &[trade.clone()]).await;
-
     if stream_first {
         h.mock_state.send_user(trade.clone()).await;
         h.pump_for(Duration::from_millis(100)).await;
@@ -1266,7 +1278,6 @@ async fn stalled_submit_query_and_buffered_trade_apply_fill_once(
         cached_order(&h, &order)
     );
     h.mock_state.order_response_gate.release();
-
     if !stream_first {
         h.mock_state.send_user(trade).await;
     }
@@ -1277,6 +1288,7 @@ async fn stalled_submit_query_and_buffered_trade_apply_fill_once(
         cached.trade_ids(),
         vec![&TradeId::from("trade-0xabcdef1234")]
     );
+
     {
         let cache = h.cache().borrow();
         let positions = cache.positions_open(
@@ -1345,11 +1357,13 @@ async fn ambiguous_submit_is_resolved_by_signed_hash_websocket_order() {
     websocket_order["id"] = serde_json::Value::String(venue_order_id.clone());
     websocket_order["event_type"] = serde_json::Value::String("order".to_string());
     h.mock_state.send_user(websocket_order).await;
+
     let accepted = h
         .pump_until(DEADLINE, |cache| {
             order_reached(cache, &order, OrderStatus::Accepted)
         })
         .await;
+
     let cached = h
         .cache()
         .borrow()
@@ -1597,7 +1611,6 @@ async fn ambiguous_submit_found_after_local_close_is_canceled_at_venue(
     let mut cancellation = load_json("http_cancel_response_ok.json");
     cancellation["canceled"] = serde_json::to_value([&venue_order_id]).unwrap();
     *h.mock_state.cancel_response.lock().await = Some(cancellation.clone());
-
     if retry {
         *h.mock_state.cancel_response_status.lock().await = cancel_status;
         *h.mock_state.cancel_response.lock().await =
@@ -1890,6 +1903,7 @@ async fn ambiguous_cancel_is_resolved_by_websocket_cancel() {
         DEADLINE,
     )
     .await;
+
     h.pump_for(Duration::from_millis(200)).await;
     harness::invariants::assert_order_status(
         &h.cache().borrow(),
@@ -1900,11 +1914,13 @@ async fn ambiguous_cancel_is_resolved_by_websocket_cancel() {
     h.mock_state
         .feed_user("ws_user_order_cancellation.json")
         .await;
+
     let canceled = h
         .pump_until(DEADLINE, |cache| {
             order_reached(cache, &order, OrderStatus::Canceled)
         })
         .await;
+
     let cached = h
         .cache()
         .borrow()
@@ -1976,6 +1992,7 @@ async fn stream_failed_trade_confirmed_by_rest_keeps_fill_and_resumes_reports() 
         )),
         0,
     );
+
     {
         let cache = h.cache().borrow();
         let positions = cache.positions_open(None, Some(&h.instrument_id()), None, None, None);
@@ -2214,7 +2231,6 @@ async fn reconnect_discovers_trade_missed_during_stream_outage(
     let post_gate = h.mock_state.order_request_gate.clone();
     let upgrade_gate = h.mock_state.user_upgrade_gate.clone();
     let request_paths = h.mock_state.startup_request_paths.clone();
-
     let balance_reads = move || {
         request_paths.try_lock().map_or(0, |paths| {
             paths
@@ -3111,9 +3127,11 @@ async fn replacement_dust_terminal_after_prior_void_closes_order() {
 
     let cached = cached_order(&h, &order);
     assert_eq!(cached.filled_qty(), Quantity::from("10.9950"));
+
     let Some(OrderEventAny::Updated(updated)) = cached.events().last().copied() else {
         panic!("expected the terminal quantity update last");
     };
+
     assert!(updated.reconciliation);
     assert_eq!(updated.quantity, Quantity::from("10.9950"));
 }
@@ -3158,7 +3176,6 @@ async fn reported_dust_terminal_after_prior_void_closes_order(#[case] queried: b
     venue_order["original_size"] = json!("10.0000");
     venue_order["size_matched"] = json!("9.9950");
     *h.mock_state.single_order_response.lock().await = Some(venue_order);
-
     if queried {
         h.exec_engine()
             .borrow()
@@ -3183,11 +3200,13 @@ async fn reported_dust_terminal_after_prior_void_closes_order(#[case] queried: b
             .borrow_mut()
             .reconcile_order_status_report(&report);
     }
+
     let closed = h
         .pump_until(DEADLINE, |cache| {
             order_reached(cache, &order, OrderStatus::Filled)
         })
         .await;
+
     h.pump_for(Duration::from_millis(200)).await;
 
     let cached = cached_order(&h, &order);
@@ -3196,9 +3215,11 @@ async fn reported_dust_terminal_after_prior_void_closes_order(#[case] queried: b
     assert_eq!(open.leaves_qty(), Quantity::from("0.0050"));
     assert!(closed, "order ended {:?}, not Filled", cached.status());
     assert_eq!(cached.events().len(), open.events().len() + 1);
+
     let Some(OrderEventAny::Updated(updated)) = cached.events().last().copied() else {
         panic!("expected the terminal quantity update last");
     };
+
     assert!(updated.reconciliation);
     assert_eq!(updated.quantity, Quantity::from("39.9950"));
     assert_eq!(cached.quantity(), Quantity::from("39.9950"));
@@ -3213,6 +3234,7 @@ async fn reported_dust_terminal_after_prior_void_closes_order(#[case] queried: b
 #[tokio::test]
 async fn restart_restores_dust_terminal_after_prior_void() {
     let order = harness::limit_order(InstrumentId::from(harness::INSTRUMENT_ID), "O-1");
+
     let (closed, [replacement, matched]) = {
         let mut h = harness::Harness::build().await;
         submit_until_accepted(&mut h, &order).await;
@@ -3221,6 +3243,7 @@ async fn restart_restores_dust_terminal_after_prior_void() {
             replace_and_fill_to_dust(&mut h, &order, "90.0000", "10.0000", "9.9950").await;
         (cached_order(&h, &order), replayed)
     };
+
     assert_eq!(closed.quantity(), Quantity::from("39.9950"));
     assert_eq!(closed.filled_qty(), Quantity::from("39.9950"));
     assert_eq!(closed.non_reopened_voided_qty(), Quantity::from("50.0000"));
@@ -3230,7 +3253,6 @@ async fn restart_restores_dust_terminal_after_prior_void() {
     let declined = record_declined_fills();
     let restored = cached_order(&h, &order);
     let trade_queries = h.mock_state.trade_queries.clone();
-
     for message in [
         sized_trade("trade-kept", "30.0000", "CONFIRMED"),
         sized_trade("trade-failed", "50.0000", "MATCHED"),
@@ -3240,6 +3262,7 @@ async fn restart_restores_dust_terminal_after_prior_void() {
     ] {
         h.mock_state.send_user(message).await;
     }
+
     let failed_trade_read = pump_until_venue(&mut h, || {
         trade_queries.try_lock().is_ok_and(|queries| {
             queries
@@ -3248,6 +3271,7 @@ async fn restart_restores_dust_terminal_after_prior_void() {
         })
     })
     .await;
+
     h.pump_for(Duration::from_millis(200)).await;
     let resumed = reports_resume(&mut h).await;
 
@@ -3281,6 +3305,7 @@ async fn modify_within_filled_and_voided_is_denied_before_cancel(#[case] target:
     let before = cached_order(&h, &order);
 
     h.modify_via_risk(&order, None, Some(Quantity::from(target)));
+
     let denied = h
         .pump_until(DEADLINE, |cache| {
             cache.order(&order.client_order_id()).is_some_and(|cached| {
@@ -3290,9 +3315,11 @@ async fn modify_within_filled_and_voided_is_denied_before_cancel(#[case] target:
             })
         })
         .await;
+
     h.pump_for(Duration::from_millis(200)).await;
 
     let after = cached_order(&h, &order);
+
     let reasons: Vec<_> = after
         .events()
         .into_iter()
@@ -3333,7 +3360,6 @@ async fn restart_with_order(order: &OrderAny, closed: &OrderAny) -> harness::Har
             .add_order(order.clone(), None, Some(execution.client_id()), false)
             .unwrap();
         let mut engine = execution.exec_engine().borrow_mut();
-
         for event in closed.events().into_iter().skip(1) {
             engine.process(event);
         }
@@ -3351,7 +3377,6 @@ async fn settle_first_leg_with_void(
     let kept_trade = sized_trade("trade-kept", kept, "CONFIRMED");
     let failed_trade = sized_trade("trade-failed", voided, "FAILED");
     serve_rest_trades(h, &[kept_trade.clone(), failed_trade.clone()]).await;
-
     for trade in [
         kept_trade,
         sized_trade("trade-failed", voided, "MATCHED"),
@@ -3426,6 +3451,7 @@ async fn replace_and_fill_to_dust(
     matched["size_matched"] = json!(filled);
     matched["associate_trades"] = json!(["trade-replacement"]);
     h.mock_state.send_user(matched.clone()).await;
+
     let closed = h
         .pump_until(DEADLINE, |cache| {
             order_reached(cache, order, OrderStatus::Filled)
@@ -3658,7 +3684,6 @@ fn record_declined_fills() -> Rc<RefCell<Vec<OrderEventAny>>> {
 
 async fn reports_resume(h: &mut harness::Harness) -> bool {
     let deadline = tokio::time::Instant::now() + DEADLINE;
-
     while tokio::time::Instant::now() < deadline {
         if generate_mass_status(h).await.is_ok() {
             return true;
@@ -3672,7 +3697,6 @@ async fn reports_resume(h: &mut harness::Harness) -> bool {
 
 async fn reports_block(h: &mut harness::Harness) -> Option<anyhow::Error> {
     let deadline = tokio::time::Instant::now() + DEADLINE;
-
     while tokio::time::Instant::now() < deadline {
         if let Err(e) = generate_mass_status(h).await {
             return Some(e);
@@ -3686,7 +3710,6 @@ async fn reports_block(h: &mut harness::Harness) -> Option<anyhow::Error> {
 
 async fn pump_until_venue(h: &mut harness::Harness, condition: impl Fn() -> bool) -> bool {
     let deadline = tokio::time::Instant::now() + DEADLINE;
-
     while tokio::time::Instant::now() < deadline {
         if condition() {
             return true;

@@ -76,7 +76,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("POLYGON_RPC_URL").unwrap_or_else(|_| DEFAULT_POLYGON_RPC_URL.to_string());
 
     let mut args = std::env::args().skip(1);
-
     let limit = match args.next().as_deref() {
         None => None,
         Some("--v2-pusd-limit") => Some(Decimal::from_str(
@@ -231,6 +230,7 @@ mod tests {
         let origin_task = tokio::spawn(async move {
             axum::serve(origin, origin_router).await.unwrap();
         });
+
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             run(

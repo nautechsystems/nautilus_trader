@@ -187,6 +187,7 @@ impl PolymarketGammaRawHttpClient {
                     path,
                     || {
                         let response = request();
+
                         async {
                             *retry_after.lock() = None;
 
@@ -202,6 +203,7 @@ impl PolymarketGammaRawHttpClient {
                                 .filter(|delay| {
                                     dst::time::Instant::now().checked_add(*delay).is_some()
                                 });
+
                             decode_response(&response)
                         }
                     },
@@ -243,6 +245,7 @@ impl PolymarketGammaRawHttpClient {
         if let Some(after_cursor) = after_cursor {
             query_params.insert("after_cursor".to_string(), vec![after_cursor.to_string()]);
         }
+
         self.send_get_query_map("/markets/keyset", Some(&query_params))
             .await
     }
@@ -287,6 +290,7 @@ impl PolymarketGammaRawHttpClient {
         if let Some(after_cursor) = after_cursor {
             query_params.insert("after_cursor".to_string(), vec![after_cursor.to_string()]);
         }
+
         self.send_get_query_map("/events/keyset", Some(&query_params))
             .await
     }
@@ -331,7 +335,6 @@ fn gamma_markets_query_params(
         .as_object()
         .ok_or_else(|| Error::decode("Gamma markets params must encode to an object"))?;
     let mut params = HashMap::with_capacity(fields.len());
-
     for (key, value) in fields {
         if let Some(value) = gamma_query_value(value)? {
             params.insert(key.clone(), vec![value]);
@@ -364,7 +367,6 @@ fn gamma_events_query_params(params: GetGammaEventsParams) -> Result<HashMap<Str
         .as_object()
         .ok_or_else(|| Error::decode("Gamma events params must encode to an object"))?;
     let mut params = HashMap::with_capacity(fields.len());
-
     for (key, value) in fields {
         if let Some(value) = gamma_query_value(value)? {
             params.insert(key.clone(), vec![value]);
@@ -475,6 +477,7 @@ pub(crate) fn parse_markets_with_event_metadata(
             transient.len(),
         );
     }
+
     (instruments, transient)
 }
 
@@ -610,16 +613,20 @@ impl PolymarketGammaHttpClient {
             gamma_markets_maximum(&base_params),
             GammaStop::CallerCapped,
         );
+
         let paginator = Paginator::new("Gamma market", protocol, reducer);
+
         let completed = paginator
             .run(
                 |position| {
                     let after_cursor = position.map(|cursor| cursor.as_ref().to_string());
+
                     let params = GetGammaMarketsParams {
                         limit: Some(page_size),
                         offset: None,
                         ..base_params.clone()
                     };
+
                     async move {
                         let response = self
                             .inner
@@ -683,6 +690,7 @@ impl PolymarketGammaHttpClient {
 
         let futures = slugs.into_iter().map(|slug| {
             let inner = Arc::clone(&self.inner);
+
             async move {
                 let params = GetGammaMarketsParams {
                     slug: Some(vec![slug.clone()]),
@@ -745,11 +753,13 @@ impl PolymarketGammaHttpClient {
                     async move {
                         let futures = slugs.into_iter().map(|slug| {
                             let inner = Arc::clone(&inner);
+
                             async move {
                                 let params = GetGammaMarketsParams {
                                     slug: Some(vec![slug.clone()]),
                                     ..Default::default()
                                 };
+
                                 inner
                                     .get_gamma_markets(params)
                                     .await
@@ -983,7 +993,6 @@ impl PolymarketGammaHttpClient {
 
         let events = self.inner.get_gamma_events_by_slug(event_slug).await?;
         let mut markets = flatten_event_markets(events);
-
         if markets.is_empty() {
             log::warn!("No markets found in event slug '{event_slug}'");
             return Ok(Vec::new());
@@ -1029,16 +1038,20 @@ impl PolymarketGammaHttpClient {
             base_params.max_events.map(|value| value as usize),
             GammaStop::CallerCapped,
         );
+
         let paginator = Paginator::new("Gamma event", protocol, reducer);
+
         let completed = paginator
             .run(
                 |position| {
                     let after_cursor = position.map(|cursor| cursor.as_ref().to_string());
+
                     let params = GetGammaEventsParams {
                         limit: Some(page_size),
                         offset: None,
                         ..base_params.clone()
                     };
+
                     async move {
                         let response = self
                             .inner
@@ -1159,6 +1172,7 @@ fn parse_gamma_markets_response(raw: &RawValue) -> Result<Vec<GammaMarket>> {
     if raw.get().starts_with('[') {
         return serde_json::from_str(raw.get()).map_err(Error::Serde);
     }
+
     serde_json::from_str::<MarketsEnvelope>(raw.get())
         .map(|envelope| envelope.data)
         .map_err(Error::Serde)
@@ -1201,8 +1215,10 @@ mod tests {
             },
         )
         .unwrap();
+
         let attempts = AtomicUsize::new(0);
         let started = tokio::time::Instant::now();
+
         let tags: Vec<GammaTag> = client
             .inner
             .send_request("/tags", || {
@@ -1526,11 +1542,13 @@ mod tests {
     fn test_markets_response_preserves_decimal_precision(#[case] enveloped: bool) {
         let market = include_str!("../../test_data/decimal_precision_market.json");
         let array = format!("[{market}]");
+
         let raw = if enveloped {
             format!("{{\"data\":{array}}}")
         } else {
             array
         };
+
         let markets =
             parse_gamma_markets_response(&serde_json::from_str::<Box<RawValue>>(&raw).unwrap())
                 .unwrap();

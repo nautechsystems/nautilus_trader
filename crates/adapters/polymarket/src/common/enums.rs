@@ -228,7 +228,6 @@ impl PolymarketOrderStatus {
         ];
 
         let value = value.strip_prefix("ORDER_STATUS_").unwrap_or(value);
-
         if let Ok(status) = <Self as std::str::FromStr>::from_str(value) {
             return Some((status, None));
         }

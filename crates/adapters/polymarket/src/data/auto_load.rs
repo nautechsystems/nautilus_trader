@@ -113,7 +113,6 @@ impl PolymarketDataClient {
             .collect::<Vec<_>>();
         instrument_ids.sort_unstable();
         instrument_ids.dedup();
-
         for instrument_id in instrument_ids {
             let needs_load = {
                 let _guard = self.resolve_watch_apply_mutex.lock();
@@ -136,6 +135,7 @@ impl PolymarketDataClient {
                     let closed = extract_condition_id(&instrument_id).is_ok_and(|condition_id| {
                         self.subscriptions.is_condition_closed(&condition_id)
                     });
+
                     let loaded = self.instruments.load();
                     if let Some(instrument) = loaded.get(&instrument_id) {
                         if !closed {
@@ -144,6 +144,7 @@ impl PolymarketDataClient {
                                 instrument,
                             );
                         }
+
                         false
                     } else if closed {
                         continue;
@@ -249,7 +250,6 @@ impl PolymarketDataClient {
 
                 // Drop entries the user has since unsubscribed from.
                 batch.retain(|id| subscriptions.has_intent(*id));
-
                 if batch.is_empty() {
                     return;
                 }
@@ -260,7 +260,6 @@ impl PolymarketDataClient {
                     .collect();
                 condition_ids.sort();
                 condition_ids.dedup();
-
                 if condition_ids.is_empty() {
                     log::error!(
                         "Auto-load aborted: no condition_ids could be extracted from {} entries",
@@ -304,6 +303,7 @@ impl PolymarketDataClient {
                                 &markets,
                                 resolve_ctx.clock.get_time_ns(),
                             );
+
                             let classified_condition_ids: AHashSet<String> = insts
                                 .iter()
                                 .filter_map(|instrument| {
@@ -319,6 +319,7 @@ impl PolymarketDataClient {
                                         .map(|market| market.condition_id.clone()),
                                 )
                                 .collect();
+
                             let probe_condition_ids: Vec<String> = chunk
                                 .iter()
                                 .filter(|id| !classified_condition_ids.contains(*id))
@@ -557,6 +558,7 @@ impl PolymarketDataClient {
                         .copied()
                         .collect()
                 };
+
                 let mut next_batch: AHashSet<InstrumentId> = AHashSet::new();
 
                 for id in &batch {
@@ -632,11 +634,13 @@ impl PolymarketDataClient {
                             "Cannot find instrument for {id}: {reason} after {max_retries} retries"
                         );
                     }
+
                     return;
                 }
 
                 let delay =
                     crate::common::retry::auto_load_retry_delay(attempt, base_secs, max_secs);
+
                 let kind = if next_batch.iter().any(|id| {
                     extract_condition_id(id)
                         .is_ok_and(|condition_id| failed_condition_ids.contains(&condition_id))
@@ -645,6 +649,7 @@ impl PolymarketDataClient {
                 } else {
                     "transient"
                 };
+
                 log::debug!(
                     "Auto-load retry {}/{} for {} {kind} instrument(s) in {:.1}s",
                     attempt + 1,

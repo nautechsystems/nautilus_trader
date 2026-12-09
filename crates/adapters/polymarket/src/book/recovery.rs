@@ -56,7 +56,6 @@ pub(crate) fn spawn_recovery_monitor(
 ) {
     let task_cancel = tasks.cancellation_token();
     let spawner = tasks.clone();
-
     if let Err(e) = tasks.spawn(async move {
         tokio::select! {
             biased;

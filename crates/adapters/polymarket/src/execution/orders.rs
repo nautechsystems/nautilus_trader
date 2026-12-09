@@ -177,6 +177,7 @@ impl PolymarketExecutionClient {
         } else {
             Decimal::ZERO
         };
+
         let fee_exponent = if needs_fee_adjustment {
             match instrument_fee_exponent(&instrument) {
                 Ok(exponent) => exponent,
@@ -394,6 +395,7 @@ impl PolymarketExecutionClient {
                     }
                 }
             }
+
             Ok(())
         });
     }
@@ -432,6 +434,7 @@ impl PolymarketExecutionClient {
                     }
                     .to_string(),
                 );
+
                 None
             }
         }
@@ -439,7 +442,6 @@ impl PolymarketExecutionClient {
 
     pub(super) fn submit_order_command(&self, cmd: &SubmitOrder) -> anyhow::Result<()> {
         let order = self.core.cache().try_order_owned(&cmd.client_order_id)?;
-
         if order.is_closed() {
             log::warn!("Cannot submit closed order {}", order.client_order_id());
             return Ok(());
@@ -450,6 +452,7 @@ impl PolymarketExecutionClient {
             Some(_) => self.submit_limit_order(order),
             None => {}
         }
+
         Ok(())
     }
 
@@ -832,6 +835,7 @@ impl PolymarketExecutionClient {
             .and_then(|info| info.get_str(MARKET_VERSION_KEY));
 
         let price = cmd.price.or_else(|| order.price()).unwrap();
+
         let validation = validate_execution_market(version, instrument.raw_symbol().as_str())
             .and_then(|()| {
                 OrderSigningContext::new(version, self.get_neg_risk(&order.instrument_id()))
@@ -873,6 +877,7 @@ impl PolymarketExecutionClient {
                     "Modify quantity {target_total_qty} must be greater than filled quantity {filled_qty} plus non-reopened voided quantity {non_reopened_voided_qty}"
                 )
             };
+
             reject(&reason);
             return;
         };
@@ -1086,6 +1091,7 @@ impl PolymarketExecutionClient {
             }
 
             let cancel_ts = clock.get_time_ns();
+
             let cancel_confirmed = {
                 let mut state = ws_dispatch_state.lock();
                 let confirmed =
@@ -1093,6 +1099,7 @@ impl PolymarketExecutionClient {
                 if !confirmed {
                     pending_cancels.remove(&client_order_id);
                 }
+
                 confirmed
             };
 
@@ -1108,6 +1115,7 @@ impl PolymarketExecutionClient {
                 if !fill_tracker.is_fully_filled(&venue_order_id) {
                     emitter.emit_order_canceled(&order, Some(venue_order_id), cancel_ts);
                 }
+
                 return Ok(());
             }
 
@@ -1120,9 +1128,11 @@ impl PolymarketExecutionClient {
                 clock,
                 settlement: settlement.clone(),
             };
+
             let mut status_retry_count = 0;
             let mut status_retry_delay_ms =
                 status_retry_delay_initial_ms.min(status_retry_delay_max_ms);
+
             let report = loop {
                 let report = match submitter.get_order(&venue_order_id_str).await {
                     Ok(Some(provider_order)) => match build_target_order_report(
@@ -1243,6 +1253,7 @@ impl PolymarketExecutionClient {
                 .get(&venue_order_id)
                 .copied()
                 .unwrap_or(Decimal::ZERO);
+
             let confirmed_venue_leg_filled = match Quantity::from_decimal_dp(
                 confirmed_filled_dec,
                 size_precision,
@@ -1404,6 +1415,7 @@ impl PolymarketExecutionClient {
             };
 
             let expected_venue_order_id = submission.expected_venue_order_id;
+
             let Some(logical_total_qty) = final_filled_qty
                 .checked_add(non_reopened_voided_qty)
                 .and_then(|qty| qty.checked_add(submission.expected_base_qty))
@@ -1546,6 +1558,7 @@ fn market_minimum_order_size(instrument: &InstrumentAny) -> Result<Option<Decima
     else {
         return Ok(None);
     };
+
     let Some(text) = value.as_str() else {
         return Err(format!(
             "Polymarket market minimum order size {value} is not a positive decimal quantity"
@@ -1571,6 +1584,7 @@ fn replacement_quantity_reject_reason(
     if let Some(reason) = replacement_below_lot_size_reason(replacement_qty) {
         return Some(reason);
     }
+
     replacement_market_minimum_reason(
         market_minimum,
         side,
@@ -1604,11 +1618,13 @@ fn replacement_market_minimum_reason(
     if let Err(reason) = market_minimum {
         return Some(reason.clone());
     }
+
     let minimum = market_minimum.as_ref().ok().copied().flatten()?;
 
     let Ok(order_type) = PolymarketOrderType::try_from(time_in_force) else {
         return None;
     };
+
     let shares = match posted_limit_share_quantity(
         PolymarketOrderSide::from(side),
         price.as_decimal(),
@@ -1619,6 +1635,7 @@ fn replacement_market_minimum_reason(
         Ok(shares) => shares,
         Err(reason) => return Some(reason),
     };
+
     (shares < minimum).then(|| {
         format!(
             "Polymarket replacement amount {} shares is below the market minimum order size {}",
@@ -1646,6 +1663,7 @@ fn finish_modify_command(
     pending_cancels: &super::pending::PendingCancelTracker,
 ) {
     let ts_event = clock.get_time_ns();
+
     let finish = {
         let mut state = ws_dispatch_state.lock();
         let finish = state.finish_modify_without_replacement(
@@ -1658,8 +1676,10 @@ fn finish_modify_command(
         if cancellation_proven && finish.is_some() {
             pending_cancels.remove(&order.client_order_id());
         }
+
         finish
     };
+
     let Some(finish) = finish else {
         return;
     };
@@ -1705,6 +1725,7 @@ pub(super) fn calculate_commission(
     } else {
         Decimal::ZERO
     };
+
     let fee_exponent = instrument_fee_exponent(instrument)?;
 
     let commission = compute_commission(
@@ -1784,6 +1805,7 @@ mod tests {
             )]
             .into(),
         );
+
         binary.info = Some(info);
         let instrument = InstrumentAny::BinaryOption(binary);
 
@@ -1805,6 +1827,7 @@ mod tests {
             let info = nautilus_core::Params::new([("min_order_size".into(), value)].into());
             binary.info = Some(info);
         }
+
         InstrumentAny::BinaryOption(binary)
     }
 

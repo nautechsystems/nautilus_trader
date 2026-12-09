@@ -82,13 +82,11 @@ pub fn determine_order_side(
     maker_asset_id: &str,
 ) -> OrderSide {
     let order_side = OrderSide::from(trade_side);
-
     if trader_side == PolymarketLiquiditySide::Taker {
         return order_side;
     }
 
     let is_cross_asset = maker_asset_id != taker_asset_id;
-
     if is_cross_asset {
         order_side
     } else {
@@ -177,6 +175,7 @@ pub(super) fn parse_validated_order_status_report(
     let time_in_force = TimeInForce::from(order.order_type);
     let quantity = Quantity::from_decimal_dp(order.original_size, ctx.size_precision)?;
     let raw_filled_qty = Quantity::from_decimal_dp(order.size_matched, ctx.size_precision)?;
+
     // `Matched` does not mean fully filled, so resolve the status from the filled quantity.
     let order_status = if order.status == PolymarketOrderStatus::Matched {
         recovered_terminal_order_status(time_in_force, quantity, raw_filled_qty)
@@ -185,6 +184,7 @@ pub(super) fn parse_validated_order_status_report(
     } else {
         OrderStatus::from(order.status)
     };
+
     let filled_qty = snap_filled_qty_to_quantity(quantity, raw_filled_qty, order_status);
     let price = Price::from_decimal_dp(order.price, ctx.price_precision)?;
 
@@ -204,6 +204,7 @@ pub(super) fn parse_validated_order_status_report(
         ctx.ts_init,
         None, // report_id
     );
+
     report.price = Some(price);
     report.expire_time = ctx.expire_time;
     Ok(report)
@@ -218,6 +219,7 @@ pub(crate) fn parse_expiration_nanos(value: &str) -> Option<u64> {
     if secs == 0 {
         return None;
     }
+
     secs.checked_mul(NANOSECONDS_IN_SECOND)
 }
 
@@ -301,6 +303,7 @@ pub(super) fn parse_validated_fill_report(
         trade.price,
         liquidity_side,
     )?;
+
     let commission = Money::from_decimal(commission_value, ctx.currency).with_context(|| {
         format!(
             "failed to represent commission {commission_value} for {} as Money",
@@ -413,6 +416,7 @@ pub(super) fn parse_validated_maker_fill_report(
         mo.price,
         ctx.liquidity_side,
     )?;
+
     let commission = Money::from_decimal(commission_value, ctx.currency).with_context(|| {
         format!(
             "failed to represent commission {commission_value} for {} as Money",
@@ -452,6 +456,7 @@ pub fn instrument_taker_fee(instrument: &InstrumentAny) -> anyhow::Result<Decima
     let Some(schedule) = instrument_fee_schedule(instrument) else {
         return Ok(Decimal::ZERO);
     };
+
     fee_schedule_decimal(schedule, "rate")
 }
 
@@ -468,6 +473,7 @@ pub fn instrument_fee_exponent(instrument: &InstrumentAny) -> anyhow::Result<Dec
     let Some(schedule) = instrument_fee_schedule(instrument) else {
         return Ok(Decimal::ONE);
     };
+
     fee_schedule_decimal(schedule, "exponent")
 }
 
@@ -484,11 +490,13 @@ fn fee_schedule_decimal(schedule: &serde_json::Value, field: &str) -> anyhow::Re
     let value = schedule
         .get(field)
         .with_context(|| format!("fee schedule is missing {field}"))?;
+
     let decimal = match value {
         serde_json::Value::String(value) => parse_decimal_exact(value)?,
         serde_json::Value::Number(value) => parse_decimal_exact(&value.to_string())?,
         _ => anyhow::bail!("fee {field} must be a decimal number or numeric string"),
     };
+
     anyhow::ensure!(decimal >= Decimal::ZERO, "fee {field} must be non-negative");
     Ok(decimal)
 }
@@ -570,6 +578,7 @@ pub fn adjust_market_buy_amount(
              fee-adjusted amount truncated to zero"
         );
     }
+
     Ok(adjusted)
 }
 
@@ -770,6 +779,7 @@ pub(crate) fn compute_commission_unrounded(
     if liquidity_side != LiquiditySide::Taker {
         return Ok(Decimal::ZERO);
     }
+
     size.checked_mul(rate)
         .context("commission calculation overflow")
 }
@@ -833,6 +843,7 @@ pub(crate) fn weighted_average_price(
     if total_filled.is_zero() {
         return None;
     }
+
     let weighted: Decimal = fills
         .iter()
         .map(|f| f.last_qty.as_decimal() * f.last_px.as_decimal())
@@ -875,6 +886,7 @@ pub(crate) fn snap_filled_qty_to_quantity(
     if order_status != OrderStatus::Filled {
         return filled_qty;
     }
+
     let diff = quantity.as_decimal() - filled_qty.as_decimal();
     if diff > Decimal::ZERO && diff < DUST_SNAP_THRESHOLD_DEC {
         quantity
@@ -1024,6 +1036,7 @@ pub fn parse_timestamp(ts_str: &str) -> Option<UnixNanos> {
             n.checked_mul(NANOSECONDS_IN_SECOND).map(UnixNanos::from)
         };
     }
+
     let dt = ts_str.parse::<Timestamp>().ok()?;
     Some(UnixNanos::from(u64::try_from(dt.as_nanosecond()).ok()?))
 }
@@ -1989,6 +2002,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(report.order_status, expected_status);
+
         if report.order_status == OrderStatus::Filled {
             assert!(
                 report.filled_qty >= report.quantity,
@@ -2180,6 +2194,7 @@ mod tests {
             binary.info = Some(nautilus_core::Params::new(info.clone()));
             assert!(instrument_fee_exponent(&InstrumentAny::BinaryOption(binary.clone())).is_err());
         }
+
         info.insert("fee_schedule".into(), serde_json::json!({"exponent": 2}));
         binary.info = Some(nautilus_core::Params::new(info));
         assert_eq!(
@@ -2294,7 +2309,6 @@ mod tests {
         for vector in &vectors {
             let field =
                 |name: &str| Decimal::from_str_exact(vector[name].as_str().unwrap()).unwrap();
-
             let (side, shares) = match vector["side"].as_str().unwrap() {
                 "BUY" => (
                     PolymarketOrderSide::Buy,
@@ -2555,6 +2569,7 @@ mod tests {
             price: price.into(),
             size: size.into(),
         }];
+
         assert_eq!(
             calculate_market_price(&levels, dec!(1), PolymarketOrderSide::Buy)
                 .unwrap_err()

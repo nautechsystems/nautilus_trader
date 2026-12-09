@@ -97,6 +97,7 @@ impl PolymarketInstrumentProviderConfig {
         series_ids: Option<Vec<u64>>,
     ) -> PyResult<Self> {
         let default = Self::default();
+
         let config = Self {
             load_all: load_all.unwrap_or(default.load_all),
             load_ids,
@@ -221,6 +222,7 @@ impl PolymarketDataClientConfig {
             book_stale_threshold_secs: book_stale_threshold_secs
                 .unwrap_or(default.book_stale_threshold_secs),
         };
+
         config
             .validated_proxy_url()
             .map_err(|e| to_pyvalue_err(format!("Invalid Polymarket proxy URL: {e}")))?;
@@ -273,6 +275,7 @@ impl PolymarketExecutionClientConfig {
         base_url_gamma: Option<String>,
     ) -> PyResult<Self> {
         let default = Self::default();
+
         let config = Self {
             account_id: account_id.map_or(default.account_id, |s| AccountId::from(s.as_str())),
             private_key: private_key.map(SecretString::from),
@@ -336,7 +339,6 @@ mod tests {
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PolymarketDataClientConfig {
         let cls = py.get_type::<PolymarketDataClientConfig>();
-
         let config = match args {
             Some(args) => cls.call(args, kwargs),
             None => cls.call((), kwargs),

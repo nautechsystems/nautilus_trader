@@ -234,6 +234,7 @@ impl PolymarketClobHttpClient {
         } else {
             None
         };
+
         let url = self.url(path);
         let response = self
             .client
@@ -257,6 +258,7 @@ impl PolymarketClobHttpClient {
         } else {
             None
         };
+
         let url = self.url(path);
         let response = self
             .client
@@ -364,7 +366,6 @@ impl PolymarketClobHttpClient {
             .await
             .map_err(Error::from_http_client)?;
         let rate_limit_headers = RateLimitHeaders::parse(&response.headers);
-
         if response.status.is_success() {
             let decoded = serde_json::from_slice(&response.body);
             let post_response_cost = decoded.as_ref().map_or(0, post_response_cost);
@@ -445,6 +446,7 @@ impl PolymarketClobHttpClient {
         }
 
         let wire = serde_json::from_slice::<HeartbeatWireResponse>(&response.body);
+
         let next_id = |wire: HeartbeatWireResponse| {
             wire.heartbeat_id
                 .filter(|heartbeat_id| !heartbeat_id.is_empty())
@@ -479,12 +481,14 @@ impl PolymarketClobHttpClient {
             .unwrap_or_else(|| CURSOR_START.to_string());
         let protocol = CursorProtocol::clob(PATH_ORDERS, initial_cursor, CURSOR_END);
         let paginator = Paginator::new(PATH_ORDERS, protocol, CollectAll::new());
+
         let completed = paginator
             .run(
                 |position| {
                     let mut request = params.clone();
                     request.next_cursor =
                         position.as_ref().map(|cursor| cursor.as_ref().to_string());
+
                     async move {
                         let page: PaginatedResponse<PolymarketOpenOrder> =
                             self.send_get(PATH_ORDERS, Some(&request), true).await?;
@@ -528,12 +532,14 @@ impl PolymarketClobHttpClient {
             .unwrap_or_else(|| CURSOR_START.to_string());
         let protocol = CursorProtocol::clob(PATH_TRADES, initial_cursor, CURSOR_END);
         let paginator = Paginator::new(PATH_TRADES, protocol, CollectAll::new());
+
         let completed = paginator
             .run(
                 |position| {
                     let mut request = params.clone();
                     request.next_cursor =
                         position.as_ref().map(|cursor| cursor.as_ref().to_string());
+
                     async move {
                         let page: PaginatedResponse<PolymarketTradeReport> =
                             self.send_get(PATH_TRADES, Some(&request), true).await?;
@@ -613,6 +619,7 @@ impl PolymarketClobHttpClient {
             order_type,
             post_only,
         };
+
         let body_bytes = serde_json::to_vec(&body).map_err(Error::Serde)?;
         self.send_post(PATH_POST_ORDER, body_bytes, 1, guard).await
     }
@@ -633,6 +640,7 @@ impl PolymarketClobHttpClient {
         guard: impl Fn() -> Result<()>,
     ) -> Result<Vec<OrderResponse>> {
         let owner = self.credential.api_key_str();
+
         let entries: Vec<PostOrderBody<'_>> = orders
             .iter()
             .map(|(order, order_type, post_only)| PostOrderBody {
@@ -642,6 +650,7 @@ impl PolymarketClobHttpClient {
                 post_only: *post_only,
             })
             .collect();
+
         let body_bytes = serde_json::to_vec(&entries).map_err(Error::Serde)?;
         let cost = batch_cost(PATH_POST_ORDERS, entries.len())?;
         self.send_post(PATH_POST_ORDERS, body_bytes, cost, guard)
@@ -850,11 +859,13 @@ impl PolymarketClobPublicClient {
 fn batch_cost(endpoint: &'static str, len: usize) -> Result<u32> {
     let cost = u32::try_from(len)
         .map_err(|_| Error::bad_request(format!("{endpoint} batch length exceeds u32")))?;
+
     if cost == 0 {
         return Err(Error::bad_request(format!(
             "{endpoint} batch must not be empty"
         )));
     }
+
     Ok(cost)
 }
 

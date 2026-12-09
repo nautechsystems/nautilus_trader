@@ -190,7 +190,6 @@ impl CollateralLocks {
         };
 
         self.unsettled.applied_epoch = ticket.epoch;
-
         for trade_id in ticket.confirmed {
             self.unsettled.open.remove(&trade_id);
             self.unsettled.absorbed.remove(&trade_id);

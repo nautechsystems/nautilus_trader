@@ -140,6 +140,7 @@ impl WsDispatchState {
                 replacement: None,
             },
         );
+
         true
     }
 
@@ -195,6 +196,7 @@ impl WsDispatchState {
             prior_filled,
             price,
         });
+
         true
     }
 
@@ -247,6 +249,7 @@ impl WsDispatchState {
             None,
             false,
         );
+
         emitter.send_order_event(OrderEventAny::Updated(updated));
 
         let fills = fill_tracker.register_and_take_pending_fills(
@@ -437,6 +440,7 @@ impl WsDispatchState {
                 Some(*client_order_id)
             })
             .collect();
+
         Some(client_order_ids)
     }
 
@@ -503,6 +507,7 @@ impl WsDispatchState {
 
         self.pending_terminal_orders.clear();
         self.terminal_cancel_reports.clear();
+
         for report in retained_cancel_reports {
             self.terminal_cancel_reports
                 .insert(report.venue_order_id, report);
@@ -667,6 +672,7 @@ fn dispatch_order_update(
     let venue_order_id = VenueOrderId::from(order.id.as_str());
 
     let ts_init = ctx.clock.get_time_ns();
+
     let mut report = match build_ws_order_status_report(
         order,
         status,
@@ -682,8 +688,10 @@ fn dispatch_order_update(
             return;
         }
     };
+
     let mut promoted_fills = Vec::new();
     let mut promoted_reports = Vec::new();
+
     let promoted_client_order_id = if state.pending_modify_promotion(venue_order_id).is_some() {
         if report.order_status == OrderStatus::Rejected {
             reject_modify_replacement(venue_order_id, &report, ts_event, ctx, state);
@@ -803,6 +811,7 @@ fn dispatch_order_update(
                 ts_event,
             },
         );
+
         emit_quantity_normalization_if_ready(venue_order_id, ctx, state);
     }
 }
@@ -816,7 +825,6 @@ fn take_status_update_fills(
 ) -> (bool, Vec<BufferedFill>) {
     let venue_order_id = report.venue_order_id;
     let is_accepted = ctx.fill_tracker.contains(&venue_order_id);
-
     if report.client_order_id.is_some()
         && !is_accepted
         && report.order_status != OrderStatus::Rejected
@@ -1035,6 +1043,7 @@ fn emit_taker_terminal_status(
         {
             emit_terminal_quantity_update(&context, venue_order_id, quantity, ts_event, ctx);
         }
+
         return;
     }
 
@@ -1080,7 +1089,6 @@ fn dispatch_trade_update(
 
     let actions = ctx.settlement.admit_stream_trade(&admitted);
     execute_settlement_actions(actions, trade_fill_info(trade).as_ref(), ctx, state);
-
     if !ctx.settlement.is_trade_confirmed(&admitted.venue_trade_id) {
         return None;
     }
@@ -1095,6 +1103,7 @@ fn dispatch_trade_update(
             parse_timestamp_ms(&trade.timestamp).unwrap_or_else(|_| ctx.clock.get_time_ns());
         confirm_trade_bookkeeping(&admitted, ts_event, ctx, state);
     }
+
     Some(AccountRefreshRequest)
 }
 
@@ -1201,7 +1210,6 @@ pub(crate) fn apply_uncertain_order_evidence(
     };
 
     let (_, buffered_fills) = take_status_update_fills(&report, ctx);
-
     for fill in buffered_fills {
         emit_buffered_order_filled(&context, &fill, ctx);
     }
@@ -1217,7 +1225,6 @@ pub(crate) fn apply_uncertain_order_evidence(
     // Venue `Matched` is not a cancel, and the parsed `Canceled` status is the IOC remainder rule
     let inferred_cancel = order.status == PolymarketOrderStatus::Matched
         && report.order_status == OrderStatus::Canceled;
-
     if faulted && inferred_cancel {
         ensure_accepted(&context, venue_order_id, report.ts_last, ctx);
     } else {
@@ -1292,7 +1299,6 @@ fn apply_admitted_rest_trade(
 ) {
     let actions = ctx.settlement.admit_rest_result(admitted);
     execute_settlement_actions(actions, rest_trade_info(trade).as_ref(), ctx, state);
-
     if ctx
         .settlement
         .authorizes_terminal_bookkeeping(&admitted.venue_trade_id)
@@ -1498,7 +1504,6 @@ fn confirm_trade_bookkeeping(
 ) {
     for leg in &admitted.legs {
         emit_quantity_normalization_if_ready(leg.venue_order_id, ctx, state);
-
         if leg.liquidity_side == LiquiditySide::Taker {
             emit_taker_terminal_status(leg.venue_order_id, ctx, ts_event);
         }
@@ -1511,7 +1516,6 @@ fn emit_promoted_ws_fills(
     ctx: &WsDispatchContext<'_>,
 ) {
     let context = ctx.order_contexts.get(&venue_order_id);
-
     for fill in buffered_fills {
         match context {
             Some(context) => emit_buffered_order_filled(&context, &fill, ctx),
@@ -1626,12 +1630,14 @@ fn build_ws_order_status_report(
         "order price must be in (0, 1)"
     );
     let quantity_dec = parse_decimal_exact(&order.original_size)?;
+
     // Unfilled FOK cancellations carry an empty size_matched in captured venue messages
     let filled_dec = if order.size_matched.is_empty() {
         Decimal::ZERO
     } else {
         parse_decimal_exact(&order.size_matched)?
     };
+
     anyhow::ensure!(
         quantity_dec > Decimal::ZERO && filled_dec >= Decimal::ZERO,
         "invalid order quantity"
@@ -1659,6 +1665,7 @@ fn build_ws_order_status_report(
         ts_init,
         None,
     );
+
     report.price = Some(price);
     report.expire_time = order
         .expiration
@@ -1797,6 +1804,7 @@ fn ensure_accepted(
         ctx.clock.get_time_ns(),
         false,
     );
+
     ctx.emitter
         .send_order_event(OrderEventAny::Accepted(accepted));
 }
@@ -1812,7 +1820,6 @@ fn emit_order_filled(
     ctx: &WsDispatchContext<'_>,
 ) {
     ensure_accepted(context, fill.venue_order_id, fill.ts_event, ctx);
-
     if let Some(new_qty) = ctx.fill_tracker.buy_overfill_bump(&fill.venue_order_id) {
         emit_buy_overfill_update(context, fill.venue_order_id, new_qty, fill.ts_event, ctx);
     }
@@ -1890,6 +1897,7 @@ pub(crate) fn emit_void_for_applied_fill(
         false,
         false,
     );
+
     voided.causation_id = Some(fill.event_id);
     tracker.reverse_fill(&fill.venue_order_id, fill.last_qty);
     emitter.send_order_event(OrderEventAny::FillVoided(voided));
@@ -1919,8 +1927,10 @@ fn flatten_trade_value(value: &serde_json::Value) -> Option<IndexMap<Ustr, Ustr>
             serde_json::Value::String(s) => s.clone(),
             other => other.to_string(),
         };
+
         info.insert(Ustr::from(key.as_str()), Ustr::from(val_str.as_str()));
     }
+
     Some(info)
 }
 
@@ -1953,6 +1963,7 @@ fn emit_buy_overfill_update(
         None,
         false,
     );
+
     ctx.emitter
         .send_order_event(OrderEventAny::Updated(updated));
 }
@@ -1982,6 +1993,7 @@ fn emit_terminal_quantity_update(
         None,
         false,
     );
+
     ctx.emitter
         .send_order_event(OrderEventAny::Updated(updated));
 }
@@ -2005,6 +2017,7 @@ fn emit_order_canceled(
         Some(ctx.account_id),
         None,
     );
+
     ctx.emitter
         .send_order_event(OrderEventAny::Canceled(canceled));
 }
@@ -2027,6 +2040,7 @@ fn emit_order_expired(
         Some(venue_order_id),
         Some(ctx.account_id),
     );
+
     ctx.emitter
         .send_order_event(OrderEventAny::Expired(expired));
 }
@@ -2052,6 +2066,7 @@ fn emit_order_rejected(
         false,
         is_post_only_crossing(&reason),
     );
+
     ctx.emitter
         .send_order_event(OrderEventAny::Rejected(rejected));
 }
@@ -2599,7 +2614,6 @@ mod tests {
         };
 
         let mut state = WsDispatchState::default();
-
         if known {
             dispatch_user_message(&UserWsMessage::Trade(trade.clone()), &ctx, &mut state);
 
@@ -2729,6 +2743,7 @@ mod tests {
             user_address: "0xtest",
             user_api_key: "test-key",
         };
+
         let context = OrderContext {
             identity: OrderIdentity {
                 client_order_id: ClientOrderId::from("O-WS-REJECT"),
@@ -3131,6 +3146,7 @@ mod tests {
             user_address: "0xtest",
             user_api_key: "test-key",
         };
+
         let mut state = WsDispatchState::default();
 
         dispatch_user_message(&UserWsMessage::Order(order), &ctx, &mut state);
@@ -3187,11 +3203,13 @@ mod tests {
             user_address: "0xtest",
             user_api_key: "test-key",
         };
+
         let mut state = WsDispatchState::default();
 
         dispatch_user_message(&UserWsMessage::Order(order), &ctx, &mut state);
 
         let event = receiver.try_recv().expect("expected order report");
+
         let ExecutionEvent::Report(ExecutionReport::Order(report)) = event else {
             panic!("expected an order report, was {event:?}");
         };
@@ -3375,6 +3393,7 @@ mod tests {
         let token_instruments = AtomicMap::new();
         token_instruments.insert(trade.asset_id, Arc::new(instrument_for_trade(&trade)));
         let maker_address = trade.maker_orders[0].maker_address.clone();
+
         let ctx = AdmissionContext {
             signer_type: PolymarketSignerType::Owner,
             user_address: &maker_address,
@@ -3397,6 +3416,7 @@ mod tests {
             let Err(AdmissionError::Invalid(e)) = stream else {
                 panic!("expected invalid stream evidence, was {stream:?}");
             };
+
             assert!(
                 format!("{e:#}").contains("not exactly representable"),
                 "unexpected error: {e:#}"
@@ -3416,7 +3436,6 @@ mod tests {
         let token_instruments = AtomicMap::new();
         token_instruments.insert(trade.asset_id, Arc::new(instrument_for_trade(&trade)));
         let maker_address = trade.maker_orders[0].maker_address.clone();
-
         let user_address = if maker {
             trade.trader_side = PolymarketLiquiditySide::Maker;
             trade.id = "trade-\u{e9}".to_string();
@@ -3510,6 +3529,7 @@ mod tests {
             user_address: "0xtest",
             user_api_key: "test-key",
         };
+
         let mut state = WsDispatchState::default();
 
         let result = dispatch_user_message(&UserWsMessage::Order(order.clone()), &ctx, &mut state);
@@ -3546,6 +3566,7 @@ mod tests {
             user_address: "0xtest",
             user_api_key: "test-key",
         };
+
         let venue_order_id = VenueOrderId::from(order.id.as_str());
 
         let mut missing_status = order.clone();
@@ -3609,6 +3630,7 @@ mod tests {
             user_address: "0xtest",
             user_api_key: "test-key",
         };
+
         let mut state = WsDispatchState::default();
 
         let _ = dispatch_user_message(&UserWsMessage::Order(order), &ctx, &mut state);
@@ -3670,6 +3692,7 @@ mod tests {
             user_address: &configured_address,
             user_api_key: foreign_api_key,
         };
+
         let mut state = WsDispatchState::default();
 
         let _ = dispatch_user_message(&UserWsMessage::Trade(trade), &ctx, &mut state);
@@ -3719,6 +3742,7 @@ mod tests {
             user_address: &configured_address,
             user_api_key: "ffffffff-ffff-ffff-ffff-ffffffffffff",
         };
+
         let mut state = WsDispatchState::default();
         let trade_id = trade.id.clone();
 
@@ -4294,7 +4318,6 @@ mod tests {
     ) {
         let mut trade: PolymarketUserTrade = load("ws_user_trade.json");
         trade.status = PolymarketTradeStatus::Matched;
-
         if maker {
             trade.trader_side = PolymarketLiquiditySide::Maker;
             trade.side = PolymarketOrderSide::Sell;
@@ -4304,6 +4327,7 @@ mod tests {
 
         let (order_id, user_address, api_key) = if maker {
             let leg = &trade.maker_orders[0];
+
             (
                 leg.order_id.as_str(),
                 leg.maker_address.as_str(),
@@ -4378,7 +4402,6 @@ mod tests {
         rest_confirmed.taker_order_id = trade.taker_order_id.clone();
         rest_confirmed.trader_side = trade.trader_side;
         rest_confirmed.side = trade.side;
-
         if maker {
             rest_confirmed.maker_orders[0].side = Some(PolymarketOrderSide::Buy);
         }
@@ -4529,7 +4552,6 @@ mod tests {
             apply_uncertain_order_evidence(venue_order_id, &order, &trades, &ctx, &mut state);
 
         let mut events = Vec::new();
-
         while let Ok(event) = receiver.try_recv() {
             events.push(event);
         }
@@ -4641,6 +4663,7 @@ mod tests {
             user_address: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         apply_rest_trade_evidence(&trade, &ctx, &mut state);
@@ -4717,6 +4740,7 @@ mod tests {
             user_address: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         apply_rest_trade_evidence(&trade, &ctx, &mut state);
@@ -4725,6 +4749,7 @@ mod tests {
             ExecutionEvent::Order(OrderEventAny::Filled(event)) => event,
             other => panic!("expected REST-confirmed fill, was {other:?}"),
         };
+
         let updated = match receiver.try_recv().unwrap() {
             ExecutionEvent::Order(OrderEventAny::Updated(event)) => event,
             other => panic!("expected FOK quantity normalization, was {other:?}"),
@@ -4796,6 +4821,7 @@ mod tests {
             let settlement = SettlementRegistry::new(AccountId::from("POLY-001"));
             settlement.begin_session();
             settlement.note_order_submitted(venue_order_id);
+
             let ctx = WsDispatchContext {
                 signer_type: PolymarketSignerType::Owner,
                 token_instruments: &token_instruments,
@@ -4809,12 +4835,15 @@ mod tests {
                 user_address: trade.maker_address.as_str(),
                 user_api_key: trade.owner.as_str(),
             };
+
             let mut state = WsDispatchState::default();
             dispatch_user_message(&UserWsMessage::Trade(trade.clone()), &ctx, &mut state);
+
             let fill = match receiver.try_recv().expect("matched fill") {
                 ExecutionEvent::Order(OrderEventAny::Filled(fill)) => fill,
                 other => panic!("expected matched fill, was {other:?}"),
             };
+
             settlement.observe_fill_applied(&fill);
             assert!(
                 receiver.try_recv().is_err(),
@@ -4911,6 +4940,7 @@ mod tests {
         let mut harness = TerminalFaultHarness::new(time_in_force, submitted_qty, client_order_id);
         let rest = harness.contradicting_rest();
         let mut state = WsDispatchState::default();
+
         {
             let ctx = harness.ctx();
             apply_rest_trade_evidence(&rest, &ctx, &mut state);
@@ -4942,6 +4972,7 @@ mod tests {
         order.original_size = original_size;
         order.size_matched = dec!(25);
         let mut state = WsDispatchState::default();
+
         let applied = {
             let ctx = harness.ctx();
             apply_uncertain_order_evidence(
@@ -4965,10 +4996,12 @@ mod tests {
             TerminalFaultHarness::new(TimeInForce::Fok, "25.005000", "O-VENUE-CANCEL");
         let rest = harness.contradicting_rest();
         let mut state = WsDispatchState::default();
+
         {
             let ctx = harness.ctx();
             apply_rest_trade_evidence(&rest, &ctx, &mut state);
         }
+
         let fault_events: Vec<_> =
             std::iter::from_fn(|| harness.receiver.try_recv().ok()).collect();
         assert_no_fault_bookkeeping(&fault_events);
@@ -4980,6 +5013,7 @@ mod tests {
         order.order_type = PolymarketOrderType::FAK;
         order.original_size = dec!(100);
         order.size_matched = dec!(25);
+
         let applied = {
             let ctx = harness.ctx();
             apply_uncertain_order_evidence(
@@ -4990,6 +5024,7 @@ mod tests {
                 &mut state,
             )
         };
+
         let canceled = match harness.receiver.try_recv().expect("venue cancel") {
             ExecutionEvent::Order(OrderEventAny::Canceled(event)) => event,
             other => panic!("expected venue cancel, was {other:?}"),
@@ -5056,6 +5091,7 @@ mod tests {
             user_address: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         let applied = apply_uncertain_order_evidence(
@@ -5067,7 +5103,6 @@ mod tests {
         );
 
         let mut events = Vec::new();
-
         while let Ok(ExecutionEvent::Order(event)) = receiver.try_recv() {
             events.push(event);
         }
@@ -5151,6 +5186,7 @@ mod tests {
             user_address: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         let applied = apply_uncertain_order_evidence(
@@ -5177,7 +5213,6 @@ mod tests {
             serde_json::from_str(include_str!("../../test_data/http_open_order.json"))
                 .expect("REST open order fixture");
         let venue_order_id = VenueOrderId::from(order.id.as_str());
-
         if let Some(row_id) = row_id {
             order.id = row_id.to_string();
         }
@@ -5215,6 +5250,7 @@ mod tests {
             user_address: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         let applied = apply_uncertain_order_evidence(venue_order_id, &order, &[], &ctx, &mut state);
@@ -5313,7 +5349,6 @@ mod tests {
             apply_stream_gap_order_evidence(venue_order_id, &order, &trades, &ctx, &mut state);
 
         let mut events = Vec::new();
-
         while let Ok(event) = receiver.try_recv() {
             events.push(event);
         }
@@ -5386,10 +5421,12 @@ mod tests {
             user_address: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         // MATCHED applies once for a current-session order.
         let matched = dispatch_user_message(&UserWsMessage::Trade(trade.clone()), &ctx, &mut state);
+
         let filled = match receiver.try_recv().unwrap() {
             ExecutionEvent::Order(OrderEventAny::Filled(event)) => event,
             other => panic!("expected matched fill, was {other:?}"),
@@ -5506,6 +5543,7 @@ mod tests {
             user_address: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         let _ = dispatch_user_message(&UserWsMessage::Trade(trade), &ctx, &mut state);
@@ -5569,6 +5607,7 @@ mod tests {
                 instrument.price_precision(),
             );
         }
+
         assert!(order_contexts.get(&venue_order_id).is_some());
         assert!(fill_tracker.contains(&venue_order_id));
 
@@ -5593,11 +5632,13 @@ mod tests {
             user_address: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         dispatch_user_message(&UserWsMessage::Trade(trade.clone()), &ctx, &mut state);
 
         let event = receiver.try_recv().expect("expected tracked late fill");
+
         let ExecutionEvent::Order(OrderEventAny::Filled(filled)) = event else {
             panic!("expected tracked OrderFilled after later registrations, was {event:?}");
         };
@@ -5668,6 +5709,7 @@ mod tests {
             user_address: "0xtest",
             user_api_key: "test-key",
         };
+
         let mut state = WsDispatchState::default();
 
         dispatch_user_message(&UserWsMessage::Order(order), &ctx, &mut state);
@@ -5731,6 +5773,7 @@ mod tests {
             user_address: "0xtest",
             user_api_key: "test-key",
         };
+
         let mut state = WsDispatchState::default();
 
         dispatch_user_message(&UserWsMessage::Order(order), &ctx, &mut state);
@@ -5802,6 +5845,7 @@ mod tests {
             user_address: "0xtest",
             user_api_key: "test-key",
         };
+
         let mut state = WsDispatchState::default();
 
         let _ = settlement.admit_rest_result(&AdmittedTrade {
@@ -5825,6 +5869,7 @@ mod tests {
             }
             other => panic!("expected updated event, was {other:?}"),
         }
+
         assert!(receiver.try_recv().is_err());
     }
 
@@ -5880,6 +5925,7 @@ mod tests {
             user_address: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         dispatch_user_message(&UserWsMessage::Order(order), &ctx, &mut state);
@@ -5903,6 +5949,7 @@ mod tests {
             }
             other => panic!("expected fill then quantity update, was {other:?}"),
         }
+
         assert!(receiver.try_recv().is_err());
     }
 
@@ -5953,6 +6000,7 @@ mod tests {
             user_address: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         // Step 1: Dispatch cancel (simulates message A from the bug)
@@ -7097,6 +7145,7 @@ mod tests {
             user_address: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         // Cancel then fill that completes the order
@@ -7147,6 +7196,7 @@ mod tests {
             user_address: "0xtest",
             user_api_key: "test-key",
         };
+
         let mut state = WsDispatchState::default();
 
         // Dispatch cancel while order is not yet accepted
@@ -7235,6 +7285,7 @@ mod tests {
             user_address: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         // The trade arrives first and buffers its fill
@@ -7273,6 +7324,7 @@ mod tests {
         }
 
         assert_eq!(emitted.len(), 3, "emitted sequence was {emitted:?}");
+
         match &emitted[0] {
             OrderEventAny::Accepted(accepted) => {
                 assert_eq!(accepted.client_order_id, client_order_id);
@@ -7303,6 +7355,7 @@ mod tests {
             }
             other => panic!("expected a terminal order event last, was {other:?}"),
         };
+
         assert_eq!(terminal, expected_terminal);
 
         // The engine's state machine is what proves the order actually closes
@@ -7390,6 +7443,7 @@ mod tests {
             user_address: "0xabc",
             user_api_key: "xxx",
         };
+
         let mut state = WsDispatchState::default();
 
         let make_order =
@@ -7470,6 +7524,7 @@ mod tests {
             }
             other => panic!("(B) expected filled event, was {other:?}"),
         }
+
         // Re-emitted cancel after fill (B)
         let evt = receiver.try_recv().expect("(B) re-emitted cancel");
         match &evt {
@@ -7588,6 +7643,7 @@ mod tests {
             user_address: "0xtest",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         let trade = PolymarketUserTrade {
@@ -7749,6 +7805,7 @@ mod tests {
                 is_quote_quantity: false,
             },
         );
+
         order_contexts.mark_accepted(venue_order_id);
         let mut emitter = test_emitter();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -7771,6 +7828,7 @@ mod tests {
             user_address: "0xtest",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         let trade = PolymarketUserTrade {
@@ -7831,6 +7889,7 @@ mod tests {
                 }
                 other => panic!("expected updated event, was {other:?}"),
             }
+
             assert!(
                 fill_tracker
                     .get_cumulative_filled(&venue_order_id)
@@ -7845,6 +7904,7 @@ mod tests {
                 }
                 other => panic!("expected canceled event, was {other:?}"),
             }
+
             assert!(
                 fill_tracker
                     .get_cumulative_filled(&venue_order_id)
@@ -7922,6 +7982,7 @@ mod tests {
             user_address: "0xtest",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         // 33.846152 shares against a nominal 30: a marketable fill below the limit price.
@@ -8041,6 +8102,7 @@ mod tests {
             user_address: "0xabc",
             user_api_key: "xxx",
         };
+
         let mut state = WsDispatchState::default();
 
         let order = PolymarketUserOrder {

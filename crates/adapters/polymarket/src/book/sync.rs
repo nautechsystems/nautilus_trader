@@ -448,7 +448,6 @@ mod tests {
         let now = Instant::now();
         assert!(tracker.record_snapshot_if_subscribed(&subs, instrument_id, now));
         tracker.reset_for_instruments(&subs, &[instrument_id], now);
-
         if !timeout.is_zero() {
             tracker.seed_pending_snapshots(&subs, &[instrument_id], timeout, now);
         }
@@ -1137,7 +1136,6 @@ mod tests {
             let mut pending = false;
             let mut accepted = false;
             let mut steps = trace;
-
             for step in 0..5 {
                 let event = steps % 6;
                 steps /= 6;

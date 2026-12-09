@@ -193,7 +193,6 @@ fn append_deletes(
         .map(|(price, (size, index))| (index, price, size))
         .collect();
     removed.sort_unstable_by_key(|(index, _, _)| *index);
-
     for (_, price, size) in removed {
         deltas.push(effective_delta(
             instrument_id,

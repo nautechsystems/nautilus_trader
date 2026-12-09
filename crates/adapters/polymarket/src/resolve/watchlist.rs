@@ -114,6 +114,7 @@ fn binary_option_context(
     let (_, _, condition_id) = instrument_market_context(instrument);
     let condition_id = condition_id.or_else(|| extract_condition_id(&instrument.id()).ok())?;
     let token_id = instrument.raw_symbol().as_str().to_string();
+
     let tracked = TrackedInstrument {
         market_version: market_version.into(),
         instrument_id: instrument.id(),
@@ -137,6 +138,7 @@ pub(crate) fn upsert_data_resolve_watch_entry_from_instrument(
 
     {
         let mut entries = watchlist.write();
+
         let entry = entries
             .entry(condition_id.clone())
             .or_insert_with(|| ResolveWatchEntry {
@@ -146,6 +148,7 @@ pub(crate) fn upsert_data_resolve_watch_entry_from_instrument(
                 paused: false,
                 clob_retry: None,
             });
+
         entry.expiration_ns = merge_expiration_ns(entry.expiration_ns, expiration_ns);
         entry
             .tracked
@@ -156,6 +159,7 @@ pub(crate) fn upsert_data_resolve_watch_entry_from_instrument(
                 ..tracked
             });
     }
+
     true
 }
 
@@ -179,9 +183,11 @@ pub(crate) fn remove_data_resolve_watch_entry(
                 if tracked.instrument_id != instrument_id {
                     return true;
                 }
+
                 tracked.has_data_subscription = has_data_subscription;
                 !tracked.open_position_ids.is_empty() || tracked.has_data_subscription
             });
+
             !entry.tracked.is_empty()
         });
     }
@@ -199,6 +205,7 @@ pub(crate) fn upsert_resolve_watch_entry_from_instrument(
 
     {
         let mut entries = watchlist.write();
+
         let entry = entries
             .entry(condition_id.clone())
             .or_insert_with(|| ResolveWatchEntry {
@@ -208,6 +215,7 @@ pub(crate) fn upsert_resolve_watch_entry_from_instrument(
                 paused: false,
                 clob_retry: None,
             });
+
         entry.expiration_ns = merge_expiration_ns(entry.expiration_ns, expiration_ns);
         entry
             .tracked
@@ -249,6 +257,7 @@ fn remove_resolve_watch_instrument(
                 if remove_token {
                     entry.tracked.remove(&token_id);
                 }
+
                 entry.tracked.is_empty()
             }
             None => false,
@@ -283,6 +292,7 @@ pub(crate) fn update_resolve_watchlist_from_position_event_serialized(
 
     let (_, _, condition_id) = instrument_market_context(&instrument);
     let condition_id = condition_id.or_else(|| extract_condition_id(&instrument.id()).ok());
+
     let Some(condition_id) = condition_id else {
         return;
     };
@@ -349,7 +359,6 @@ pub(crate) fn collect_resolve_watch_selection(
         }
 
         let timed_out = now_ns >= entry.expiration_ns.saturating_add(max_wait);
-
         if timed_out {
             selection.timed_out_watchlist += 1;
             if entry.paused {
@@ -426,6 +435,7 @@ mod tests {
         }
 
         let loaded = instruments.load();
+
         let Some(instrument) = loaded.get(&instrument_id) else {
             return;
         };
@@ -579,6 +589,7 @@ mod tests {
         let watchlist: Arc<ResolveWatchlist> = Arc::default();
         let instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>> = Arc::new(AtomicMap::new());
         let expiration_ns = UnixNanos::from(1_000_000_000);
+
         let yes = seed_instrument_with_context(
             &instruments,
             "0xTOKEN_YES",
@@ -591,6 +602,7 @@ mod tests {
                 expiration_ns: Some(expiration_ns),
             },
         );
+
         let no = seed_instrument_with_context(
             &instruments,
             "0xTOKEN_NO",
@@ -666,6 +678,7 @@ mod tests {
         let watchlist: Arc<ResolveWatchlist> = Arc::default();
         let instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>> = Arc::new(AtomicMap::new());
         let expiration_ns = UnixNanos::from(1_000_000_000);
+
         let yes = seed_instrument_with_context(
             &instruments,
             "0xTOKEN_YES",
@@ -736,6 +749,7 @@ mod tests {
     fn data_subscription_and_position_owners_are_removed_independently() {
         let watchlist: Arc<ResolveWatchlist> = Arc::default();
         let instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>> = Arc::new(AtomicMap::new());
+
         let yes = seed_instrument_with_context(
             &instruments,
             "0xTOKEN_YES",
@@ -781,6 +795,7 @@ mod tests {
         let closed_condition_ids = Arc::new(Mutex::new(AHashSet::new()));
         let watchlist = Arc::new(ResolveWatchlist::default());
         let instruments = Arc::new(AtomicMap::new());
+
         let instrument = seed_instrument_with_context(
             &instruments,
             "0xTOKEN_YES",
@@ -792,6 +807,7 @@ mod tests {
                 ..SeedInstrumentContext::default()
             },
         );
+
         let event = stub_position_opened_event(instrument.id());
         let owner_lock_for_thread = owner_lock.clone();
         let watchlist_for_thread = watchlist.clone();
@@ -833,6 +849,7 @@ mod tests {
         let instruments = Arc::new(AtomicMap::new());
         let closed_condition_ids =
             Arc::new(Mutex::new(AHashSet::from_iter(["0xCOND-BTC".to_string()])));
+
         let instrument = seed_instrument_with_context(
             &instruments,
             "0xTOKEN_YES",
@@ -865,6 +882,7 @@ mod tests {
     fn condition_expiration_does_not_regress_from_zero_or_earlier_sibling() {
         let watchlist = Arc::new(ResolveWatchlist::default());
         let instruments = Arc::new(AtomicMap::new());
+
         let later = seed_instrument_with_context(
             &instruments,
             "0xTOKEN_LATER",
@@ -876,6 +894,7 @@ mod tests {
                 ..SeedInstrumentContext::default()
             },
         );
+
         let missing = seed_instrument_with_context(
             &instruments,
             "0xTOKEN_MISSING",
@@ -887,6 +906,7 @@ mod tests {
                 ..SeedInstrumentContext::default()
             },
         );
+
         let earlier = seed_instrument_with_context(
             &instruments,
             "0xTOKEN_EARLIER",
@@ -932,6 +952,7 @@ mod tests {
                 has_data_subscription: false,
             },
         );
+
         tracked.insert(
             "0xNO".to_string(),
             TrackedInstrument {
@@ -943,6 +964,7 @@ mod tests {
                 has_data_subscription: false,
             },
         );
+
         watchlist.insert(
             "0xCOND-A".to_string(),
             ResolveWatchEntry {
@@ -1040,6 +1062,7 @@ mod tests {
                 clob_retry: None,
             },
         );
+
         watchlist.insert(
             "0xCOND-ACTIVE".to_string(),
             ResolveWatchEntry {

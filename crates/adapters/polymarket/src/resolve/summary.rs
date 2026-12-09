@@ -170,6 +170,7 @@ mod tests {
             timed_out_watchlist: 0,
             error: None,
         };
+
         let payload =
             PolymarketResolveRequestSummaryData::from_summary(summary, UnixNanos::from(123_u64));
 

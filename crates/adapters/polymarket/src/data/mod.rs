@@ -204,7 +204,6 @@ impl PolymarketDataClient {
         let configured_fetch_max_concurrency = config.new_market_fetch_max_concurrency;
         let fetch_max_concurrency =
             clamp_new_market_fetch_max_concurrency(configured_fetch_max_concurrency);
-
         if configured_fetch_max_concurrency == 0 {
             log::warn!(
                 "PolymarketDataClientConfig.new_market_fetch_max_concurrency=0 is invalid, clamping to 1"
@@ -214,6 +213,7 @@ impl PolymarketDataClient {
                 "PolymarketDataClientConfig.new_market_fetch_max_concurrency={configured_fetch_max_concurrency} exceeds cap {NEW_MARKET_FETCH_MAX_CONCURRENCY_CAP}, clamping",
             );
         }
+
         config.new_market_fetch_max_concurrency = fetch_max_concurrency;
 
         let polybolt_url = config.reference_prices_url();
@@ -333,6 +333,7 @@ impl PolymarketDataClient {
     fn ensure_live_subscription_allowed(&self, instrument_id: InstrumentId) -> anyhow::Result<()> {
         let now_ns = self.clock.get_time_ns();
         let loaded = self.instruments.load();
+
         let Some(instrument) = loaded.get(&instrument_id) else {
             return Ok(());
         };
@@ -394,7 +395,6 @@ impl PolymarketDataClient {
         }
 
         let cached = cached.is_some();
-
         if !cached && !self.config.auto_load_missing_instruments {
             anyhow::bail!(
                 "Instrument {instrument_id} not found, and `auto_load_missing_instruments` is disabled"
@@ -626,7 +626,6 @@ impl DataClient for PolymarketDataClient {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
             self.ensure_live_subscription_allowed(instrument_id)?;
             let cached = self.instruments.load().contains_key(&instrument_id);
-
             if !cached && !self.config.auto_load_missing_instruments {
                 anyhow::bail!(
                     "Instrument {instrument_id} not found, and `auto_load_missing_instruments` is disabled"
@@ -661,7 +660,6 @@ impl DataClient for PolymarketDataClient {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
             self.ensure_live_subscription_allowed(instrument_id)?;
             let cached = self.instruments.load().contains_key(&instrument_id);
-
             if !cached && !self.config.auto_load_missing_instruments {
                 anyhow::bail!(
                     "Instrument {instrument_id} not found, and `auto_load_missing_instruments` is disabled"
@@ -689,7 +687,6 @@ impl DataClient for PolymarketDataClient {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
             self.ensure_live_subscription_allowed(instrument_id)?;
             let cached = self.instruments.load().contains_key(&instrument_id);
-
             if !cached && !self.config.auto_load_missing_instruments {
                 anyhow::bail!(
                     "Instrument {instrument_id} not found, and `auto_load_missing_instruments` is disabled"

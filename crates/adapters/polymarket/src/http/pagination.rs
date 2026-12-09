@@ -73,6 +73,7 @@ impl CursorProtocol {
     ) -> Self {
         let initial = Cursor(initial);
         let seen = HashSet::from([initial.clone()]);
+
         Self {
             endpoint,
             initial: Some(initial),
@@ -190,6 +191,7 @@ where
         if let Some(maximum) = self.maximum {
             let remaining = maximum.saturating_sub(self.rows.len());
             self.rows.extend(retained.take(remaining));
+
             if self.rows.len() >= maximum {
                 return Ok(Some(self.stop.clone()));
             }

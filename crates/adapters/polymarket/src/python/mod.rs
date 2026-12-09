@@ -87,6 +87,7 @@ impl PolymarketFeeModel {
         instrument: &Bound<'_, PyAny>,
     ) -> PyResult<Money> {
         let py = order.py();
+
         let instrument =
             pyobject_to_instrument_any(py, instrument.clone().unbind()).map_err(|_| {
                 let type_name = instrument
@@ -97,6 +98,7 @@ impl PolymarketFeeModel {
                     "`instrument` must be an `Instrument`, was `{type_name}`"
                 ))
             })?;
+
         let order = pyobject_to_order_any(py, order.clone().unbind()).map_err(|_| {
             let type_name = order
                 .get_type()
@@ -160,6 +162,7 @@ fn py_scalar_to_string(value: &Bound<'_, PyAny>) -> PyResult<String> {
         if !v.is_finite() {
             return Err(to_pyvalue_err("Gamma filter values must be finite"));
         }
+
         return Ok(v.to_string());
     }
 
@@ -193,6 +196,7 @@ fn py_filter_value_to_string(value: &Bound<'_, PyAny>) -> PyResult<String> {
         if values.is_empty() {
             return Err(to_pyvalue_err("Gamma filter lists cannot be empty"));
         }
+
         return Ok(values.join(","));
     }
 
@@ -210,8 +214,10 @@ pub(super) fn extract_string_map(
         if value.is_none() {
             continue;
         }
+
         map.insert(key.extract::<String>()?, py_filter_value_to_string(&value)?);
     }
+
     Ok(map)
 }
 
@@ -298,6 +304,7 @@ fn extract_provider_config_from_pyobject(
         log_warnings,
         use_gamma_markets,
     };
+
     validate_provider_config(&config)?;
     Ok(config)
 }
@@ -422,6 +429,7 @@ fn extract_data_config_from_pyobject(
         .map(|value| value.extract::<u64>())
         .transpose()?
         .unwrap_or(default.resolve_poll_max_wait_secs);
+
     let transport_backend = match getattr_optional(obj, "transport_backend")? {
         Some(value) => value.extract::<TransportBackend>()?,
         None => default.transport_backend,
@@ -476,6 +484,7 @@ fn extract_data_config_from_pyobject(
         book_stale_check_interval_secs,
         book_stale_threshold_secs,
     };
+
     validate_data_config(&config)?;
     Ok(config)
 }
@@ -644,6 +653,7 @@ mod tests {
         Python::attach(|py| {
             let types = py.import("types").expect("types");
             let namespace = types.getattr("SimpleNamespace").expect("SimpleNamespace");
+
             let event_slug_builder = Py::new(
                 py,
                 PolymarketUpDownEventSlugConfig {
@@ -1067,6 +1077,7 @@ mod tests {
                 nautilus_core::UnixNanos::from_millis(1_753_314_088_395),
                 nautilus_core::UnixNanos::from_millis(1_753_314_088_421),
             ));
+
             let custom = CustomData::new(
                 payload,
                 DataType::new(

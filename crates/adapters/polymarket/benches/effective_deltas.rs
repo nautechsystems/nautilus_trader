@@ -68,6 +68,7 @@ fn bench_snapshots(c: &mut Criterion) {
                 BatchSize::SmallInput,
             );
         });
+
         group.bench_with_input(
             BenchmarkId::new("ten_percent_resized", depth),
             &depth,
@@ -79,6 +80,7 @@ fn bench_snapshots(c: &mut Criterion) {
                 );
             },
         );
+
         group.bench_with_input(
             BenchmarkId::new("ten_percent_replaced", depth),
             &depth,
@@ -148,6 +150,7 @@ fn make_snapshot(
         } else {
             OrderSide::Sell
         };
+
         let offset = i64::try_from(index % depth).unwrap();
         let replace = change == SnapshotChange::Replace && index % 10 == 0;
         let price_mantissa = match (side, replace) {
@@ -156,11 +159,13 @@ fn make_snapshot(
             (OrderSide::Sell, false) => 5_001 + offset,
             (OrderSide::Sell, true) => 5_500 + offset,
         };
+
         let size_mantissa = if change == SnapshotChange::Resize && index % 10 == 0 {
             1_001 + offset
         } else {
             1_000 + offset
         };
+
         let flags = if index == depth * 2 - 1 {
             snapshot | RecordFlag::F_LAST as u8
         } else {

@@ -218,6 +218,7 @@ impl PyPolymarketDataLoader {
         if limit_per_type == Some(0) {
             return Err(to_pyvalue_err("limit_per_type must be greater than zero"));
         }
+
         let params = GetSearchParams {
             q: Some(query),
             events_status,
@@ -496,7 +497,6 @@ fn build_loader_from_details(
     validate_data_market_version(market.version.as_deref()).map_err(to_pyvalue_err)?;
     validate_data_market_version(details.version.as_deref()).map_err(to_pyvalue_err)?;
     validate_market_details(details, &market.condition_id)?;
-
     if market.version != details.version {
         return Err(to_pyvalue_err(
             "CLOB market protocol does not match Gamma market protocol",
@@ -581,6 +581,7 @@ fn validate_market_details(details: &ClobMarketResponse, condition_id: &str) -> 
             )));
         }
     }
+
     Ok(())
 }
 
@@ -673,6 +674,7 @@ mod tests {
                 assert!(actual.is_instance(&decimal).unwrap());
                 assert_eq!(actual.str().unwrap().to_str().unwrap(), expected);
             }
+
             let fee = market.get_item("feeSchedule").unwrap();
             assert_eq!(
                 fee.get_item("exponent")
@@ -702,10 +704,12 @@ mod tests {
             serde_json::from_str(include_str!("../../test_data/decimal_precision_event.json"))
                 .unwrap();
         event.markets = vec![market.clone()];
+
         let search = crate::http::models::SearchResponse {
             markets: Some(vec![market]),
             events: Some(vec![event]),
         };
+
         let clob_raw = include_str!("../../test_data/clob_market_response.json")
             .replace(
                 "\"max_spread\": 4.5",
@@ -728,6 +732,7 @@ mod tests {
             let market = event.get_item("markets").unwrap().get_item(0).unwrap();
             let details = serialize_to_py(py, &clob).unwrap();
             let decimal = py.import("decimal").unwrap().getattr("Decimal").unwrap();
+
             for (actual, expected) in [
                 (event.get_item("volume").unwrap(), "12345678901.123457"),
                 (
@@ -766,6 +771,7 @@ mod tests {
                 assert!(actual.is_instance(&decimal).unwrap());
                 assert_eq!(actual.str().unwrap().to_str().unwrap(), expected);
             }
+
             assert_eq!(
                 details
                     .bind(py)

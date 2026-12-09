@@ -67,7 +67,6 @@ impl PendingCancelTracker {
         // Submit registration must not check pending cancels between lookup and insertion
         let mut guard = self.client_order_ids.lock();
         let venue_order_id = lookup();
-
         if venue_order_id.is_none() {
             Self::record_command(&mut guard, client_order_id, causation_id);
         }

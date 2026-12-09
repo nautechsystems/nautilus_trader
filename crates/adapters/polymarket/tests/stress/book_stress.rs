@@ -278,7 +278,6 @@ async fn boundaries(args: &StressArgs, ids: &[InstrumentId]) -> String {
     // Unsubscribing a recovering book stops its replacement writes
     let id = ids[2];
     let attempts = start_held_recovery(&mut session, id).await;
-
     session
         .until(
             Duration::from_secs(60),
@@ -489,7 +488,6 @@ async fn select_markets(args: &StressArgs) -> HashMap<InstrumentId, String> {
         })
         .filter_map(|market| {
             let tokens = serde_json::from_str::<Vec<String>>(&market.clob_token_ids).ok()?;
-
             let token = if requested.is_empty() {
                 tokens.into_iter().next()?
             } else {
@@ -700,7 +698,6 @@ impl StressVenue for Polymarket {
         let sample = source.hash.and_then(|hash| {
             let comparable = comparable && source.comparable;
             self.oracle_skipped += usize::from(!comparable);
-
             if !comparable {
                 return None;
             }
@@ -1004,7 +1001,6 @@ impl PolymarketConnection {
     fn apply(&mut self, event: &Value) -> Option<(String, bool)> {
         let timestamp = event["timestamp"].as_str()?.parse::<u64>().ok()? * 1_000_000;
         let stale_snapshot = event["event_type"] == "book" && timestamp < self.position.0;
-
         let (key, snapshot, dump, hash) = match event["event_type"].as_str()? {
             "book" => {
                 let key = self.subscribed(event["asset_id"].as_str()?)?;
@@ -1028,7 +1024,6 @@ impl PolymarketConnection {
                     .filter(|change| change["asset_id"] == key.as_str())
                 {
                     let level = [(decimal(&change["price"]), decimal(&change["size"]))];
-
                     match change["side"].as_str()? {
                         "BUY" => book.apply(&level, &[]),
                         _ => book.apply(&[], &level),
@@ -1051,6 +1046,7 @@ impl PolymarketConnection {
 
         let comparable = advance_oracle_position(&mut self.position, timestamp, snapshot);
         let view = view_key(&key, snapshot);
+
         {
             let mut traces = self.wire.traces.lock();
             let trace = traces.entry(key.clone()).or_default();
@@ -1167,7 +1163,6 @@ impl WireConnection for PolymarketConnection {
             .filter(|asset| self.tokens.contains(asset))
             .collect::<Vec<_>>();
         let mut unsubscribes = self.wire.unsubscribes.lock();
-
         for key in &keys {
             *unsubscribes.entry(key.clone()).or_default() += 1;
         }
@@ -1186,7 +1181,6 @@ impl WireConnection for PolymarketConnection {
         }
 
         let mut frame = serde_json::from_str::<Value>(text).unwrap();
-
         let dump = match &mut frame {
             Value::Array(events) => events.iter_mut().find(|event| is_dump_of(event, key)),
             event => Some(event).filter(|event| is_dump_of(event, key)),

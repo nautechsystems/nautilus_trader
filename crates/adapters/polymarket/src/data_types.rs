@@ -158,6 +158,7 @@ mod tests {
             UnixNanos::from_millis(1_791_355_667_000),
             UnixNanos::from_millis(1_791_355_667_148),
         );
+
         let adjacent_encoded =
             serde_json::to_string(&adjacent).expect("serialize adjacent exact TWAP value");
 

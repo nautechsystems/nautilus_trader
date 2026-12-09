@@ -79,10 +79,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         load_ids: Some(vec![instrument_id]),
         ..Default::default()
     };
+
     let data_config = PolymarketDataClientConfig {
         instrument_config: Some(instrument_config.clone()),
         ..Default::default()
     };
+
     let data_factory = PolymarketDataClientFactory;
 
     // PolyGnosisSafe: POLYMARKET_PK is the EOA signer, POLYMARKET_FUNDER is the Gnosis Safe proxy
@@ -92,12 +94,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         instrument_config: Some(instrument_config),
         ..Default::default()
     };
+
     let exec_factory = PolymarketExecutionClientFactory;
 
     let log_config = LoggerConfig {
         stdout_level: LevelFilter::Info,
         ..Default::default()
     };
+
     let exec_engine_config = LiveExecutionEngineConfig {
         reconciliation_instrument_ids: Some(vec![instrument_id.to_string()]),
         open_check_interval_secs: Some(10.0),

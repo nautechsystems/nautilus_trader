@@ -85,6 +85,7 @@ pub(super) fn request_data(client: &PolymarketDataClient, request: RequestCustom
     let max_wait_secs = client.config.resolve_poll_max_wait_secs.max(grace_secs);
     let clob_public_client = client.clob_public_client.clone();
     let resolve_ctx = client.resolution_context();
+
     let future = async move {
         let mut summary = ResolveRequestSummary {
             requested_condition_ids: Vec::new(),
@@ -109,11 +110,13 @@ pub(super) fn request_data(client: &PolymarketDataClient, request: RequestCustom
                 );
             } else {
                 summary.used_watchlist_fallback = true;
+
                 let selection_mode = if resolve_poll_enabled {
                     ResolveWatchSelectionMode::ManualFallback
                 } else {
                     ResolveWatchSelectionMode::ManualAllEligible
                 };
+
                 let selection = collect_resolve_watch_selection(
                     &watchlist.read(),
                     clock.get_time_ns(),
@@ -169,9 +172,11 @@ pub(super) fn request_data(client: &PolymarketDataClient, request: RequestCustom
         );
 
         let ts_now = clock.get_time_ns();
+
         let payload = Arc::new(PolymarketResolveRequestSummaryData::from_summary(
             summary, ts_now,
         ));
+
         let custom = CustomData::new(payload, data_type.clone());
 
         let response = DataResponse::Data(CustomDataResponse::new(
@@ -200,6 +205,7 @@ pub(super) fn request_instruments(client: &PolymarketDataClient, request: Reques
     let Ok(recovery) = client.tick_recovery() else {
         return;
     };
+
     let sender = client.data_sender.clone();
     let http = client.provider.http_client().clone();
     let filters = client.provider.filters();
@@ -252,6 +258,7 @@ pub(super) fn request_instruments(client: &PolymarketDataClient, request: Reques
             let revision = state.tick_revision;
             let cached = Arc::clone(&instruments_cache.load());
             let closed = closed_condition_ids.lock().clone();
+
             let compose = |instrument: &InstrumentAny| {
                 let instrument =
                     instrument_response_definition(instrument.clone(), &snapshot, &cached, &closed);
@@ -262,6 +269,7 @@ pub(super) fn request_instruments(client: &PolymarketDataClient, request: Reques
                     })
                     .ok()
             };
+
             let mut effective: Vec<_> = candidates.iter().filter_map(compose).collect();
             let scoped: Vec<_> = explicit.iter().filter_map(compose).collect();
             drop(state);
@@ -273,7 +281,6 @@ pub(super) fn request_instruments(client: &PolymarketDataClient, request: Reques
 
             let state = instrument_update_state.lock();
             let terminal = closed_condition_ids.lock();
-
             if state.tick_revision == revision
                 && Arc::ptr_eq(&cached, &instruments_cache.load())
                 && *terminal == closed
@@ -283,6 +290,7 @@ pub(super) fn request_instruments(client: &PolymarketDataClient, request: Reques
         };
 
         let now_ns = clock.get_time_ns();
+
         let cached_count = if !publish || update_state.retired {
             0
         } else {
@@ -359,6 +367,7 @@ pub(super) fn request_instrument(
     let publish = start.is_none() && end.is_none();
     let params = request.params;
     let clock = client.clock;
+
     let future = async move {
         let condition_id = match extract_condition_id(&instrument_id) {
             Ok(cid) => cid,
@@ -495,6 +504,7 @@ pub(super) fn request_book_snapshot(
     let request_id = request.request_id;
     let params = request.params;
     let clock = client.clock;
+
     let future = async move {
         match clob_client
             .request_book_snapshot(instrument_id, &token_id, price_precision, size_precision)
@@ -549,6 +559,7 @@ pub(super) fn request_trades(
     let clock = client.clock;
     let start_nanos = datetime_to_unix_nanos(request.start);
     let end_nanos = datetime_to_unix_nanos(request.end);
+
     let future = async move {
         match data_api_client
             .request_trades(

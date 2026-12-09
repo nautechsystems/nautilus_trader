@@ -917,6 +917,7 @@ mod tests {
         let UserWsMessage::Order(order) = msg else {
             panic!("Expected UserWsMessage::Order");
         };
+
         assert_eq!(order.event_type, PolymarketEventType::Cancellation);
         assert_eq!(
             order.status.as_ref().map(|status| status.status),
@@ -980,6 +981,7 @@ mod tests {
         let msg: MarketWsMessage = load("ws_market_book_msg.json");
 
         assert!(matches!(msg, MarketWsMessage::Book(_)));
+
         if let MarketWsMessage::Book(snap) = msg {
             assert_eq!(snap.bids.len(), 2);
             assert_eq!(snap.asks.len(), 2);
@@ -1045,6 +1047,7 @@ mod tests {
         let msg: MarketWsMessage = load("ws_market_price_change_msg.json");
 
         assert!(matches!(msg, MarketWsMessage::PriceChange(_)));
+
         if let MarketWsMessage::PriceChange(quotes) = msg {
             assert_eq!(quotes.price_changes.len(), 1);
         }
@@ -1055,6 +1058,7 @@ mod tests {
         let msg: MarketWsMessage = load("ws_market_last_trade_msg.json");
 
         assert!(matches!(msg, MarketWsMessage::LastTradePrice(_)));
+
         if let MarketWsMessage::LastTradePrice(trade) = msg {
             assert_eq!(trade.price, "0.51");
         }
@@ -1065,6 +1069,7 @@ mod tests {
         let msg: MarketWsMessage = load("ws_market_tick_size_msg.json");
 
         assert!(matches!(msg, MarketWsMessage::TickSizeChange(_)));
+
         if let MarketWsMessage::TickSizeChange(change) = msg {
             assert_eq!(change.new_tick_size, "0.01");
             assert_eq!(change.old_tick_size, "0.1");
@@ -1078,6 +1083,7 @@ mod tests {
         let UserWsMessage::Order(order) = msg else {
             panic!("expected order message");
         };
+
         assert_eq!(
             order.asset_id,
             "10000000000000000000000000000000000000000000000000000000000000000000000000001"
@@ -1135,6 +1141,7 @@ mod tests {
             "type":"PLACEMENT",
             "timestamp":"1786179547008"
         }"#;
+
         let UserWsMessage::Order(order) = serde_json::from_str(json).unwrap() else {
             panic!("expected order message");
         };
@@ -1164,6 +1171,7 @@ mod tests {
         let msg: UserWsMessage = load("ws_user_trade_msg.json");
 
         assert!(matches!(msg, UserWsMessage::Trade(_)));
+
         if let UserWsMessage::Trade(trade) = msg {
             assert_eq!(trade.event_type, PolymarketEventType::Trade);
             assert_eq!(trade.status, PolymarketTradeStatus::Confirmed);
@@ -1348,6 +1356,7 @@ mod tests {
         let MarketWsMessage::NewMarket(nm) = msg else {
             panic!("expected new market message");
         };
+
         assert_eq!(nm.id, "market-001");
         assert_eq!(
             nm.question,
@@ -1415,6 +1424,7 @@ mod tests {
         let msg: MarketWsMessage = load("ws_market_resolved_msg.json");
 
         assert!(matches!(msg, MarketWsMessage::MarketResolved(_)));
+
         if let MarketWsMessage::MarketResolved(mr) = msg {
             assert_eq!(mr.id, "1031769");
             assert_eq!(mr.winning_outcome, "Yes");
@@ -1431,6 +1441,7 @@ mod tests {
         let msg: MarketWsMessage = load("ws_market_best_bid_ask_msg.json");
 
         assert!(matches!(msg, MarketWsMessage::BestBidAsk(_)));
+
         if let MarketWsMessage::BestBidAsk(bba) = msg {
             assert_eq!(bba.best_bid, "0.73");
             assert_eq!(bba.best_ask, "0.77");

@@ -543,6 +543,7 @@ fn poly_1271_contents_hash(order: &Order) -> B256 {
         order.metadata,
         order.builder,
     );
+
     keccak256(tuple.abi_encode())
 }
 
@@ -556,6 +557,7 @@ fn poly_1271_wallet_struct_hash(contents_hash: B256, deposit_wallet: Address) ->
         deposit_wallet,
         FixedBytes::<32>::ZERO,
     );
+
     keccak256(tuple.abi_encode())
 }
 
@@ -567,6 +569,7 @@ fn exchange_domain_separator(context: OrderSigningContext) -> B256 {
         U256::from(POLYGON_CHAIN_ID),
         context.contract,
     );
+
     keccak256(tuple.abi_encode())
 }
 
@@ -660,10 +663,12 @@ fn decimal_to_u256(d: Decimal, field: &str) -> Result<U256> {
     if normalized.scale() != 0 {
         return Err(Error::bad_request(format!("{field} must be an integer")));
     }
+
     let mantissa = normalized.mantissa();
     if mantissa < 0 {
         return Err(Error::bad_request(format!("{field} must be non-negative")));
     }
+
     Ok(U256::from(mantissa as u128))
 }
 
@@ -1361,6 +1366,7 @@ mod tests {
             private_key: String,
             vectors: Vec<Vector>,
         }
+
         #[derive(serde::Deserialize)]
         struct Vector {
             market_version: String,
@@ -1380,7 +1386,6 @@ mod tests {
         for vector in fixture.vectors {
             let context =
                 OrderSigningContext::new(Some(&vector.market_version), vector.neg_risk).unwrap();
-
             let role = if vector.signer_type == "SESSION_KEY" {
                 PolymarketSignerType::Session
             } else {

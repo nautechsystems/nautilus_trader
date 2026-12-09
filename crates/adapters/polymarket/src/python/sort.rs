@@ -47,6 +47,7 @@ pub fn py_polymarket_trade_sort_key(
         Some(value) => value.extract()?,
         None => 0,
     };
+
     let transaction_hash = extract_string(trade, "transaction_hash")?;
     let asset = extract_string(trade, "token_id")?;
     let side = extract_string(trade, "side")?;

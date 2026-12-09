@@ -292,16 +292,19 @@ async fn handle_get_orders(
     if let Some(r) = maybe_rate_limit(&state).await {
         return r;
     }
+
     let delay = state.get_orders_delay_secs.load(Ordering::Relaxed);
     if delay > 0 {
         tokio::time::sleep(Duration::from_secs(delay as u64)).await;
     }
+
     *state.last_headers.lock().await = extract_headers(&headers);
     state.orders_query_log.lock().await.push(params);
     let mut pages = state.orders_pages.lock().await;
     if let Some(page) = pages.pop_front() {
         return Json(page).into_response();
     }
+
     Json(load_json("http_open_orders_page.json")).into_response()
 }
 
@@ -313,12 +316,14 @@ async fn handle_get_trades(
     if let Some(r) = maybe_rate_limit(&state).await {
         return r;
     }
+
     *state.last_headers.lock().await = extract_headers(&headers);
     state.trades_query_log.lock().await.push(params);
     let mut pages = state.trades_pages.lock().await;
     if let Some(page) = pages.pop_front() {
         return Json(page).into_response();
     }
+
     Json(load_json("http_trades_page.json")).into_response()
 }
 
@@ -326,6 +331,7 @@ async fn handle_get_balance(State(state): State<TestServerState>, headers: Heade
     if let Some(r) = maybe_rate_limit(&state).await {
         return r;
     }
+
     *state.last_headers.lock().await = extract_headers(&headers);
     Json(state.balance_response.lock().await.clone()).into_response()
 }
@@ -337,6 +343,7 @@ async fn handle_update_balance(
 ) -> Response {
     *state.last_headers.lock().await = extract_headers(&headers);
     *state.last_path.lock().await = Some("/balance-allowance/update".to_string());
+
     if params.get("asset_type").map(String::as_str) == Some("COLLATERAL")
         && params.get("signature_type").map(String::as_str) == Some("0")
     {
@@ -354,11 +361,12 @@ async fn handle_post_order(
     if let Some(r) = maybe_rate_limit(&state).await {
         return r;
     }
-    *state.last_headers.lock().await = extract_headers(&headers);
 
+    *state.last_headers.lock().await = extract_headers(&headers);
     if let Ok(v) = serde_json::from_slice::<Value>(&body) {
         *state.last_body.lock().await = Some(v);
     }
+
     Json(load_json("http_order_response_ok.json")).into_response()
 }
 
@@ -370,11 +378,13 @@ async fn handle_post_orders(
     if let Some(r) = maybe_rate_limit(&state).await {
         return r;
     }
+
     *state.last_headers.lock().await = extract_headers(&headers);
 
     let Ok(value) = serde_json::from_slice::<Value>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+
     let response_count = value.as_array().map_or(0, Vec::len);
     *state.last_body.lock().await = Some(value);
     Json(Value::Array(vec![
@@ -392,11 +402,12 @@ async fn handle_delete_order(
     if let Some(r) = maybe_rate_limit(&state).await {
         return r;
     }
-    *state.last_headers.lock().await = extract_headers(&headers);
 
+    *state.last_headers.lock().await = extract_headers(&headers);
     if let Ok(v) = serde_json::from_slice::<Value>(&body) {
         *state.last_body.lock().await = Some(v);
     }
+
     Json(load_json("http_cancel_response_ok.json")).into_response()
 }
 
@@ -408,11 +419,12 @@ async fn handle_delete_orders(
     if let Some(r) = maybe_rate_limit(&state).await {
         return r;
     }
-    *state.last_headers.lock().await = extract_headers(&headers);
 
+    *state.last_headers.lock().await = extract_headers(&headers);
     if let Ok(v) = serde_json::from_slice::<Value>(&body) {
         *state.last_body.lock().await = Some(v);
     }
+
     Json(load_json("http_batch_cancel_response.json")).into_response()
 }
 
@@ -420,6 +432,7 @@ async fn handle_cancel_all(State(state): State<TestServerState>, headers: Header
     if let Some(r) = maybe_rate_limit(&state).await {
         return r;
     }
+
     *state.last_headers.lock().await = extract_headers(&headers);
     *state.last_body.lock().await = None;
     Json(load_json("http_batch_cancel_response.json")).into_response()
@@ -433,11 +446,12 @@ async fn handle_cancel_market(
     if let Some(r) = maybe_rate_limit(&state).await {
         return r;
     }
-    *state.last_headers.lock().await = extract_headers(&headers);
 
+    *state.last_headers.lock().await = extract_headers(&headers);
     if let Ok(v) = serde_json::from_slice::<Value>(&body) {
         *state.last_body.lock().await = Some(v);
     }
+
     Json(load_json("http_batch_cancel_response.json")).into_response()
 }
 
@@ -525,7 +539,6 @@ async fn handle_gamma_markets_keyset(
         .lock()
         .await
         .push(query_pairs(&uri));
-
     if uri.to_string().len() > 8192 {
         return StatusCode::URI_TOO_LONG.into_response();
     }
@@ -560,10 +573,12 @@ async fn handle_gamma_markets_with_clob_tokens(
         if let Some(v) = map.get(clob_ids) {
             return Some(Json(v.clone()).into_response());
         }
+
         // If specific clob_token_ids are requested but not in the map,
         // check all registered slug responses for matching token_ids
         return None;
     }
+
     None
 }
 
@@ -666,6 +681,7 @@ async fn handle_data_api_trades(
     if let Some(body) = state.data_api_trade_raw_responses.lock().await.pop_front() {
         return ([("content-type", "application/json")], body).into_response();
     }
+
     // The v2 condition feed ignores start/end bounds, so pages are served
     // verbatim from the queue and window filtering happens client-side.
     let all_trades = state.data_api_trade_pages.lock().await;
@@ -692,6 +708,7 @@ async fn handle_data_api_positions(
     if let Some((status, body)) = state.data_api_error_response.lock().await.clone() {
         return (status, Json(body)).into_response();
     }
+
     state
         .data_api_position_query_log
         .lock()
@@ -940,6 +957,7 @@ async fn test_authenticated_requests_reject_redirects(
     let destination_task = tokio::spawn(async move {
         axum::serve(destination, destination_router).await.unwrap();
     });
+
     let redirect_status = Arc::new(AtomicUsize::new(200));
     let response_status = redirect_status.clone();
     let origin_requests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
@@ -947,6 +965,7 @@ async fn test_authenticated_requests_reject_redirects(
     let origin_router = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
         let requests = requests.clone();
         let response_status = response_status.clone();
+
         async move {
             let response_body = match uri.path() {
                 "/data/trades" => json!({"data": [], "next_cursor": "LTE="}),
@@ -956,6 +975,7 @@ async fn test_authenticated_requests_reject_redirects(
                 }),
                 path => panic!("Unexpected request path: {path}"),
             };
+
             requests.lock().await.push((method, uri, headers, body));
             let status = StatusCode::from_u16(response_status.load(Ordering::SeqCst) as u16).unwrap();
             if status.is_redirection() {
@@ -969,6 +989,7 @@ async fn test_authenticated_requests_reject_redirects(
     let origin_task = tokio::spawn(async move {
         axum::serve(origin, origin_router).await.unwrap();
     });
+
     let client = create_clob_client(&addr);
     let private_key =
         EvmPrivateKey::new("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
@@ -977,6 +998,7 @@ async fn test_authenticated_requests_reject_redirects(
 
     for expected_status in [200, status] {
         redirect_status.store(usize::from(expected_status), Ordering::SeqCst);
+
         let result = match operation {
             "trades" => client
                 .get_trades(GetTradesParams::default())
@@ -999,6 +1021,7 @@ async fn test_authenticated_requests_reject_redirects(
                 } else {
                     derive_api_key(&private_key, 7, Some(&base_url)).await
                 };
+
                 result.map(|credentials| {
                     assert_eq!(credentials.api_key.expose_secret(), "new-api-key");
                     assert_eq!(credentials.secret.expose_secret(), TEST_API_SECRET_B64);
@@ -1018,11 +1041,13 @@ async fn test_authenticated_requests_reject_redirects(
             );
         }
     }
+
     origin_task.abort();
     destination_task.abort();
 
     let requests = origin_requests.lock().await;
     assert_eq!(requests.len(), 2);
+
     let (expected_method, expected_path) = match operation {
         "trades" => (Method::GET, "/data/trades"),
         "heartbeat" => (Method::POST, "/v1/heartbeats"),
@@ -1034,6 +1059,7 @@ async fn test_authenticated_requests_reject_redirects(
     for (method, uri, headers, body) in requests.iter() {
         assert_eq!(*method, expected_method);
         assert_eq!(uri.path(), expected_path);
+
         if operation == "heartbeat" {
             assert_eq!(
                 serde_json::from_slice::<Value>(body).unwrap(),
@@ -1042,7 +1068,9 @@ async fn test_authenticated_requests_reject_redirects(
         } else {
             assert_eq!(body.len(), 0);
         }
+
         let timestamp = headers["poly_timestamp"].to_str().unwrap();
+
         if matches!(operation, "trades" | "heartbeat") {
             assert_eq!(headers["poly_api_key"], "test_api_key");
             assert_eq!(headers["poly_passphrase"], "test_pass");
@@ -1220,6 +1248,7 @@ async fn test_cancel_market_orders_sends_market_param() {
         market: Some(market.to_string()),
         asset_id: None,
     };
+
     client.cancel_market_orders(params).await.unwrap();
 
     let body = state.last_body.lock().await;
@@ -1246,6 +1275,7 @@ async fn test_cancel_market_orders_sends_asset_id_without_market() {
         market: None,
         asset_id: Some(asset_id.to_string()),
     };
+
     client.cancel_market_orders(params).await.unwrap();
 
     assert_eq!(
@@ -1459,6 +1489,7 @@ async fn test_order_rate_limit_preserves_retry_after_and_is_definitive() {
     else {
         panic!("expected rate-limit error, was {error}");
     };
+
     assert_eq!(*endpoint, "/order");
     assert_eq!(*token_cost, 1);
     assert_eq!(*retry_after_ms, Some(2_000));
@@ -1503,6 +1534,7 @@ async fn test_order_rate_limit_without_signer_headers_is_unknown() {
     else {
         panic!("expected rate-limit error, was {error}");
     };
+
     assert_eq!(*endpoint, "/order");
     assert_eq!(*token_cost, 1);
     assert_eq!(*retry_after_ms, Some(2_000));
@@ -1530,6 +1562,7 @@ async fn test_batch_order_rate_limit_reports_entry_cost() {
     .unwrap();
     let order: PolymarketOrder =
         serde_json::from_value(load_json("http_signed_order.json")).unwrap();
+
     let orders = [
         (&order, PolymarketOrderType::GTC, false),
         (&order, PolymarketOrderType::GTC, false),
@@ -1548,6 +1581,7 @@ async fn test_batch_order_rate_limit_reports_entry_cost() {
     else {
         panic!("expected rate-limit error");
     };
+
     assert_eq!(endpoint, "/orders");
     assert_eq!(token_cost, 3);
     assert_eq!(retry_after_ms, Some(1_000));
@@ -1586,6 +1620,7 @@ async fn test_batch_cancel_rate_limit_reports_submitted_id_cost() {
     else {
         panic!("expected rate-limit error");
     };
+
     assert_eq!(endpoint, "/orders");
     assert_eq!(token_cost, 2);
     assert_eq!(retry_after_ms, Some(1_000));
@@ -1637,6 +1672,7 @@ async fn test_retry_after_delays_next_order_request() {
             .post_order(&retry_order, PolymarketOrderType::GTC, false)
             .await
     });
+
     tokio::task::yield_now().await;
     assert_eq!(*state.request_count.lock().await, 1);
 
@@ -1798,6 +1834,7 @@ async fn test_get_orders_errors_on_repeated_caller_cursor() {
 
     let addr = start_mock_server(state.clone()).await;
     let client = create_clob_client(&addr);
+
     let params = GetOrdersParams {
         next_cursor: Some("custom_cursor".to_string()),
         ..Default::default()
@@ -1874,6 +1911,7 @@ async fn test_get_trades_errors_on_repeated_caller_cursor() {
 
     let addr = start_mock_server(state.clone()).await;
     let client = create_clob_client(&addr);
+
     let params = GetTradesParams {
         next_cursor: Some("custom_cursor".to_string()),
         ..Default::default()
@@ -2232,11 +2270,13 @@ async fn test_load_all_with_gamma_query_filter() {
 
     let addr = start_mock_server(state.clone()).await;
     let http_client = create_gamma_domain_client(&addr);
+
     let filter = GammaQueryFilter::new(GetGammaMarketsParams {
         active: Some(true),
         volume_num_min: Some(dec!(1000)),
         ..Default::default()
     });
+
     let mut provider =
         PolymarketInstrumentProvider::with_filter(http_client, None, Arc::new(filter)).unwrap();
 
@@ -2421,6 +2461,7 @@ async fn test_provider_initialize_uses_instrument_config_event_slugs() {
 
     let addr = start_mock_server(state.clone()).await;
     let http_client = create_gamma_domain_client(&addr);
+
     let config = PolymarketInstrumentProviderConfig {
         event_slugs: Some(vec!["config-event".to_string()]),
         load_all: true,
@@ -2455,6 +2496,7 @@ async fn test_provider_initialize_uses_instrument_config_series_ids() {
 
     let addr = start_mock_server(state.clone()).await;
     let http_client = create_gamma_domain_client(&addr);
+
     let config = PolymarketInstrumentProviderConfig {
         series_ids: Some(vec![10684, 10192]),
         ..PolymarketInstrumentProviderConfig::default()
@@ -2503,6 +2545,7 @@ async fn test_provider_initialize_composes_series_ids_with_filters() {
 
     let addr = start_mock_server(state.clone()).await;
     let http_client = create_gamma_domain_client(&addr);
+
     let config = PolymarketInstrumentProviderConfig {
         series_ids: Some(vec![11312]),
         filters: Some(HashMap::from([("tag_id".to_string(), "84".to_string())])),
@@ -2535,6 +2578,7 @@ async fn test_fetch_configured_instruments_uses_rust_event_slug_builder_result()
         periods: 2,
         start_offset_periods: 0,
     };
+
     let event_slugs = event_slug_builder
         .build_event_slugs()
         .expect("event slugs should build");
@@ -2550,15 +2594,18 @@ async fn test_fetch_configured_instruments_uses_rust_event_slug_builder_result()
         let event = gamma_event_with_markets(&event_slug, std::slice::from_ref(&market));
         event_responses.insert(event_slug, json!([event]));
     }
+
     drop(event_responses);
 
     let addr = start_mock_server(state.clone()).await;
     let http_client = create_gamma_domain_client(&addr);
+
     let config = PolymarketInstrumentProviderConfig {
         event_slug_builder: Some(event_slug_builder),
         load_all: true,
         ..PolymarketInstrumentProviderConfig::default()
     };
+
     let instruments =
         nautilus_polymarket::providers::fetch_configured_instruments(&http_client, &config, &[])
             .await
@@ -2596,10 +2643,12 @@ async fn test_provider_initialize_composes_series_ids_with_registered_filters() 
 
     let addr = start_mock_server(state.clone()).await;
     let http_client = create_gamma_domain_client(&addr);
+
     let config = PolymarketInstrumentProviderConfig {
         series_ids: Some(vec![11312]),
         ..PolymarketInstrumentProviderConfig::default()
     };
+
     let mut provider = PolymarketInstrumentProvider::with_filter(
         http_client,
         Some(config),
@@ -2637,6 +2686,7 @@ async fn test_provider_initialize_bootstraps_from_filters_alone() {
 
     let addr = start_mock_server(state.clone()).await;
     let http_client = create_gamma_domain_client(&addr);
+
     let config = PolymarketInstrumentProviderConfig {
         filters: Some(HashMap::from([("tag_id".to_string(), "84".to_string())])),
         ..PolymarketInstrumentProviderConfig::default()
@@ -2741,10 +2791,12 @@ async fn test_provider_initialize_does_not_latch_filters_map_with_accept_only_fi
 
     let addr = start_mock_server(state.clone()).await;
     let http_client = create_gamma_domain_client(&addr);
+
     let config = PolymarketInstrumentProviderConfig {
         filters: Some(HashMap::from([("tag_id".to_string(), "84".to_string())])),
         ..PolymarketInstrumentProviderConfig::default()
     };
+
     let mut provider = PolymarketInstrumentProvider::with_filter(
         http_client,
         Some(config),
@@ -2805,6 +2857,7 @@ async fn test_provider_initialize_composes_filters_with_load_ids() {
 
     let addr = start_mock_server(state.clone()).await;
     let http_client = create_gamma_domain_client(&addr);
+
     let config = PolymarketInstrumentProviderConfig {
         filters: Some(HashMap::from([("tag_id".to_string(), "84".to_string())])),
         // Deliberately outside the filtered result so `load_ids` cannot short-circuit
@@ -2858,6 +2911,7 @@ async fn test_provider_load_does_not_mark_partial_scoped_store_initialized() {
 
     let addr = start_mock_server(state.clone()).await;
     let http_client = create_gamma_domain_client(&addr);
+
     let config = PolymarketInstrumentProviderConfig {
         series_ids: Some(vec![11312]),
         filters: Some(HashMap::from([("tag_id".to_string(), "84".to_string())])),
@@ -2906,6 +2960,7 @@ async fn test_provider_initialize_retries_scopes_after_series_failure() {
 
     let addr = start_mock_server(state.clone()).await;
     let http_client = create_gamma_domain_client(&addr);
+
     let config = PolymarketInstrumentProviderConfig {
         series_ids: Some(vec![11312]),
         filters: Some(HashMap::from([("tag_id".to_string(), "84".to_string())])),
@@ -2959,6 +3014,7 @@ async fn test_fetch_configured_instruments_uses_series_ids() {
 
     let addr = start_mock_server(state.clone()).await;
     let http_client = create_gamma_domain_client(&addr);
+
     let config = PolymarketInstrumentProviderConfig {
         series_ids: Some(vec![10684, 10192]),
         ..PolymarketInstrumentProviderConfig::default()
@@ -3013,10 +3069,12 @@ async fn test_fetch_configured_instruments_composes_filters_with_series_scope() 
 
     let addr = start_mock_server(state.clone()).await;
     let http_client = create_gamma_domain_client(&addr);
+
     let config = PolymarketInstrumentProviderConfig {
         series_ids: Some(vec![11312]),
         ..PolymarketInstrumentProviderConfig::default()
     };
+
     let filters: Vec<Arc<dyn InstrumentFilter>> = vec![Arc::new(TagFilter::from_tag_id(84))];
 
     let instruments = nautilus_polymarket::providers::fetch_configured_instruments(
@@ -3075,6 +3133,7 @@ async fn test_fetch_configured_instruments_composes_load_ids_with_series_scope()
 
     let addr = start_mock_server(state.clone()).await;
     let http_client = create_gamma_domain_client(&addr);
+
     let config = PolymarketInstrumentProviderConfig {
         series_ids: Some(vec![11312]),
         load_ids: Some(vec![InstrumentId::from(
@@ -3126,6 +3185,7 @@ async fn test_fetch_configured_instruments_load_ids_are_not_intersected_with_fil
 
     let addr = start_mock_server(state.clone()).await;
     let http_client = create_gamma_domain_client(&addr);
+
     let config = PolymarketInstrumentProviderConfig {
         filters: Some(HashMap::from([("tag_id".to_string(), "84".to_string())])),
         load_ids: Some(vec![InstrumentId::from(
@@ -3216,6 +3276,7 @@ async fn test_fetch_configured_instruments_keeps_series_rejected_by_registered_f
 
     let addr = start_mock_server(state.clone()).await;
     let http_client = create_gamma_domain_client(&addr);
+
     let config = PolymarketInstrumentProviderConfig {
         series_ids: Some(vec![11312]),
         ..PolymarketInstrumentProviderConfig::default()
@@ -3280,6 +3341,7 @@ async fn test_provider_initialize_merges_event_and_market_slug_scopes() {
 
     let addr = start_mock_server(state.clone()).await;
     let http_client = create_gamma_domain_client(&addr);
+
     let config = PolymarketInstrumentProviderConfig {
         event_slugs: Some(vec!["scope-event".to_string()]),
         market_slugs: Some(vec!["scope-direct-market".to_string()]),
@@ -3314,6 +3376,7 @@ async fn test_provider_initialize_reload_adds_new_scoped_instruments_without_cle
 
     let addr = start_mock_server(state.clone()).await;
     let http_client = create_gamma_domain_client(&addr);
+
     let config = PolymarketInstrumentProviderConfig {
         event_slugs: Some(vec!["rotation-event".to_string()]),
         load_all: true,
@@ -3432,6 +3495,7 @@ async fn test_gamma_event_fields_encode_exact_keyset_query() {
     let state = TestServerState::default();
     let addr = start_mock_server(state.clone()).await;
     let client = create_gamma_domain_client(&addr);
+
     let params = GetGammaEventsParams {
         active: Some(true),
         closed: Some(false),
@@ -3567,6 +3631,7 @@ async fn test_gamma_event_overlapping_tags_fail_before_http_request() {
     let state = TestServerState::default();
     let addr = start_mock_server(state.clone()).await;
     let client = create_gamma_domain_client(&addr);
+
     let params = GetGammaEventsParams {
         tag_id: Some(vec![10, 20]),
         exclude_tag_id: Some(vec![20, 30]),
@@ -3762,6 +3827,7 @@ async fn test_request_instruments_by_event_params_carries_composite_sports_game_
             let InstrumentAny::BinaryOption(binary) = instrument else {
                 panic!("Expected BinaryOption, was {instrument:?}");
             };
+
             binary
                 .info
                 .as_ref()
@@ -3919,11 +3985,11 @@ async fn test_load_ids_chunks_at_100_condition_ids() {
             "each chunk request must carry condition_ids"
         );
         chunk_sizes.push(ids.len());
-
         for id in ids {
             seen.insert(id.to_string());
         }
     }
+
     chunk_sizes.sort_by(|a, b| b.cmp(a));
     assert_eq!(chunk_sizes, vec![100, 100, 50]);
     assert_eq!(
@@ -3964,6 +4030,7 @@ async fn test_load_ids_preserves_caller_filters_in_each_chunk() {
 
     let log = state.gamma_markets_query_log.lock().await;
     assert_eq!(log.len(), 2, "150 ids should produce two chunks (100 + 50)");
+
     for entry in log.iter() {
         assert_eq!(entry.get("active").map(String::as_str), Some("true"));
         assert_eq!(entry.get("closed").map(String::as_str), Some("false"));
@@ -3989,8 +4056,10 @@ async fn test_fetch_gamma_markets_paginated_uses_100_per_page() {
                 )
             })
             .collect();
+
         json!(markets)
     };
+
     {
         let mut pages = state.gamma_markets_pages.lock().await;
         pages.push_back(json!({"markets": make_page(1, 100), "next_cursor": "cursor-1"}));
@@ -4000,6 +4069,7 @@ async fn test_fetch_gamma_markets_paginated_uses_100_per_page() {
 
     let addr = start_mock_server(state.clone()).await;
     let client = create_gamma_domain_client(&addr);
+
     let instruments = client
         .request_instruments_by_params(GetGammaMarketsParams {
             limit: Some(500),
@@ -4020,6 +4090,7 @@ async fn test_fetch_gamma_markets_paginated_uses_100_per_page() {
         .map(|entry| entry.get("after_cursor").map_or("", String::as_str))
         .collect();
     assert_eq!(cursors, vec!["", "cursor-1", "cursor-2"]);
+
     for entry in log.iter() {
         assert_eq!(entry.get("limit").map(String::as_str), Some("100"));
         assert!(!entry.contains_key("offset"));
@@ -4101,6 +4172,7 @@ async fn test_gamma_condition_ids_paginate_until_distinct_bound(
     let state = TestServerState::default();
     let first = gamma_market_with_slug("first", "0xfirst", ["31", "41"]);
     let second = gamma_market_with_slug("second", "0xsecond", ["32", "42"]);
+
     {
         let mut pages = state.gamma_markets_pages.lock().await;
         pages.push_back(json!({"markets": [first], "next_cursor": "cursor-1"}));
@@ -4199,6 +4271,7 @@ async fn test_gamma_instruments_record_market_closure_state(#[case] closed: bool
         let InstrumentAny::BinaryOption(binary) = instrument else {
             panic!("Expected BinaryOption, was {instrument:?}");
         };
+
         let info = binary.info.as_ref().expect("info should be present");
 
         assert_eq!(info.get_bool("closed"), Some(closed));
@@ -4247,6 +4320,7 @@ async fn test_fetch_gamma_markets_rejects_repeated_cursor() {
         "0xcondition_stuck_market",
         ["97300000000000000001", "97300000000000000002"],
     );
+
     {
         let mut pages = state.gamma_markets_pages.lock().await;
         pages.push_back(json!({
@@ -4258,6 +4332,7 @@ async fn test_fetch_gamma_markets_rejects_repeated_cursor() {
             "next_cursor": "stuck",
         }));
     }
+
     let addr = start_mock_server(state.clone()).await;
     let client = create_gamma_domain_client(&addr);
 
@@ -4290,6 +4365,7 @@ async fn test_fetch_gamma_markets_validates_progress_before_cap() {
         "0xcondition_retained_market",
         ["97500000000000000001", "97500000000000000002"],
     );
+
     {
         let mut pages = state.gamma_markets_pages.lock().await;
         pages.push_back(json!({
@@ -4301,6 +4377,7 @@ async fn test_fetch_gamma_markets_validates_progress_before_cap() {
             "next_cursor": "stuck",
         }));
     }
+
     let addr = start_mock_server(state.clone()).await;
     let client = create_gamma_domain_client(&addr);
 
@@ -4340,6 +4417,7 @@ async fn test_fetch_gamma_events_paginated_uses_next_cursor_and_500_limit() {
         "0xcondition_event_page_c",
         ["99000000000000000001", "99000000000000000002"],
     );
+
     {
         let mut pages = state.gamma_events_pages.lock().await;
         pages.push_back(json!({
@@ -4429,6 +4507,7 @@ async fn test_fetch_gamma_events_rejects_repeated_cursor() {
         ["98300000000000000001", "98300000000000000002"],
     );
     let event = gamma_event_with_markets("stuck-event", &[market]);
+
     {
         let mut pages = state.gamma_events_pages.lock().await;
         pages.push_back(json!({
@@ -4440,6 +4519,7 @@ async fn test_fetch_gamma_events_rejects_repeated_cursor() {
             "next_cursor": "stuck",
         }));
     }
+
     let addr = start_mock_server(state.clone()).await;
     let client = create_gamma_domain_client(&addr);
 
@@ -4524,6 +4604,7 @@ async fn test_load_all_with_event_params_filter() {
         featured: Some(true),
         ..Default::default()
     });
+
     let mut provider =
         PolymarketInstrumentProvider::with_filter(http_client, None, Arc::new(filter)).unwrap();
 
@@ -4601,10 +4682,12 @@ async fn test_load_filtered_deduplicates_overlapping_results() {
 
     // Composite filter: market slug + query params both return the same market
     let slug_filter = MarketSlugFilter::from_slugs(vec!["dedup-market".to_string()]);
+
     let query_filter = GammaQueryFilter::new(GetGammaMarketsParams {
         active: Some(true),
         ..Default::default()
     });
+
     let mut provider = PolymarketInstrumentProvider::with_filters(
         http_client,
         None,
@@ -5187,6 +5270,7 @@ fn data_api_page(data: &Value, page_index: usize, page_count: usize) -> Value {
     } else {
         None
     };
+
     json!({
         "data": data,
         "pagination": {
@@ -5310,6 +5394,7 @@ async fn test_request_trades_paginates_multiple_pages() {
             )
         })
         .collect::<Vec<_>>();
+
     state
         .data_api_trade_pages
         .lock()
@@ -5338,6 +5423,7 @@ async fn test_request_trades_paginates_multiple_pages() {
     assert_eq!(queries.len(), 2);
     assert!(!queries[0].contains_key("cursor"));
     assert_eq!(queries[1].get("cursor").map(String::as_str), Some("1"));
+
     for query in queries.iter() {
         assert_eq!(
             query.get("condition").map(String::as_str),
@@ -5510,6 +5596,7 @@ async fn test_request_trades_latest_limit_stops_after_enough_matching_trades() {
             )
         })
         .collect::<Vec<_>>();
+
     state
         .data_api_trade_pages
         .lock()
@@ -5740,6 +5827,7 @@ async fn test_request_trades_cap_counts_window_rows_for_end_only_walk() {
     // in-window pages: a raw-row cap would abort before the window and
     // return nothing, the window-matching cap reaches it.
     let end = 1_710_000_000_i64;
+
     let newer_page = |page: usize| {
         (0..1000)
             .map(|index| {
@@ -5752,6 +5840,7 @@ async fn test_request_trades_cap_counts_window_rows_for_end_only_walk() {
             })
             .collect::<Vec<_>>()
     };
+
     let window_page = |page: usize| {
         (0..1000)
             .map(|index| {
@@ -5764,6 +5853,7 @@ async fn test_request_trades_cap_counts_window_rows_for_end_only_walk() {
             })
             .collect::<Vec<_>>()
     };
+
     let pages = (0..11)
         .map(newer_page)
         .chain((0..12).map(window_page))
@@ -5804,6 +5894,7 @@ async fn test_request_trades_cap_counts_window_rows_for_end_only_walk() {
 async fn test_request_trades_start_bound_stops_when_whole_page_precedes_start() {
     let state = TestServerState::default();
     let token = "token_start_stop";
+
     let newest = (0..5)
         .map(|index| {
             make_data_api_trade(
@@ -5814,6 +5905,7 @@ async fn test_request_trades_start_bound_stops_when_whole_page_precedes_start() 
             )
         })
         .collect::<Vec<_>>();
+
     // Straddles the start bound: 1_710_000_005 is retained, the rest precede it.
     let straddling = (0..3)
         .map(|index| {
@@ -5825,6 +5917,7 @@ async fn test_request_trades_start_bound_stops_when_whole_page_precedes_start() 
             )
         })
         .collect::<Vec<_>>();
+
     let oldest = (0..5)
         .map(|index| {
             make_data_api_trade(
@@ -5835,6 +5928,7 @@ async fn test_request_trades_start_bound_stops_when_whole_page_precedes_start() 
             )
         })
         .collect::<Vec<_>>();
+
     // A trailing page proves the walk stopped on the all-older page rather
     // than on a terminal cursor.
     let trailing = (0..5)
@@ -5847,6 +5941,7 @@ async fn test_request_trades_start_bound_stops_when_whole_page_precedes_start() 
             )
         })
         .collect::<Vec<_>>();
+
     state.data_api_trade_pages.lock().await.extend([
         Value::Array(newest),
         Value::Array(straddling),
@@ -5901,6 +5996,7 @@ async fn test_request_trades_start_bound_stops_when_whole_page_precedes_start() 
 async fn test_request_trades_start_bound_returns_complete_results_across_pages() {
     let state = TestServerState::default();
     let token = "token_start_complete";
+
     // Newest-first pages spanning the start bound, plus an all-older tail.
     let page = |ts_start: i64, count: i64| {
         (0..count)
@@ -5914,6 +6010,7 @@ async fn test_request_trades_start_bound_returns_complete_results_across_pages()
             })
             .collect::<Vec<_>>()
     };
+
     state.data_api_trade_pages.lock().await.extend([
         Value::Array(page(1_710_000_020, 10)),
         Value::Array(page(1_710_000_010, 10)),
@@ -6601,12 +6698,10 @@ mod gamma {
         let router = Router::new().fallback(get(move |uri: axum::http::Uri| {
             let mut queries = received.lock();
             queries.push(uri.query().unwrap_or_default().to_string());
-
             let response = if queries.len() == 2 {
                 StatusCode::SERVICE_UNAVAILABLE.into_response()
             } else {
                 let key = if events { "events" } else { "markets" };
-
                 let row = if events {
                     serde_json::json!({"id": "event"})
                 } else {

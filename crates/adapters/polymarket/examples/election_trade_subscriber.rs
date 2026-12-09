@@ -123,6 +123,7 @@ impl DataActor for ElectionTradeSubscriber {
         for instrument_id in self.subscribed.clone() {
             self.unsubscribe_trades(instrument_id, client_id, None);
         }
+
         Ok(())
     }
 
@@ -183,6 +184,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         base: DataActorConfig::default(),
         client_id,
     };
+
     let actor = ElectionTradeSubscriber::new(actor_config);
 
     node.add_actor(actor)?;

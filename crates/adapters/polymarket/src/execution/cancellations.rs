@@ -43,6 +43,7 @@ impl PolymarketExecutionClient {
             .cache()
             .order(&cmd.client_order_id)
             .map(|o| o.clone());
+
         let order_ref = match &order {
             Some(o) => o,
             None => {
@@ -63,7 +64,6 @@ impl PolymarketExecutionClient {
         }
 
         let state = self.ws_dispatch_state.lock();
-
         if state.is_modifying(&cmd.client_order_id) {
             log::debug!(
                 "Cancel for {} deferred until its modification finishes",
@@ -105,6 +105,7 @@ impl PolymarketExecutionClient {
                         } else {
                             order_contexts.venue_order_id(&client_order_id)
                         };
+
                         (is_modifying, venue_order_id)
                     };
 
@@ -227,9 +228,11 @@ impl PolymarketExecutionClient {
                             );
                         }
                     }
+
                     return Err(anyhow::Error::new(e).context("cancel order failed"));
                 }
             }
+
             Ok(())
         });
     }
@@ -250,6 +253,7 @@ impl PolymarketExecutionClient {
                     cmd.instrument_id
                 )
             })?;
+
             Some(instrument.raw_symbol().to_string())
         };
 
@@ -396,6 +400,7 @@ impl PolymarketExecutionClient {
                 }
             }
         });
+
         anyhow::ensure!(spawned, "Polymarket execution client is shutting down");
 
         Ok(())
@@ -423,6 +428,7 @@ impl PolymarketExecutionClient {
             .iter()
             .map(|(_, order)| (order.client_order_id(), order.instrument_id()))
             .collect::<Vec<_>>();
+
         let Some(cancel_guard) =
             CancelCommandGuard::orders(self.ws_dispatch_state.clone(), &pending)
         else {
@@ -436,6 +442,7 @@ impl PolymarketExecutionClient {
                     Some(*command_id),
                 );
             }
+
             return;
         };
 
@@ -580,7 +587,6 @@ impl Drop for CancelCommandGuard {
     fn drop(&mut self) {
         let mut state = self.state.lock();
         state.finish_cancels(&self.client_order_ids);
-
         if let Some(instrument_id) = self.market {
             state.finish_market_cancel(instrument_id);
         }
@@ -708,7 +714,6 @@ pub(super) fn process_cancel_result(
 
     if let Some(reason_opt) = response.not_canceled.get(venue_order_id_str) {
         let reason = sanitize_error_text(reason_opt.as_deref().unwrap_or("unknown reason"));
-
         if reason.contains(CANCEL_ALREADY_DONE) {
             log::debug!(
                 "Cancel rejected for {}: {reason} - awaiting WS for terminal state",
@@ -944,6 +949,7 @@ mod tests {
             AccountType::Cash,
             Some(Currency::pUSD()),
         );
+
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         emitter.set_sender(sender);
         (emitter, receiver)
@@ -973,7 +979,6 @@ mod tests {
     ) {
         let (order, venue_order_id) = open_limit();
         let registry = OrderContextRegistry::default();
-
         if tracked {
             registry.register_context(venue_order_id, OrderContext::from(&order));
         }

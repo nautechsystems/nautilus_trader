@@ -64,6 +64,7 @@ fn price_change_batch() -> (PolymarketQuotes, AHashMap<Ustr, BookDeltaMeta>) {
     let asset_b = Ustr::from("0xTOKEN-B");
     let instrument_a = InstrumentId::from("A.POLYMARKET");
     let instrument_b = InstrumentId::from("B.POLYMARKET");
+
     let price_changes = [
         (asset_a, "0.007", PolymarketOrderSide::Buy, "20"),
         (asset_b, "0.997", PolymarketOrderSide::Buy, "20"),
@@ -83,6 +84,7 @@ fn price_change_batch() -> (PolymarketQuotes, AHashMap<Ustr, BookDeltaMeta>) {
         best_ask: None,
     })
     .collect();
+
     let metadata = AHashMap::from_iter([
         (
             asset_a,
@@ -121,7 +123,6 @@ fn dispatch_book_deltas(
     let mut resolved = Vec::with_capacity(quotes.price_changes.len());
     let mut groups: Vec<(BookDeltaMeta, Vec<&PolymarketQuote>)> = Vec::new();
     let mut group_indices = AHashMap::with_capacity(quotes.price_changes.len());
-
     for change in &quotes.price_changes {
         let meta = *metadata.get(&change.asset_id).unwrap();
         let group_index = match group_indices.get(&meta.instrument_id) {
@@ -133,6 +134,7 @@ fn dispatch_book_deltas(
                 index
             }
         };
+
         groups[group_index].1.push(change);
         resolved.push((group_index, meta, change));
     }
@@ -176,6 +178,7 @@ fn bench_price_change_dispatch(c: &mut Criterion) {
             ));
         });
     });
+
     group.finish();
 }
 
@@ -189,9 +192,11 @@ fn bench_book_deltas(c: &mut Criterion) {
     group.bench_function("book_deltas", |b| {
         b.iter(|| {
             let msg = MarketWsMessage::parse(black_box(fixtures::MARKET_PRICE_CHANGE)).unwrap();
+
             let MarketWsMessage::PriceChange(quotes) = msg else {
                 unreachable!()
             };
+
             let asset_id = quotes.price_changes[0].asset_id;
             let instrument = instruments.get(&asset_id).unwrap();
             let changes = [&quotes.price_changes[0]];
@@ -211,6 +216,7 @@ fn bench_book_deltas(c: &mut Criterion) {
             black_box(deltas);
         });
     });
+
     group.finish();
 }
 
@@ -224,15 +230,18 @@ fn bench_book_snapshot(c: &mut Criterion) {
     group.bench_function("book_snapshot", |b| {
         b.iter(|| {
             let msg = MarketWsMessage::parse(black_box(fixtures::MARKET_BOOK)).unwrap();
+
             let MarketWsMessage::Book(snap) = msg else {
                 unreachable!()
             };
+
             let instrument = instruments.get(&snap.asset_id).unwrap();
             let deltas =
                 parse_book_snapshot(&snap, instrument.id(), px_prec, sz_prec, ts_init).unwrap();
             black_box(deltas);
         });
     });
+
     group.finish();
 }
 
@@ -246,9 +255,11 @@ fn bench_quote_from_snapshot(c: &mut Criterion) {
     group.bench_function("quote_from_snapshot", |b| {
         b.iter(|| {
             let msg = MarketWsMessage::parse(black_box(fixtures::MARKET_BOOK)).unwrap();
+
             let MarketWsMessage::Book(snap) = msg else {
                 unreachable!()
             };
+
             let instrument = instruments.get(&snap.asset_id).unwrap();
             let quote = parse_quote_from_snapshot(
                 &snap,
@@ -263,6 +274,7 @@ fn bench_quote_from_snapshot(c: &mut Criterion) {
             black_box(quote);
         });
     });
+
     group.finish();
 }
 
@@ -276,9 +288,11 @@ fn bench_quote_from_price_change(c: &mut Criterion) {
     group.bench_function("quote_from_price_change", |b| {
         b.iter(|| {
             let msg = MarketWsMessage::parse(black_box(fixtures::MARKET_PRICE_CHANGE)).unwrap();
+
             let MarketWsMessage::PriceChange(quotes) = msg else {
                 unreachable!()
             };
+
             let change = &quotes.price_changes[0];
             let instrument = instruments.get(&change.asset_id).unwrap();
             let ts_event = parse_timestamp_ms(&quotes.timestamp).unwrap();
@@ -297,6 +311,7 @@ fn bench_quote_from_price_change(c: &mut Criterion) {
             black_box(quote);
         });
     });
+
     group.finish();
 }
 
@@ -312,9 +327,11 @@ fn bench_quote_from_best_bid_ask(c: &mut Criterion) {
     group.bench_function("quote_from_best_bid_ask", |b| {
         b.iter(|| {
             let msg = MarketWsMessage::parse(black_box(fixtures::MARKET_BEST_BID_ASK)).unwrap();
+
             let MarketWsMessage::BestBidAsk(bba) = msg else {
                 unreachable!()
             };
+
             let instrument = instruments.get(&bba.asset_id).unwrap();
             let ts_event = parse_timestamp_ms(&bba.timestamp).unwrap();
             let quote = parse_quote_from_best_bid_ask(
@@ -333,6 +350,7 @@ fn bench_quote_from_best_bid_ask(c: &mut Criterion) {
             black_box(quote);
         });
     });
+
     group.finish();
 }
 
@@ -346,15 +364,18 @@ fn bench_trades(c: &mut Criterion) {
     group.bench_function("trades", |b| {
         b.iter(|| {
             let msg = MarketWsMessage::parse(black_box(fixtures::MARKET_LAST_TRADE)).unwrap();
+
             let MarketWsMessage::LastTradePrice(trade) = msg else {
                 unreachable!()
             };
+
             let instrument = instruments.get(&trade.asset_id).unwrap();
             let tick =
                 parse_trade_tick(&trade, instrument.id(), px_prec, sz_prec, ts_init).unwrap();
             black_box(tick);
         });
     });
+
     group.finish();
 }
 
@@ -387,6 +408,7 @@ fn bench_order_event(c: &mut Criterion) {
             black_box(report);
         });
     });
+
     group.finish();
 }
 
@@ -423,6 +445,7 @@ fn bench_order_fill(c: &mut Criterion) {
             black_box(report);
         });
     });
+
     group.finish();
 }
 
@@ -439,6 +462,7 @@ fn bench_order_fill_maker(c: &mut Criterion) {
         b.iter(|| {
             let trade: PolymarketTradeReport =
                 serde_json::from_str(black_box(fixtures::HTTP_TRADE_REPORT)).unwrap();
+
             let reports: Vec<_> = trade
                 .maker_orders
                 .iter()
@@ -461,9 +485,11 @@ fn bench_order_fill_maker(c: &mut Criterion) {
                     .expect("benchmark fixture commission is representable")
                 })
                 .collect();
+
             black_box(reports);
         });
     });
+
     group.finish();
 }
 

@@ -193,6 +193,7 @@ async fn authorize(
     state.key = Some(
         json!({"address": SESSION, "scopes":["CLOB"], "valid_until": body["validUntil"].as_str().unwrap().parse::<u64>().unwrap()}),
     );
+
     (
         StatusCode::OK,
         Json(json!({"status":"SUBMITTED","transactionId":"tx-1"})),
@@ -231,6 +232,7 @@ async fn list(State(state): State<Shared>, headers: HeaderMap) -> (StatusCode, J
 
     if state.transient_reads > 0 {
         state.transient_reads -= 1;
+
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error":"retry"})),

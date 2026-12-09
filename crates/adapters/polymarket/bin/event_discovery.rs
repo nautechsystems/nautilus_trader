@@ -60,6 +60,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tag.id,
         );
     }
+
     println!("\nTotal: {} tags\n", tags.len());
 
     // ---- Step 2: Query events with full params via raw HTTP client ----
@@ -180,6 +181,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for (i, instrument) in instruments.into_iter().enumerate().take(30) {
         let id = Instrument::id(instrument);
+
         let expiration = Instrument::expiration_ns(instrument).map_or("N/A".to_string(), |ns| {
             ns.to_datetime_utc()
                 .strftime("%Y-%m-%d %H:%M UTC")
