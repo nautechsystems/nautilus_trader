@@ -102,77 +102,39 @@ impl LiveExecutionClient {
         }
     }
 
-    #[expect(
-        clippy::await_holding_refcell_ref,
-        reason = "live report polling runs on the single-threaded node runtime"
-    )]
     pub(crate) async fn collect_order_status_report(
         &self,
         cmd: &GenerateOrderStatusReport,
     ) -> anyhow::Result<CollectedReport<Option<OrderStatusReport>>> {
         let task = self.client.borrow().generate_order_status_report_task(cmd);
-        if let Some(task) = task {
-            return self.collect_report(task).await;
-        }
-
-        log::debug!("{} collects single-order reports inline", self.client_id);
-        let guard = self.reserve_report_task().await?;
-        let result = { self.client.borrow().generate_order_status_report(cmd).await };
-        let guard = Rc::new(guard);
-        Ok(Self::complete_inline_report(guard, result))
+        self.collect_report_or_inline(task, "single-order reports", async |client| {
+            client.generate_order_status_report(cmd).await
+        })
+        .await
     }
 
-    #[expect(
-        clippy::await_holding_refcell_ref,
-        reason = "live report polling runs on the single-threaded node runtime"
-    )]
     pub(crate) async fn collect_order_status_reports(
         &self,
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<CollectedReport<Vec<OrderStatusReport>>> {
         let task = self.client.borrow().generate_order_status_reports_task(cmd);
-        if let Some(task) = task {
-            return self.collect_report(task).await;
-        }
-
-        log::debug!("{} collects bulk order reports inline", self.client_id);
-        let guard = self.reserve_report_task().await?;
-
-        let result = {
-            self.client
-                .borrow()
-                .generate_order_status_reports(cmd)
-                .await
-        };
-
-        let guard = Rc::new(guard);
-        Ok(Self::complete_inline_report(guard, result))
+        self.collect_report_or_inline(task, "bulk order reports", async |client| {
+            client.generate_order_status_reports(cmd).await
+        })
+        .await
     }
 
-    #[expect(
-        clippy::await_holding_refcell_ref,
-        reason = "live report polling runs on the single-threaded node runtime"
-    )]
     pub(crate) async fn collect_fill_reports(
         &self,
         cmd: GenerateFillReports,
     ) -> anyhow::Result<CollectedReport<Vec<FillReport>>> {
         let task = self.client.borrow().generate_fill_reports_task(&cmd);
-        if let Some(task) = task {
-            return self.collect_report(task).await;
-        }
-
-        log::debug!("{} collects fill reports inline", self.client_id);
-        let guard = self.reserve_report_task().await?;
-        let result = { self.client.borrow().generate_fill_reports(cmd).await };
-        let guard = Rc::new(guard);
-        Ok(Self::complete_inline_report(guard, result))
+        self.collect_report_or_inline(task, "fill reports", async move |client| {
+            client.generate_fill_reports(cmd).await
+        })
+        .await
     }
 
-    #[expect(
-        clippy::await_holding_refcell_ref,
-        reason = "live report polling runs on the single-threaded node runtime"
-    )]
     pub(crate) async fn collect_position_status_reports(
         &self,
         cmd: &GeneratePositionStatusReports,
@@ -182,22 +144,30 @@ impl LiveExecutionClient {
             .borrow()
             .generate_position_status_reports_task(cmd);
 
+        self.collect_report_or_inline(task, "position reports", async |client| {
+            client.generate_position_status_reports(cmd).await
+        })
+        .await
+    }
+
+    #[expect(
+        clippy::await_holding_refcell_ref,
+        reason = "live report polling runs on the single-threaded node runtime"
+    )]
+    async fn collect_report_or_inline<T: 'static>(
+        &self,
+        task: Option<ExecutionReportTask<T>>,
+        kind: &str,
+        collect_inline: impl AsyncFnOnce(&dyn ExecutionClient) -> anyhow::Result<T>,
+    ) -> anyhow::Result<CollectedReport<T>> {
         if let Some(task) = task {
             return self.collect_report(task).await;
         }
 
-        log::debug!("{} collects position reports inline", self.client_id);
+        log::debug!("{} collects {kind} inline", self.client_id);
         let guard = self.reserve_report_task().await?;
-
-        let result = {
-            self.client
-                .borrow()
-                .generate_position_status_reports(cmd)
-                .await
-        };
-
-        let guard = Rc::new(guard);
-        Ok(Self::complete_inline_report(guard, result))
+        let result = collect_inline(self.client.borrow().as_ref()).await;
+        Ok(Self::complete_inline_report(Rc::new(guard), result))
     }
 
     async fn collect_report<T>(
@@ -1131,6 +1101,19 @@ mod tests {
             std::task::Poll::Ready(())
         })
         .await;
+
+        let competing_command = GenerateOrderStatusReportBuilder::default()
+            .ts_init(23.into())
+            .build()
+            .unwrap();
+        let error = client
+            .generate_order_status_report(&competing_command)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "REPORT report collection is already running"
+        );
 
         let receipt = if worker {
             drop(collection);

@@ -2647,59 +2647,15 @@ impl ExecutionManager {
                 continue;
             }
 
-            let responsible_clients = match check.client_coverage.get(&client_order_id) {
-                Some(ReportClientCoverage::Resolved(responsible_clients))
-                    if !responsible_clients.is_empty() =>
-                {
-                    responsible_clients
-                }
-                coverage if self.order_coverage_warnings.insert(client_order_id) => {
-                    let reason = match coverage {
-                        Some(ReportClientCoverage::Unavailable(_)) => {
-                            "cached execution client excludes the instrument from targeted status queries"
-                        }
-                        _ => "responsible execution client coverage is unresolved",
-                    };
-
-                    log::warn!("Skipping order reconciliation for {client_order_id}: {reason}");
-                    continue;
-                }
-                _ => continue,
+            let Some(responsible_clients) = self.missing_order_query_clients(
+                client_order_id,
+                check,
+                queried_clients,
+                failed_clients,
+            ) else {
+                continue;
             };
 
-            let missing_clients = responsible_clients
-                .difference(queried_clients)
-                .copied()
-                .collect::<IndexSet<_>>();
-
-            if !missing_clients.is_empty() {
-                if self.order_coverage_warnings.insert(client_order_id) {
-                    log::warn!(
-                        "Skipping order reconciliation for {client_order_id}: responsible execution clients were not queried: {missing_clients:?}"
-                    );
-                }
-
-                continue;
-            }
-
-            let failed_responsible_clients = responsible_clients
-                .intersection(failed_clients)
-                .copied()
-                .collect::<IndexSet<_>>();
-
-            if !failed_responsible_clients.is_empty() {
-                if !self.config.open_check_open_only
-                    || self.order_coverage_warnings.insert(client_order_id)
-                {
-                    log::warn!(
-                        "Skipping order reconciliation for {client_order_id}: failed to query responsible execution clients: {failed_responsible_clients:?}"
-                    );
-                }
-
-                continue;
-            }
-
-            self.order_coverage_warnings.shift_remove(&client_order_id);
             if let Some(order) = self.prepare_missing_order_query(client_order_id) {
                 targeted_candidates.push(TargetedOrderCandidate {
                     order,
@@ -2715,6 +2671,69 @@ impl ExecutionManager {
             events,
             targeted_queries,
         }
+    }
+
+    fn missing_order_query_clients<'a>(
+        &mut self,
+        client_order_id: ClientOrderId,
+        check: &'a OpenOrderReportCheck,
+        queried_clients: &IndexSet<ClientId>,
+        failed_clients: &IndexSet<ClientId>,
+    ) -> Option<&'a IndexSet<ClientId>> {
+        let responsible_clients = match check.client_coverage.get(&client_order_id) {
+            Some(ReportClientCoverage::Resolved(responsible_clients))
+                if !responsible_clients.is_empty() =>
+            {
+                responsible_clients
+            }
+            coverage if self.order_coverage_warnings.insert(client_order_id) => {
+                let reason = match coverage {
+                    Some(ReportClientCoverage::Unavailable(_)) => {
+                        "cached execution client excludes the instrument from targeted status queries"
+                    }
+                    _ => "responsible execution client coverage is unresolved",
+                };
+
+                log::warn!("Skipping order reconciliation for {client_order_id}: {reason}");
+                return None;
+            }
+            _ => return None,
+        };
+
+        let missing_clients = responsible_clients
+            .difference(queried_clients)
+            .copied()
+            .collect::<IndexSet<_>>();
+
+        if !missing_clients.is_empty() {
+            if self.order_coverage_warnings.insert(client_order_id) {
+                log::warn!(
+                    "Skipping order reconciliation for {client_order_id}: responsible execution clients were not queried: {missing_clients:?}"
+                );
+            }
+
+            return None;
+        }
+
+        let failed_responsible_clients = responsible_clients
+            .intersection(failed_clients)
+            .copied()
+            .collect::<IndexSet<_>>();
+
+        if !failed_responsible_clients.is_empty() {
+            if !self.config.open_check_open_only
+                || self.order_coverage_warnings.insert(client_order_id)
+            {
+                log::warn!(
+                    "Skipping order reconciliation for {client_order_id}: failed to query responsible execution clients: {failed_responsible_clients:?}"
+                );
+            }
+
+            return None;
+        }
+
+        self.order_coverage_warnings.shift_remove(&client_order_id);
+        Some(responsible_clients)
     }
 
     fn plan_targeted_order_queries(
@@ -4830,8 +4849,6 @@ impl ExecutionManager {
         self.confirm_submitted_report(report);
         let mut events = Vec::new();
         let mut working = order.clone();
-        let mut sorted_fills: Vec<&FillReport> = fills.to_vec();
-        sorted_fills.sort_by_key(|f| f.ts_event);
 
         let ts_now = self.clock.borrow().timestamp_ns();
         if matches!(
@@ -4847,7 +4864,7 @@ impl ExecutionManager {
             }
         }
 
-        let requires_snapshot_projection = !sorted_fills.is_empty()
+        let requires_snapshot_projection = !fills.is_empty()
             || is_snapshot
                 && (report.order_status == OrderStatus::Voided
                     || report.filled_qty < working.filled_qty()
@@ -4877,29 +4894,10 @@ impl ExecutionManager {
             events.push(event);
         }
 
-        if let Some(inst) = instrument {
-            for fill in sorted_fills {
-                let Some((event, fill_key)) =
-                    self.create_order_fill(&working, fill, inst, &fill_queue.pending_fill_keys)
-                else {
-                    continue;
-                };
-
-                if let Err(e) = working.apply(OrderEventAny::Filled(event.clone())) {
-                    if self.applied_fill_key(&event) == Some(fill_key) {
-                        self.fills_processed.mark(fill_key);
-                        continue;
-                    }
-
-                    log::warn!(
-                        "Cannot project reconciliation fill for {}: {e}",
-                        order.client_order_id()
-                    );
-                    return events;
-                }
-
-                fill_queue.push(&mut events, event, fill_key);
-            }
+        if let Some(instrument) = instrument
+            && !self.project_order_fills(&mut working, fills, instrument, fill_queue, &mut events)
+        {
+            return events;
         }
 
         // Continuous reports can precede streamed fills; only snapshots can reverse fills
@@ -4966,6 +4964,42 @@ impl ExecutionManager {
         }
 
         events
+    }
+
+    fn project_order_fills(
+        &mut self,
+        order: &mut OrderAny,
+        fills: &[&FillReport],
+        instrument: &InstrumentAny,
+        fill_queue: &mut ReconciliationFillQueue,
+        events: &mut Vec<OrderEventAny>,
+    ) -> bool {
+        let mut sorted_fills = fills.to_vec();
+        sorted_fills.sort_by_key(|fill| fill.ts_event);
+        for fill in sorted_fills {
+            let Some((event, fill_key)) =
+                self.create_order_fill(order, fill, instrument, &fill_queue.pending_fill_keys)
+            else {
+                continue;
+            };
+
+            if let Err(e) = order.apply(OrderEventAny::Filled(event.clone())) {
+                if self.applied_fill_key(&event) == Some(fill_key) {
+                    self.fills_processed.mark(fill_key);
+                    continue;
+                }
+
+                log::warn!(
+                    "Cannot project reconciliation fill for {}: {e}",
+                    order.client_order_id()
+                );
+                return false;
+            }
+
+            fill_queue.push(events, event, fill_key);
+        }
+
+        true
     }
 
     fn resolve_synthetic_order_retry(
@@ -6965,6 +6999,57 @@ mod tests {
         );
         assert!(replay.is_empty());
         assert_eq!(retry_client.seen(), None);
+    }
+
+    #[rstest]
+    fn test_cached_reconciliation_projects_earliest_fill_before_rejected_fill() {
+        let (mut manager, _cache, order, mut report, instrument) = cached_commission_fixtures();
+        report.order_status = OrderStatus::PartiallyFilled;
+        report.filled_qty = Quantity::from("6.0");
+        report.ts_last = UnixNanos::from(4);
+
+        let [later, earlier] = [("T-LATER", "101.0", 3), ("T-EARLIER", "99.0", 2)].map(
+            |(trade_id, price, timestamp)| {
+                FillReport::new(
+                    report.account_id,
+                    report.instrument_id,
+                    report.venue_order_id,
+                    TradeId::from(trade_id),
+                    OrderSide::Buy,
+                    order.quantity(),
+                    Price::from(price),
+                    Money::from("0.25 USDT"),
+                    LiquiditySide::Taker,
+                    report.client_order_id,
+                    None,
+                    UnixNanos::from(timestamp),
+                    UnixNanos::from(timestamp),
+                    None,
+                )
+            },
+        );
+
+        let mut fill_queue = ReconciliationFillQueue::default();
+
+        let events = manager.reconcile_order_with_fills(
+            true,
+            &order,
+            &report,
+            &[&later, &earlier],
+            Some(&instrument),
+            &mut fill_queue,
+            None,
+        );
+
+        let [OrderEventAny::Filled(fill)] = events.as_slice() else {
+            panic!("Expected only the earliest fill, received {events:?}");
+        };
+
+        assert_eq!(fill.trade_id, earlier.trade_id);
+        assert_eq!(fill.ts_event, earlier.ts_event);
+        assert_eq!(fill.last_qty, earlier.last_qty);
+        assert_eq!(fill.last_px, earlier.last_px);
+        assert_eq!(fill.commission, Some(earlier.commission));
     }
 
     #[rstest]

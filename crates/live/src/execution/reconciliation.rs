@@ -662,7 +662,7 @@ pub(super) fn create_orphan_fill_order_report(
     fills: &[&FillReport],
     instrument: &InstrumentAny,
 ) -> anyhow::Result<OrderStatusReport> {
-    let Some(first) = fills.first() else {
+    let Some((first, remaining)) = fills.split_first() else {
         anyhow::bail!("fill group is empty");
     };
 
@@ -670,7 +670,11 @@ pub(super) fn create_orphan_fill_order_report(
         .venue_position_id
         .ok_or_else(|| anyhow::anyhow!("venue position ID is missing"))?;
 
-    for fill in fills.iter().skip(1) {
+    let mut ts_accepted = first.ts_event;
+    let mut ts_last = first.ts_event;
+    let mut ts_init = first.ts_init;
+
+    for fill in remaining {
         anyhow::ensure!(
             fill.account_id == first.account_id,
             "account ID differs across fill group"
@@ -695,6 +699,10 @@ pub(super) fn create_orphan_fill_order_report(
             fill.venue_position_id == first.venue_position_id,
             "venue position ID differs across fill group"
         );
+
+        ts_accepted = ts_accepted.min(fill.ts_event);
+        ts_last = ts_last.max(fill.ts_event);
+        ts_init = ts_init.max(fill.ts_init);
     }
 
     anyhow::ensure!(
@@ -734,24 +742,6 @@ pub(super) fn create_orphan_fill_order_report(
     let avg_px = notional
         .checked_div(quantity)
         .ok_or_else(|| anyhow::anyhow!("fill group average price is not representable"))?;
-
-    let ts_accepted = fills
-        .iter()
-        .map(|fill| fill.ts_event)
-        .min()
-        .expect("non-empty fill group");
-
-    let ts_last = fills
-        .iter()
-        .map(|fill| fill.ts_event)
-        .max()
-        .expect("non-empty fill group");
-
-    let ts_init = fills
-        .iter()
-        .map(|fill| fill.ts_init)
-        .max()
-        .expect("non-empty fill group");
 
     let report = OrderStatusReport::new(
         first.account_id,

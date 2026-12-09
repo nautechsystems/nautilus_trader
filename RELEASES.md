@@ -107,6 +107,7 @@ Released on TBD (UTC).
 - Reduced allocations in trading command dispatch, backtest queue draining, and initial order event lookup
 - Reduced allocations in queued callback dispatch
 - Reduced stack use for empty callback drains
+- Refined live execution report collection, missing-order checks, and fill reconciliation
 - Optimized backtest `LAST` and `MID` bar execution by skipping unused trade ID generation
 - Optimized backtest command settlement by skipping empty callback drains
 - Optimized in-order queued callback insertion
