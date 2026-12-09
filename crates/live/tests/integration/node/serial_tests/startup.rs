@@ -446,6 +446,7 @@ async fn test_run_drains_execution_events_from_cancelled_start_on_ingress_failur
 
 #[rstest]
 #[case::connection("timeout_connection", |config: &mut LiveNodeConfig, duration| config.timeout_connection = duration)]
+#[case::reconciliation("timeout_reconciliation", |config: &mut LiveNodeConfig, duration| config.timeout_reconciliation = duration)]
 #[case::disconnection("timeout_disconnection", |config: &mut LiveNodeConfig, duration| config.timeout_disconnection = duration)]
 #[case::post_stop("delay_post_stop", |config: &mut LiveNodeConfig, duration| config.delay_post_stop = duration)]
 fn test_node_build_rejects_overflowing_lifecycle_deadline(

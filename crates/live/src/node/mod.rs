@@ -4720,9 +4720,9 @@ mod tests {
             QueueStateTransition {
                 channel: SystemChannel::ExecCommands,
                 condition: QueueCondition::Slow,
-                state: QueueState::Triggered,
-                queue_depth: 17,
-                mean_dispatch_ns: 23,
+                state: QueueState::Cleared,
+                queue_depth: 5,
+                mean_dispatch_ns: 11,
             },
         ];
 
@@ -5737,13 +5737,20 @@ mod tests {
 
         let mut report_a = report_b.clone();
         report_a.trade_id = TradeId::from("T-POSITION-FILLS-A");
+        let mut report_c = report_b.clone();
+        report_c.trade_id = TradeId::from("T-POSITION-FILLS-C");
+        report_c.ts_event = UnixNanos::from(1_250);
         let commands = Rc::new(RefCell::new(Vec::new()));
 
         let client = LiveExecutionClient::new(Box::new(FillReportClient {
             client_id,
             account_id,
             venue: instrument_id.venue,
-            outcome: FillReportClientOutcome::Reports(vec![report_b.clone(), report_a.clone()]),
+            outcome: FillReportClientOutcome::Reports(vec![
+                report_b.clone(),
+                report_c.clone(),
+                report_a.clone(),
+            ]),
             commands,
         }));
 
@@ -5771,8 +5778,10 @@ mod tests {
         .await
         .finish();
 
-        assert_eq!(result.keys().copied().collect::<Vec<_>>(), vec![key]);
-        assert_eq!(result, IndexMap::from([(key, vec![report_a, report_b])]));
+        assert_eq!(
+            result,
+            IndexMap::from([(key, vec![report_c, report_a, report_b])])
+        );
     }
 
     #[rstest]

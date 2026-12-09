@@ -37,6 +37,7 @@ impl BacktestDataIterator {
     ///
     /// When `append_data` is true the stream gets lower priority on equal replay keys;
     /// when false (prepend) it wins ties. Named replacements retain their original priority.
+    /// Empty input leaves any existing stream unchanged.
     pub fn add_data(&mut self, name: &str, data: Vec<Data>, append_data: bool) {
         self.iterator.add_data(name, data, append_data);
     }
@@ -45,7 +46,7 @@ impl BacktestDataIterator {
     ///
     /// Items are ordered by replay key before insertion. A batch that arrives out of order while
     /// sharing its backing allocation with another view is copied once, so the shared allocation
-    /// is never reordered.
+    /// is never reordered. Empty input leaves any existing stream unchanged.
     pub fn add_data_batch(&mut self, name: &str, data: DataBatch, append_data: bool) {
         self.iterator.add_data_batch(name, data, append_data);
     }

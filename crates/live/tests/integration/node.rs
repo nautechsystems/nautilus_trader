@@ -138,17 +138,24 @@ nautilus_actor!(TestActor);
 #[derive(Debug)]
 struct TestStrategy {
     core: StrategyCore,
+    stop_count: Rc<Cell<usize>>,
 }
 
 impl TestStrategy {
     fn new(config: StrategyConfig) -> Self {
         Self {
             core: StrategyCore::new(config),
+            stop_count: Rc::default(),
         }
     }
 }
 
-impl DataActor for TestStrategy {}
+impl DataActor for TestStrategy {
+    fn on_stop(&mut self) -> anyhow::Result<()> {
+        self.stop_count.set(self.stop_count.get() + 1);
+        Ok(())
+    }
+}
 
 nautilus_strategy!(TestStrategy);
 
@@ -2265,22 +2272,6 @@ pub(crate) mod serial_tests {
     }
 
     #[rstest]
-    fn test_add_exec_algorithm() {
-        let mut node = LiveNode::build("TestNode".to_string(), None).unwrap();
-
-        let config = ExecutionAlgorithmConfig {
-            exec_algorithm_id: Some(ExecAlgorithmId::from("TEST_ALGO")),
-            ..Default::default()
-        };
-
-        let algo = TestExecutionAlgorithm::new(config);
-
-        let result = node.add_exec_algorithm(algo);
-
-        assert!(result.is_ok());
-    }
-
-    #[rstest]
     fn test_add_exec_algorithm_registers_execute_endpoint() {
         let mut node = LiveNode::build("TestNode".to_string(), None).unwrap();
 
@@ -2304,13 +2295,6 @@ pub(crate) mod serial_tests {
         handle.stop();
 
         assert!(handle.should_stop());
-    }
-
-    #[rstest]
-    fn test_node_starts_in_idle_state() {
-        let node = LiveNode::build("TestNode".to_string(), None).unwrap();
-
-        assert_eq!(node.state(), NodeState::Idle);
     }
 
     #[rstest]
@@ -2835,10 +2819,10 @@ pub(crate) mod serial_tests {
             stop_handle.stop();
         });
 
-        // With no clients, run() completes startup immediately and waits for stop signal
-        let result = node.run().await;
-
-        assert!(result.is_ok());
+        tokio::time::timeout(Duration::from_secs(5), node.run())
+            .await
+            .expect("run should complete after a stop request")
+            .unwrap();
         assert_eq!(handle.state(), NodeState::Stopped);
     }
 
@@ -2918,43 +2902,6 @@ pub(crate) mod serial_tests {
         log_thread.join().unwrap();
 
         assert!(result.is_ok());
-        assert_eq!(handle.state(), NodeState::Stopped);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn test_handle_stop_completes_within_timeout() {
-        let config = LiveNodeConfig {
-            exec_engine: LiveExecutionEngineConfig {
-                reconciliation: false,
-                ..Default::default()
-            },
-            delay_post_stop: Duration::from_millis(50),
-            ..Default::default()
-        };
-
-        let mut node = LiveNode::build("TestNode".to_string(), Some(config)).unwrap();
-        let handle = node.handle();
-
-        let stop_handle = handle.clone();
-
-        tokio::spawn(async move {
-            wait_until_async(
-                || async { stop_handle.is_running() },
-                Duration::from_secs(5),
-            )
-            .await;
-            stop_handle.stop();
-        });
-
-        // The biased select in the event loop prioritizes signals over data,
-        // so stop should complete well within 5 seconds even under load
-        let result = tokio::time::timeout(Duration::from_secs(5), node.run()).await;
-
-        assert!(
-            result.is_ok(),
-            "run() should complete within 5 seconds after stop"
-        );
         assert_eq!(handle.state(), NodeState::Stopped);
     }
 
@@ -4571,13 +4518,18 @@ pub(crate) mod serial_tests {
     }
 
     #[rstest]
+    #[case::manual(None)]
+    #[case::hosted(Some(NodeRunMode::Hosted))]
     #[tokio::test]
-    async fn test_strategy_start_failure_stops_partial_start_and_disposes_resources() {
+    async fn test_strategy_start_failure_stops_partial_start_and_disposes_resources(
+        #[case] mode: Option<NodeRunMode>,
+    ) {
         let config = LiveNodeConfig {
             exec_engine: LiveExecutionEngineConfig {
                 reconciliation: false,
                 ..Default::default()
             },
+            delay_post_stop: Duration::ZERO,
             timeout_disconnection: Duration::from_millis(50),
             ..Default::default()
         };
@@ -4587,12 +4539,15 @@ pub(crate) mod serial_tests {
             config,
             StartupMassStatusBehavior::Unavailable,
         );
-        node.add_strategy(TestStrategy::new(StrategyConfig {
+
+        let strategy = TestStrategy::new(StrategyConfig {
             strategy_id: Some(StrategyId::from("MANAGED-STOP-001")),
             manage_stop: true,
             ..Default::default()
-        }))
-        .unwrap();
+        });
+
+        let stop_count = strategy.stop_count.clone();
+        node.add_strategy(strategy).unwrap();
 
         node.add_strategy(FailingStartStrategy::new(StrategyConfig {
             strategy_id: Some(StrategyId::from("FAILING-START-001")),
@@ -4602,8 +4557,12 @@ pub(crate) mod serial_tests {
         .unwrap();
 
         let handle = node.handle();
+        let result = match mode {
+            Some(mode) => node.run_with_mode(mode).await,
+            None => node.start().await,
+        };
 
-        let err = node.start().await.expect_err("strategy start should fail");
+        let err = result.expect_err("strategy start should fail");
 
         assert!(
             err.to_string()
@@ -4611,6 +4570,8 @@ pub(crate) mod serial_tests {
             "unexpected error: {err:#}"
         );
         assert_eq!(handle.state(), NodeState::Stopped);
+        assert_eq!(stop_count.get(), 1);
+        assert!(state.disconnect_attempted.load(Ordering::Relaxed));
         assert!(!state.connected.load(Ordering::Relaxed));
         assert!(node.kernel().trader().borrow().is_stopped());
         assert_eq!(node.kernel().trader().borrow().component_count(), 2);
@@ -5034,14 +4995,14 @@ pub(crate) mod serial_tests {
     }
 
     #[rstest]
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(start_paused = true)]
     async fn test_queue_monitor_unset_does_not_publish() {
         let config = LiveNodeConfig {
             exec_engine: LiveExecutionEngineConfig {
                 reconciliation: false,
                 ..Default::default()
             },
-            delay_post_stop: Duration::from_millis(50),
+            delay_post_stop: Duration::ZERO,
             ..Default::default()
         };
 
@@ -5067,14 +5028,26 @@ pub(crate) mod serial_tests {
                 Duration::from_secs(5),
             )
             .await;
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            get_data_event_sender()
+                .send(crate::dispatch_fixtures::stub_data_event())
+                .unwrap();
+            wait_until_async(
+                || async {
+                    let snapshot = stop_handle.metrics_snapshot();
+                    snapshot.data_events.dispatched == 1
+                        && snapshot.elapsed_ns > snapshot.data_events.last_dispatch_at_ns
+                },
+                Duration::from_secs(5),
+            )
+            .await;
+
             stop_handle.stop();
         });
 
-        let result = tokio::time::timeout(Duration::from_secs(5), node.run()).await;
-
-        assert!(result.is_ok(), "run() should complete within timeout");
-        assert!(result.unwrap().is_ok(), "run() should succeed");
+        tokio::time::timeout(Duration::from_secs(5), node.run())
+            .await
+            .expect("run should reach the maintenance tick after dispatch")
+            .unwrap();
         assert_eq!(handle.state(), NodeState::Stopped);
         assert!(received.borrow().is_empty());
         msgbus::get_message_bus().borrow_mut().dispose();
@@ -5179,7 +5152,7 @@ pub(crate) mod serial_tests {
     }
 
     #[rstest]
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(start_paused = true)]
     async fn test_continuous_report_reconciliation_serializes_open_and_position_requests() {
         let config = LiveNodeConfig {
             exec_engine: LiveExecutionEngineConfig {
@@ -5189,7 +5162,7 @@ pub(crate) mod serial_tests {
                 position_check_interval_secs: Some(0.1),
                 ..Default::default()
             },
-            delay_post_stop: Duration::from_millis(50),
+            delay_post_stop: Duration::ZERO,
             ..Default::default()
         };
 
@@ -5222,20 +5195,19 @@ pub(crate) mod serial_tests {
                 Duration::from_secs(5),
             )
             .await;
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            let elapsed_ns = stop_handle.metrics_snapshot().elapsed_ns;
+            wait_until_async(
+                || async { stop_handle.metrics_snapshot().elapsed_ns > elapsed_ns },
+                Duration::from_secs(5),
+            )
+            .await;
             stop_handle.stop();
         });
 
-        let result = tokio::time::timeout(Duration::from_secs(2), node.run()).await;
-
-        assert!(
-            result.is_ok(),
-            "run() should not block while a report request is pending"
-        );
-        assert!(
-            result.unwrap().is_ok(),
-            "run() should stop cleanly after serializing report reconciliation"
-        );
+        tokio::time::timeout(Duration::from_secs(5), node.run())
+            .await
+            .expect("run should reach the next maintenance tick with an open report pending")
+            .unwrap();
         assert!(blocking_order_report_requested.load(Ordering::Relaxed));
         assert!(!position_report_requested.load(Ordering::Relaxed));
         assert!(!query_order_received.load(Ordering::Relaxed));

@@ -21,6 +21,7 @@ use std::{
 
 use indexmap::IndexMap;
 use nautilus_common::{
+    cache::{config::CacheConfig, database::CacheDatabaseAdapter},
     clock::{Clock, VirtualClock},
     component::Component,
     enums::Environment,
@@ -34,10 +35,11 @@ use nautilus_live::{
     node::{LiveNode, NodeState},
 };
 use nautilus_model::{
-    enums::{OrderStatus, OrderType},
+    data::InstrumentClose,
+    enums::{InstrumentCloseType, OrderStatus, OrderType},
     identifiers::{AccountId, ActorId, InstrumentId, StrategyId, TraderId},
     orders::{Order, OrderTestBuilder, stubs::TestOrderEventStubs},
-    types::Quantity,
+    types::{Price, Quantity},
 };
 use nautilus_system::event_store::EventStoreConfig;
 use nautilus_testkit::{
@@ -147,6 +149,58 @@ async fn test_stop_processes_residual_exec_event_during_grace_period() {
         OrderStatus::Submitted
     );
 
+    node.dispose();
+}
+
+#[rstest]
+#[case::flush(true, &["database.flush"])]
+#[case::load(false, &[])]
+#[tokio::test]
+async fn test_cache_flush_on_start_takes_precedence_over_loading(
+    #[case] flush_on_start: bool,
+    #[case] expected_events: &[&str],
+) {
+    let config = LiveNodeConfig {
+        cache: Some(CacheConfig {
+            flush_on_start,
+            ..Default::default()
+        }),
+        exec_engine: LiveExecutionEngineConfig {
+            reconciliation: false,
+            load_cache: true,
+            ..Default::default()
+        },
+        delay_post_stop: Duration::ZERO,
+        ..Default::default()
+    };
+
+    let instrument_id = InstrumentId::from("EUR/USD.SIM");
+
+    let close = InstrumentClose::new(
+        instrument_id,
+        Price::from("1.12500"),
+        InstrumentCloseType::EndOfSession,
+        UnixNanos::from(10),
+        UnixNanos::from(11),
+    );
+
+    let (database, control) = TestCacheDatabaseControl::create();
+    database.add_instrument_close(&close).unwrap();
+
+    let mut node = LiveNode::build("CacheStartupNode".to_string(), Some(config)).unwrap();
+    node.set_cache_database(Box::new(database)).unwrap();
+    node.start().await.unwrap();
+
+    assert_eq!(control.events(), expected_events);
+    assert_eq!(
+        node.kernel()
+            .cache()
+            .borrow()
+            .instrument_close(&instrument_id),
+        (!flush_on_start).then_some(&close),
+    );
+
+    node.stop().await.unwrap();
     node.dispose();
 }
 

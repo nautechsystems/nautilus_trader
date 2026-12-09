@@ -3681,12 +3681,7 @@ primary = KeyboardInterrupt("run failed")
 
     struct VenueLessDataClient {
         client_id: ClientId,
-    }
-
-    impl VenueLessDataClient {
-        fn new(client_id: ClientId) -> Self {
-            Self { client_id }
-        }
+        implicit_default: bool,
     }
 
     #[async_trait(?Send)]
@@ -3697,6 +3692,10 @@ primary = KeyboardInterrupt("run failed")
 
         fn venue(&self) -> Option<Venue> {
             None
+        }
+
+        fn allows_implicit_default_routing(&self) -> bool {
+            self.implicit_default
         }
 
         fn start(&mut self) -> anyhow::Result<()> {
@@ -3733,7 +3732,9 @@ primary = KeyboardInterrupt("run failed")
     }
 
     #[derive(Debug)]
-    struct VenueLessDataClientFactory;
+    struct VenueLessDataClientFactory {
+        implicit_default: bool,
+    }
 
     impl DataClientFactory for VenueLessDataClientFactory {
         fn create(
@@ -3743,7 +3744,10 @@ primary = KeyboardInterrupt("run failed")
             _cache: CacheView,
             _clock: Rc<RefCell<dyn Clock>>,
         ) -> anyhow::Result<Box<dyn DataClient>> {
-            Ok(Box::new(VenueLessDataClient::new(ClientId::from(name))))
+            Ok(Box::new(VenueLessDataClient {
+                client_id: ClientId::from(name),
+                implicit_default: self.implicit_default,
+            }))
         }
 
         fn name(&self) -> &'static str {
@@ -3763,7 +3767,9 @@ primary = KeyboardInterrupt("run failed")
         _py: Python<'_>,
         _factory: Py<pyo3::PyAny>,
     ) -> pyo3::PyResult<Box<dyn DataClientFactory>> {
-        Ok(Box::new(VenueLessDataClientFactory))
+        Ok(Box::new(VenueLessDataClientFactory {
+            implicit_default: true,
+        }))
     }
 
     #[expect(
@@ -4735,50 +4741,63 @@ class ClaimsStrategy(Strategy):
     }
 
     #[rstest]
-    fn test_build_routes_venue_less_data_client_with_venue_routing() {
+    #[case::implicit_default(true, false, "IB")]
+    #[case::implicit_and_explicit_default(true, true, "IB")]
+    #[case::different_default(false, false, "DEFAULT")]
+    #[case::same_default(false, true, "IB")]
+    fn test_build_routes_venue_less_data_client(
+        #[case] implicit_default: bool,
+        #[case] ib_is_default: bool,
+        #[case] expected_default: &str,
+    ) {
         Python::initialize();
 
         let routing = RoutingConfig::builder()
+            .default(ib_is_default)
             .venues(vec!["IBIS".to_string()])
             .build();
-        let node = LiveNode::builder(TraderId::from("TEST-001"), Environment::Sandbox)
+        let builder = LiveNode::builder(TraderId::from("TEST-001"), Environment::Sandbox)
             .unwrap()
             .with_reconciliation(false)
             .with_timeout_connection_secs(1)
             .add_data_client_with_routing(
                 Some("IB".to_string()),
-                Box::new(VenueLessDataClientFactory),
+                Box::new(VenueLessDataClientFactory { implicit_default }),
                 Box::new(TestDataClientConfig),
                 routing,
             )
-            .unwrap()
-            .build();
+            .unwrap();
 
-        assert!(node.is_ok(), "build should succeed: {:?}", node.err());
-    }
+        let builder = if implicit_default || ib_is_default {
+            builder
+        } else {
+            builder
+                .add_data_client_with_routing(
+                    Some("DEFAULT".to_string()),
+                    Box::new(VenueLessDataClientFactory {
+                        implicit_default: false,
+                    }),
+                    Box::new(TestDataClientConfig),
+                    RoutingConfig::builder().default(true).build(),
+                )
+                .unwrap()
+        };
 
-    #[rstest]
-    fn test_build_routes_venue_less_data_client_with_default_and_venues() {
-        Python::initialize();
+        let node = builder.build().unwrap();
+        let mut engine = node.kernel().data_engine.borrow_mut();
 
-        let routing = RoutingConfig::builder()
-            .default(true)
-            .venues(vec!["IBIS".to_string()])
-            .build();
-        let node = LiveNode::builder(TraderId::from("TEST-001"), Environment::Sandbox)
-            .unwrap()
-            .with_reconciliation(false)
-            .with_timeout_connection_secs(1)
-            .add_data_client_with_routing(
-                Some("IB".to_string()),
-                Box::new(VenueLessDataClientFactory),
-                Box::new(TestDataClientConfig),
-                routing,
-            )
-            .unwrap()
-            .build();
-
-        assert!(node.is_ok(), "build should succeed: {:?}", node.err());
+        assert_eq!(
+            engine
+                .get_client(None, Some(&Venue::from("IBIS")))
+                .map(|client| client.client_id),
+            Some(ClientId::from("IB")),
+        );
+        assert_eq!(
+            engine
+                .get_client(None, Some(&Venue::from("UNMAPPED")))
+                .map(|client| client.client_id),
+            Some(ClientId::from(expected_default)),
+        );
     }
 
     #[rstest]

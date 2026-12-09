@@ -456,7 +456,9 @@ impl AsyncRunner {
     /// Runs the async runner event loop.
     ///
     /// This method processes time, system, execution, and data events in an async loop.
-    /// It will run until a signal is received or the event streams are closed.
+    /// The loop runs until it receives a stop signal or the event streams close. On a stop
+    /// signal, it returns without draining the channels. Queued messages remain available
+    /// to a later run.
     ///
     /// # Errors
     ///
