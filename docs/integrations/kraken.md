@@ -760,9 +760,11 @@ acceptance as the failure of a pending command. The adapter withholds the
 acceptance of the REST response, of a WebSocket `add_order` response and of
 the stream's `new` frame, and the placement reports of a quote-quantity order,
 keeping the `txid` they name. An acceptance already sent when the engine marks
-the order pending still ends the command. A `CancelAllOrders` command marks no
-order pending, so it holds no acceptance; a strategy-only cancel-all sends each
-order's cancel, which does. A refused command releases the acceptance. An
+the order pending still ends the command. A command that reaches the client
+while the engine holds the order submitted holds no acceptance, as with a
+`CancelAllOrders` command, which marks no order pending; a strategy-only
+cancel-all sends each order's cancel, which does. A refused command releases
+the acceptance. An
 `amended` frame applies its terms and leaves a later cancel pending, and a fill
 leaves the command pending while it gives the engine the `txid`. A `canceled`
 or `expired` frame accepts the order before closing it unless a fill has
@@ -779,7 +781,11 @@ it holds, so the order stays pending and the check queries again. A closed row
 without fills is reported after the held acceptance. A row with fills is
 reported with the order's trades from `TradesHistory` once they account for its
 filled quantity, so the trade's executions frame arriving later counts nothing
-again; until then the row is not reported.
+again; until then the row is not reported. The open-order check, when
+`open_check_interval_secs` enables it, reconciles a held order's open row as it
+does any order's, and the engine ignores an unchanged row only for an order
+whose venue order ID it holds, so the row ends the pending command once
+`open_check_threshold_ms` has passed since the order's last update.
 
 The per-call `params={"use_ws_trade": False}` override forces a single
 command through REST regardless of the configured default. Set it on
