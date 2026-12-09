@@ -51,7 +51,10 @@ use nautilus_model::{
         AccountType, AvgPxReconciliation, LiquiditySide, OmsType, OrderSide, OrderStatus,
         OrderType, PositionSide, TimeInForce, TriggerType,
     },
-    events::{OrderAccepted, OrderEventAny, OrderRejected, OrderSubmitted},
+    events::{
+        OrderAccepted, OrderEventAny, OrderPendingUpdate, OrderRejected, OrderSubmitted,
+        OrderUpdated,
+    },
     identifiers::{
         AccountId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId, TradeId,
         TraderId, VenueOrderId,
@@ -2719,6 +2722,348 @@ async fn test_generate_mass_status_restores_historical_terminal_orders() {
 }
 
 #[rstest]
+#[case::open_replacement(true, None)]
+#[case::closed_replacement(false, None)]
+#[case::retained_pending_parent(true, Some("fixture-live-0099"))]
+#[case::retained_replacement(true, Some("fixture-live-0093"))]
+#[tokio::test]
+async fn test_startup_reconciles_ax_replaced_orders_by_venue_id(
+    #[case] open: bool,
+    #[case] cached_venue_id: Option<&str>,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instruments: AxInstrumentsResponse =
+        serde_json::from_value(load_test_data("captured/instruments.json")).unwrap();
+    let wire_instrument = instruments
+        .instruments
+        .iter()
+        .find(|instrument| instrument.symbol == "XAG-PERP")
+        .unwrap();
+    let instrument =
+        parse_instrument(wire_instrument, UnixNanos::default(), UnixNanos::default()).unwrap();
+    let account_id = AccountId::from("AX-001");
+
+    let harness = ExecutionHarness::new(
+        TraderId::from("TESTER-001"),
+        *AX_CLIENT_ID,
+        account_id,
+        instrument.clone(),
+    );
+
+    add_test_account_to_cache(harness.cache(), account_id);
+
+    let parent_id = VenueOrderId::from("fixture-live-0099");
+    let replacement_id = VenueOrderId::from("fixture-live-0093");
+    let cid = ClientOrderId::from("CID-10043");
+    let known_chain = cached_venue_id == Some(replacement_id.as_str());
+    if cached_venue_id.is_some() {
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(harness.trader_id())
+            .strategy_id(StrategyId::from("RETAINED-001"))
+            .instrument_id(instrument.id())
+            .client_order_id(cid)
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from(3))
+            .price(Price::from("65.62"))
+            .build();
+        let submitted = TestOrderEventStubs::submitted(&order, account_id);
+        order.apply(submitted).unwrap();
+        let accepted = TestOrderEventStubs::accepted(&order, account_id, parent_id);
+        order.apply(accepted).unwrap();
+        if known_chain {
+            order
+                .apply(OrderEventAny::Updated(OrderUpdated::new(
+                    harness.trader_id(),
+                    order.strategy_id(),
+                    instrument.id(),
+                    cid,
+                    Quantity::from(2),
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    UnixNanos::default(),
+                    false,
+                    Some(replacement_id),
+                    Some(account_id),
+                    Some(Price::from("65.88")),
+                    None,
+                    None,
+                    false,
+                )))
+                .unwrap();
+        } else {
+            order
+                .apply(OrderEventAny::PendingUpdate(OrderPendingUpdate::new(
+                    harness.trader_id(),
+                    order.strategy_id(),
+                    instrument.id(),
+                    cid,
+                    Some(account_id),
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    UnixNanos::default(),
+                    false,
+                    Some(parent_id),
+                )))
+                .unwrap();
+        }
+
+        harness
+            .cache()
+            .borrow_mut()
+            .add_order(order, None, Some(*AX_CLIENT_ID), false)
+            .unwrap();
+    }
+
+    set_replacement_history(&state, parent_id, replacement_id, open, known_chain).await;
+
+    let core = ExecutionClientCore::new(
+        harness.trader_id(),
+        *AX_CLIENT_ID,
+        *AX_VENUE,
+        OmsType::Netting,
+        account_id,
+        AccountType::Margin,
+        None,
+        harness.cache().clone(),
+    );
+
+    let mut client = AxExecutionClient::new(core, create_test_exec_config(addr)).unwrap();
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let mass = client.generate_mass_status(None).await.unwrap().unwrap();
+    let bulk_command = GenerateOrderStatusReportsBuilder::default()
+        .command_id(UUID4::new())
+        .ts_init(UnixNanos::default())
+        .open_only(false)
+        .build()
+        .unwrap();
+    let bulk = client
+        .generate_order_status_reports_task(&bulk_command)
+        .unwrap();
+
+    tokio::spawn(bulk.collection).await.unwrap();
+    client.disconnect().await.unwrap();
+    harness.register_client(Box::new(client)).unwrap();
+
+    let mut manager = ExecutionManager::new(
+        harness.clock().clone(),
+        harness.cache().clone(),
+        ExecutionManagerConfig::default(),
+    )
+    .unwrap();
+    let result = manager.reconcile_execution_mass_status(&mass, harness.exec_engine());
+    let bulk_reports = (bulk.finish)().unwrap();
+    let cache = harness.cache().borrow();
+
+    let parent_client_id = if cached_venue_id.is_some() {
+        cid
+    } else {
+        ClientOrderId::from(parent_id.as_str())
+    };
+
+    let replacement_client_id = if cached_venue_id.is_some() && !known_chain {
+        ClientOrderId::from(replacement_id.as_str())
+    } else {
+        cid
+    };
+
+    assert_eq!(bulk_reports.len(), 2);
+    assert!(bulk_reports.iter().any(|report| {
+        report.venue_order_id == parent_id && report.client_order_id == Some(parent_client_id)
+    }));
+    assert!(bulk_reports.iter().any(|report| {
+        report.venue_order_id == replacement_id
+            && report.client_order_id == Some(replacement_client_id)
+    }));
+
+    if known_chain {
+        let order = cache.order(&cid).unwrap();
+        assert_eq!(order.status(), OrderStatus::Accepted);
+        assert_eq!(order.strategy_id(), StrategyId::from("RETAINED-001"));
+        assert_eq!(order.venue_order_id(), Some(replacement_id));
+        assert_eq!(cache.client_order_id(&parent_id), Some(&cid));
+        assert!(result.events.is_empty());
+        return;
+    }
+
+    let parent_order = cache.order(&parent_client_id).expect("replaced AX order");
+    let replacement_order = cache.order(&replacement_client_id).expect("AX replacement");
+
+    assert_eq!(parent_order.status(), OrderStatus::Canceled);
+    assert_eq!(parent_order.account_id(), Some(account_id));
+    assert_eq!(parent_order.venue_order_id(), Some(parent_id));
+    assert_eq!(parent_order.price(), Some(Price::from("65.62")));
+    assert_eq!(parent_order.quantity(), Quantity::from(3));
+    assert_eq!(parent_order.filled_qty(), Quantity::from(1));
+    assert_eq!(
+        replacement_order.status(),
+        if open {
+            OrderStatus::Accepted
+        } else {
+            OrderStatus::Canceled
+        }
+    );
+    assert_eq!(replacement_order.account_id(), Some(account_id));
+    assert_eq!(replacement_order.venue_order_id(), Some(replacement_id));
+    assert_eq!(replacement_order.price(), Some(Price::from("65.88")));
+    assert_eq!(replacement_order.quantity(), Quantity::from(2));
+    assert_eq!(
+        replacement_order.filled_qty(),
+        Quantity::from(u64::from(!open))
+    );
+
+    let fills: Vec<_> = result
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some((
+                fill.trade_id,
+                fill.client_order_id,
+                fill.venue_order_id,
+                fill.last_qty,
+                fill.last_px,
+                fill.order_side,
+                fill.liquidity_side,
+                fill.commission,
+            )),
+            _ => None,
+        })
+        .collect();
+
+    let mut expected_fills = vec![(
+        TradeId::from("T-AX-REPLACED-PARENT"),
+        parent_client_id,
+        parent_id,
+        Quantity::from(1),
+        Price::from("65.62"),
+        OrderSide::Sell,
+        LiquiditySide::Maker,
+        Some(Money::from("0.03 USD")),
+    )];
+
+    if !open {
+        expected_fills.push((
+            TradeId::from("T-AX-REPLACEMENT"),
+            replacement_client_id,
+            replacement_id,
+            Quantity::from(1),
+            Price::from("65.87"),
+            OrderSide::Sell,
+            LiquiditySide::Taker,
+            Some(Money::from("0.04 USD")),
+        ));
+    }
+
+    assert_eq!(fills, expected_fills);
+
+    let cancellations: Vec<_> = result
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Canceled(canceled) => Some((
+                canceled.client_order_id,
+                canceled.venue_order_id,
+                canceled.account_id,
+            )),
+            _ => None,
+        })
+        .collect();
+
+    let mut expected = vec![(parent_client_id, Some(parent_id), Some(account_id))];
+    if !open {
+        expected.push((
+            replacement_client_id,
+            Some(replacement_id),
+            Some(account_id),
+        ));
+    }
+
+    assert_eq!(cancellations, expected);
+}
+
+async fn set_replacement_history(
+    state: &TestServerState,
+    parent_id: VenueOrderId,
+    replacement_id: VenueOrderId,
+    open: bool,
+    known_chain: bool,
+) {
+    let order_rows = load_test_data("captured/orders-live.json");
+    let orders = order_rows["orders"].as_array().unwrap();
+    let mut parent = orders
+        .iter()
+        .find(|row| row["oid"] == parent_id.as_str())
+        .unwrap()
+        .clone();
+    let mut replacement = orders
+        .iter()
+        .find(|row| row["oid"] == replacement_id.as_str())
+        .unwrap()
+        .clone();
+
+    parent["q"] = serde_json::json!(3);
+    parent["xq"] = serde_json::json!(u64::from(!known_chain));
+    replacement["q"] = serde_json::json!(2);
+    if open {
+        replacement["o"] = serde_json::json!("ACCEPTED");
+        replacement["rq"] = serde_json::json!(2);
+    } else {
+        replacement["xq"] = serde_json::json!(1);
+    }
+
+    *state.orders_payload.lock().await = Some(if open {
+        serde_json::json!({ "orders": [parent] })
+    } else {
+        serde_json::json!({ "orders": [replacement.clone(), parent] })
+    });
+
+    *state.open_orders_payload.lock().await = Some(if open {
+        serde_json::json!({ "orders": [replacement] })
+    } else {
+        serde_json::json!({ "orders": [] })
+    });
+
+    *state.fills_payload.lock().await = Some(if known_chain {
+        serde_json::json!({ "fills": [] })
+    } else {
+        serde_json::json!({
+        "fills": [{
+            "trade_id": "T-AX-REPLACED-PARENT",
+            "order_id": parent_id.as_str(),
+            "fee": "0.03",
+            "is_taker": false,
+            "price": "65.62",
+            "quantity": 1,
+            "side": "S",
+            "symbol": "XAG-PERP",
+            "timestamp": "2026-09-23T09:04:20Z",
+            "account_id": "account-1"
+        }]
+        })
+    });
+
+    if !open {
+        state.fills_payload.lock().await.as_mut().unwrap()["fills"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "trade_id": "T-AX-REPLACEMENT",
+                "order_id": replacement_id.as_str(),
+                "fee": "0.04",
+                "is_taker": true,
+                "price": "65.87",
+                "quantity": 1,
+                "side": "S",
+                "symbol": "XAG-PERP",
+                "timestamp": "2026-09-23T09:04:41Z",
+                "account_id": "account-1"
+            }));
+    }
+
+    *state.positions_payload.lock().await = Some(serde_json::json!({ "positions": [] }));
+}
+
+#[rstest]
 #[case::trade_backed(true, false, 1)]
 #[case::verified_zero(true, true, 1)]
 #[case::missing_history(false, false, 32)]
@@ -4448,7 +4793,7 @@ async fn test_commission_failure_defers_reports_until_corrected(#[case] route: &
                     assert_commission_recovery_order(
                         &reports[0],
                         venue_order_id,
-                        None,
+                        Some(client_order_id),
                         UnixNanos::from(now + 1),
                     );
                 }),
@@ -4463,7 +4808,7 @@ async fn test_commission_failure_defers_reports_until_corrected(#[case] route: &
                 assert_commission_recovery_order(
                     &reports[0],
                     venue_order_id,
-                    None,
+                    Some(client_order_id),
                     UnixNanos::from(now + 1),
                 );
             }),

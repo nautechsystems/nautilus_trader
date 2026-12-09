@@ -559,9 +559,12 @@ Historical reports keep `ts_accepted` at creation and raise a closed order's `ts
 matching fill. With no matching fill, `ts_last` stays at creation. The fill time is a lower bound for
 cancellation or expiry. Targeted probes use the latest seven days for this fill lookup.
 
-Replaced historical order IDs are terminal. Day-complete orders expire, and expired IOC orders cancel,
-matching the WebSocket event path. An unknown order state fails the reconciliation request instead of omitting
-an order from the snapshot. A fill with an unknown sibling order state still reaches execution.
+AX retains the client order ID when it replaces an order. Reconciliation uses the original venue order ID
+for replaced history so that the cancellation applies to the original order. During a live order check, a
+replaced row keeps the logical order pending while the core awaits confirmation of the amendment.
+Day-complete orders expire, and expired IOC orders cancel, matching the WebSocket event path. An unknown
+order state fails the reconciliation request instead of omitting an order from the snapshot. A fill with an
+unknown sibling order state still reaches execution.
 
 Startup mass-status reconciliation bounds its `/orders` and `/fills` requests by
 `reconciliation_lookback_mins`, and positions are always reported as a current snapshot. A lookback longer
@@ -590,7 +593,7 @@ average. Reports preserve the signed decimal quotient without rounding it to ins
 or declaring an average-price precision.
 :::
 
-:::warning[Position ownership during recovery]
+:::warning[Ownership during recovery]
 Closing fills linked to cached orders retain their strategy ownership. If closing order evidence is
 unavailable, a flat snapshot alone cannot identify which strategy owns a correction. Verify retained
 strategy positions against AX before resuming trading in that case.
@@ -600,15 +603,15 @@ leave offsetting strategy and external positions. Configure the strategy's `exte
 when it should own those external orders. See
 [External order creation](../concepts/execution/reconciliation.md#external-order-creation).
 
+If the cache still holds the original order as open, startup cancels it when AX reports it as replaced.
+Startup recovers any working replacement that it cannot match to a cached order as an external order.
+The replacement has its own client order ID, and the claim on its instrument determines strategy ownership. With
+`filter_unclaimed_external_orders` enabled, an unclaimed replacement can remain open at AX while absent
+from the local cache.
+
 Explicit flat reports enable position reconciliation. If history starts mid-lifecycle, reconciliation may
 need a synthetic correction. With `generate_missing_orders=False`, an unresolved discrepancy prevents
 startup.
-:::
-
-:::warning
-After a restart without cached replacement history, reconciliation can apply an older order's state or fields
-to its replacement. This can make a working order appear canceled locally. Recovery remains incomplete. Check
-replaced orders against AX before resuming trading.
 :::
 
 ### Account state

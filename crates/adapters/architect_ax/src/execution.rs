@@ -27,6 +27,7 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 use futures_util::{StreamExt, pin_mut};
 use nautilus_common::{
+    cache::Cache,
     clients::{ExecutionClient, ExecutionReportTask},
     enums::LogLevel,
     live::{runner::get_exec_event_sender, sender::EventSender},
@@ -1436,15 +1437,17 @@ impl ExecutionClient for AxExecutionClient {
     ) -> Option<ExecutionReportTask<Option<OrderStatusReport>>> {
         let client = self.report_client();
         let command = cmd.clone();
+        let core = self.core.clone();
         let caches = self.ws_orders.caches().clone();
         Some(ExecutionReportTask::new(
             async move { client.generate_order_status_report(&command).await },
             move |report| {
-                if let Some(report) = &report {
-                    cleanup_closed_order_status_report(report, &caches);
-                }
-
-                Ok(report)
+                let cache = core.cache();
+                report
+                    .map(|(report, status)| {
+                        finalize_targeted_order_status_report(report, status, &cache, &caches)
+                    })
+                    .transpose()
             },
         ))
     }
@@ -1455,14 +1458,12 @@ impl ExecutionClient for AxExecutionClient {
     ) -> Option<ExecutionReportTask<Vec<OrderStatusReport>>> {
         let client = self.report_client();
         let command = cmd.clone();
+        let core = self.core.clone();
         let caches = self.ws_orders.caches().clone();
         Some(ExecutionReportTask::new(
             async move { client.generate_order_status_reports(&command).await },
-            move |reports| {
-                for report in &reports {
-                    cleanup_closed_order_status_report(report, &caches);
-                }
-
+            move |(mut reports, replaced)| {
+                finalize_order_status_reports(&mut reports, &replaced, true, &core, &caches);
                 Ok(reports)
             },
         ))
@@ -1496,31 +1497,36 @@ impl ExecutionClient for AxExecutionClient {
         &self,
         cmd: &GenerateOrderStatusReport,
     ) -> anyhow::Result<Option<OrderStatusReport>> {
-        let report = self
+        let Some((report, status)) = self
             .report_client()
             .generate_order_status_report(cmd)
-            .await?;
+            .await?
+        else {
+            return Ok(None);
+        };
 
-        if let Some(report) = &report {
-            cleanup_closed_order_status_report(report, self.ws_orders.caches());
-        }
-
-        Ok(report)
+        let cache = self.core.cache();
+        let report =
+            finalize_targeted_order_status_report(report, status, &cache, self.ws_orders.caches())?;
+        Ok(Some(report))
     }
 
     async fn generate_order_status_reports(
         &self,
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
-        let reports = self
+        let (mut reports, replaced) = self
             .report_client()
             .generate_order_status_reports(cmd)
             .await?;
 
-        for report in &reports {
-            cleanup_closed_order_status_report(report, self.ws_orders.caches());
-        }
-
+        finalize_order_status_reports(
+            &mut reports,
+            &replaced,
+            true,
+            &self.core,
+            self.ws_orders.caches(),
+        );
         Ok(reports)
     }
 
@@ -1625,7 +1631,7 @@ impl ExecutionClient for AxExecutionClient {
                         .get(&cid)
                         .map(|v| *v)
                 };
-                let mut reports = self
+                let (history, mut replaced) = self
                     .http_client
                     .request_order_history(self.core.account_id, start, None, Some(&cid_resolver))
                     .await?;
@@ -1633,12 +1639,15 @@ impl ExecutionClient for AxExecutionClient {
                     .http_client
                     .request_order_status_reports(self.core.account_id, Some(&cid_resolver))
                     .await?;
-                reports = merge_active_order_reports(reports, active);
+                let mut reports = merge_active_order_reports(history, active, &mut replaced);
                 retain_order_status_reports(&mut reports, &order_cmd);
-
-                for report in &reports {
-                    cleanup_closed_order_status_report(report, self.ws_orders.caches());
-                }
+                finalize_order_status_reports(
+                    &mut reports,
+                    &replaced,
+                    false,
+                    &self.core,
+                    self.ws_orders.caches(),
+                );
 
                 Ok::<_, anyhow::Error>(reports)
             },
@@ -1811,11 +1820,11 @@ impl AxReportClient {
     async fn generate_order_status_report(
         &self,
         cmd: &GenerateOrderStatusReport,
-    ) -> anyhow::Result<Option<OrderStatusReport>> {
+    ) -> anyhow::Result<Option<(OrderStatusReport, AxOrderStatus)>> {
         let cid_map = self.cid_to_client_order_id.clone();
         let cid_resolver = move |cid: u64| cid_map.get(&cid).map(|v| *v);
 
-        let Some(report) = self
+        let Some((report, status)) = self
             .http_client
             .request_order_report(
                 self.account_id,
@@ -1838,24 +1847,33 @@ impl AxReportClient {
                 .is_none_or(|id| report.venue_order_id == id),
             "AX order report venue identity does not match requested order"
         );
-        Ok(Some(report))
+
+        // A CID lookup can span a replacement, so a retired leg cannot resolve the lookup
+        anyhow::ensure!(
+            cmd.venue_order_id.is_some() || status != AxOrderStatus::Replaced,
+            "AX client order ID resolved to replaced venue order {}",
+            report.venue_order_id,
+        );
+        Ok(Some((report, status)))
     }
 
     async fn generate_order_status_reports(
         &self,
         cmd: &GenerateOrderStatusReports,
-    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+    ) -> anyhow::Result<(Vec<OrderStatusReport>, AHashSet<VenueOrderId>)> {
         let cid_map = self.cid_to_client_order_id.clone();
         let cid_resolver = move |cid: u64| cid_map.get(&cid).map(|v| *v);
 
-        let mut reports = if cmd.open_only {
-            self.http_client
-                .request_order_status_reports(self.account_id, Some(&cid_resolver))
-                .await?
-        } else {
-            let reports = self
+        let (mut reports, replaced) = if cmd.open_only {
+            let active = self
                 .http_client
-                .request_historical_order_status_reports(
+                .request_order_status_reports(self.account_id, Some(&cid_resolver))
+                .await?;
+            (active, AHashSet::new())
+        } else {
+            let (reports, mut replaced) = self
+                .http_client
+                .request_order_history_with_fill_timestamps(
                     self.account_id,
                     cmd.start,
                     cmd.end,
@@ -1866,7 +1884,11 @@ impl AxReportClient {
                 .http_client
                 .request_order_status_reports(self.account_id, Some(&cid_resolver))
                 .await?;
-            merge_active_order_reports(reports, active)
+
+            (
+                merge_active_order_reports(reports, active, &mut replaced),
+                replaced,
+            )
         };
 
         if let Some(instrument_id) = cmd.instrument_id {
@@ -1876,7 +1898,7 @@ impl AxReportClient {
         retain_order_status_reports(&mut reports, cmd);
         log_report_receipt(reports.len(), "OrderStatusReport", cmd.log_receipt_level);
 
-        Ok(reports)
+        Ok((reports, replaced))
     }
 
     async fn generate_fill_reports(
@@ -1922,9 +1944,11 @@ impl AxReportClient {
 fn merge_active_order_reports(
     mut reports: Vec<OrderStatusReport>,
     active: Vec<OrderStatusReport>,
+    replaced: &mut AHashSet<VenueOrderId>,
 ) -> Vec<OrderStatusReport> {
     let active_ids: AHashSet<_> = active.iter().map(|report| report.venue_order_id).collect();
     reports.retain(|report| !active_ids.contains(&report.venue_order_id));
+    replaced.retain(|id| !active_ids.contains(id));
     reports.extend(active);
     reports
 }
@@ -2933,6 +2957,166 @@ fn cleanup_closed_order_status_report(report: &OrderStatusReport, caches: &Order
     cleanup_resolved_order_status_report(report, caches);
 }
 
+fn finalize_order_status_reports(
+    reports: &mut [OrderStatusReport],
+    replaced: &AHashSet<VenueOrderId>,
+    live_check: bool,
+    core: &ExecutionClientCore,
+    caches: &OrdersCaches,
+) {
+    let cache = core.cache();
+
+    for report in reports {
+        let venue_order_id = report.venue_order_id;
+        let owner = cache.client_order_id(&venue_order_id).copied().or_else(|| {
+            let owner = *caches.venue_to_client_id.get(&venue_order_id)?;
+            let current = caches.orders_metadata.get(&owner)?.venue_order_id;
+
+            // A pending replace on the core's venue ID links the adapter's confirmed ID
+            let core_venue_order_id = cache.order(&owner)?.venue_order_id()?;
+            let pending = caches.pending_modifies.get(&core_venue_order_id)?;
+            (current == Some(venue_order_id) && pending.0 == owner).then_some(owner)
+        });
+
+        if let Some(owner) = owner {
+            report.client_order_id = Some(owner);
+        } else if let Some(client_order_id) = report.client_order_id
+            && let Some(cached_venue_order_id) = cache
+                .order(&client_order_id)
+                .and_then(|order| order.venue_order_id())
+            && cached_venue_order_id != venue_order_id
+        {
+            log::debug!(
+                "AX order {} reuses client order ID {client_order_id} of cached order {cached_venue_order_id}; reconciling by venue order ID",
+                report.venue_order_id,
+            );
+            report.client_order_id = None;
+        }
+
+        finalize_order_status_report(
+            report,
+            replaced.contains(&venue_order_id),
+            live_check,
+            &cache,
+            caches,
+        );
+    }
+}
+
+fn finalize_targeted_order_status_report(
+    mut report: OrderStatusReport,
+    status: AxOrderStatus,
+    cache: &Cache,
+    caches: &OrdersCaches,
+) -> anyhow::Result<OrderStatusReport> {
+    if !report.order_status.is_closed() {
+        let client_order_id = cache
+            .client_order_id(&report.venue_order_id)
+            .copied()
+            .or(report.client_order_id);
+
+        if let Some(client_order_id) = client_order_id {
+            report.client_order_id = Some(client_order_id);
+            let current = caches
+                .orders_metadata
+                .get(&client_order_id)
+                .and_then(|metadata| metadata.venue_order_id)
+                .or_else(|| {
+                    cache
+                        .order(&client_order_id)
+                        .and_then(|order| order.venue_order_id())
+                });
+
+            if let Some(current) = current {
+                let unapplied_venue_id = cache.order(&client_order_id).is_none_or(|order| {
+                    order
+                        .events_ref()
+                        .iter()
+                        .all(|event| event.venue_order_id() != Some(report.venue_order_id))
+                });
+                let pending_proposal = unapplied_venue_id
+                    && caches
+                        .venue_to_client_id
+                        .get(&report.venue_order_id)
+                        .is_some_and(|owner| *owner == client_order_id)
+                    && caches
+                        .pending_modifies
+                        .get(&current)
+                        .is_some_and(|pending| pending.0 == client_order_id);
+
+                anyhow::ensure!(
+                    report.venue_order_id == current || pending_proposal,
+                    "AX open order status report for prior venue order {} raced with current venue order {current}",
+                    report.venue_order_id,
+                );
+            }
+        }
+    }
+
+    finalize_order_status_report(
+        &mut report,
+        status == AxOrderStatus::Replaced,
+        true,
+        cache,
+        caches,
+    );
+    Ok(report)
+}
+
+fn finalize_order_status_report(
+    report: &mut OrderStatusReport,
+    replaced: bool,
+    live_check: bool,
+    cache: &Cache,
+    caches: &OrdersCaches,
+) {
+    if !report.order_status.is_closed() {
+        return;
+    }
+
+    let owner = report.client_order_id.or_else(|| {
+        caches
+            .venue_to_client_id
+            .get(&report.venue_order_id)
+            .map(|owner| *owner)
+    });
+
+    if let Some(owner) = owner
+        && let Some(order) = cache.order(&owner)
+    {
+        if replaced && order.venue_order_id().is_none() && order.is_inflight() {
+            // A retired venue ID cannot establish the first acknowledgement of a live order
+            if live_check {
+                report.client_order_id = None;
+            }
+
+            return;
+        }
+
+        if let Some(current) = order.venue_order_id()
+            && ((live_check && order.has_pending_update_command())
+                || caches
+                    .pending_modifies
+                    .get(&current)
+                    .is_some_and(|pending| pending.0 == owner))
+        {
+            // AX retires the venue ID before the core confirms the logical order's amendment
+            if live_check
+                && replaced
+                && report.client_order_id == Some(owner)
+                && (current == report.venue_order_id
+                    || !order.venue_order_ids().contains(&&report.venue_order_id))
+            {
+                report.order_status = OrderStatus::PendingUpdate;
+            }
+
+            return;
+        }
+    }
+
+    cleanup_closed_order_status_report(report, caches);
+}
+
 fn cleanup_resolved_order_status_report(report: &OrderStatusReport, caches: &OrdersCaches) {
     if !report.order_status.is_closed() {
         return;
@@ -3133,7 +3317,7 @@ async fn recover_ambiguous_cancel(
             return Ok(());
         }
 
-        let report = http_client
+        let (report, _) = http_client
             .request_order_report(
                 emitter.account_id(),
                 Some(client_order_id),
@@ -3412,7 +3596,7 @@ async fn resolve_order_status_report(
     }
 
     for candidate in candidates {
-        let Some(candidate_report) = http_client
+        let Some((candidate_report, _)) = http_client
             .request_order_report(
                 report.account_id,
                 Some(client_order_id),
@@ -3769,7 +3953,7 @@ mod tests {
             AccountId, ClientOrderId, InstrumentId, StrategyId, Symbol, TraderId, VenueOrderId,
         },
         instruments::{InstrumentAny, PerpetualContract},
-        orders::builder::OrderTestBuilder,
+        orders::{builder::OrderTestBuilder, stubs::TestOrderEventStubs},
         types::{Currency, Price, Quantity},
     };
     use rstest::rstest;
@@ -4144,6 +4328,127 @@ mod tests {
 
         assert!(!caches.venue_to_client_id.contains_key(&old_venue_order_id));
         assert!(caches.venue_to_client_id.contains_key(&new_venue_order_id));
+    }
+
+    #[rstest]
+    fn test_targeted_report_accepts_proposed_replacement_before_stream_confirmation() {
+        let cache = Cache::default();
+        let caches = test_caches();
+        let client_order_id = ClientOrderId::from("O-PROPOSED-REPLACEMENT");
+        let parent = VenueOrderId::from("OID-PROPOSED-PARENT");
+        let child = VenueOrderId::from("OID-PROPOSED-CHILD");
+        let mut metadata = test_metadata(client_order_id, InstrumentId::from("BTC-PERP.AX"));
+        metadata.venue_order_id = Some(parent);
+        caches.orders_metadata.insert(client_order_id, metadata);
+        caches
+            .pending_modifies
+            .insert(parent, (client_order_id, 1, false));
+        record_replacement_proposal(&caches, client_order_id, parent, child);
+        let report = test_status_report(Some(client_order_id), child, OrderStatus::Accepted);
+
+        let report =
+            finalize_targeted_order_status_report(report, AxOrderStatus::Accepted, &cache, &caches)
+                .unwrap();
+
+        assert_eq!(report.client_order_id, Some(client_order_id));
+        assert_eq!(report.venue_order_id, child);
+        assert_eq!(report.order_status, OrderStatus::Accepted);
+        assert_eq!(
+            caches
+                .orders_metadata
+                .get(&client_order_id)
+                .unwrap()
+                .venue_order_id,
+            Some(parent)
+        );
+    }
+
+    #[rstest]
+    fn test_targeted_report_rejects_historical_alias_during_next_modify() {
+        let mut cache = Cache::default();
+        let caches = test_caches();
+        let account_id = AccountId::from("AX-001");
+        let client_order_id = ClientOrderId::from("O-SECOND-MODIFY");
+        let instrument_id = InstrumentId::from("BTC-PERP.AX");
+        let parent = VenueOrderId::from("OID-FIRST-PARENT");
+        let stale = VenueOrderId::from("OID-FIRST-CHILD");
+        let current = VenueOrderId::from("OID-SECOND-CHILD");
+        let price = Price::from("50001.00");
+        let instrument = test_perp_instrument("BTC-PERP");
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(TraderId::from("TESTER-001"))
+            .instrument_id(instrument_id)
+            .client_order_id(client_order_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(3))
+            .price(price)
+            .build();
+        order
+            .apply(TestOrderEventStubs::submitted(&order, account_id))
+            .unwrap();
+        order
+            .apply(TestOrderEventStubs::accepted(&order, account_id, parent))
+            .unwrap();
+        let mut first_fill = TestOrderEventStubs::filled(
+            &order,
+            &instrument,
+            Some(TradeId::from("T-FIRST-CHILD")),
+            None,
+            Some(price),
+            Some(Quantity::from(1)),
+            Some(LiquiditySide::Taker),
+            None,
+            None,
+            Some(account_id),
+        );
+        let OrderEventAny::Filled(fill_event) = &mut first_fill else {
+            unreachable!()
+        };
+        fill_event.venue_order_id = stale;
+        order.apply(first_fill).unwrap();
+        let mut second_fill = TestOrderEventStubs::filled(
+            &order,
+            &instrument,
+            Some(TradeId::from("T-SECOND-CHILD")),
+            None,
+            Some(price),
+            Some(Quantity::from(1)),
+            Some(LiquiditySide::Taker),
+            None,
+            None,
+            Some(account_id),
+        );
+        let OrderEventAny::Filled(fill_event) = &mut second_fill else {
+            unreachable!()
+        };
+        fill_event.venue_order_id = current;
+        order.apply(second_fill).unwrap();
+        assert_eq!(order.venue_order_id(), Some(current));
+        assert!(!order.venue_order_ids().contains(&&stale));
+        cache
+            .add_order(order, None, Some(*AX_CLIENT_ID), false)
+            .unwrap();
+
+        let mut metadata = test_metadata(client_order_id, instrument_id);
+        metadata.venue_order_id = Some(current);
+        caches.orders_metadata.insert(client_order_id, metadata);
+        caches.venue_to_client_id.insert(stale, client_order_id);
+        caches.venue_to_client_id.insert(current, client_order_id);
+        caches
+            .pending_modifies
+            .insert(current, (client_order_id, 1, false));
+        let report = test_status_report(Some(client_order_id), stale, OrderStatus::Accepted);
+
+        let error =
+            finalize_targeted_order_status_report(report, AxOrderStatus::Accepted, &cache, &caches)
+                .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "AX open order status report for prior venue order {stale} raced with current venue order {current}"
+            )
+        );
     }
 
     #[rstest]
@@ -5604,6 +5909,139 @@ mod tests {
     }
 
     #[rstest]
+    #[case::confirmed(true, true, Some("OID-BULK-PARENT"))]
+    #[case::proposed(false, true, Some("OID-BULK-PARENT"))]
+    #[case::confirmed_replaced(true, false, Some("OID-BULK-PARENT"))]
+    #[case::proposed_replaced(false, false, Some("OID-BULK-PARENT"))]
+    #[case::replaced_before_acknowledgement(true, false, None)]
+    #[case::stale_adapter_venue_id(true, false, Some("OID-BULK-WORKING"))]
+    fn test_bulk_reports_preserve_only_confirmed_replacement(
+        #[case] confirmed: bool,
+        #[case] has_report_cid: bool,
+        #[case] core_venue_id: Option<&str>,
+    ) {
+        let caches = test_caches();
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let account_id = AccountId::from("AX-001");
+        let instrument_id = InstrumentId::from("BTC-PERP.AX");
+        let trader_id = TraderId::from("TESTER-001");
+        let client_order_id = ClientOrderId::from("O-BULK-REPLACE");
+        let parent = VenueOrderId::from("OID-BULK-PARENT");
+        let child = VenueOrderId::from("OID-BULK-CHILD");
+
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(trader_id)
+            .instrument_id(instrument_id)
+            .client_order_id(client_order_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(2))
+            .price(Price::from("50000.00"))
+            .build();
+        order
+            .apply(TestOrderEventStubs::submitted(&order, account_id))
+            .unwrap();
+
+        if let Some(core_venue_id) = core_venue_id {
+            order
+                .apply(TestOrderEventStubs::accepted(
+                    &order,
+                    account_id,
+                    VenueOrderId::from(core_venue_id),
+                ))
+                .unwrap();
+        }
+
+        cache
+            .borrow_mut()
+            .add_order(order, None, Some(*AX_CLIENT_ID), false)
+            .unwrap();
+
+        let core = ExecutionClientCore::new(
+            trader_id,
+            *AX_CLIENT_ID,
+            *AX_VENUE,
+            OmsType::Netting,
+            account_id,
+            AccountType::Margin,
+            None,
+            cache,
+        );
+
+        let mut metadata = test_metadata(client_order_id, instrument_id);
+        metadata.venue_order_id = Some(parent);
+        caches.orders_metadata.insert(client_order_id, metadata);
+        let cid = client_order_id_to_cid(&client_order_id);
+        caches.cid_to_client_order_id.insert(cid, client_order_id);
+        caches
+            .pending_modifies
+            .insert(parent, (client_order_id, 1, false));
+        record_replacement_proposal(&caches, client_order_id, parent, child);
+
+        if confirmed {
+            assert!(record_replacement_venue_id(
+                &caches,
+                client_order_id,
+                parent,
+                child,
+                false
+            ));
+        }
+
+        let mut reports = [test_status_report(
+            has_report_cid.then_some(client_order_id),
+            child,
+            OrderStatus::Canceled,
+        )];
+
+        reports[0].quantity = Quantity::from(2);
+
+        let replaced = if has_report_cid {
+            AHashSet::new()
+        } else {
+            AHashSet::from([child])
+        };
+
+        let mut retry = reports.clone();
+        finalize_order_status_reports(&mut reports, &replaced, true, &core, &caches);
+        finalize_order_status_reports(&mut retry, &replaced, true, &core, &caches);
+
+        let owned = confirmed && core_venue_id == Some(parent.as_str());
+        let expected_status = if owned && !has_report_cid {
+            OrderStatus::PendingUpdate
+        } else {
+            OrderStatus::Canceled
+        };
+
+        assert_eq!(reports[0].client_order_id, owned.then_some(client_order_id));
+        assert_eq!(reports[0].order_status, expected_status);
+        assert_eq!(reports[0].venue_order_id, child);
+        assert_eq!(reports[0].filled_qty, Quantity::from(1));
+        assert_eq!(retry, reports);
+
+        if core_venue_id.is_none() {
+            assert_eq!(
+                caches.cid_to_client_order_id.get(&cid).map(|owner| *owner),
+                Some(client_order_id)
+            );
+            assert_eq!(
+                caches
+                    .orders_metadata
+                    .get(&client_order_id)
+                    .unwrap()
+                    .venue_order_id,
+                Some(child)
+            );
+            assert_eq!(
+                caches
+                    .pending_modifies
+                    .get(&parent)
+                    .map(|pending| pending.0),
+                Some(client_order_id)
+            );
+        }
+    }
+
+    #[rstest]
     fn test_cleanup_closed_order_status_report_via_venue_when_client_id_absent() {
         let caches = test_caches();
         let client_order_id = ClientOrderId::from("O-RECON-CANCEL");
@@ -6420,6 +6858,8 @@ mod integration_tests {
     mod common;
 
     use std::{
+        cell::RefCell,
+        rc::Rc,
         sync::{Arc, atomic::Ordering},
         time::Duration,
     };
@@ -6434,6 +6874,7 @@ mod integration_tests {
     use futures_util::StreamExt;
     use nautilus_common::{
         clients::ExecutionClient,
+        clock::VirtualClock,
         messages::{
             ExecutionEvent, ExecutionReport,
             execution::{
@@ -6443,9 +6884,13 @@ mod integration_tests {
         testing::wait_until_async,
     };
     use nautilus_core::{UUID4, UnixNanos};
+    use nautilus_live::manager::{ExecutionManager, ExecutionManagerConfig};
     use nautilus_model::{
         enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
-        events::{OrderCanceled, OrderEventAny, OrderPendingUpdate},
+        events::{
+            OrderCanceled, OrderEventAny, OrderPendingCancel, OrderPendingUpdate, OrderSubmitted,
+            OrderUpdated,
+        },
         identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, VenueOrderId},
         orders::{Order, builder::OrderTestBuilder, stubs::TestOrderEventStubs},
         reports::OrderStatusReport,
@@ -6453,13 +6898,518 @@ mod integration_tests {
     };
     use rstest::rstest;
 
-    use super::AxExecutionClient;
+    use super::{AxExecutionClient, record_replacement_venue_id};
     // The shared modules under `common` refer to this crate as `adapter`
     use crate as adapter;
     use crate::{
         common::{consts::AX_CLIENT_ID, parse::client_order_id_to_cid},
         websocket::messages::AxOrdersWsMessage,
     };
+
+    #[rstest]
+    #[case::awaiting_venue_confirmation(false, false)]
+    #[case::overlapping_cancel(true, false)]
+    #[case::outside_history_window(false, true)]
+    #[tokio::test]
+    async fn test_full_history_check_keeps_order_open_during_ax_replacement(
+        #[case] core_pending: bool,
+        #[case] bounded: bool,
+    ) {
+        let (addr, state) = start_test_server().await.unwrap();
+        let mut capture = load_test_data("ws_order_replaced_live.json");
+        let account_id = AccountId::from("AX-001");
+        let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
+        let client_order_id = ClientOrderId::from("O-PERIODIC-REPLACEMENT");
+        let parent = VenueOrderId::from(capture["ro"]["oid"].as_str().unwrap());
+        let child = VenueOrderId::from(capture["no"]["oid"].as_str().unwrap());
+        let cid = client_order_id_to_cid(&client_order_id);
+        let check_time =
+            UnixNanos::from((capture["ro"]["ts"].as_u64().unwrap() + 120) * 1_000_000_000);
+        capture["ro"]["cid"] = cid.into();
+        capture["no"]["cid"] = cid.into();
+        *state.orders_payload.lock().await = Some(serde_json::json!({ "orders": [capture["ro"]] }));
+        *state.open_orders_payload.lock().await =
+            Some(serde_json::json!({ "orders": [capture["no"]] }));
+
+        if bounded {
+            let mut status = load_test_data("captured/order-status-replaced.json");
+            status["status"]["order_id"] = parent.as_str().into();
+            state
+                .order_status_responses
+                .lock()
+                .await
+                .push((parent.to_string(), 200, status));
+        }
+
+        let (mut client, _rx, cache) = create_test_execution_client(addr);
+        add_test_account_to_cache(&cache, account_id);
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(TraderId::from("TESTER-001"))
+            .instrument_id(instrument_id)
+            .client_order_id(client_order_id)
+            .side(OrderSide::Buy)
+            .price(Price::from("1.0925"))
+            .quantity(Quantity::from(100))
+            .build();
+        order
+            .apply(TestOrderEventStubs::submitted(&order, account_id))
+            .unwrap();
+        order
+            .apply(TestOrderEventStubs::accepted(&order, account_id, parent))
+            .unwrap();
+
+        if core_pending || bounded {
+            order
+                .apply(OrderEventAny::PendingUpdate(OrderPendingUpdate::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    instrument_id,
+                    client_order_id,
+                    Some(account_id),
+                    UUID4::new(),
+                    check_time,
+                    check_time,
+                    false,
+                    Some(parent),
+                )))
+                .unwrap();
+        }
+
+        if core_pending {
+            order
+                .apply(OrderEventAny::PendingCancel(OrderPendingCancel::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    instrument_id,
+                    client_order_id,
+                    Some(account_id),
+                    UUID4::new(),
+                    check_time,
+                    check_time,
+                    false,
+                    Some(parent),
+                )))
+                .unwrap();
+        }
+
+        cache
+            .borrow_mut()
+            .add_order(order, None, Some(*AX_CLIENT_ID), false)
+            .unwrap();
+        client.start().unwrap();
+        client.connect().await.unwrap();
+
+        let caches = client.ws_orders.caches();
+        if !core_pending {
+            caches
+                .pending_modifies
+                .insert(parent, (client_order_id, 1, false));
+        }
+
+        if bounded {
+            super::record_replacement_proposal(caches, client_order_id, parent, child);
+        } else {
+            assert!(super::record_replacement_venue_id(
+                caches,
+                client_order_id,
+                parent,
+                child,
+                false
+            ));
+        }
+
+        let mut clock = VirtualClock::new();
+        clock.advance_time(check_time, true);
+
+        let mut manager = ExecutionManager::new(
+            Rc::new(RefCell::new(clock)),
+            cache,
+            ExecutionManagerConfig {
+                open_check_open_only: false,
+                open_check_lookback_mins: bounded.then_some(1),
+                open_check_missing_retries: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let events = manager.check_open_orders(&[&client]).await;
+        let retry = manager.check_open_orders(&[&client]).await;
+        client.disconnect().await.unwrap();
+
+        assert!(
+            events
+                .iter()
+                .chain(&retry)
+                .all(|event| !matches!(event, OrderEventAny::Canceled(_)))
+        );
+        assert_eq!(
+            state.orders_queries.lock().await.len(),
+            if bounded { 4 } else { 2 }
+        );
+        assert_eq!(
+            state.order_status_queries.lock().await.len(),
+            if bounded { 2 } else { 0 }
+        );
+    }
+
+    #[rstest]
+    #[case::submitted(false, false)]
+    #[case::pending_update(true, false)]
+    #[case::replacement_update_during_lookup(true, true)]
+    #[tokio::test]
+    async fn test_cid_only_fallback_ignores_replaced_leg_before_acknowledgement(
+        #[case] pending_update: bool,
+        #[case] update_during_lookup: bool,
+    ) {
+        let (addr, state) = start_test_server().await.unwrap();
+        let mut capture = load_test_data("ws_order_replaced_live.json");
+        let account_id = AccountId::from("AX-001");
+        let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
+        let client_order_id = ClientOrderId::from("O-FIRST-ACK-REPLACEMENT");
+        let parent = VenueOrderId::from(capture["ro"]["oid"].as_str().unwrap());
+        let child = VenueOrderId::from(capture["no"]["oid"].as_str().unwrap());
+        let cid = client_order_id_to_cid(&client_order_id);
+        let check_time =
+            UnixNanos::from((capture["ro"]["ts"].as_u64().unwrap() + 120) * 1_000_000_000);
+        capture["ro"]["cid"] = cid.into();
+        capture["no"]["cid"] = cid.into();
+        *state.orders_payload.lock().await =
+            Some(serde_json::json!({ "orders": [capture["ro"], capture["no"]] }));
+        *state.open_orders_payload.lock().await = Some(serde_json::json!({ "orders": [] }));
+
+        // The CID snapshot still sees the parent working, but its detail shows the replacement
+        let mut status = load_test_data("captured/order-status-replaced.json");
+        status["status"]["order_id"] = parent.as_str().into();
+        status["status"]["clord_id"] = cid.into();
+        status["status"]["state"] = "ACCEPTED".into();
+        status["status"]["remaining_quantity"] = 100.into();
+        *state.order_status_response.lock().await = Some((200, status.clone()));
+
+        let (mut client, _rx, cache) = create_test_execution_client(addr);
+        add_test_account_to_cache(&cache, account_id);
+        let price = Price::from("1.0926");
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(TraderId::from("TESTER-001"))
+            .instrument_id(instrument_id)
+            .client_order_id(client_order_id)
+            .side(OrderSide::Buy)
+            .price(price)
+            .quantity(Quantity::from(100))
+            .build();
+        order
+            .apply(OrderEventAny::Submitted(OrderSubmitted::new(
+                order.trader_id(),
+                order.strategy_id(),
+                instrument_id,
+                client_order_id,
+                account_id,
+                UUID4::new(),
+                check_time,
+                check_time,
+            )))
+            .unwrap();
+
+        if pending_update {
+            order
+                .apply(OrderEventAny::PendingUpdate(OrderPendingUpdate::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    instrument_id,
+                    client_order_id,
+                    Some(account_id),
+                    UUID4::new(),
+                    check_time,
+                    check_time,
+                    false,
+                    None,
+                )))
+                .unwrap();
+        }
+
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(*AX_CLIENT_ID), false)
+            .unwrap();
+        client.start().unwrap();
+        client.connect().await.unwrap();
+
+        let mut clock = VirtualClock::new();
+        clock.advance_time(check_time, true);
+
+        let mut manager = ExecutionManager::new(
+            Rc::new(RefCell::new(clock)),
+            cache.clone(),
+            ExecutionManagerConfig {
+                open_check_open_only: false,
+                open_check_lookback_mins: Some(1),
+                open_check_missing_retries: 1,
+                single_order_query_delay_ms: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let events = if update_during_lookup {
+            let apply_replacement = async {
+                // Let the bulk history and open-order reads finish before pausing the detail read
+                for _ in 0..2 {
+                    state.order_report_response_entered.notified().await;
+                    state
+                        .order_report_response_delay
+                        .store(true, Ordering::Relaxed);
+                    state.order_report_response_release.notify_one();
+                }
+
+                state.order_report_response_entered.notified().await;
+                assert_eq!(state.order_status_queries.lock().await.len(), 1);
+                let event = OrderEventAny::Updated(OrderUpdated::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    instrument_id,
+                    client_order_id,
+                    order.quantity(),
+                    UUID4::new(),
+                    check_time,
+                    check_time,
+                    false,
+                    Some(child),
+                    Some(account_id),
+                    Some(price),
+                    None,
+                    None,
+                    false,
+                ));
+                order = cache.borrow_mut().update_order(&event).unwrap();
+                state.order_report_response_release.notify_one();
+            };
+
+            state
+                .order_report_response_delay
+                .store(true, Ordering::Relaxed);
+            let clients: [&dyn ExecutionClient; 1] = [&client];
+
+            let (events, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(manager.check_open_orders(&clients), apply_replacement)
+            })
+            .await
+            .unwrap();
+
+            assert_eq!(order.venue_order_ids(), vec![&child]);
+            assert!(!order.has_pending_update_command());
+            events
+        } else {
+            manager.check_open_orders(&[&client]).await
+        };
+
+        status["status"]["order_id"] = child.as_str().into();
+        *state.order_status_response.lock().await = Some((200, status));
+        let recovered = manager.check_open_orders(&[&client]).await;
+        client.disconnect().await.unwrap();
+
+        let status_queries = state.order_status_queries.lock().await;
+        let order_queries = state.orders_queries.lock().await;
+        assert_eq!(status_queries.len(), 2);
+
+        assert_eq!(status_queries[0].order_id, None);
+        assert_eq!(status_queries[0].client_order_id, Some(cid));
+        assert_eq!(
+            status_queries[1].order_id.as_deref(),
+            update_during_lookup.then_some(child.as_str())
+        );
+        assert_eq!(
+            status_queries[1].client_order_id,
+            (!update_during_lookup).then_some(cid)
+        );
+
+        assert_eq!(order_queries.len(), 4);
+        assert_eq!(order_queries[1].order_id.as_deref(), Some(parent.as_str()));
+        assert_eq!(order_queries[3].order_id.as_deref(), Some(child.as_str()));
+        assert!(events.is_empty(), "retired AX leg produced {events:?}");
+
+        let [OrderEventAny::Accepted(accepted)] = recovered.as_slice() else {
+            panic!("expected first acknowledgement from replacement, received {recovered:?}");
+        };
+
+        assert_eq!(accepted.client_order_id, client_order_id);
+        assert_eq!(accepted.venue_order_id, child);
+        assert_eq!(accepted.account_id, account_id);
+        assert!(accepted.reconciliation);
+        order.apply(recovered[0].clone()).unwrap();
+        assert_eq!(order.status(), OrderStatus::Accepted);
+        assert_eq!(order.venue_order_id(), Some(child));
+    }
+
+    #[rstest]
+    #[case::client_id(false, false, false)]
+    #[case::venue_id(true, false, false)]
+    #[case::queued_replacement(true, true, false)]
+    #[case::venue_id_without_client_id(true, false, true)]
+    #[tokio::test]
+    async fn test_stale_accepted_report_does_not_revert_confirmed_replacement(
+        #[case] by_venue_id: bool,
+        #[case] replacement_queued: bool,
+        #[case] omit_client_order_id: bool,
+    ) {
+        let (addr, state) = start_test_server().await.unwrap();
+        let mut capture = load_test_data("ws_order_replaced_live.json");
+        let account_id = AccountId::from("AX-001");
+        let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
+        let client_order_id = ClientOrderId::from("O-STALE-ACCEPTED-REPLACEMENT");
+        let parent = VenueOrderId::from(capture["ro"]["oid"].as_str().unwrap());
+        let child = VenueOrderId::from(capture["no"]["oid"].as_str().unwrap());
+        let cid = client_order_id_to_cid(&client_order_id);
+        let check_time =
+            UnixNanos::from((capture["ro"]["ts"].as_u64().unwrap() + 120) * 1_000_000_000);
+        capture["ro"]["cid"] = if omit_client_order_id {
+            serde_json::Value::Null
+        } else {
+            cid.into()
+        };
+        capture["ro"]["o"] = "ACCEPTED".into();
+        capture["ro"]["rq"] = 100.into();
+        *state.orders_payload.lock().await =
+            Some(serde_json::json!({ "orders": [capture["ro"].clone()] }));
+
+        let mut status = load_test_data("captured/order-status-replaced.json");
+        status["status"]["order_id"] = parent.as_str().into();
+        status["status"]["clord_id"] = cid.into();
+        status["status"]["state"] = "ACCEPTED".into();
+        status["status"]["remaining_quantity"] = 100.into();
+        if omit_client_order_id {
+            status["status"].as_object_mut().unwrap().remove("clord_id");
+        }
+        *state.order_status_response.lock().await = Some((200, status));
+
+        let (mut client, _rx, cache) = create_test_execution_client(addr);
+        add_test_account_to_cache(&cache, account_id);
+        let current_price = Price::from("1.0926");
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(TraderId::from("TESTER-001"))
+            .instrument_id(instrument_id)
+            .client_order_id(client_order_id)
+            .side(OrderSide::Buy)
+            .price(current_price)
+            .quantity(Quantity::from(100))
+            .build();
+        order
+            .apply(TestOrderEventStubs::submitted(&order, account_id))
+            .unwrap();
+
+        if by_venue_id {
+            order
+                .apply(TestOrderEventStubs::accepted(&order, account_id, parent))
+                .unwrap();
+        }
+
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(*AX_CLIENT_ID), false)
+            .unwrap();
+        client.start().unwrap();
+        client.connect().await.unwrap();
+        let caches = client.ws_orders.caches().clone();
+
+        let command = GenerateOrderStatusReport::new(
+            UUID4::new(),
+            check_time,
+            Some(instrument_id),
+            (!omit_client_order_id).then_some(client_order_id),
+            by_venue_id.then_some(parent),
+            None,
+            None,
+        );
+
+        state
+            .order_report_response_delay
+            .store(true, Ordering::Relaxed);
+
+        let apply_replacement = async {
+            state.order_report_response_entered.notified().await;
+
+            assert!(record_replacement_venue_id(
+                &caches,
+                client_order_id,
+                parent,
+                child,
+                true,
+            ));
+
+            if !replacement_queued {
+                let event = if by_venue_id {
+                    OrderEventAny::Updated(OrderUpdated::new(
+                        order.trader_id(),
+                        order.strategy_id(),
+                        instrument_id,
+                        client_order_id,
+                        order.quantity(),
+                        UUID4::new(),
+                        check_time,
+                        check_time,
+                        false,
+                        Some(child),
+                        Some(account_id),
+                        Some(current_price),
+                        None,
+                        None,
+                        false,
+                    ))
+                } else {
+                    TestOrderEventStubs::accepted(&order, account_id, child)
+                };
+
+                cache.borrow_mut().update_order(&event).unwrap();
+            }
+            state.order_report_response_release.notify_one();
+        };
+
+        let (report, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                client.generate_order_status_report(&command),
+                apply_replacement
+            )
+        })
+        .await
+        .unwrap();
+
+        client.disconnect().await.unwrap();
+
+        let error = report.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "AX open order status report for prior venue order {parent} raced with current venue order {child}"
+            )
+        );
+
+        {
+            let cache = cache.borrow();
+            let current = cache.order(&client_order_id).unwrap();
+            assert_eq!(current.status(), OrderStatus::Accepted);
+            assert_eq!(
+                current.venue_order_id(),
+                Some(if replacement_queued { parent } else { child })
+            );
+            assert_eq!(current.price(), Some(current_price));
+        }
+
+        assert_eq!(
+            caches
+                .orders_metadata
+                .get(&client_order_id)
+                .unwrap()
+                .venue_order_id,
+            Some(child)
+        );
+
+        let queries = state.order_status_queries.lock().await;
+        assert_eq!(queries.len(), 1);
+        assert_eq!(
+            queries[0].order_id.as_deref(),
+            by_venue_id.then_some(parent.as_str())
+        );
+        assert_eq!(queries[0].client_order_id, (!by_venue_id).then_some(cid));
+    }
 
     async fn wait_for_pending_tasks(client: &AxExecutionClient) {
         wait_until_async(

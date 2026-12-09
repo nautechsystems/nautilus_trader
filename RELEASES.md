@@ -68,6 +68,7 @@ Released on TBD (UTC).
 - Fixed Aperiodic WebSocket Slippage row loss when `slippage_mean` cannot be represented exactly as a `Decimal`
 - Fixed Aperiodic WebSocket replay gaps caused by stopping after the first truncated page
 - Fixed Architect AX loading delisted instruments into the instrument catalog
+- Fixed Architect AX startup reconciliation marking working replacement orders canceled
 - Fixed Binance instrument provider config to raise `ValueError` for `None` filter values
 - Fixed Binance WebSocket signatures for non-ASCII symbols (#5796), thanks for reporting @vhuichen
 - Fixed blockchain restart recovery leaving partially filled BUY swap orders open

@@ -26,7 +26,7 @@ use std::{
     time::Duration,
 };
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use http::Method;
 use jiff::{Timestamp, civil::Date};
@@ -92,7 +92,7 @@ use crate::common::{
         AX_ORDERS_URL,
     },
     credential::Credential,
-    enums::AxCandleWidth,
+    enums::{AxCandleWidth, AxOrderStatus},
     parse::{ax_timestamp_stn_to_unix_nanos, cid_to_client_order_id, client_order_id_to_cid},
 };
 
@@ -2223,7 +2223,7 @@ impl AxHttpClient {
         client_order_id: Option<ClientOrderId>,
         venue_order_id: Option<VenueOrderId>,
         cid_resolver: Option<F>,
-    ) -> anyhow::Result<Option<OrderStatusReport>>
+    ) -> anyhow::Result<Option<(OrderStatusReport, AxOrderStatus)>>
     where
         F: Fn(u64) -> Option<ClientOrderId>,
     {
@@ -2277,7 +2277,7 @@ impl AxHttpClient {
             update_order_report_timestamps(std::slice::from_mut(&mut report), &fills);
         }
 
-        Ok(Some(report))
+        Ok(Some((report, order.o)))
     }
 
     /// Requests open orders from Ax and parses them to Nautilus [`OrderStatusReport`].
@@ -2445,7 +2445,23 @@ impl AxHttpClient {
     where
         F: Fn(u64) -> Option<ClientOrderId>,
     {
-        let mut reports = self
+        let (reports, _) = self
+            .request_order_history_with_fill_timestamps(account_id, start, end, cid_resolver)
+            .await?;
+        Ok(reports)
+    }
+
+    pub(crate) async fn request_order_history_with_fill_timestamps<F>(
+        &self,
+        account_id: AccountId,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
+        cid_resolver: Option<F>,
+    ) -> anyhow::Result<(Vec<OrderStatusReport>, AHashSet<VenueOrderId>)>
+    where
+        F: Fn(u64) -> Option<ClientOrderId>,
+    {
+        let (mut reports, replaced) = self
             .request_order_history(account_id, start, end, cid_resolver)
             .await?;
 
@@ -2457,7 +2473,7 @@ impl AxHttpClient {
             update_order_report_timestamps(&mut reports, &fills);
         }
 
-        Ok(reports)
+        Ok((reports, replaced))
     }
 
     pub(crate) async fn request_order_history<F>(
@@ -2466,7 +2482,7 @@ impl AxHttpClient {
         start: Option<UnixNanos>,
         end: Option<UnixNanos>,
         cid_resolver: Option<F>,
-    ) -> anyhow::Result<Vec<OrderStatusReport>>
+    ) -> anyhow::Result<(Vec<OrderStatusReport>, AHashSet<VenueOrderId>)>
     where
         F: Fn(u64) -> Option<ClientOrderId>,
     {
@@ -2486,11 +2502,12 @@ impl AxHttpClient {
 
         let ts_init = self.generate_ts_init();
         let mut reports = Vec::with_capacity(orders.len());
+        let mut replaced = AHashSet::new();
 
         for order in &orders {
             let instrument = self.resolve_report_instrument(order.s).await?;
 
-            let report = parse_order_detail_status_report(
+            let mut report = parse_order_detail_status_report(
                 order,
                 account_id,
                 &instrument,
@@ -2498,10 +2515,17 @@ impl AxHttpClient {
                 cid_resolver.as_ref(),
             )
             .with_context(|| format!("failed to parse AX order {}", order.oid))?;
+
+            // AX keeps the CID on replacement, so only the venue ID identifies the old leg
+            if order.o == AxOrderStatus::Replaced {
+                report.client_order_id = None;
+                replaced.insert(report.venue_order_id);
+            }
+
             reports.push(report);
         }
 
-        Ok(reports)
+        Ok((reports, replaced))
     }
 
     async fn request_order_details(
