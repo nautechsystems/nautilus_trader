@@ -24829,6 +24829,176 @@ fn test_reconcile_order_with_fills_infers_residual_gap(mut execution_engine: Exe
 }
 
 #[rstest]
+#[case::pending_cancel_residual(OrderStatus::PendingCancel, &[10_000], Some(30_000), false)]
+#[case::pending_update_residual(OrderStatus::PendingUpdate, &[10_000], Some(30_000), false)]
+#[case::pending_cancel_status_only(OrderStatus::PendingCancel, &[], Some(40_000), false)]
+#[case::pending_update_full(OrderStatus::PendingUpdate, &[40_000], None, false)]
+#[case::pending_cancel_fills_ahead(OrderStatus::PendingCancel, &[25_000, 25_000], None, false)]
+#[case::pending_cancel_authoritative(OrderStatus::PendingCancel, &[10_000], None, true)]
+fn test_reconcile_order_closes_pending_order_at_reduced_qty(
+    mut execution_engine: ExecutionEngine,
+    #[case] pending_status: OrderStatus,
+    #[case] real_fill_qtys: &[u32],
+    #[case] inferred_fill_qty: Option<u32>,
+    #[case] requires_authoritative_fills: bool,
+) {
+    if requires_authoritative_fills {
+        execution_engine
+            .register_client(Box::new(LifecycleExecutionClient {
+                client_id: ClientId::from("STUB"),
+                error_message: None,
+                calls: Rc::new(RefCell::new(Vec::new())),
+                connected: true,
+                requires_authoritative_fills: true,
+            }))
+            .unwrap();
+    }
+
+    let (instrument, order) = prepare_accepted_order(&mut execution_engine);
+    let client_order_id = order.client_order_id();
+    let venue_order_id = order.venue_order_id().unwrap();
+    let account_id = order.account_id().unwrap();
+
+    let pending = match pending_status {
+        OrderStatus::PendingCancel => OrderEventAny::PendingCancel(build_order_pending_cancel(
+            order.trader_id(),
+            order.strategy_id(),
+            instrument.id(),
+            client_order_id,
+            account_id,
+            Some(venue_order_id),
+        )),
+        OrderStatus::PendingUpdate => OrderEventAny::PendingUpdate(build_order_pending_update(
+            order.trader_id(),
+            order.strategy_id(),
+            instrument.id(),
+            client_order_id,
+            account_id,
+            Some(venue_order_id),
+        )),
+        _ => unreachable!(),
+    };
+
+    execution_engine.process(&pending);
+    assert_eq!(
+        cached_order_or(&execution_engine, &order).status(),
+        pending_status,
+    );
+
+    let reported_qty = Quantity::from(40_000);
+    let mut report = create_order_status_report(
+        Some(client_order_id),
+        venue_order_id,
+        instrument.id(),
+        OrderStatus::Filled,
+        reported_qty,
+        reported_qty,
+    );
+    report.order_type = order.order_type();
+
+    let fills: Vec<_> = real_fill_qtys
+        .iter()
+        .enumerate()
+        .map(|(i, &qty)| {
+            create_fill_report(
+                instrument.id(),
+                Some(client_order_id),
+                venue_order_id,
+                TradeId::new(format!("T-REAL-{i}")),
+                Quantity::from(qty),
+                Price::from("1.00000"),
+            )
+        })
+        .collect();
+
+    if fills.is_empty() {
+        execution_engine.reconcile_order_status_report(&report);
+    } else {
+        execution_engine.reconcile_order_with_fills(&report, &fills);
+    }
+
+    let filled_qty =
+        Quantity::from(real_fill_qtys.iter().sum::<u32>() + inferred_fill_qty.unwrap_or_default());
+
+    let (status, quantity) = if filled_qty == reported_qty {
+        (OrderStatus::Filled, reported_qty)
+    } else {
+        (pending_status, order.quantity())
+    };
+
+    let event_count = {
+        let cache = execution_engine.cache().borrow();
+        let order = cache.order(&client_order_id).unwrap();
+        assert_eq!(
+            (
+                order.status(),
+                order.quantity(),
+                order.filled_qty(),
+                order.leaves_qty()
+            ),
+            (status, quantity, filled_qty, quantity - filled_qty),
+        );
+        assert_eq!(cache.is_order_closed(&client_order_id), status.is_closed());
+        let position = cache.position(&order.position_id().unwrap()).unwrap();
+        assert_eq!(position.quantity, filled_qty);
+
+        let applied_fills: Vec<_> = order
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                OrderEventAny::Filled(fill) => Some(fill),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            applied_fills.len(),
+            fills.len() + usize::from(inferred_fill_qty.is_some())
+        );
+
+        for (applied, report) in applied_fills.iter().zip(&fills) {
+            assert_eq!(
+                (
+                    applied.trade_id,
+                    applied.last_qty,
+                    applied.last_px,
+                    applied.commission
+                ),
+                (
+                    report.trade_id,
+                    report.last_qty,
+                    report.last_px,
+                    Some(report.commission)
+                ),
+            );
+        }
+
+        if let Some(inferred_fill_qty) = inferred_fill_qty {
+            assert_eq!(
+                applied_fills.last().unwrap().last_qty,
+                Quantity::from(inferred_fill_qty)
+            );
+            assert!(matches!(order.last_event(), OrderEventAny::Updated(_)));
+        }
+
+        order.event_count()
+    };
+
+    execution_engine.reconcile_order_with_fills(&report, &fills);
+
+    let cache = execution_engine.cache().borrow();
+    let order = cache.order(&client_order_id).unwrap();
+    assert_eq!(order.event_count(), event_count);
+    assert_eq!(
+        cache
+            .position(&order.position_id().unwrap())
+            .unwrap()
+            .quantity,
+        filled_qty
+    );
+}
+
+#[rstest]
 fn test_reconcile_order_with_fills_uses_cached_order_side_when_status_side_missing(
     mut execution_engine: ExecutionEngine,
 ) {

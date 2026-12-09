@@ -104,7 +104,7 @@ use crate::{
         generate_reconciliation_order_snapshot_events, initialize_external_order_price,
         is_lifecycle_replacement_fill, is_synthetic_position_fill,
         needs_external_order_price_placeholder, preserve_order_amendment,
-        reconcile_fill_report as reconcile_fill, snapshot_covering_fill,
+        reconcile_fill_report as reconcile_fill, reconcile_order_report, snapshot_covering_fill,
     },
 };
 
@@ -1146,6 +1146,45 @@ impl ExecutionEngine {
 
         for event in &events {
             self.handle_event(event);
+        }
+
+        if let [OrderEventAny::Filled(_)] = events.as_slice() {
+            self.reconcile_pending_filled_quantity(order, report, ts_now);
+        }
+    }
+
+    fn reconcile_pending_filled_quantity(
+        &mut self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+        ts_now: UnixNanos,
+    ) {
+        if !matches!(
+            order.status(),
+            OrderStatus::PendingCancel | OrderStatus::PendingUpdate
+        ) || report.order_status != OrderStatus::Filled
+            || report.quantity != report.filled_qty
+            || report.quantity >= order.quantity()
+        {
+            return;
+        }
+
+        let event = {
+            let cache = self.cache.borrow();
+
+            let Some(order) = cache.order(&order.client_order_id()) else {
+                return;
+            };
+
+            if order.is_closed() || order.filled_qty() != report.quantity {
+                return;
+            }
+
+            reconcile_order_report(&order, report, None, ts_now)
+        };
+
+        if let Some(event) = event {
+            self.handle_event(&event);
         }
     }
 

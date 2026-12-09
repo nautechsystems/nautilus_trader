@@ -58,6 +58,7 @@ Released on TBD (UTC).
 - Fixed simulated order liquidity reporting to match recorded fills, including sandbox orders restored on startup
 - Fixed `LiveNode` disposal hanging when Redis cache writes stall (#5737)
 - Fixed continuous order reconciliation stalling live dispatch and shutdown under sustained execution traffic
+- Fixed pending orders staying open after a `Filled` report with a lower quantity (#5879), thanks for reporting @faysou
 - Fixed `EXTERNAL` NETTING positions using one ID across accounts (#5720), thanks for reporting @Tickwhiz
 - Fixed PostgreSQL cache failing to persist trailing stop orders (#5808), thanks for reporting @ramzitannous
 - Fixed Redis message-bus workers staying active after asynchronous close
