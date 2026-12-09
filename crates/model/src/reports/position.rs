@@ -611,7 +611,6 @@ mod tests {
         let object = json.as_object_mut().unwrap();
         object.remove("avg_px_open_reconciliation");
         object.remove("avg_px_open_precision");
-
         if let Some(value) = value {
             object.insert("avg_px_open_reconciliation".to_string(), value.clone());
             object.insert("avg_px_open_precision".to_string(), value);

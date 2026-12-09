@@ -66,6 +66,7 @@ impl PositionReplayEvents {
         // Keep the derived state out of the container until the append is complete
         let index = self.index.take();
         self.events.push(event);
+
         if let Some(mut index) = index {
             index.record(self.events.len() - 1, &self.events);
             self.index = OnceLock::from(index);
@@ -86,6 +87,7 @@ impl PositionReplayEvents {
             for event_index in 0..self.events.len() {
                 index.record(event_index, &self.events);
             }
+
             index
         })
     }
@@ -234,6 +236,7 @@ mod tests {
             let id = TradeId::from(format!("T-{trade}"));
             assert_eq!(events.has_trade_id(id), prices.contains_key(&id));
         }
+
         assert_eq!(events.has_price_restatement(), restated);
     }
 
@@ -312,16 +315,19 @@ mod tests {
     fn test_panicking_mutation_and_partial_extend_remain_consistent() {
         let mut events: PositionReplayEvents = vec![event(0, 1), event(0, 2)].into();
         assert!(events.has_price_restatement());
+
         let result = catch_unwind(AssertUnwindSafe(|| {
             events.retain_mut(|item| {
                 *item = event(2, 1);
                 panic!("edit interrupted");
             });
         }));
+
         assert!(result.is_err());
         assert!(events.index.get().is_none());
         assert_matches_scan(&events);
         let index = std::ptr::from_ref(events.index());
+
         let result = catch_unwind(AssertUnwindSafe(|| {
             let mut count = 0;
             events.extend(std::iter::from_fn(|| {
@@ -330,6 +336,7 @@ mod tests {
                 Some(event(3, count))
             }));
         }));
+
         assert!(result.is_err());
         assert_eq!(std::ptr::from_ref(events.index()), index);
         assert_matches_scan(&events);
@@ -341,9 +348,11 @@ mod tests {
         let mut events: PositionReplayEvents = vec![event(0, 1)].into();
         assert_matches_scan(&events);
         let mut invalid = event(0, 2);
+
         let PositionReplayEvent::Filled(fill) = &mut invalid else {
             unreachable!();
         };
+
         // Public precision can bypass Price's checked constructors
         fill.last_px.precision = u8::MAX;
 
@@ -389,10 +398,12 @@ mod tests {
         assert_eq!(std::ptr::from_ref(next.replay_events.index()), old_index);
         assert!(next.has_replay_trade_id(old_trade));
         assert!(next.has_replay_trade_id(TradeId::from("T-8")));
+
         for snapshot in [next.clone_without_events(), next.clone_for_snapshot()] {
             assert!(snapshot.replay_events.is_empty());
             assert!(snapshot.replay_events.index.get().is_none());
         }
+
         let before = serde_json::to_value(&next).unwrap();
         let mut fill = next.events[0].clone();
         fill.trade_id = TradeId::from("INVALID");

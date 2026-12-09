@@ -97,6 +97,7 @@ impl PublicationScope {
             let ordinal = state.sequence();
             state.depth += 1;
             let previous_chain = state.current.clone();
+
             (
                 std::mem::replace(&mut state.publication, ordinal),
                 previous_chain,
@@ -122,7 +123,6 @@ impl Drop for PublicationScope {
                 let mut state = state.borrow_mut();
                 state.publication = self.previous;
                 state.depth -= 1;
-
                 if (state.depth == 0 && state.chain_depth == 0) || self.previous_chain.is_some() {
                     state.current = self.previous_chain.take();
                 }
@@ -742,7 +742,6 @@ impl ChainContext {
         let chain = DISPATCH
             .try_with(|state| {
                 let mut state = state.borrow_mut();
-
                 let chain = state.current.clone().or_else(|| {
                     if state.depth != 0 || state.chain_depth != 0 {
                         state.chain()
@@ -916,6 +915,7 @@ impl Drop for ChainScope {
 }
 
 struct DrainScope;
+
 impl Drop for DrainScope {
     fn drop(&mut self) {
         let _ = DISPATCH.try_with(|state| {
@@ -929,6 +929,7 @@ impl Drop for DrainScope {
 }
 
 struct ClearScope;
+
 impl Drop for ClearScope {
     fn drop(&mut self) {
         let _ = DISPATCH.try_with(|state| state.borrow_mut().clearing = false);
@@ -1780,9 +1781,11 @@ bus.subscribe('dispatch.*', raw, priority=100)
     fn nested_publication_reserves_all_outer_recipients() {
         clear().unwrap();
         let received = Rc::new(RefCell::new(Vec::new()));
+
         {
             let _outer = PublicationScope::enter();
             reserve(0).unwrap().commit((received.clone(), 11), record);
+
             {
                 let _nested = PublicationScope::enter();
                 reserve(0).unwrap().commit((received.clone(), 21), record);
@@ -1821,7 +1824,6 @@ bus.subscribe('dispatch.*', raw, priority=100)
     ) {
         clear().unwrap();
         let received = Rc::new(RefCell::new(Vec::new()));
-
         if preceding_delivery {
             reserve(0).unwrap().commit((received.clone(), 7), record);
         }
@@ -2181,6 +2183,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
             state.clearing = false;
             state.depth = 0;
         });
+
         clear().unwrap();
 
         let expected_status = if draining || clearing || depth != 0 {
@@ -2188,6 +2191,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
         } else {
             DrainStatus::Empty
         };
+
         let expected = error.map_or(
             Ok(DrainResult {
                 status: expected_status,
@@ -2332,7 +2336,6 @@ bus.subscribe('dispatch.*', raw, priority=100)
     fn boundary_drain_latches_busy_head_after_progress(#[case] preceding_delivery: bool) {
         clear().unwrap();
         let received = Rc::new(RefCell::new(Vec::new()));
-
         if preceding_delivery {
             reserve(0).unwrap().commit((received.clone(), 11), record);
         }
@@ -2472,8 +2475,10 @@ bus.subscribe('dispatch.*', raw, priority=100)
     #[rstest]
     fn progress_limit_persists_between_bounded_drains() {
         clear().unwrap();
+
         {
             let _publication = PublicationScope::enter();
+
             {
                 let _nested = PublicationScope::enter();
                 ChainContext::capture().chain().delivered.set(MAX_CHAIN - 1);
@@ -3202,6 +3207,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
             msgbus::MessagingSwitchboard::data_engine_execute(),
             msgbus::TypedIntoHandler::from(move |command| observed.borrow_mut().push(command)),
         );
+
         {
             let _publication = PublicationScope::enter();
             SyncDataCommandSender.execute(data_command(1));
@@ -3514,6 +3520,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
     #[rstest]
     fn thread_teardown_rejects_reentry_into_destroyed_dispatcher() {
         struct Teardown(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
         impl Drop for Teardown {
             fn drop(&mut self) {
                 assert!(reserve::<()>(0).is_none());
@@ -3721,7 +3728,6 @@ bus.subscribe('dispatch.*', raw, priority=100)
         parent.with_chain(|| SyncTradingCommandSender.execute(trading_message(1)));
         abandoned.with_chain(|| SyncTradingCommandSender.execute(trading_message(2)));
         let received = Rc::new(RefCell::new(Vec::new()));
-
         for endpoint in [
             MessagingSwitchboard::exec_engine_execute(),
             MessagingSwitchboard::risk_engine_execute(),
@@ -4105,6 +4111,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
             root: std::rc::Weak<Chain>,
             result: std::sync::Arc<std::sync::Mutex<Option<(usize, usize, usize)>>>,
         }
+
         impl Drop for Observe {
             fn drop(&mut self) {
                 *self.result.lock().unwrap() = Some((
@@ -4433,6 +4440,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
         );
         id
     }
+
     #[cfg(feature = "live")]
     mod live_commands {
         use super::*;
@@ -4603,6 +4611,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
                 message.dispatch(|_| observed.store(true, std::sync::atomic::Ordering::SeqCst));
             })
             .join();
+
             assert!(result.is_err());
             drop(context);
             assert!(!has_pending());
@@ -4670,6 +4679,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
                 chain: Rc<Chain>,
                 dropped: Rc<Cell<bool>>,
             }
+
             impl Drop for Payload {
                 fn drop(&mut self) {
                     assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(
@@ -4834,6 +4844,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
                     timestamp.into(),
                     29.into(),
                 );
+
                 expected.push(event.clone());
                 sender
                     .send(TimeEventMessage::registered(

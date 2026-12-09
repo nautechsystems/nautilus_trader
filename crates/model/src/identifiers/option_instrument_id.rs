@@ -253,7 +253,6 @@ pub fn cme_globex_option_symbol(
 
     let week = (expiry.day() - 1) / 7 + 1;
     let month = expiry.month();
-
     let option_root = match root {
         "ES" | "NQ" | "RTY" | "MES" | "MNQ" => equity_root(root, future_month, expiry, day, week)?,
         "SR3" => sofr_root(expiry, mid_curve, day, week)?,
@@ -486,7 +485,6 @@ fn previous_weekdays(mut date: Date, mut count: u8) -> Result<Date, OptionInstru
         date = date
             .yesterday()
             .map_err(|e| invalid_expiry(date, &e.to_string()))?;
-
         if date.weekday().to_monday_one_offset() <= 5 && count > 0 {
             count -= 1;
         }

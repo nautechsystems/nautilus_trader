@@ -77,6 +77,7 @@ impl BaseAccount {
             balances_starting.insert(balance.currency, balance.total);
             balances.insert(balance.currency, *balance);
         });
+
         Self {
             id: event.account_id,
             account_type: event.account_type,
@@ -207,6 +208,7 @@ impl BaseAccount {
         if commission.is_zero() {
             return Ok(());
         }
+
         let currency = commission.currency;
         let total = self
             .commissions
@@ -305,6 +307,7 @@ impl BaseAccount {
             );
             return;
         };
+
         let purge_cutoff = ts_now.checked_sub(lookback_ns);
 
         let mut retained_events = Vec::new();
@@ -391,7 +394,6 @@ impl BaseAccount {
         // No quantity capping (betting accounts cap to position qty, cash accounts don't)
         let fill_qty = fill.last_qty;
         let notional = calculate_notional(instrument, fill_qty, fill.last_px, None)?;
-
         if fill.order_side == OrderSide::Buy {
             if let (Some(base_currency_value), None) = (base_currency, self.base_currency) {
                 pnls.insert(
@@ -399,6 +401,7 @@ impl BaseAccount {
                     money_from_qty(fill_qty, base_currency_value)?,
                 );
             }
+
             pnls.insert(notional.currency, -notional);
         } else {
             if let (Some(base_currency_value), None) = (base_currency, self.base_currency) {
@@ -407,8 +410,10 @@ impl BaseAccount {
                     -money_from_qty(fill_qty, base_currency_value)?,
                 );
             }
+
             pnls.insert(notional.currency, notional);
         }
+
         Ok(pnls.into_values().collect())
     }
 
@@ -502,7 +507,6 @@ pub(crate) fn update_balance_locked(
     );
 
     let previous = balances_locked.insert(key, locked);
-
     match balance_from_locks(current_balance, balances_locked) {
         Ok(balance) => {
             balances.insert(currency, balance);
@@ -514,6 +518,7 @@ pub(crate) fn update_balance_locked(
                 Some(previous) => balances_locked.insert(key, previous),
                 None => balances_locked.remove(&key),
             };
+
             Err(e.into())
         }
     }
@@ -629,7 +634,6 @@ pub(crate) fn balance_from_locks(
 
 fn non_spendable_balance(current_balance: AccountBalance) -> AccountBalance {
     let zero = Money::zero(current_balance.currency);
-
     let (locked, free) = if current_balance.total.is_negative() {
         (zero, current_balance.total)
     } else {
@@ -680,6 +684,7 @@ mod tests {
             UnixNanos::from(100_000_000),
             Some(Currency::USD()),
         );
+
         let event2 = AccountState::new(
             account_id(),
             AccountType::Cash,
@@ -691,6 +696,7 @@ mod tests {
             UnixNanos::from(200_000_000),
             Some(Currency::USD()),
         );
+
         let event3 = AccountState::new(
             account_id(),
             AccountType::Cash,
@@ -903,6 +909,7 @@ mod tests {
         } else {
             IndexMap::new()
         };
+
         let balances_before = balances.clone();
         let mut balances_locked = AHashMap::new();
         let instrument_id = InstrumentId::from("AUD/USD.SIM");
@@ -980,6 +987,7 @@ mod tests {
         let total = Money::from(total);
         let mut balances = IndexMap::new();
         balances.insert(usd, AccountBalance::new(total, Money::zero(usd), total));
+
         // A reservation at a differing precision cannot derive a valid balance
         let mismatched_usd = Currency::new(
             "USD",
@@ -988,6 +996,7 @@ mod tests {
             "United States dollar",
             CurrencyType::Fiat,
         );
+
         let mut balances_locked = AHashMap::new();
         balances_locked.insert(
             (InstrumentId::from("AUD/USD.SIM"), mismatched_usd),

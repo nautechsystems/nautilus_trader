@@ -216,6 +216,7 @@ impl MarginAccount {
         if liquidity_side == LiquiditySide::NoLiquiditySide {
             return Err(to_pyvalue_err("Invalid liquidity side"));
         }
+
         let instrument = pyobject_to_instrument_any(py, instrument)?;
         let fee_rates = MakerTakerFeeRates::new(maker_rate, taker_rate);
         Account::calculate_commission(
@@ -269,6 +270,7 @@ impl MarginAccount {
         for (key, &value) in &self.leverages {
             leverages.set_item(key.into_py_any(py)?, value)?;
         }
+
         leverages.into_py_any(py)
     }
 

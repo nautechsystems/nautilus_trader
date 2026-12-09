@@ -66,6 +66,7 @@ pub fn validate_custom_arrow_schema(
     for field in schema.fields() {
         validate_custom_arrow_field(type_name, field, allow_binary)?;
     }
+
     Ok(())
 }
 
@@ -97,6 +98,7 @@ fn validate_custom_arrow_field(
             for child in children {
                 validate_custom_arrow_field(type_name, child, allow_binary)?;
             }
+
             Ok(())
         }
         ArrowDataType::Dictionary(_, value) => {
@@ -181,6 +183,7 @@ fn parse_data_type_from_value(value: &serde_json::Value) -> anyhow::Result<Optio
             if p.is_empty() { None } else { Some(p) }
         }
     });
+
     let identifier = obj
         .get("identifier")
         .and_then(|v| v.as_str())
@@ -223,6 +226,7 @@ pub fn deserialize_custom_from_json(
         Some(dt) => CustomData::new(arc, dt),
         None => CustomData::from_arc(arc),
     };
+
     Ok(Some(Data::Custom(custom)))
 }
 
@@ -296,6 +300,7 @@ pub fn encode_custom_to_arrow(
         Some(e) => e,
         None => return Ok(None),
     };
+
     let encoder = &entry.value().1;
     encoder(items).map(Some)
 }
@@ -319,6 +324,7 @@ pub fn decode_custom_from_arrow(
         Some(e) => e,
         None => return Ok(None),
     };
+
     let decoder = &entry.value().2;
     decoder(metadata, record_batch).map(Some)
 }
@@ -479,6 +485,7 @@ where
                 .map(|x| Arc::new(x) as Arc<dyn CustomDataTrait>)
         })
     });
+
     register_rust_extractor_factory(type_name, factory)
 }
 
@@ -511,6 +518,7 @@ where
                 .map(|x| Arc::new(x) as Arc<dyn CustomDataTrait>)
         })
     });
+
     ensure_rust_extractor_factory_registered(type_name, factory)
 }
 
@@ -580,24 +588,31 @@ mod tests {
         fn type_name(&self) -> &'static str {
             "TestRegCustomData"
         }
+
         fn type_name_static() -> &'static str {
             "TestRegCustomData"
         }
+
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
+
         fn ts_event(&self) -> nautilus_core::UnixNanos {
             self.ts_init
         }
+
         fn to_json(&self) -> anyhow::Result<String> {
             Ok(serde_json::to_string(self)?)
         }
+
         fn clone_arc(&self) -> Arc<dyn crate::data::CustomDataTrait> {
             Arc::new(self.clone())
         }
+
         fn eq_arc(&self, other: &dyn crate::data::CustomDataTrait) -> bool {
             other.as_any().downcast_ref::<Self>() == Some(self)
         }
+
         fn from_json(
             value: serde_json::Value,
         ) -> anyhow::Result<Arc<dyn crate::data::CustomDataTrait>> {
@@ -616,24 +631,31 @@ mod tests {
         fn type_name(&self) -> &'static str {
             "StrictRegCustomData"
         }
+
         fn type_name_static() -> &'static str {
             "StrictRegCustomData"
         }
+
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
+
         fn ts_event(&self) -> nautilus_core::UnixNanos {
             self.ts_init
         }
+
         fn to_json(&self) -> anyhow::Result<String> {
             Ok(serde_json::to_string(self)?)
         }
+
         fn clone_arc(&self) -> Arc<dyn crate::data::CustomDataTrait> {
             Arc::new(self.clone())
         }
+
         fn eq_arc(&self, other: &dyn crate::data::CustomDataTrait) -> bool {
             other.as_any().downcast_ref::<Self>() == Some(self)
         }
+
         fn from_json(
             value: serde_json::Value,
         ) -> anyhow::Result<Arc<dyn crate::data::CustomDataTrait>> {
@@ -652,7 +674,6 @@ mod tests {
 
         let json = serde_json::to_string(&data).unwrap();
         let back: Data = serde_json::from_str(&json).unwrap();
-
         match (&data, &back) {
             (Data::Custom(a), Data::Custom(b)) => {
                 assert_eq!(a.data.type_name(), b.data.type_name());
@@ -672,7 +693,6 @@ mod tests {
 
         let json = serde_json::to_string(&data).unwrap();
         let back: Data = serde_json::from_str(&json).unwrap();
-
         match (&data, &back) {
             (Data::Custom(a), Data::Custom(b)) => {
                 assert_eq!(a.data.type_name(), b.data.type_name());
@@ -808,11 +828,13 @@ mod tests {
         }
 
         let metadata = serde_json::json!({"key": "value"});
+
         let constructed = DataType::new(
             "ExampleType",
             Some(serde_json::from_value(metadata.clone()).unwrap()),
             Some("catalog/path".to_string()),
         );
+
         let persistence_json = serde_json::json!({
             "type_name": constructed.type_name(),
             "metadata": metadata,
@@ -851,12 +873,15 @@ mod tests {
             let t: TestRegCustomData = serde_json::from_value(value)?;
             Ok(Arc::new(t) as Arc<dyn crate::data::CustomDataTrait>)
         });
+
         let r1 = ensure_json_deserializer_registered("IdempotentTestJson", deserializer);
         assert!(r1.is_ok(), "first registration should succeed");
+
         let deserializer2: JsonDeserializer = Box::new(|value| {
             let t: TestRegCustomData = serde_json::from_value(value)?;
             Ok(Arc::new(t) as Arc<dyn crate::data::CustomDataTrait>)
         });
+
         let r2 = ensure_json_deserializer_registered("IdempotentTestJson", deserializer2);
         assert!(
             r2.is_ok(),
@@ -870,12 +895,15 @@ mod tests {
             let t: TestRegCustomData = serde_json::from_value(value)?;
             Ok(Arc::new(t) as Arc<dyn crate::data::CustomDataTrait>)
         });
+
         let r1 = register_json_deserializer("StrictDuplicateTestJson", deserializer);
         assert!(r1.is_ok());
+
         let deserializer2: JsonDeserializer = Box::new(|value| {
             let t: TestRegCustomData = serde_json::from_value(value)?;
             Ok(Arc::new(t) as Arc<dyn crate::data::CustomDataTrait>)
         });
+
         let r2 = register_json_deserializer("StrictDuplicateTestJson", deserializer2);
         assert!(r2.is_err());
         let err_msg = r2.unwrap_err().to_string();
@@ -889,22 +917,26 @@ mod tests {
     #[cfg(feature = "arrow")]
     fn ensure_arrow_registered_is_idempotent() {
         let schema = Arc::new(arrow::datatypes::Schema::empty());
+
         let encoder: ArrowEncoder = Box::new(|_| {
             Ok(arrow::record_batch::RecordBatch::new_empty(Arc::new(
                 arrow::datatypes::Schema::empty(),
             )))
         });
+
         let decoder: ArrowDecoder = Box::new(|_, _| Ok(Vec::new()));
 
         let r1 = ensure_arrow_registered("IdempotentTestArrow", schema, encoder, decoder);
         assert!(r1.is_ok(), "first Arrow registration should succeed");
 
         let schema2 = Arc::new(arrow::datatypes::Schema::empty());
+
         let encoder2: ArrowEncoder = Box::new(|_| {
             Ok(arrow::record_batch::RecordBatch::new_empty(Arc::new(
                 arrow::datatypes::Schema::empty(),
             )))
         });
+
         let decoder2: ArrowDecoder = Box::new(|_, _| Ok(Vec::new()));
 
         let r2 = ensure_arrow_registered("IdempotentTestArrow", schema2, encoder2, decoder2);

@@ -485,6 +485,7 @@ mod tests {
         let config = LoggerConfig::from_spec("stdout=Trace;fileout=Trace;is_colored").unwrap();
 
         let temp_dir = tempdir().expect("Failed to create temporary directory");
+
         let file_config = FileWriterConfig {
             directory: Some(temp_dir.path().to_str().unwrap().to_string()),
             ..Default::default()
@@ -608,6 +609,7 @@ mod tests {
         .unwrap();
 
         let temp_dir = tempdir().expect("Failed to create temporary directory");
+
         let file_config = FileWriterConfig {
             directory: Some(temp_dir.path().to_str().unwrap().to_string()),
             ..Default::default()

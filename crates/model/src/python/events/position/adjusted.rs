@@ -196,6 +196,7 @@ impl PositionAdjusted {
             Some(reason) => dict.set_item("reason", reason.to_string())?,
             None => dict.set_item("reason", py.None())?,
         }
+
         dict.set_item("event_id", self.event_id.to_string())?;
         dict.set_item("ts_event", self.ts_event.as_u64())?;
         dict.set_item("ts_init", self.ts_init.as_u64())?;

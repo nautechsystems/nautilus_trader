@@ -64,7 +64,6 @@ impl TraderId {
         let value = value.as_ref();
         check_valid_string_ascii(value, stringify!(value))?;
         check_string_contains(value, "-", stringify!(value))?;
-
         if let Some((name, tag)) = value.rsplit_once('-') {
             check_predicate_false(
                 name.is_empty(),

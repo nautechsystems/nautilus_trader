@@ -145,11 +145,13 @@ impl WalletBalance {
         mut token_balances: Vec<TokenBalance>,
     ) -> anyhow::Result<Vec<AccountBalance>> {
         token_balances.sort_unstable_by_key(|balance| balance.token.address);
+
         let replacement = Self {
             native_currency: Some(native_currency),
             token_balances,
             token_universe: self.token_universe.clone(),
         };
+
         let balances = replacement.account_balances(replacement.token_balances.iter())?;
         *self = replacement;
         Ok(balances)
@@ -235,7 +237,6 @@ impl WalletBalance {
             .collect::<Vec<_>>();
         missing.sort_unstable();
         unexpected.sort_unstable();
-
         match (missing.is_empty(), unexpected.is_empty()) {
             (false, false) => anyhow::bail!(
                 "Wallet balance snapshot is missing configured token addresses: {}; contains unexpected token addresses: {}",
@@ -335,6 +336,7 @@ mod tests {
             "mETH".to_string(),
             18,
         );
+
         let amount = U256::from(758_325_512_078_001_391_u64);
         let balance = TokenBalance::new(amount, token);
 
@@ -352,6 +354,7 @@ mod tests {
             "ARB".to_string(),
             18,
         );
+
         // 7922.013795343949480329 ARB
         let amount = U256::from_str_radix("7922013795343949480329", 10).unwrap();
         let balance = TokenBalance::new(amount, token);
@@ -468,6 +471,7 @@ mod tests {
     #[rstest]
     fn test_account_balances_reports_missing_token_address(usdc: Token, weth: Token) {
         let missing = weth.address;
+
         let wallet = WalletBalance {
             native_currency: None,
             token_balances: vec![TokenBalance::new(U256::from(1_u64), usdc.clone())],
@@ -485,6 +489,7 @@ mod tests {
     #[rstest]
     fn test_account_balances_reports_unexpected_token_address(usdc: Token, weth: Token) {
         let unexpected = weth.address;
+
         let wallet = WalletBalance {
             native_currency: None,
             token_balances: vec![
@@ -509,6 +514,7 @@ mod tests {
     ) {
         let missing = usdc.address;
         let unexpected = weth.address;
+
         let wallet = WalletBalance {
             native_currency: None,
             token_balances: vec![TokenBalance::new(U256::from(1_u64), weth)],
@@ -528,6 +534,7 @@ mod tests {
     #[rstest]
     fn test_account_balances_reports_duplicate_before_set_differences(usdc: Token, weth: Token) {
         let duplicate = usdc.address;
+
         let wallet = WalletBalance {
             native_currency: None,
             token_balances: vec![
@@ -557,6 +564,7 @@ mod tests {
             "USDC".to_string(),
             18,
         );
+
         let mut wallet = WalletBalance::new(HashSet::from([usdc.address, duplicate.address]));
 
         let error = wallet

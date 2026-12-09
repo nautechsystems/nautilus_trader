@@ -662,6 +662,7 @@ impl PyCache {
                 }
             }
         }
+
         Ok(py_instruments)
     }
 
@@ -1509,6 +1510,7 @@ mod tests {
         if let Some(side) = side {
             book.add(book_order(side, "0.70000", "10", 1), 0, 1, 1.into());
         }
+
         let mut cache = Cache::default();
         cache.add_order_book(book).unwrap();
         let cache = PyCache::from_rc(Rc::new(RefCell::new(cache)));
@@ -1542,12 +1544,14 @@ mod tests {
             let original = py_cache
                 .call_method1(py, "top_of_book", (instrument_id,))
                 .unwrap();
+
             let expected = (
                 Price::from("0.70000"),
                 Quantity::from("10"),
                 Price::from("0.70010"),
                 Quantity::from("20"),
             );
+
             assert_eq!(
                 original
                     .extract::<(Price, Quantity, Price, Quantity)>(py)
@@ -1571,6 +1575,7 @@ mod tests {
                     4.into(),
                 );
             }
+
             let updated = py_cache
                 .call_method1(py, "top_of_book", (instrument_id,))
                 .unwrap()
@@ -1646,6 +1651,7 @@ mod tests {
             book.delete(first_bid, 0, 5, 5.into());
             book.delete(first_ask, 0, 6, 6.into());
         }
+
         assert_eq!(
             cache.py_top_of_book(instrument_id),
             Some((
@@ -1691,6 +1697,7 @@ mod tests {
     #[rstest]
     fn test_add_instrument_close_replaces_existing() {
         let first = stub_instrument_close();
+
         let replacement = InstrumentClose::new(
             first.instrument_id,
             Price::from("0.00000"),
@@ -1698,6 +1705,7 @@ mod tests {
             UnixNanos::from(3_u64),
             UnixNanos::from(4_u64),
         );
+
         let mut py_cache = PyCache::from_rc(Rc::new(RefCell::new(Cache::default())));
 
         py_cache.py_add_instrument_close(first).unwrap();
@@ -1712,6 +1720,7 @@ mod tests {
     #[rstest]
     fn test_py_cache_constructor_returns_value_error_for_invalid_config() {
         Python::initialize();
+
         let config = CacheConfig {
             data_capacity: 0,
             ..Default::default()
@@ -1725,6 +1734,7 @@ mod tests {
     #[rstest]
     fn test_native_cache_binding_returns_value_error_for_invalid_config() {
         Python::initialize();
+
         let config = CacheConfig {
             bar_capacity: 0,
             ..Default::default()
@@ -1805,6 +1815,7 @@ impl CacheConfig {
             persist_account_events: persist_account_events.unwrap_or(true),
             save_market_data: save_market_data.unwrap_or(false),
         };
+
         config.validate().map_err(config_error_to_pyvalue_err)?;
         Ok(config)
     }

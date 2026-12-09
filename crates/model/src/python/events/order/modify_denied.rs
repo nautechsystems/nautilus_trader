@@ -64,6 +64,7 @@ impl OrderModifyDenied {
             venue_order_id,
             account_id,
         );
+
         event.causation_id = causation_id;
         Ok(event)
     }

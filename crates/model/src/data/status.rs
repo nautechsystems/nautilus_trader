@@ -590,6 +590,7 @@ mod tests {
     #[rstest]
     fn test_instrument_status_with_long_reason() {
         let long_reason = "This is a very long reason that explains in detail why the market status has changed and includes multiple sentences to test the handling of longer text strings.";
+
         let status = InstrumentStatus::new(
             InstrumentId::from("TEST.SIM"),
             MarketStatusAction::Suspend,

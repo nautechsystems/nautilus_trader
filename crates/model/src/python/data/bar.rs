@@ -120,6 +120,7 @@ impl BarSpecification {
                 self.aggregation
             )));
         }
+
         Ok(self.timedelta())
     }
 
@@ -167,6 +168,7 @@ impl BarSpecification {
                 self.aggregation
             )));
         }
+
         let td = self.timedelta();
         u64::try_from(td.as_nanos())
             .map_err(|_| to_pyvalue_err(format!("Interval overflows nanoseconds, was {td:?}")))
@@ -181,9 +183,9 @@ impl BarSpecification {
                 "Duration must be positive, was {duration:?}"
             )));
         }
+
         let total_secs_f64 = duration.as_millis() as f64 / 1000.0;
         let days = duration.as_hours() / 24;
-
         let (step, aggregation) = if days >= 7 {
             (days / 7, BarAggregation::Week)
         } else if days >= 1 {
@@ -272,6 +274,7 @@ impl BarSpecification {
                 "The `BarSpecification` string value was malformed, was {value}"
             )));
         }
+
         let step: usize = pieces[2].parse().map_err(to_pyvalue_err)?;
         let aggregation = BarAggregation::from_str(pieces[1]).map_err(to_pyvalue_err)?;
         let price_type = PriceType::from_str(pieces[0]).map_err(to_pyvalue_err)?;

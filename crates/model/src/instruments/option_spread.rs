@@ -268,6 +268,7 @@ impl Instrument for OptionSpread {
     fn instrument_class(&self) -> InstrumentClass {
         InstrumentClass::OptionSpread
     }
+
     fn underlying(&self) -> Option<Ustr> {
         Some(self.underlying)
     }

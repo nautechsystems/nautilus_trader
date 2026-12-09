@@ -175,7 +175,6 @@ pub const BAR_SPEC_12_MONTH_LAST: BarSpecification = BarSpecification {
 pub fn get_bar_interval(bar_type: &BarType) -> SignedDuration {
     let spec = bar_type.spec();
     let step = step_to_i64(spec.step);
-
     match spec.aggregation {
         BarAggregation::Millisecond => SignedDuration::from_millis(step),
         BarAggregation::Second => SignedDuration::from_secs(step),
@@ -424,7 +423,6 @@ fn try_duration_days(days: i64) -> anyhow::Result<SignedDuration> {
 fn try_time_interval(step: usize, aggregation: BarAggregation) -> anyhow::Result<SignedDuration> {
     let step_i64 = i64::try_from(step)
         .map_err(|_| invalid_interval_step(step, aggregation, "step exceeds i64 range"))?;
-
     let duration = match aggregation {
         BarAggregation::Millisecond => SignedDuration::from_millis(step_i64),
         BarAggregation::Second => SignedDuration::from_secs(step_i64),
@@ -623,7 +621,6 @@ impl BarSpecification {
     #[must_use]
     pub fn timedelta(&self) -> SignedDuration {
         let step = step_to_i64(self.step);
-
         match self.aggregation {
             BarAggregation::Millisecond => SignedDuration::from_millis(step),
             BarAggregation::Second => SignedDuration::from_secs(step),
@@ -966,23 +963,27 @@ impl FromStr for BarType {
             token: rev_pieces[1].to_string(),
             position: 1,
         })?;
+
         let aggregation =
             BarAggregation::from_str(rev_pieces[2]).map_err(|_| BarTypeParseError {
                 input: s.to_string(),
                 token: rev_pieces[2].to_string(),
                 position: 2,
             })?;
+
         let price_type = PriceType::from_str(rev_pieces[3]).map_err(|_| BarTypeParseError {
             input: s.to_string(),
             token: rev_pieces[3].to_string(),
             position: 3,
         })?;
+
         let aggregation_source =
             AggregationSource::from_str(rev_pieces[4]).map_err(|_| BarTypeParseError {
                 input: s.to_string(),
                 token: rev_pieces[4].to_string(),
                 position: 4,
             })?;
+
         let spec = BarSpecification::new_checked(step, aggregation, price_type).map_err(|_| {
             BarTypeParseError {
                 input: s.to_string(),
@@ -1010,6 +1011,7 @@ impl FromStr for BarType {
                         token: rev_composite_pieces[0].to_string(),
                         position: 5,
                     })?;
+
             let composite_aggregation =
                 BarAggregation::from_str(rev_composite_pieces[1]).map_err(|_| {
                     BarTypeParseError {
@@ -1018,12 +1020,14 @@ impl FromStr for BarType {
                         position: 6,
                     }
                 })?;
+
             let composite_aggregation_source = AggregationSource::from_str(rev_composite_pieces[2])
                 .map_err(|_| BarTypeParseError {
                     input: s.to_string(),
                     token: rev_composite_pieces[2].to_string(),
                     position: 7,
                 })?;
+
             BarSpecification::new_checked(composite_step, composite_aggregation, price_type)
                 .map_err(|_| BarTypeParseError {
                     input: s.to_string(),
@@ -1733,6 +1737,7 @@ mod tests {
             aggregation,
             price_type: PriceType::Last,
         };
+
         BarType::new(
             InstrumentId::from("BTCUSDT-PERP.BINANCE"),
             spec,
@@ -2133,26 +2138,32 @@ mod tests {
             symbol: Symbol::new("AUD/USD"),
             venue: Venue::new("SIM"),
         };
+
         let instrument_id2 = InstrumentId {
             symbol: Symbol::new("GBP/USD"),
             venue: Venue::new("SIM"),
         };
+
         let bar_spec = BarSpecification::new(1, BarAggregation::Minute, PriceType::Bid);
+
         let bar_type1 = BarType::Standard {
             instrument_id: instrument_id1,
             spec: bar_spec,
             aggregation_source: AggregationSource::External,
         };
+
         let bar_type2 = BarType::Standard {
             instrument_id: instrument_id1,
             spec: bar_spec,
             aggregation_source: AggregationSource::External,
         };
+
         let bar_type3 = BarType::Standard {
             instrument_id: instrument_id2,
             spec: bar_spec,
             aggregation_source: AggregationSource::External,
         };
+
         assert_eq!(bar_type1, bar_type1);
         assert_eq!(bar_type1, bar_type2);
         assert_ne!(bar_type1, bar_type3);
@@ -2189,23 +2200,28 @@ mod tests {
             symbol: Symbol::new("GBP/USD"),
             venue: Venue::new("SIM"),
         };
+
         let bar_spec = BarSpecification::new(1, BarAggregation::Minute, PriceType::Bid);
         let bar_spec2 = BarSpecification::new(2, BarAggregation::Minute, PriceType::Bid);
+
         let bar_type1 = BarType::Standard {
             instrument_id: instrument_id1,
             spec: bar_spec,
             aggregation_source: AggregationSource::External,
         };
+
         let bar_type2 = BarType::Standard {
             instrument_id: instrument_id1,
             spec: bar_spec,
             aggregation_source: AggregationSource::External,
         };
+
         let bar_type3 = BarType::Standard {
             instrument_id: instrument_id2,
             spec: bar_spec,
             aggregation_source: AggregationSource::External,
         };
+
         let bar_type4 = BarType::Composite {
             instrument_id: instrument_id2,
             spec: bar_spec2,
@@ -2284,12 +2300,15 @@ mod tests {
             symbol: Symbol::new("AUDUSD"),
             venue: Venue::new("SIM"),
         };
+
         let bar_spec = BarSpecification::new(1, BarAggregation::Minute, PriceType::Bid);
+
         let bar_type = BarType::Standard {
             instrument_id,
             spec: bar_spec,
             aggregation_source: AggregationSource::External,
         };
+
         let bar1 = Bar {
             bar_type,
             open: Price::from("1.00001"),
@@ -2311,6 +2330,7 @@ mod tests {
             ts_event: UnixNanos::default(),
             ts_init: UnixNanos::from(1),
         };
+
         assert_eq!(bar1, bar1);
         assert_ne!(bar1, bar2);
     }

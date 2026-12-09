@@ -84,6 +84,7 @@ pub fn pool_definition(
 ) -> Pool {
     let arbitrum = arbitrum();
     let dex = uniswap_v3();
+
     let weth = Token::new(
         Arc::clone(&arbitrum),
         address!("0x37a645648dF29205C6261289983FB04ECD70b4B3"),
@@ -91,6 +92,7 @@ pub fn pool_definition(
         "WETH".to_string(),
         18,
     );
+
     let coin_anime = Token::new(
         arbitrum,
         address!("0x37a645648dF29205C6261289983FB04ECD70b4B3"),
@@ -98,6 +100,7 @@ pub fn pool_definition(
         "ANIME".to_string(),
         18,
     );
+
     let pool_address = address!("0xBBf3209130dF7d19356d72Eb8a193e2D9Ec5c234");
 
     let mut pool = Pool::new(
@@ -145,6 +148,7 @@ fn create_mint_event(
         liquidity,
         true,
     );
+
     PoolLiquidityUpdate::new(
         arbitrum(),
         uniswap_v3(),
@@ -181,6 +185,7 @@ fn create_burn_event(
         liquidity,
         false,
     );
+
     PoolLiquidityUpdate::new(
         arbitrum(),
         uniswap_v3(),
@@ -210,6 +215,7 @@ fn create_collect_event(
     amount1: u128,
 ) -> PoolFeeCollect {
     let pool_definition = pool_definition(None, None, None);
+
     PoolFeeCollect::new(
         arbitrum(),
         uniswap_v3(),
@@ -234,6 +240,7 @@ fn create_fee_protocol_update(
     fee_protocol1_new: u32,
 ) -> PoolFeeProtocolUpdate {
     let pool_definition = pool_definition(None, None, None);
+
     PoolFeeProtocolUpdate::new(
         arbitrum(),
         uniswap_v3(),
@@ -261,6 +268,7 @@ fn create_pancakeswap_fee_protocol_update(
 
 fn create_flash_event(paid0: U256, paid1: U256) -> PoolFlash {
     let pool_definition = pool_definition(None, None, None);
+
     PoolFlash::new(
         arbitrum(),
         uniswap_v3(),
@@ -283,6 +291,7 @@ fn create_flash_event(paid0: U256, paid1: U256) -> PoolFlash {
 
 fn create_fee_protocol_collect(amount0: u128, amount1: u128) -> PoolFeeProtocolCollect {
     let pool_definition = pool_definition(None, None, None);
+
     PoolFeeProtocolCollect::new(
         arbitrum(),
         uniswap_v3(),
@@ -360,7 +369,6 @@ fn test_initialize_already_initialized(mut profiler: PoolProfiler) {
     let price_sqrt_ratio = U160::from_str("511495728837967332084595714").unwrap();
 
     let err = profiler.initialize(price_sqrt_ratio).unwrap_err();
-
     match err {
         PoolProfilerError::AlreadyInitialized {
             instrument_id,
@@ -400,7 +408,6 @@ fn test_initialize_returns_initial_tick_mismatch() {
     assert_ne!(expected_initial_tick, expected_calculated_tick);
 
     let err = profiler.initialize(mismatched_sqrt_price).unwrap_err();
-
     match err {
         PoolProfilerError::InitialTickMismatch {
             instrument_id,
@@ -485,6 +492,7 @@ fn test_if_pool_process_fails_if_outside_tick_bounds(mut profiler: PoolProfiler)
 
     // Create mint event manually to avoid calling get_amounts_for_liquidity with invalid ticks
     let pool_definition = pool_definition(None, None, None);
+
     let mint_event = PoolLiquidityUpdate::new(
         arbitrum(),
         uniswap_v3(),
@@ -505,6 +513,7 @@ fn test_if_pool_process_fails_if_outside_tick_bounds(mut profiler: PoolProfiler)
         UnixNanos::default(),
         UnixNanos::default(),
     );
+
     let result = profiler.process(&DexPoolData::LiquidityUpdate(mint_event));
     assert!(result.is_err());
     assert_eq!(
@@ -885,6 +894,7 @@ fn test_process_swap_snaps_sqrt_price_to_event() {
     } else {
         swap_event.amount1
     };
+
     let simulated_quote = profiler
         .simulate_swap_through_ticks(amount_specified, zero_for_one, event_sqrt_price, true)
         .unwrap();
@@ -970,12 +980,14 @@ fn assert_profiler_unchanged(actual: &PoolProfiler, before: &PoolProfiler) {
     actual_ticks.sort_unstable();
     before_ticks.sort_unstable();
     assert_eq!(actual_ticks, before_ticks);
+
     for (owner, lower, upper) in before.get_all_position_keys() {
         assert_eq!(
             actual.get_position(&owner, lower, upper),
             before.get_position(&owner, lower, upper)
         );
     }
+
     assert_eq!(
         actual.get_all_positions().len(),
         before.get_all_positions().len()
@@ -1008,6 +1020,7 @@ fn test_process_swap_anchor_partition(
             .process_mint(&create_mint_event(lp_address(), lower, upper, 100_000))
             .unwrap();
     }
+
     assert_eq!(profiler.get_tick(-60).unwrap().liquidity_net, 0);
     assert_eq!(profiler.get_tick(60).unwrap().liquidity_net, 0);
     profiler.tick_map.get_tick_or_init(15);
@@ -1022,9 +1035,11 @@ fn test_process_swap_anchor_partition(
         .unwrap();
     assert!(quote.crossed_ticks.is_empty());
     assert!((initial_tick..initial_tick + 60).contains(&quote.tick_after));
+
     if initial_tick == 60 {
         assert_eq!(quote.tick_after, 60);
     }
+
     let mut event = quote.to_swap_event(
         arbitrum(),
         uniswap_v3(),
@@ -1036,10 +1051,10 @@ fn test_process_swap_anchor_partition(
         user_address(),
     );
     event.tick = event_tick.unwrap_or(quote.tick_after);
-
     if liquidity_mismatch {
         event.liquidity += 1;
     }
+
     let before = profiler.clone();
     let result = profiler.process_swap(&event);
     if reject {
@@ -1098,7 +1113,9 @@ fn assert_swap_replay_error(
         }
         other => panic!("expected SwapReplayMismatch, was {other:?}"),
     }
+
     let display = typed.to_string();
+
     for field in [
         location.to_string(),
         format!("simulated_tick={}", quote.tick_after),
@@ -1129,6 +1146,7 @@ fn test_process_swap_crossed_tick_mismatch(
             .process_mint(&create_mint_event(lp_address(), lower, upper, 1_000_000))
             .unwrap();
     }
+
     profiler
         .process_fee_protocol_update(&create_fee_protocol_update(6, 0))
         .unwrap();
@@ -1160,6 +1178,7 @@ fn test_process_swap_crossed_tick_mismatch(
     if liquidity_mismatch {
         event.liquidity += 1;
     }
+
     let replay_quote = profiler
         .simulate_swap_through_ticks(event.amount0, true, event.sqrt_price_x96, true)
         .unwrap();
@@ -1997,6 +2016,7 @@ fn test_if_removing_of_liquidity_works_after_mint(mut uni_pool_profiler: PoolPro
     assert_eq!(uni_pool_profiler.analytics.total_burns, 1);
     assert_eq!(uni_pool_profiler.analytics.total_fee_collects, 0);
     assert_eq!(uni_pool_profiler.analytics.total_swaps, 0);
+
     // Lets inspect the state before fee collect
     if let Some(position) = uni_pool_profiler.get_position(&lp_address(), lower_tick, upper_tick) {
         let (amount0, amount1) =
@@ -4049,6 +4069,7 @@ fn test_process_mint_overflow_leaves_state_unchanged() {
     assert_eq!(profiler.get_tick(tick_lower).copied(), pre_tick_lower);
     assert_eq!(profiler.get_tick(tick_upper).copied(), pre_tick_upper);
     assert_eq!(profiler.analytics.total_mints, pre_total_mints);
+
     if let Some(pos) = profiler.get_position(&owner, tick_lower, tick_upper) {
         assert_eq!(pos.liquidity, 0);
     }
@@ -4219,6 +4240,7 @@ fn test_wrap_liquidity_error_rewraps_math_overflow() {
         log_index: 11,
         event_kind: PoolEventKind::Mint,
     };
+
     let math_err = anyhow::Error::from(LiquidityMathError::Overflow {
         current: 1,
         delta: 2,
@@ -4256,6 +4278,7 @@ fn test_wrap_liquidity_error_passes_through_unrelated_anyhow() {
         log_index: 0,
         event_kind: PoolEventKind::Swap,
     };
+
     let unrelated = anyhow::anyhow!("totally unrelated failure");
 
     let wrapped = PoolProfiler::wrap_liquidity_error(unrelated, location);
@@ -4927,6 +4950,7 @@ fn test_profilers_replay_independently_across_threads() {
         let amount = U256::from(50_000_000_u64 * u64::from(idx + 1));
         let quote = p.swap_exact_in(amount, false, None).unwrap();
         p.apply_swap_quote(&quote);
+
         (
             p.state.current_tick,
             p.tick_map.liquidity,

@@ -221,6 +221,7 @@ fn precision_version() -> String {
     } else {
         "standard"
     };
+
     let bits = PRECISION_BYTES * 8;
     format!("{mode} ({bits}-bit, {FIXED_PRECISION} dp)")
 }
@@ -539,10 +540,13 @@ mod tests {
         const CRC32_HEX_LEN: usize = 8;
 
         let versions = build_versions();
+
         let Some(fingerprint) = version(&versions, "cargo_lock") else {
             return;
         };
+
         let embedded = env!("NAUTILUS_BUILD_CARGO_LOCK_CRC32");
+
         let Some(checksum) = embedded.strip_prefix("crc32:") else {
             panic!("embedded cargo_lock fingerprint should use the crc32 prefix");
         };
@@ -556,6 +560,7 @@ mod tests {
     #[rstest]
     fn test_git_commit_format() {
         let versions = build_versions();
+
         let Some(commit) = version(&versions, "git_commit") else {
             return;
         };

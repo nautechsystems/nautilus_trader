@@ -128,12 +128,14 @@ impl OrderBookDeltas {
         delta_dicts: Vec<pyo3::Py<pyo3::types::PyDict>>,
     ) -> PyResult<Self> {
         use nautilus_core::python::serialization::from_dict_pyo3;
+
         let deltas: Vec<OrderBookDelta> = pyo3::Python::attach(|py| {
             delta_dicts
                 .into_iter()
                 .map(|d| from_dict_pyo3(py, d))
                 .collect::<PyResult<_>>()
         })?;
+
         Self::new_checked(instrument_id, deltas).map_err(to_pyvalue_err)
     }
 }

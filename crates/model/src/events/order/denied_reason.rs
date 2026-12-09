@@ -555,10 +555,12 @@ mod tests {
             effective_quantity: Quantity::from("15"),
             max_quantity: Quantity::from("10"),
         };
+
         let below = OrderDeniedReason::QuantityBelowMinimum {
             effective_quantity: Quantity::from("1"),
             min_quantity: Quantity::from("5"),
         };
+
         let notional = OrderDeniedReason::NotionalBelowMinimum {
             min_notional: Money::from("1.00 USD"),
             notional: Money::from("0.90 USD"),
@@ -702,6 +704,7 @@ mod tests {
         let not_found = OrderDeniedReason::InstrumentNotFound {
             instrument_id: InstrumentId::from("AUD/USD.SIM"),
         };
+
         let reducing = OrderDeniedReason::TradingStateReducing {
             order_side: OrderSide::Buy,
             instrument_id: InstrumentId::from("AUD/USD.SIM"),
@@ -771,14 +774,17 @@ mod tests {
             client_id: Some(ClientId::from("SIM")),
             routing_context: "venue=SIM".to_string(),
         };
+
         let mismatch = OrderDeniedReason::ClientVenueMismatch {
             client_id: ClientId::from("IB"),
             order_venue: Venue::from("XCME"),
             client_venue: Venue::from("IB"),
         };
+
         let submit_failed = OrderDeniedReason::SubmitFailed {
             detail: "transport closed".to_string(),
         };
+
         let invalid_position_id = OrderDeniedReason::InvalidPositionId {
             position_id: PositionId::from("P-1"),
             detail: "not valid for NETTING OMS".to_string(),
@@ -855,16 +861,21 @@ mod tests {
         let invalid_client_order_id = OrderDeniedReason::InvalidClientOrderId {
             detail: "clOrdId must be alphanumeric".to_string(),
         };
+
         let unsupported_order_list = OrderDeniedReason::UnsupportedOrderList {
             detail: "spread instruments are not supported in order lists".to_string(),
         };
+
         let unsupported_order_type = OrderDeniedReason::UnsupportedOrderType {
             order_type: OrderType::TrailingStopMarket,
         };
+
         let unsupported_reduce_only = OrderDeniedReason::UnsupportedReduceOnly;
+
         let unsupported_tp_sl = OrderDeniedReason::UnsupportedTpSl {
             detail: "TP/SL trigger prices are not supported in demo mode".to_string(),
         };
+
         let validation_failed = OrderDeniedReason::ValidationFailed {
             detail: "`bbo_side_type` and `bbo_level` are only supported for linear products"
                 .to_string(),
@@ -905,6 +916,7 @@ mod tests {
     #[rstest]
     fn message_prefix_matches_code() {
         let usd = || Money::from("100.00 USD");
+
         let samples = [
             OrderDeniedReason::PricePrecisionExceedsMaximum {
                 field: OrderPriceField::Price,
@@ -1054,6 +1066,7 @@ mod tests {
         ];
 
         assert_eq!(samples.len(), OrderDeniedCode::iter().count());
+
         for reason in samples {
             let code = OrderDeniedCode::from(&reason).to_string();
             assert!(
@@ -1118,6 +1131,7 @@ mod tests {
         for (code, desc) in rows {
             lines.push(format!("| {code:<code_w$} | {desc:<desc_w$} |"));
         }
+
         lines.join("\n")
     }
 }

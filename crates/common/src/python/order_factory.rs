@@ -826,6 +826,7 @@ impl PyOrderFactory {
                 .maybe_sl_client_order_id(sl_client_order_id)
                 .call()
         })?;
+
         let py_orders = orders
             .into_iter()
             .map(|order| order_any_to_pyobject(py, order))

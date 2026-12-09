@@ -215,6 +215,7 @@ impl PositionStatusReport {
             }
             None => dict.set_item("venue_position_id", py.None())?,
         }
+
         dict.set_item("position_side", self.position_side.to_string())?;
         dict.set_item("quantity", self.quantity.to_string())?;
         dict.set_item("signed_decimal_qty", self.signed_decimal_qty.to_string())?;

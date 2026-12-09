@@ -271,7 +271,6 @@ impl Money {
     #[must_use]
     pub fn from_mantissa_exponent(mantissa: i64, exponent: i8, currency: Currency) -> Self {
         check_fixed_precision(currency.precision).expect_display(FAILED);
-
         if mantissa == 0 {
             return Self { raw: 0, currency };
         }
@@ -711,7 +710,6 @@ impl Money {
         check_fixed_precision(currency.precision)?;
         let source_precision = source_precision.max(FIXED_PRECISION);
         let target_precision = currency.precision.max(FIXED_PRECISION);
-
         let raw = match source_precision.cmp(&target_precision) {
             Ordering::Less => {
                 let scale = 10_i128.pow(u32::from(target_precision - source_precision));
@@ -848,6 +846,7 @@ impl Ord for Money {
 
 impl Neg for Money {
     type Output = Self;
+
     fn neg(self) -> Self::Output {
         Self {
             raw: -self.raw,
@@ -858,6 +857,7 @@ impl Neg for Money {
 
 impl Add for Money {
     type Output = Self;
+
     fn add(self, rhs: Self) -> Self::Output {
         assert_eq!(
             self.currency, rhs.currency,
@@ -868,6 +868,7 @@ impl Add for Money {
             raw_scales_match(self.currency.precision, rhs.currency.precision),
             "Cannot add `Money` values with mismatched decimal scales"
         );
+
         Self {
             raw: self
                 .raw
@@ -880,6 +881,7 @@ impl Add for Money {
 
 impl Sub for Money {
     type Output = Self;
+
     fn sub(self, rhs: Self) -> Self::Output {
         assert_eq!(
             self.currency, rhs.currency,
@@ -890,6 +892,7 @@ impl Sub for Money {
             raw_scales_match(self.currency.precision, rhs.currency.precision),
             "Cannot subtract `Money` values with mismatched decimal scales"
         );
+
         Self {
             raw: self
                 .raw
@@ -902,6 +905,7 @@ impl Sub for Money {
 
 impl Add<Decimal> for Money {
     type Output = Decimal;
+
     fn add(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() + rhs
     }
@@ -909,6 +913,7 @@ impl Add<Decimal> for Money {
 
 impl Sub<Decimal> for Money {
     type Output = Decimal;
+
     fn sub(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() - rhs
     }
@@ -916,6 +921,7 @@ impl Sub<Decimal> for Money {
 
 impl Mul<Decimal> for Money {
     type Output = Decimal;
+
     fn mul(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() * rhs
     }
@@ -923,6 +929,7 @@ impl Mul<Decimal> for Money {
 
 impl Div<Decimal> for Money {
     type Output = Decimal;
+
     fn div(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() / rhs
     }
@@ -930,6 +937,7 @@ impl Div<Decimal> for Money {
 
 impl Add<f64> for Money {
     type Output = f64;
+
     fn add(self, rhs: f64) -> Self::Output {
         self.as_f64() + rhs
     }
@@ -937,6 +945,7 @@ impl Add<f64> for Money {
 
 impl Sub<f64> for Money {
     type Output = f64;
+
     fn sub(self, rhs: f64) -> Self::Output {
         self.as_f64() - rhs
     }
@@ -944,6 +953,7 @@ impl Sub<f64> for Money {
 
 impl Mul<f64> for Money {
     type Output = f64;
+
     fn mul(self, rhs: f64) -> Self::Output {
         self.as_f64() * rhs
     }
@@ -951,6 +961,7 @@ impl Mul<f64> for Money {
 
 impl Div<f64> for Money {
     type Output = f64;
+
     fn div(self, rhs: f64) -> Self::Output {
         self.as_f64() / rhs
     }
@@ -1003,6 +1014,7 @@ pub fn check_positive_money(value: Money, param: &str) -> CorrectnessResult<()> 
             type_name: "`Money`",
         });
     }
+
     Ok(())
 }
 
@@ -1251,6 +1263,7 @@ mod tests {
         let same_code = Currency::new("TST", 8, 2, "Test crypto", CurrencyType::Crypto);
         let other_code = Currency::new("TSU", 2, 1, "Other fiat", CurrencyType::Fiat);
         let money = Money::from_raw(1, currency);
+
         let cases = [
             (Money::from_raw(1, same_code), true),
             (Money::from_raw(2, same_code), false),
@@ -1319,6 +1332,7 @@ mod tests {
             "Exact token",
             CurrencyType::Crypto,
         );
+
         Currency::register(currency, true).unwrap();
         let amount = dec!(0.000000000000000001);
         let text = "0.000000000000000001 EXACT18";
@@ -1358,6 +1372,7 @@ mod tests {
             "Wei exact",
             crate::enums::CurrencyType::Crypto,
         );
+
         Currency::register(currency, true).unwrap();
         let money = Money::from_raw(80_000_000_000_000_000_250_000_000_000_i128, currency);
 
@@ -1399,7 +1414,9 @@ mod tests {
             "Test fixed precision",
             CurrencyType::Crypto,
         );
+
         let money = Money::from_raw(MONEY_RAW_MAX, currency);
+
         let expected = if cfg!(feature = "high-precision") {
             "Money(17014118346046.0000000000000000, TST)"
         } else {
@@ -1431,6 +1448,7 @@ mod tests {
         #[case] expected_display: &str,
     ) {
         use crate::enums::CurrencyType;
+
         let currency = Currency::new(
             currency_code,
             precision,
@@ -1438,6 +1456,7 @@ mod tests {
             currency_code,
             CurrencyType::Fiat,
         );
+
         let money = Money::new(value, currency);
 
         assert_eq!(format!("{money:?}"), expected_debug);
@@ -1468,6 +1487,7 @@ mod tests {
         #[case] expected_display: &str,
     ) {
         use crate::enums::CurrencyType;
+
         let currency = Currency::new(
             currency_code,
             precision,
@@ -1475,6 +1495,7 @@ mod tests {
             currency_code,
             CurrencyType::Crypto,
         );
+
         let money = Money::from_raw(raw_value, currency);
 
         assert_eq!(format!("{money:?}"), expected_debug);

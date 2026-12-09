@@ -71,6 +71,7 @@ impl LoggerConfig {
         buffered_stdout: Option<bool>,
     ) -> PyResult<Self> {
         let component_levels = parse_component_levels(component_levels).map_err(to_pyvalue_err)?;
+
         let mut config = Self::new(
             stdout_level.map_or(LevelFilter::Info, map_log_level_to_filter),
             fileout_level.map_or(LevelFilter::Off, map_log_level_to_filter),
@@ -84,6 +85,7 @@ impl LoggerConfig {
             file_config,
             clear_log_file.unwrap_or(false),
         );
+
         config.fileout_sync_on_flush = fileout_sync_on_flush.unwrap_or(true);
         config.buffered_stdout = buffered_stdout.unwrap_or(false);
         config.validate().map_err(config_error_to_pyvalue_err)?;
@@ -278,6 +280,7 @@ pub fn py_init_logging(
         None,                         // file_config - passed separately to init_logging
         false,                        // clear_log_file
     );
+
     config.fileout_sync_on_flush = fileout_sync_on_flush.unwrap_or(true);
     config.buffered_stdout = buffered_stdout.unwrap_or(false);
 
@@ -329,6 +332,7 @@ fn parse_component_levels(
                 let level = parse_level_filter_str(&value)?;
                 new_map.insert(ustr_key, level);
             }
+
             Ok(new_map)
         }
         None => Ok(AHashMap::new()),
@@ -529,7 +533,6 @@ impl PyLogger {
         if pyo3::PyErr::occurred(py) {
             let err = PyErr::fetch(py);
             let err_str = err.to_string();
-
             if full_msg.is_empty() {
                 full_msg = err_str;
             } else {

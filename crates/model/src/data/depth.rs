@@ -405,24 +405,28 @@ mod tests {
     #[case::size(false)]
     fn test_depths_drop_partial_undefined_level(#[case] price_undefined: bool) {
         let instrument_id = InstrumentId::from("AUD/USD.SIM");
+
         let bid = BookOrder::new(
             OrderSide::Buy,
             Price::from("1.23"),
             Quantity::from("100.00"),
             1,
         );
+
         let ask = BookOrder::new(
             OrderSide::Sell,
             Price::from("1.24"),
             Quantity::from("100.00"),
             2,
         );
+
         let mut asks = [ask; DEPTH10_LEN];
         if price_undefined {
             asks[1].price = Price::from_raw(PRICE_UNDEF, 0);
         } else {
             asks[1].size = Quantity::from_raw(QUANTITY_UNDEF, 0);
         }
+
         let depth = OrderBookDepth::new(
             instrument_id,
             [bid; DEPTH10_LEN],
@@ -434,6 +438,7 @@ mod tests {
             1.into(),
             1.into(),
         );
+
         let expected = OrderBookDepth::new(
             instrument_id,
             [bid; DEPTH10_LEN],
@@ -738,6 +743,7 @@ mod tests {
         let inline = create_test_depth();
         let bid = inline.bids[0];
         let ask = inline.asks[0];
+
         let spilled = OrderBookDepth::new(
             inline.instrument_id,
             vec![bid; 25],

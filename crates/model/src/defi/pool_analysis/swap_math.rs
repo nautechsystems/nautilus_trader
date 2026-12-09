@@ -140,6 +140,7 @@ pub fn compute_swap_step(
         } else {
             get_amount0_delta(sqrt_ratio_next_x96, sqrt_ratio_current_x96, liquidity, true)
         };
+
         amount_out = if max && !exact_in {
             amount_out
         } else {
@@ -156,6 +157,7 @@ pub fn compute_swap_step(
         } else {
             get_amount1_delta(sqrt_ratio_current_x96, sqrt_ratio_next_x96, liquidity, true)
         };
+
         amount_out = if max && !exact_in {
             amount_out
         } else {

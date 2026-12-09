@@ -482,7 +482,6 @@ impl Order for MarketIfTouchedOrder {
         };
 
         self.core.apply(event.clone())?;
-
         if let OrderEventAny::Updated(ref event) = event {
             self.update(event);
         }
@@ -558,6 +557,7 @@ impl TryFrom<OrderInitialized> for MarketIfTouchedOrder {
                         "`trigger_price` is required for `MarketIfTouchedOrder` initialization"
                             .to_string(),
                 })?;
+
         let trigger_type =
             event
                 .trigger_type
@@ -565,6 +565,7 @@ impl TryFrom<OrderInitialized> for MarketIfTouchedOrder {
                     message: "`trigger_type` is required for `MarketIfTouchedOrder` initialization"
                         .to_string(),
                 })?;
+
         let mut order = Self::new_checked(
             event.trader_id,
             event.strategy_id,
@@ -747,12 +748,14 @@ mod tests {
             .trigger_price(Price::new(100.0, 2))
             .build();
         let mut accepted_order = TestOrderStubs::make_accepted_order(&order);
+
         let state = (
             accepted_order.status(),
             accepted_order.previous_status(),
             accepted_order.ts_last(),
             accepted_order.events().len(),
         );
+
         let event = OrderUpdated {
             client_order_id: accepted_order.client_order_id(),
             strategy_id: accepted_order.strategy_id(),

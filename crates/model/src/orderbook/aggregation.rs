@@ -57,6 +57,7 @@ fn price_based_order_id(order: &BookOrder) -> u64 {
     {
         price_to_order_id(order.price.raw())
     }
+
     #[cfg(not(feature = "high-precision"))]
     {
         price_to_order_id(i128::from(order.price.raw()))
@@ -77,6 +78,7 @@ pub(crate) fn pre_process_order(book_type: BookType, mut order: BookOrder, flags
             }
         }
     }
+
     order
 }
 
@@ -157,7 +159,6 @@ mod tests {
 
         // Also verify negative prices don't collide with positive ones
         let positive_prices = vec![1_i128, 2_i128, 100_i128, 1_000_000_000_i128, i128::MAX];
-
         for &price in &positive_prices {
             let id = price_to_order_id(price);
             assert!(
@@ -303,6 +304,7 @@ mod tests {
             1,
             -1,
         ];
+
         let mut seen = AHashSet::new();
 
         for price in prices {
@@ -337,7 +339,6 @@ mod tests {
     #[rstest]
     fn test_price_to_order_id_comprehensive_collision_check() {
         let mut prices = AHashSet::new();
-
         for i in -100_000..100_000 {
             prices.insert(i128::from(i));
         }
@@ -355,7 +356,6 @@ mod tests {
         }
 
         let mut seen = AHashSet::with_capacity(prices.len());
-
         for price in prices {
             let id = price_to_order_id(price);
             assert!(seen.insert(id), "Collision detected for price {price}");

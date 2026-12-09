@@ -240,6 +240,7 @@ impl OrderBook {
         }
 
         let mut removed_levels = Vec::new();
+
         let (clear_bids, clear_asks) = match side {
             Some(OrderSide::Buy) => (true, false),
             Some(OrderSide::Sell) => (false, true),
@@ -335,6 +336,7 @@ impl OrderBook {
                 delta.instrument_id,
             ));
         }
+
         self.apply_delta_unchecked(delta)
     }
 
@@ -366,7 +368,6 @@ impl OrderBook {
 
     fn apply_delta_inner(&mut self, delta: &OrderBookDelta) -> Result<(), BookIntegrityError> {
         let mut order = delta.order;
-
         if order.side.is_none() && order.order_id != 0 {
             match self.resolve_no_side_order(order) {
                 Ok(resolved) => order = resolved,
@@ -410,7 +411,6 @@ impl OrderBook {
         let flags = delta.flags;
         let sequence = delta.sequence;
         let ts_event = delta.ts_event;
-
         match delta.action {
             BookAction::Add => self.add(order, flags, sequence, ts_event),
             BookAction::Update => self.update(order, flags, sequence, ts_event),
@@ -435,6 +435,7 @@ impl OrderBook {
                 deltas.instrument_id,
             ));
         }
+
         self.apply_deltas_unchecked(deltas)
     }
 
@@ -525,10 +526,10 @@ impl OrderBook {
 
         // Set F_LAST on clear when book is empty so buffered consumers flush
         let mut clear = OrderBookDelta::clear(self.instrument_id, self.sequence, ts_event, ts_init);
-
         if total_orders == 0 {
             clear.flags |= RecordFlag::F_LAST as u8;
         }
+
         deltas.push(clear);
 
         let mut order_count = 0;
@@ -569,6 +570,7 @@ impl OrderBook {
                 depth.instrument_id,
             ));
         }
+
         self.apply_depth_unchecked(depth)
     }
 
@@ -855,6 +857,7 @@ impl OrderBook {
                     .expect("Invalid bid quantity for OrderBook::filtered_view"),
                 order_id,
             );
+
             order_id += 1;
             filtered_book.add(order, 0, sequence, ts_event);
         }
@@ -871,6 +874,7 @@ impl OrderBook {
                     .expect("Invalid ask quantity for OrderBook::filtered_view"),
                 order_id,
             );
+
             order_id += 1;
             filtered_book.add(order, 0, sequence, ts_event);
         }
@@ -1102,7 +1106,6 @@ impl OrderBook {
         };
 
         let book_price = BookPrice::new(price, book_side);
-
         match levels.get(&book_price) {
             Some(level) => Quantity::from_raw_checked(level.size_raw_checked()?, size_precision),
             None => Quantity::from_raw_checked(0, size_precision),
@@ -1195,7 +1198,6 @@ impl OrderBook {
     fn increment(&mut self, sequence: u64, ts_event: UnixNanos, flags: u8) {
         // A snapshot rebuild legitimately carries metadata behind the last applied update
         let is_snapshot = RecordFlag::F_SNAPSHOT.matches(flags);
-
         if !is_snapshot && sequence > 0 && sequence < self.sequence {
             log::warn!(
                 "Out-of-order update: sequence {} < {} (instrument_id={})",
@@ -1381,13 +1383,13 @@ impl OrderBook {
 
         for delta in deltas {
             book.apply_delta(delta).unwrap();
+
             let Some((bid_px, ask_px)) = book.best_bid_price().zip(book.best_ask_price()) else {
                 last_bbo = None;
                 continue;
             };
 
             let bbo = (bid_px, ask_px);
-
             if last_bbo == Some(bbo) {
                 continue;
             }
@@ -1440,7 +1442,6 @@ fn filter_quantities(
     for (price, own_size) in own_map {
         if let Some(public_size) = public_map.get_mut(&price) {
             *public_size = (*public_size - own_size).max(Decimal::ZERO);
-
             if *public_size == Decimal::ZERO {
                 public_map.shift_remove(&price);
             }
@@ -1469,8 +1470,8 @@ fn group_levels<'a>(
         } else {
             (price / group_size).ceil() * group_size
         };
-        let size = level.size_decimal();
 
+        let size = level.size_decimal();
         levels
             .entry(grouped_price)
             .and_modify(|total| *total += size)

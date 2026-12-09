@@ -65,6 +65,7 @@ impl ArithmeticOperation {
             Self::Div => lhs.checked_div(rhs),
             Self::Rem => lhs.checked_rem(rhs),
         };
+
         result.ok_or(ArithmeticError::Overflow)
     }
 

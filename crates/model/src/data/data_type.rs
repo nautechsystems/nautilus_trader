@@ -49,12 +49,14 @@ fn value_to_topic_string(v: &JsonValue) -> String {
             for byte in s.as_bytes() {
                 write!(escaped, "{byte:02x}").expect("writing to String cannot fail");
             }
+
             return escaped;
         }
 
         if serde_json::from_str::<JsonValue>(s).is_ok() || s.starts_with(STRING_TOPIC_PREFIX) {
             return format!("{STRING_TOPIC_PREFIX}{s}");
         }
+
         return s.to_string();
     }
 
@@ -82,6 +84,7 @@ fn value_to_topic_string(v: &JsonValue) -> String {
     if v.is_null() {
         return "null".to_string();
     }
+
     serde_json::to_string(v).unwrap_or_default()
 }
 
@@ -125,6 +128,7 @@ fn parse_topic_metadata(metadata_topic: &str) -> anyhow::Result<Params> {
                 if key.is_empty() {
                     anyhow::bail!("Invalid empty metadata topic key");
                 }
+
                 key.to_string()
             };
 
@@ -145,6 +149,7 @@ fn parse_topic_metadata(metadata_topic: &str) -> anyhow::Result<Params> {
     let Some((key, value)) = current else {
         anyhow::bail!("Invalid metadata topic pair: {metadata_topic}");
     };
+
     metadata.insert(key, topic_string_to_value(&value)?);
 
     Ok(Params::new(metadata))
@@ -210,6 +215,7 @@ impl<'de> Deserialize<'de> for DataType {
                 data_type.hash = calculate_hash(&topic);
                 data_type.topic = topic;
             }
+
             Ok(data_type)
         }
 
@@ -261,24 +267,28 @@ impl<'de> Deserialize<'de> for DataType {
                             if type_name.is_some() {
                                 return Err(de::Error::duplicate_field("type_name"));
                             }
+
                             type_name = Some(map.next_value()?);
                         }
                         Field::Metadata => {
                             if metadata.is_some() {
                                 return Err(de::Error::duplicate_field("metadata"));
                             }
+
                             metadata = Some(map.next_value()?);
                         }
                         Field::Topic => {
                             if topic.is_some() {
                                 return Err(de::Error::duplicate_field("topic"));
                             }
+
                             topic = Some(map.next_value()?);
                         }
                         Field::Hash => {
                             if hash_seen {
                                 return Err(de::Error::duplicate_field("hash"));
                             }
+
                             hash_seen = true;
                             let _: Option<u64> = map.next_value()?;
                         }
@@ -286,6 +296,7 @@ impl<'de> Deserialize<'de> for DataType {
                             if identifier.is_some() {
                                 return Err(de::Error::duplicate_field("identifier"));
                             }
+
                             identifier = Some(map.next_value()?);
                         }
                         Field::Other => {
@@ -343,6 +354,7 @@ impl DataType {
                 .is_none_or(|metadata| !metadata.contains_key("identifier")),
             "`identifier` is reserved for DataType catalog identity",
         );
+
         let base_topic = if let Some(ref meta) = metadata {
             if meta.is_empty() {
                 type_name.to_string()
@@ -352,6 +364,7 @@ impl DataType {
         } else {
             type_name.to_string()
         };
+
         let topic = identifier
             .as_ref()
             .map_or(base_topic.clone(), |identifier| {
@@ -393,6 +406,7 @@ impl DataType {
                 serde_json::Value::String(id.clone()),
             );
         }
+
         serde_json::to_string(&serde_json::Value::Object(map))
     }
 
@@ -413,6 +427,7 @@ impl DataType {
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("data_type must have type_name"))?
             .to_string();
+
         let metadata = obj.get("metadata").and_then(|m| {
             if m.is_null() {
                 None
@@ -421,6 +436,7 @@ impl DataType {
                 if p.is_empty() { None } else { Some(p) }
             }
         });
+
         let identifier = obj
             .get("identifier")
             .and_then(|v| v.as_str())
@@ -556,6 +572,7 @@ impl DataType {
         if let Some(limit) = metadata.get_usize("limit") {
             return Ok(Some(limit));
         }
+
         let Some(limit) = metadata.get_str("limit") else {
             return Ok(None);
         };
@@ -616,6 +633,7 @@ impl FromStr for DataType {
             .map_or((s, None), |(base, identifier)| {
                 (base, Some(identifier.to_string()))
             });
+
         let (type_name, metadata) = match base_topic.split_once('.') {
             None => (base_topic, None),
             Some((type_name, metadata_topic)) => {
@@ -765,6 +783,7 @@ mod tests {
             "metadata": {"z": 9, "a": 1},
             "identifier": "catalog/path",
         });
+
         let expected = DataType::new(
             "ExampleType",
             Some(params_from_json(json!({"z": 9, "a": 1}))),
@@ -890,6 +909,7 @@ mod tests {
             Some(params_from_json(json!({"key": "value"}))),
             Some("catalog/path".to_string()),
         );
+
         let mut payload = serde_json::to_value(&expected).unwrap();
         payload["hash"] = json!(expected.precomputed_hash() ^ u64::MAX);
         let repaired: DataType = serde_json::from_value(payload).unwrap();
@@ -911,6 +931,7 @@ mod tests {
             Some(params_from_json(json!({"value": "123"}))),
             None,
         );
+
         let numeric_value = DataType::new(
             "ExampleType",
             Some(params_from_json(json!({"value": 123}))),
@@ -939,6 +960,7 @@ mod tests {
             Some(params_from_json(json!({"value": 1}))),
             None,
         );
+
         let float_value = DataType::new(
             "ExampleType",
             Some(params_from_json(json!({"value": 1.0}))),
@@ -1257,6 +1279,7 @@ mod tests {
             "identifier": persisted.identifier(),
         });
         let deserialized: DataType = serde_json::from_value(payload).unwrap();
+
         let hash = |data_type: &DataType| {
             let mut hasher = DefaultHasher::new();
             data_type.hash(&mut hasher);

@@ -144,6 +144,7 @@ mod tests {
     fn test_orderbook_deltas_new_clones_borrowed_buffer() {
         let delta = stub_delta();
         let mut caller_owned = vec![OrderBookDeltaFfi::from(delta)];
+
         let cvec = CVec {
             ptr: caller_owned.as_mut_ptr().cast(),
             len: caller_owned.len(),

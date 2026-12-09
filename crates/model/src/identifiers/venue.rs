@@ -148,6 +148,7 @@ impl Venue {
     /// - The DEX name is not recognized.
     pub fn parse_dex(&self) -> anyhow::Result<(Blockchain, DexType)> {
         let venue_str = self.as_str();
+
         let Some((chain_name, dex_id)) = venue_str.split_once(':') else {
             anyhow::bail!("Venue '{venue_str}' is not a DEX venue (expected format 'Chain:DexId')")
         };
@@ -155,6 +156,7 @@ impl Venue {
         let chain = Chain::from_chain_name(chain_name).ok_or_else(|| {
             anyhow::anyhow!("Invalid chain '{chain_name}' in venue '{venue_str}'")
         })?;
+
         let dex_type = DexType::from_dex_name(dex_id)
             .ok_or_else(|| anyhow::anyhow!("Invalid DEX '{dex_id}' in venue '{venue_str}'"))?;
 
@@ -314,6 +316,7 @@ mod tests {
             assert_eq!(venue.to_string(), venue_str);
         }
     }
+
     #[cfg(feature = "defi")]
     #[rstest]
     #[should_panic(

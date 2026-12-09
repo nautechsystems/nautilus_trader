@@ -210,7 +210,6 @@ pub unsafe extern "C" fn synthetic_instrument_calculate(
     inputs_ptr: &CVec,
 ) -> Price {
     let inputs = unsafe { inputs_ptr.as_slice::<f64>() };
-
     match synth.calculate(inputs) {
         Ok(price) => price,
         Err(_) => ERROR_PRICE,
@@ -262,6 +261,7 @@ mod cvec_tests {
     fn test_synthetic_calculate_borrows_inputs() {
         let mut synth = SyntheticInstrument::default();
         let mut inputs = vec![100.0, 200.0];
+
         let cvec = CVec {
             ptr: inputs.as_mut_ptr().cast(),
             len: inputs.len(),

@@ -206,12 +206,14 @@ impl Dex {
         let encoded_mint_event = hex::encode_prefixed(keccak256(mint_event.as_bytes()));
         let encoded_burn_event = hex::encode_prefixed(keccak256(burn_event.as_bytes()));
         let encoded_collect_event = hex::encode_prefixed(keccak256(collect_event.as_bytes()));
+
         let factory_address = match validate_address(factory) {
             Ok(address) => address,
             Err(e) => panic!(
                 "Invalid factory address for DEX {name} on chain {chain} for factory address {factory}: {e}"
             ),
         };
+
         Self {
             chain,
             name,
@@ -490,6 +492,7 @@ mod tests {
             crate::defi::Blockchain::GaladrielDevnet,
             812_330,
         ));
+
         pool.token0.chain = std::sync::Arc::clone(&chain);
         pool.token1.chain = chain;
         pool.token0.symbol = "USDC".to_string();

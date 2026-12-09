@@ -142,6 +142,7 @@ pub fn model(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
             )?,
         )?;
     }
+
     m.add_class::<crate::data::DataType>()?;
     m.add_class::<crate::data::CustomData>()?;
     m.add_function(pyo3::wrap_pyfunction!(
@@ -394,6 +395,7 @@ pub fn model(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         crate::python::data::bet::py_inverse_probability_to_bet,
         m
     )?)?;
+
     // DeFi
     #[cfg(feature = "defi")]
     {
@@ -423,6 +425,7 @@ pub fn model(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<crate::defi::pool_analysis::snapshot::PoolState>()?;
         m.add_class::<crate::defi::tick_map::tick::PoolTick>()?;
     }
+
     Ok(())
 }
 

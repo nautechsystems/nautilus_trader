@@ -191,10 +191,10 @@ impl ClientOrderIdGenerator {
     pub fn generate(&mut self) -> ClientOrderId {
         if self.use_uuids {
             let mut uuid_value = UUID4::new().to_string();
-
             if !self.use_hyphens {
                 uuid_value = uuid_value.replace('-', "");
             }
+
             return ClientOrderId::from(uuid_value);
         }
 
@@ -231,6 +231,7 @@ mod tests {
         use_hyphens: bool,
     ) -> ClientOrderIdGenerator {
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
+
         ClientOrderIdGenerator::new(
             TraderId::test_default(),
             StrategyId::test_default(),
@@ -320,6 +321,7 @@ mod tests {
     #[rstest]
     fn test_generate_refreshes_persistent_fixed_prefix_when_second_changes() {
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
+
         let mut generator = ClientOrderIdGenerator::new(
             TraderId::test_default(),
             StrategyId::test_default(),

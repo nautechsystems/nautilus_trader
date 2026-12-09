@@ -136,6 +136,7 @@ impl SwapQuote {
             token1,
             RawSwapData::new(self.amount0, self.amount1, self.sqrt_price_after_x96),
         );
+
         let trade_info = trade_info_calculator.compute(Some(self.sqrt_price_before_x96))?;
         self.trade_info = Some(trade_info);
 
@@ -253,6 +254,7 @@ impl SwapQuote {
                 "Slippage {actual_slippage} bps exceeds tolerance {max_slippage_bps} bps"
             );
         }
+
         Ok(())
     }
 
@@ -267,6 +269,7 @@ impl SwapQuote {
                 "Insufficient liquidity: requested {amount_out_requested}, available {actual_out}"
             );
         }
+
         Ok(())
     }
 
@@ -288,6 +291,7 @@ impl SwapQuote {
         recipient: Address,
     ) -> PoolSwap {
         let instrument_id = Pool::create_instrument_id(chain.name, &dex, pool_identifier.as_str());
+
         PoolSwap::new(
             chain,
             dex,
@@ -340,6 +344,7 @@ mod tests {
             U256::from(9),
             vec![],
         );
+
         swap_quote.trade_info = Some(SwapTradeInfo {
             order_side: OrderSide::Buy,
             quantity_base: Quantity::from("10"),
@@ -384,6 +389,7 @@ mod tests {
             U256::ZERO,
             vec![],
         );
+
         swap_quote
             .calculate_trade_info(&rain_pool.token0, &rain_pool.token1)
             .unwrap();
@@ -433,6 +439,7 @@ mod tests {
             U256::ZERO,
             vec![],
         );
+
         swap_quote
             .calculate_trade_info(&rain_pool.token0, &rain_pool.token1)
             .unwrap();

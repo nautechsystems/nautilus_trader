@@ -163,6 +163,7 @@ fn instrument_dict_with_tick_scheme_alias(
     if let Some(value) = dict.get_item("tick_scheme_name")? {
         dict.set_item("tick_scheme", value)?;
     }
+
     Ok(dict.unbind())
 }
 

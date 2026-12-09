@@ -103,6 +103,7 @@ impl OrderFillVoided {
     fn __repr__(&self) -> String {
         format!("{self:?}")
     }
+
     fn __str__(&self) -> String {
         self.to_string()
     }
@@ -111,90 +112,112 @@ impl OrderFillVoided {
     fn trader_id(&self) -> TraderId {
         self.trader_id
     }
+
     #[getter]
     fn strategy_id(&self) -> StrategyId {
         self.strategy_id
     }
+
     #[getter]
     fn instrument_id(&self) -> InstrumentId {
         self.instrument_id
     }
+
     #[getter]
     fn client_order_id(&self) -> ClientOrderId {
         self.client_order_id
     }
+
     #[getter]
     fn venue_order_id(&self) -> VenueOrderId {
         self.venue_order_id
     }
+
     #[getter]
     fn account_id(&self) -> AccountId {
         self.account_id
     }
+
     #[getter]
     fn correction_id(&self) -> &str {
         self.correction_id.as_str()
     }
+
     #[getter]
     fn trade_id(&self) -> TradeId {
         self.trade_id
     }
+
     #[getter]
     fn voided_qty(&self) -> Quantity {
         self.voided_qty
     }
+
     #[getter]
     fn commission_voided(&self) -> Option<Money> {
         self.commission_voided
     }
+
     #[getter]
     fn order_side(&self) -> OrderSide {
         self.order_side
     }
+
     #[getter]
     fn order_type(&self) -> OrderType {
         self.order_type
     }
+
     #[getter]
     fn last_px(&self) -> Price {
         self.last_px
     }
+
     #[getter]
     fn currency(&self) -> Currency {
         self.currency
     }
+
     #[getter]
     fn liquidity_side(&self) -> LiquiditySide {
         self.liquidity_side
     }
+
     #[getter]
     fn position_id(&self) -> Option<PositionId> {
         self.position_id
     }
+
     #[getter]
     fn reason(&self) -> Option<&str> {
         self.reason.map(|value| value.as_str())
     }
+
     #[getter]
     fn event_id(&self) -> UUID4 {
         self.event_id
     }
+
     #[getter]
     fn ts_event(&self) -> u64 {
         self.ts_event.as_u64()
     }
+
     #[getter]
     fn ts_init(&self) -> u64 {
         self.ts_init.as_u64()
     }
+
     #[getter]
     fn reconciliation(&self) -> bool {
         self.reconciliation
     }
+
     #[getter]
     fn is_reopened(&self) -> bool {
         self.is_reopened
     }
+
     #[getter]
     fn causation_id(&self) -> Option<UUID4> {
         self.causation_id

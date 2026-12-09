@@ -150,6 +150,7 @@ pub fn external_io_from_backing(
 ) {
     let backing = Rc::new(RefCell::new(backing));
     let closed = Rc::new(Cell::new(false));
+
     (
         Box::new(BackingExternalEgress {
             backing: backing.clone(),
@@ -290,10 +291,12 @@ mod tests {
     #[rstest]
     fn test_message_bus_external_ingress_reexport_accepts_bus_messages() {
         let (tx, rx) = tokio::sync::mpsc::channel::<BusMessage>(1);
+
         let mut ingress = CapturingExternalIngress {
             rx: Some(rx),
             closed: false,
         };
+
         let message = BusMessage::with_str_topic(
             "events/data",
             BusPayloadType::QuoteTick,
@@ -317,10 +320,12 @@ mod tests {
     #[rstest]
     fn test_external_io_from_backing_shares_close_state() {
         let (tx, rx) = tokio::sync::mpsc::channel::<BusMessage>(1);
+
         let backing = CapturingBacking {
             rx: Some(rx),
             closed: false,
         };
+
         let message = BusMessage::with_str_topic(
             "events/data",
             BusPayloadType::QuoteTick,
@@ -348,11 +353,13 @@ mod tests {
         let publications = Rc::new(RefCell::new(Vec::new()));
         let closed = Rc::new(Cell::new(false));
         let close_count = Rc::new(Cell::new(0));
+
         let backing = CapturingPublishBacking {
             publications: publications.clone(),
             closed: closed.clone(),
             close_count,
         };
+
         let mut egress = external_egress_from_backing(Box::new(backing));
         let message = BusMessage::with_str_topic(
             "events/data",
@@ -375,11 +382,13 @@ mod tests {
         let publications = Rc::new(RefCell::new(Vec::new()));
         let closed = Rc::new(Cell::new(false));
         let close_count = Rc::new(Cell::new(0));
+
         let backing = CapturingPublishBacking {
             publications,
             closed,
             close_count: close_count.clone(),
         };
+
         let (mut egress, mut ingress) = external_io_from_backing(Box::new(backing));
 
         egress.close();
@@ -393,11 +402,13 @@ mod tests {
         let publications = Rc::new(RefCell::new(Vec::new()));
         let closed = Rc::new(Cell::new(true));
         let close_count = Rc::new(Cell::new(0));
+
         let backing = CapturingPublishBacking {
             publications,
             closed,
             close_count: close_count.clone(),
         };
+
         let (mut egress, mut ingress) = external_io_from_backing(Box::new(backing));
 
         egress.close();
@@ -411,11 +422,13 @@ mod tests {
         let publications = Rc::new(RefCell::new(Vec::new()));
         let closed = Rc::new(Cell::new(false));
         let close_count = Rc::new(Cell::new(0));
+
         let backing = CapturingPublishBacking {
             publications,
             closed,
             close_count,
         };
+
         let (_egress, mut ingress) = external_io_from_backing(Box::new(backing));
 
         let error = ingress

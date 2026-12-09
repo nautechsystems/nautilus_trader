@@ -149,7 +149,6 @@ mod tests {
         ensure_python_initialized();
 
         let error = ConfigError::invalid_format("rate_limit", "expected 'limit/HH:MM:SS'");
-
         Python::attach(|py| {
             let py_err = config_error_to_pyvalue_err(error);
 

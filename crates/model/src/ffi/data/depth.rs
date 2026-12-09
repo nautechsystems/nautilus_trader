@@ -196,6 +196,7 @@ mod tests {
         #[case] ask_levels: usize,
     ) {
         let depth = stub_depth10();
+
         let bids: [BookOrderFfi; DEPTH10_LEN] = std::array::from_fn(|i| {
             if i < bid_levels {
                 depth.bids[i].into()
@@ -203,6 +204,7 @@ mod tests {
                 BookOrder::default().into()
             }
         });
+
         let asks: [BookOrderFfi; DEPTH10_LEN] = std::array::from_fn(|i| {
             if i < ask_levels {
                 depth.asks[i].into()
@@ -210,6 +212,7 @@ mod tests {
                 BookOrder::default().into()
             }
         });
+
         let bid_counts = std::array::from_fn::<_, DEPTH10_LEN, _>(|i| i as u32 + 11);
         let ask_counts = std::array::from_fn::<_, DEPTH10_LEN, _>(|i| i as u32 + 31);
 
@@ -229,6 +232,7 @@ mod tests {
         };
 
         assert_eq!(actual.instrument_id, depth.instrument_id);
+
         for (actual, expected) in actual
             .bids
             .into_iter()
@@ -254,6 +258,7 @@ mod tests {
                 ),
             );
         }
+
         assert_eq!(actual.bid_counts, bid_counts);
         assert_eq!(actual.ask_counts, ask_counts);
         assert_eq!(

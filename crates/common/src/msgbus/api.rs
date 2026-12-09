@@ -1382,6 +1382,7 @@ fn publish_typed<T: 'static>(
 
     // Borrow scope ends before dispatch to support re-entrant publishes
     let bus_rc = get_message_bus();
+
     {
         let mut bus = bus_rc.borrow_mut();
         fill_fn(&mut bus, &mut handlers);
@@ -1417,6 +1418,7 @@ fn send_any_inner(endpoint: MStr<Endpoint>, message: &dyn Any, fn_name: &str) {
         if handler.is_some() {
             bus.increment_sent_count();
         }
+
         handler
     };
 
@@ -1596,6 +1598,7 @@ fn send_endpoint_ref<T: 'static, F>(
         if handler.is_some() {
             bus.increment_sent_count();
         }
+
         handler
     };
 
@@ -1641,6 +1644,7 @@ fn send_endpoint_owned_counted<T: 'static, F>(
                 bus.increment_req_count();
             }
         }
+
         handler
     };
 
@@ -1751,6 +1755,7 @@ mod tests {
     impl CapturingExternalEgress {
         fn new() -> (Self, Rc<RefCell<Vec<CapturedEgressMessage>>>) {
             let publications = Rc::new(RefCell::new(Vec::new()));
+
             (
                 Self {
                     publications: publications.clone(),
@@ -1959,6 +1964,7 @@ mod tests {
                 unreachable!("schema encodings are tested separately")
             }
         };
+
         let payload_value: serde_json::Value = match encoding {
             SerializationEncoding::MsgPack => rmp_serde::from_slice(&publications[0].payload)
                 .expect("MsgPack payload must decode as a value"),
@@ -1968,6 +1974,7 @@ mod tests {
                 unreachable!("schema encodings are tested separately")
             }
         };
+
         assert_eq!(
             payload_value.get("type").and_then(|value| value.as_str()),
             Some("QuoteTick")
@@ -2000,6 +2007,7 @@ mod tests {
                 publications[0].encoding,
             )
         };
+
         publications.borrow_mut().clear();
 
         let received = Rc::new(RefCell::new(Vec::<QuoteTick>::new()));
@@ -2007,6 +2015,7 @@ mod tests {
         let handler = TypedHandler::from(move |quote: &QuoteTick| {
             received_handler.borrow_mut().push(*quote);
         });
+
         subscribe_quotes("data.quotes.*".into(), handler, None);
 
         let processed = Rc::new(RefCell::new(Vec::new()));
@@ -2100,6 +2109,7 @@ mod tests {
                 publications[0].encoding,
             )
         };
+
         publications.borrow_mut().clear();
 
         let received = Rc::new(RefCell::new(Vec::<T>::new()));
@@ -2107,6 +2117,7 @@ mod tests {
         let handler = TypedHandler::from(move |message: &T| {
             received_handler.borrow_mut().push(message.clone());
         });
+
         subscribe(topic.into(), handler, None);
 
         get_message_bus()
@@ -2143,16 +2154,20 @@ mod tests {
             captured.encoding,
         );
         let applied = Rc::new(RefCell::new(Vec::new()));
+
         let handler = TypedHandler::from({
             let applied = Rc::clone(&applied);
             move |event: &AccountState| applied.borrow_mut().push(event.clone())
         });
+
         register_account_state_endpoint(MessagingSwitchboard::portfolio_update_account(), handler);
         let received = Rc::new(RefCell::new(Vec::new()));
+
         let subscriber = TypedHandler::from({
             let received = Rc::clone(&received);
             move |event: &AccountState| received.borrow_mut().push(event.clone())
         });
+
         subscribe_account_state("events.account.*".into(), subscriber, None);
         get_message_bus()
             .borrow_mut()
@@ -2317,6 +2332,7 @@ mod tests {
         let chain = Chain::from_chain_id(42161)
             .expect("Arbitrum chain must be registered")
             .clone();
+
         Arc::new(Dex::new(
             chain,
             DexType::UniswapV3,
@@ -2335,6 +2351,7 @@ mod tests {
     fn defi_pool() -> Pool {
         let chain = defi_chain();
         let dex = defi_dex();
+
         let rain = Token::new(
             chain.clone(),
             address!("0x25118290e6A5f4139381D072181157035864099d"),
@@ -2342,6 +2359,7 @@ mod tests {
             "RAIN".to_string(),
             18,
         );
+
         let weth = Token::new(
             chain.clone(),
             address!("0x82aF49447D8a07e3bd95BD0d56f35241523fBab1"),
@@ -2349,6 +2367,7 @@ mod tests {
             "WETH".to_string(),
             18,
         );
+
         let pool_address = address!("0xd13040d4fe917EE704158CfCB3338dCd2838B245");
 
         Pool::new(
@@ -2387,6 +2406,7 @@ mod tests {
     #[cfg(feature = "defi")]
     fn defi_liquidity_update() -> PoolLiquidityUpdate {
         let pool = defi_pool();
+
         PoolLiquidityUpdate::new(
             pool.chain.clone(),
             pool.dex.clone(),
@@ -2412,6 +2432,7 @@ mod tests {
     #[cfg(feature = "defi")]
     fn defi_collect() -> PoolFeeCollect {
         let pool = defi_pool();
+
         PoolFeeCollect::new(
             pool.chain.clone(),
             pool.dex.clone(),
@@ -2434,6 +2455,7 @@ mod tests {
     #[cfg(feature = "defi")]
     fn defi_flash() -> PoolFlash {
         let pool = defi_pool();
+
         PoolFlash::new(
             pool.chain.clone(),
             pool.dex.clone(),
@@ -2654,6 +2676,7 @@ mod tests {
                 publications[0].encoding,
             )
         };
+
         publications.borrow_mut().clear();
 
         let received = Rc::new(RefCell::new(Vec::<CustomData>::new()));
@@ -2716,6 +2739,7 @@ mod tests {
                 publications[0].encoding,
             )
         };
+
         received.borrow_mut().clear();
         get_message_bus()
             .borrow_mut()
@@ -2833,6 +2857,7 @@ mod tests {
         ));
 
         publish_any("external.test".into(), &command);
+
         let message = {
             let publications = publications.borrow();
             assert_eq!(publications.len(), 1);
@@ -2843,6 +2868,7 @@ mod tests {
                 publications[0].encoding,
             )
         };
+
         let mut processor = |value: &dyn Any, _: &serde_json::Value| {
             let command = value
                 .downcast_ref::<SubscribeCommand>()
@@ -2888,6 +2914,7 @@ mod tests {
             }),
             None,
         );
+
         get_message_bus()
             .borrow_mut()
             .add_streaming_type(BusPayloadType::SubscribeCommand);
@@ -2995,6 +3022,7 @@ mod tests {
             UnixNanos::from(1_000_000_003),
             Some(UUID4::from("00000000-0000-4000-8000-000000000007")),
         );
+
         let fill_report = FillReport::new(
             account_id,
             instrument_id,
@@ -3011,6 +3039,7 @@ mod tests {
             UnixNanos::from(1_000_000_005),
             Some(UUID4::from("00000000-0000-4000-8000-000000000008")),
         );
+
         let position_report = PositionStatusReport::new(
             account_id,
             instrument_id,
@@ -3049,6 +3078,7 @@ mod tests {
             UnixNanos::from(1_000_000_008),
             Some(UUID4::from("00000000-0000-4000-8000-000000000010")),
         );
+
         mass_status.add_order_reports(vec![order_report]);
         mass_status.add_fill_reports(vec![fill_report]);
         mass_status.add_position_reports(vec![position_report]);
@@ -3194,6 +3224,7 @@ mod tests {
                 "value": 1,
             },
         });
+
         let payload = match encoding {
             SerializationEncoding::Json => {
                 serde_json::to_vec(&envelope).expect("JSON envelope must serialize")
@@ -3205,6 +3236,7 @@ mod tests {
                 unreachable!("schema encodings do not support custom payloads")
             }
         };
+
         let message = BusMessage::with_str_topic(
             "data.custom.UnregisteredCustomData",
             BusPayloadType::Custom(Ustr::from("UnregisteredCustomData")),
@@ -3239,6 +3271,7 @@ mod tests {
         let handler = TypedHandler::from(move |quote: &QuoteTick| {
             received_handler.borrow_mut().push(*quote);
         });
+
         subscribe_quotes("data.quotes.*".into(), handler, None);
 
         let message = BusMessage::with_str_topic(
@@ -3425,6 +3458,7 @@ mod tests {
             }),
             None,
         );
+
         get_message_bus()
             .borrow_mut()
             .add_streaming_type(BusPayloadType::QuoteTick);
@@ -3503,10 +3537,12 @@ mod tests {
         publish_quote("data.quotes.FILTERED".into(), &quote);
 
         get_message_bus().borrow_mut().set_types_filter(Vec::new());
+
         {
             let _guard = SuppressExternalGuard::new();
             publish_quote("data.quotes.SUPPRESSED".into(), &quote);
         }
+
         publish_quote("data.quotes.PUBLISHED".into(), &quote);
 
         let publications = publications.borrow();
@@ -3578,6 +3614,7 @@ mod tests {
             encoding_market_data: Some(SerializationEncoding::MsgPack),
             ..Default::default()
         });
+
         let quote = QuoteTick::default();
 
         publish_quote("data.quotes.TEST".into(), &quote);
@@ -3644,7 +3681,6 @@ mod tests {
         let pub_count = msgbus.borrow().pub_count();
         let received = Rc::new(RefCell::new(Vec::new()));
         let received_clone = received.clone();
-
         let handler = TypedHandler::from(move |quote: &QuoteTick| {
             received_clone.borrow_mut().push(*quote);
         });
@@ -3664,7 +3700,6 @@ mod tests {
         let _msgbus = get_message_bus();
         let received = Rc::new(RefCell::new(Vec::new()));
         let received_clone = received.clone();
-
         let handler = TypedHandler::from(move |trade: &TradeTick| {
             received_clone.borrow_mut().push(*trade);
         });
@@ -3682,7 +3717,6 @@ mod tests {
         let _msgbus = get_message_bus();
         let received = Rc::new(RefCell::new(Vec::new()));
         let received_clone = received.clone();
-
         let handler = TypedHandler::from(move |bar: &Bar| {
             received_clone.borrow_mut().push(*bar);
         });
@@ -3700,7 +3734,6 @@ mod tests {
         let _msgbus = get_message_bus();
         let received = Rc::new(RefCell::new(Vec::new()));
         let received_clone = received.clone();
-
         let handler = TypedHandler::from(move |deltas: &OrderBookDeltas| {
             received_clone.borrow_mut().push(deltas.clone());
         });
@@ -3720,7 +3753,6 @@ mod tests {
         let _msgbus = get_message_bus();
         let received = Rc::new(RefCell::new(Vec::new()));
         let received_clone = received.clone();
-
         let handler = TypedHandler::from_with_id("unsub-test", move |quote: &QuoteTick| {
             received_clone.borrow_mut().push(*quote);
         });
@@ -3742,7 +3774,6 @@ mod tests {
         let _msgbus = get_message_bus();
         let received = Rc::new(RefCell::new(Vec::new()));
         let received_clone = received.clone();
-
         let handler = TypedHandler::from(move |quote: &QuoteTick| {
             received_clone.borrow_mut().push(*quote);
         });
@@ -3898,6 +3929,7 @@ mod tests {
             0.into(),
             Some(Currency::USD()),
         );
+
         send_account_state(endpoint, &state);
 
         assert!(*topic_retrieved.borrow());
@@ -4028,6 +4060,7 @@ mod tests {
             ts_init: 0.into(),
             params: None,
         });
+
         send_data_response(endpoint, resp);
 
         assert!(*topic_retrieved.borrow());
@@ -4041,6 +4074,7 @@ mod tests {
 
         let msgbus = get_message_bus();
         let res_count = msgbus.borrow().res_count();
+
         let resp = DataResponse::Quotes(QuotesResponse {
             correlation_id: UUID4::new(),
             client_id: ClientId::new("SIM"),
@@ -4310,6 +4344,7 @@ mod tests {
         let cmd_handler = TypedIntoHandler::from(move |_cmd: TradingCommand| {
             *cmd_received_clone.borrow_mut() = true;
         });
+
         let cmd_endpoint: MStr<Endpoint> = "ReentrantTest.execCmd".into();
         register_trading_command_endpoint(cmd_endpoint, cmd_handler);
 
@@ -4359,6 +4394,7 @@ mod tests {
         let cmd_handler = TypedIntoHandler::from(move |_cmd: DataCommand| {
             *cmd_received_clone.borrow_mut() = true;
         });
+
         let cmd_endpoint: MStr<Endpoint> = "ReentrantTest.dataCmd2".into();
         register_data_command_endpoint(cmd_endpoint, cmd_handler);
 
@@ -4403,6 +4439,7 @@ mod tests {
         let evt_handler = TypedIntoHandler::from(move |_event: OrderEventAny| {
             *evt_received_clone.borrow_mut() = true;
         });
+
         let evt_endpoint: MStr<Endpoint> = "ReentrantTest.orderEvt2".into();
         register_order_event_endpoint(evt_endpoint, evt_handler);
 
@@ -4450,6 +4487,7 @@ mod tests {
         let final_evt_handler = TypedIntoHandler::from(move |_event: OrderEventAny| {
             *final_received_clone.borrow_mut() = true;
         });
+
         let final_evt_endpoint: MStr<Endpoint> = "ReentrantTest.finalEvt".into();
         register_order_event_endpoint(final_evt_endpoint, final_evt_handler);
 
@@ -4459,6 +4497,7 @@ mod tests {
             let event = OrderEventAny::Denied(OrderDeniedSpec::builder().build());
             send_order_event(final_evt_endpoint, event);
         });
+
         let mid_cmd_endpoint: MStr<Endpoint> = "ReentrantTest.midCmd".into();
         register_trading_command_endpoint(mid_cmd_endpoint, mid_cmd_handler);
 
@@ -4478,6 +4517,7 @@ mod tests {
             ));
             send_trading_command(mid_cmd_endpoint, command);
         });
+
         let init_evt_endpoint: MStr<Endpoint> = "ReentrantTest.initEvt".into();
         register_order_event_endpoint(init_evt_endpoint, init_evt_handler);
 
@@ -4655,6 +4695,7 @@ mod tests {
 
         let observations = Rc::new(RefCell::new(Vec::new()));
         let observations_clone = observations.clone();
+
         let handler = ShareableMessageHandler::from_any(move |message| {
             let value = *message.downcast_ref::<u32>().unwrap();
             observations_clone.borrow_mut().push((
@@ -4663,6 +4704,7 @@ mod tests {
                 get_message_bus().borrow().sent_count(),
             ));
         });
+
         register_any(endpoint, handler);
 
         send_any(endpoint, &11_u32);
@@ -4700,6 +4742,7 @@ mod tests {
             None,
             None, // correlation_id
         );
+
         send_trading_command(
             "endpoint.send.trading.command.test".into(),
             TradingCommand::CancelAllOrders(cancel_all),
@@ -4771,6 +4814,7 @@ mod tests {
             ts_init: 0.into(),
             params: None,
         });
+
         send_response(&correlation_id, &response);
         send_response(&correlation_id, &response);
 
@@ -4806,6 +4850,7 @@ mod tests {
             &correlation_id,
             TypedHandler::from(|_resp: &DataResponseEnvelope| {}),
         );
+
         let response = DataResponse::Quotes(QuotesResponse {
             correlation_id,
             client_id: ClientId::new("SIM"),
@@ -4816,6 +4861,7 @@ mod tests {
             ts_init: 0.into(),
             params: None,
         });
+
         send_response(&correlation_id, &response);
 
         assert!(tap.publish_topics().is_empty());
@@ -4850,6 +4896,7 @@ mod tests {
 
     impl BusTap for NoopTap {
         fn on_publish(&self, _topic: MStr<Topic>, _message: &dyn std::any::Any) {}
+
         fn on_send(&self, _endpoint: MStr<Endpoint>, _message: &dyn std::any::Any) {}
     }
 

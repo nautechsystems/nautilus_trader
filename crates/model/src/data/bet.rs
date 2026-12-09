@@ -399,11 +399,14 @@ impl BetPosition {
         let Some(side) = self.side() else {
             return Ok(None);
         };
+
         check_nonzero_denominator(self.price, "price")?;
+
         let stake = match side {
             BetSide::Back => checked_div(self.exposure, self.price)?,
             BetSide::Lay => checked_div(-self.exposure, self.price)?,
         };
+
         Ok(Some(Bet::new(self.price, stake, side)))
     }
 
@@ -414,6 +417,7 @@ impl BetPosition {
             Some(current_side) if current_side == bet.side => self.position_increase(&bet),
             Some(_) => self.position_decrease(&bet),
         }
+
         self.bets.push(bet);
     }
 
@@ -429,6 +433,7 @@ impl BetPosition {
             Some(current_side) if current_side == bet.side => self.increased_state(&bet)?,
             Some(_) => self.decreased_state(&bet)?,
         };
+
         self.price = price;
         self.exposure = exposure;
         self.realized_pnl = realized_pnl;
@@ -455,6 +460,7 @@ impl BetPosition {
         } else {
             self.price
         };
+
         Ok((
             price,
             checked_add(self.exposure, bet_exposure)?,
@@ -469,7 +475,6 @@ impl BetPosition {
         let bet_exposure = bet.exposure_checked()?;
         let abs_bet_exposure = bet_exposure.abs();
         let abs_self_exposure = self.exposure.abs();
-
         match abs_bet_exposure.cmp(&abs_self_exposure) {
             std::cmp::Ordering::Less => {
                 check_nonzero_denominator(self.price, "price")?;
@@ -528,6 +533,7 @@ impl BetPosition {
                 self.price = (abs_self_exposure + abs_bet_exposure) / total_stake;
             }
         }
+
         self.exposure += bet.exposure();
     }
 
@@ -539,7 +545,6 @@ impl BetPosition {
     pub fn position_decrease(&mut self, bet: &Bet) {
         let abs_bet_exposure = bet.exposure().abs();
         let abs_self_exposure = self.exposure.abs();
-
         match abs_bet_exposure.cmp(&abs_self_exposure) {
             std::cmp::Ordering::Less => {
                 let decreasing_volume = abs_bet_exposure / self.price;
@@ -554,6 +559,7 @@ impl BetPosition {
                     let pnl = calc_bets_pnl(&[bet.clone(), self_bet]);
                     self.realized_pnl += pnl;
                 }
+
                 self.price = bet.price;
                 self.exposure += bet.exposure();
             }
@@ -562,6 +568,7 @@ impl BetPosition {
                     let pnl = calc_bets_pnl(&[bet.clone(), self_bet]);
                     self.realized_pnl += pnl;
                 }
+
                 self.price = Decimal::ZERO;
                 self.exposure = Decimal::ZERO;
             }
@@ -588,9 +595,11 @@ impl BetPosition {
         let Some(flattening_bet) = self.flattening_bet_checked(price)? else {
             return Ok(Decimal::ZERO);
         };
+
         let Some(self_bet) = self.as_bet_checked()? else {
             return Ok(Decimal::ZERO);
         };
+
         calc_bets_pnl_checked(&[flattening_bet, self_bet])
     }
 
@@ -636,11 +645,13 @@ impl BetPosition {
         let Some(side) = self.side() else {
             return Ok(None);
         };
+
         check_nonzero_denominator(price, "price")?;
         let stake = match side {
             BetSide::Back => checked_div(self.exposure, price)?,
             BetSide::Lay => checked_div(-self.exposure, price)?,
         };
+
         Ok(Some(Bet::new(price, stake, side.opposite())))
     }
 
@@ -693,6 +704,7 @@ pub fn check_probability_non_zero(probability: Decimal) -> anyhow::Result<()> {
     if probability.is_zero() {
         anyhow::bail!("invalid probability: must be non-zero")
     }
+
     Ok(())
 }
 
@@ -705,6 +717,7 @@ pub fn check_probability_invertible(probability: Decimal) -> anyhow::Result<()> 
     if probability == Decimal::ONE {
         anyhow::bail!("invalid probability: must not be 1.0 (inverse would be zero)")
     }
+
     Ok(())
 }
 
@@ -727,6 +740,7 @@ pub fn probability_to_bet(
         OrderSide::Buy => Bet::new(price, stake, BetSide::Back),
         OrderSide::Sell => Bet::new(price, stake, BetSide::Lay),
     };
+
     Ok(bet)
 }
 
@@ -751,6 +765,7 @@ fn check_odds_gt_one(price: Decimal) -> anyhow::Result<()> {
     if price <= Decimal::ONE {
         anyhow::bail!("Price must be greater than 1.0 for lay liability calculation, was {price}");
     }
+
     Ok(())
 }
 
@@ -758,6 +773,7 @@ fn check_nonzero_denominator(value: Decimal, name: &str) -> anyhow::Result<()> {
     if value.is_zero() {
         anyhow::bail!("invalid {name}: must be non-zero")
     }
+
     Ok(())
 }
 

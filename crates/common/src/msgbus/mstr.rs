@@ -50,7 +50,6 @@ impl<T> MStr<T> {
     #[inline(always)]
     fn checked(value: Ustr, key: &str) -> anyhow::Result<Self> {
         check_valid_string_utf8(value, stringify!(value))?;
-
         if value.as_bytes().iter().any(|&b| b == b'*' || b == b'?') {
             anyhow::bail!("{key} `value` contained invalid characters, was {value}");
         }

@@ -100,10 +100,12 @@ fn native_codec_measurements() {
     let profile = std::env::var("NAUTILUS_BENCH_PROFILE").ok();
     let timestamps_as_iso8601 =
         std::env::var("NAUTILUS_BENCH_ISO8601").is_ok_and(|value| value.parse().unwrap());
+
     let formats = [
         ("json", SerializationEncoding::Json),
         ("msgpack", SerializationEncoding::MsgPack),
     ];
+
     println!(
         "{}",
         json!({"environment": {"samples": samples, "trials": trials, "warmup": warmup, "queue_capacity": CAPACITY, "profile": profile, "timestamps_as_iso8601": timestamps_as_iso8601}})
@@ -288,6 +290,7 @@ fn measure_format(config: &Run<'_>) {
         (TS_BASE + 133).into(),
         Some(Currency::USD()),
     );
+
     account.info = Some(params());
     let mut account_plain = account.clone();
     account_plain.info = None;
@@ -308,6 +311,7 @@ fn measure_format(config: &Run<'_>) {
         (TS_BASE + 136).into(),
         Some(UUID4::new()),
     );
+
     report.price = Some(Price::from("20001.125"));
     report.avg_px = Some(rust_decimal_macros::dec!(20000.123456789));
     let commands = execution_commands(&submit, &cancel, &modify);
@@ -328,6 +332,7 @@ fn measure_format(config: &Run<'_>) {
             (TS_BASE + 220).into(),
             Some(UUID4::new()),
         );
+
         mass.set_report_window(Some((TS_BASE - 1_000).into()), true);
         let mut orders = Vec::new();
 
@@ -831,6 +836,7 @@ fn execution_events() -> [(&'static str, OrderEventAny); 14] {
             ($name, OrderEventAny::$variant(value))
         }};
     }
+
     [
         event!("order_initialized", Initialized, OrderInitializedSpec),
         event!("order_denied", Denied, OrderDeniedSpec),
@@ -911,6 +917,7 @@ fn execution_positions() -> [(&'static str, PositionEvent); 4] {
         (TS_BASE + 157).into(),
         (TS_BASE + 158).into(),
     );
+
     [
         ("position_opened", PositionEvent::PositionOpened(opened)),
         ("position_changed", PositionEvent::PositionChanged(changed)),
@@ -951,6 +958,7 @@ fn execution_reports() -> (FillReport, PositionStatusReport) {
         fill.venue_position_id,
         Some(rust_decimal_macros::dec!(20000.123456789)),
     );
+
     (fill, position)
 }
 
@@ -1023,6 +1031,7 @@ fn data_responses() -> Vec<(String, DataResponse)> {
         "option_chain_reference_price",
         "bars",
     ];
+
     let mut cases = Vec::new();
 
     for mode in [0, 1, 2] {
@@ -1598,6 +1607,7 @@ fn market_data(config: &Run<'_>) {
                 ))),
             ),
         ];
+
         macro_rules! untagged {
             ($variant:ident, $kind:ident, $ty:ty, $value:expr) => {{
                 let value = $value;
@@ -1665,6 +1675,7 @@ struct Run<'a> {
 }
 
 type Publish<T> = fn(MStr<Topic>, &T);
+
 struct Case<'a, T> {
     name: &'a str,
     kind: BusPayloadType,

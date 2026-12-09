@@ -39,12 +39,14 @@ fn intern_type_name_static(name: String) -> &'static str {
     if let Some(&existing) = guard.get(name.as_str()) {
         return existing;
     }
+
     drop(guard);
 
     let mut guard = set.write();
     if let Some(&existing) = guard.get(name.as_str()) {
         return existing;
     }
+
     let leaked: &'static str = Box::leak(name.into_boxed_str());
     guard.insert(leaked);
     leaked
@@ -177,12 +179,14 @@ impl CustomDataTrait for PythonCustomDataWrapper {
             } else {
                 // Fallback: use Python's json module
                 let json_module = py.import("json")?;
+
                 // Try to get a dict representation
                 let dict = if obj.hasattr("__dict__")? {
                     obj.getattr("__dict__")?
                 } else {
                     anyhow::bail!("Python object has no to_json() method or __dict__ attribute");
                 };
+
                 let json_str: String = json_module.call_method1("dumps", (dict,))?.extract()?;
                 Ok(json_str)
             }
@@ -203,6 +207,7 @@ impl CustomDataTrait for PythonCustomDataWrapper {
                 if a.is(b) {
                     return true;
                 }
+
                 a.eq(b).unwrap_or(false)
             })
         } else {
@@ -252,6 +257,7 @@ pub fn reconstruct_python_custom_data(
             "No registered Python class for custom data type `{type_name}`"
         ))
     })?;
+
     let json_module = py.import("json")?;
     let payload = json_module.call_method1("loads", (json,))?;
     data_class
@@ -394,6 +400,7 @@ impl CustomData {
     /// deriving the data type from the inner type name.
     pub fn from_arc(arc: Arc<dyn CustomDataTrait>) -> Self {
         let data_type = DataType::new(arc.type_name(), None, None);
+
         Self {
             data: arc,
             data_type,
@@ -472,20 +479,22 @@ impl CustomData {
         let json = self.data.to_json().map_err(|e| {
             serde_json::Error::io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
         })?;
+
         let payload: serde_json::Value = serde_json::from_str(&json)?;
+
         let metadata_value = self.data_type.metadata().map_or(
             serde_json::Value::Object(serde_json::Map::new()),
             |m| {
                 serde_json::to_value(m).unwrap_or(serde_json::Value::Object(serde_json::Map::new()))
             },
         );
+
         let mut data_type_obj = serde_json::Map::new();
         data_type_obj.insert(
             "type_name".to_string(),
             serde_json::Value::String(self.data_type.type_name().to_string()),
         );
         data_type_obj.insert("metadata".to_string(), metadata_value);
-
         if let Some(id) = self.data_type.identifier() {
             data_type_obj.insert(
                 "identifier".to_string(),
@@ -498,6 +507,7 @@ impl CustomData {
             data_type: serde_json::Value::Object(data_type_obj),
             payload,
         };
+
         serde_json::to_value(envelope)
     }
 }
@@ -541,18 +551,23 @@ mod tests {
         fn type_name(&self) -> &'static str {
             "TestCustomData"
         }
+
         fn as_any(&self) -> &dyn Any {
             self
         }
+
         fn ts_event(&self) -> UnixNanos {
             self.ts_init
         }
+
         fn to_json(&self) -> anyhow::Result<String> {
             Ok(serde_json::to_string(self)?)
         }
+
         fn clone_arc(&self) -> Arc<dyn CustomDataTrait> {
             Arc::new(self.clone())
         }
+
         fn eq_arc(&self, other: &dyn CustomDataTrait) -> bool {
             if let Some(other) = other.as_any().downcast_ref::<Self>() {
                 self == other
@@ -635,11 +650,13 @@ mod tests {
     #[rstest]
     fn test_custom_data_wrapper() {
         let instrument_id = InstrumentId::from("TEST.SIM");
+
         let data = TestCustomData {
             ts_init: UnixNanos::from(100),
             instrument_id,
             payload: json!({"value": 42}),
         };
+
         let data_type = DataType::new("TestCustomData", None, Some(instrument_id.to_string()));
         let custom_data = CustomData::new(Arc::new(data), data_type);
 

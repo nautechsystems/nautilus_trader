@@ -224,6 +224,7 @@ impl Instrument for Equity {
     fn instrument_class(&self) -> InstrumentClass {
         InstrumentClass::Spot
     }
+
     fn underlying(&self) -> Option<Ustr> {
         None
     }

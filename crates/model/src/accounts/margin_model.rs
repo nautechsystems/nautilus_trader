@@ -326,6 +326,7 @@ impl MarginModel for LeveragedMarginModel {
         if leverage <= Decimal::ZERO {
             anyhow::bail!("Invalid leverage {leverage} for {}", instrument.id());
         }
+
         let use_quote = use_quote_for_inverse.unwrap_or(false);
         let notional = instrument.try_calculate_notional_value(quantity, price, Some(use_quote))?;
         let margin = notional
@@ -348,6 +349,7 @@ impl MarginModel for LeveragedMarginModel {
         if leverage <= Decimal::ZERO {
             anyhow::bail!("Invalid leverage {leverage} for {}", instrument.id());
         }
+
         let use_quote = use_quote_for_inverse.unwrap_or(false);
         let notional = instrument.try_calculate_notional_value(quantity, price, Some(use_quote))?;
         let margin = notional
@@ -624,10 +626,12 @@ mod tests {
     fn test_margin_model_handle_calls_custom_model() {
         let initial = Money::from("12.34 USDT");
         let maintenance = Money::from("5.67 USDT");
+
         let model: Arc<dyn MarginModel> = Arc::new(FixedMarginModel {
             initial,
             maintenance,
         });
+
         let handle = MarginModelHandle::from_arc(model);
         let cloned_handle = handle.clone();
         drop(handle);
@@ -726,6 +730,7 @@ mod tests {
                 crypto_perpetual_ethusdt.margin_init = dec!(0.1);
                 crypto_perpetual_ethusdt.margin_maint = dec!(0.05);
                 let quantity = Quantity::from("10.000");
+
                 (
                     crypto_perpetual_ethusdt.into_any(),
                     quantity,
@@ -736,6 +741,7 @@ mod tests {
                 btcusd_inverse_perp.margin_init = dec!(0.1);
                 btcusd_inverse_perp.margin_maint = dec!(0.05);
                 let quantity = Quantity::from("100000");
+
                 (
                     btcusd_inverse_perp.into_any(),
                     quantity,

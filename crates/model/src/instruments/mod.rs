@@ -267,20 +267,27 @@ pub trait Instrument: Any + Send {
     }
 
     fn id(&self) -> InstrumentId;
+
     fn symbol(&self) -> Symbol {
         self.id().symbol
     }
+
     fn venue(&self) -> Venue {
         self.id().venue
     }
 
     fn raw_symbol(&self) -> Symbol;
+
     fn asset_class(&self) -> AssetClass;
+
     fn instrument_class(&self) -> InstrumentClass;
 
     fn underlying(&self) -> Option<Ustr>;
+
     fn base_currency(&self) -> Option<Currency>;
+
     fn quote_currency(&self) -> Currency;
+
     fn settlement_currency(&self) -> Currency;
 
     /// # Panics
@@ -298,8 +305,11 @@ pub trait Instrument: Any + Send {
     }
 
     fn isin(&self) -> Option<Ustr>;
+
     fn option_kind(&self) -> Option<OptionKind>;
+
     fn exchange(&self) -> Option<Ustr>;
+
     fn strike_price(&self) -> Option<Price>;
 
     fn strike_currency(&self) -> Option<Currency> {
@@ -311,7 +321,9 @@ pub trait Instrument: Any + Send {
     }
 
     fn activation_ns(&self) -> Option<UnixNanos>;
+
     fn expiration_ns(&self) -> Option<UnixNanos>;
+
     fn has_expiration(&self) -> bool {
         self.instrument_class().has_expiration()
     }
@@ -324,6 +336,7 @@ pub trait Instrument: Any + Send {
     }
 
     fn is_inverse(&self) -> bool;
+
     fn is_quanto(&self) -> bool {
         self.base_currency().is_some_and(|base_currency| {
             self.settlement_currency() != base_currency
@@ -335,22 +348,33 @@ pub trait Instrument: Any + Send {
     }
 
     fn price_precision(&self) -> u8;
+
     fn size_precision(&self) -> u8;
+
     fn price_increment(&self) -> Price;
+
     fn size_increment(&self) -> Quantity;
 
     fn multiplier(&self) -> Quantity;
+
     fn lot_size(&self) -> Option<Quantity>;
+
     fn max_quantity(&self) -> Option<Quantity>;
+
     fn min_quantity(&self) -> Option<Quantity>;
+
     fn max_notional(&self) -> Option<Money>;
+
     fn min_notional(&self) -> Option<Money>;
+
     fn max_price(&self) -> Option<Price>;
+
     fn min_price(&self) -> Option<Price>;
 
     fn margin_init(&self) -> Decimal {
         dec!(0)
     }
+
     fn margin_maint(&self) -> Decimal {
         dec!(0)
     }
@@ -359,6 +383,7 @@ pub trait Instrument: Any + Send {
     fn info(&self) -> Option<&Params>;
 
     fn ts_event(&self) -> UnixNanos;
+
     fn ts_init(&self) -> UnixNanos;
 
     fn min_price_increment_precision(&self) -> u8 {
@@ -461,7 +486,6 @@ pub trait Instrument: Any + Send {
 
         let precision_diff = FIXED_PRECISION.saturating_sub(precision);
         let scale = PriceRaw::pow(10, u32::from(precision_diff));
-
         if price.raw() % scale != 0 {
             return Err(CorrectnessError::PredicateViolation {
                 message: format!(
@@ -570,7 +594,6 @@ pub trait Instrument: Any + Send {
 
         let precision_diff = FIXED_PRECISION.saturating_sub(precision);
         let scale = QuantityRaw::pow(10, u32::from(precision_diff));
-
         if !quantity.raw().is_multiple_of(scale) {
             return Err(CorrectnessError::PredicateViolation {
                 message: format!(
@@ -603,6 +626,7 @@ pub trait Instrument: Any + Send {
         if last_px.is_zero() {
             anyhow::bail!("`last_price` was zero when calculating base quantity");
         }
+
         let precision = u32::from(self.min_size_increment_precision());
         let value = quantity
             .as_decimal()
@@ -694,6 +718,7 @@ pub trait Instrument: Any + Send {
             if increment.is_zero() {
                 return None;
             }
+
             let base = (value / increment).floor() * increment;
             let result = base - Decimal::from(n) * increment;
             Price::from_decimal_dp(result, self.price_precision()).ok()?
@@ -722,6 +747,7 @@ pub trait Instrument: Any + Send {
             if increment.is_zero() {
                 return None;
             }
+
             let base = (value / increment).ceil() * increment;
             let result = base + Decimal::from(n) * increment;
             Price::from_decimal_dp(result, self.price_precision()).ok()?
@@ -763,7 +789,6 @@ pub trait Instrument: Any + Send {
     #[inline]
     fn next_bid_prices(&self, value: f64, n: usize) -> Vec<Price> {
         let mut prices = Vec::with_capacity(n);
-
         for i in 0..n {
             let Ok(i) = i32::try_from(i) else { break };
             if let Some(price) = self.next_bid_price(value, i) {
@@ -779,7 +804,6 @@ pub trait Instrument: Any + Send {
     #[inline]
     fn next_ask_prices(&self, value: f64, n: usize) -> Vec<Price> {
         let mut prices = Vec::with_capacity(n);
-
         for i in 0..n {
             let Ok(i) = i32::try_from(i) else { break };
             if let Some(price) = self.next_ask_price(value, i) {
@@ -1513,6 +1537,7 @@ mod tests {
         let start = 10_000.0;
         let bids = currency_pair_btcusdt.next_bid_prices(start, 5);
         assert_eq!(bids.len(), 5);
+
         for i in 1..bids.len() {
             assert!(bids[i] < bids[i - 1]);
         }
@@ -1523,6 +1548,7 @@ mod tests {
         let start = 10_000.0;
         let asks = currency_pair_btcusdt.next_ask_prices(start, 5);
         assert_eq!(asks.len(), 5);
+
         for i in 1..asks.len() {
             assert!(asks[i] > asks[i - 1]);
         }
@@ -1771,10 +1797,12 @@ mod tests {
         let quantity = btcusd_inverse_perp.make_qty(100.0, None);
         let price = btcusd_inverse_perp.make_price(50_000.0);
         let notional = btcusd_inverse_perp.calculate_notional_value(quantity, price, Some(false));
+
         let expected = Money::new(
             100.0 * btcusd_inverse_perp.multiplier().as_f64() * (1.0 / 50_000.0),
             btcusd_inverse_perp.base_currency().unwrap(),
         );
+
         assert_eq!(notional, expected);
     }
 

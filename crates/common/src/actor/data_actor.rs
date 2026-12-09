@@ -892,7 +892,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&event);
-
         if self.not_running() {
             log_not_running(&event);
             return;
@@ -909,7 +908,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&data);
-
         if self.not_running() {
             log_not_running(&data);
             return;
@@ -926,7 +924,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&signal);
-
         if self.not_running() {
             log_not_running(&signal);
             return;
@@ -943,7 +940,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&event);
-
         if self.not_running() {
             log_not_running(&event);
             return;
@@ -960,7 +956,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&event);
-
         if self.not_running() {
             log_not_running(&event);
             return;
@@ -977,7 +972,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&instrument);
-
         if self.not_running() {
             log_not_running(&instrument);
             return;
@@ -994,7 +988,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&deltas);
-
         if self.not_running() {
             log_not_running(&deltas);
             return;
@@ -1011,7 +1004,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&depth);
-
         if self.not_running() {
             log_not_running(&depth);
             return;
@@ -1028,7 +1020,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&book);
-
         if self.not_running() {
             log_not_running(&book);
             return;
@@ -1045,7 +1036,6 @@ pub trait DataActor {
         Self: DataActorNative + Component,
     {
         log_received(&quote);
-
         if let Err(e) = self.core().handle_indicators_for_quote(quote) {
             log_error(&e);
             return;
@@ -1067,7 +1057,6 @@ pub trait DataActor {
         Self: DataActorNative + Component,
     {
         log_received(&trade);
-
         if let Err(e) = self.core().handle_indicators_for_trade(trade) {
             log_error(&e);
             return;
@@ -1089,7 +1078,6 @@ pub trait DataActor {
         Self: DataActorNative + Component,
     {
         log_received(&bar);
-
         if let Err(e) = self.core().handle_indicators_for_bar(bar) {
             log_error(&e);
             return;
@@ -1111,7 +1099,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&mark_price);
-
         if self.not_running() {
             log_not_running(&mark_price);
             return;
@@ -1128,7 +1115,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&index_price);
-
         if self.not_running() {
             log_not_running(&index_price);
             return;
@@ -1145,7 +1131,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&funding_rate);
-
         if self.not_running() {
             log_not_running(&funding_rate);
             return;
@@ -1162,7 +1147,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&greeks);
-
         if self.not_running() {
             log_not_running(&greeks);
             return;
@@ -1179,7 +1163,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&slice);
-
         if self.not_running() {
             log_not_running(&slice);
             return;
@@ -1196,7 +1179,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&status);
-
         if self.not_running() {
             log_not_running(&status);
             return;
@@ -1213,7 +1195,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&close);
-
         if self.not_running() {
             log_not_running(&close);
             return;
@@ -1231,7 +1212,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&block);
-
         if self.not_running() {
             log_not_running(&block);
             return;
@@ -1249,7 +1229,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&pool);
-
         if self.not_running() {
             log_not_running(&pool);
             return;
@@ -1267,7 +1246,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&swap);
-
         if self.not_running() {
             log_not_running(&swap);
             return;
@@ -1285,7 +1263,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&update);
-
         if self.not_running() {
             log_not_running(&update);
             return;
@@ -1303,7 +1280,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&collect);
-
         if self.not_running() {
             log_not_running(&collect);
             return;
@@ -1321,7 +1297,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&flash);
-
         if self.not_running() {
             log_not_running(&flash);
             return;
@@ -1335,7 +1310,6 @@ pub trait DataActor {
     /// Handles received historical data.
     fn handle_historical_data(&mut self, data: &dyn Any) {
         log_received(&data);
-
         if let Err(e) = self.on_historical_data(data) {
             log_error(&e);
         }
@@ -1514,7 +1488,6 @@ pub trait DataActor {
     /// Handles an instrument response.
     fn handle_instrument_response(&mut self, resp: &InstrumentResponse) {
         log_received(&resp);
-
         if let Err(e) = self.on_instrument(&resp.data) {
             log_error(&e);
         }
@@ -1535,7 +1508,6 @@ pub trait DataActor {
     /// Handles a book response.
     fn handle_book_response(&mut self, resp: &BookResponse) {
         log_received(&resp);
-
         if let Err(e) = self.on_book(&resp.data) {
             log_error(&e);
         }
@@ -1667,6 +1639,7 @@ pub trait DataActor {
         Self: 'static + Debug + Sized,
     {
         let actor_id = self.core().actor_id().inner();
+
         // Signals are published as `CustomData` wrapping a `Signal`; downcast
         // the inner value so subscribers receive the typed `Signal` in `on_signal`.
         let handler = ShareableMessageHandler::from_typed(move |data: &CustomData| {
@@ -3548,6 +3521,7 @@ impl DataActorCore {
                 command,
             },
         );
+
         msgbus::subscribe_any(pattern, handler, priority);
         true
     }
@@ -3585,6 +3559,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.quote_handlers.insert(
             topic,
             Subscription {
@@ -3592,6 +3567,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_quotes(topic.into(), handler, None);
         true
     }
@@ -3616,6 +3592,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.trade_handlers.insert(
             topic,
             Subscription {
@@ -3623,6 +3600,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_trades(topic.into(), handler, None);
         true
     }
@@ -3651,6 +3629,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_bars(topic.into(), handler, None);
         true
     }
@@ -3675,6 +3654,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.deltas_handlers.insert(
             pattern,
             Subscription {
@@ -3682,6 +3662,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_book_deltas(pattern, handler, None);
         true
     }
@@ -3709,6 +3690,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.depth_handlers.insert(
             pattern,
             Subscription {
@@ -3716,6 +3698,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_book_depth(pattern, handler, None);
         true
     }
@@ -3742,6 +3725,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.instrument_handlers.insert(
             pattern,
             Subscription {
@@ -3749,6 +3733,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_instruments(pattern, handler, None);
         true
     }
@@ -3777,6 +3762,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.topic_handlers.insert(
             pattern,
             Subscription {
@@ -3784,6 +3770,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_any(pattern, handler, None);
         true
     }
@@ -3812,6 +3799,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.book_handlers.insert(
             topic,
             Subscription {
@@ -3819,6 +3807,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_book_snapshots(topic.into(), handler, None);
         true
     }
@@ -3846,6 +3835,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.mark_price_handlers.insert(
             topic,
             Subscription {
@@ -3853,6 +3843,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_mark_prices(topic.into(), handler, None);
         true
     }
@@ -3880,6 +3871,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.index_price_handlers.insert(
             topic,
             Subscription {
@@ -3887,6 +3879,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_index_prices(topic.into(), handler, None);
         true
     }
@@ -3914,6 +3907,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.funding_rate_handlers.insert(
             topic,
             Subscription {
@@ -3921,6 +3915,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_funding_rates(topic.into(), handler, None);
         true
     }
@@ -3948,6 +3943,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.option_greeks_handlers.insert(
             topic,
             Subscription {
@@ -3955,6 +3951,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_option_greeks(topic.into(), handler, None);
         true
     }
@@ -4027,6 +4024,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.block_handlers.insert(
             topic,
             Subscription {
@@ -4034,6 +4032,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_defi_blocks(topic.into(), handler, None);
         true
     }
@@ -4060,6 +4059,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.pool_handlers.insert(
             topic,
             Subscription {
@@ -4067,6 +4067,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_defi_pools(topic.into(), handler, None);
         true
     }
@@ -4093,6 +4094,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.pool_swap_handlers.insert(
             topic,
             Subscription {
@@ -4100,6 +4102,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_defi_swaps(topic.into(), handler, None);
         true
     }
@@ -4129,6 +4132,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.pool_liquidity_handlers.insert(
             topic,
             Subscription {
@@ -4136,6 +4140,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_defi_liquidity(topic.into(), handler, None);
         true
     }
@@ -4165,6 +4170,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.pool_collect_handlers.insert(
             topic,
             Subscription {
@@ -4172,6 +4178,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_defi_collects(topic.into(), handler, None);
         true
     }
@@ -4201,6 +4208,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.pool_flash_handlers.insert(
             topic,
             Subscription {
@@ -4208,6 +4216,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_defi_flash(topic.into(), handler, None);
         true
     }
@@ -4365,7 +4374,6 @@ impl DataActorCore {
     {
         let mut subscriptions = subscriptions.into_iter().collect::<Vec<_>>();
         subscriptions.sort_unstable_by(|(left, _), (right, _)| left.as_ref().cmp(right.as_ref()));
-
         for (key, subscription) in subscriptions {
             unsubscribe(key, &subscription.handler);
             commands.extend(subscription.command);
@@ -4558,6 +4566,7 @@ impl DataActorCore {
                 self.actor_id, self.trader_id
             )
         });
+
         ClockApi::new(clock.as_ref())
     }
 
@@ -4580,6 +4589,7 @@ impl DataActorCore {
                 self.actor_id, self.trader_id
             )
         });
+
         CacheApi::new(cache.as_ref())
     }
 
@@ -4682,6 +4692,7 @@ impl DataActorCore {
         let Some(retained) = retained else {
             return;
         };
+
         let command = retained
             .into_unsubscribe(UUID4::new(), self.timestamp_ns())
             .unwrap_or(fallback);
@@ -4772,6 +4783,7 @@ impl DataActorCore {
         } else {
             ts_event
         };
+
         let signal = Signal::new(Ustr::from(name), value, ts_event, now);
 
         let data_type = DataType::new(
@@ -4802,6 +4814,7 @@ impl DataActorCore {
         if cache.borrow().synthetic(&synthetic.id).is_some() {
             anyhow::bail!("`synthetic` {} already exists", synthetic.id);
         }
+
         cache.borrow_mut().add_synthetic(synthetic)
     }
 
@@ -4821,6 +4834,7 @@ impl DataActorCore {
         if cache.borrow().synthetic(&synthetic.id).is_none() {
             anyhow::bail!("`synthetic` {} does not exist", synthetic.id);
         }
+
         cache.borrow_mut().add_synthetic(synthetic)
     }
 
@@ -4846,6 +4860,7 @@ impl DataActorCore {
         );
 
         let mut topics = get_custom_subscription_topics(&data_type);
+
         let Some(topic) = topics.pop() else {
             return;
         };
@@ -4898,6 +4913,7 @@ impl DataActorCore {
             );
             return;
         }
+
         self.topic_handlers.insert(
             pattern,
             Subscription {
@@ -4905,6 +4921,7 @@ impl DataActorCore {
                 command: None,
             },
         );
+
         msgbus::subscribe_any(pattern, handler, priority);
     }
 
@@ -5334,6 +5351,7 @@ impl DataActorCore {
                 None,
                 params,
             );
+
             let mut acquired = Vec::new();
 
             let handlers = std::iter::repeat_n(handler, command.instrument_ids.len());
@@ -5393,6 +5411,7 @@ impl DataActorCore {
             None,
             params,
         );
+
         let mut acquired = Vec::new();
 
         for bar_type in &command.bar_types {
@@ -6462,6 +6481,7 @@ impl DataActorCore {
         check_timestamps(now, start, end)?;
 
         let request_id = UUID4::new();
+
         let command = RequestCommand::Data(RequestCustomData {
             client_id,
             data_type,
@@ -6503,6 +6523,7 @@ impl DataActorCore {
         check_timestamps(now, start, end)?;
 
         let request_id = UUID4::new();
+
         let command = RequestCommand::Instrument(RequestInstrument {
             instrument_ids,
             start,
@@ -6540,6 +6561,7 @@ impl DataActorCore {
         check_timestamps(now, start, end)?;
 
         let request_id = UUID4::new();
+
         let command = RequestCommand::Instruments(RequestInstruments {
             venue,
             start,
@@ -6576,6 +6598,7 @@ impl DataActorCore {
         ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
 
         let request_id = UUID4::new();
+
         let command = RequestCommand::BookSnapshot(RequestBookSnapshot {
             instrument_ids,
             depth,
@@ -6617,6 +6640,7 @@ impl DataActorCore {
         check_timestamps(now, start, end)?;
 
         let request_id = UUID4::new();
+
         let command = RequestCommand::BookDeltas(RequestBookDeltas {
             instrument_ids,
             start,
@@ -6661,6 +6685,7 @@ impl DataActorCore {
         check_timestamps(now, start, end)?;
 
         let request_id = UUID4::new();
+
         let command = RequestCommand::BookDepth(RequestBookDepth {
             instrument_ids,
             start,
@@ -6709,6 +6734,7 @@ impl DataActorCore {
         check_timestamps(now, start, end)?;
 
         let request_id = UUID4::new();
+
         let command = RequestCommand::Quotes(RequestQuotes {
             instrument_ids,
             start,
@@ -6756,6 +6782,7 @@ impl DataActorCore {
         check_timestamps(now, start, end)?;
 
         let request_id = UUID4::new();
+
         let command = RequestCommand::Trades(RequestTrades {
             instrument_ids,
             start,
@@ -6794,7 +6821,6 @@ impl DataActorCore {
 
         let bar_types = bar_types.into_bar_types()?;
         ensure_routable_bar_types(&bar_types, client_id.is_some())?;
-
         for bar_type in &bar_types {
             anyhow::ensure!(
                 bar_type.is_standard(),
@@ -6807,6 +6833,7 @@ impl DataActorCore {
         check_timestamps(now, start, end)?;
 
         let request_id = UUID4::new();
+
         let command = RequestCommand::Bars(RequestBars {
             bar_types,
             start,
@@ -6850,6 +6877,7 @@ impl DataActorCore {
         check_timestamps(now, start, end)?;
 
         let request_id = UUID4::new();
+
         let command = RequestCommand::FundingRates(RequestFundingRates {
             instrument_ids,
             start,

@@ -225,6 +225,7 @@ impl MarginBalance {
             Some(id) => dict.set_item("instrument_id", id.to_string())?,
             None => dict.set_item("instrument_id", py.None())?,
         }
+
         Ok(dict.into())
     }
 }

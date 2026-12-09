@@ -179,6 +179,7 @@ mod tests {
             Ok(rpc_response) => rpc_response.result.unwrap(),
             Err(e) => panic!("Failed to deserialize transaction RPC response: {e}"),
         };
+
         assert_eq!(tx.chain.name, Blockchain::Ethereum);
         assert_eq!(
             tx.hash,
@@ -215,6 +216,7 @@ mod tests {
             Ok(rpc_response) => rpc_response.result.unwrap(),
             Err(e) => panic!("Failed to deserialize transaction RPC response: {e}"),
         };
+
         assert_eq!(tx.chain.name, Blockchain::Ethereum);
         assert_eq!(
             tx.hash,

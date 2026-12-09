@@ -308,7 +308,6 @@ impl Chain {
     #[must_use]
     pub fn from_chain_name(chain_name: &str) -> Option<&'static Self> {
         let blockchain = Blockchain::from_str(chain_name).ok()?;
-
         match blockchain {
             Blockchain::Abstract => Some(&chains::ABSTRACT),
             Blockchain::Arbitrum => Some(&chains::ARBITRUM),

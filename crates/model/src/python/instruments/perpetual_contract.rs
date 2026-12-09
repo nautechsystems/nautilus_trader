@@ -283,6 +283,7 @@ impl PerpetualContract {
                     PyModule::import(py, "json")?.call_method("loads", (json_str,), None)?;
                 py_dict.set_item(key, py_value)?;
             }
+
             Ok(py_dict.unbind())
         } else {
             Ok(PyDict::new(py).unbind())
@@ -327,10 +328,12 @@ impl PerpetualContract {
                     PyModule::import(py, "json")?.call_method("loads", (json_str,), None)?;
                 info_dict.set_item(key, py_value)?;
             }
+
             dict.set_item("info", info_dict)?;
         } else {
             dict.set_item("info", PyDict::new(py))?;
         }
+
         dict.set_item("ts_event", self.ts_event.as_u64())?;
         dict.set_item("ts_init", self.ts_init.as_u64())?;
         match self.base_currency {
@@ -367,6 +370,7 @@ impl PerpetualContract {
             Some(value) => dict.set_item("min_price", value.to_string())?,
             None => dict.set_item("min_price", py.None())?,
         }
+
         dict.set_item(
             "tick_scheme",
             crate::python::instruments::tick_scheme_to_py(self),

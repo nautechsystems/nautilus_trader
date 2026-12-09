@@ -44,6 +44,7 @@ use crate::{
 
 pub trait TickSchemeRule: Display {
     fn next_bid_price(&self, value: f64, n: i32, precision: u8) -> Option<Price>;
+
     fn next_ask_price(&self, value: f64, n: i32, precision: u8) -> Option<Price>;
 
     /// Navigates the tick grid from a decimal limit price.
@@ -424,7 +425,6 @@ impl TieredTickScheme {
 
             if index > 0 {
                 let prev_stop = tiers[index - 1].1;
-
                 if start < prev_stop {
                     return Err(TickSchemeError::TierOverlapsPrevious {
                         index,
@@ -447,10 +447,10 @@ impl TieredTickScheme {
             .map_err(|source| TickSchemeError::InvalidPrecision { source })?;
 
         let ticks = Self::build_ticks(tiers, price_precision, max_ticks_per_tier)?;
-
         if ticks.is_empty() {
             return Err(TickSchemeError::EmptyTickExpansion);
         }
+
         Ok(Self {
             ticks,
             precision: price_precision,
@@ -512,10 +512,10 @@ impl TieredTickScheme {
             } else {
                 stop
             };
+
             let mut i = 0;
             while i < max_ticks_per_tier {
                 let value = start + (i as f64) * step;
-
                 if value >= effective_stop {
                     break;
                 }
@@ -523,14 +523,16 @@ impl TieredTickScheme {
                 if !value.is_finite() || !(PRICE_MIN..=PRICE_MAX).contains(&value) {
                     return Err(TickSchemeError::ExpandedTickOutsidePriceRange { value });
                 }
-                let raw = f64_to_raw(value, precision);
 
+                let raw = f64_to_raw(value, precision);
                 if all_ticks.last() != Some(&raw) {
                     all_ticks.push(raw);
                 }
+
                 i += 1;
             }
         }
+
         Ok(all_ticks)
     }
 
@@ -894,6 +896,7 @@ pub fn check_tick_scheme<T: AsRef<str> + Copy>(tick_scheme: Option<T>) -> Correc
             "tick_scheme not found in tick schemes",
         )?;
     }
+
     Ok(())
 }
 
@@ -904,6 +907,7 @@ fn f64_to_raw(value: f64, precision: u8) -> PriceRaw {
     {
         f64_to_fixed_i128(value, precision)
     }
+
     #[cfg(not(feature = "high-precision"))]
     {
         f64_to_fixed_i64(value, precision)
@@ -1081,6 +1085,7 @@ fn value_to_raw(value: f64) -> Option<PriceRaw> {
     if !value.is_finite() || !(PRICE_MIN..=PRICE_MAX).contains(&value) {
         return None;
     }
+
     Some(f64_to_raw(value, FIXED_PRECISION))
 }
 
@@ -1088,6 +1093,7 @@ fn price_from_raw_checked(raw: PriceRaw, precision: u8) -> Option<Price> {
     if !(PRICE_RAW_MIN..=PRICE_RAW_MAX).contains(&raw) {
         return None;
     }
+
     Some(Price { raw, precision })
 }
 
@@ -1957,7 +1963,6 @@ mod tests {
     #[case(vec![(1.0, 10.0, f64::NAN)])]
     fn tiered_tick_scheme_nan_tiers_return_typed_error(#[case] tiers: Vec<(f64, f64, f64)>) {
         let error = TieredTickScheme::new(&tiers, 2, 100).unwrap_err();
-
         match &error {
             TickSchemeError::TierValuesNaN {
                 index,
@@ -1973,6 +1978,7 @@ mod tests {
             }
             _ => panic!("unexpected error variant: {error:?}"),
         }
+
         assert_eq!(error.to_string(), "tier 0: values must not be NaN");
     }
 
@@ -2186,6 +2192,7 @@ mod tests {
                 cumulative = result.as_f64();
             }
         }
+
         let direct = scheme.next_ask_price(price, 5, 4).unwrap();
         assert!((cumulative - direct.as_f64()).abs() < 1e-10);
     }

@@ -99,11 +99,13 @@ impl TimeEventCallbackToken {
         let id = TimeEventCallbackId(
             NonZeroU64::new(raw_id).expect("time event callback IDs exhausted"),
         );
+
         let token = Self(Arc::new(TimeEventCallbackTokenInner {
             id,
             owner: thread::current().id(),
             state: AtomicUsize::new(0),
         }));
+
         TIME_EVENT_CALLBACKS.with(|callbacks| {
             let previous = callbacks.borrow_mut().insert(
                 id,
@@ -112,8 +114,10 @@ impl TimeEventCallbackToken {
                     token: Arc::downgrade(&token.0),
                 },
             );
+
             debug_assert!(previous.is_none());
         });
+
         token
     }
 
@@ -123,6 +127,7 @@ impl TimeEventCallbackToken {
             if state & CALLBACK_CLOSED != 0 {
                 return None;
             }
+
             let leases = state & CALLBACK_LEASES;
             assert!(
                 leases < CALLBACK_LEASES,
@@ -191,6 +196,7 @@ impl Drop for TimeEventCallbackLease {
     fn drop(&mut self) {
         let previous = self.0.state.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(previous & CALLBACK_LEASES > 0);
+
         if previous == CALLBACK_CLOSED | 1 && self.0.owner == thread::current().id() {
             // As in `remove_on_owner_thread`, this final lease can drop during
             // thread-local teardown with `TIME_EVENT_CALLBACKS` already gone;
@@ -348,6 +354,7 @@ impl TimeEventMessage {
                     );
                     return false;
                 }
+
                 let callback = TIME_EVENT_CALLBACKS.with(|callbacks| {
                     callbacks
                         .borrow()
@@ -368,6 +375,7 @@ impl TimeEventMessage {
                 if lease.0.owner != thread::current().id() {
                     log::error!("Dropping timer cleanup message outside its callback owner thread");
                 }
+
                 false
             }
         }
@@ -1123,7 +1131,6 @@ mod tests {
         let token = register_time_event_callback(local_callback(count.clone()));
         let lease = token.acquire().unwrap();
         let message = TimeEventMessage::registered(event("wrong-thread"), lease);
-
         let dispatched = std::thread::spawn(move || message.dispatch())
             .join()
             .unwrap();
@@ -1190,10 +1197,12 @@ mod tests {
     fn test_one_shot_callback_can_rearm_same_name_without_old_lease_removing_new_callback() {
         let replacement = Rc::new(RefCell::new(None));
         let replacement_slot = replacement.clone();
+
         let callback = TimeEventCallback::RustLocal(Rc::new(move |_| {
             let token = register_time_event_callback(TimeEventCallback::RustLocal(Rc::new(|_| {})));
             replacement_slot.replace(Some(token));
         }));
+
         let old = register_time_event_callback(callback);
         let message = TimeEventMessage::registered(event("rearm"), old.acquire().unwrap());
         old.close();
@@ -1287,6 +1296,7 @@ mod tests {
         let callback = TimeEventCallback::RustLocal(Rc::new(move |_| {
             assert_eq!(inner_lease.0.owner, std::thread::current().id());
         }));
+
         let outer = register_time_event_callback(callback);
         let outer_lease = via_final_lease.then(|| outer.acquire().unwrap());
         outer.close();
@@ -1394,6 +1404,7 @@ mod tests {
             set_data_cmd_sender(Arc::new(SyncDataCommandSender));
         })
         .join();
+
         assert!(result.is_err());
     }
 
@@ -1404,6 +1415,7 @@ mod tests {
             set_exec_cmd_sender(Arc::new(SyncTradingCommandSender));
         })
         .join();
+
         assert!(result.is_err());
     }
 
@@ -1414,6 +1426,7 @@ mod tests {
             set_time_event_sender(Arc::new(NoopTimeEventSender));
         })
         .join();
+
         assert!(result.is_err());
     }
 

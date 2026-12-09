@@ -85,7 +85,6 @@ impl TokenKind {
 pub(super) fn tokenize(source: &str, bindings: &Bindings) -> Result<Vec<Token>> {
     let mut tokens = Vec::new();
     let mut position = 0;
-
     while position < source.len() {
         position = skip_whitespace_and_comments(source, position)?;
         if position >= source.len() {
@@ -255,6 +254,7 @@ fn scan_ident(source: &str, position: usize) -> Option<Candidate> {
         if !is_ident_continue(ch) {
             break;
         }
+
         end += ch.len_utf8();
     }
 
@@ -296,7 +296,6 @@ fn scan_number(source: &str, position: usize) -> Option<Candidate> {
     if index < source.len() && matches!(bytes[index], b'e' | b'E') {
         let exponent_start = index;
         index += 1;
-
         if index < source.len() && matches!(bytes[index], b'+' | b'-') {
             index += 1;
         }
@@ -323,7 +322,6 @@ fn scan_number(source: &str, position: usize) -> Option<Candidate> {
 fn skip_whitespace_and_comments(source: &str, mut position: usize) -> Result<usize> {
     while position < source.len() {
         let remaining = &source[position..];
-
         if remaining.starts_with("//") {
             position += 2;
             while position < source.len() {
@@ -336,15 +334,18 @@ fn skip_whitespace_and_comments(source: &str, mut position: usize) -> Result<usi
                     break;
                 }
             }
+
             continue;
         }
 
         if remaining.starts_with("/*") {
             let start = position;
             position += 2;
+
             let Some(offset) = source[position..].find("*/") else {
                 return Err(ExpressionError::UnterminatedBlockComment { position: start });
             };
+
             position += offset + 2;
             continue;
         }
@@ -356,6 +357,7 @@ fn skip_whitespace_and_comments(source: &str, mut position: usize) -> Result<usi
         if !ch.is_whitespace() {
             break;
         }
+
         position += ch.len_utf8();
     }
 

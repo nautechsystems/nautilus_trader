@@ -277,6 +277,7 @@ impl Instrument for CryptoPerpetual {
     fn instrument_class(&self) -> InstrumentClass {
         InstrumentClass::Swap
     }
+
     fn underlying(&self) -> Option<Ustr> {
         None
     }
@@ -296,12 +297,15 @@ impl Instrument for CryptoPerpetual {
     fn isin(&self) -> Option<Ustr> {
         None
     }
+
     fn option_kind(&self) -> Option<OptionKind> {
         None
     }
+
     fn exchange(&self) -> Option<Ustr> {
         None
     }
+
     fn strike_price(&self) -> Option<Price> {
         None
     }

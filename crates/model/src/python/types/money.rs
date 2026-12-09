@@ -65,6 +65,7 @@ impl Money {
                     self.currency.code, other_money.currency.code
                 )));
             }
+
             let result = match op {
                 CompareOp::Eq => self.eq(&other_money),
                 CompareOp::Ne => self.ne(&other_money),
@@ -73,6 +74,7 @@ impl Money {
                 CompareOp::Le => self.le(&other_money),
                 CompareOp::Lt => self.lt(&other_money),
             };
+
             result.into_py_any(py)
         } else {
             Ok(py.NotImplemented())
@@ -549,6 +551,7 @@ impl Money {
                 other.currency.code, self.currency.code
             )));
         }
+
         Ok(self.checked_add(other))
     }
 
@@ -564,6 +567,7 @@ impl Money {
                 other.currency.code, self.currency.code
             )));
         }
+
         Ok(self.checked_sub(other))
     }
 }
@@ -575,6 +579,7 @@ fn check_money_currency(lhs: &Money, rhs: &Money) -> PyResult<()> {
             lhs.currency.code, rhs.currency.code
         )));
     }
+
     Ok(())
 }
 
@@ -617,11 +622,13 @@ mod tests {
             "Test fixed precision",
             CurrencyType::Crypto,
         );
+
         let expected_max: MoneyRaw = if cfg!(feature = "high-precision") {
             17_014_118_346_046
         } else {
             9_223_372_036
         };
+
         let expected_min = -expected_max;
 
         assert_eq!(
@@ -644,6 +651,7 @@ mod tests {
             "Test 18dp",
             CurrencyType::Crypto,
         );
+
         let money = Money::from_raw(1_999_999_999_999_999_999, currency);
 
         assert_eq!(money.__int__(), 1);
@@ -681,11 +689,13 @@ mod tests {
                 "Test currency",
                 CurrencyType::Crypto,
             );
+
             let money = Money::py_zero(currency).unwrap();
             let invalid_precision = max_precision + 1;
             let mut invalid_currency = currency;
             invalid_currency.precision = invalid_precision;
             let precision_error = Money::py_zero(invalid_currency).unwrap_err();
+
             let precision_name = if cfg!(feature = "defi") {
                 "WEI_PRECISION"
             } else {

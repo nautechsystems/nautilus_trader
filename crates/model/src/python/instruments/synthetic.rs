@@ -156,11 +156,13 @@ impl SyntheticInstrument {
         inputs: &Bound<'_, PyDict>,
     ) -> PyResult<Price> {
         let mut map: HashMap<String, f64> = HashMap::new();
+
         for (key, value) in inputs.iter() {
             let k: String = key.extract()?;
             let v: f64 = value.extract()?;
             map.insert(k, v);
         }
+
         self.calculate_from_map(&map).map_err(to_pyvalue_err)
     }
 }

@@ -177,6 +177,7 @@ impl PoolSwap {
             token1,
             RawSwapData::new(self.amount0, self.amount1, self.sqrt_price_x96),
         );
+
         self.trade_info = Some(trade_info_calculator.compute(sqrt_price_x96)?);
 
         Ok(())

@@ -318,6 +318,7 @@ impl OrderEvent for OrderPendingCancel {
     fn ts_init(&self) -> UnixNanos {
         self.ts_init
     }
+
     fn causation_id(&self) -> Option<UUID4> {
         self.causation_id
     }
@@ -352,6 +353,7 @@ mod tests {
             account_id: None,
             ..OrderPendingCancel::default()
         };
+
         let json = serde_json::to_string(&original).unwrap();
         let deserialized: OrderPendingCancel = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.account_id, None);

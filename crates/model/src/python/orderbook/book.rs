@@ -113,6 +113,7 @@ impl OrderBook {
         for order in orders {
             restored.add(order, 0, 0, 0.into());
         }
+
         restored
             .bids
             .set_batch_state_code(bid_batch_state)

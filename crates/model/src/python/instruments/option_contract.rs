@@ -309,6 +309,7 @@ impl OptionContract {
                     PyModule::import(py, "json")?.call_method("loads", (json_str,), None)?;
                 py_dict.set_item(key, py_value)?;
             }
+
             Ok(py_dict.unbind())
         } else {
             Ok(PyDict::new(py).unbind())

@@ -86,6 +86,7 @@ fn carried_restatement_survives_recovery_and_further_fill(
         assert!(recovered.requires_replay_state());
         assert!(recovered.has_replay_trade_id(opening.trade_id));
     }
+
     assert!(recovered.replay_events.iter().any(|event| {
         matches!(event, PositionReplayEvent::Filled(fill) if fill.event_id == correction.event_id && fill.last_px == correction.last_px)
     }));

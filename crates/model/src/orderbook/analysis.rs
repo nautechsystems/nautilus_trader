@@ -163,7 +163,6 @@ pub fn get_worst_px_for_quantity(
 
     for (book_price, level) in levels {
         let size_this_level = level.size_raw().min(qty.raw() - cumulative_size_raw);
-
         if size_this_level == 0 {
             continue;
         }
@@ -201,7 +200,6 @@ pub fn get_avg_px_qty_for_exposure(
 
     for (book_price, level) in levels {
         let price = book_price.value.as_f64();
-
         if price == 0.0 {
             continue;
         }
@@ -209,7 +207,6 @@ pub fn get_avg_px_qty_for_exposure(
         let level_exposure = price * level.size_raw() as f64;
         let exposure_this_level = level_exposure.min(target_exposure_raw - cumulative_exposure);
         let size_this_level = (exposure_this_level / price).floor() as QuantityRaw;
-
         if size_this_level == 0 {
             continue;
         }
@@ -227,6 +224,7 @@ pub fn get_avg_px_qty_for_exposure(
         (0.0, 0.0, final_price)
     } else {
         let avg_price = cumulative_exposure / cumulative_size_raw as f64;
+
         (
             avg_price,
             cumulative_size_raw as f64 / FIXED_SCALAR,
@@ -245,7 +243,6 @@ pub fn book_check_integrity(book: &OrderBook) -> Result<(), BookIntegrityError> 
         BookType::L1_MBP => {
             for (side, ladder) in [(OrderSide::Buy, &book.bids), (OrderSide::Sell, &book.asks)] {
                 let level_count = ladder.len();
-
                 if level_count > 1 {
                     return Err(BookIntegrityError::TooManyLevels(side, level_count));
                 }
@@ -255,7 +252,6 @@ pub fn book_check_integrity(book: &OrderBook) -> Result<(), BookIntegrityError> 
             for (side, ladder) in [(OrderSide::Buy, &book.bids), (OrderSide::Sell, &book.asks)] {
                 for level in ladder.levels.values() {
                     let order_count = level.orders.len();
-
                     if order_count > 1 {
                         return Err(BookIntegrityError::TooManyOrders(side, order_count));
                     }

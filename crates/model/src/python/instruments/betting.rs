@@ -343,6 +343,7 @@ impl BettingInstrument {
                     PyModule::import(py, "json")?.call_method("loads", (json_str,), None)?;
                 py_dict.set_item(key, py_value)?;
             }
+
             Ok(py_dict.unbind())
         } else {
             Ok(PyDict::new(py).unbind())
@@ -398,6 +399,7 @@ impl BettingInstrument {
         dict.set_item("margin_maint", self.margin_maint.to_string())?;
         dict.set_item("ts_event", self.ts_event.as_u64())?;
         dict.set_item("ts_init", self.ts_init.as_u64())?;
+
         // Serialize info dict
         if let Some(ref info_map) = self.info {
             let info_dict = PyDict::new(py);
@@ -408,6 +410,7 @@ impl BettingInstrument {
                     PyModule::import(py, "json")?.call_method("loads", (json_str,), None)?;
                 info_dict.set_item(key, py_value)?;
             }
+
             dict.set_item("info", info_dict)?;
         } else {
             dict.set_item("info", PyDict::new(py))?;
@@ -442,6 +445,7 @@ impl BettingInstrument {
             Some(value) => dict.set_item("min_price", value.to_string())?,
             None => dict.set_item("min_price", py.None())?,
         }
+
         dict.set_item(
             "tick_scheme",
             crate::python::instruments::tick_scheme_to_py(self),

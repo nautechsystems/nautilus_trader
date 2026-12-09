@@ -1158,6 +1158,7 @@ mod tests {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = start_component(&id);
         }));
+
         assert!(result.is_err(), "Expected panic from on_start");
 
         // Borrow should still be released due to BorrowGuard drop
@@ -1517,7 +1518,6 @@ mod tests {
         clear_component_registry();
 
         let id = Ustr::from("absent-component");
-
         for (name, entry_point) in registry_entry_points() {
             let error = entry_point(&id).unwrap_err();
             assert_eq!(

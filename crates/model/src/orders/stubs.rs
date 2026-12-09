@@ -408,7 +408,6 @@ impl TestOrderEventStubs {
         account_id: Option<AccountId>,
     ) -> OrderEventAny {
         let mut builder = OrderFilledTestBuilder::new(order, instrument);
-
         if let Some(trade_id) = trade_id {
             builder.trade_id(trade_id);
         }
@@ -555,6 +554,7 @@ impl<'a> OrderFilledTestBuilder<'a> {
             .account_id
             .or(self.order.account_id())
             .unwrap_or_else(AccountId::test_default);
+
         let trade_id = self.trade_id.unwrap_or_else(|| {
             TradeId::new(
                 self.order
@@ -564,11 +564,13 @@ impl<'a> OrderFilledTestBuilder<'a> {
                     .as_str(),
             )
         });
+
         let position_id = (!self.without_position_id).then(|| {
             self.position_id
                 .or(self.order.position_id())
                 .unwrap_or(PositionId::new("1"))
         });
+
         let commission =
             (!self.without_commission).then(|| self.commission.unwrap_or(Money::from("2 USD")));
         let event = OrderFilledSpec::builder()
@@ -679,6 +681,7 @@ impl TestOrdersGenerator {
                 }
             }
         }
+
         orders
     }
 }
@@ -697,6 +700,7 @@ pub fn create_order_list_sample(
         let venue = Venue::from(format!("VENUE-{i}"));
         order_generator.add_venue_and_total_instruments(venue, total_instruments);
     }
+
     order_generator.set_orders_per_instrument(orders_per_instrument);
 
     order_generator.build()
@@ -716,6 +720,7 @@ mod tests {
             .instrument_id(instrument.id())
             .quantity(Quantity::from(1))
             .build();
+
         let OrderEventAny::Filled(fill) = OrderFilledTestBuilder::new(&order, &instrument).build()
         else {
             panic!("expected OrderFilled event");
@@ -733,6 +738,7 @@ mod tests {
             .instrument_id(instrument.id())
             .quantity(Quantity::from(1))
             .build();
+
         let OrderEventAny::Filled(fill) = OrderFilledTestBuilder::new(&order, &instrument)
             .without_position_id()
             .without_commission()

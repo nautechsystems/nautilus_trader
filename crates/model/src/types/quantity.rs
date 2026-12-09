@@ -602,7 +602,6 @@ impl Quantity {
     #[must_use]
     pub fn from_mantissa_exponent(mantissa: u64, exponent: i8, precision: u8) -> Self {
         check_fixed_precision(precision).expect_display(FAILED);
-
         if mantissa == 0 {
             return Self { raw: 0, precision };
         }
@@ -779,6 +778,7 @@ impl Deref for Quantity {
 
 impl Add for Quantity {
     type Output = Self;
+
     #[inline]
     fn add(self, rhs: Self) -> Self::Output {
         #[cfg(feature = "defi")]
@@ -786,6 +786,7 @@ impl Add for Quantity {
             raw_scales_match(self.precision, rhs.precision),
             "Cannot add `Quantity` values with mismatched decimal scales"
         );
+
         Self {
             raw: self
                 .raw
@@ -811,6 +812,7 @@ impl<'a> Sum<&'a Self> for Quantity {
 
 impl Sub for Quantity {
     type Output = Self;
+
     #[inline]
     fn sub(self, rhs: Self) -> Self::Output {
         #[cfg(feature = "defi")]
@@ -818,6 +820,7 @@ impl Sub for Quantity {
             raw_scales_match(self.precision, rhs.precision),
             "Cannot subtract `Quantity` values with mismatched decimal scales"
         );
+
         Self {
             raw: self
                 .raw
@@ -830,6 +833,7 @@ impl Sub for Quantity {
 
 impl Mul for Quantity {
     type Output = Self;
+
     fn mul(self, rhs: Self) -> Self::Output {
         let result_raw = if self.raw != QUANTITY_UNDEF
             && rhs.raw != QUANTITY_UNDEF
@@ -854,6 +858,7 @@ impl Mul for Quantity {
 
 impl Add<Decimal> for Quantity {
     type Output = Decimal;
+
     fn add(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() + rhs
     }
@@ -861,6 +866,7 @@ impl Add<Decimal> for Quantity {
 
 impl Sub<Decimal> for Quantity {
     type Output = Decimal;
+
     fn sub(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() - rhs
     }
@@ -868,6 +874,7 @@ impl Sub<Decimal> for Quantity {
 
 impl Mul<Decimal> for Quantity {
     type Output = Decimal;
+
     fn mul(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() * rhs
     }
@@ -875,6 +882,7 @@ impl Mul<Decimal> for Quantity {
 
 impl Div<Decimal> for Quantity {
     type Output = Decimal;
+
     fn div(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() / rhs
     }
@@ -882,6 +890,7 @@ impl Div<Decimal> for Quantity {
 
 impl Add<f64> for Quantity {
     type Output = f64;
+
     fn add(self, rhs: f64) -> Self::Output {
         self.as_f64() + rhs
     }
@@ -889,6 +898,7 @@ impl Add<f64> for Quantity {
 
 impl Sub<f64> for Quantity {
     type Output = f64;
+
     fn sub(self, rhs: f64) -> Self::Output {
         self.as_f64() - rhs
     }
@@ -896,6 +906,7 @@ impl Sub<f64> for Quantity {
 
 impl Mul<f64> for Quantity {
     type Output = f64;
+
     fn mul(self, rhs: f64) -> Self::Output {
         self.as_f64() * rhs
     }
@@ -903,6 +914,7 @@ impl Mul<f64> for Quantity {
 
 impl Div<f64> for Quantity {
     type Output = f64;
+
     fn div(self, rhs: f64) -> Self::Output {
         self.as_f64() / rhs
     }
@@ -946,11 +958,13 @@ impl FromStr for Quantity {
 
         let (mantissa, precision) = parse_decimal_mantissa(&clean_value)
             .map_err(|e| format!("Error parsing `input` string '{value}' as Decimal: {e}"))?;
+
         if mantissa < 0 {
             return Err(format!(
                 "Decimal value '{clean_value}' is negative, Quantity must be non-negative"
             ));
         }
+
         let exponent = -i8::try_from(precision).map_err(|e| e.to_string())?;
         let raw = mantissa_exponent_to_raw_checked::<QuantityRaw>(
             mantissa,
@@ -1036,6 +1050,7 @@ pub fn check_positive_quantity(value: Quantity, param: &str) -> CorrectnessResul
             type_name: "`Quantity`",
         });
     }
+
     Ok(())
 }
 
@@ -1160,6 +1175,7 @@ mod tests {
             Quantity::new(3.45, 2),
             Quantity::new(0.006, 3),
         ];
+
         let result: Quantity = quantities.into_iter().sum();
 
         assert_eq!(result.as_decimal(), dec!(4.656));
@@ -2017,12 +2033,14 @@ mod tests {
         #[cfg(feature = "high-precision")]
         let (lhs_raw, rhs_raw, expected_raw) =
             (100_000 * scalar, 100 * scalar, 10_000_000 * scalar);
+
         #[cfg(not(feature = "high-precision"))]
         let (lhs_raw, rhs_raw, expected_raw) = (
             9_000_000_000 * scalar,
             2 * scalar + 1,
             18_000_000_009 * scalar,
         );
+
         let lhs = Quantity::from_raw(lhs_raw, FIXED_PRECISION);
         let rhs = Quantity::from_raw(rhs_raw, FIXED_PRECISION);
         let result = lhs * rhs;
@@ -2494,6 +2512,7 @@ mod property_tests {
         if precision > MAX_FLOAT_PRECISION {
             return false;
         }
+
         let precision_diff = u32::from(FIXED_PRECISION.saturating_sub(precision));
         let divisor = 10_u128.pow(precision_diff);
         #[cfg(feature = "high-precision")]

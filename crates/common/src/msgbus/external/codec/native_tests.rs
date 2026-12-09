@@ -577,6 +577,7 @@ fn defi_block_external_ingress_preserves_chain(#[case] encoding: SerializationEn
         47.into(),
         None,
     );
+
     expected.chain = Some(Blockchain::Arbitrum);
     let observed = Rc::new(RefCell::new(Vec::new()));
     let saved = observed.clone();
@@ -885,6 +886,7 @@ fn test_l1_reply_retains_subsequent_batch_behavior(
         31.into(),
         37.into(),
     );
+
     original.apply_delta(&next).unwrap();
     decoded.data.apply_delta(&next).unwrap();
 

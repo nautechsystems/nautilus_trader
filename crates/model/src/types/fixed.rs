@@ -340,7 +340,6 @@ pub(crate) fn compare_raw(
 #[must_use]
 pub(crate) fn scaled_raw_to_decimal(scaled_raw: i128, precision: u8) -> Decimal {
     let scale = u32::from(precision);
-
     Decimal::try_from_i128_with_scale(scaled_raw, scale).unwrap_or_else(|_| {
         let divisor = 10_i128.pow(scale);
 
@@ -362,11 +361,13 @@ pub(crate) fn parse_decimal_mantissa(value: &str) -> Result<(i128, u8), String> 
     let (negative, unsigned) = value
         .strip_prefix('-')
         .map_or((false, value), |value| (true, value));
+
     let unsigned = if negative {
         unsigned
     } else {
         unsigned.strip_prefix('+').unwrap_or(unsigned)
     };
+
     let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
     if fraction.contains('.') {
         return Err(format!("Invalid decimal value '{value}'"));
@@ -378,6 +379,7 @@ pub(crate) fn parse_decimal_mantissa(value: &str) -> Result<(i128, u8), String> 
     {
         return Err(format!("Invalid decimal value '{value}'"));
     }
+
     let precision = u8::try_from(fraction.len())
         .map_err(|_| format!("Decimal value '{value}' has too many fractional digits"))?;
     let mut mantissa = 0_i128;
@@ -393,6 +395,7 @@ pub(crate) fn parse_decimal_mantissa(value: &str) -> Result<(i128, u8), String> 
         }
         .ok_or_else(|| format!("Decimal value '{value}' exceeds i128 range"))?;
     }
+
     Ok((mantissa, precision))
 }
 
@@ -536,7 +539,6 @@ pub fn check_fixed_raw_u128(raw: u128, precision: u8) -> anyhow::Result<()> {
     let exp = usize::from(FIXED_PRECISION - precision);
     let scale = u128::from(POWERS_OF_10[exp]);
     let remainder = raw % scale;
-
     if remainder != 0 {
         return Err(invalid_raw_error(raw, precision, remainder, scale));
     }
@@ -561,7 +563,6 @@ pub fn check_fixed_raw_u64(raw: u64, precision: u8) -> anyhow::Result<()> {
     let exp = usize::from(FIXED_PRECISION - precision);
     let scale = POWERS_OF_10[exp];
     let remainder = raw % scale;
-
     if remainder != 0 {
         return Err(invalid_raw_error(raw, precision, remainder, scale));
     }
@@ -607,7 +608,6 @@ pub fn check_fixed_raw_i128(raw: i128, precision: u8) -> anyhow::Result<()> {
     let exp = usize::from(FIXED_PRECISION - precision);
     let scale = i128::from(POWERS_OF_10[exp]);
     let remainder = raw % scale;
-
     if remainder != 0 {
         return Err(invalid_raw_error(raw, precision, remainder, scale));
     }
@@ -632,7 +632,6 @@ pub fn check_fixed_raw_i64(raw: i64, precision: u8) -> anyhow::Result<()> {
     let exp = usize::from(FIXED_PRECISION - precision);
     let scale = POWERS_OF_10[exp].cast_signed();
     let remainder = raw % scale;
-
     if remainder != 0 {
         return Err(invalid_raw_error(raw, precision, remainder, scale));
     }
@@ -661,6 +660,7 @@ pub fn correct_raw_u128(raw: u128, precision: u8) -> u128 {
     if precision >= FIXED_PRECISION {
         return raw;
     }
+
     let exp = usize::from(FIXED_PRECISION - precision);
     let scale = u128::from(POWERS_OF_10[exp]);
     let half_scale = scale / 2;
@@ -687,6 +687,7 @@ pub fn correct_raw_u64(raw: u64, precision: u8) -> u64 {
     if precision >= FIXED_PRECISION {
         return raw;
     }
+
     let exp = usize::from(FIXED_PRECISION - precision);
     let scale = POWERS_OF_10[exp];
     let half_scale = scale / 2;
@@ -713,6 +714,7 @@ pub fn correct_raw_i128(raw: i128, precision: u8) -> i128 {
     if precision >= FIXED_PRECISION {
         return raw;
     }
+
     let exp = usize::from(FIXED_PRECISION - precision);
     let scale = i128::from(POWERS_OF_10[exp]);
     let half_scale = scale / 2;
@@ -749,6 +751,7 @@ pub fn correct_raw_i64(raw: i64, precision: u8) -> i64 {
     if precision >= FIXED_PRECISION {
         return raw;
     }
+
     let exp = usize::from(FIXED_PRECISION - precision);
     let scale = POWERS_OF_10[exp].cast_signed();
     let half_scale = scale / 2;
@@ -785,6 +788,7 @@ pub fn correct_price_raw(raw: PriceRaw, precision: u8) -> PriceRaw {
     {
         correct_raw_i128(raw, precision)
     }
+
     #[cfg(not(feature = "high-precision"))]
     {
         correct_raw_i64(raw, precision)
@@ -803,6 +807,7 @@ pub fn correct_quantity_raw(raw: QuantityRaw, precision: u8) -> QuantityRaw {
     {
         correct_raw_u128(raw, precision)
     }
+
     #[cfg(not(feature = "high-precision"))]
     {
         correct_raw_u64(raw, precision)
@@ -829,7 +834,6 @@ pub fn bankers_round(mantissa: i128, excess: u32) -> i128 {
     let quotient = mantissa / divisor;
     let remainder = mantissa % divisor;
     let half = divisor / 2;
-
     if remainder.abs() > half || (remainder.abs() == half && quotient % 2 != 0) {
         quotient + mantissa.signum()
     } else {
@@ -861,7 +865,6 @@ pub fn mantissa_exponent_to_fixed_i128(
     let precision_i16 = i16::from(precision);
     let target_scale = i16::from(FIXED_PRECISION).max(precision_i16);
     let frac_digits = -i16::from(exponent);
-
     let mantissa = if frac_digits > precision_i16 {
         let excess = u32::from((frac_digits - precision_i16).cast_unsigned());
         bankers_round(mantissa, excess)
@@ -2578,7 +2581,6 @@ mod checked_mul_div_tests {
     fn standard_phantom_overflow_strategy()
     -> impl Strategy<Value = (QuantityRaw, QuantityRaw, QuantityRaw)> {
         let scalar = FIXED_SCALAR_RAW;
-
         (8_000_000_000_u64..=9_000_000_000, 0_u64..scalar).prop_map(
             move |(lhs_whole, rhs_remainder)| {
                 let lhs = lhs_whole * scalar;
@@ -2612,7 +2614,6 @@ mod checked_mul_div_tests {
     fn high_precision_phantom_overflow_strategy()
     -> impl Strategy<Value = (QuantityRaw, QuantityRaw, QuantityRaw)> {
         let scalar = FIXED_SCALAR_RAW;
-
         (10_000_u128..=1_000_000, 1_000_u128..=10_000, 0_u128..scalar).prop_map(
             move |(lhs_whole, rhs_whole, rhs_remainder)| {
                 let lhs = lhs_whole * scalar;

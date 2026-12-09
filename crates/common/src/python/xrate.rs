@@ -72,6 +72,7 @@ fn f64_quotes_to_decimal(quotes: HashMap<String, f64>) -> anyhow::Result<AHashMa
             let rate = Decimal::from_f64(value).ok_or_else(|| {
                 anyhow::anyhow!("Invalid quote rate for pair {pair}, was {value}")
             })?;
+
             Ok((Ustr::from(&pair), rate))
         })
         .collect()

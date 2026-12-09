@@ -2476,6 +2476,7 @@ mod tests {
             Some(UUID4::new()),
             params,
         );
+
         Python::attach(|py| {
             let bound = Py::new(py, command.clone()).unwrap().into_bound(py);
             let values = bound.getattr("params").unwrap();
@@ -2595,6 +2596,7 @@ mod tests {
             None,
             Some(UUID4::new()),
         );
+
         let mut second = first.clone();
         second.client_order_id = ClientOrderId::from("ORDER-002");
         second.command_id = UUID4::new();
@@ -2613,6 +2615,7 @@ mod tests {
             None,
             Some(UUID4::new()),
         );
+
         Python::attach(|py| {
             let bound = Py::new(py, batch).unwrap().into_bound(py);
             let children = bound.getattr("modifies").unwrap();

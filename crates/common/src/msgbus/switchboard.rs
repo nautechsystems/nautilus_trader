@@ -811,6 +811,7 @@ pub fn get_custom_subscription_topics(data_type: &DataType) -> Vec<MStr<Pattern>
     if data_type.identifier().is_none() {
         topics.push(MStr::pattern(format!("{topic}{IDENTIFIER_TOPIC_SUFFIX}*")));
     }
+
     topics
 }
 

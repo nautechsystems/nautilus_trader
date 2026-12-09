@@ -260,10 +260,12 @@ fn test_scale_quantity_mul_rejects_domain_overflow(#[values(17, 18)] precision: 
 #[rstest]
 fn test_scale_quantity_sum(#[values(16, 17, 18)] precision: u8) {
     let scale = 10_u128.pow(u32::from(precision));
+
     let quantities = [
         Quantity::from_raw(2 * scale, precision),
         Quantity::from_raw(3 * scale, precision),
     ];
+
     let owned: Quantity = quantities.into_iter().sum();
     let borrowed: Quantity = quantities.iter().sum();
     assert_eq!((owned.raw(), owned.precision), (5 * scale, precision));
@@ -356,6 +358,7 @@ fn assert_ordering<T: Copy + Debug + Ord + Hash>(lhs: T, rhs: T, expected: Order
     assert_eq!(lhs <= rhs, expected != Ordering::Greater);
     assert_eq!(lhs > rhs, expected == Ordering::Greater);
     assert_eq!(lhs >= rhs, expected != Ordering::Less);
+
     if expected == Ordering::Equal {
         let mut lhs_hash = DefaultHasher::new();
         let mut rhs_hash = DefaultHasher::new();
@@ -363,6 +366,7 @@ fn assert_ordering<T: Copy + Debug + Ord + Hash>(lhs: T, rhs: T, expected: Order
         rhs.hash(&mut rhs_hash);
         assert_eq!(lhs_hash.finish(), rhs_hash.finish());
     }
+
     let count = if expected == Ordering::Equal { 1 } else { 2 };
     assert_eq!(HashSet::from([lhs, rhs]).len(), count);
     assert_eq!(BTreeSet::from([lhs, rhs]).len(), count);

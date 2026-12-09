@@ -301,6 +301,7 @@ impl Price {
     #[must_use]
     pub fn max(precision: u8) -> Self {
         check_fixed_precision(precision).expect_display(FAILED);
+
         Self {
             raw: PRICE_RAW_MAX,
             precision,
@@ -315,6 +316,7 @@ impl Price {
     #[must_use]
     pub fn min(precision: u8) -> Self {
         check_fixed_precision(precision).expect_display(FAILED);
+
         Self {
             raw: PRICE_RAW_MIN,
             precision,
@@ -562,7 +564,6 @@ impl Price {
     #[must_use]
     pub fn from_mantissa_exponent(mantissa: i64, exponent: i8, precision: u8) -> Self {
         check_fixed_precision(precision).expect_display(FAILED);
-
         if mantissa == 0 {
             return Self { raw: 0, precision };
         }
@@ -722,11 +723,13 @@ impl Deref for Price {
 
 impl Neg for Price {
     type Output = Self;
+
     fn neg(self) -> Self::Output {
         // Preserve sentinel values (negating PRICE_ERROR would also overflow)
         if self.raw == PRICE_ERROR || self.raw == PRICE_UNDEF {
             return self;
         }
+
         Self {
             raw: -self.raw,
             precision: self.precision,
@@ -736,12 +739,14 @@ impl Neg for Price {
 
 impl Add for Price {
     type Output = Self;
+
     #[inline]
     fn add(self, rhs: Self) -> Self::Output {
         assert!(
             raw_scales_match(self.precision, rhs.precision),
             "Cannot add `Price` values with mismatched decimal scales"
         );
+
         Self {
             raw: self
                 .raw
@@ -754,12 +759,14 @@ impl Add for Price {
 
 impl Sub for Price {
     type Output = Self;
+
     #[inline]
     fn sub(self, rhs: Self) -> Self::Output {
         assert!(
             raw_scales_match(self.precision, rhs.precision),
             "Cannot subtract `Price` values with mismatched decimal scales"
         );
+
         Self {
             raw: self
                 .raw
@@ -772,6 +779,7 @@ impl Sub for Price {
 
 impl Add<Decimal> for Price {
     type Output = Decimal;
+
     fn add(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() + rhs
     }
@@ -779,6 +787,7 @@ impl Add<Decimal> for Price {
 
 impl Sub<Decimal> for Price {
     type Output = Decimal;
+
     fn sub(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() - rhs
     }
@@ -786,6 +795,7 @@ impl Sub<Decimal> for Price {
 
 impl Mul<Decimal> for Price {
     type Output = Decimal;
+
     fn mul(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() * rhs
     }
@@ -793,6 +803,7 @@ impl Mul<Decimal> for Price {
 
 impl Div<Decimal> for Price {
     type Output = Decimal;
+
     fn div(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() / rhs
     }
@@ -800,6 +811,7 @@ impl Div<Decimal> for Price {
 
 impl Add<f64> for Price {
     type Output = f64;
+
     fn add(self, rhs: f64) -> Self::Output {
         self.as_f64() + rhs
     }
@@ -807,6 +819,7 @@ impl Add<f64> for Price {
 
 impl Sub<f64> for Price {
     type Output = f64;
+
     fn sub(self, rhs: f64) -> Self::Output {
         self.as_f64() - rhs
     }
@@ -814,6 +827,7 @@ impl Sub<f64> for Price {
 
 impl Mul<f64> for Price {
     type Output = f64;
+
     fn mul(self, rhs: f64) -> Self::Output {
         self.as_f64() * rhs
     }
@@ -821,6 +835,7 @@ impl Mul<f64> for Price {
 
 impl Div<f64> for Price {
     type Output = f64;
+
     fn div(self, rhs: f64) -> Self::Output {
         self.as_f64() / rhs
     }
@@ -886,6 +901,7 @@ pub fn check_positive_price(value: Price, param: &str) -> CorrectnessResult<()> 
             type_name: "`Price`",
         });
     }
+
     Ok(())
 }
 
@@ -2047,6 +2063,7 @@ mod property_tests {
             } else {
                 (10 as PriceRaw).pow(u32::from(FIXED_PRECISION - precision))
             };
+
             // Generate a base value, then multiply by scale to ensure valid raw
             let max_base = PRICE_RAW_MAX / scale;
             let min_base = PRICE_RAW_MIN / scale;
@@ -2069,6 +2086,7 @@ mod property_tests {
         if precision > crate::types::fixed::MAX_FLOAT_PRECISION {
             return false;
         }
+
         let precision_diff = u32::from(FIXED_PRECISION.saturating_sub(precision));
         let divisor = (10 as PriceRaw).pow(precision_diff);
         let rescaled_raw = raw / divisor;

@@ -275,6 +275,7 @@ mod tests {
             None,
             None,
         );
+
         let command = BatchCancelOrders::new(
             TraderId::from("TRADER-001"),
             None,

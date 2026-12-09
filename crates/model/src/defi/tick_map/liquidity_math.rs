@@ -29,6 +29,7 @@ pub fn try_liquidity_math_add(x: u128, y: i128) -> Result<u128, LiquidityMathErr
         if z >= x {
             return Err(LiquidityMathError::Underflow { current: x, delta });
         }
+
         Ok(z)
     } else {
         let delta = y as u128;
@@ -36,6 +37,7 @@ pub fn try_liquidity_math_add(x: u128, y: i128) -> Result<u128, LiquidityMathErr
         if z < x {
             return Err(LiquidityMathError::Overflow { current: x, delta });
         }
+
         Ok(z)
     }
 }

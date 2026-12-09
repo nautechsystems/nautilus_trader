@@ -168,7 +168,9 @@ impl AccountState {
                     .map_err(|e| to_pyvalue_err(format!("Failed to parse 'base_currency': {e}")))?,
             )
         };
+
         let balances_list = get_required_list(values, "balances")?;
+
         let balances: Vec<AccountBalance> = balances_list
             .iter()
             .map(|b| {
@@ -176,7 +178,9 @@ impl AccountState {
                 AccountBalance::py_from_dict(&balance_dict)
             })
             .collect::<PyResult<Vec<AccountBalance>>>()?;
+
         let margins_list = get_required_list(values, "margins")?;
+
         let margins: Vec<MarginBalance> = margins_list
             .iter()
             .map(|m| {
@@ -184,6 +188,7 @@ impl AccountState {
                 MarginBalance::py_from_dict(&margin_dict)
             })
             .collect::<PyResult<Vec<MarginBalance>>>()?;
+
         let reported = get_required::<bool>(values, "reported")?;
         let _event_id = get_required_string(values, "event_id")?;
         let ts_event = get_required::<u64>(values, "ts_event")?;
@@ -216,6 +221,7 @@ impl AccountState {
             base_currency,
         )
         .with_info(info);
+
         Ok(account)
     }
 
@@ -243,6 +249,7 @@ impl AccountState {
             Some(params) => dict.set_item("info", params_to_pydict(py, params)?)?,
             None => dict.set_item("info", PyDict::new(py))?,
         }
+
         dict.set_item("ts_event", self.ts_event.as_u64())?;
         dict.set_item("ts_init", self.ts_init.as_u64())?;
 
@@ -252,6 +259,7 @@ impl AccountState {
             }
             None => dict.set_item("base_currency", "None")?,
         }
+
         Ok(dict.into())
     }
 }

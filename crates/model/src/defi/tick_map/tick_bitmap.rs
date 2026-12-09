@@ -43,6 +43,7 @@ impl TickBitmap {
     #[must_use]
     pub fn new(tick_spacing: u32) -> Self {
         assert!(tick_spacing > 0, "Tick spacing must be greater than zero");
+
         Self {
             words: AHashMap::new(),
             tick_spacing: tick_spacing as i32,
@@ -118,6 +119,7 @@ impl TickBitmap {
 
             // if there are no initialized ticks to the right of or at the current tick, return rightmost in the word
             let initialized = !masked.is_zero();
+
             // overflow/underflow is possible, but prevented externally by limiting both tickSpacing and tick
             let next = if initialized {
                 (compressed_tick - i32::from(bit_pos) + most_significant_bit(masked))
@@ -125,6 +127,7 @@ impl TickBitmap {
             } else {
                 (compressed_tick - i32::from(bit_pos)) * self.tick_spacing
             };
+
             (next, initialized)
         } else {
             // start from the word of the next tick, since the current tick state doesn't matter
@@ -136,6 +139,7 @@ impl TickBitmap {
 
             // if there are no initialized ticks to the left of the current tick, return leftmost in the word
             let initialized = !masked.is_zero();
+
             // overflow/underflow is possible, but prevented externally by limiting both tickSpacing and tick
             let next = if initialized {
                 (compressed_tick + 1 + least_significant_bit(masked) - i32::from(bit_pos))
@@ -143,6 +147,7 @@ impl TickBitmap {
             } else {
                 (compressed_tick + 1 + (255_i32) - i32::from(bit_pos)) * self.tick_spacing // type(uint8).max = 255
             };
+
             (next, initialized)
         }
     }

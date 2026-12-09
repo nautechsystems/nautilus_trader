@@ -254,6 +254,7 @@ mod tests {
             FundingRateUpdate::new(instrument_id, rate, None, None, ts_event, ts_init);
         let funding_rate2 =
             FundingRateUpdate::new(instrument_id, rate, None, None, ts_event, ts_init);
+
         let funding_rate3 = FundingRateUpdate::new(
             instrument_id,
             Decimal::from_str("0.0002").unwrap(),

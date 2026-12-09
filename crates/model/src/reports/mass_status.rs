@@ -210,8 +210,10 @@ impl<K: Debug, V: Display> Display for ReportMapDisplay<'_, K, V> {
             if index > 0 {
                 f.write_str(", ")?;
             }
+
             write!(f, "{key:?}: {value}")?;
         }
+
         f.write_str("}")
     }
 }
@@ -226,16 +228,20 @@ impl<K: Debug, V: Display> Display for ReportListMapDisplay<'_, K, V> {
             if map_index > 0 {
                 f.write_str(", ")?;
             }
+
             write!(f, "{key:?}: [")?;
 
             for (value_index, value) in values.iter().enumerate() {
                 if value_index > 0 {
                     f.write_str(", ")?;
                 }
+
                 write!(f, "{value}")?;
             }
+
             f.write_str("]")?;
         }
+
         f.write_str("}")
     }
 }
@@ -364,6 +370,7 @@ mod tests {
     fn test_add_order_reports() {
         let mut mass_status = test_execution_mass_status();
         let order_report1 = create_test_order_report();
+
         let order_report2 = OrderStatusReport::new(
             AccountId::from("IB-DU123456"),
             InstrumentId::from("MSFT.NASDAQ"),
@@ -399,6 +406,7 @@ mod tests {
     fn test_add_fill_reports() {
         let mut mass_status = test_execution_mass_status();
         let fill_report1 = create_test_fill_report();
+
         let fill_report2 = FillReport::new(
             AccountId::from("IB-DU123456"),
             InstrumentId::from("AAPL.NASDAQ"),
@@ -431,6 +439,7 @@ mod tests {
     fn test_add_position_reports() {
         let mut mass_status = test_execution_mass_status();
         let position_report1 = create_test_position_report();
+
         let position_report2 = PositionStatusReport::new(
             AccountId::from("IB-DU123456"),
             InstrumentId::from("AAPL.NASDAQ"), // Same instrument ID
@@ -442,6 +451,7 @@ mod tests {
             None,
             None,
         );
+
         let position_report3 = PositionStatusReport::new(
             AccountId::from("IB-DU123456"),
             InstrumentId::from("MSFT.NASDAQ"), // Different instrument
@@ -483,6 +493,7 @@ mod tests {
     fn test_add_multiple_fills_for_different_orders() {
         let mut mass_status = test_execution_mass_status();
         let fill_report1 = create_test_fill_report(); // venue_order_id = "1"
+
         let fill_report2 = FillReport::new(
             AccountId::from("IB-DU123456"),
             InstrumentId::from("MSFT.NASDAQ"),
@@ -690,6 +701,7 @@ mod tests {
             UnixNanos::from(3_000_000_000),
             None,
         );
+
         mass_status.add_order_reports(vec![order_report2.clone()]);
 
         // Should have only one report (the latest one)

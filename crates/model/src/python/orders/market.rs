@@ -335,10 +335,12 @@ impl MarketOrder {
         let time_in_force = get_required_parsed(values, "time_in_force", |s| {
             s.parse::<TimeInForce>().map_err(|e| e.to_string())
         })?;
+
         let init_id = get_required_parsed(values, "init_id", |s| s.parse::<UUID4>())?;
         let ts_init = get_required::<u64>(values, "ts_init")?;
         let is_reduce_only = get_required::<bool>(values, "is_reduce_only")?;
         let is_quote_quantity = get_required::<bool>(values, "is_quote_quantity")?;
+
         let contingency_type = get_optional_parsed(values, "contingency_type", |s| {
             s.parse::<ContingencyType>().map_err(|e| e.to_string())
         })?;
@@ -363,6 +365,7 @@ impl MarketOrder {
         let exec_algorithm_id = get_optional_parsed(values, "exec_algorithm_id", |s| {
             ExecAlgorithmId::new_checked(s).map_err(|e| e.to_string())
         })?;
+
         let exec_algorithm_params =
             get_optional::<IndexMap<String, String>>(values, "exec_algorithm_params")?
                 .map(str_indexmap_to_ustr);
@@ -370,6 +373,7 @@ impl MarketOrder {
         let exec_spawn_id = get_optional_parsed(values, "exec_spawn_id", |s| {
             ClientOrderId::new_checked(s).map_err(|e| e.to_string())
         })?;
+
         let tags = get_optional::<Vec<String>>(values, "tags")?
             .map(|vec| vec.iter().map(|s| Ustr::from(s)).collect());
         Self::new_checked(
@@ -442,6 +446,7 @@ impl MarketOrder {
                 dict.set_item("linked_order_ids", linked_order_ids_list)
             },
         )?;
+
         self.parent_order_id.map_or_else(
             || dict.set_item("parent_order_id", py.None()),
             |x| dict.set_item("parent_order_id", x.to_string()),
@@ -457,10 +462,12 @@ impl MarketOrder {
                 for (key, value) in exec_algorithm_params {
                     py_exec_algorithm_params.set_item(key.to_string(), value.to_string())?;
                 }
+
                 dict.set_item("exec_algorithm_params", py_exec_algorithm_params)?;
             }
             None => dict.set_item("exec_algorithm_params", py.None())?,
         }
+
         self.exec_spawn_id.map_or_else(
             || dict.set_item("exec_spawn_id", py.None()),
             |x| dict.set_item("exec_spawn_id", x.to_string()),
@@ -474,6 +481,7 @@ impl MarketOrder {
                 )
             },
         )?;
+
         self.account_id.map_or_else(
             || dict.set_item("account_id", py.None()),
             |x| dict.set_item("account_id", x.to_string()),

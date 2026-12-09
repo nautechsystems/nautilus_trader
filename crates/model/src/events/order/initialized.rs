@@ -674,6 +674,7 @@ impl OrderEvent for OrderInitialized {
     fn ts_init(&self) -> UnixNanos {
         self.ts_init
     }
+
     fn causation_id(&self) -> Option<UUID4> {
         self.causation_id
     }
@@ -726,6 +727,7 @@ mod test {
         let mut params = IndexMap::new();
         params.insert(Ustr::from("speed"), Ustr::from("fast"));
         let tags = vec![Ustr::from("tag-1"), Ustr::from("tag-2")];
+
         let event = OrderInitialized {
             exec_algorithm_params: Some(params.clone()),
             tags: Some(tags.clone()),
@@ -752,6 +754,7 @@ mod test {
             activation_price: Some(Price::from("0.68500")),
             ..OrderInitialized::default()
         };
+
         let json = serde_json::to_string(&original).unwrap();
         let deserialized: OrderInitialized = serde_json::from_str(&json).unwrap();
 

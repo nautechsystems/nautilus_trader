@@ -171,6 +171,7 @@ impl FundingRateUpdate {
                 next_funding_ns.as_u64().into_py_any_unwrap(py),
             );
         }
+
         dict.insert(
             "ts_event".to_string(),
             self.ts_event.as_u64().into_py_any_unwrap(py),
@@ -262,6 +263,7 @@ impl FundingRateUpdate {
                 item.extract().ok()
             }
         });
+
         let next_funding_ns: Option<u64> = py_tuple.get_item(3).ok().and_then(|item| {
             if item.is_none() {
                 None
@@ -269,6 +271,7 @@ impl FundingRateUpdate {
                 item.extract().ok()
             }
         });
+
         let ts_event: u64 = py_tuple.get_item(4)?.extract()?;
         let ts_init: u64 = py_tuple.get_item(5)?.extract()?;
 

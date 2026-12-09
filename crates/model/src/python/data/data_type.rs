@@ -38,6 +38,7 @@ impl DataType {
             None => None,
             Some(d) => pydict_to_params(py, &d)?,
         };
+
         Self::try_new(type_name, params, identifier).map_err(to_pyvalue_err)
     }
 

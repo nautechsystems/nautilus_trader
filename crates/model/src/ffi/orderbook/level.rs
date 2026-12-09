@@ -43,12 +43,14 @@ pub unsafe extern "C" fn level_new(
         .into_iter()
         .map(Into::into)
         .collect::<Vec<BookOrder>>();
+
     let price = BookPrice {
         value: price,
         side: order_side
             .as_option()
             .expect("Order side must be Buy or Sell"),
     };
+
     let mut level = BookLevel::new(price);
     level.add_bulk(&orders);
     Box::into_raw(Box::new(level))

@@ -71,6 +71,7 @@ impl Quantity {
                 CompareOp::Le => self.le(&other_qty),
                 CompareOp::Lt => self.lt(&other_qty),
             };
+
             result.into_py_any(py)
         } else if let Ok(other_dec) = other.extract::<Decimal>() {
             let result = match op {
@@ -81,6 +82,7 @@ impl Quantity {
                 CompareOp::Le => self.as_decimal() <= other_dec,
                 CompareOp::Lt => self.as_decimal() < other_dec,
             };
+
             result.into_py_any(py)
         } else {
             Ok(py.NotImplemented())
@@ -154,6 +156,7 @@ impl Quantity {
                     "Quantity subtraction would result in negative value: {self} - {other_qty}"
                 )));
             }
+
             (*self)
                 .checked_sub(other_qty)
                 .ok_or(ArithmeticError::Overflow)?
@@ -183,6 +186,7 @@ impl Quantity {
                     "Quantity subtraction would result in negative value: {other_qty} - {self}"
                 )));
             }
+
             other_qty
                 .checked_sub(*self)
                 .ok_or(ArithmeticError::Overflow)?
@@ -676,6 +680,7 @@ mod tests {
             let precision_error =
                 Quantity::py_from_mantissa_exponent(1, 0, invalid_precision).unwrap_err();
             let overflow_error = Quantity::py_from_mantissa_exponent(u64::MAX, 100, 0).unwrap_err();
+
             let precision_name = if cfg!(feature = "defi") {
                 "WEI_PRECISION"
             } else {

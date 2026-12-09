@@ -29,10 +29,12 @@ impl Money {
     /// range.
     pub fn from_u256(amount: U256, currency: Currency) -> CorrectnessResult<Self> {
         let quantity = Quantity::from_u256(amount, currency.precision)?;
+
         let raw =
             i128::try_from(quantity.raw()).map_err(|_| CorrectnessError::PredicateViolation {
                 message: format!("Amount for {currency} exceeds Money raw range"),
             })?;
+
         Self::from_raw_checked(raw, currency)
     }
 

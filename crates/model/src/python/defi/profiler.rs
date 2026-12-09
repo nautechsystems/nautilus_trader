@@ -331,6 +331,7 @@ mod tests {
 
     fn pool() -> Arc<Pool> {
         let chain = Arc::new(Chain::new(Blockchain::Ethereum, 1));
+
         let dex = Arc::new(Dex::new(
             (*chain).clone(),
             DexType::UniswapV3,
@@ -343,6 +344,7 @@ mod tests {
             "Burn",
             "Collect",
         ));
+
         let token0 = Token::new(
             Arc::clone(&chain),
             address!("0000000000000000000000000000000000000001"),
@@ -350,6 +352,7 @@ mod tests {
             "USDC".to_string(),
             6,
         );
+
         let token1 = Token::new(
             Arc::clone(&chain),
             address!("0000000000000000000000000000000000000002"),
@@ -357,6 +360,7 @@ mod tests {
             "WETH".to_string(),
             18,
         );
+
         let pool_address = address!("0000000000000000000000000000000000000003");
 
         Arc::new(Pool::new(

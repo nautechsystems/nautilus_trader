@@ -53,6 +53,7 @@ impl<S: order_denied_spec_builder::IsComplete> OrderDeniedSpecBuilder<S> {
     #[must_use]
     pub fn build(self) -> OrderDenied {
         let spec = self.into_spec();
+
         OrderDenied::new(
             spec.trader_id,
             spec.strategy_id,

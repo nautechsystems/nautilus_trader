@@ -246,6 +246,7 @@ impl StrikeRange {
                 let Some(atm) = atm_price else {
                     return vec![]; // Defer until ATM is known
                 };
+
                 // Find index of closest strike to ATM
                 let atm_idx = match all_strikes.binary_search(&atm) {
                     Ok(idx) => idx,
@@ -266,6 +267,7 @@ impl StrikeRange {
                         }
                     }
                 };
+
                 let start = atm_idx.saturating_sub(*strikes_below);
                 let end = atm_idx
                     .saturating_add(*strikes_above)
@@ -277,10 +279,12 @@ impl StrikeRange {
                 let Some(atm) = atm_price else {
                     return vec![]; // Defer until ATM is known
                 };
+
                 let atm_decimal = atm.as_decimal();
                 if atm_decimal.is_zero() {
                     return all_strikes.to_vec();
                 }
+
                 all_strikes
                     .iter()
                     .filter(|s| {
@@ -343,6 +347,7 @@ impl HasTsInit for OptionGreeks {
 
 impl Deref for OptionGreeks {
     type Target = OptionGreekValues;
+
     fn deref(&self) -> &Self::Target {
         &self.greeks
     }
@@ -619,6 +624,7 @@ mod tests {
             ts_event: UnixNanos::default(),
             ts_init: UnixNanos::default(),
         };
+
         assert_eq!(greeks.delta, 0.0);
         assert_eq!(greeks.gamma, 0.0);
         assert_eq!(greeks.vega, 0.0);
@@ -653,6 +659,7 @@ mod tests {
             ts_event: UnixNanos::default(),
             ts_init: UnixNanos::default(),
         };
+
         let display = format!("{greeks}");
         assert!(display.contains("OptionGreeks"));
         assert!(display.contains("PRICE_ADJUSTED"));
@@ -679,6 +686,7 @@ mod tests {
             ts_event: UnixNanos::from(1_u64),
             ts_init: UnixNanos::from(2_u64),
         };
+
         let data = crate::data::Data::OptionGreeks(greeks);
 
         let json = serde_json::to_string(&data).unwrap();
@@ -813,6 +821,7 @@ mod tests {
             Price::from("55000"),
             Price::from("60000"),
         ]);
+
         let available = [
             Price::from("45000"),
             Price::from("50000"),
@@ -830,6 +839,7 @@ mod tests {
             strikes_above: 2,
             strikes_below: 2,
         };
+
         let strikes: Vec<Price> = [45000, 47000, 50000, 53000, 55000, 57000]
             .iter()
             .map(|s| Price::from(&s.to_string()))
@@ -854,6 +864,7 @@ mod tests {
             strikes_above: 0,
             strikes_below: 0,
         };
+
         let strikes = [
             Price::from("48000"),
             Price::from("50000"),
@@ -871,6 +882,7 @@ mod tests {
             strikes_above: 0,
             strikes_below: 0,
         };
+
         let atm = Price::from("9007199253.999000000");
         let collapsed = Price::from("9007199253.999000001");
         let strikes = [atm, collapsed];
@@ -888,6 +900,7 @@ mod tests {
             strikes_above: usize::MAX,
             strikes_below: usize::MAX,
         };
+
         let strikes: Vec<Price> = [45000, 50000, 55000]
             .iter()
             .map(|s| Price::from(&s.to_string()))
@@ -905,6 +918,7 @@ mod tests {
             strikes_above: 2,
             strikes_below: 2,
         };
+
         let strikes = vec![Price::from("50000"), Price::from("55000")];
         let result = range.resolve(None, &strikes);
         // No ATM → return empty (deferred until ATM known)
@@ -959,10 +973,12 @@ mod tests {
             .map(|i| Price::from(&(40000 + i * 1000).to_string()))
             .collect();
         let atm = Some(Price::from("50000")); // index 10
+
         let delta = StrikeRange::Delta {
             target: 0.25,
             tolerance: 0.05,
         };
+
         let expected = StrikeRange::AtmRelative {
             strikes_above: DEFAULT_DELTA_FALLBACK_STRIKES,
             strikes_below: DEFAULT_DELTA_FALLBACK_STRIKES,
@@ -983,6 +999,7 @@ mod tests {
             target: 0.25,
             tolerance: 0.05,
         };
+
         let strikes = vec![Price::from("50000"), Price::from("55000")];
         // No ATM -> deferred (empty), matching ATM-relative behavior.
         assert!(delta.resolve(None, &strikes).is_empty());

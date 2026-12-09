@@ -515,6 +515,7 @@ impl LiveNode {
                     .source_client_id_for_account(account_id, &instrument_id)
             },
         );
+
         self.process_reconciliation_events(&events);
     }
 

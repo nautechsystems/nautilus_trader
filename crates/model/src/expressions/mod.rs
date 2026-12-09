@@ -120,6 +120,7 @@ impl Bindings {
                         slot,
                     });
                 }
+
                 return Ok(());
             }
 
@@ -140,6 +141,7 @@ impl Bindings {
                     slot,
                 });
             }
+
             return Ok(());
         }
 
@@ -147,6 +149,7 @@ impl Bindings {
             name: name.into(),
             slot,
         });
+
         entries.sort_unstable_by(|left, right| {
             right
                 .name
@@ -192,6 +195,7 @@ pub(super) fn is_ident_continue(ch: char) -> bool {
 
 fn is_plain_identifier(name: &str) -> bool {
     let mut chars = name.chars();
+
     let Some(first) = chars.next() else {
         return false;
     };

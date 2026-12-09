@@ -317,6 +317,7 @@ impl Instrument for OptionContract {
     fn instrument_class(&self) -> InstrumentClass {
         InstrumentClass::Option
     }
+
     fn underlying(&self) -> Option<Ustr> {
         Some(self.underlying)
     }

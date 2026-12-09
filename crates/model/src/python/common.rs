@@ -128,6 +128,7 @@ pub fn value_to_pyobject(py: Python<'_>, val: &Value) -> PyResult<Py<PyAny>> {
                 let py_item = value_to_pyobject(py, item)?;
                 py_list.append(py_item)?;
             }
+
             py_list.into_py_any(py)
         }
         Value::Object(_) => value_to_pydict(py, val),
@@ -147,7 +148,6 @@ pub use nautilus_core::{
 /// Returns an error if Python list creation or conversion fails.
 pub fn commissions_from_vec(py: Python<'_>, commissions: Vec<Money>) -> PyResult<Bound<'_, PyAny>> {
     let mut values = Vec::new();
-
     for value in commissions {
         values.push(value.to_string());
     }

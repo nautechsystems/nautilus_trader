@@ -420,7 +420,6 @@ impl Order for MarketOrder {
 
     fn apply(&mut self, event: OrderEventAny) -> Result<(), OrderError> {
         self.core.apply(event.clone())?;
-
         if let OrderEventAny::Updated(ref event) = event {
             self.update(event);
         }
@@ -439,6 +438,7 @@ impl Order for MarketOrder {
         if let Some(protection_price) = event.protection_price {
             self.protection_price = Some(protection_price);
         }
+
         self.core.apply_updated_quantity(event.quantity);
     }
 
@@ -617,6 +617,7 @@ mod tests {
             .time_in_force(TimeInForce::Gtd)
             .build();
     }
+
     #[rstest]
     fn test_market_order_creation(audusd_sim: CurrencyPair) {
         // Create a MarketOrder with specific parameters
@@ -644,6 +645,7 @@ mod tests {
         else {
             panic!("expected a predicate violation, was {result:?}");
         };
+
         assert_eq!(
             message,
             "`linked_order_ids` is required for contingent orders"
@@ -664,6 +666,7 @@ mod tests {
         else {
             panic!("expected a predicate violation, was {result:?}");
         };
+
         assert_eq!(
             message,
             "`exec_spawn_id` is required when `exec_algorithm_id` is set"
@@ -697,6 +700,7 @@ mod tests {
         else {
             panic!("expected a predicate violation, was {result:?}");
         };
+
         assert_eq!(message, expected);
     }
 
@@ -741,12 +745,14 @@ mod tests {
             .side(OrderSide::Buy)
             .build();
         let mut accepted_order = TestOrderStubs::make_accepted_order(&order);
+
         let state = (
             accepted_order.status(),
             accepted_order.previous_status(),
             accepted_order.ts_last(),
             accepted_order.events().len(),
         );
+
         let event = OrderUpdated {
             client_order_id: accepted_order.client_order_id(),
             strategy_id: accepted_order.strategy_id(),

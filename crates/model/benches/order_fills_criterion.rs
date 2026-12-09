@@ -83,6 +83,7 @@ fn accepted_market_order(quantity: Quantity) -> MarketOrder {
         UnixNanos::default(),
         false,
     );
+
     order.apply(OrderEventAny::Accepted(accepted)).unwrap();
 
     order
@@ -148,7 +149,6 @@ fn bench_last_order_event(c: &mut Criterion) {
 
     for count in [0_u64, 128, 10_000] {
         let mut order = accepted_market_order(Quantity::from(count.max(1)));
-
         for event in fill_events(count) {
             order.apply(event).unwrap();
         }
@@ -160,12 +160,15 @@ fn bench_last_order_event(c: &mut Criterion) {
         group.bench_function(BenchmarkId::new("concrete", event_count), |b| {
             b.iter(|| black_box(black_box(&order).last_event()));
         });
+
         group.bench_function(BenchmarkId::new("generic", event_count), |b| {
             b.iter(|| black_box(generic_last_event(black_box(&order))));
         });
+
         group.bench_function(BenchmarkId::new("dyn", event_count), |b| {
             b.iter(|| black_box(black_box(erased).last_event()));
         });
+
         group.bench_function(BenchmarkId::new("enum", event_count), |b| {
             b.iter(|| black_box(black_box(&any).last_event()));
         });

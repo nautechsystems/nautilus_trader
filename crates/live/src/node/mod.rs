@@ -1198,6 +1198,7 @@ impl LiveNode {
         } = runner.take_channels();
 
         let metrics = self.handle.metrics.clone();
+
         let mut receivers = RunnerReceivers {
             time_evt: &mut time_evt_rx,
             system_evt: &mut system_evt_rx,
@@ -9945,6 +9946,7 @@ mod tests {
         log::set_max_level(log_level);
 
         let handle = LiveNodeHandle::new();
+
         let snapshot = |processed, complete| {
             Some(FinalDrainSnapshot {
                 initial_backlog: pending,
@@ -9952,6 +9954,7 @@ mod tests {
                 complete,
             })
         };
+
         let mut runner = AsyncRunner::new();
         runner.bind_senders();
         let event = TimeEvent::new("drain".into(), UUID4::new(), 0.into(), 0.into());
@@ -9987,8 +9990,10 @@ mod tests {
                 let PendingRunnerEvent::TimeEvent(event) = event else {
                     unreachable!("Expected a time event");
                 };
+
                 assert!(AsyncRunner::handle_time_event(event));
             });
+
             assert_eq!(drained, pending);
         }
 
@@ -10014,6 +10019,7 @@ mod tests {
         if log_level == LevelFilter::Off {
             expected.clear();
         }
+
         assert_eq!(*LOGS.0.lock(), expected);
     }
 

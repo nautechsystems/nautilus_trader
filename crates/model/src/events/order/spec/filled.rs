@@ -80,6 +80,7 @@ impl<S: order_filled_spec_builder::IsComplete> OrderFilledSpecBuilder<S> {
     #[must_use]
     pub fn build(self) -> OrderFilled {
         let spec = self.into_spec();
+
         OrderFilled::new(
             spec.trader_id,
             spec.strategy_id,

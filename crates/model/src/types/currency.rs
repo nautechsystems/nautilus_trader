@@ -210,7 +210,6 @@ impl Currency {
         let code_str = code.as_ref();
         Self::try_from_str(code_str).unwrap_or_else(|| {
             let currency = Self::new(code_str, 8, 0, code_str, CurrencyType::Crypto);
-
             if let Err(e) = Self::register(currency, false) {
                 log::error!("Failed to register currency '{code_str}': {e}");
 
@@ -391,6 +390,7 @@ mod tests {
             "Test Currency 2 Updated",
             CurrencyType::Fiat,
         );
+
         Currency::register(currency2, false).unwrap();
 
         let found = Currency::try_from_str("TEST1").unwrap();
@@ -409,6 +409,7 @@ mod tests {
             "Test Currency 2 Overwritten",
             CurrencyType::Fiat,
         );
+
         Currency::register(currency2, true).unwrap();
 
         let found = Currency::try_from_str("TEST2").unwrap();

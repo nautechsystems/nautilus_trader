@@ -73,6 +73,7 @@ impl Price {
                 CompareOp::Le => self.le(&other_price),
                 CompareOp::Lt => self.lt(&other_price),
             };
+
             result.into_py_any(py)
         } else if let Ok(other_dec) = other.extract::<Decimal>() {
             let result = match op {
@@ -83,6 +84,7 @@ impl Price {
                 CompareOp::Le => self.as_decimal() <= other_dec,
                 CompareOp::Lt => self.as_decimal() < other_dec,
             };
+
             result.into_py_any(py)
         } else {
             Ok(py.NotImplemented())
@@ -587,6 +589,7 @@ mod tests {
         } else {
             9_223_372_036
         };
+
         let expected_min = -expected_max;
 
         assert_eq!(
@@ -656,6 +659,7 @@ mod tests {
             let precision_error =
                 Price::py_from_mantissa_exponent(1, 0, invalid_precision).unwrap_err();
             let overflow_error = Price::py_from_mantissa_exponent(i64::MAX, 100, 0).unwrap_err();
+
             let precision_name = if cfg!(feature = "defi") {
                 "WEI_PRECISION"
             } else {

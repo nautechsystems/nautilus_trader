@@ -148,6 +148,7 @@ impl CashAccount {
                 }
             }
         }
+
         self.base.update_balances(balances);
         Ok(())
     }
@@ -189,7 +190,6 @@ impl Account for CashAccount {
 
     fn apply(&mut self, event: AccountState) -> anyhow::Result<()> {
         self.check_event_account_id(&event)?;
-
         if !self.allow_borrowing {
             for balance in &event.balances {
                 if balance.total.is_negative() {
@@ -1259,6 +1259,7 @@ mod tests {
         mut cash_account_borrowing: CashAccount,
     ) {
         let usd = Currency::USD();
+
         let balance = AccountBalance::new(
             Money::from("-500 USD"),
             Money::zero(usd),

@@ -624,7 +624,6 @@ mod tests {
     fn test_map_get_mut() {
         let mut cache: FifoCacheMap<u32, String, 4> = FifoCacheMap::new();
         cache.insert(1, "one".to_string());
-
         if let Some(value) = cache.get_mut(&1) {
             value.push_str("_modified");
         }

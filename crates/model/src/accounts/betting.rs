@@ -120,6 +120,7 @@ impl BettingAccount {
                 );
             }
         }
+
         self.base.update_balances(balances);
         Ok(())
     }
@@ -145,6 +146,7 @@ impl BettingAccount {
         order_side: OrderSide,
     ) -> CorrectnessResult<Money> {
         let currency = instrument.quote_currency();
+
         let impact = match order_side {
             OrderSide::Sell => -quantity.as_decimal(),
             OrderSide::Buy => {
@@ -183,7 +185,6 @@ impl Account for BettingAccount {
 
     fn apply(&mut self, event: AccountState) -> anyhow::Result<()> {
         self.check_event_account_id(&event)?;
-
         for balance in &event.balances {
             if balance.total.is_negative() {
                 anyhow::bail!(
@@ -244,7 +245,6 @@ impl Account for BettingAccount {
         let base_currency = instrument.base_currency();
 
         let mut fill_qty = fill.last_qty;
-
         if let Some(position) = position.as_ref()
             && position.quantity.non_zero()
             && position.entry != fill.order_side
@@ -266,6 +266,7 @@ impl Account for BettingAccount {
                         Money::from_decimal(fill_qty.as_decimal(), base_currency_value)?,
                     );
                 }
+
                 pnls.insert(quote_currency, -quote_pnl);
             }
             OrderSide::Sell => {
@@ -275,6 +276,7 @@ impl Account for BettingAccount {
                         -Money::from_decimal(fill_qty.as_decimal(), base_currency_value)?,
                     );
                 }
+
                 pnls.insert(quote_currency, quote_pnl);
             }
         }
@@ -748,6 +750,7 @@ mod tests {
             .unwrap();
         let balance_before = *betting_account.balance(Some(gbp)).unwrap();
         let locks_before = betting_account.balances_locked.clone();
+
         let mismatched_gbp = Currency::new(
             "GBP",
             gbp.precision + 1,
@@ -755,6 +758,7 @@ mod tests {
             "Pound Sterling",
             CurrencyType::Fiat,
         );
+
         let locked = Money::from_decimal(Decimal::from(50), mismatched_gbp).unwrap();
 
         let error = betting_account

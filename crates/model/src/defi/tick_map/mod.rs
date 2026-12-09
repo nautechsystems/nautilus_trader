@@ -60,6 +60,7 @@ impl TickMap {
     #[must_use]
     pub fn new(tick_spacing: u32) -> Self {
         assert!(tick_spacing > 0, "Tick spacing must be greater than zero");
+
         Self {
             ticks: AHashMap::new(),
             tick_bitmap: TickBitmap::new(tick_spacing),
@@ -108,6 +109,7 @@ impl TickMap {
         } else {
             fee_growth_global_0 - lower_tick.fee_growth_outside_0
         };
+
         let fee_growth_below_1 = if current_tick >= lower_tick.value {
             lower_tick.fee_growth_outside_1
         } else {
@@ -120,6 +122,7 @@ impl TickMap {
         } else {
             fee_growth_global_0 - upper_tick.fee_growth_outside_0
         };
+
         let fee_growth_above_1 = if current_tick < upper_tick.value {
             upper_tick.fee_growth_outside_1
         } else {
@@ -159,6 +162,7 @@ impl TickMap {
                 tick.fee_growth_outside_0 = fee_growth_global_0;
                 tick.fee_growth_outside_1 = fee_growth_global_1;
             }
+
             tick.initialized = true;
         }
 

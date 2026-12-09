@@ -303,7 +303,6 @@ impl Indicators {
         indicator: SharedActorIndicator,
     ) {
         let indicators = self.indicators_for_bars.entry(bar_key).or_default();
-
         if !contains_indicator(indicators, &indicator) {
             indicators.push(indicator);
         }

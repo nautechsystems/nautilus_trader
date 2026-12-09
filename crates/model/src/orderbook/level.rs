@@ -69,6 +69,7 @@ impl BookLevel {
             price: order.to_book_price(),
             orders: IndexMap::new(),
         };
+
         level.add(order);
         level
     }
@@ -347,10 +348,12 @@ mod tests {
     #[should_panic(expected = "assertion `left == right` failed")]
     fn test_add_bulk_orders_incorrect_price() {
         let mut level = BookLevel::new(BookPrice::new(Price::from("1.00"), OrderSide::Buy));
+
         let orders = [
             BookOrder::new(OrderSide::Buy, Price::from("1.00"), Quantity::from(10), 1),
             BookOrder::new(OrderSide::Buy, Price::from("2.00"), Quantity::from(20), 2), // Incorrect price
         ];
+
         level.add_bulk(&orders);
     }
 
@@ -382,6 +385,7 @@ mod tests {
             BookLevel::new(BookPrice::new(Price::from("1.02"), OrderSide::Sell)),
             BookLevel::new(BookPrice::new(Price::from("1.01"), OrderSide::Sell)),
         ];
+
         levels.sort();
         assert_eq!(levels[0].price.value, Price::from("1.00"));
         assert_eq!(levels[1].price.value, Price::from("1.01"));
@@ -556,13 +560,16 @@ mod tests {
     fn test_delete_order() {
         let mut level = BookLevel::new(BookPrice::new(Price::from("1.00"), OrderSide::Buy));
         let order1_id = 0;
+
         let order1 = BookOrder::new(
             OrderSide::Buy,
             Price::from("1.00"),
             Quantity::from(10),
             order1_id,
         );
+
         let order2_id = 1;
+
         let order2 = BookOrder::new(
             OrderSide::Buy,
             Price::from("1.00"),
@@ -583,13 +590,16 @@ mod tests {
     fn test_remove_order_by_id() {
         let mut level = BookLevel::new(BookPrice::new(Price::from("1.00"), OrderSide::Buy));
         let order1_id = 0;
+
         let order1 = BookOrder::new(
             OrderSide::Buy,
             Price::from("1.00"),
             Quantity::from(10),
             order1_id,
         );
+
         let order2_id = 1;
+
         let order2 = BookOrder::new(
             OrderSide::Buy,
             Price::from("1.00"),
@@ -610,13 +620,16 @@ mod tests {
     fn test_add_bulk_orders() {
         let mut level = BookLevel::new(BookPrice::new(Price::from("2.00"), OrderSide::Buy));
         let order1_id = 0;
+
         let order1 = BookOrder::new(
             OrderSide::Buy,
             Price::from("2.00"),
             Quantity::from(10),
             order1_id,
         );
+
         let order2_id = 1;
+
         let order2 = BookOrder::new(
             OrderSide::Buy,
             Price::from("2.00"),
@@ -641,6 +654,7 @@ mod tests {
             Quantity::from(10),
             u64::MAX,
         );
+
         level.add(order);
 
         assert_eq!(level.len(), 1);
@@ -765,6 +779,7 @@ mod tests {
         let (price_str, qty_str) = ("100000000.00", "1000000000.00");
 
         let mut level = BookLevel::new(BookPrice::new(Price::from(price_str), OrderSide::Buy));
+
         let order = BookOrder::new(
             OrderSide::Buy,
             Price::from(price_str),
@@ -785,6 +800,7 @@ mod tests {
             "200000000000.0",
             200_000_000_000_000_000_000_000_000_000_000_000_000,
         );
+
         #[cfg(not(feature = "high-precision"))]
         let (price_str, qty_str, expected_single) =
             ("2.0", "5000000000.0", 10_000_000_000_000_000_000);

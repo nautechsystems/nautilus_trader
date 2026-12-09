@@ -262,6 +262,7 @@ pub fn parse_level_filter_str(s: &str) -> anyhow::Result<LevelFilter> {
     if log_level_str == "WARNING" {
         log_level_str = "WARN".to_string();
     }
+
     LevelFilter::from_str(&log_level_str)
         .map_err(|_| anyhow::anyhow!("Invalid log level string: '{s}'"))
 }
@@ -278,9 +279,11 @@ pub fn parse_component_levels(
 
     for (key, value) in original_map.unwrap_or_default() {
         let ustr_key = Ustr::from(&key);
+
         let s = value.as_str().ok_or_else(|| {
             anyhow::anyhow!("Component log level for '{key}' must be a string, was: {value}")
         })?;
+
         let lvl = parse_level_filter_str(s)?;
         new_map.insert(ustr_key, lvl);
     }

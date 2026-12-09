@@ -51,24 +51,43 @@ use crate::{
 #[enum_dispatch]
 pub trait Account: 'static + Send {
     fn id(&self) -> AccountId;
+
     fn account_type(&self) -> AccountType;
+
     fn base_currency(&self) -> Option<Currency>;
+
     fn is_cash_account(&self) -> bool;
+
     fn is_margin_account(&self) -> bool;
+
     fn calculated_account_state(&self) -> bool;
+
     fn balance_total(&self, currency: Option<Currency>) -> Option<Money>;
+
     fn balances_total(&self) -> IndexMap<Currency, Money>;
+
     fn balance_free(&self, currency: Option<Currency>) -> Option<Money>;
+
     fn balances_free(&self) -> IndexMap<Currency, Money>;
+
     fn balance_locked(&self, currency: Option<Currency>) -> Option<Money>;
+
     fn balances_locked(&self) -> IndexMap<Currency, Money>;
+
     fn balance(&self, currency: Option<Currency>) -> Option<&AccountBalance>;
+
     fn last_event(&self) -> Option<AccountState>;
+
     fn events(&self) -> Vec<AccountState>;
+
     fn event_count(&self) -> usize;
+
     fn currencies(&self) -> Vec<Currency>;
+
     fn starting_balances(&self) -> IndexMap<Currency, Money>;
+
     fn balances(&self) -> IndexMap<Currency, AccountBalance>;
+
     /// Applies an account state event to update the account.
     ///
     /// Implementations reject the event before mutating any state, so a rejected event leaves
@@ -80,6 +99,7 @@ pub trait Account: 'static + Send {
     /// account state cannot be applied (e.g., negative balance when borrowing is not allowed
     /// for a cash account).
     fn apply(&mut self, event: AccountState) -> anyhow::Result<()>;
+
     fn purge_account_events(&mut self, ts_now: UnixNanos, lookback_secs: u64);
 
     /// Calculates locked balance for the order parameters.
@@ -152,7 +172,6 @@ fn fill_position_pnl(
 
     let mut fill = fill.clone();
     fill.position_id.get_or_insert(position.id);
-
     let opening_pnl = if !position.is_closed()
         && position.is_opposite_side(fill.order_side)
         && fill.last_qty > position.quantity

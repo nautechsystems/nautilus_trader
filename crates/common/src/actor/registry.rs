@@ -136,6 +136,7 @@ impl ActorRegistry {
         if actors.contains_key(&id) {
             log::warn!("Replacing existing actor with id: {id}");
         }
+
         let previous = actors.insert(
             id,
             Registration {
@@ -144,6 +145,7 @@ impl ActorRegistry {
                 lifecycle: Rc::default(),
             },
         );
+
         drop(actors);
         drop(previous);
     }
@@ -257,7 +259,6 @@ fn actor_ref_from_rc<T: Actor>(
     let actor_ref = unsafe { &*actor_rc.get() };
     let actual_type = actor_ref.as_any().type_id();
     let expected_type = TypeId::of::<T>();
-
     if actual_type != expected_type {
         return Err(ActorRefError {
             expected_type,
@@ -648,7 +649,9 @@ mod tests {
         fn id(&self) -> Ustr {
             self.id
         }
+
         fn handle(&mut self, _msg: &dyn Any) {}
+
         fn as_any(&self) -> &dyn Any {
             self
         }
@@ -1202,6 +1205,7 @@ mod tests {
             event: 23,
             handler: |actor: &mut TestActor, value: &i32, _| actor.value = *value,
         };
+
         let guard = super::super::access::ActorGuard::<TestActor>::acquire(allocation).unwrap();
         let busy = delivery.run();
         assert!(!busy);
@@ -1224,7 +1228,9 @@ mod tests {
             fn id(&self) -> Ustr {
                 Ustr::from("wrong-delivery-type")
             }
+
             fn handle(&mut self, _msg: &dyn Any) {}
+
             fn as_any(&self) -> &dyn Any {
                 self
             }
@@ -1324,7 +1330,9 @@ mod tests {
             fn id(&self) -> Ustr {
                 self.id
             }
+
             fn handle(&mut self, _msg: &dyn Any) {}
+
             fn as_any(&self) -> &dyn Any {
                 self
             }
@@ -1376,6 +1384,7 @@ mod tests {
         with_actor_registry(|registry| {
             registry.remove(&id);
         });
+
         assert!(!actor_exists(&id));
         assert_eq!(actor_count(), 0);
 
@@ -1394,10 +1403,12 @@ mod tests {
             id: removed_id,
             value: 7,
         });
+
         register_actor(TestActor {
             id: retained_id,
             value: 11,
         });
+
         let removed_guard = get_actor_unchecked::<TestActor>(&removed_id);
 
         deregister_actor(&removed_id);
@@ -1444,7 +1455,9 @@ mod tests {
             fn id(&self) -> Ustr {
                 self.id
             }
+
             fn handle(&mut self, _msg: &dyn Any) {}
+
             fn as_any(&self) -> &dyn Any {
                 self
             }

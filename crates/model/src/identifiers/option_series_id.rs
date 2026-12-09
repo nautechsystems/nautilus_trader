@@ -166,6 +166,7 @@ impl OptionSeriesId {
                 value: value.clone(),
                 source: Box::new(source),
             })?;
+
         let expiration_ns =
             UnixNanos::from_str(date_str).map_err(|e| OptionSeriesIdError::InvalidExpiration {
                 value: value.clone(),
@@ -310,7 +311,6 @@ impl FromStr for OptionSeriesId {
             })?;
 
         let (instrument, settlement, expiration) = parse_reference(rest);
-
         let instrument = match instrument {
             Some(instrument) => InstrumentId::from_str(instrument).map_err(|e| {
                 OptionSeriesIdError::InvalidUnderlyingInstrument {
@@ -822,6 +822,7 @@ mod tests {
             UnixNanos::from(1_700_000_000_123_456_789_u64),
             instrument,
         );
+
         let display = id.to_string();
         let wire = id.to_wire_string();
         let json = serde_json::to_value(id).unwrap();

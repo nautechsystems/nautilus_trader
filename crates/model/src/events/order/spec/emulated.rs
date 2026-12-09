@@ -50,6 +50,7 @@ impl<S: order_emulated_spec_builder::IsComplete> OrderEmulatedSpecBuilder<S> {
     #[must_use]
     pub fn build(self) -> OrderEmulated {
         let spec = self.into_spec();
+
         OrderEmulated::new(
             spec.trader_id,
             spec.strategy_id,

@@ -216,6 +216,7 @@ impl WalletAccount {
         if liquidity_side == LiquiditySide::NoLiquiditySide {
             return Err(to_pyvalue_err("Invalid liquidity side"));
         }
+
         let instrument = pyobject_to_instrument_any(py, instrument)?;
         let fee_rates = MakerTakerFeeRates::new(maker_rate, taker_rate);
         self.calculate_commission(

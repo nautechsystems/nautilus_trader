@@ -64,7 +64,6 @@ impl PoolIdentifier {
     /// - Address checksum validation fails (for Address variant).
     pub fn new_checked<T: AsRef<str>>(value: T) -> anyhow::Result<Self> {
         let value = value.as_ref();
-
         if !value.starts_with("0x") {
             anyhow::bail!("Pool identifier must start with '0x', was: {value}");
         }
@@ -220,6 +219,7 @@ fn validate_hex_string(s: &str) -> anyhow::Result<()> {
     if !hex_part.chars().all(|c| c.is_ascii_hexdigit()) {
         anyhow::bail!("Invalid hex characters in: {s}");
     }
+
     Ok(())
 }
 
@@ -384,6 +384,7 @@ mod tests {
     #[rstest]
     fn test_variant_detection() {
         let address = PoolIdentifier::new("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
+
         let pool_id = PoolIdentifier::new(
             "0xc9bc8043294146424a4e4607d8ad837d6a659142822bbaaabc83bb57e7447461",
         );
@@ -398,6 +399,7 @@ mod tests {
     #[rstest]
     fn test_different_variants_not_equal() {
         let address = PoolIdentifier::new("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
+
         let pool_id = PoolIdentifier::new(
             "0xc9bc8043294146424a4e4607d8ad837d6a659142822bbaaabc83bb57e7447461",
         );
@@ -472,6 +474,7 @@ mod tests {
         let pool_id = PoolIdentifier::new(
             "0xc9bc8043294146424a4e4607d8ad837d6a659142822bbaaabc83bb57e7447461",
         );
+
         let result = pool_id.to_address();
 
         assert!(result.is_err());
@@ -482,6 +485,7 @@ mod tests {
         let pool_id = PoolIdentifier::new(
             "0xc9bc8043294146424a4e4607d8ad837d6a659142822bbaaabc83bb57e7447461",
         );
+
         let bytes = pool_id.to_pool_id_bytes().unwrap();
 
         assert_eq!(bytes.len(), 32);

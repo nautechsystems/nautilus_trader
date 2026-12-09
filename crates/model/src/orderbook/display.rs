@@ -201,7 +201,6 @@ fn grouped_levels(
     precision: usize,
 ) -> Vec<BookLevelDisplay> {
     let mut data = Vec::with_capacity(bid_quantities.len() + ask_quantities.len());
-
     for (price, quantity) in ask_quantities.iter().rev() {
         data.push(BookLevelDisplay {
             bids: String::new(),
@@ -224,7 +223,6 @@ fn grouped_levels(
 fn render_book_levels(data: Vec<BookLevelDisplay>) -> String {
     let mut builder = Builder::with_capacity(data.len() + 1, 3);
     builder.push_record(["bids", "price", "asks"]);
-
     for level in data {
         builder.push_record([level.bids, level.price, level.asks]);
     }

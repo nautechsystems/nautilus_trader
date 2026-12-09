@@ -138,16 +138,19 @@ impl WalletAccount {
             .ok_or_else(|| {
                 anyhow::anyhow!("wallet has no observed balance for {}", locked.currency)
             })?;
+
         Self::validate_observed_balance(current_balance)?;
         let locked = Self::normalize_reservation(locked, current_balance.currency)?;
         let key = (instrument_id, current_balance.currency);
         let previous = self.balances_locked.remove_entry(&key);
         self.balances_locked.insert(key, locked);
+
         let balance = match Self::balance_from_locks_checked(current_balance, &self.balances_locked)
         {
             Ok(balance) => balance,
             Err(e) => {
                 self.balances_locked.remove(&key);
+
                 if let Some((previous_key, previous)) = previous {
                     self.balances_locked.insert(previous_key, previous);
                 }
@@ -155,6 +158,7 @@ impl WalletAccount {
                 return Err(e.into());
             }
         };
+
         self.base.balances.insert(current_balance.currency, balance);
 
         Ok(())
@@ -171,12 +175,12 @@ impl WalletAccount {
         let mut balances_locked = self.balances_locked.clone();
         balances_locked.retain(|(id, _), _| *id != instrument_id);
         let mut balances = self.base.balances.clone();
-
         for currency in currencies {
             let Some(current_balance) = balances.get(&currency).copied() else {
                 log::error!("Cannot clear wallet reservations: no observed balance for {currency}");
                 return;
             };
+
             let balance = match Self::balance_from_locks_checked(current_balance, &balances_locked)
             {
                 Ok(balance) => balance,
@@ -185,6 +189,7 @@ impl WalletAccount {
                     return;
                 }
             };
+
             balances.insert(current_balance.currency, balance);
         }
 
@@ -253,7 +258,6 @@ impl WalletAccount {
 
     fn normalize_balances(balances: &[AccountBalance]) -> CorrectnessResult<Vec<AccountBalance>> {
         let mut currencies = AHashSet::new();
-
         balances
             .iter()
             .map(|balance| {
@@ -385,7 +389,9 @@ impl WalletAccount {
                 message: "price raw value was negative".to_string(),
             }
         })?);
+
         let target_scale = U512::from(raw_scale(currency.precision));
+
         let numerator = quantity_raw
             .checked_mul(multiplier_raw)
             .and_then(|value| value.checked_mul(price_raw))
@@ -393,18 +399,22 @@ impl WalletAccount {
             .ok_or_else(|| CorrectnessError::PredicateViolation {
                 message: "wallet notional numerator overflowed".to_string(),
             })?;
+
         let denominator = U512::from(raw_scale(quantity.precision))
             .checked_mul(U512::from(raw_scale(multiplier.precision)))
             .and_then(|value| value.checked_mul(U512::from(raw_scale(price.precision))))
             .ok_or_else(|| CorrectnessError::PredicateViolation {
                 message: "wallet notional denominator overflowed".to_string(),
             })?;
+
         let grid = raw_scale(currency.precision) / 10_u128.pow(u32::from(currency.precision));
+
         let denominator = denominator.checked_mul(U512::from(grid)).ok_or_else(|| {
             CorrectnessError::PredicateViolation {
                 message: "wallet notional grid denominator overflowed".to_string(),
             }
         })?;
+
         let units = numerator / denominator;
         let units = if (numerator % denominator).is_zero() {
             units
@@ -415,19 +425,23 @@ impl WalletAccount {
                 }
             })?
         };
+
         let raw = units.checked_mul(U512::from(grid)).ok_or_else(|| {
             CorrectnessError::PredicateViolation {
                 message: "wallet notional raw value overflowed".to_string(),
             }
         })?;
+
         let raw = u128::try_from(raw).map_err(|_| CorrectnessError::PredicateViolation {
             message: format!("wallet notional for {currency} exceeds raw bounds"),
         })?;
+
         let raw: MoneyRaw = raw
             .try_into()
             .map_err(|_| CorrectnessError::PredicateViolation {
                 message: format!("wallet notional for {currency} exceeds Money raw bounds"),
             })?;
+
         Self::validate_raw(i128::from(raw), currency.precision)?;
 
         Money::from_raw_checked(raw, currency)
@@ -495,7 +509,6 @@ impl WalletAccount {
             "Wallet account had a base currency",
         )?;
         check_predicate_false(base.events.is_empty(), "Wallet account had no events")?;
-
         for event in base.events.iter() {
             Self::validate_event(event)?;
             Self::normalize_balances(&event.balances)?;
@@ -585,6 +598,7 @@ impl Account for WalletAccount {
                 OrderSide::Sell => base_currency,
             }
         };
+
         let current_balance = self
             .base
             .balances
@@ -593,8 +607,8 @@ impl Account for WalletAccount {
             .ok_or_else(|| {
                 anyhow::anyhow!("wallet has no observed balance for {source_currency}")
             })?;
-        Self::validate_observed_balance(current_balance)?;
 
+        Self::validate_observed_balance(current_balance)?;
         if side == OrderSide::Sell {
             return Money::from_quantity(quantity, current_balance.currency).map_err(Into::into);
         }
@@ -1224,6 +1238,7 @@ mod tests {
     fn test_new_checked_rejects_non_canonical_observed_total() {
         let currency = test_currency("OBS", 15);
         let total = Money::from_raw(1, currency);
+
         let state = AccountState::new(
             AccountId::from("WALLET-OBS"),
             AccountType::Wallet,
@@ -1256,6 +1271,7 @@ mod tests {
         wallet_account
             .update_balance_locked(instrument_id, Money::from("2 ETH"))
             .unwrap();
+
         wallet_account_state_changed.balances[0] = AccountBalance::new(
             Money::from("9.5 ETH"),
             Money::from("1 ETH"),
@@ -1297,6 +1313,7 @@ mod tests {
             0.into(),
             None,
         );
+
         wallet_account.apply(empty_snapshot).unwrap();
 
         assert_eq!(wallet_account.balances_locked.len(), 1);
@@ -1313,6 +1330,7 @@ mod tests {
         wallet_account
             .update_balance_locked(instrument_id, Money::from("5000 USDC"))
             .unwrap();
+
         let snapshot = AccountState::new(
             AccountId::from("SIM-001"),
             AccountType::Wallet,
@@ -1371,6 +1389,7 @@ mod tests {
         wallet_account
             .update_balance_locked(instrument_id, Money::from("8 ETH"))
             .unwrap();
+
         let reduced = AccountState::new(
             AccountId::from("SIM-001"),
             AccountType::Wallet,
@@ -1386,6 +1405,7 @@ mod tests {
             0.into(),
             None,
         );
+
         wallet_account.apply(reduced).unwrap();
         let reduced_balance = *wallet_account.balance(Some(Currency::ETH())).unwrap();
 
@@ -1404,6 +1424,7 @@ mod tests {
             0.into(),
             None,
         );
+
         wallet_account.apply(recovered).unwrap();
 
         let recovered_balance = wallet_account.balance(Some(Currency::ETH())).unwrap();
@@ -1763,6 +1784,7 @@ mod tests {
 
     fn wallet_with_total(currency: Currency, raw: MoneyRaw) -> WalletAccount {
         let total = Money::from_raw(raw, currency);
+
         WalletAccount::new(
             AccountState::new(
                 AccountId::from("WALLET-TEST"),

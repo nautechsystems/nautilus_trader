@@ -120,6 +120,7 @@ impl OrderEventFactory {
             ts_init,
             ts_init,
         );
+
         OrderEventAny::Denied(event)
     }
 
@@ -138,6 +139,7 @@ impl OrderEventFactory {
             ts_init,
             ts_init,
         );
+
         OrderEventAny::Submitted(event)
     }
 
@@ -164,6 +166,7 @@ impl OrderEventFactory {
             false,
             due_post_only,
         );
+
         OrderEventAny::Rejected(event)
     }
 
@@ -188,6 +191,7 @@ impl OrderEventFactory {
             ts_init,
             false,
         );
+
         OrderEventAny::Accepted(event)
     }
 
@@ -213,6 +217,7 @@ impl OrderEventFactory {
             order.venue_order_id(),
             Some(self.account_id),
         );
+
         event.causation_id = causation_id;
         OrderEventAny::ModifyDenied(event)
     }
@@ -241,6 +246,7 @@ impl OrderEventFactory {
             venue_order_id,
             Some(self.account_id),
         );
+
         event.causation_id = causation_id;
         OrderEventAny::ModifyRejected(event)
     }
@@ -267,6 +273,7 @@ impl OrderEventFactory {
             order.venue_order_id(),
             Some(self.account_id),
         );
+
         event.causation_id = causation_id;
         OrderEventAny::CancelDenied(event)
     }
@@ -295,6 +302,7 @@ impl OrderEventFactory {
             venue_order_id,
             Some(self.account_id),
         );
+
         event.causation_id = causation_id;
         OrderEventAny::CancelRejected(event)
     }
@@ -330,6 +338,7 @@ impl OrderEventFactory {
             protection_price,
             false, // is_quote_quantity
         );
+
         OrderEventAny::Updated(event)
     }
 
@@ -355,6 +364,7 @@ impl OrderEventFactory {
             Some(self.account_id),
             None,
         );
+
         OrderEventAny::Canceled(event)
     }
 
@@ -379,6 +389,7 @@ impl OrderEventFactory {
             venue_order_id,
             Some(self.account_id),
         );
+
         OrderEventAny::Triggered(event)
     }
 
@@ -403,6 +414,7 @@ impl OrderEventFactory {
             venue_order_id,
             Some(self.account_id),
         );
+
         OrderEventAny::Expired(event)
     }
 
@@ -445,6 +457,7 @@ impl OrderEventFactory {
             commission,
             None,
         );
+
         OrderEventAny::Filled(event)
     }
 }

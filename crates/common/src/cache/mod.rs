@@ -341,7 +341,6 @@ impl Cache {
         instrument_ids: &[InstrumentId],
     ) -> anyhow::Result<()> {
         let mut requested = AHashSet::with_capacity(instrument_ids.len());
-
         for instrument_id in instrument_ids {
             if !requested.insert(*instrument_id) {
                 anyhow::bail!(
@@ -380,7 +379,6 @@ impl Cache {
         instrument_ids: &[InstrumentId],
     ) -> anyhow::Result<()> {
         let mut requested = AHashSet::with_capacity(instrument_ids.len());
-
         for instrument_id in instrument_ids {
             if !requested.insert(*instrument_id) {
                 anyhow::bail!(
@@ -566,7 +564,6 @@ impl Cache {
     /// Removes the venue routes and default route of the execution client `client_id`.
     pub fn remove_client_routes(&mut self, client_id: &ClientId) {
         self.client_routes.retain(|_, routed| routed != client_id);
-
         if self.default_client_id.as_ref() == Some(client_id) {
             self.default_client_id = None;
         }
@@ -839,7 +836,6 @@ impl Cache {
         let original_len = order_position.len();
         order_position.retain(|client_order_id, _| self.orders.contains_key(client_order_id));
         let removed = original_len - order_position.len();
-
         if removed > 0 {
             log::warn!(
                 "Filtered {removed} stale order-position index entries without backing orders during cache load"
@@ -1364,6 +1360,7 @@ impl Cache {
                 database.update_actor(actor_id, &Self::encode_component_state(state)),
             )?;
         }
+
         Ok(())
     }
 
@@ -1385,6 +1382,7 @@ impl Cache {
                 database.update_strategy(strategy_id, &Self::encode_component_state(state)),
             )?;
         }
+
         Ok(())
     }
 
@@ -1416,6 +1414,7 @@ impl Cache {
             .instrument(instrument_id)
             .map(Instrument::allows_negative_price)
             .or(position.allows_negative_price);
+
         let allows_non_positive = |default| {
             !position
                 .instrument_class
@@ -1436,6 +1435,7 @@ impl Cache {
                 allows_non_positive(position.instrument_class.allows_negative_price()),
             )
         };
+
         let quote_price = || {
             self.quote(instrument_id).and_then(|quote| {
                 let (price, size) = match price_type {
@@ -1884,6 +1884,7 @@ impl Cache {
             );
             return Ok(());
         };
+
         let purge_cutoff = ts_now.checked_sub(buffer_ns);
 
         let mut purged_client_order_ids: AHashSet<ClientOrderId> = AHashSet::new();
@@ -2085,8 +2086,10 @@ impl Cache {
         }
 
         let order_cell = self.orders.get(&client_order_id).cloned();
+
         let order_details = order_cell.as_ref().map(|cell| {
             let order = cell.borrow();
+
             OrderDetails {
                 instrument: order.instrument_id(),
                 strategy: order.strategy_id(),
@@ -2846,6 +2849,7 @@ impl Cache {
                 database.add(key.to_string(), value),
             )?;
         }
+
         Ok(())
     }
 
@@ -2988,6 +2992,7 @@ impl Cache {
                 .or_insert_with(|| BoundedVecDeque::new(self.config.data_capacity));
             funding_rate_deque.push_front(*funding_rate);
         }
+
         Ok(())
     }
 
@@ -3098,6 +3103,7 @@ impl Cache {
                 .or_insert_with(|| BoundedVecDeque::new(self.config.data_capacity));
             quotes_deque.push_front(*quote);
         }
+
         Ok(())
     }
 
@@ -3158,6 +3164,7 @@ impl Cache {
                 .or_insert_with(|| BoundedVecDeque::new(self.config.data_capacity));
             trades_deque.push_front(*trade);
         }
+
         Ok(())
     }
 
@@ -3221,6 +3228,7 @@ impl Cache {
                 .or_insert_with(|| BoundedVecDeque::new(self.config.bar_capacity));
             insert_bar(bars_deque, *bar);
         }
+
         Ok(())
     }
 
@@ -3388,6 +3396,7 @@ impl Cache {
         if self.currencies.contains_key(&currency.code) {
             return Ok(());
         }
+
         log::debug!("Adding `Currency` {}", currency.code);
 
         if let Some(database) = &mut self.database {
@@ -3425,6 +3434,7 @@ impl Cache {
         if let Some(base_currency) = instrument.base_currency() {
             self.add_currency(base_currency)?;
         }
+
         self.add_currency(instrument.quote_currency())?;
         self.add_currency(instrument.settlement_currency())?;
         if let Some(currency) = instrument.strike_currency() {
@@ -3501,6 +3511,7 @@ impl Cache {
         for currency in Self::state_currencies(&state) {
             self.add_currency(currency)?;
         }
+
         Ok(())
     }
 
@@ -3591,7 +3602,6 @@ impl Cache {
         overwrite: bool,
     ) -> anyhow::Result<()> {
         self.validate_venue_order_id_ownership(client_order_id, venue_order_id)?;
-
         if let Some(existing_venue_order_id) = self.index.client_order_ids.get(client_order_id)
             && !overwrite
             && existing_venue_order_id != venue_order_id
@@ -4027,7 +4037,6 @@ impl Cache {
     ) -> anyhow::Result<()> {
         let mut requested = AHashMap::with_capacity(claims.len());
         let mut ordered_claims = Vec::with_capacity(claims.len());
-
         for (client_order_id, client_id) in claims {
             if let Some(existing_client_id) = requested.get(client_order_id) {
                 if existing_client_id != client_id {
@@ -4036,6 +4045,7 @@ impl Cache {
                          {existing_client_id} and {client_id}"
                     );
                 }
+
                 continue;
             }
 
@@ -4233,6 +4243,7 @@ impl Cache {
             if parent.contingency_type() != Some(ContingencyType::Oto) {
                 continue;
             }
+
             let Some(parent_position_id) = parent.position_id() else {
                 continue;
             };
@@ -4383,6 +4394,7 @@ impl Cache {
             if carry_replay_state {
                 position.transfer_replay_state_from(&mut prior);
             }
+
             *prior = position;
             drop(prior);
             position_cell
@@ -4482,6 +4494,7 @@ impl Cache {
                 database.update_account(account),
             )?;
         }
+
         Ok(())
     }
 
@@ -4499,7 +4512,6 @@ impl Cache {
     pub fn take_account(&mut self, account_id: &AccountId) -> Option<AccountAny> {
         let cell = self.accounts.remove(account_id)?;
         let rc: Rc<RefCell<AccountAny>> = cell.into();
-
         match Rc::try_unwrap(rc) {
             Ok(cell) => Some(cell.into_inner()),
             Err(rc) => {
@@ -4554,6 +4566,7 @@ impl Cache {
                 database.update_account(&account_cell.borrow()),
             )?;
         }
+
         Ok(())
     }
 
@@ -4593,6 +4606,7 @@ impl Cache {
                 database.update_account(&cell.borrow()),
             )?;
         }
+
         Ok(())
     }
 
@@ -4818,6 +4832,7 @@ impl Cache {
                 if e.is::<VenueOrderIdOwnershipError>() {
                     return Err(e);
                 }
+
                 log::error!("Error indexing venue order ID in cache: {e}");
             }
         }
@@ -5003,6 +5018,7 @@ impl Cache {
             if position.try_apply_with_outcome(fill)? == PositionFillOutcome::Ignored {
                 return Ok(None);
             }
+
             position.clone_without_events()
         };
 
@@ -5455,7 +5471,6 @@ impl Cache {
                 sources.sort_unstable_by_key(|s| s.len());
                 let driver = sources[0];
                 let rest = &sources[1..];
-
                 driver
                     .iter()
                     .filter(|id| rest.iter().all(|s| s.contains(id)))
@@ -5490,7 +5505,6 @@ impl Cache {
                 sources.sort_unstable_by_key(|s| s.len());
                 let driver = sources[0];
                 let rest = &sources[1..];
-
                 driver
                     .iter()
                     .filter(|id| rest.iter().all(|s| s.contains(id)))
@@ -5525,7 +5539,6 @@ impl Cache {
                 sources.sort_unstable_by_key(|s| s.len());
                 let driver = sources[0];
                 let rest = &sources[1..];
-
                 driver
                     .iter()
                     .filter(|id| rest.iter().all(|s| s.contains(id)))
@@ -5554,7 +5567,6 @@ impl Cache {
                 sources.sort_unstable_by_key(|s| s.len());
                 let driver = sources[0];
                 let rest = &sources[1..];
-
                 driver
                     .iter()
                     .filter(|id| rest.iter().all(|s| s.contains(id)))
@@ -5595,7 +5607,6 @@ impl Cache {
                 .get(&client_order_id)
                 .unwrap_or_else(|| panic!("Order {client_order_id} not found"));
             let order = OrderRef::new(order_cell.borrow());
-
             if side.is_none_or(|side| side == order.order_side()) {
                 orders.push(order);
             }
@@ -5604,7 +5615,6 @@ impl Cache {
         // Sort so callers receive a deterministic Vec across runs; the
         // underlying ID sources are AHash-backed.
         let key = |order: &OrderRef<'_>| order.client_order_id();
-
         if orders.len() <= UNCACHED_SORT_MAX_LEN {
             orders.sort_by_key(key);
         } else {
@@ -5638,7 +5648,6 @@ impl Cache {
                 .get(position_id)
                 .unwrap_or_else(|| panic!("Position {position_id} not found"));
             let position = PositionRef::new(position_cell.borrow());
-
             if side.is_none_or(|side| side == position.side) {
                 positions.push(position);
             }
@@ -6263,6 +6272,7 @@ impl Cache {
                 None => log::error!("Order {id} not found in cache for {context}"),
             }
         }
+
         orders
     }
 
@@ -6835,7 +6845,6 @@ impl Cache {
         account_id: Option<&AccountId>,
     ) -> Vec<&OrderList> {
         let mut order_lists = self.order_lists.values().collect::<Vec<&OrderList>>();
-
         if let Some(venue) = venue {
             order_lists.retain(|ol| &ol.instrument_id.venue == venue);
         }
@@ -7444,7 +7453,6 @@ impl Cache {
         offset: &mut usize,
     ) -> bool {
         let matches_fill = |event: &PositionReplayEvent| matches!(event, PositionReplayEvent::Filled(fragment) if fragment == fill);
-
         if let Some(index) = events[*offset..].iter().position(matches_fill) {
             *offset += index + 1;
             return true;
@@ -7830,8 +7838,8 @@ impl Cache {
                     bid_raw = (bid_raw / factor) * factor;
                     ask_raw = (ask_raw / factor) * factor;
                 }
-                let sum = bid_raw.checked_add(ask_raw)?;
 
+                let sum = bid_raw.checked_add(ask_raw)?;
                 if precision < FIXED_PRECISION {
                     let raw = PriceRaw::try_from(sum / 2).ok()?;
                     return Price::from_raw_checked(raw, precision + 1).ok();
@@ -7850,6 +7858,7 @@ impl Cache {
                 if sum % 2 != 0 && raw % 2 != 0 {
                     raw += sum.signum();
                 }
+
                 let raw = PriceRaw::try_from(raw).ok()?;
                 Price::from_raw_checked(raw, precision).ok()
             }),
@@ -8359,7 +8368,6 @@ impl Cache {
         }
 
         let (bid_quote, ask_quote, alternates) = self.build_quote_table(&venue);
-
         if alternates.is_empty() {
             get_exchange_rate(
                 from_currency.code,
@@ -8423,6 +8431,7 @@ impl Cache {
             pair_buffer.push('/');
             pair_buffer.push_str(quote);
             let pair = Ustr::from(pair_buffer.as_str());
+
             let preference = (
                 bid_price.is_positive() && ask_price.is_positive(),
                 instrument.instrument_class() == InstrumentClass::Spot,
@@ -8856,7 +8865,6 @@ impl Cache {
         }
 
         let instrument_id = order.instrument_id();
-
         if !self.own_books.contains_key(&instrument_id) {
             if order.is_closed() {
                 return;
@@ -8871,7 +8879,6 @@ impl Cache {
         };
 
         let own_book_order = order.to_own_book_order();
-
         if order.is_closed() {
             if let Err(e) = own_book.delete(own_book_order) {
                 log::debug!(
@@ -8890,6 +8897,7 @@ impl Cache {
                 );
                 own_book.add(own_book_order);
             }
+
             log::debug!("Updated order {} in own book", order.client_order_id());
         }
     }
@@ -8903,6 +8911,7 @@ impl Cache {
         let Some(order_cell) = self.orders.get(client_order_id) else {
             return;
         };
+
         let order = order_cell.borrow();
         let instrument_id = order.instrument_id();
         let own_book_order = if order.has_price() {
@@ -8910,6 +8919,7 @@ impl Cache {
         } else {
             None
         };
+
         drop(order);
 
         self.index.orders_open.remove(client_order_id);
@@ -9096,7 +9106,6 @@ fn insert_bar(bars: &mut BoundedVecDeque<Bar>, bar: Bar) {
 /// with an equal `ts_event`.
 fn insert_bar_historical(bars: &mut BoundedVecDeque<Bar>, bar: Bar) {
     let index = bars.partition_point(|cached| cached.ts_event > bar.ts_event);
-
     if bar.bar_type.spec().is_time_aggregated()
         && bars
             .get(index)

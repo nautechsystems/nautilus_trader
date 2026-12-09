@@ -146,7 +146,6 @@ impl CacheIndex {
     pub(super) fn add_venue_account(&mut self, account_id: AccountId) {
         let venue = account_id.get_issuer();
         let account_ids = self.venue_accounts.entry(venue).or_default();
-
         if account_ids.insert(account_id) && account_ids.len() > 1 {
             log::warn!(
                 "Account {account_id} shares issuer {venue} with another account; venue-only account lookups for {venue} no longer resolve"

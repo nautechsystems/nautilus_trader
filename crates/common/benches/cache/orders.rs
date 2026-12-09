@@ -112,7 +112,6 @@ fn bench_order_indexing(c: &mut Criterion) {
 fn bench_order_processing(c: &mut Criterion) {
     // Generate list with 100k orders which we slice per test (5 * 100 * 200 = 100k)
     let all_orders = create_order_list_sample(5, 100, 200);
-
     c.bench_function("Cache order processing one order", |b| {
         b.iter(|| cache_orders_processing(black_box(&all_orders[..1])));
     });
@@ -126,6 +125,7 @@ fn bench_order_processing(c: &mut Criterion) {
     large.bench_function("100k orders", |b| {
         b.iter(|| cache_orders_processing(black_box(&all_orders)));
     });
+
     large.finish();
 }
 
@@ -160,6 +160,7 @@ fn position_for_purge(fill_count: u64) -> Position {
         .side(OrderSide::Buy)
         .quantity(Quantity::from(fill_count))
         .build();
+
     let OrderEventAny::Filled(mut fill) = TestOrderEventStubs::filled(
         &order,
         &instrument,
@@ -174,8 +175,8 @@ fn position_for_purge(fill_count: u64) -> Position {
     ) else {
         unreachable!();
     };
-    let mut position = Position::new(&instrument, fill.clone());
 
+    let mut position = Position::new(&instrument, fill.clone());
     for index in 1..fill_count {
         fill.trade_id = TradeId::from(format!("T-{index}").as_str());
         fill.ts_event = index.into();

@@ -351,9 +351,11 @@ pub struct LogLine {
 impl Display for LogLine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "[{}] {}: {}", self.level, self.component, self.message)?;
+
         for (k, v) in &self.fields {
             write!(f, " {k}={v}")?;
         }
+
         Ok(())
     }
 }
@@ -414,6 +416,7 @@ impl LogLineWrapper {
                 s.push('=');
                 s.push_str(v);
             }
+
             s.push('\n');
             s
         })
@@ -453,6 +456,7 @@ impl LogLineWrapper {
                 s.push('=');
                 s.push_str(v);
             }
+
             s.push_str("\x1b[0m\n");
             s
         })
@@ -654,6 +658,7 @@ fn intern_repeated(value: &str) -> Ustr {
             len,
             value: interned,
         });
+
         cache_state.next = (insert_idx + 1) % REPEATED_USTR_CACHE_CAP;
         interned
     })
@@ -702,6 +707,7 @@ impl<'kvs> log::kv::VisitSource<'kvs> for ComponentProbe {
         if key.as_str() == KV_COMPONENT {
             self.component = Some(intern_component_value(&value));
         }
+
         Ok(())
     }
 }
@@ -728,6 +734,7 @@ impl<'kvs> log::kv::VisitSource<'kvs> for PayloadCollector {
                     .push((Ustr::from(key.as_str()), value.to_string()));
             }
         }
+
         Ok(())
     }
 }
@@ -757,6 +764,7 @@ impl<'kvs> log::kv::VisitSource<'kvs> for FieldCollector {
                     .push((Ustr::from(key.as_str()), value.to_string()));
             }
         }
+
         Ok(())
     }
 }
@@ -774,11 +782,11 @@ impl Log for Logger {
 
     fn log(&self, record: &log::Record) {
         let level = record.level();
-
         if LOGGING_BYPASSED.load(Ordering::Relaxed) {
             if level == Level::Error {
                 record_shutdown_on_error(record);
             }
+
             return;
         }
 
@@ -801,6 +809,7 @@ impl Log for Logger {
                             || format!("{}", record.args()),
                         );
                     }
+
                     return;
                 }
 
@@ -943,7 +952,6 @@ impl Logger {
         anyhow::ensure!(!writer_is_inherited(), InheritedLoggingThread);
 
         let mut lifecycle = LOGGER_LIFECYCLE.lock();
-
         match *lifecycle {
             LoggerLifecycle::Running => {
                 return LogGuard::new_locked().ok_or_else(|| {
@@ -1108,7 +1116,6 @@ impl Logger {
             match event {
                 LogEvent::Log(line) => {
                     let mut wrapper = LogLineWrapper::new(line, trader_id_cache);
-
                     if stderr_writer.enabled(&wrapper.line) {
                         if is_colored {
                             stderr_writer.write(wrapper.get_colored());
@@ -1253,7 +1260,6 @@ impl Logger {
 
         *queued_since_check = 0;
         let now = Instant::now(); // dst-ok
-
         if now >= *file_flush_due {
             if let Err(e) = file_writer.flush_buffer() {
                 let _ = writeln!(io::stderr(), "Error flushing log file: {e:?}");
@@ -1310,7 +1316,6 @@ fn should_filter_log_inner(
         .map(|(_, level)| *level);
 
     let component_filter = component_level.get(component).copied();
-
     if log_components_only && module_filter.is_none() && component_filter.is_none() {
         return true;
     }
@@ -1335,7 +1340,6 @@ pub(crate) fn shutdown_graceful() {
     }
 
     let mut lifecycle = LOGGER_LIFECYCLE.lock();
-
     if *lifecycle == LoggerLifecycle::Terminated {
         return;
     }
@@ -1525,6 +1529,7 @@ impl Drop for LogGuard {
         }
 
         let lifecycle = LOGGER_LIFECYCLE.lock();
+
         let previous_count = LOGGING_GUARDS_ACTIVE
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
                 assert!(count != 0, "LogGuard reference count underflow");
@@ -2201,6 +2206,7 @@ mod tests {
             assert_eq!(third.message, "Third error");
 
             let (tx, rx) = std::sync::mpsc::channel();
+
             let logger = Logger::new_for_benchmark(
                 LoggerConfig {
                     log_components_only: true,
@@ -2289,6 +2295,7 @@ mod tests {
                 assert_eq!(trigger.message, "Pending error");
                 false
             });
+
             assert!(!drained);
 
             let trigger = take_shutdown_on_error_trigger().unwrap();
@@ -2305,6 +2312,7 @@ mod tests {
             };
 
             let temp_dir = tempdir().expect("Failed to create temporary directory");
+
             let file_config = FileWriterConfig {
                 directory: Some(temp_dir.path().to_str().unwrap().to_string()),
                 ..Default::default()
@@ -2369,6 +2377,7 @@ mod tests {
             };
 
             let temp_dir = tempdir().expect("Failed to create temporary directory");
+
             let file_config = FileWriterConfig {
                 directory: Some(temp_dir.path().to_str().unwrap().to_string()),
                 ..Default::default()
@@ -2498,10 +2507,12 @@ mod tests {
         #[rstest]
         fn test_recv_event_flushes_file_after_a_batch_of_queued_events() {
             let temp_dir = tempdir().expect("Failed to create temporary directory");
+
             let file_config = FileWriterConfig {
                 directory: Some(temp_dir.path().to_str().unwrap().to_string()),
                 ..Default::default()
             };
+
             let file_writer = FileWriter::new(
                 "TRADER-001".to_string(),
                 "instance-123".to_string(),
@@ -2518,12 +2529,14 @@ mod tests {
             for _ in 0..=FILE_FLUSH_CHECK_EVENTS {
                 tx.send(LogEvent::Flush).unwrap();
             }
+
             file_writer_opt
                 .as_mut()
                 .unwrap()
                 .write("pending file line\n");
             let mut file_flush_due = Instant::now();
             let mut queued_since_check = 0;
+
             let log_contents = || {
                 let entry = std::fs::read_dir(&temp_dir)
                     .unwrap()
@@ -2542,6 +2555,7 @@ mod tests {
                 )
                 .unwrap();
             }
+
             let contents_before_check = log_contents();
             Logger::recv_event(
                 &rx,
@@ -2572,6 +2586,7 @@ mod tests {
             };
 
             let temp_dir = tempdir().expect("Failed to create temporary directory");
+
             let file_config = FileWriterConfig {
                 directory: Some(temp_dir.path().to_str().unwrap().to_string()),
                 ..Default::default()
@@ -2632,6 +2647,7 @@ mod tests {
                 LoggerConfig::from_spec("stdout=Info;fileout=Debug;RiskEngine=Error").unwrap();
 
             let temp_dir = tempdir().expect("Failed to create temporary directory");
+
             let file_config = FileWriterConfig {
                 directory: Some(temp_dir.path().to_str().unwrap().to_string()),
                 ..Default::default()
@@ -2688,6 +2704,7 @@ mod tests {
                     .unwrap();
 
             let temp_dir = tempdir().expect("Failed to create temporary directory");
+
             let file_config = FileWriterConfig {
                 directory: Some(temp_dir.path().to_str().unwrap().to_string()),
                 file_format: Some("json".to_string()),
@@ -2810,10 +2827,12 @@ mod tests {
             assert!(LOGGING_BYPASSED.load(Ordering::Relaxed));
 
             let temp_dir = tempdir().expect("Failed to create temporary directory");
+
             let config = LoggerConfig {
                 fileout_level: LevelFilter::Debug,
                 ..Default::default()
             };
+
             let file_config = FileWriterConfig {
                 directory: Some(temp_dir.path().to_str().unwrap().to_string()),
                 ..Default::default()
@@ -2849,6 +2868,7 @@ mod tests {
             .unwrap();
 
             let temp_dir = tempdir().expect("Failed to create temporary directory");
+
             let file_config = FileWriterConfig {
                 directory: Some(temp_dir.path().to_str().unwrap().to_string()),
                 ..Default::default()
@@ -2947,6 +2967,7 @@ mod tests {
             };
 
             let temp_dir = tempdir().expect("Failed to create temporary directory");
+
             let file_config = FileWriterConfig {
                 directory: Some(temp_dir.path().to_str().unwrap().to_string()),
                 ..Default::default()
@@ -3010,6 +3031,7 @@ mod tests {
                 LoggerConfig::from_spec("stdout=Off;fileout=Debug;DataEngine=Debug").unwrap();
 
             let temp_dir = tempdir().expect("Failed to create temporary directory");
+
             let file_config = FileWriterConfig {
                 directory: Some(temp_dir.path().to_str().unwrap().to_string()),
                 file_format: Some("json".to_string()),
@@ -3102,6 +3124,7 @@ mod tests {
         #[rstest]
         fn test_init_publish_boundary_serializes_guard_acquisition() {
             const MARKER: &str = "init-publish-boundary";
+
             if !in_lifecycle_child(MARKER) {
                 run_lifecycle_child(
                     "test_init_publish_boundary_serializes_guard_acquisition",
@@ -3128,6 +3151,7 @@ mod tests {
                     FileWriterConfig::default(),
                 )
             });
+
             publish_reached_rx
                 .recv()
                 .expect("initializer must reach the install/publish boundary");
@@ -3149,10 +3173,12 @@ mod tests {
                 .join()
                 .expect("initializer thread must not panic")
                 .expect("initialization must succeed");
+
             let TestGuardAcquire::Acquired(Some(second_guard)) = LogGuard::try_new_for_test()
             else {
                 panic!("publication must release the lifecycle mutex and expose a valid guard");
             };
+
             drop((init_guard, second_guard));
             logging_shutdown();
         }
@@ -3194,6 +3220,7 @@ mod tests {
                         .expect("every concurrent initialization must return a guard")
                 })
                 .collect::<Vec<_>>();
+
             logging_sync_to_disk().expect("logging sync must succeed after concurrent init");
             drop(guards);
             logging_shutdown();
@@ -3202,6 +3229,7 @@ mod tests {
         #[rstest]
         fn test_sequential_init_reuses_live_worker_and_original_file() {
             const MARKER: &str = "sequential-init";
+
             if !in_lifecycle_child(MARKER) {
                 run_lifecycle_child(
                     "test_sequential_init_reuses_live_worker_and_original_file",
@@ -3211,11 +3239,13 @@ mod tests {
             }
 
             let temp_dir = tempdir().expect("temporary directory must be created");
+
             let config = LoggerConfig {
                 stdout_level: LevelFilter::Off,
                 fileout_level: LevelFilter::Info,
                 ..Default::default()
             };
+
             let file_config = FileWriterConfig {
                 directory: Some(temp_dir.path().to_str().unwrap().to_string()),
                 ..Default::default()
@@ -3478,7 +3508,9 @@ mod tests {
                 bypass_logging: false,
                 ..Default::default()
             };
+
             let temp_dir = tempdir().expect("Failed to create temporary directory");
+
             let file_config = FileWriterConfig {
                 directory: Some(temp_dir.path().to_str().unwrap().to_string()),
                 ..Default::default()

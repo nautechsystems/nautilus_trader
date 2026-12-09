@@ -194,7 +194,6 @@ fn test_default_and_custom_callbacks() {
 
     let events = clock.advance_time(clock.timestamp_ns() + DurationNanos::new(1000), true);
     let handlers = clock.match_handlers(events);
-
     for handler in handlers {
         handler.callback.call(handler.event);
     }
@@ -227,7 +226,6 @@ fn test_timer_with_rust_local_callback() {
 
     let events = clock.advance_time(clock.timestamp_ns() + DurationNanos::new(1000), true);
     let handlers = clock.match_handlers(events);
-
     for handler in handlers {
         handler.callback.call(handler.event);
     }
@@ -1354,7 +1352,6 @@ fn test_cancel_and_reschedule_same_name(mut test_clock: VirtualClock) {
 #[rstest]
 fn test_multiple_timers_same_timestamp_all_fire(mut test_clock: VirtualClock) {
     let fire_time = test_clock.timestamp_ns() + DurationNanos::new(1000);
-
     for i in 0..5 {
         test_clock
             .set_time_alert_ns(&format!("timer_{i}"), fire_time, None, None)
@@ -2383,6 +2380,7 @@ fn test_timer_schedule_shared_source_has_independent_occurrence_indices(
         )
         .unwrap(),
     );
+
     test_clock
         .set_timer_schedule("one", schedule.clone(), None, None, None, None)
         .unwrap();

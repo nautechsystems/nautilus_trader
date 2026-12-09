@@ -52,6 +52,7 @@ impl<T> BoundedVecDeque<T> {
         if self.inner.len() >= self.capacity {
             self.inner.pop_back();
         }
+
         self.inner.push_front(item);
     }
 
@@ -91,6 +92,7 @@ impl<T> BoundedVecDeque<T> {
     /// Panics if `index` is greater than the number of elements.
     pub(super) fn insert(&mut self, index: usize, item: T) {
         self.inner.insert(index, item);
+
         if self.inner.len() > self.capacity {
             self.inner.pop_back();
         }
@@ -209,7 +211,6 @@ mod tests {
     #[rstest]
     fn test_capacity_one_always_holds_latest() {
         let mut deque = BoundedVecDeque::new(1);
-
         for i in 1..=100 {
             deque.push_front(i);
             assert_eq!(deque.len(), 1);
@@ -221,7 +222,6 @@ mod tests {
     fn test_len_never_exceeds_capacity_under_sustained_load() {
         let capacity = 50;
         let mut deque = BoundedVecDeque::new(capacity);
-
         for i in 0..10_000 {
             deque.push_front(i);
             assert!(

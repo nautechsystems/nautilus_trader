@@ -426,6 +426,7 @@ impl<T> BatchView<T> {
     #[must_use]
     pub fn full(data: Arc<Vec<T>>) -> Self {
         let len = data.len();
+
         Self {
             data,
             range: 0..len,
@@ -452,6 +453,7 @@ impl<T> BatchView<T> {
     pub fn slice(&self, start: usize, end: usize) -> Self {
         assert!(start <= end, "invalid batch slice range");
         assert!(end <= self.len(), "batch slice range exceeds view length");
+
         Self {
             data: Arc::clone(&self.data),
             range: (self.range.start + start)..(self.range.start + end),
@@ -1473,6 +1475,7 @@ mod tests {
             matches!(&batches[0], DataBatch::BookDeltas(rows) if rows.len() == 1 && rows[0].deltas == vec![delta])
         );
     }
+
     #[rstest]
     fn test_batch_view_make_mut_reuses_unshared_backing() {
         let mut view = BatchView::new(Arc::new(vec![9, 3, 1, 2, 8]), 1..4);

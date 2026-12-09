@@ -153,7 +153,6 @@ impl AccountBalance {
     ) -> CorrectnessResult<Self> {
         let total = Money::from_decimal(total, currency)?;
         let free = Money::from_decimal(free, currency)?;
-
         let clamped_free = if total.is_negative() {
             free
         } else {
@@ -189,7 +188,6 @@ impl AccountBalance {
         }
 
         let currency = total.currency;
-
         let clamped_locked = if total.is_negative() {
             locked
         } else {
@@ -227,6 +225,7 @@ impl Serialize for WalletAccountBalances<'_> {
         for balance in self.balances {
             sequence.serialize_element(&WalletAccountBalance(balance))?;
         }
+
         sequence.end()
     }
 }
@@ -394,6 +393,7 @@ fn minor_units(money: Money) -> Result<String, String> {
             money.currency.precision
         ));
     }
+
     Ok((raw / scale).to_string())
 }
 
@@ -406,18 +406,21 @@ fn money_from_minor_units(value: &str, currency: Currency) -> Result<Money, Stri
         .parse::<i128>()
         .map_err(|e| format!("Invalid wallet money minor units '{value}': {e}"))?;
     let scale = raw_per_minor(currency.precision);
+
     let raw = minor.checked_mul(scale).ok_or_else(|| {
         format!(
             "Wallet money minor units {minor} overflow at currency precision {}",
             currency.precision
         )
     })?;
+
     let raw = MoneyRaw::try_from(raw).map_err(|e| {
         format!(
             "Wallet money minor units {minor} exceed the raw range at currency precision {}: {e}",
             currency.precision
         )
     })?;
+
     Money::from_raw_checked(raw, currency).map_err(|e| e.to_string())
 }
 
@@ -737,6 +740,7 @@ mod tests {
     fn test_account_balance_new_with_currency_mismatch_panics() {
         let usd = Currency::USD();
         let eur = Currency::EUR();
+
         let _ = AccountBalance::new(
             Money::new(1000.0, usd),
             Money::new(250.0, eur),
@@ -849,6 +853,7 @@ mod tests {
                 "invariant violated for total={total}, locked={locked}, currency={}",
                 currency.code,
             );
+
             // When total is non-negative, locked must also be non-negative; when total is
             // negative the constructor passes venue values through so locked may be negative too.
             if !balance.total.is_negative() {
@@ -858,6 +863,7 @@ mod tests {
                     balance.locked.raw(),
                 );
             }
+
             assert_eq!(balance.total.currency, currency);
             assert_eq!(balance.locked.currency, currency);
             assert_eq!(balance.free.currency, currency);
@@ -900,6 +906,7 @@ mod tests {
                     balance.free.raw(),
                 );
             }
+
             assert_eq!(balance.total.currency, currency);
             assert_eq!(balance.locked.currency, currency);
             assert_eq!(balance.free.currency, currency);
@@ -1173,6 +1180,7 @@ mod tests {
         let usd = Currency::USD();
         let eur = Currency::EUR();
         let instrument_id = InstrumentId::from("BTCUSDT.COINBASE");
+
         let _ = MarginBalance::new(
             Money::new(5000.0, usd),
             Money::new(20000.0, eur),

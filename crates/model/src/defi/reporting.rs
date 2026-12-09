@@ -57,6 +57,7 @@ impl BlockchainSyncReporter {
         update_interval: u64,
     ) -> Self {
         let now = Instant::now();
+
         Self {
             item,
             start_time: now,

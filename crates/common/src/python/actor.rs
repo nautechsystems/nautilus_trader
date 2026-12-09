@@ -206,6 +206,7 @@ impl ImportableActorConfig {
             let py_value = PyModule::import(py, "json")?.call_method("loads", (json_str,), None)?;
             py_dict.set_item(key, py_value)?;
         }
+
         Ok(py_dict.unbind())
     }
 }
@@ -297,7 +298,6 @@ impl PyDataActorInner {
     fn orders_for_list(&self, order_list: &OrderList) -> anyhow::Result<Vec<OrderAny>> {
         let cache = DataActor::cache(self);
         let mut orders = Vec::with_capacity(order_list.client_order_ids.len());
-
         for client_order_id in &order_list.client_order_ids {
             orders.push(cache.try_order(client_order_id)?);
         }
@@ -309,6 +309,7 @@ impl PyDataActorInner {
         if let Some(py_self) = self.python_instance()? {
             Python::attach(|py| py_self.call_method1(py, "on_data", (data,)))?;
         }
+
         Ok(())
     }
 
@@ -316,6 +317,7 @@ impl PyDataActorInner {
         if let Some(py_self) = self.python_instance()? {
             Python::attach(|py| py_self.call_method1(py, "on_instrument", (instrument,)))?;
         }
+
         Ok(())
     }
 
@@ -323,6 +325,7 @@ impl PyDataActorInner {
         if let Some(py_self) = self.python_instance()? {
             Python::attach(|py| py_self.call_method1(py, "on_historical_data", (data,)))?;
         }
+
         Ok(())
     }
 
@@ -336,6 +339,7 @@ impl PyDataActorInner {
                 py_self.call_method1(py, "on_historical_book_deltas", (py_deltas,))
             })?;
         }
+
         Ok(())
     }
 
@@ -349,6 +353,7 @@ impl PyDataActorInner {
                 py_self.call_method1(py, "on_historical_book_depth", (py_depths,))
             })?;
         }
+
         Ok(())
     }
 
@@ -362,6 +367,7 @@ impl PyDataActorInner {
                 py_self.call_method1(py, "on_historical_quotes", (py_quotes,))
             })?;
         }
+
         Ok(())
     }
 
@@ -375,6 +381,7 @@ impl PyDataActorInner {
                 py_self.call_method1(py, "on_historical_trades", (py_trades,))
             })?;
         }
+
         Ok(())
     }
 
@@ -391,6 +398,7 @@ impl PyDataActorInner {
                 py_self.call_method1(py, "on_historical_funding_rates", (py_rates,))
             })?;
         }
+
         Ok(())
     }
 
@@ -404,6 +412,7 @@ impl PyDataActorInner {
                 py_self.call_method1(py, "on_historical_bars", (py_bars,))
             })?;
         }
+
         Ok(())
     }
 
@@ -420,6 +429,7 @@ impl PyDataActorInner {
                 py_self.call_method1(py, "on_historical_mark_prices", (py_prices,))
             })?;
         }
+
         Ok(())
     }
 
@@ -436,6 +446,7 @@ impl PyDataActorInner {
                 py_self.call_method1(py, "on_historical_index_prices", (py_prices,))
             })?;
         }
+
         Ok(())
     }
 
@@ -762,6 +773,7 @@ pub fn register_python_exec_algorithm_endpoint(exec_algorithm_id: ExecAlgorithmI
             log::error!("Error executing command on Python algorithm {actor_id}: {e}");
         }
     });
+
     msgbus::register_any(endpoint.into(), handler);
 }
 
@@ -4258,6 +4270,7 @@ class PreparedActor(DataActor):
         let handler = ShareableMessageHandler::from_typed(move |d: &CustomData| {
             received_clone.borrow_mut().push(d.clone());
         });
+
         msgbus::subscribe_any(topic.into(), handler, None);
 
         actor.py_publish_data(&data.data_type, &data).unwrap();
@@ -4288,11 +4301,13 @@ class PreparedActor(DataActor):
         // `CustomData`-aware subscribers pick them up. Downcast inside the handler.
         let received: Rc<RefCell<Vec<Signal>>> = Rc::new(RefCell::new(Vec::new()));
         let received_clone = received.clone();
+
         let handler = ShareableMessageHandler::from_typed(move |data: &CustomData| {
             if let Some(sig) = data.data.as_any().downcast_ref::<Signal>() {
                 received_clone.borrow_mut().push(sig.clone());
             }
         });
+
         let pattern: crate::msgbus::MStr<Pattern> = "data.Signal*".to_string().into();
         msgbus::subscribe_any(pattern, handler, None);
 
@@ -4338,11 +4353,13 @@ class PreparedActor(DataActor):
 
         let received: Rc<RefCell<Vec<Signal>>> = Rc::new(RefCell::new(Vec::new()));
         let received_clone = received.clone();
+
         let handler = ShareableMessageHandler::from_typed(move |data: &CustomData| {
             if let Some(sig) = data.data.as_any().downcast_ref::<Signal>() {
                 received_clone.borrow_mut().push(sig.clone());
             }
         });
+
         let pattern: crate::msgbus::MStr<Pattern> = "data.Signal*".to_string().into();
         msgbus::subscribe_any(pattern, handler, None);
 
@@ -4428,6 +4445,7 @@ class PreparedActor(DataActor):
                 actor_id: Some(ActorId::from("RETAINED-ACTOR")),
                 ..Default::default()
             }));
+
             rust_actor.set_python_instance(py_actor.bind(py)).unwrap();
             rust_actor.register(trader_id, clock, cache).unwrap();
 
@@ -4455,6 +4473,7 @@ class PreparedActor(DataActor):
                 actor_id: Some(ActorId::from("UNWRAPPED-ACTOR")),
                 ..Default::default()
             }));
+
             rust_actor.register(trader_id, clock, cache).unwrap();
 
             let error = rust_actor
@@ -4890,7 +4909,6 @@ class CapturingActor:
         pyo3::Python::initialize();
 
         let mut actor = create_registered_actor(clock, cache, trader_id);
-
         pyo3::Python::attach(|py| {
             let result = actor.py_subscribe_book_at_interval(
                 py,
@@ -4941,7 +4959,6 @@ class CapturingActor:
         pyo3::Python::initialize();
 
         let mut actor = create_registered_actor(clock, cache, trader_id);
-
         Python::attach(|py| {
             actor
                 .py_subscribe_book_depth(
@@ -5010,6 +5027,7 @@ class CapturingActor:
             let (first, second, key) = if variant == "Bars" {
                 let first = BarType::from_str("AUD/USD.SIM-1-MINUTE-LAST-EXTERNAL").unwrap();
                 let second = BarType::from_str("NZD/USD.SIM-5-MINUTE-LAST-EXTERNAL").unwrap();
+
                 (
                     first.into_py_any(py).unwrap(),
                     second.into_py_any(py).unwrap(),
@@ -5238,6 +5256,7 @@ class CapturingActor:
 
     fn sample_quote() -> QuoteTick {
         let instrument = sample_instrument();
+
         QuoteTick::new(
             instrument.id,
             Price::from("1.00000"),
@@ -5251,6 +5270,7 @@ class CapturingActor:
 
     fn sample_trade() -> TradeTick {
         let instrument = sample_instrument();
+
         TradeTick::new(
             instrument.id,
             Price::from("1.00000"),
@@ -5266,6 +5286,7 @@ class CapturingActor:
         let instrument = sample_instrument();
         let bar_type =
             BarType::from_str(&format!("{}-1-MINUTE-LAST-INTERNAL", instrument.id)).unwrap();
+
         Bar::new(
             bar_type,
             Price::from("1.00000"),
@@ -5400,6 +5421,7 @@ class CapturingActor:
     #[cfg(feature = "defi")]
     fn sample_pool_components() -> (Arc<Chain>, Arc<Dex>, Pool) {
         let chain = Arc::new(Chain::new(Blockchain::Ethereum, 1));
+
         let dex = Arc::new(Dex::new(
             Chain::new(Blockchain::Ethereum, 1),
             DexType::UniswapV3,
@@ -5412,6 +5434,7 @@ class CapturingActor:
             "Burn",
             "Collect",
         ));
+
         let token0 = Token::new(
             chain.clone(),
             "0xa0b86a33e6441c8c06dd7b111a8c4e82e2b2a5e1"
@@ -5421,6 +5444,7 @@ class CapturingActor:
             "USD Coin".into(),
             6,
         );
+
         let token1 = Token::new(
             chain.clone(),
             "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
@@ -5430,6 +5454,7 @@ class CapturingActor:
             "Wrapped Ether".into(),
             18,
         );
+
         let pool_address = "0x8ad599c3A0ff1De082011EFDDc58f1908eb6e6D8"
             .parse()
             .unwrap();
@@ -5456,6 +5481,7 @@ class CapturingActor:
     #[cfg(feature = "defi")]
     fn sample_pool_swap() -> PoolSwap {
         let (chain, dex, pool) = sample_pool_components();
+
         PoolSwap::new(
             chain,
             dex,
@@ -5484,6 +5510,7 @@ class CapturingActor:
     #[cfg(feature = "defi")]
     fn sample_pool_liquidity_update() -> PoolLiquidityUpdate {
         let (chain, dex, pool) = sample_pool_components();
+
         PoolLiquidityUpdate::new(
             chain,
             dex,
@@ -5515,6 +5542,7 @@ class CapturingActor:
     #[cfg(feature = "defi")]
     fn sample_pool_fee_collect() -> PoolFeeCollect {
         let (chain, dex, pool) = sample_pool_components();
+
         PoolFeeCollect::new(
             chain,
             dex,
@@ -5539,6 +5567,7 @@ class CapturingActor:
     #[cfg(feature = "defi")]
     fn sample_pool_flash() -> PoolFlash {
         let (chain, dex, pool) = sample_pool_components();
+
         PoolFlash::new(
             chain,
             dex,
@@ -6993,6 +7022,7 @@ class IndicatorEventActor:
                 .unwrap();
 
             let client_id = ClientId::new("TEST");
+
             let quotes_response = QuotesResponse::new(
                 UUID4::new(),
                 client_id,
@@ -7003,6 +7033,7 @@ class IndicatorEventActor:
                 UnixNanos::default(),
                 None,
             );
+
             let trades_response = TradesResponse::new(
                 UUID4::new(),
                 client_id,
@@ -7013,6 +7044,7 @@ class IndicatorEventActor:
                 UnixNanos::default(),
                 None,
             );
+
             let bars_response = BarsResponse::new(
                 UUID4::new(),
                 client_id,
@@ -7376,6 +7408,7 @@ class IndicatorEventActor:
                         .on_historical_book_deltas(&expected)
                 },
             );
+
             let actual = py_actor
                 .call_method1(py, "last_call_args", ("on_historical_book_deltas",))
                 .unwrap()
@@ -7418,6 +7451,7 @@ class IndicatorEventActor:
                         .on_historical_book_depth(&expected)
                 },
             );
+
             let actual = py_actor
                 .call_method1(py, "last_call_args", ("on_historical_book_depth",))
                 .unwrap()
@@ -7540,6 +7574,7 @@ class IndicatorEventActor:
                 stub_custom_data(2, 84, None, None),
             ];
             let scalar = stub_custom_data(3, 126, None, None);
+
             let scalar_response = CustomDataResponse::new(
                 UUID4::new(),
                 client_id,

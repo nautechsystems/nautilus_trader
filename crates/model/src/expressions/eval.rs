@@ -83,7 +83,6 @@ impl CompiledExpression {
         let mut sp: usize = 0;
         let mut locals = [0.0_f64; MAX_LOCALS];
         let mut pc = 0;
-
         while pc < self.code.len() {
             if let Some(ref mut t) = trace {
                 t.push(pc);
@@ -97,6 +96,7 @@ impl CompiledExpression {
                 }
                 Instruction::PushBool(v) => {
                     debug_assert!(sp < MAX_STACK, "stack overflow at pc={pc}");
+
                     stack[sp] = if *v { 1.0 } else { 0.0 };
                     sp += 1;
                 }
@@ -149,7 +149,6 @@ impl CompiledExpression {
                         "jump target {target} out of bounds"
                     );
                     sp -= 1;
-
                     if stack[sp] == 0.0 {
                         pc = *target;
                         continue;
@@ -329,7 +328,6 @@ impl<'a> Compiler<'a> {
                 }
                 Statement::Expr(expr) => {
                     let expr_type = self.compile_expr(expr)?;
-
                     if is_value_position(index) {
                         result_type = expr_type;
                     } else {
@@ -459,6 +457,7 @@ impl<'a> Compiler<'a> {
                         right: right_type,
                     });
                 }
+
                 self.code
                     .push(Instruction::Binary(to_binary_instruction(op)));
                 self.pop_n(1);
@@ -495,8 +494,8 @@ impl<'a> Compiler<'a> {
                 name: name.to_string(),
             });
         };
-        let builtin_name = builtin.name();
 
+        let builtin_name = builtin.name();
         if builtin == Builtin::If {
             return self.compile_if(args);
         }
@@ -514,10 +513,10 @@ impl<'a> Compiler<'a> {
             }
             Builtin::Min | Builtin::Max => {
                 ensure_min_arg_count(builtin_name, args.len(), 1)?;
-
                 for arg_type in &arg_types {
                     ensure_type(*arg_type, ValueType::Number, builtin_name)?;
                 }
+
                 ValueType::Number
             }
             Builtin::If => unreachable!("handled above"),
@@ -605,6 +604,7 @@ impl<'a> Compiler<'a> {
                     right: value_type,
                 });
             }
+
             return Ok(local.slot);
         }
 
@@ -1109,9 +1109,11 @@ mod tests {
         b.add(1, "AUD/USD.SIM").unwrap();
 
         let compiled = compile_numeric("if(x > 0, AUD/USD.SIM / x, 42)", &b).unwrap();
+
         let skipped_index = find_instruction_index(&compiled, |instruction| {
             matches!(instruction, Instruction::LoadInput(1))
         });
+
         let (value, trace) = compiled.eval_number_trace(&[0.0, 99.0]).unwrap();
 
         assert_eq!(value, 42.0);
@@ -1125,9 +1127,11 @@ mod tests {
         b.add(1, "AUD/USD.SIM").unwrap();
 
         let compiled = compile("x > 0 && AUD/USD.SIM > 0", &b).unwrap();
+
         let skipped_index = find_instruction_index(&compiled, |instruction| {
             matches!(instruction, Instruction::LoadInput(1))
         });
+
         let (value, trace) = compiled.eval_number_trace(&[0.0, 99.0]).unwrap();
 
         assert_eq!(value, 0.0);
@@ -1141,9 +1145,11 @@ mod tests {
         b.add(1, "AUD/USD.SIM").unwrap();
 
         let compiled = compile("x > 0 || AUD/USD.SIM > 0", &b).unwrap();
+
         let skipped_index = find_instruction_index(&compiled, |instruction| {
             matches!(instruction, Instruction::LoadInput(1))
         });
+
         let (value, trace) = compiled.eval_number_trace(&[5.0, 99.0]).unwrap();
 
         assert_eq!(value, 1.0);

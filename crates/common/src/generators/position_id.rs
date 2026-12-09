@@ -240,7 +240,6 @@ mod tests {
         // within STRATEGY_AND_COUNT_RESERVE.
         generator.generate(StrategyId::from("S-001"), false);
         let capacity_after_warmup = generator.buf.capacity();
-
         for tag in ["S-002", "S-003", "STRATEGY-LONGER-001"] {
             generator.generate(StrategyId::from(tag), false);
         }

@@ -242,7 +242,6 @@ mod tests {
         let mut endpoints = EndpointMap::<String>::new();
         let received = Rc::new(RefCell::new(Vec::new()));
         let received_clone = received.clone();
-
         let handler = TypedHandler::from(move |msg: &String| {
             received_clone.borrow_mut().push(msg.clone());
         });
@@ -261,7 +260,6 @@ mod tests {
         let mut endpoints = EndpointMap::<i32>::new();
         let received = Rc::new(RefCell::new(Vec::new()));
         let received_clone = received.clone();
-
         let handler = TypedHandler::from(move |msg: &i32| {
             received_clone.borrow_mut().push(*msg);
         });
@@ -283,7 +281,6 @@ mod tests {
         let mut endpoints = EndpointMap::<String>::new();
         let received = Rc::new(RefCell::new(Vec::new()));
         let received_clone = received.clone();
-
         let handler = TypedHandler::from(move |msg: &String| {
             received_clone.borrow_mut().push(msg.clone());
         });
@@ -365,7 +362,6 @@ mod tests {
         let mut endpoints = IntoEndpointMap::<String>::new();
         let received = Rc::new(RefCell::new(Vec::new()));
         let received_clone = received.clone();
-
         let handler = TypedIntoHandler::from(move |msg: String| {
             received_clone.borrow_mut().push(msg);
         });

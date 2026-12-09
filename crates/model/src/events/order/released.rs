@@ -297,6 +297,7 @@ impl OrderEvent for OrderReleased {
     fn ts_init(&self) -> UnixNanos {
         self.ts_init
     }
+
     fn causation_id(&self) -> Option<UUID4> {
         self.causation_id
     }
@@ -328,6 +329,7 @@ mod tests {
             UnixNanos::from(111_222_333_444_555_666_u64),
             UnixNanos::from(777_888_999_111_222_333_u64),
         );
+
         event.causation_id = Some(UUID4::new());
         event
     }

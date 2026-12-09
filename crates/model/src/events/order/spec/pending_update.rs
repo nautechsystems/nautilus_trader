@@ -54,6 +54,7 @@ impl<S: order_pending_update_spec_builder::IsComplete> OrderPendingUpdateSpecBui
     #[must_use]
     pub fn build(self) -> OrderPendingUpdate {
         let spec = self.into_spec();
+
         OrderPendingUpdate::new(
             spec.trader_id,
             spec.strategy_id,

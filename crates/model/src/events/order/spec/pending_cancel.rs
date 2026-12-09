@@ -54,6 +54,7 @@ impl<S: order_pending_cancel_spec_builder::IsComplete> OrderPendingCancelSpecBui
     #[must_use]
     pub fn build(self) -> OrderPendingCancel {
         let spec = self.into_spec();
+
         OrderPendingCancel::new(
             spec.trader_id,
             spec.strategy_id,

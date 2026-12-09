@@ -158,12 +158,12 @@ impl Cache {
     /// backing reports a DeFi currency integrity error.
     pub fn snapshot_position(&mut self, position: &Position) -> anyhow::Result<()> {
         let (blob_ref, snapshot) = self.build_position_snapshot(position);
-
         let encoded = if self.database.is_some() {
             Some(self.persist_position_snapshot(&blob_ref, &snapshot)?)
         } else {
             None
         };
+
         self.store_position_snapshot(position.id, snapshot, encoded);
 
         Ok(())
@@ -405,7 +405,6 @@ impl Cache {
         open_only: Option<bool>,
     ) -> anyhow::Result<()> {
         let open_only = open_only.unwrap_or(true);
-
         if open_only && !position.is_open() {
             return Ok(());
         }
@@ -500,7 +499,6 @@ impl Cache {
         };
 
         let mut results: Vec<Position> = frames.map(|frame| frame.position.clone()).collect();
-
         if let Some(aid) = account_id {
             results.retain(|p| p.account_id == *aid);
         }

@@ -91,6 +91,7 @@ fn bench_fill_apply(c: &mut Criterion) {
                 );
             },
         );
+
         group.bench_with_input(
             BenchmarkId::new("historical_duplicate_last", count),
             &(position, last),
@@ -146,6 +147,7 @@ fn bench_carried_replay(c: &mut Criterion) {
                 b.iter(|| black_box(black_box(position).requires_replay_state()));
             },
         );
+
         group.bench_with_input(
             BenchmarkId::new("requires_cold", count),
             &position,
@@ -157,6 +159,7 @@ fn bench_carried_replay(c: &mut Criterion) {
                 );
             },
         );
+
         group.bench_with_input(
             BenchmarkId::new("apply_warm", count),
             &position,
@@ -175,6 +178,7 @@ fn bench_carried_replay(c: &mut Criterion) {
                 );
             },
         );
+
         group.bench_with_input(
             BenchmarkId::new("snapshot", count),
             &position,
@@ -182,6 +186,7 @@ fn bench_carried_replay(c: &mut Criterion) {
                 b.iter(|| black_box(position.clone_for_snapshot()));
             },
         );
+
         group.bench_with_input(
             BenchmarkId::new("transfer_warm", count),
             &position,
@@ -193,10 +198,12 @@ fn bench_carried_replay(c: &mut Criterion) {
                         assert!(prior.is_closed());
                         prior.replay_events.reserve(1);
                         assert!(!prior.has_replay_trade_id(TradeId::from("NOT-IN-HISTORY")));
+
                         let next = Position::new(
                             &instrument(),
                             fill(count + 3, OrderSide::Buy, Quantity::from(1)),
                         );
+
                         (prior, next)
                     },
                     |(prior, next)| {
@@ -207,6 +214,7 @@ fn bench_carried_replay(c: &mut Criterion) {
                 );
             },
         );
+
         let mut virtual_position = position.clone();
         virtual_position.id = PositionId::from("P-BENCH");
         assert!(virtual_position.requires_replay_state());
@@ -342,7 +350,6 @@ fn position_with_fills(count: usize) -> (Position, OrderFilled) {
     let opening = fill(0, OrderSide::Buy, Quantity::from(1));
     let first = opening.clone();
     let mut position = Position::new(&instrument, opening);
-
     for index in 1..count {
         position.apply(&fill(index, OrderSide::Buy, Quantity::from(1)));
     }

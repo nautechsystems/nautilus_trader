@@ -267,6 +267,7 @@ impl YieldCurve {
             ts_event.into(),
             ts_init.into(),
         );
+
         curve.validate().map_err(to_pyvalue_err)?;
         Ok(curve)
     }

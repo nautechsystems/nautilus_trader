@@ -230,6 +230,7 @@ mod tests {
         else {
             panic!("expected a predicate violation, was {result:?}");
         };
+
         assert_eq!(
             message,
             "`linked_order_ids` is required for contingent orders"
@@ -246,6 +247,7 @@ mod tests {
         else {
             panic!("expected a predicate violation, was {result:?}");
         };
+
         assert_eq!(
             message,
             "`exec_spawn_id` is required when `exec_algorithm_id` is set"

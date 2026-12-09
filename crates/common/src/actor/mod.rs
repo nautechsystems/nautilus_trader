@@ -184,10 +184,13 @@ pub fn clear_callbacks() -> Result<(), CallbackDispatchError> {
 pub trait Actor: Any + Debug {
     /// The unique identifier for the actor.
     fn id(&self) -> Ustr;
+
     /// Handles the `msg`.
     fn handle(&mut self, msg: &dyn Any);
+
     /// Returns a reference to `self` as `Any`, for downcasting support.
     fn as_any(&self) -> &dyn Any;
+
     /// Returns a mutable reference to `self` as `Any`, for downcasting support.
     ///
     /// Default implementation simply coerces `&mut Self` to `&mut dyn Any`.

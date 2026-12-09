@@ -620,6 +620,7 @@ impl MessageBus {
         if let Some(external_egress) = self.external_egress.take() {
             external_egress.borrow_mut().close();
         }
+
         self.has_external_streams = false;
         self.has_backing = false;
         HAS_EXTERNAL_EGRESS.with(|flag| flag.set(false));
@@ -763,6 +764,7 @@ impl MessageBus {
         if let Some(external_egress) = self.external_egress.take() {
             external_egress.borrow_mut().close();
         }
+
         self.has_external_streams = false;
         self.has_backing = false;
         HAS_EXTERNAL_EGRESS.with(|flag| flag.set(false));
@@ -835,7 +837,6 @@ impl MessageBus {
         } else {
             let mut matches = self.find_topic_matches(topic);
             matches.sort_by(Subscription::delivery_order);
-
             for sub in &matches {
                 buf.push(sub.handler.clone());
             }
@@ -882,7 +883,6 @@ impl MessageBus {
             .retain(|s| !(s.pattern == pattern && s.handler_id == handler_id));
 
         let removed = self.subscriptions.len() < count_before;
-
         if removed {
             log::debug!("Handler for pattern '{pattern}' was removed");
         } else {
@@ -949,11 +949,13 @@ mod tests {
         let handler = get_stub_shareable_handler(Some(Ustr::from("handler-b")));
         let base = Subscription::new("pattern-b".into(), handler.clone(), Some(1));
         let different_priority = Subscription::new("pattern-b".into(), handler, Some(2));
+
         let different_pattern = Subscription::new(
             "pattern-a".into(),
             get_stub_shareable_handler(Some(Ustr::from("handler-b"))),
             Some(1),
         );
+
         let different_handler = Subscription::new(
             "pattern-b".into(),
             get_stub_shareable_handler(Some(Ustr::from("handler-a"))),
@@ -1612,6 +1614,7 @@ mod tests {
 
         fn unsubscribe(&mut self, pattern: &str, handler_id: &str) -> bool {
             let subscription = (pattern.to_string(), handler_id.to_string());
+
             if let Some(idx) = self.subscriptions.iter().position(|s| s == &subscription) {
                 self.subscriptions.remove(idx);
                 true
@@ -1627,7 +1630,6 @@ mod tests {
 
         fn matching_subscriptions(&self, topic: &str) -> Vec<(String, String)> {
             let topic = topic.into();
-
             self.subscriptions
                 .iter()
                 .filter(|(pat, _)| is_matching_backtracking(topic, pat.into()))
@@ -1665,7 +1667,6 @@ mod tests {
         let num_operations = 50_000;
         for op_num in 0..num_operations {
             let operation = rng.random_range(0..4);
-
             match operation {
                 // Subscribe
                 0 => {

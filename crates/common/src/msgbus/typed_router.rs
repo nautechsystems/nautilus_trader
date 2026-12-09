@@ -204,7 +204,6 @@ impl<T: 'static> TopicRouter<T> {
         );
 
         let handler_id = handler.id();
-
         if self.subscriptions.swap_remove(&(pattern, handler_id)) {
             // Must clear entire cache since swap_remove() can move an index
             self.topic_cache.clear();
@@ -272,7 +271,6 @@ impl<T: 'static> TopicRouter<T> {
             .entry(topic)
             .or_insert_with(|| Self::find_matches(subscriptions, topic));
         let subscriptions = subscriptions.as_slice();
-
         for &idx in indices.iter() {
             subscriptions[idx].handler.handle(message);
         }
@@ -328,7 +326,6 @@ impl<T: 'static> TopicRouter<T> {
             .entry(topic)
             .or_insert_with(|| Self::find_matches(subscriptions, topic));
         let subscriptions = subscriptions.as_slice();
-
         for &idx in indices.iter() {
             buf.push(subscriptions[idx].handler.clone());
         }
@@ -381,11 +378,13 @@ mod tests {
         let handler = TypedHandler::from_with_id("handler-b", |_: &i32| {});
         let base = TypedSubscription::new("pattern-b".into(), handler.clone(), Some(1));
         let different_priority = TypedSubscription::new("pattern-b".into(), handler, Some(2));
+
         let different_pattern = TypedSubscription::new(
             "pattern-a".into(),
             TypedHandler::from_with_id("handler-b", |_: &i32| {}),
             Some(1),
         );
+
         let different_handler = TypedSubscription::new(
             "pattern-b".into(),
             TypedHandler::from_with_id("handler-a", |_: &i32| {}),
@@ -422,7 +421,6 @@ mod tests {
         let mut router = TopicRouter::<String>::new();
         let received = Rc::new(RefCell::new(Vec::new()));
         let received_clone = received.clone();
-
         let handler = TypedHandler::from(move |msg: &String| {
             received_clone.borrow_mut().push(msg.clone());
         });
@@ -445,14 +443,17 @@ mod tests {
         let low = TypedHandler::from_with_id("handler-z", move |_: &i32| {
             low_order.borrow_mut().push("low-z");
         });
+
         let exact_b_order = order.clone();
         let exact_b = TypedHandler::from_with_id("handler-b", move |_: &i32| {
             exact_b_order.borrow_mut().push("exact-b");
         });
+
         let exact_a_order = order.clone();
         let exact_a = TypedHandler::from_with_id("handler-a", move |_: &i32| {
             exact_a_order.borrow_mut().push("exact-a");
         });
+
         let wildcard_b_order = order.clone();
         let wildcard_b = TypedHandler::from_with_id("handler-b", move |_: &i32| {
             wildcard_b_order.borrow_mut().push("wildcard-b");
@@ -487,7 +488,6 @@ mod tests {
         let mut router = TopicRouter::<String>::new();
         let received = Rc::new(RefCell::new(Vec::new()));
         let received_clone = received.clone();
-
         let handler = TypedHandler::from_with_id("test-handler", move |msg: &String| {
             received_clone.borrow_mut().push(msg.clone());
         });
@@ -524,7 +524,6 @@ mod tests {
         let mut router = TopicRouter::<String>::new();
         let received = Rc::new(RefCell::new(Vec::new()));
         let received_clone = received.clone();
-
         let handler = TypedHandler::from(move |msg: &String| {
             received_clone.borrow_mut().push(msg.clone());
         });
@@ -582,6 +581,7 @@ mod tests {
         let handler2 = TypedHandler::from_with_id("h2", move |_: &i32| {
             *r2.borrow_mut() += 10;
         });
+
         router.subscribe("data.*".into(), handler2, 0);
 
         // Publish again - both handlers should receive
@@ -599,6 +599,7 @@ mod tests {
         let early_handler = TypedHandler::from_with_id("early", move |msg: &String| {
             early_clone.borrow_mut().push(msg.clone());
         });
+
         router.subscribe("data.*.POLYMARKET.*".into(), early_handler, 0);
 
         router.publish(topic, &"ONE".to_string());
@@ -608,6 +609,7 @@ mod tests {
         let late_handler = TypedHandler::from_with_id("late", move |msg: &String| {
             late_clone.borrow_mut().push(msg.clone());
         });
+
         router.subscribe("data.instrument.POLYMARKET.*".into(), late_handler, 0);
 
         router.publish(topic, &"TWO".to_string());
@@ -758,6 +760,7 @@ mod tests {
         let handler_a = TypedHandler::from_with_id("ha", move |_: &i32| {
             *ca.borrow_mut() += 1;
         });
+
         let handler_a_id = Ustr::from("ha");
 
         let cb = count_b.clone();
@@ -796,6 +799,7 @@ mod tests {
         let handler_own = TypedHandler::from_with_id("strategy", move |_: &i32| {
             *co.borrow_mut() += 1;
         });
+
         let own_id = Ustr::from("strategy");
 
         let cother = count_other.clone();

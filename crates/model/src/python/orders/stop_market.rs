@@ -420,9 +420,11 @@ impl StopMarketOrder {
         let trigger_type = get_required_parsed(values, "trigger_type", |s| {
             s.parse::<TriggerType>().map_err(|e| e.to_string())
         })?;
+
         let time_in_force = get_required_parsed(values, "time_in_force", |s| {
             s.parse::<TimeInForce>().map_err(|e| e.to_string())
         })?;
+
         let reduce_only = get_required::<bool>(values, "is_reduce_only")?;
         let quote_quantity = get_required::<bool>(values, "is_quote_quantity")?;
         let expire_time = get_optional::<u64>(values, "expire_time_ns")?.map(UnixNanos::from);
@@ -432,9 +434,11 @@ impl StopMarketOrder {
         let emulation_trigger = get_optional_parsed(values, "emulation_trigger", |s| {
             s.parse::<TriggerType>().map_err(|e| e.to_string())
         })?;
+
         let trigger_instrument_id = get_optional_parsed(values, "trigger_instrument_id", |s| {
             s.parse::<InstrumentId>().map_err(|e| e.to_string())
         })?;
+
         let contingency_type = get_optional_parsed(values, "contingency_type", |s| {
             s.parse::<ContingencyType>().map_err(|e| e.to_string())
         })?;
@@ -459,6 +463,7 @@ impl StopMarketOrder {
         let exec_algorithm_id = get_optional_parsed(values, "exec_algorithm_id", |s| {
             ExecAlgorithmId::new_checked(s).map_err(|e| e.to_string())
         })?;
+
         let exec_algorithm_params =
             get_optional::<IndexMap<String, String>>(values, "exec_algorithm_params")?
                 .map(str_indexmap_to_ustr);
@@ -466,6 +471,7 @@ impl StopMarketOrder {
         let exec_spawn_id = get_optional_parsed(values, "exec_spawn_id", |s| {
             ClientOrderId::new_checked(s).map_err(|e| e.to_string())
         })?;
+
         let tags = get_optional::<Vec<String>>(values, "tags")?
             .map(|vec| vec.iter().map(|s| Ustr::from(s)).collect());
         let init_id = get_required_parsed(values, "init_id", |s| s.parse::<UUID4>())?;
@@ -599,6 +605,7 @@ impl StopMarketOrder {
                     .collect::<IndexMap<String, String>>()
             }),
         )?;
+
         self.exec_spawn_id.map_or_else(
             || dict.set_item("exec_spawn_id", py.None()),
             |x| dict.set_item("exec_spawn_id", x.to_string()),

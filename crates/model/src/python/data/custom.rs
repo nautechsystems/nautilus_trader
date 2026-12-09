@@ -39,6 +39,7 @@ impl CustomData {
         if let Some(arc) = try_extract_from_py(type_name, data) {
             return Ok(Self::new(arc, data_type));
         }
+
         let wrapper = PythonCustomDataWrapper::new(py, data)?;
         Ok(Self::new(std::sync::Arc::new(wrapper), data_type))
     }

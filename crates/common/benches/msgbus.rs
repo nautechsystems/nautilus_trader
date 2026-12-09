@@ -144,6 +144,7 @@ impl AnyTopicRouter {
                 handlers.push(handler.clone());
             }
         }
+
         self.subscriptions.push((pattern, handler));
     }
 
@@ -176,6 +177,7 @@ fn bench_noop_dispatch(c: &mut Criterion) {
         let handler = NoopAnyHandler {
             id: Ustr::from("noop"),
         };
+
         b.iter(|| handler.handle(black_box(&quote as &dyn Any)));
     });
 
@@ -183,6 +185,7 @@ fn bench_noop_dispatch(c: &mut Criterion) {
         let handler = NoopTypedHandler {
             id: Ustr::from("noop"),
         };
+
         b.iter(|| handler.handle(black_box(&quote)));
     });
 
@@ -190,6 +193,7 @@ fn bench_noop_dispatch(c: &mut Criterion) {
         let handler = TypedHandler::new(NoopTypedHandler {
             id: Ustr::from("noop"),
         });
+
         b.iter(|| handler.handle(black_box(&quote)));
     });
 
@@ -253,6 +257,7 @@ fn bench_external_egress(c: &mut Criterion) {
         group.bench_function(BenchmarkId::new("quote", name), |b| {
             b.iter(|| publish_quote(black_box(quote_topic), black_box(&quote)));
         });
+
         group.bench_function(BenchmarkId::new("trading_command", name), |b| {
             b.iter(|| publish_any(black_box(command_topic), black_box(&command)));
         });
@@ -265,6 +270,7 @@ fn bench_external_egress(c: &mut Criterion) {
 fn bench_typed_ingress(c: &mut Criterion) {
     reset_message_bus();
     let command = trading_command();
+
     let messages = [
         (
             "json",
@@ -288,9 +294,9 @@ fn bench_typed_ingress(c: &mut Criterion) {
             ),
         ),
     ];
+
     let mut group = c.benchmark_group("Message bus typed ingress");
     group.throughput(Throughput::Elements(1));
-
     for (name, message) in &messages {
         group.bench_function(BenchmarkId::new("trading_command", name), |b| {
             let mut processor = |value: &dyn Any, mapping: &serde_json::Value| {
@@ -298,6 +304,7 @@ fn bench_typed_ingress(c: &mut Criterion) {
                 black_box(mapping);
                 Ok(())
             };
+
             b.iter(|| {
                 process_external_typed_message(black_box(message), &mut processor)
                     .expect("external command must process");
@@ -333,6 +340,7 @@ fn install_external_egress(encoding: SerializationEncoding) {
             },
         )
         .expect("external message bus config must be valid");
+
     set_message_bus(Rc::new(RefCell::new(message_bus)));
 }
 
@@ -368,9 +376,11 @@ fn bench_router_publish(c: &mut Criterion) {
     // Any-based router with single exact topic
     group.bench_function("Any-based router", |b| {
         let mut router = AnyTopicRouter::new();
+
         let handler = shareable_handler(Rc::new(CountingAnyHandler {
             id: Ustr::from("handler"),
         }));
+
         let pattern: MStr<Pattern> = MStr::from("data.quotes.BINANCE.BTCUSDT");
         router.subscribe(pattern, handler);
 
@@ -387,9 +397,11 @@ fn bench_router_publish(c: &mut Criterion) {
     // Typed router with single exact topic
     group.bench_function("Typed router", |b| {
         let mut router = TopicRouter::<QuoteTick>::new();
+
         let handler = TypedHandler::new(CountingTypedHandler {
             id: Ustr::from("handler"),
         });
+
         let pattern: MStr<Pattern> = MStr::from("data.quotes.BINANCE.BTCUSDT");
         router.subscribe(pattern, handler, 0);
 
@@ -414,7 +426,6 @@ fn bench_router_multiple_subscribers(c: &mut Criterion) {
     let quote = QuoteTick::default();
 
     let mut group = c.benchmark_group("Router with multiple subscribers");
-
     for sub_count in [1, 5, 10] {
         group.throughput(Throughput::Elements(sub_count as u64));
 
@@ -429,6 +440,7 @@ fn bench_router_multiple_subscribers(c: &mut Criterion) {
                     let handler = shareable_handler(Rc::new(CountingAnyHandler {
                         id: Ustr::from(&format!("handler_{i}")),
                     }));
+
                     router.subscribe(pattern, handler);
                 }
 
@@ -452,6 +464,7 @@ fn bench_router_multiple_subscribers(c: &mut Criterion) {
                     let handler = TypedHandler::new(CountingTypedHandler {
                         id: Ustr::from(&format!("handler_{i}")),
                     });
+
                     router.subscribe(pattern, handler, 0);
                 }
 
@@ -481,9 +494,11 @@ fn bench_router_wildcards(c: &mut Criterion) {
     // Pattern: data.quotes.*.BTCUSDT (matches any venue)
     group.bench_function("Any-based (wildcard)", |b| {
         let mut router = AnyTopicRouter::new();
+
         let handler = shareable_handler(Rc::new(CountingAnyHandler {
             id: Ustr::from("handler"),
         }));
+
         let pattern: MStr<Pattern> = MStr::from("data.quotes.*.BTCUSDT");
         router.subscribe(pattern, handler);
 
@@ -497,9 +512,11 @@ fn bench_router_wildcards(c: &mut Criterion) {
 
     group.bench_function("Typed (wildcard)", |b| {
         let mut router = TopicRouter::<QuoteTick>::new();
+
         let handler = TypedHandler::new(CountingTypedHandler {
             id: Ustr::from("handler"),
         });
+
         let pattern: MStr<Pattern> = MStr::from("data.quotes.*.BTCUSDT");
         router.subscribe(pattern, handler, 0);
 
@@ -529,9 +546,11 @@ fn bench_cold_path_publish(c: &mut Criterion) {
         b.iter_with_setup(
             || {
                 let mut router = AnyTopicRouter::new();
+
                 let handler = shareable_handler(Rc::new(CountingAnyHandler {
                     id: Ustr::from("handler"),
                 }));
+
                 let pattern: MStr<Pattern> = MStr::from("data.quotes.*.*");
                 router.subscribe(pattern, handler);
                 router
@@ -548,9 +567,11 @@ fn bench_cold_path_publish(c: &mut Criterion) {
         b.iter_with_setup(
             || {
                 let mut router = TopicRouter::<QuoteTick>::new();
+
                 let handler = TypedHandler::new(CountingTypedHandler {
                     id: Ustr::from("handler"),
                 });
+
                 let pattern: MStr<Pattern> = MStr::from("data.quotes.*.*");
                 router.subscribe(pattern, handler, 0);
                 router
@@ -582,9 +603,11 @@ fn bench_high_volume(c: &mut Criterion) {
             &msg_count,
             |b, &count| {
                 let mut router = AnyTopicRouter::new();
+
                 let handler = shareable_handler(Rc::new(CountingAnyHandler {
                     id: Ustr::from("handler"),
                 }));
+
                 let pattern: MStr<Pattern> = MStr::from("data.quotes.BINANCE.BTCUSDT");
                 router.subscribe(pattern, handler);
 
@@ -604,9 +627,11 @@ fn bench_high_volume(c: &mut Criterion) {
             &msg_count,
             |b, &count| {
                 let mut router = TopicRouter::<QuoteTick>::new();
+
                 let handler = TypedHandler::new(CountingTypedHandler {
                     id: Ustr::from("handler"),
                 });
+
                 let pattern: MStr<Pattern> = MStr::from("data.quotes.BINANCE.BTCUSDT");
                 router.subscribe(pattern, handler, 0);
 
@@ -650,6 +675,7 @@ fn bench_mixed_topics(c: &mut Criterion) {
         let handler = shareable_handler(Rc::new(CountingAnyHandler {
             id: Ustr::from("handler"),
         }));
+
         let pattern: MStr<Pattern> = MStr::from("data.quotes.BINANCE.*");
         router.subscribe(pattern, handler);
 
@@ -671,6 +697,7 @@ fn bench_mixed_topics(c: &mut Criterion) {
         let handler = TypedHandler::new(CountingTypedHandler {
             id: Ustr::from("handler"),
         });
+
         let pattern: MStr<Pattern> = MStr::from("data.quotes.BINANCE.*");
         router.subscribe(pattern, handler, 0);
 
@@ -704,9 +731,11 @@ fn bench_refcell_overhead(c: &mut Criterion) {
     // Direct router access (no RefCell)
     group.bench_function("TopicRouter direct", |b| {
         let mut router = TopicRouter::<QuoteTick>::new();
+
         let handler = TypedHandler::new(CountingTypedHandler {
             id: Ustr::from("handler"),
         });
+
         let pattern: MStr<Pattern> = "data.quotes.BINANCE.BTCUSDT".into();
         router.subscribe(pattern, handler, 0);
 
@@ -721,9 +750,11 @@ fn bench_refcell_overhead(c: &mut Criterion) {
     // Router wrapped in RefCell (simulates MessageBus access pattern)
     group.bench_function("TopicRouter via RefCell", |b| {
         let router = RefCell::new(TopicRouter::<QuoteTick>::new());
+
         let handler = TypedHandler::new(CountingTypedHandler {
             id: Ustr::from("handler"),
         });
+
         let pattern: MStr<Pattern> = "data.quotes.BINANCE.BTCUSDT".into();
         router.borrow_mut().subscribe(pattern, handler, 0);
 
@@ -747,6 +778,7 @@ fn bench_refcell_overhead(c: &mut Criterion) {
             let handler = TypedHandler::new(CountingTypedHandler {
                 id: Ustr::from("handler"),
             });
+
             let pattern: MStr<Pattern> = "data.quotes.BINANCE.BTCUSDT".into();
             router.borrow_mut().subscribe(pattern, handler, 0);
 
@@ -778,9 +810,11 @@ fn bench_subscribe_with_cached_topics(c: &mut Criterion) {
                 b.iter_with_setup(
                     || {
                         let mut router = AnyTopicRouter::new();
+
                         let seed_handler = shareable_handler(Rc::new(CountingAnyHandler {
                             id: Ustr::from("seed"),
                         }));
+
                         let seed_pattern: MStr<Pattern> = "data.quotes.BINANCE.*".into();
                         router.subscribe(seed_pattern, seed_handler);
                         let quote = QuoteTick::default();
@@ -790,12 +824,14 @@ fn bench_subscribe_with_cached_topics(c: &mut Criterion) {
                                 MStr::from(&format!("data.quotes.BINANCE.SYM{i:04}"));
                             router.publish(topic, &quote as &dyn Any);
                         }
+
                         router
                     },
                     |mut router| {
                         let handler = shareable_handler(Rc::new(CountingAnyHandler {
                             id: Ustr::from("late"),
                         }));
+
                         let pattern: MStr<Pattern> = "data.*.BINANCE.*".into();
                         router.subscribe(black_box(pattern), black_box(handler));
                     },

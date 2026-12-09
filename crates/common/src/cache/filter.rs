@@ -39,7 +39,6 @@ where
     sources.sort_unstable_by_key(|s| s.len());
     let driver = sources[0];
     let rest = &sources[1..];
-
     driver
         .iter()
         .filter(|id| rest.iter().all(|s| s.contains(id)))
@@ -65,7 +64,6 @@ where
 
     if sources.len() == 1 {
         let filter = sources[0];
-
         let (larger, smaller) = if bucket.len() >= filter.len() {
             (bucket, filter)
         } else {

@@ -63,7 +63,6 @@ impl AccountId {
         let value = value.as_ref();
         check_valid_string_ascii(value, stringify!(value))?;
         check_string_contains(value, "-", stringify!(value))?;
-
         if let Some((issuer, account)) = value.split_once('-') {
             check_predicate_false(
                 issuer.is_empty(),

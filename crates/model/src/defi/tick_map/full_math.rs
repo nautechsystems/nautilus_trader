@@ -192,6 +192,7 @@ impl FullMath {
             if quotient == U256::MAX {
                 anyhow::bail!("Result would overflow 256 bits");
             }
+
             Ok(quotient + U256::from(1))
         } else {
             Ok(quotient)

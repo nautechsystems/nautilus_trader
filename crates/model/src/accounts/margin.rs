@@ -489,6 +489,7 @@ impl MarginAccount {
                 let zero = Money::zero(amount.currency);
                 MarginBalance::new(zero, zero, Some(instrument_id))
             });
+
         component.set(&mut margin_balance, amount);
         self.margins.insert(instrument_id, margin_balance);
 
@@ -597,6 +598,7 @@ impl MarginAccount {
                     .insert(margin_balance.currency, margin_balance);
             }
         }
+
         self.recalculate_balance(margin_balance.currency);
     }
 
@@ -816,6 +818,7 @@ impl Account for MarginAccount {
             self.margins = per_instrument;
             self.account_margins = per_currency;
         }
+
         Ok(())
     }
 
@@ -878,6 +881,7 @@ impl Account for MarginAccount {
             } else {
                 notional
             };
+
             pnls.push(pnl);
             return Ok(pnls);
         }
@@ -1428,6 +1432,7 @@ mod tests {
             .instrument_id
             .expect("stub margin balance carries a concrete instrument_id");
         let new_instrument_id = InstrumentId::from("USDJPY.SIM");
+
         let event = AccountState::new(
             margin_account_state.account_id,
             AccountType::Margin,
@@ -1518,6 +1523,7 @@ mod tests {
         margin_account_state: AccountState,
     ) {
         let usd = Currency::USD();
+
         let event = AccountState::new(
             margin_account_state.account_id,
             AccountType::Margin,
@@ -1975,6 +1981,7 @@ mod tests {
         instrument_id_aud_usd_sim: InstrumentId,
     ) {
         let usd = Currency::USD();
+
         let margin_balance = MarginBalance::new(
             Money::from("1000 USD"),
             Money::from("500 USD"),
@@ -2084,6 +2091,7 @@ mod tests {
             0.into(),
             None,
         );
+
         MarginAccount::new(state, true)
     }
 

@@ -229,6 +229,7 @@ impl StopLimitOrder {
 
 impl Deref for StopLimitOrder {
     type Target = OrderCore;
+
     fn deref(&self) -> &Self::Target {
         &self.core
     }
@@ -498,7 +499,6 @@ impl Order for StopLimitOrder {
         };
 
         self.core.apply(event.clone())?;
-
         if let OrderEventAny::Updated(ref event) = event {
             self.update(event);
         }
@@ -573,6 +573,7 @@ impl TryFrom<OrderInitialized> for StopLimitOrder {
             .ok_or_else(|| CorrectnessError::PredicateViolation {
                 message: "`price` is required for `StopLimitOrder` initialization".to_string(),
             })?;
+
         let trigger_price =
             event
                 .trigger_price
@@ -580,6 +581,7 @@ impl TryFrom<OrderInitialized> for StopLimitOrder {
                     message: "`trigger_price` is required for `StopLimitOrder` initialization"
                         .to_string(),
                 })?;
+
         let trigger_type =
             event
                 .trigger_type
@@ -587,6 +589,7 @@ impl TryFrom<OrderInitialized> for StopLimitOrder {
                     message: "`trigger_type` is required for `StopLimitOrder` initialization"
                         .to_string(),
                 })?;
+
         let mut order = Self::new_checked(
             event.trader_id,
             event.strategy_id,
@@ -747,6 +750,7 @@ mod tests {
             .quantity(Quantity::from(1))
             .build();
     }
+
     #[rstest]
     fn test_stop_limit_order_update() {
         // Create and accept a basic stop limit order

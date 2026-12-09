@@ -486,7 +486,6 @@ impl OrderStatusReport {
         )?;
         dict.set_item("post_only", self.post_only)?;
         dict.set_item("reduce_only", self.reduce_only)?;
-
         match &self.client_order_id {
             Some(id) => dict.set_item("client_order_id", id.to_string())?,
             None => dict.set_item("client_order_id", py.None())?,

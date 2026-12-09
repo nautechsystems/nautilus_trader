@@ -42,6 +42,7 @@ pub fn cash_account_from_account_events(
     if account_events.is_empty() {
         return Err(to_pyvalue_err("No account events"));
     }
+
     let init_event = account_events[0].clone();
     let mut cash_account = CashAccount::new(init_event, calculate_account_state, allow_borrowing);
     for event in account_events.iter().skip(1) {
@@ -49,6 +50,7 @@ pub fn cash_account_from_account_events(
             .apply(event.clone())
             .map_err(to_pyruntime_err)?;
     }
+
     Ok(cash_account)
 }
 
@@ -71,6 +73,7 @@ pub fn betting_account_from_account_events(
     if account_events.is_empty() {
         return Err(to_pyvalue_err("No account events"));
     }
+
     let init_event = account_events[0].clone();
     let mut betting_account = BettingAccount::new(init_event, calculate_account_state);
     for event in account_events.iter().skip(1) {
@@ -78,6 +81,7 @@ pub fn betting_account_from_account_events(
             .apply(event.clone())
             .map_err(to_pyruntime_err)?;
     }
+
     Ok(betting_account)
 }
 
@@ -134,6 +138,7 @@ pub fn margin_account_from_account_events(
     if account_events.is_empty() {
         return Err(to_pyvalue_err("No account events"));
     }
+
     let init_event = account_events[0].clone();
     let mut margin_account = MarginAccount::new(init_event, calculate_account_state);
     for event in account_events.iter().skip(1) {
@@ -141,5 +146,6 @@ pub fn margin_account_from_account_events(
             .apply(event.clone())
             .map_err(to_pyruntime_err)?;
     }
+
     Ok(margin_account)
 }

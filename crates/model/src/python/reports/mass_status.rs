@@ -177,6 +177,7 @@ impl ExecutionMassStatus {
         for (key, value) in &self.order_reports() {
             order_reports_dict.set_item(key.to_string(), value.py_to_dict(py)?)?;
         }
+
         dict.set_item("order_reports", order_reports_dict)?;
 
         let fill_reports_dict = PyDict::new(py);
@@ -184,6 +185,7 @@ impl ExecutionMassStatus {
             let reports: PyResult<Vec<_>> = value.iter().map(|r| r.py_to_dict(py)).collect();
             fill_reports_dict.set_item(key.to_string(), reports?)?;
         }
+
         dict.set_item("fill_reports", fill_reports_dict)?;
 
         let position_reports_dict = PyDict::new(py);
@@ -191,6 +193,7 @@ impl ExecutionMassStatus {
             let reports: PyResult<Vec<_>> = value.iter().map(|r| r.py_to_dict(py)).collect();
             position_reports_dict.set_item(key.to_string(), reports?)?;
         }
+
         dict.set_item("position_reports", position_reports_dict)?;
 
         if !self.option_deliveries().is_empty() {

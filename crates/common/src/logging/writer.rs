@@ -37,8 +37,10 @@ use crate::{
 pub trait LogWriter {
     /// Writes a log line.
     fn write(&mut self, line: &str);
+
     /// Flushes buffered logs.
     fn flush(&mut self);
+
     /// Checks if a line needs to be written to the writer or not.
     fn enabled(&self, line: &LogLine) -> bool;
 }
@@ -187,6 +189,7 @@ impl Default for FileRotateConfig {
 impl From<(u64, u32)> for FileRotateConfig {
     fn from(value: (u64, u32)) -> Self {
         let (max_file_size, max_backup_count) = value;
+
         Self {
             max_file_size,
             max_backup_count,
@@ -225,6 +228,7 @@ impl FileWriterConfig {
         file_rotate: Option<(u64, u32)>,
     ) -> Self {
         let file_rotate = file_rotate.map(FileRotateConfig::from);
+
         Self {
             directory,
             file_name,
@@ -392,7 +396,6 @@ impl FileWriter {
 
         let suffix = if is_json_format { "jsonl" } else { "log" };
         let mut file_path = PathBuf::new();
-
         if let Some(directory) = file_config.directory.as_ref() {
             file_path.push(directory);
             create_dir_all(&file_path)?;
@@ -639,7 +642,6 @@ fn strip_ansi_and_nonprinting_to_string(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
-
     while i < bytes.len() {
         if bytes[i] == b'\x1b' {
             if let Some(end) = ansi_escape_end(bytes, i) {
@@ -647,6 +649,7 @@ fn strip_ansi_and_nonprinting_to_string(s: &str) -> String {
             } else {
                 i += 1;
             }
+
             continue;
         }
 
@@ -654,6 +657,7 @@ fn strip_ansi_and_nonprinting_to_string(s: &str) -> String {
             if bytes[i] == b'\n' || (bytes[i] >= b' ' && bytes[i] != b'\x7f') {
                 out.push(bytes[i] as char);
             }
+
             i += 1;
             continue;
         }
@@ -666,6 +670,7 @@ fn strip_ansi_and_nonprinting_to_string(s: &str) -> String {
         if ch == '\n' || (!ch.is_control() && ch != '\u{7F}') {
             out.push(ch);
         }
+
         i += ch.len_utf8();
     }
 
@@ -689,6 +694,7 @@ fn csi_escape_end(bytes: &[u8], mut i: usize) -> Option<usize> {
         if !matches!(byte, b'0'..=b'9' | b';' | b'?' | b'=') {
             return None;
         }
+
         i += 1;
     }
 
@@ -700,6 +706,7 @@ fn osc_escape_end(bytes: &[u8], mut i: usize) -> Option<usize> {
         if byte == b'\x07' {
             return Some(i + 1);
         }
+
         i += 1;
     }
 
@@ -1344,6 +1351,7 @@ mod tests {
             message: "error".to_string(),
             fields: SmallVec::new(),
         };
+
         assert!(!writer.enabled(&error_line));
 
         // Info level should be enabled
@@ -1355,6 +1363,7 @@ mod tests {
             message: "info".to_string(),
             fields: SmallVec::new(),
         };
+
         assert!(writer.enabled(&info_line));
 
         // Debug should NOT be enabled when stdout level is Info
@@ -1366,6 +1375,7 @@ mod tests {
             message: "debug".to_string(),
             fields: SmallVec::new(),
         };
+
         assert!(!writer.enabled(&debug_line));
     }
 
@@ -1381,6 +1391,7 @@ mod tests {
             message: "error".to_string(),
             fields: SmallVec::new(),
         };
+
         assert!(writer.enabled(&error_line));
 
         let warn_line = LogLine {
@@ -1391,6 +1402,7 @@ mod tests {
             message: "warn".to_string(),
             fields: SmallVec::new(),
         };
+
         assert!(!writer.enabled(&warn_line));
     }
 }

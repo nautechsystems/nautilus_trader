@@ -466,7 +466,6 @@ impl Order for MarketToLimitOrder {
         );
 
         self.core.apply(event.clone())?;
-
         if let OrderEventAny::Updated(ref event) = event {
             self.update(event);
         }
@@ -718,12 +717,14 @@ mod tests {
             .quantity(Quantity::from(10))
             .build();
         let mut accepted_order = TestOrderStubs::make_accepted_order(&order);
+
         let state = (
             accepted_order.status(),
             accepted_order.previous_status(),
             accepted_order.ts_last(),
             accepted_order.events().len(),
         );
+
         let event = OrderUpdated {
             client_order_id: accepted_order.client_order_id(),
             strategy_id: accepted_order.strategy_id(),
@@ -787,6 +788,7 @@ mod tests {
 
         // Update the order with a price
         let price = Price::new(90.0, 2);
+
         let update_event = OrderUpdated {
             client_order_id: accepted_order.client_order_id(),
             strategy_id: accepted_order.strategy_id(),

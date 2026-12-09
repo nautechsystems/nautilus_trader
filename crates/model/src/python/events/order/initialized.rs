@@ -468,6 +468,7 @@ impl OrderInitialized {
                 for linked_order_id in linked_order_ids {
                     py_linked_order_ids.append(linked_order_id.to_string())?;
                 }
+
                 dict.set_item("linked_order_ids", py_linked_order_ids)?;
             }
             None => dict.set_item("linked_order_ids", py.None())?,
@@ -493,6 +494,7 @@ impl OrderInitialized {
                 for (key, value) in exec_algorithm_params {
                     py_exec_algorithm_params.set_item(key.to_string(), value.to_string())?;
                 }
+
                 dict.set_item("exec_algorithm_params", py_exec_algorithm_params)?;
             }
             None => dict.set_item("exec_algorithm_params", py.None())?,
@@ -517,6 +519,7 @@ impl OrderInitialized {
             Some(causation_id) => dict.set_item("causation_id", causation_id.to_string())?,
             None => dict.set_item("causation_id", py.None())?,
         }
+
         Ok(dict.into())
     }
 }

@@ -446,6 +446,7 @@ fn cmp_time_events(left: &TimeEvent, right: &TimeEvent) -> Ordering {
 
 pub(crate) trait Timer {
     fn is_expired(&self) -> bool;
+
     fn cancel(&mut self);
 }
 
@@ -713,6 +714,7 @@ mod tests {
             None,
             false,
         );
+
         let _: Vec<TimeEvent> = timer.advance(UnixNanos::from(1)).collect();
         let _: Vec<TimeEvent> = timer.advance(UnixNanos::from(2)).collect();
         let _: Vec<TimeEvent> = timer.advance(UnixNanos::from(3)).collect();
@@ -730,6 +732,7 @@ mod tests {
             None,
             false,
         );
+
         assert_eq!(timer.advance(UnixNanos::from(1)).count(), 1);
         assert!(!timer.is_expired);
     }
@@ -743,6 +746,7 @@ mod tests {
             Some(UnixNanos::from(2)),
             false,
         );
+
         assert_eq!(timer.advance(UnixNanos::from(2)).count(), 2);
         assert!(timer.is_expired);
     }
@@ -756,6 +760,7 @@ mod tests {
             Some(UnixNanos::from(5)),
             false,
         );
+
         assert_eq!(timer.advance(UnixNanos::from(5)).count(), 5);
         assert!(timer.is_expired);
     }
@@ -769,6 +774,7 @@ mod tests {
             Some(UnixNanos::from(5)),
             false,
         );
+
         assert_eq!(timer.advance(UnixNanos::from(10)).count(), 5);
         assert!(timer.is_expired);
     }
@@ -782,6 +788,7 @@ mod tests {
             None,
             false,
         );
+
         assert_eq!(
             timer.advance(UnixNanos::from(5)).count(),
             1,
@@ -851,6 +858,7 @@ mod tests {
             ),
             callback.clone(),
         );
+
         let earlier_name = TimeEventHandler::new(
             TimeEvent::new(
                 Ustr::from("SPREAD_QUOTE_ESM4"),
@@ -860,6 +868,7 @@ mod tests {
             ),
             callback.clone(),
         );
+
         let later_init = TimeEventHandler::new(
             TimeEvent::new(
                 Ustr::from("SPREAD_QUOTE_ESM4"),
@@ -869,6 +878,7 @@ mod tests {
             ),
             callback.clone(),
         );
+
         let later_id = TimeEventHandler::new(
             TimeEvent::new(
                 Ustr::from("SPREAD_QUOTE_ESM4"),
@@ -893,6 +903,7 @@ mod tests {
             100.into(),
             10.into(),
         ));
+
         let variants = [
             base.clone(),
             ScheduledTimeEvent::new(TimeEvent::new(
@@ -964,9 +975,9 @@ mod tests {
                 10.into(),
             ),
         ];
+
         let insertion_order = [4, 1, 3, 0, 2];
         let mut heap = BinaryHeap::new();
-
         for index in insertion_order {
             heap.push(ScheduledTimeEvent::new(expected[index].clone()));
         }
@@ -1014,6 +1025,7 @@ def callback(event):
                 UnixNanos::from(10),
                 UnixNanos::from(11),
             );
+
             arm_shutdown_on_error(shutdown);
             callback.call(event.clone());
             let trigger = take_shutdown_on_error_trigger();
@@ -1129,6 +1141,7 @@ def callback(event):
             UnixNanos::from(100),
             UnixNanos::from(99),
         );
+
         let tap = Rc::new(RecordingTimeEventTap::default());
         let callback_seen: Rc<RefCell<Vec<TimeEvent>>> = Rc::new(RefCell::new(Vec::new()));
         let expected_topic = MessagingSwitchboard::time_event_topic().to_string();
@@ -1217,7 +1230,6 @@ def callback(event):
         );
 
         let mut current_time = start_time_ns;
-
         let mut expected_next = if fire_immediately {
             start_time_ns
         } else {

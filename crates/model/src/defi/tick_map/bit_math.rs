@@ -31,6 +31,7 @@ pub fn least_significant_bit(x: U256) -> i32 {
     if x.is_zero() {
         return 0;
     }
+
     x.trailing_zeros() as i32
 }
 
@@ -51,6 +52,7 @@ mod tests {
             let x = (U256::ONE << i) - U256::ONE;
             assert_eq!(most_significant_bit(x), i - 1);
         }
+
         assert_eq!(most_significant_bit(U256::MAX), 255);
     }
 
@@ -65,6 +67,7 @@ mod tests {
             let x = (U256::ONE << i) - U256::ONE;
             assert_eq!(least_significant_bit(x), 0);
         }
+
         assert_eq!(least_significant_bit(U256::MAX), 0);
     }
 }

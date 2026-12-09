@@ -91,6 +91,7 @@ impl PyClock {
     #[pyo3(name = "set_time")]
     fn py_set_time(&mut self, to_time_ns: u64) -> PyResult<()> {
         let mut clock = self.0.borrow_mut();
+
         let Some(test_clock) = clock.as_any_mut().downcast_mut::<VirtualClock>() else {
             return Err(to_pyvalue_err(
                 "set_time is only supported by virtual clocks",
@@ -197,6 +198,7 @@ impl PyClock {
         if interval <= SignedDuration::ZERO {
             return Err(to_pyvalue_err("Interval must be positive"));
         }
+
         let interval_ns =
             DurationNanos::try_from(interval).map_err(|_| to_pyvalue_err("Interval too large"))?;
 

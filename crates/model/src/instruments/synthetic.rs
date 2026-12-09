@@ -252,6 +252,7 @@ impl SyntheticInstrument {
     ) -> Result<Price, SyntheticInstrumentError> {
         let n = self.component_names.len();
         let mut buf = [0.0_f64; MAX_INLINE_COMPONENTS];
+
         let resolve_input = |component_name: &String| {
             inputs.get(component_name).copied().ok_or_else(|| {
                 SyntheticInstrumentError::MissingInput {
@@ -259,10 +260,12 @@ impl SyntheticInstrument {
                 }
             })
         };
+
         let input_values: &[f64] = if n <= MAX_INLINE_COMPONENTS {
             for (i, component_name) in self.component_names.iter().enumerate() {
                 buf[i] = resolve_input(component_name)?;
             }
+
             &buf[..n]
         } else {
             // Fallback for large component sets
@@ -319,7 +322,6 @@ fn component_names_from_components(components: &[InstrumentId]) -> Vec<String> {
 /// Returns an error if primary component names collide.
 fn build_bindings(component_names: &[String]) -> Result<Bindings, SyntheticInstrumentError> {
     let mut bindings = Bindings::new();
-
     for (slot, component_name) in component_names.iter().enumerate() {
         bindings
             .add(slot, component_name)
@@ -328,7 +330,6 @@ fn build_bindings(component_names: &[String]) -> Result<Bindings, SyntheticInstr
 
     for (slot, component_name) in component_names.iter().enumerate() {
         let legacy_name = component_name.replace('-', "_");
-
         if legacy_name != *component_name {
             // Best-effort: skip if alias collides with a primary binding
             let _ = bindings.add_alias(slot, &legacy_name);
@@ -700,13 +701,13 @@ mod tests {
     fn test_calculate_rejects_wrong_input_count() {
         let synth = SyntheticInstrument::default();
         let error = synth.calculate(&[100.0]).unwrap_err();
-
         match &error {
             SyntheticInstrumentError::InputCountMismatch { expected, actual } => {
                 assert_eq!((*expected, *actual), (2, 1));
             }
             _ => panic!("Expected input count mismatch, received {error:?}"),
         }
+
         assert_eq!(error.to_string(), "Expected 2 input values, received 1");
     }
 
@@ -735,13 +736,13 @@ mod tests {
         inputs.insert("BTC.BINANCE".to_string(), 100.0);
 
         let error = synth.calculate_from_map(&inputs).unwrap_err();
-
         match &error {
             SyntheticInstrumentError::MissingInput { component_name } => {
                 assert_eq!(component_name, "LTC.BINANCE");
             }
             _ => panic!("Expected missing input, received {error:?}"),
         }
+
         assert_eq!(
             error.to_string(),
             "Missing price for component: LTC.BINANCE",
@@ -774,13 +775,13 @@ mod tests {
         }
 
         let error = synth.calculate_from_map(&inputs).unwrap_err();
-
         match &error {
             SyntheticInstrumentError::MissingInput { component_name } => {
                 assert_eq!(component_name, &missing_component);
             }
             _ => panic!("Expected missing input, received {error:?}"),
         }
+
         assert_eq!(
             error.to_string(),
             format!("Missing price for component: {missing_component}"),
@@ -795,7 +796,6 @@ mod tests {
             .unwrap();
 
         let error = synth.calculate(&[100.0, 100.0]).unwrap_err();
-
         match &error {
             SyntheticInstrumentError::InvalidPriceResult {
                 source: CorrectnessError::InvalidValue { param, .. },
@@ -804,6 +804,7 @@ mod tests {
             }
             _ => panic!("Expected invalid price result, received {error:?}"),
         }
+
         assert_eq!(
             error.to_string(),
             "Formula result produced invalid price: invalid f64 for 'value', was inf",
@@ -830,13 +831,13 @@ mod tests {
     ) {
         let synth = SyntheticInstrument::default();
         let error = synth.calculate(&[a, b]).unwrap_err();
-
         match &error {
             SyntheticInstrumentError::NonFiniteInput { component_name, .. } => {
                 assert!(["BTC.BINANCE", "LTC.BINANCE"].contains(&component_name.as_str()));
             }
             _ => panic!("Expected non-finite input, received {error:?}"),
         }
+
         assert!(error.to_string().contains(expected_msg), "{error}");
     }
 

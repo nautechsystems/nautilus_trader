@@ -620,6 +620,7 @@ mod tests {
             OrderAny::TrailingStopLimit(order) => order,
             OrderAny::TrailingStopMarket(order) => order,
         };
+
         assert!(std::ptr::eq(concrete.last_event(), expected));
     }
 
@@ -650,6 +651,7 @@ mod tests {
             UnixNanos::from(1),
             UnixNanos::from(1),
         );
+
         order.apply(OrderEventAny::Denied(denied)).unwrap();
         assert_last_event_views(&order);
         assert_eq!(order.init_event(), &initialized);
@@ -679,6 +681,7 @@ mod tests {
             OrderAny::TrailingStopLimit(order) => order,
             OrderAny::TrailingStopMarket(order) => order,
         };
+
         core.events.clear();
 
         let _ = Order::last_event(&order);
@@ -735,6 +738,7 @@ mod tests {
             }
             _ => panic!("expected InvalidInitialization, was {err:?}"),
         }
+
         assert_eq!(
             err.to_string(),
             "Invalid `OrderInitialized` event: `price` is required for `LimitOrder` initialization",
@@ -1055,6 +1059,7 @@ mod tests {
             }
             _ => panic!("expected ApplyFailed, was {err:?}"),
         }
+
         assert_eq!(err.to_string(), "Order was already initialized");
     }
 

@@ -126,7 +126,6 @@ pub fn get_avg_px_qty_for_exposure(
 
     for (book_price, level) in levels {
         let price = book_price.value.as_f64();
-
         if price == 0.0 {
             continue;
         }
@@ -135,7 +134,6 @@ pub fn get_avg_px_qty_for_exposure(
         let level_exposure = price * level_size_raw as f64;
         let exposure_this_level = level_exposure.min(target_exposure_raw - cumulative_exposure);
         let size_this_level = (exposure_this_level / price).floor() as QuantityRaw;
-
         if size_this_level == 0 {
             continue;
         }
@@ -154,6 +152,7 @@ pub fn get_avg_px_qty_for_exposure(
     } else {
         let size_raw = cumulative_size_raw as f64;
         let avg_price = cumulative_exposure / size_raw;
+
         (
             avg_price,
             size_raw / raw_scale(precision) as f64,
@@ -261,7 +260,6 @@ mod tests {
     ) {
         let mut book = OrderBook::new(InstrumentId::from("ETHUSDT-PERP.BINANCE"), BookType::L3_MBO);
         let order_side = side.opposite();
-
         let (first_price, second_price) = match side {
             OrderSide::Buy => (100, 200),
             OrderSide::Sell => (200, 100),
