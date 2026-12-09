@@ -15526,3 +15526,172 @@ fn test_margin_option_equity_converts_and_carries_exchange_rate(
         IndexMap::from([(Currency::EUR(), Money::from("10090 EUR"))])
     );
 }
+
+#[rstest]
+fn test_realized_pnl_hedging_multi_currency_incremental_cache(
+    mut portfolio: Portfolio,
+    instrument_audusd: InstrumentAny,
+) {
+    let instrument_usdeur = InstrumentAny::CurrencyPair(default_fx_ccy(
+        Symbol::from("USD/EUR"),
+        Some(Venue::test_default()),
+    ));
+    let quote = QuoteTick::new(
+        instrument_usdeur.id(),
+        Price::from("0.90000"),
+        Price::from("0.90000"),
+        Quantity::from("1"),
+        Quantity::from("1"),
+        0.into(),
+        0.into(),
+    );
+
+    let account_id = AccountId::new("SIM-001");
+    let account_state = AccountState::new(
+        account_id,
+        AccountType::Cash,
+        vec![AccountBalance::new(
+            Money::new(100_000.0, Currency::EUR()),
+            Money::zero(Currency::EUR()),
+            Money::new(100_000.0, Currency::EUR()),
+        )],
+        vec![],
+        true,
+        UUID4::new(),
+        UnixNanos::default(),
+        UnixNanos::default(),
+        Some(Currency::EUR()),
+    );
+
+    {
+        let mut cache = portfolio.cache().borrow_mut();
+        cache.add_instrument(instrument_audusd.clone()).unwrap();
+        cache.add_instrument(instrument_usdeur).unwrap();
+        cache.add_quote(quote).unwrap();
+        cache.add_account(account_state.into()).unwrap();
+    }
+
+    portfolio.update_quote_tick(&quote);
+
+    // Open and close 3 hedging positions in USD on an EUR-base account
+    for idx in 1..=3 {
+        let pos_id = PositionId::new(format!("P-HEDGE-{idx}"));
+        let open_fill = make_fill_for_account(
+            &instrument_audusd,
+            account_id,
+            OrderSide::Buy,
+            Quantity::from("10000"),
+            Price::from("0.6700"),
+            pos_id,
+        );
+        let close_fill = make_fill_for_account(
+            &instrument_audusd,
+            account_id,
+            OrderSide::Sell,
+            Quantity::from("10000"),
+            Price::from("0.6800"),
+            pos_id,
+        );
+
+        let mut position = Position::new(&instrument_audusd, open_fill);
+        portfolio
+            .cache()
+            .borrow_mut()
+            .add_position(&position, OmsType::Hedging)
+            .unwrap();
+        portfolio.update_position(&PositionEvent::PositionOpened(get_open_position(&position)));
+
+        position.apply(&close_fill);
+        portfolio
+            .cache()
+            .borrow_mut()
+            .update_position(&position)
+            .unwrap();
+        portfolio.update_position(&PositionEvent::PositionClosed(get_closed_position(
+            &position,
+        )));
+
+        // Each position realizes +100 USD -> +90 EUR at 0.90 USD/EUR
+        let expected_eur = format!("{:.2} EUR", 90.0 * idx as f64);
+        assert_eq!(
+            portfolio.realized_pnl(&instrument_audusd.id()),
+            Some(Money::from(&expected_eur)),
+        );
+    }
+}
+
+#[rstest]
+fn test_realized_pnl_closed_cache_invalidates_on_purge_and_reset(
+    mut portfolio: Portfolio,
+    instrument_audusd: InstrumentAny,
+) {
+    let account_id = AccountId::new("SIM-001");
+    portfolio.update_account(&get_margin_account(Some("SIM-001")));
+    portfolio
+        .cache()
+        .borrow_mut()
+        .add_instrument(instrument_audusd.clone())
+        .unwrap();
+
+    for idx in 1..=2 {
+        let pos_id = PositionId::new(format!("P-PURGE-{idx}"));
+        let open_fill = make_fill_for_account(
+            &instrument_audusd,
+            account_id,
+            OrderSide::Buy,
+            Quantity::from("10000"),
+            Price::from("0.6700"),
+            pos_id,
+        );
+        let close_fill = make_fill_for_account(
+            &instrument_audusd,
+            account_id,
+            OrderSide::Sell,
+            Quantity::from("10000"),
+            Price::from("0.6800"),
+            pos_id,
+        );
+
+        let mut position = Position::new(&instrument_audusd, open_fill);
+        portfolio
+            .cache()
+            .borrow_mut()
+            .add_position(&position, OmsType::Hedging)
+            .unwrap();
+        portfolio.update_position(&PositionEvent::PositionOpened(get_open_position(&position)));
+
+        position.apply(&close_fill);
+        portfolio
+            .cache()
+            .borrow_mut()
+            .update_position(&position)
+            .unwrap();
+        portfolio.update_position(&PositionEvent::PositionClosed(get_closed_position(
+            &position,
+        )));
+    }
+
+    assert_eq!(
+        portfolio.realized_pnl(&instrument_audusd.id()),
+        Some(Money::from("200.00 USD")),
+    );
+
+    // Purging closed positions from cache must invalidate and rebuild the cached aggregate
+    portfolio
+        .cache()
+        .borrow_mut()
+        .purge_closed_positions(UnixNanos::from(1_000_000_000), 0, false)
+        .unwrap();
+
+    assert_eq!(
+        portfolio.realized_pnl(&instrument_audusd.id()),
+        Some(Money::from("0.00 USD")),
+    );
+
+    // Resetting portfolio clears internal state cleanly
+    portfolio.reset();
+    assert_eq!(
+        portfolio.realized_pnl(&instrument_audusd.id()),
+        Some(Money::from("0.00 USD")),
+    );
+}

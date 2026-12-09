@@ -89,8 +89,39 @@ struct PortfolioState {
     equity_curve_accounts: AHashSet<AccountId>,
     equity_curve_finalized: bool,
     portfolio_snapshots: AHashMap<AccountId, VecDeque<PortfolioSnapshot>>,
+    closed_realized_pnl_cache: AHashMap<(AccountId, InstrumentId), ClosedRealizedPnlCache>,
     pre_position_fill_events: AHashSet<UUID4>,
     balance_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ClosedRealizedPnlCache {
+    counted_positions: AHashSet<PositionId>,
+    pnl_by_currency: AHashMap<Currency, Decimal>,
+    first_currency: Option<Currency>,
+    overflowed: bool,
+}
+
+impl ClosedRealizedPnlCache {
+    fn record_position(&mut self, position: &Position) {
+        if self.first_currency.is_none() {
+            self.first_currency = Some(position.settlement_currency);
+        }
+        if !self.counted_positions.insert(position.id) {
+            return;
+        }
+        let Some(realized_pnl) = position.realized_pnl else {
+            return;
+        };
+        let entry = self
+            .pnl_by_currency
+            .entry(realized_pnl.currency)
+            .or_insert(Decimal::ZERO);
+        match entry.checked_add(realized_pnl.as_decimal()) {
+            Some(sum) => *entry = sum,
+            None => self.overflowed = true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -223,6 +254,7 @@ impl PortfolioState {
             equity_curve_accounts: AHashSet::new(),
             equity_curve_finalized: false,
             portfolio_snapshots: AHashMap::new(),
+            closed_realized_pnl_cache: AHashMap::new(),
             pre_position_fill_events: AHashSet::new(),
             balance_error: None,
         }
@@ -255,6 +287,7 @@ impl PortfolioState {
         self.equity_curve_accounts.clear();
         self.equity_curve_finalized = false;
         self.portfolio_snapshots.clear();
+        self.closed_realized_pnl_cache.clear();
         self.pre_position_fill_events.clear();
         self.balance_error = None;
         self.analyzer.reset();
@@ -3072,7 +3105,10 @@ impl Portfolio {
         };
 
         let instrument = cache.instrument(instrument_id);
-        let positions = cache.positions(None, Some(instrument_id), None, account_id, None);
+        let closed_positions =
+            cache.positions_closed(None, Some(instrument_id), None, account_id, None);
+        let open_positions =
+            cache.positions_open(None, Some(instrument_id), None, account_id, None);
 
         // Filter snapshots by account when requested so closed-position PnL
         // from other accounts on the same venue does not leak in. Sort the
@@ -3128,9 +3164,60 @@ impl Portfolio {
         let allow_stale_xrate = target_currency.is_none();
 
         // Recorded PnL retains its currency after the instrument definition is purged
-        let currency = positions
+        let cache_key = (account.id(), *instrument_id);
+        let can_use_closed_cache = account_id.is_none() || account_id == Some(&account.id());
+        if can_use_closed_cache {
+            let expected_cacheable_count = closed_positions
+                .iter()
+                .filter(|p| {
+                    p.instrument_id == *instrument_id
+                        && p.account_id == account.id()
+                        && cache.position_snapshot_count(&p.id) == 0
+                        && cache.oms_type(&p.id) != Some(OmsType::Netting)
+                })
+                .count();
+
+            let mut inner = self.inner.borrow_mut();
+            let needs_rebuild = inner
+                .closed_realized_pnl_cache
+                .get(&cache_key)
+                .is_none_or(|entry| entry.counted_positions.len() != expected_cacheable_count);
+
+            if needs_rebuild {
+                let mut rebuilt = ClosedRealizedPnlCache::default();
+                for position in &closed_positions {
+                    if position.instrument_id == *instrument_id
+                        && position.account_id == account.id()
+                        && cache.position_snapshot_count(&position.id) == 0
+                        && cache.oms_type(&position.id) != Some(OmsType::Netting)
+                    {
+                        rebuilt.record_position(position);
+                    }
+                }
+                inner.closed_realized_pnl_cache.insert(cache_key, rebuilt);
+            }
+        }
+
+        let cached_first_currency = if can_use_closed_cache {
+            self.inner
+                .borrow()
+                .closed_realized_pnl_cache
+                .get(&cache_key)
+                .and_then(|entry| entry.first_currency)
+        } else {
+            None
+        };
+
+        // Recorded PnL retains its currency after the instrument definition is purged
+        let currency = open_positions
             .first()
             .map(|position| position.settlement_currency)
+            .or(cached_first_currency)
+            .or_else(|| {
+                closed_positions
+                    .first()
+                    .map(|position| position.settlement_currency)
+            })
             .or_else(|| {
                 let inner = self.inner.borrow();
                 snapshot_position_ids.iter().find_map(|position_id| {
@@ -3148,8 +3235,9 @@ impl Portfolio {
         let currency = conversion_currency.unwrap_or(currency);
 
         // Check if we need to use NETTING OMS logic
-        let is_netting = positions
+        let is_netting = open_positions
             .iter()
+            .chain(closed_positions.iter())
             .any(|p| cache.oms_type(&p.id) == Some(OmsType::Netting));
 
         let mut total_pnl = Decimal::ZERO;
@@ -3170,7 +3258,10 @@ impl Portfolio {
             // the frame here so the cycle lands once, matching fills as well as PnL since an
             // earlier cycle can realize the same amount.
             if is_netting {
-                let position = positions.iter().find(|p| p.id == *position_id);
+                let position = open_positions
+                    .iter()
+                    .chain(closed_positions.iter())
+                    .find(|p| p.id == *position_id);
 
                 let last_pnl = position.and_then(|position| {
                     self.inner
@@ -3212,8 +3303,64 @@ impl Portfolio {
             total_pnl = self.checked_add_realized_pnl(total_pnl, pnl, *instrument_id)?;
         }
 
-        // Add realized PnL from current active positions
-        for position in positions {
+        // Add cached realized PnL from closed non-snapshot hedging positions in O(1)
+        if can_use_closed_cache {
+            let cached_entries: Option<Vec<(Currency, Decimal)>> = {
+                let inner = self.inner.borrow();
+                let entry = inner.closed_realized_pnl_cache.get(&cache_key);
+                if entry.is_some_and(|e| e.overflowed) {
+                    None
+                } else {
+                    Some(entry.map_or_default(|e| {
+                        e.pnl_by_currency.iter().map(|(c, v)| (*c, *v)).collect()
+                    }))
+                }
+            };
+
+            let Some(cached_entries) = cached_entries else {
+                log::error!(
+                    "Cannot calculate realized PnL: realized PnL overflow for {instrument_id}"
+                );
+                self.inner.borrow_mut().pending_calcs.insert(*instrument_id);
+                return None;
+            };
+
+            for (pnl_currency, sum_decimal) in cached_entries {
+                if !pnl_currency_is_compatible(conversion_currency, currency, pnl_currency) {
+                    return None;
+                }
+
+                let pnl = if let Some(conversion_currency) = conversion_currency {
+                    let money = match Money::from_decimal(sum_decimal, pnl_currency) {
+                        Ok(money) => money,
+                        Err(e) => {
+                            log::error!("Cannot calculate realized PnL: {e}");
+                            return None;
+                        }
+                    };
+                    self.checked_convert_realized_pnl(
+                        money,
+                        conversion_currency,
+                        *instrument_id,
+                        allow_stale_xrate,
+                    )?
+                } else {
+                    sum_decimal
+                };
+
+                total_pnl = self.checked_add_realized_pnl(total_pnl, pnl, *instrument_id)?;
+            }
+        }
+
+        // Add realized PnL from open positions and any uncached closed positions (e.g. netting or snapshotted)
+        let uncached_closed = closed_positions.iter().filter(|p| {
+            !can_use_closed_cache
+                || p.account_id != account.id()
+                || cache.position_snapshot_count(&p.id) > 0
+                || cache.oms_type(&p.id) == Some(OmsType::Netting)
+        });
+
+        for position in open_positions.iter().chain(uncached_closed) {
             if position.instrument_id != *instrument_id {
                 continue;
             }
@@ -4411,6 +4558,15 @@ fn record_close(
         return;
     };
 
+    if cache.position_snapshot_count(&position.id) == 0
+        && cache.oms_type(&position.id) != Some(OmsType::Netting)
+        && let Some(entry) = state
+            .closed_realized_pnl_cache
+            .get_mut(&(position.account_id, position.instrument_id))
+    {
+        entry.record_position(position);
+    }
+
     state.recorded_closes.entry(cycle).or_insert_with(|| {
         let account_id = trade_close_account(position, cycle, &position.replay_events);
 
@@ -4430,6 +4586,10 @@ fn reconcile_recorded_closes(
     config: PortfolioConfig,
     position: &Position,
 ) {
+    state
+        .closed_realized_pnl_cache
+        .remove(&(position.account_id, position.instrument_id));
+
     let replayed = match position.replay_closed_cycles() {
         Ok(replayed) => replayed,
         Err(e) => {
