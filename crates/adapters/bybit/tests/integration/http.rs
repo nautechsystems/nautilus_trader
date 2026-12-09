@@ -6105,9 +6105,20 @@ async fn handle_withdraw_query_record(
     }
     let query = uri.query().unwrap_or_default().to_string();
     state.record_queries.lock().await.push(query.clone());
-
     if !query.contains("cursor=") || *state.repeat_cursor.lock().await {
-        return Json(load_test_data("http_get_withdraw_query_record.json")).into_response();
+        let mut response =
+            Json(load_test_data("http_get_withdraw_query_record.json")).into_response();
+
+        if *state.exhaust_quota.lock().await {
+            response
+                .headers_mut()
+                .insert("X-Bapi-Limit", "300".parse().unwrap());
+            response
+                .headers_mut()
+                .insert("X-Bapi-Limit-Status", "0".parse().unwrap());
+        }
+
+        return response;
     }
 
     Json(json!({
@@ -6326,6 +6337,40 @@ async fn test_withdraw_without_request_id_cancels_while_waiting_for_quota() {
 
     assert!(matches!(result, Err(BybitHttpError::Canceled(_))));
     assert_eq!(state.bodies.lock().await.len(), 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_get_withdrawal_records_completes_after_waiting_for_quota() {
+    let (addr, state) = start_withdraw_server(0).await;
+    *state.exhaust_quota.lock().await = true;
+    let client = BybitRawHttpClient::with_credentials(
+        "test_api_key".to_string(),
+        "test_api_secret".to_string(),
+        Some(format!("http://{addr}")),
+        60,
+        0,
+        1000,
+        10_000,
+        5_000,
+        None,
+    )
+    .unwrap();
+    let params = BybitWithdrawalRecordsParamsBuilder::default()
+        .limit(2)
+        .build()
+        .unwrap();
+    client.get_withdrawal_records(&params).await.unwrap();
+
+    tokio::time::pause();
+    let mut request = std::pin::pin!(client.get_withdrawal_records(&params));
+    assert!(futures_util::poll!(&mut request).is_pending());
+    tokio::time::advance(Duration::from_mins(1)).await;
+    tokio::time::resume();
+
+    let response = request.await.unwrap();
+    assert_eq!(response.result.rows.len(), 2);
+    assert_eq!(*state.record_queries.lock().await, ["limit=2", "limit=2"]);
 }
 
 #[rstest]

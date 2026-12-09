@@ -115,7 +115,8 @@ use crate::common::{
     },
     rate_limit::{
         BYBIT_RATE_LIMIT_HEADER, BYBIT_RATE_LIMIT_RESET_HEADER, BYBIT_RATE_LIMIT_STATUS_HEADER,
-        BybitRateLimiter, batch_call_limit, batch_endpoint_limit, batch_send_limit, batch_weight,
+        BYBIT_WITHDRAWAL_RECORDS_ENDPOINT, BYBIT_WITHDRAWAL_RECORDS_WINDOW_MS, BybitRateLimiter,
+        batch_call_limit, batch_endpoint_limit, batch_send_limit, batch_weight,
         category_from_payload,
     },
     retry::should_retry_http,
@@ -282,7 +283,7 @@ pub struct BybitRawHttpClient {
     timeout_secs: u64,
     proxy_url: Option<String>,
     session_generation: Arc<AtomicU64>,
-    retry_manager: RetryManager<BybitHttpError>,
+    retry_config: RetryConfig,
     cancellation_token: Arc<parking_lot::Mutex<CancellationToken>>,
 }
 
@@ -354,7 +355,6 @@ impl BybitRawHttpClient {
             max_elapsed_ms: Some(180_000),
         };
 
-        let retry_manager = RetryManager::new(retry_config);
         let base_url =
             base_url.unwrap_or_else(|| bybit_http_base_url(BybitEnvironment::Mainnet).to_string());
         let redact_url = Self::redact_base_url(&base_url, None, None);
@@ -373,7 +373,7 @@ impl BybitRawHttpClient {
             timeout_secs,
             proxy_url,
             session_generation: Arc::new(AtomicU64::new(session_generation)),
-            retry_manager,
+            retry_config,
             cancellation_token: Arc::new(parking_lot::Mutex::new(CancellationToken::new())),
         })
     }
@@ -406,7 +406,6 @@ impl BybitRawHttpClient {
             max_elapsed_ms: Some(180_000),
         };
 
-        let retry_manager = RetryManager::new(retry_config);
         let base_url =
             base_url.unwrap_or_else(|| bybit_http_base_url(BybitEnvironment::Mainnet).to_string());
         let credential = Credential::new(api_key, api_secret);
@@ -431,7 +430,7 @@ impl BybitRawHttpClient {
             timeout_secs,
             proxy_url,
             session_generation: Arc::new(AtomicU64::new(session_generation)),
-            retry_manager,
+            retry_config,
             cancellation_token: Arc::new(parking_lot::Mutex::new(CancellationToken::new())),
         })
     }
@@ -809,12 +808,24 @@ impl BybitRawHttpClient {
         };
 
         let token = self.cancellation_token();
-
-        self.retry_manager
+        self.retry_manager(&endpoint)
             .invocation(endpoint.as_str(), operation, should_retry, create_error)
             .cancellation_token(&token)
             .execute()
             .await
+    }
+
+    fn retry_manager(&self, endpoint: &str) -> RetryManager<BybitHttpError> {
+        let mut retry_config = self.retry_config.clone();
+
+        if endpoint == BYBIT_WITHDRAWAL_RECORDS_ENDPOINT {
+            // A full quota wait can consume the standard attempt timeout
+            retry_config.operation_timeout_ms = retry_config
+                .operation_timeout_ms
+                .map(|timeout| timeout + BYBIT_WITHDRAWAL_RECORDS_WINDOW_MS);
+        }
+
+        RetryManager::new(retry_config)
     }
 
     fn http_status_error(&self, endpoint: &str, status: u16, body: &[u8]) -> BybitHttpError {
@@ -1878,7 +1889,7 @@ impl BybitRawHttpClient {
     ) -> Result<BybitWithdrawalRecordsResponse, BybitHttpError> {
         self.send_request(
             Method::GET,
-            "/v5/asset/withdraw/query-record",
+            BYBIT_WITHDRAWAL_RECORDS_ENDPOINT,
             Some(params),
             None,
             true,
@@ -1906,7 +1917,7 @@ impl BybitRawHttpClient {
 
             let next = cursor_walk
                 .advance(
-                    "/v5/asset/withdraw/query-record",
+                    BYBIT_WITHDRAWAL_RECORDS_ENDPOINT,
                     page.result.next_page_cursor.take(),
                 )
                 .map_err(|e| BybitHttpError::ValidationError(e.to_string()))?;

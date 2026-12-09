@@ -403,11 +403,17 @@ Conditional orders also support trigger-price amendments.
 Batch submit, batch modify, and batch cancel use the trade WebSocket on mainnet and testnet. In demo
 mode the adapter falls back to individual HTTP requests, because the demo environment has no trade WebSocket.
 
-Bybit accepts at most 10 Spot orders, 20 Linear or Inverse orders, or 5 Option orders in one batch
-request. Linear, Inverse, and Spot batches consume UID quota per order, while an Option batch
-consumes one request. The adapter splits Spot, Linear, and Inverse batches into groups of 10 by
-default so one request cannot exceed the standard rolling UID allowance. It splits Option batches
-into groups of five. The HTTP batch-cancel method accepts up to 20 Option operations in one call.
+The adapter sends up to 10 orders per batch for Spot, Linear, and Inverse. Each order consumes one
+unit of UID quota. This is the Spot batch maximum and fits the default Linear and Inverse quotas.
+Bybit's [batch rate-limit rules](https://bybit-exchange.github.io/docs/v5/rate-limit#instructions-for-batch-endpoints)
+describe quota consumption. Its [REST batch-place reference](https://bybit-exchange.github.io/docs/v5/order/batch-place)
+lists a payload maximum of 20 for Linear and Inverse.
+
+Option batches consume one unit of UID quota per request. The trade WebSocket and REST each allow
+up to five Option orders per batch, per the [Bybit changelog](https://bybit-exchange.github.io/docs/changelog/v5#2026-08-25).
+
+The adapter's HTTP batch-cancel method accepts up to 10 Spot orders or 20 Linear, Inverse, or Option
+orders per call. It splits them into requests within the batch limits above.
 
 ### Cancel-all orders
 
@@ -1086,10 +1092,15 @@ proxy.
 | Option subscriptions          | 2,000 arguments per connection        | Rejected before subscription state changes    |
 
 The UID limiter includes the documented lower-rate account and user routes, 50-request read
-routes, product-specific order routes, cancel-all limits, and weighted batch operations. HTTP and
-trade WebSocket responses update the configured UID limit from `X-Bapi-Limit`, track
+routes, product-specific order routes, cancel-all limits, and weighted batch operations. Withdrawal
+history allows 300 requests per rolling minute. Each withdrawal-history attempt budgets one extra
+minute for a quota wait. HTTP and trade WebSocket responses update the configured UID limit from
+`X-Bapi-Limit`, track
 `X-Bapi-Limit-Status`, and honor a future `X-Bapi-Limit-Reset-Timestamp` when the remaining count
 reaches zero.
+
+The adapter queues withdrawal requests at up to five per second. Bybit also allows one withdrawal
+per coin and chain every 10 seconds. See the [withdrawal reference](https://bybit-exchange.github.io/docs/v5/asset/withdraw).
 
 The execution client's `recv_window_ms` applies to signed REST requests and trade WebSocket order
 commands. A queued WebSocket order gets its timestamp and receive-window header only after all
