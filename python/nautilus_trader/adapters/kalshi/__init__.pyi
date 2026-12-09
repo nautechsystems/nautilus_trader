@@ -83,6 +83,8 @@ class KalshiExecutionClientConfig:
     def has_credentials(self) -> bool: ...
     @property
     def has_proxy_url(self) -> bool: ...
+    @property
+    def quota_tier_override(self) -> str | None: ...
     def __new__(
         cls,
         account_id: model.AccountId | None = None,
@@ -97,6 +99,7 @@ class KalshiExecutionClientConfig:
         exchange_index: int | None = None,
         transport_backend: network.TransportBackend | None = None,
         subaccount: int | None = None,
+        quota_tier_override: str | None = None,
     ) -> KalshiExecutionClientConfig: ...
 
 @typing.final
