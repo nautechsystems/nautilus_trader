@@ -1847,12 +1847,16 @@ impl ExecutionClient for KrakenSpotExecutionClient {
         self.ws_dispatch_state
             .record_order_report_types(&read.open_order_types, &read.reports);
         let (reports, coverage) = (read.reports, read.coverage);
+        // An order whose acceptance dispatch holds can have its venue order ID in dispatch alone
+        let target = cmd.venue_order_id.or_else(|| {
+            cmd.client_order_id
+                .and_then(|id| self.ws_dispatch_state.held_acceptance(&id))
+        });
 
         // Match by venue_order_id or client_order_id (comparing truncated form
         // since Kraken stores the truncated cl_ord_id for long IDs)
         let matched = reports.into_iter().find(|r| {
-            cmd.venue_order_id
-                .is_some_and(|id| r.venue_order_id.as_str() == id.as_str())
+            target.is_some_and(|id| r.venue_order_id.as_str() == id.as_str())
                 || cmd.client_order_id.is_some_and(|id| {
                     r.client_order_id
                         .as_ref()

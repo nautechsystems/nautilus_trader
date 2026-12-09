@@ -13554,6 +13554,48 @@ async fn test_spot_rest_accepted_order_is_found_by_a_single_order_lookup() {
     );
 }
 
+/// The single-order lookup the engine builds for an order whose acceptance dispatch holds for a
+/// pending cancel names no venue order ID, and finds the order's open row by the `txid` dispatch
+/// holds rather than answering that the venue has no such order.
+#[rstest]
+#[tokio::test]
+async fn test_spot_held_order_is_found_by_a_single_order_lookup() {
+    let (mut harness, state, _addr, instrument) = rest_txid_node().await;
+    let (order, _) = submit_held_for_an_unconfirmed_cancel(&mut harness, &state, &instrument).await;
+    let client_order_id = order.client_order_id();
+    HeldOrderRow::OpenUnchanged.serve(&state).await;
+
+    // As the engine's targeted query builds it from the cached order
+    let cached = harness
+        .cache()
+        .borrow()
+        .order_owned(&client_order_id)
+        .unwrap();
+    let cmd = GenerateOrderStatusReport::new(
+        UUID4::new(),
+        UnixNanos::default(),
+        Some(cached.instrument_id()),
+        Some(client_order_id),
+        cached.venue_order_id(),
+        None,
+        None,
+    );
+    let report = spot_order_status_report(&harness, &cmd).await.unwrap();
+
+    assert_eq!(
+        (
+            cached.status(),
+            cached.venue_order_id(),
+            report.map(|report| (report.venue_order_id, report.order_status)),
+        ),
+        (
+            OrderStatus::PendingCancel,
+            None,
+            Some((VenueOrderId::from(SPOT_REST_TXID), OrderStatus::Accepted)),
+        ),
+    );
+}
+
 /// An order a REST submit accepted, whose `pending_new` the stream did not deliver, closes on
 /// Kraken's captured `canceled` frame, or that frame as an expiry, which names the order by its
 /// `txid` alone, with no `symbol` or `cl_ord_id`.

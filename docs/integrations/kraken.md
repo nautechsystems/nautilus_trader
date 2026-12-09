@@ -886,7 +886,7 @@ dropped. A client order ID echo that is not a valid ID, which another tool on th
 the order is identified by its venue order ID alone. A frame naming an empty or blank symbol finds no instrument, as
 one naming an unknown symbol does.
 
-`query_order` reads open orders only, so it emits no report for an order the venue has closed, unless the order's REST
+`query_order` reads open orders only, so it emits no report for an order the venue has closed, unless the order's
 acceptance is held for a pending command. Under
 `RetainUnresolved`, a cancel or modify timeout restores the prior order status. When periodic open-order checks
 are enabled, bulk history in full-history mode or a targeted status query in open-only mode can recover the
@@ -915,8 +915,10 @@ the order:
   back a continuation token reaches back to its oldest event. A spot closed-order read
   stopped at its page cap rules out none.
 - A Spot read finds an order only by its venue order ID, since the order reports
-  it reads over REST carry no client order ID. For a Spot order without a venue
-  order ID, a complete read answers that the venue has no such order.
+  it reads over REST carry no client order ID. For an order whose acceptance is
+  held for a pending command, the lookup uses the `txid` the hold keeps. For any
+  other Spot order without a venue order ID, a complete read answers that the
+  venue has no such order.
 
 In full-history mode, an order a read cannot rule out is deferred again on every open-order check. In open-only
 mode, another targeted attempt requires a fresh missing-check budget. On Futures each such lookup draws one
