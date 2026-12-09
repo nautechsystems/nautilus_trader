@@ -22,8 +22,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ahash::AHashMap;
 use anyhow::Context;
 use async_trait::async_trait;
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use indexmap::IndexMap;
 use jiff::Timestamp;
 use nautilus_common::{
@@ -41,6 +43,7 @@ use nautilus_core::{
     AtomicMap, DurationNanos, Params, UUID4, UnixNanos,
     time::{AtomicTime, get_atomic_clock_realtime},
 };
+use nautilus_execution::reconciliation::inferred_reconciliation_trade_ids;
 use nautilus_live::{
     ExecutionClientCore, ExecutionEventEmitter, SocketControl, execution::failure::CommandFailure,
     task::TaskGroup,
@@ -48,7 +51,7 @@ use nautilus_live::{
 use nautilus_model::{
     accounts::AccountAny,
     enums::{AccountType, OmsType, OrderSide, OrderStatus, OrderType},
-    events::{OrderDeniedReason, OrderEventAny},
+    events::{OrderDeniedReason, OrderEventAny, OrderFilled},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TradeId, Venue, VenueOrderId,
     },
@@ -91,6 +94,15 @@ use crate::{
 const FUTURES_BATCH_CANCEL_LIMIT: usize = 50;
 
 const ORDER_EVENTS_PATTERN: &str = "events.order.*";
+
+/// Wait before each venue lookup of the fills of an order whose cancellation is parked.
+const REMOVAL_RECOVERY_DELAY: Duration = Duration::from_secs(2);
+
+/// Venue lookups made for a parked cancellation before it goes to reconciliation.
+const REMOVAL_RECOVERY_ATTEMPTS: usize = 3;
+
+/// Bound on each venue lookup of a parked cancellation's fills.
+const REMOVAL_RECOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Maximum order IDs per `/orders/status` request for Kraken Futures API.
 const FUTURES_ORDERS_STATUS_LIMIT: usize = 50;
@@ -425,11 +437,30 @@ impl KrakenFuturesExecutionClient {
         let venue_client_map = self.venue_client_map.clone();
         let venue_order_qty = self.venue_order_qty.clone();
         let dispatch_state = self.ws_dispatch_state.clone();
+        let http = self.http.clone();
         let account_id = self.core.account_id;
         let clock = self.clock;
         let cancellation_token = self.cancellation_token.clone();
 
         let future = async move {
+            // Driven on this task, so recovered fills dispatch in order with the stream's
+            let mut recoveries = FuturesUnordered::new();
+            let recover = |recovery: RemovalRecovery| {
+                Self::look_up_removal_fills(
+                    http.clone(),
+                    Arc::clone(&dispatch_state),
+                    account_id,
+                    recovery,
+                )
+            };
+
+            // A cancellation parked before a reconnect resumes its recovery
+            for client_order_id in dispatch_state.parked_removal_ids() {
+                if let Some(recovery) = RemovalRecovery::new(&dispatch_state, client_order_id) {
+                    recoveries.push(recover(recovery));
+                }
+            }
+
             loop {
                 tokio::select! {
                     () = cancellation_token.cancelled() => {
@@ -439,7 +470,7 @@ impl KrakenFuturesExecutionClient {
                     msg = rx.recv() => {
                         match msg {
                             Some(ws_msg) => {
-                                Self::handle_ws_message(
+                                let parked = Self::handle_ws_message(
                                     ws_msg,
                                     &emitter,
                                     &dispatch_state,
@@ -451,11 +482,30 @@ impl KrakenFuturesExecutionClient {
                                     account_id,
                                     clock,
                                 );
+
+                                if let Some(recovery) = parked.and_then(|client_order_id| {
+                                    RemovalRecovery::new(&dispatch_state, client_order_id)
+                                }) {
+                                    recoveries.push(recover(recovery));
+                                }
                             }
                             None => {
                                 log::debug!("Futures execution WebSocket stream ended");
                                 break;
                             }
+                        }
+                    }
+                    Some((recovery, lookup)) = recoveries.next(), if !recoveries.is_empty() => {
+                        if let Some(next) = Self::handle_removal_lookup(
+                            recovery,
+                            lookup,
+                            &emitter,
+                            &dispatch_state,
+                            &instruments,
+                            account_id,
+                            clock,
+                        ) {
+                            recoveries.push(recover(next));
                         }
                     }
                 }
@@ -467,6 +517,7 @@ impl KrakenFuturesExecutionClient {
             .context("failed to register Kraken Futures execution stream task")
     }
 
+    /// Returns the client order ID of a tracked order whose cancellation the message parked.
     #[expect(clippy::too_many_arguments)]
     fn handle_ws_message(
         msg: KrakenFuturesWsMessage,
@@ -479,12 +530,12 @@ impl KrakenFuturesExecutionClient {
         venue_order_qty: &Arc<AtomicMap<String, Quantity>>,
         account_id: AccountId,
         clock: &'static AtomicTime,
-    ) {
+    ) -> Option<ClientOrderId> {
         let ts_init = clock.get_time_ns();
 
         match msg {
             KrakenFuturesWsMessage::OpenOrdersDelta(delta) => {
-                dispatch::futures::open_orders_delta(
+                return dispatch::futures::open_orders_delta(
                     &delta,
                     dispatch_state,
                     emitter,
@@ -533,6 +584,86 @@ impl KrakenFuturesExecutionClient {
             | KrakenFuturesWsMessage::BookSnapshot(_)
             | KrakenFuturesWsMessage::BookDelta(_) => {}
         }
+
+        None
+    }
+
+    /// Looks up at the venue, after a delay, the fills of an order whose cancellation is parked.
+    /// Returns no lookup when the cancellation was released during the delay.
+    async fn look_up_removal_fills(
+        http: KrakenFuturesHttpClient,
+        dispatch_state: Arc<WsDispatchState>,
+        account_id: AccountId,
+        recovery: RemovalRecovery,
+    ) -> (RemovalRecovery, Option<anyhow::Result<Vec<FillReport>>>) {
+        tokio::time::sleep(REMOVAL_RECOVERY_DELAY).await;
+
+        if dispatch_state
+            .pending_removal(&recovery.client_order_id)
+            .is_none()
+        {
+            return (recovery, None);
+        }
+
+        let lookup = tokio::time::timeout(
+            REMOVAL_RECOVERY_TIMEOUT,
+            http.request_fill_reports(account_id, Some(recovery.instrument_id), None, None),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "timed out after {REMOVAL_RECOVERY_TIMEOUT:?}"
+            ))
+        });
+        (recovery, Some(lookup))
+    }
+
+    /// Sends the fills a lookup found for a parked cancellation, and returns the next lookup while
+    /// the cancellation still waits. After the last lookup, hands the cancellation to
+    /// reconciliation.
+    fn handle_removal_lookup(
+        recovery: RemovalRecovery,
+        lookup: Option<anyhow::Result<Vec<FillReport>>>,
+        emitter: &ExecutionEventEmitter,
+        dispatch_state: &WsDispatchState,
+        instruments: &Arc<AtomicMap<InstrumentId, InstrumentAny>>,
+        account_id: AccountId,
+        clock: &'static AtomicTime,
+    ) -> Option<RemovalRecovery> {
+        let client_order_id = recovery.client_order_id;
+        let ts_init = clock.get_time_ns();
+
+        match lookup? {
+            Ok(reports) => dispatch::futures::recovered_fills(
+                client_order_id,
+                &reports,
+                dispatch_state,
+                emitter,
+                instruments,
+                account_id,
+                ts_init,
+            ),
+            Err(e) => log::warn!("Kraken Futures fill lookup failed for {client_order_id}: {e:#}"),
+        }
+
+        dispatch_state.pending_removal(&client_order_id)?;
+        let attempt = recovery.attempt + 1;
+
+        if attempt < REMOVAL_RECOVERY_ATTEMPTS {
+            return Some(RemovalRecovery {
+                attempt,
+                ..recovery
+            });
+        }
+
+        dispatch::futures::release_unrecovered_removal(
+            client_order_id,
+            dispatch_state,
+            emitter,
+            account_id,
+            ts_init,
+        );
+        None
     }
 
     async fn await_account_registered(&self, timeout_secs: f64) -> anyhow::Result<()> {
@@ -631,6 +762,68 @@ impl KrakenFuturesExecutionClient {
     }
 }
 
+/// The venue lookups of the fills of an order whose cancellation is parked.
+#[derive(Clone, Copy, Debug)]
+struct RemovalRecovery {
+    client_order_id: ClientOrderId,
+    instrument_id: InstrumentId,
+    /// Lookups already made.
+    attempt: usize,
+}
+
+impl RemovalRecovery {
+    fn new(dispatch_state: &WsDispatchState, client_order_id: ClientOrderId) -> Option<Self> {
+        let identity = dispatch_state.lookup_identity(&client_order_id)?;
+        Some(Self {
+            client_order_id,
+            instrument_id: identity.instrument_id,
+            attempt: 0,
+        })
+    }
+}
+
+/// Returns the real fills the engine holds for an order, each with the quantity it holds after
+/// the engine's voids. An inferred reconciliation fill is not a real fill; when the replay that
+/// identifies one fails, only the fills the client sent count.
+fn held_real_fills(order: &OrderAny) -> Vec<(TradeId, Quantity)> {
+    let inferred = inferred_reconciliation_trade_ids(order)
+        .inspect_err(|e| {
+            log::error!(
+                "Cannot identify the inferred fills of {}: {e}",
+                order.client_order_id()
+            );
+        })
+        .ok();
+    let mut fills: IndexMap<TradeId, &OrderFilled> = IndexMap::new();
+    let mut voided: AHashMap<TradeId, Quantity> = AHashMap::new();
+
+    for event in order.events() {
+        match event {
+            OrderEventAny::Filled(fill) => {
+                fills.entry(fill.trade_id).or_insert(fill);
+            }
+            OrderEventAny::FillVoided(void) => {
+                voided.insert(void.trade_id, void.voided_qty);
+            }
+            _ => {}
+        }
+    }
+
+    fills
+        .into_values()
+        .filter(|fill| match &inferred {
+            Some(inferred) => !inferred.contains(&fill.trade_id),
+            None => !fill.reconciliation,
+        })
+        .map(|fill| {
+            let held = voided.get(&fill.trade_id).map_or(fill.last_qty, |voided| {
+                fill.last_qty.saturating_sub(*voided)
+            });
+            (fill.trade_id, held)
+        })
+        .collect()
+}
+
 /// The client's subscription to the engine's order events, which unsubscribes when dropped.
 #[derive(Debug)]
 struct AppliedFillSubscription(TypedHandler<OrderEventAny>);
@@ -679,9 +872,10 @@ impl KrakenFuturesExecutionClient {
         self.applied_fills = Some(AppliedFillSubscription(handler));
     }
 
-    /// Passes dispatch the filled quantity the engine holds for a tracked order once the engine
-    /// has applied one of its fills, or voided one, so a removal parked for a fill that
-    /// reconciliation applied closes the order, and one whose fill the engine voided waits.
+    /// Passes dispatch the real fills the engine holds for a tracked order once the engine has
+    /// applied one of its fills, or voided one, so a removal parked for a real fill that
+    /// reconciliation applied closes the order, and one whose fill the engine voided or only
+    /// inferred waits.
     fn on_applied_fill(
         core: &ExecutionClientCore,
         state: &WsDispatchState,
@@ -705,7 +899,7 @@ impl KrakenFuturesExecutionClient {
             return;
         }
 
-        let Some((filled_qty, venue_order_id)) = core
+        let Some(held_fills) = core
             .cache()
             .order(&client_order_id)
             .filter(|order| match event {
@@ -715,15 +909,14 @@ impl KrakenFuturesExecutionClient {
                 }),
                 _ => false,
             })
-            .and_then(|order| Some((order.filled_qty(), event.venue_order_id()?)))
+            .map(|order| held_real_fills(&order))
         else {
             return;
         };
 
         dispatch::futures::fill_applied(
             client_order_id,
-            venue_order_id,
-            filled_qty,
+            &held_fills,
             state,
             emitter,
             core.account_id,

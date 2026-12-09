@@ -103,7 +103,7 @@ use nautilus_model::{
         LimitOrder, Order, OrderAny, OrderList, OrderTestBuilder, stubs::TestOrderEventStubs,
     },
     position::Position,
-    reports::{ExecutionMassStatus, OrderStatusReport},
+    reports::{ExecutionMassStatus, FillReport, OrderStatusReport},
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
 use nautilus_network::http::HttpClient;
@@ -193,6 +193,8 @@ struct TestServerState {
     orders_status_sequence: Arc<tokio::sync::Mutex<VecDeque<String>>>,
     orders_status_request_body: Arc<tokio::sync::Mutex<Option<String>>>,
     fills_response: Arc<tokio::sync::Mutex<Option<String>>>,
+    /// Counts `/derivatives/api/v3/fills` requests, so a test can assert the exact lookup count.
+    fills_request_count: Arc<AtomicUsize>,
     /// When set, `/derivatives/api/v3/openorders` returns this JSON.
     futures_open_orders_json: Arc<tokio::sync::Mutex<Option<String>>>,
     /// When set, `/0/private/OpenOrders` returns this JSON instead of `http_open_orders.json`.
@@ -315,6 +317,7 @@ impl Default for TestServerState {
             orders_status_sequence: Arc::new(tokio::sync::Mutex::new(VecDeque::new())),
             orders_status_request_body: Arc::new(tokio::sync::Mutex::new(None)),
             fills_response: Arc::new(tokio::sync::Mutex::new(None)),
+            fills_request_count: Arc::new(AtomicUsize::new(0)),
             futures_open_orders_json: Arc::new(tokio::sync::Mutex::new(None)),
             spot_open_orders_json: Arc::new(tokio::sync::Mutex::new(None)),
             spot_balance_json: Arc::new(tokio::sync::Mutex::new(None)),
@@ -589,6 +592,7 @@ async fn handle_http_request(State(state): State<TestServerState>, req: Request)
             )
         }
         "/derivatives/api/v3/fills" => {
+            state.fills_request_count.fetch_add(1, Ordering::Relaxed);
             let response = state.fills_response.lock().await;
             json_response(
                 response
@@ -18163,18 +18167,58 @@ fn futures_applied_order_frame(
     .to_string()
 }
 
-/// A cancellation echoing no client order id waits while the engine holds less than its cumulative
-/// filled quantity, as when the engine voided the fill an order query applied.
-#[rstest]
-#[tokio::test]
-async fn test_futures_removal_without_an_echo_waits_once_the_engine_voids_its_fill() {
-    let (addr, state) = start_test_server().await.unwrap();
-    *state.command_responses.lock().await = CommandResponses {
-        submit: OrderCommandResponse::Success,
-        ..Default::default()
-    };
-    let mut harness = futures_harness(addr).await;
-    connect_futures_client(&harness, addr).await;
+/// A fills frame for the order `F-APPLIED` filling one contract at its limit price.
+fn futures_applied_fill_frame(fill_id: &str) -> String {
+    json!({
+        "feed": "fills",
+        "username": "6a70e882-4405-4dc5-9c49-010ddf2a6746",
+        "fills": [{
+            "instrument": "PI_XBTUSD",
+            "time": 1_765_185_437_003_i64,
+            "price": 27_500.5,
+            "seq": 1,
+            "buy": true,
+            "qty": 1,
+            "remaining_order_qty": 1,
+            "order_id": "F-APPLIED",
+            "cli_ord_id": "futures-applied-001",
+            "fill_id": fill_id,
+            "fill_type": "maker",
+            "fee_paid": 0.0,
+            "fee_currency": "USD",
+            "order_type": "lmt"
+        }]
+    })
+    .to_string()
+}
+
+/// A venue fill of one contract of the order `F-APPLIED` at its limit price, as a fill query
+/// reports it.
+fn futures_applied_fill_report(trade_id: &str) -> FillReport {
+    FillReport::new(
+        test_account_id(),
+        test_instrument_id(),
+        VenueOrderId::from("F-APPLIED"),
+        TradeId::new(trade_id),
+        OrderSide::Buy,
+        Quantity::from(1),
+        Price::from("27500.5"),
+        Money::new(0.0, Currency::USD()),
+        LiquiditySide::Maker,
+        Some(ClientOrderId::new("futures-applied-001")),
+        None,
+        UnixNanos::from(1_765_185_437_003_000_000),
+        UnixNanos::from(1_765_185_437_003_000_000),
+        None,
+    )
+}
+
+/// Submits the order `futures-applied-001`, a `PI_XBTUSD` limit buy of two contracts, and has its
+/// placement frame, which echoes the client order id, accept it.
+async fn place_futures_applied_order(
+    harness: &mut ExecutionHarness,
+    state: &TestServerState,
+) -> ClientOrderId {
     let client_order_id = ClientOrderId::new("futures-applied-001");
     let order = OrderTestBuilder::new(OrderType::Limit)
         .trader_id(test_trader_id())
@@ -18185,13 +18229,6 @@ async fn test_futures_removal_without_an_echo_waits_once_the_engine_voids_its_fi
         .quantity(Quantity::from(2))
         .price(Price::from("27500.5"))
         .build();
-    let filled_qty_is = |qty: u64| {
-        move |cache: &Cache| {
-            cache
-                .order(&client_order_id)
-                .is_some_and(|order| order.filled_qty() == Quantity::from(qty))
-        }
-    };
 
     harness.submit_via_risk(&order);
     wait_for_count(&state.submit_request_count, 1).await;
@@ -18215,30 +18252,228 @@ async fn test_futures_removal_without_an_echo_waits_once_the_engine_voids_its_fi
             .await,
         "the placement frame accepts the order"
     );
-    *state.futures_open_orders_json.lock().await = Some(
-        r#"{"result":"success","openOrders":[{"order_id":"F-APPLIED","symbol":"PI_XBTUSD","side":"buy","orderType":"lmt","limitPrice":27500.5,"unfilledSize":1.0,"receivedTime":"2025-12-08T09:17:17.003Z","status":"partiallyFilled","filledSize":1.0,"reduceOnly":false,"lastUpdateTime":"2025-12-08T09:17:17.003Z"}]}"#
-            .to_string(),
-    );
+
+    client_order_id
+}
+
+/// A cancellation of `F-APPLIED` echoing no client order id, with one of its two contracts filled.
+fn futures_applied_removal_frame() -> String {
+    futures_applied_order_frame(None, 1, 1, true, "cancelled_by_user")
+}
+
+fn filled_qty_is(client_order_id: ClientOrderId, qty: u64) -> impl Fn(&Cache) -> bool {
+    move |cache: &Cache| {
+        cache
+            .order(&client_order_id)
+            .is_some_and(|order| order.filled_qty() == Quantity::from(qty))
+    }
+}
+
+fn status_is(client_order_id: ClientOrderId, status: OrderStatus) -> impl Fn(&Cache) -> bool {
+    move |cache: &Cache| {
+        cache
+            .order(&client_order_id)
+            .is_some_and(|order| order.status() == status)
+    }
+}
+
+/// Returns the order's applied fills as trade ids and quantities, in event order.
+fn order_fills(cache: &Cache, client_order_id: &ClientOrderId) -> Vec<(TradeId, Quantity)> {
+    cache
+        .order(client_order_id)
+        .unwrap()
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some((fill.trade_id, fill.last_qty)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn query_applied_order(client_order_id: ClientOrderId) -> TradingCommand {
+    TradingCommand::QueryOrder(QueryOrder::new(
+        test_trader_id(),
+        Some(*KRAKEN_CLIENT_ID),
+        test_strategy_id(),
+        test_instrument_id(),
+        client_order_id,
+        Some(VenueOrderId::from("F-APPLIED")),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    ))
+}
+
+const APPLIED_PARTIALLY_FILLED_OPEN_ORDERS: &str = r#"{"result":"success","openOrders":[{"order_id":"F-APPLIED","symbol":"PI_XBTUSD","side":"buy","orderType":"lmt","limitPrice":27500.5,"unfilledSize":1.0,"receivedTime":"2025-12-08T09:17:17.003Z","status":"partiallyFilled","filledSize":1.0,"reduceOnly":false,"lastUpdateTime":"2025-12-08T09:17:17.003Z"}]}"#;
+
+/// A cancellation echoing no client order id keeps waiting while the only fill the engine holds
+/// for its cumulative filled quantity is one an order query inferred, whichever of the two
+/// arrives first.
+#[rstest]
+#[tokio::test]
+async fn test_futures_removal_without_an_echo_waits_while_its_fill_is_only_inferred(
+    #[values(true, false)] removal_first: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    *state.command_responses.lock().await = CommandResponses {
+        submit: OrderCommandResponse::Success,
+        ..Default::default()
+    };
+    let mut harness = futures_harness(addr).await;
+    connect_futures_client(&harness, addr).await;
+    let client_order_id = place_futures_applied_order(&mut harness, &state).await;
+    *state.futures_open_orders_json.lock().await =
+        Some(APPLIED_PARTIALLY_FILLED_OPEN_ORDERS.to_string());
+
+    if removal_first {
+        state
+            .ws_message_tx
+            .send(futures_applied_removal_frame())
+            .unwrap();
+        harness.pump_for(Duration::from_millis(300)).await;
+    }
     harness
         .exec_engine()
         .borrow()
-        .execute(TradingCommand::QueryOrder(QueryOrder::new(
-            test_trader_id(),
-            Some(*KRAKEN_CLIENT_ID),
-            test_strategy_id(),
-            test_instrument_id(),
-            client_order_id,
-            Some(VenueOrderId::from("F-APPLIED")),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-        )));
+        .execute(query_applied_order(client_order_id));
     assert!(
         harness
-            .pump_until(Duration::from_secs(5), filled_qty_is(1))
+            .pump_until(Duration::from_secs(5), filled_qty_is(client_order_id, 1))
             .await,
-        "the order query applies the missed fill"
+        "the order query infers the missed fill"
+    );
+
+    if !removal_first {
+        state
+            .ws_message_tx
+            .send(futures_applied_removal_frame())
+            .unwrap();
+    }
+    harness.pump_for(Duration::from_millis(500)).await;
+
+    let cache = harness.cache().borrow();
+    let order = cache.order(&client_order_id).unwrap();
+    assert!(
+        !order.is_closed(),
+        "the cancellation closed the order at {:?}",
+        order.status()
+    );
+    assert_eq!(order.filled_qty(), Quantity::from(1));
+}
+
+/// A cancellation echoing no client order id closes the order once the engine holds its
+/// cumulative filled quantity as a real fill the stream missed and reconciliation applied,
+/// whichever of the two arrives first, and waits until then.
+#[rstest]
+#[tokio::test]
+async fn test_futures_removal_without_an_echo_closes_once_reconciliation_applied_a_real_fill(
+    #[values(true, false)] removal_first: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    *state.command_responses.lock().await = CommandResponses {
+        submit: OrderCommandResponse::Success,
+        ..Default::default()
+    };
+    let mut harness = futures_harness(addr).await;
+    connect_futures_client(&harness, addr).await;
+    let client_order_id = place_futures_applied_order(&mut harness, &state).await;
+    let fill = ExecutionReport::Fill(Box::new(futures_applied_fill_report("F-REST-1")));
+
+    if removal_first {
+        state
+            .ws_message_tx
+            .send(futures_applied_removal_frame())
+            .unwrap();
+        harness.pump_for(Duration::from_millis(300)).await;
+        assert_order_status(
+            &harness.cache().borrow(),
+            &client_order_id,
+            OrderStatus::Accepted,
+        );
+        harness
+            .exec_engine()
+            .borrow_mut()
+            .reconcile_execution_report(&fill);
+    } else {
+        harness
+            .exec_engine()
+            .borrow_mut()
+            .reconcile_execution_report(&fill);
+        assert!(
+            harness
+                .pump_until(Duration::from_secs(5), filled_qty_is(client_order_id, 1))
+                .await,
+            "reconciliation applies the missed fill"
+        );
+        state
+            .ws_message_tx
+            .send(futures_applied_removal_frame())
+            .unwrap();
+    }
+
+    assert!(
+        harness
+            .pump_until(
+                Duration::from_secs(5),
+                status_is(client_order_id, OrderStatus::Canceled)
+            )
+            .await,
+        "the cancellation closes the order once the engine holds its fill"
+    );
+    let cache = harness.cache().borrow();
+    assert_eq!(
+        order_fills(&cache, &client_order_id),
+        vec![(TradeId::new("F-REST-1"), Quantity::from(1))]
+    );
+    assert_eq!(
+        cache
+            .order(&client_order_id)
+            .unwrap()
+            .events()
+            .iter()
+            .filter(|event| matches!(event, OrderEventAny::Canceled(_)))
+            .count(),
+        1
+    );
+}
+
+/// A cancellation echoing no client order id keeps waiting once the engine voids the real fill
+/// its cumulative filled quantity holds, whether the stream sent the fill or reconciliation
+/// applied it.
+#[rstest]
+#[tokio::test]
+async fn test_futures_removal_without_an_echo_waits_once_the_engine_voids_its_fill(
+    #[values(true, false)] from_stream: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    *state.command_responses.lock().await = CommandResponses {
+        submit: OrderCommandResponse::Success,
+        ..Default::default()
+    };
+    let mut harness = futures_harness(addr).await;
+    connect_futures_client(&harness, addr).await;
+    let client_order_id = place_futures_applied_order(&mut harness, &state).await;
+
+    if from_stream {
+        state
+            .ws_message_tx
+            .send(futures_applied_fill_frame("F-STREAM-1"))
+            .unwrap();
+    } else {
+        harness
+            .exec_engine()
+            .borrow_mut()
+            .reconcile_execution_report(&ExecutionReport::Fill(Box::new(
+                futures_applied_fill_report("F-REST-1"),
+            )));
+    }
+    assert!(
+        harness
+            .pump_until(Duration::from_secs(5), filled_qty_is(client_order_id, 1))
+            .await,
+        "the engine applies the fill"
     );
     let fill = harness
         .cache()
@@ -18284,22 +18519,16 @@ async fn test_futures_removal_without_an_echo_waits_once_the_engine_voids_its_fi
         .process(&OrderEventAny::FillVoided(void));
     assert!(
         harness
-            .pump_until(Duration::from_secs(5), filled_qty_is(0))
+            .pump_until(Duration::from_secs(5), filled_qty_is(client_order_id, 0))
             .await,
-        "the engine voids the applied fill"
+        "the engine voids the fill"
     );
 
     state
         .ws_message_tx
-        .send(futures_applied_order_frame(
-            None,
-            1,
-            1,
-            true,
-            "cancelled_by_user",
-        ))
+        .send(futures_applied_removal_frame())
         .unwrap();
-    harness.pump_for(Duration::from_millis(300)).await;
+    harness.pump_for(Duration::from_millis(500)).await;
 
     let cache = harness.cache().borrow();
     let order = cache.order(&client_order_id).unwrap();
@@ -18310,15 +18539,109 @@ async fn test_futures_removal_without_an_echo_waits_once_the_engine_voids_its_fi
     );
 }
 
-/// A cancellation echoing no client order id closes the order an earlier update linked once the
-/// engine holds the cancellation's cumulative filled quantity, here a fill the stream missed that
-/// an order query applied, whichever of the two arrives first. Until the engine holds it, the
-/// cancellation waits.
+/// A cancellation whose fill frame never arrives recovers the fill from a venue fill lookup and
+/// closes the order behind it, and a fill frame arriving later for the recovered fill adds
+/// nothing.
 #[rstest]
 #[tokio::test]
-async fn test_futures_removal_without_an_echo_closes_once_reconciliation_applied_its_fill(
-    #[values(true, false)] removal_first: bool,
+async fn test_futures_parked_removal_recovers_its_fill_from_the_venue() {
+    let (addr, state) = start_test_server().await.unwrap();
+    *state.command_responses.lock().await = CommandResponses {
+        submit: OrderCommandResponse::Success,
+        ..Default::default()
+    };
+    *state.fills_response.lock().await = Some(futures_fills_json(&[
+        ("F-OTHER-1", "F-OTHER", "1", "27500.5"),
+        ("F-REC-1", "F-APPLIED", "1", "27500.5"),
+    ]));
+    let mut harness = futures_harness(addr).await;
+    connect_futures_client(&harness, addr).await;
+    let client_order_id = place_futures_applied_order(&mut harness, &state).await;
+
+    state
+        .ws_message_tx
+        .send(futures_applied_removal_frame())
+        .unwrap();
+    assert!(
+        harness
+            .pump_until(
+                Duration::from_secs(10),
+                status_is(client_order_id, OrderStatus::Canceled)
+            )
+            .await,
+        "the recovered fill lets the cancellation close the order"
+    );
+    assert_eq!(state.fills_request_count.load(Ordering::Relaxed), 1);
+
+    state
+        .ws_message_tx
+        .send(futures_applied_fill_frame("F-REC-1"))
+        .unwrap();
+    harness.pump_for(Duration::from_millis(300)).await;
+
+    let cache = harness.cache().borrow();
+    assert_eq!(
+        order_fills(&cache, &client_order_id),
+        vec![(TradeId::new("F-REC-1"), Quantity::from(1))]
+    );
+    assert_order_status(&cache, &client_order_id, OrderStatus::Canceled);
+}
+
+/// A cancellation whose fill no venue lookup finds, whether the lookups answer without it or
+/// fail, goes to reconciliation after a bounded number of lookups, which closes the order with
+/// the fill the cancellation states.
+#[rstest]
+#[tokio::test]
+async fn test_futures_parked_removal_goes_to_reconciliation_after_its_lookups(
+    #[values(false, true)] lookups_fail: bool,
 ) {
+    let (addr, state) = start_test_server().await.unwrap();
+    *state.command_responses.lock().await = CommandResponses {
+        submit: OrderCommandResponse::Success,
+        ..Default::default()
+    };
+
+    if lookups_fail {
+        *state.fills_response.lock().await =
+            Some(r#"{"result":"error","error":"apiLimitExceeded"}"#.to_string());
+    }
+    let mut harness = futures_harness(addr).await;
+    connect_futures_client(&harness, addr).await;
+    let client_order_id = place_futures_applied_order(&mut harness, &state).await;
+
+    state
+        .ws_message_tx
+        .send(futures_applied_removal_frame())
+        .unwrap();
+    harness.pump_for(Duration::from_millis(300)).await;
+    assert_order_status(
+        &harness.cache().borrow(),
+        &client_order_id,
+        OrderStatus::Accepted,
+    );
+
+    assert!(
+        harness
+            .pump_until(
+                Duration::from_secs(15),
+                status_is(client_order_id, OrderStatus::Canceled)
+            )
+            .await,
+        "reconciliation closes the order after the lookups"
+    );
+    assert_eq!(state.fills_request_count.load(Ordering::Relaxed), 3);
+    let cache = harness.cache().borrow();
+    assert_eq!(
+        cache.order(&client_order_id).unwrap().filled_qty(),
+        Quantity::from(1)
+    );
+}
+
+/// A cancellation whose fill frame arrives before the first venue lookup closes the order behind
+/// the fill and makes no lookup.
+#[rstest]
+#[tokio::test]
+async fn test_futures_parked_removal_released_by_its_fill_frame_makes_no_lookup() {
     let (addr, state) = start_test_server().await.unwrap();
     *state.command_responses.lock().await = CommandResponses {
         submit: OrderCommandResponse::Success,
@@ -18326,6 +18649,48 @@ async fn test_futures_removal_without_an_echo_closes_once_reconciliation_applied
     };
     let mut harness = futures_harness(addr).await;
     connect_futures_client(&harness, addr).await;
+    let client_order_id = place_futures_applied_order(&mut harness, &state).await;
+
+    state
+        .ws_message_tx
+        .send(futures_applied_removal_frame())
+        .unwrap();
+    harness.pump_for(Duration::from_millis(300)).await;
+    state
+        .ws_message_tx
+        .send(futures_applied_fill_frame("F-STREAM-1"))
+        .unwrap();
+    assert!(
+        harness
+            .pump_until(
+                Duration::from_secs(5),
+                status_is(client_order_id, OrderStatus::Canceled)
+            )
+            .await,
+        "the fill frame lets the cancellation close the order"
+    );
+    harness.pump_for(Duration::from_millis(2_500)).await;
+
+    assert_eq!(state.fills_request_count.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        order_fills(&harness.cache().borrow(), &client_order_id),
+        vec![(TradeId::new("F-STREAM-1"), Quantity::from(1))]
+    );
+}
+
+/// A cancellation parked before the client reconnects resumes its fill recovery after the
+/// reconnect.
+#[rstest]
+#[tokio::test]
+async fn test_futures_parked_removal_resumes_its_recovery_after_a_reconnect() {
+    let (addr, state) = start_test_server().await.unwrap();
+    *state.command_responses.lock().await = CommandResponses {
+        submit: OrderCommandResponse::Success,
+        ..Default::default()
+    };
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache);
+    client.connect().await.unwrap();
     let client_order_id = ClientOrderId::new("futures-applied-001");
     let order = OrderTestBuilder::new(OrderType::Limit)
         .trader_id(test_trader_id())
@@ -18336,8 +18701,11 @@ async fn test_futures_removal_without_an_echo_closes_once_reconciliation_applied
         .quantity(Quantity::from(2))
         .price(Price::from("27500.5"))
         .build();
-
-    harness.submit_via_risk(&order);
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+    client.submit_order(submit_order_command(&order)).unwrap();
     wait_for_count(&state.submit_request_count, 1).await;
     state
         .ws_message_tx
@@ -18349,80 +18717,43 @@ async fn test_futures_removal_without_an_echo_closes_once_reconciliation_applied
             "new_placed_order_by_user",
         ))
         .unwrap();
-    assert!(
-        harness
-            .pump_until(Duration::from_secs(5), |cache| {
-                cache
-                    .order(&client_order_id)
-                    .is_some_and(|order| order.status() == OrderStatus::Accepted)
-            })
-            .await,
-        "the placement frame accepts the order"
-    );
+    recv_until(&mut rx, |event| {
+        matches!(event, ExecutionEvent::Order(OrderEventAny::Accepted(_)))
+    })
+    .await;
+    state
+        .ws_message_tx
+        .send(futures_applied_removal_frame())
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
 
-    *state.futures_open_orders_json.lock().await = Some(
-        r#"{"result":"success","openOrders":[{"order_id":"F-APPLIED","symbol":"PI_XBTUSD","side":"buy","orderType":"lmt","limitPrice":27500.5,"unfilledSize":1.0,"receivedTime":"2025-12-08T09:17:17.003Z","status":"partiallyFilled","filledSize":1.0,"reduceOnly":false,"lastUpdateTime":"2025-12-08T09:17:17.003Z"}]}"#
-            .to_string(),
-    );
-    let query = TradingCommand::QueryOrder(QueryOrder::new(
-        test_trader_id(),
-        Some(*KRAKEN_CLIENT_ID),
-        test_strategy_id(),
-        test_instrument_id(),
-        client_order_id,
-        Some(VenueOrderId::from("F-APPLIED")),
-        UUID4::new(),
-        UnixNanos::default(),
-        None,
-        None,
-    ));
-    let removal = futures_applied_order_frame(None, 1, 1, true, "cancelled_by_user");
+    client.disconnect().await.unwrap();
+    *state.fills_response.lock().await = Some(futures_fills_json(&[(
+        "F-REC-1",
+        "F-APPLIED",
+        "1",
+        "27500.5",
+    )]));
+    client.connect().await.unwrap();
 
-    if removal_first {
-        state.ws_message_tx.send(removal).unwrap();
-        harness.pump_for(Duration::from_millis(300)).await;
-        assert_order_status(
-            &harness.cache().borrow(),
-            &client_order_id,
-            OrderStatus::Accepted,
-        );
-
-        harness.exec_engine().borrow().execute(query);
-    } else {
-        harness.exec_engine().borrow().execute(query);
-        assert!(
-            harness
-                .pump_until(Duration::from_secs(5), |cache| {
-                    cache
-                        .order(&client_order_id)
-                        .is_some_and(|order| order.filled_qty() == Quantity::from(1))
-                })
-                .await,
-            "the order query applies the missed fill"
-        );
-
-        state.ws_message_tx.send(removal).unwrap();
-    }
-
-    assert!(
-        harness
-            .pump_until(Duration::from_secs(5), |cache| {
-                cache
-                    .order(&client_order_id)
-                    .is_some_and(|order| order.status() == OrderStatus::Canceled)
-            })
-            .await,
-        "the cancellation closes the order once the engine holds its fill"
-    );
-    let cache = harness.cache().borrow();
-    let order = cache.order(&client_order_id).unwrap();
-    assert_eq!(order.filled_qty(), Quantity::from(1));
-    assert_eq!(
-        order
-            .events()
-            .iter()
-            .filter(|event| matches!(event, OrderEventAny::Canceled(_)))
-            .count(),
-        1
-    );
+    let ExecutionEvent::Order(OrderEventAny::Filled(filled)) = recv_until(&mut rx, |event| {
+        matches!(
+            event,
+            ExecutionEvent::Order(OrderEventAny::Filled(_) | OrderEventAny::Canceled(_))
+        )
+    })
+    .await
+    else {
+        panic!("expected the recovered fill ahead of the cancellation");
+    };
+    assert_eq!(filled.trade_id, TradeId::new("F-REC-1"));
+    let canceled = recv_until(&mut rx, |event| {
+        matches!(event, ExecutionEvent::Order(OrderEventAny::Canceled(_)))
+    })
+    .await;
+    let ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) = canceled else {
+        unreachable!()
+    };
+    assert_eq!(canceled.client_order_id, client_order_id);
+    client.disconnect().await.unwrap();
 }

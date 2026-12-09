@@ -42,6 +42,7 @@ use nautilus_model::{
     identifiers::{ClientOrderId, InstrumentId, StrategyId, Symbol, TradeId, VenueOrderId},
     instruments::{Instrument, InstrumentAny, crypto_perpetual::CryptoPerpetual},
     orders::{Order, OrderTestBuilder},
+    reports::FillReport,
     types::{Currency, Money, Price, Quantity},
 };
 use rstest::rstest;
@@ -411,9 +412,10 @@ fn test_futures_open_orders_cancel_tracked_via_venue_client_map() {
         make_identity(FUTURES_INSTRUMENT_ID, OrderSide::Buy, OrderType::Limit),
     );
 
-    // Simulate a prior delta having populated venue_client_map for v-6 -> cid.
+    // Simulate a prior delta echoing cid having linked v-6 to it
     let venue_client = empty_string_map();
     venue_client.insert("v-6".to_string(), cid);
+    state.link_venue_order_id(cid, VenueOrderId::new("v-6"));
 
     let cancel = make_open_orders_cancel(Some("cancelled_by_user"), None, "v-6");
     dispatch::futures::open_orders_cancel(
@@ -797,6 +799,7 @@ fn test_futures_open_orders_cancel_treats_an_invalid_client_order_id_as_absent(
             make_identity(FUTURES_INSTRUMENT_ID, OrderSide::Buy, OrderType::Limit),
         );
         venue_client_map.insert("v-cancel-echo".to_string(), cid);
+        state.link_venue_order_id(cid, VenueOrderId::new("v-cancel-echo"));
     } else {
         order_instrument_map.insert(
             "v-cancel-echo".to_string(),
@@ -891,6 +894,7 @@ fn test_futures_fills_delta_treats_an_invalid_client_order_id_as_absent(
             make_identity(FUTURES_INSTRUMENT_ID, OrderSide::Buy, OrderType::Limit),
         );
         venue_client_map.insert("v-invalid-echo".to_string(), cid);
+        state.link_venue_order_id(cid, VenueOrderId::new("v-invalid-echo"));
     }
 
     let fills = make_fills_delta(Some(cli_ord_id), "v-invalid-echo", "trade-invalid-echo");
@@ -2646,7 +2650,7 @@ fn dispatch_delta(
     emitter: &ExecutionEventEmitter,
     instruments: &Arc<AtomicMap<InstrumentId, InstrumentAny>>,
     venue_client_map: &Arc<AtomicMap<String, ClientOrderId>>,
-) {
+) -> Option<ClientOrderId> {
     dispatch::futures::open_orders_delta(
         delta,
         state,
@@ -2658,7 +2662,7 @@ fn dispatch_delta(
         &empty_quantity_map(),
         account_id(),
         UnixNanos::default(),
-    );
+    )
 }
 
 fn dispatch_fills(
@@ -2943,9 +2947,9 @@ fn test_futures_late_delta_without_an_echo_after_a_linked_full_fill_is_skipped(
     assert!(events.is_empty(), "expected no events, was {events:?}");
 }
 
-/// A delta echoing no client order id for an order with no tracked identity reports the client
-/// order id an earlier update linked, and a partial-fill removal for such an order is still
-/// skipped.
+/// A delta echoing no client order id for an order with no tracked identity is reported with the
+/// client order id an echoing frame linked while the order was tracked, and with none for an
+/// order this client never tracked. A partial-fill removal for such an order is still skipped.
 #[rstest]
 #[case::external_cancel(false, "cancelled_by_user", true)]
 #[case::external_partial_fill_removal(false, "partial_fill", false)]
@@ -3032,7 +3036,7 @@ fn test_futures_delta_without_an_echo_for_a_linked_untracked_order(
         let [ExecutionEvent::Report(ExecutionReport::Order(report))] = events.as_slice() else {
             panic!("expected an order status report, was {events:?}");
         };
-        assert_eq!(report.client_order_id, Some(cid));
+        assert_eq!(report.client_order_id, was_tracked.then_some(cid));
         assert_eq!(
             report.venue_order_id,
             VenueOrderId::from("v-link-untracked")
@@ -3078,19 +3082,21 @@ fn test_futures_full_fill_removal_without_an_echo_for_a_linked_tracked_order_is_
     assert!(state.pending_removal(&cid).is_none());
 }
 
-/// Passes dispatch the filled quantity the engine holds for an order after applying a fill, as the
-/// client's order-event subscription does.
-fn apply_engine_fill(
+/// Passes dispatch the real fills the engine holds for an order after applying or voiding a fill,
+/// each as a trade ID and the quantity it holds, as the client's order-event subscription does.
+fn apply_engine_fills(
     state: &WsDispatchState,
     emitter: &ExecutionEventEmitter,
     client_order_id: ClientOrderId,
-    venue_order_id: &str,
-    filled_qty: &str,
+    held_fills: &[(&str, &str)],
 ) {
+    let held_fills: Vec<(TradeId, Quantity)> = held_fills
+        .iter()
+        .map(|(trade_id, qty)| (TradeId::new(*trade_id), Quantity::from(*qty)))
+        .collect();
     dispatch::futures::fill_applied(
         client_order_id,
-        VenueOrderId::new(venue_order_id),
-        Quantity::from(filled_qty),
+        &held_fills,
         state,
         emitter,
         account_id(),
@@ -3128,7 +3134,7 @@ fn test_futures_removal_after_an_applied_fill_closes_a_linked_tracked_order(
         dec!(0.001),
     );
 
-    apply_engine_fill(&state, &emitter, cid, "v-link-applied", "0.0004");
+    apply_engine_fills(&state, &emitter, cid, &[("trade-recon", "0.0004")]);
     let events = drain_events(&mut rx);
     assert!(
         events.is_empty(),
@@ -3143,7 +3149,10 @@ fn test_futures_removal_after_an_applied_fill_closes_a_linked_tracked_order(
         echo,
         "v-link-applied",
     );
-    dispatch_delta(&removal, &state, &emitter, &instruments, &venue_client_map);
+    assert_eq!(
+        dispatch_delta(&removal, &state, &emitter, &instruments, &venue_client_map),
+        None
+    );
 
     let events = drain_events(&mut rx);
     let [ExecutionEvent::Order(OrderEventAny::Canceled(canceled))] = events.as_slice() else {
@@ -3156,8 +3165,8 @@ fn test_futures_removal_after_an_applied_fill_closes_a_linked_tracked_order(
 }
 
 /// A removal parked for a fill the fills feed has not delivered closes the order, with the
-/// removal's reason and event time, once the engine holds the removal's cumulative filled
-/// quantity, and keeps waiting while the engine holds less.
+/// removal's reason, event time and venue order id, once the real fills the engine holds cover
+/// the removal's cumulative filled quantity, and keeps waiting while they hold less.
 #[rstest]
 fn test_futures_parked_removal_closes_once_the_engine_holds_its_fill(
     #[values(None, Some("uuid-link-parked"))] echo: Option<&str>,
@@ -3187,8 +3196,11 @@ fn test_futures_parked_removal_closes_once_the_engine_holds_its_fill(
         "v-link-parked",
     );
     removal.order.last_update_time = 1_765_185_437_003;
-    dispatch_delta(&removal, &state, &emitter, &instruments, &venue_client_map);
-    apply_engine_fill(&state, &emitter, cid, "v-link-parked", "0.0003");
+    assert_eq!(
+        dispatch_delta(&removal, &state, &emitter, &instruments, &venue_client_map),
+        Some(cid)
+    );
+    apply_engine_fills(&state, &emitter, cid, &[("trade-recon-1", "0.0003")]);
 
     let events = drain_events(&mut rx);
     assert!(
@@ -3197,7 +3209,12 @@ fn test_futures_parked_removal_closes_once_the_engine_holds_its_fill(
     );
     assert!(state.pending_removal(&cid).is_some());
 
-    apply_engine_fill(&state, &emitter, cid, "v-link-parked", "0.0004");
+    apply_engine_fills(
+        &state,
+        &emitter,
+        cid,
+        &[("trade-recon-1", "0.0003"), ("trade-recon-2", "0.0001")],
+    );
 
     let events = drain_events(&mut rx);
     let [ExecutionEvent::Order(OrderEventAny::Canceled(canceled))] = events.as_slice() else {
@@ -3217,11 +3234,11 @@ fn test_futures_parked_removal_closes_once_the_engine_holds_its_fill(
     assert!(state.pending_removal(&cid).is_none());
 }
 
-/// When the engine applied only part of a removal's cumulative fill, the removal waits for the
-/// rest: a fills-feed fill of the remainder alone does not cover it, and the engine applying that
-/// fill does.
+/// When the engine holds part of a removal's cumulative fill as a real fill the fills feed missed,
+/// a fills-feed fill of the rest covers the removal, which closes the order behind that fill, and
+/// the engine later reporting the stream's fill counts it once.
 #[rstest]
-fn test_futures_removal_waits_for_a_fill_beyond_the_applied_quantity() {
+fn test_futures_removal_closes_once_a_stream_fill_adds_the_rest_of_its_fill() {
     let (emitter, mut rx) = test_emitter();
     let state = Arc::new(WsDispatchState::new());
     let instruments = instruments_with(make_futures_perpetual());
@@ -3237,7 +3254,7 @@ fn test_futures_removal_waits_for_a_fill_beyond_the_applied_quantity() {
         dec!(0.001),
     );
 
-    apply_engine_fill(&state, &emitter, cid, "v-link-mixed", "0.0001");
+    apply_engine_fills(&state, &emitter, cid, &[("trade-recon", "0.0001")]);
     let removal = make_open_orders_delta(
         true,
         Some("cancelled_by_user"),
@@ -3247,24 +3264,83 @@ fn test_futures_removal_waits_for_a_fill_beyond_the_applied_quantity() {
         "v-link-mixed",
     );
     dispatch_delta(&removal, &state, &emitter, &instruments, &venue_client_map);
+    assert!(drain_events(&mut rx).is_empty());
+    assert!(state.pending_removal(&cid).is_some());
+
     let fills = make_fills_delta_with_qty(None, "v-link-mixed", "trade-link-mixed", dec!(0.0003));
     dispatch_fills(&fills, &state, &emitter, &instruments, &venue_client_map);
 
     let events = drain_events(&mut rx);
-    let [ExecutionEvent::Order(OrderEventAny::Filled(filled))] = events.as_slice() else {
-        panic!("expected only the remainder's Filled, was {events:?}");
+    let [
+        ExecutionEvent::Order(OrderEventAny::Filled(filled)),
+        ExecutionEvent::Order(OrderEventAny::Canceled(canceled)),
+    ] = events.as_slice()
+    else {
+        panic!("expected the remainder's Filled then Canceled, was {events:?}");
     };
     assert_eq!(filled.last_qty, Quantity::from("0.0003"));
+    assert_eq!(canceled.client_order_id, cid);
+    assert!(state.lookup_identity(&cid).is_none());
+}
+
+/// A cancellation waits once the engine voids a fill this stream sent, since the venue's
+/// cumulative fill then holds a fill the engine does not, and closes once a real fill the engine
+/// holds covers it.
+#[rstest]
+fn test_futures_removal_waits_once_the_engine_voids_a_stream_fill(
+    #[values(None, Some("uuid-link-voided"))] echo: Option<&str>,
+) {
+    let (emitter, mut rx) = test_emitter();
+    let state = Arc::new(WsDispatchState::new());
+    let instruments = instruments_with(make_futures_perpetual());
+    let venue_client_map = empty_string_map();
+    let cid = place_linked_tracked_order(
+        &state,
+        &emitter,
+        &mut rx,
+        &instruments,
+        &venue_client_map,
+        "uuid-link-voided",
+        "v-link-voided",
+        dec!(0.001),
+    );
+    let fills = make_fills_delta_with_qty(None, "v-link-voided", "trade-link-voided", dec!(0.0004));
+    dispatch_fills(&fills, &state, &emitter, &instruments, &venue_client_map);
+    assert!(matches!(
+        drain_events(&mut rx).as_slice(),
+        [ExecutionEvent::Order(OrderEventAny::Filled(_))]
+    ));
+
+    apply_engine_fills(&state, &emitter, cid, &[("trade-link-voided", "0.0000")]);
+    let removal = make_open_orders_delta(
+        true,
+        Some("cancelled_by_user"),
+        dec!(0.0006),
+        dec!(0.0004),
+        echo,
+        "v-link-voided",
+    );
+
+    assert_eq!(
+        dispatch_delta(&removal, &state, &emitter, &instruments, &venue_client_map),
+        Some(cid)
+    );
+    let events = drain_events(&mut rx);
+    assert!(events.is_empty(), "removal must wait, was {events:?}");
     assert!(state.pending_removal(&cid).is_some());
 
-    apply_engine_fill(&state, &emitter, cid, "v-link-mixed", "0.0004");
+    apply_engine_fills(
+        &state,
+        &emitter,
+        cid,
+        &[("trade-link-voided", "0.0000"), ("trade-recon", "0.0004")],
+    );
 
     let events = drain_events(&mut rx);
     let [ExecutionEvent::Order(OrderEventAny::Canceled(canceled))] = events.as_slice() else {
         panic!("expected only Canceled, was {events:?}");
     };
     assert_eq!(canceled.client_order_id, cid);
-    assert!(state.lookup_identity(&cid).is_none());
 }
 
 /// Once the engine holds one of a tracked order's fills, a removal that closes the order sends no
@@ -3277,7 +3353,7 @@ fn test_futures_removal_after_an_applied_fill_sends_no_acceptance() {
     let venue_client_map = empty_string_map();
     let cid = register_tracked_identity(&state, "uuid-unplaced", "0.001");
 
-    apply_engine_fill(&state, &emitter, cid, "v-unplaced", "0.0004");
+    apply_engine_fills(&state, &emitter, cid, &[("trade-recon", "0.0004")]);
     let removal = make_open_orders_delta(
         true,
         Some("cancelled_by_user"),
@@ -3338,11 +3414,11 @@ fn test_futures_applied_fill_after_the_stream_closed_the_order_emits_nothing() {
         "expected Filled then Canceled, was {events:?}"
     );
 
-    apply_engine_fill(&state, &emitter, cid, "v-link-stream", "0.0004");
+    apply_engine_fills(&state, &emitter, cid, &[("trade-link-stream", "0.0004")]);
 
     let events = drain_events(&mut rx);
     assert!(events.is_empty(), "expected no events, was {events:?}");
-    assert!(state.applied_filled_qty(&cid).is_none());
+    assert!(state.real_filled_qty(&cid).is_none());
 }
 
 /// A fill the engine applies for an order dispatch does not track emits and records nothing.
@@ -3352,9 +3428,374 @@ fn test_futures_applied_fill_for_an_untracked_order_emits_nothing() {
     let state = Arc::new(WsDispatchState::new());
     let cid = ClientOrderId::new("uuid-untracked-applied");
 
-    apply_engine_fill(&state, &emitter, cid, "v-untracked-applied", "0.0004");
+    apply_engine_fills(&state, &emitter, cid, &[("trade-recon", "0.0004")]);
 
     let events = drain_events(&mut rx);
     assert!(events.is_empty(), "expected no events, was {events:?}");
-    assert!(state.applied_filled_qty(&cid).is_none());
+    assert!(state.real_filled_qty(&cid).is_none());
+}
+
+/// A delta echoing no client order id for a venue order an earlier frame linked to a client order
+/// id this client did not then track leaves alone a tracked order that reuses the id, whether or
+/// not the tracked order's own echoing frame has linked its venue order id, and is reported by its
+/// venue order id with no client order id.
+#[rstest]
+fn test_futures_delta_without_an_echo_for_a_stale_link_skips_a_tracked_order_reusing_its_id(
+    #[values(true, false)] is_cancel: bool,
+    #[values(true, false)] tracked_placed: bool,
+) {
+    let (emitter, mut rx) = test_emitter();
+    let state = Arc::new(WsDispatchState::new());
+    let instruments = instruments_with(make_futures_perpetual());
+    let venue_client_map = empty_string_map();
+    let external = make_open_orders_delta(
+        false,
+        Some("new_placed_order_by_user"),
+        dec!(0.001),
+        Decimal::ZERO,
+        Some("uuid-reused"),
+        "v-external",
+    );
+    dispatch_delta(&external, &state, &emitter, &instruments, &venue_client_map);
+    assert!(matches!(
+        drain_events(&mut rx).as_slice(),
+        [ExecutionEvent::Report(ExecutionReport::Order(_))]
+    ));
+
+    let cid = if tracked_placed {
+        place_linked_tracked_order(
+            &state,
+            &emitter,
+            &mut rx,
+            &instruments,
+            &venue_client_map,
+            "uuid-reused",
+            "v-local",
+            dec!(0.002),
+        )
+    } else {
+        register_tracked_identity(&state, "uuid-reused", "0.002")
+    };
+    assert_eq!(venue_client_map.load().get("v-external"), Some(&cid));
+
+    let delta = if is_cancel {
+        make_open_orders_delta(
+            true,
+            Some("cancelled_by_user"),
+            dec!(0.0006),
+            dec!(0.0004),
+            None,
+            "v-external",
+        )
+    } else {
+        make_open_orders_delta(
+            false,
+            Some("edited_by_user"),
+            dec!(0.0008),
+            Decimal::ZERO,
+            None,
+            "v-external",
+        )
+    };
+
+    assert_eq!(
+        dispatch_delta(&delta, &state, &emitter, &instruments, &venue_client_map),
+        None
+    );
+    let events = drain_events(&mut rx);
+    let [ExecutionEvent::Report(ExecutionReport::Order(report))] = events.as_slice() else {
+        panic!("expected an order status report, was {events:?}");
+    };
+    assert_eq!(report.client_order_id, None);
+    assert_eq!(report.venue_order_id, VenueOrderId::from("v-external"));
+    assert!(state.lookup_identity(&cid).is_some());
+    assert!(state.pending_removal(&cid).is_none());
+}
+
+/// A removal parks a tracked order's cancellation and names the order for recovery only the first
+/// time: a repeat while the cancellation is parked names none.
+#[rstest]
+fn test_futures_parked_removal_names_its_order_once() {
+    let (emitter, mut rx) = test_emitter();
+    let state = Arc::new(WsDispatchState::new());
+    let instruments = instruments_with(make_futures_perpetual());
+    let venue_client_map = empty_string_map();
+    let cid = place_linked_tracked_order(
+        &state,
+        &emitter,
+        &mut rx,
+        &instruments,
+        &venue_client_map,
+        "uuid-link-signal",
+        "v-link-signal",
+        dec!(0.001),
+    );
+    let removal = make_open_orders_delta(
+        true,
+        Some("cancelled_by_user"),
+        dec!(0.0006),
+        dec!(0.0004),
+        None,
+        "v-link-signal",
+    );
+
+    assert_eq!(
+        dispatch_delta(&removal, &state, &emitter, &instruments, &venue_client_map),
+        Some(cid)
+    );
+    assert_eq!(
+        dispatch_delta(&removal, &state, &emitter, &instruments, &venue_client_map),
+        None
+    );
+    assert!(drain_events(&mut rx).is_empty());
+    assert!(state.pending_removal(&cid).is_some());
+}
+
+fn recovered_fill_report(venue_order_id: &str, trade_id: &str, qty: &str) -> FillReport {
+    FillReport::new(
+        account_id(),
+        InstrumentId::from(FUTURES_INSTRUMENT_ID),
+        VenueOrderId::new(venue_order_id),
+        TradeId::new(trade_id),
+        OrderSide::Buy,
+        Quantity::from(qty),
+        Price::from("70000.0"),
+        Money::new(0.0, Currency::USD()),
+        LiquiditySide::Maker,
+        None,
+        None,
+        UnixNanos::default(),
+        UnixNanos::default(),
+        None,
+    )
+}
+
+/// Fills a venue lookup recovers for an order whose cancellation is parked reach the engine as the
+/// order's fills, skipping a fill of another venue order and a fill the stream already sent; the
+/// order closes once they cover the cancellation, and otherwise the cancellation stays parked.
+#[rstest]
+#[case::covering("0.0003", true)]
+#[case::short("0.0002", false)]
+fn test_futures_recovered_fills_reach_the_engine_ahead_of_a_parked_removal(
+    #[case] recovered_qty: &str,
+    #[case] covers: bool,
+) {
+    let (emitter, mut rx) = test_emitter();
+    let state = Arc::new(WsDispatchState::new());
+    let instruments = instruments_with(make_futures_perpetual());
+    let venue_client_map = empty_string_map();
+    let cid = place_linked_tracked_order(
+        &state,
+        &emitter,
+        &mut rx,
+        &instruments,
+        &venue_client_map,
+        "uuid-link-recover",
+        "v-link-recover",
+        dec!(0.001),
+    );
+    let fills = make_fills_delta_with_qty(None, "v-link-recover", "trade-recover-1", dec!(0.0001));
+    dispatch_fills(&fills, &state, &emitter, &instruments, &venue_client_map);
+    let removal = make_open_orders_delta(
+        true,
+        Some("cancelled_by_user"),
+        dec!(0.0006),
+        dec!(0.0004),
+        None,
+        "v-link-recover",
+    );
+    dispatch_delta(&removal, &state, &emitter, &instruments, &venue_client_map);
+    assert!(matches!(
+        drain_events(&mut rx).as_slice(),
+        [ExecutionEvent::Order(OrderEventAny::Filled(_))]
+    ));
+
+    dispatch::futures::recovered_fills(
+        cid,
+        &[
+            recovered_fill_report("v-other", "trade-other", "0.0003"),
+            recovered_fill_report("v-link-recover", "trade-recover-1", "0.0001"),
+            recovered_fill_report("v-link-recover", "trade-recover-2", recovered_qty),
+        ],
+        &state,
+        &emitter,
+        &instruments,
+        account_id(),
+        UnixNanos::default(),
+    );
+
+    let events = drain_events(&mut rx);
+    let (filled, canceled) = match events.as_slice() {
+        [
+            ExecutionEvent::Order(OrderEventAny::Filled(filled)),
+            ExecutionEvent::Order(OrderEventAny::Canceled(canceled)),
+        ] => (filled, Some(canceled)),
+        [ExecutionEvent::Order(OrderEventAny::Filled(filled))] => (filled, None),
+        _ => panic!("expected the recovered Filled, was {events:?}"),
+    };
+    assert_eq!(filled.client_order_id, cid);
+    assert_eq!(filled.trade_id, TradeId::new("trade-recover-2"));
+    assert_eq!(filled.last_qty, Quantity::from(recovered_qty));
+    assert_eq!(canceled.is_some(), covers);
+    assert_eq!(state.pending_removal(&cid).is_some(), !covers);
+}
+
+/// A parked cancellation whose fill recovery is exhausted reaches the engine as a canceled status
+/// report of the order stating the venue's cumulative filled quantity and the removal's reason,
+/// and the order leaves dispatch; a release after the cancellation left sends nothing.
+#[rstest]
+fn test_futures_unrecovered_removal_is_released_to_reconciliation() {
+    let (emitter, mut rx) = test_emitter();
+    let state = Arc::new(WsDispatchState::new());
+    let instruments = instruments_with(make_futures_perpetual());
+    let venue_client_map = empty_string_map();
+    let cid = place_linked_tracked_order(
+        &state,
+        &emitter,
+        &mut rx,
+        &instruments,
+        &venue_client_map,
+        "uuid-link-exhausted",
+        "v-link-exhausted",
+        dec!(0.001),
+    );
+    let removal = make_open_orders_delta(
+        true,
+        Some("cancelled_by_user"),
+        dec!(0.0006),
+        dec!(0.0004),
+        None,
+        "v-link-exhausted",
+    );
+    dispatch_delta(&removal, &state, &emitter, &instruments, &venue_client_map);
+    assert!(drain_events(&mut rx).is_empty());
+
+    dispatch::futures::release_unrecovered_removal(
+        cid,
+        &state,
+        &emitter,
+        account_id(),
+        UnixNanos::default(),
+    );
+
+    let events = drain_events(&mut rx);
+    let [ExecutionEvent::Report(ExecutionReport::Order(report))] = events.as_slice() else {
+        panic!("expected an order status report, was {events:?}");
+    };
+    assert_eq!(report.client_order_id, Some(cid));
+    assert_eq!(
+        report.venue_order_id,
+        VenueOrderId::from("v-link-exhausted")
+    );
+    assert_eq!(report.order_status, OrderStatus::Canceled);
+    assert_eq!(report.order_side, Some(OrderSide::Buy));
+    assert_eq!(report.quantity, Quantity::from("0.001"));
+    assert_eq!(report.filled_qty, Quantity::from("0.0004"));
+    assert_eq!(report.cancel_reason.as_deref(), Some("cancelled_by_user"));
+    assert!(state.lookup_identity(&cid).is_none());
+    assert!(state.pending_removal(&cid).is_none());
+
+    dispatch::futures::release_unrecovered_removal(
+        cid,
+        &state,
+        &emitter,
+        account_id(),
+        UnixNanos::default(),
+    );
+    let events = drain_events(&mut rx);
+    assert!(events.is_empty(), "expected no events, was {events:?}");
+}
+
+/// A cancel-only frame or a fill echoing no client order id, for a venue order an earlier frame
+/// linked to a client order id this client did not then track, leaves alone a tracked order that
+/// reuses the id and its parked cancellation, and is reported by its venue order id with no client
+/// order id.
+#[rstest]
+fn test_futures_cancel_or_fill_without_an_echo_for_a_stale_link_skips_a_tracked_order(
+    #[values(true, false)] is_fill: bool,
+) {
+    let (emitter, mut rx) = test_emitter();
+    let state = Arc::new(WsDispatchState::new());
+    let instruments = instruments_with(make_futures_perpetual());
+    let venue_client_map = empty_string_map();
+    let order_instrument_map = empty_instrument_id_map();
+    let venue_order_qty = empty_quantity_map();
+    let external = make_open_orders_delta(
+        false,
+        Some("new_placed_order_by_user"),
+        dec!(0.001),
+        Decimal::ZERO,
+        Some("uuid-reused"),
+        "v-external",
+    );
+    dispatch::futures::open_orders_delta(
+        &external,
+        &state,
+        &emitter,
+        &instruments,
+        &empty_string_map(),
+        &order_instrument_map,
+        &venue_client_map,
+        &venue_order_qty,
+        account_id(),
+        UnixNanos::default(),
+    );
+    assert!(matches!(
+        drain_events(&mut rx).as_slice(),
+        [ExecutionEvent::Report(ExecutionReport::Order(_))]
+    ));
+    let cid = place_linked_tracked_order(
+        &state,
+        &emitter,
+        &mut rx,
+        &instruments,
+        &venue_client_map,
+        "uuid-reused",
+        "v-local",
+        dec!(0.002),
+    );
+    let removal = make_open_orders_delta(
+        true,
+        Some("cancelled_by_user"),
+        dec!(0.0016),
+        dec!(0.0004),
+        Some("uuid-reused"),
+        "v-local",
+    );
+    dispatch_delta(&removal, &state, &emitter, &instruments, &venue_client_map);
+    assert!(state.pending_removal(&cid).is_some());
+
+    if is_fill {
+        let fills = make_fills_delta_with_qty(None, "v-external", "trade-external", dec!(0.0004));
+        dispatch_fills(&fills, &state, &emitter, &instruments, &venue_client_map);
+    } else {
+        let cancel = make_open_orders_cancel(Some("cancelled_by_user"), None, "v-external");
+        dispatch::futures::open_orders_cancel(
+            &cancel,
+            &state,
+            &emitter,
+            &empty_string_map(),
+            &order_instrument_map,
+            &venue_client_map,
+            &venue_order_qty,
+            account_id(),
+            UnixNanos::default(),
+        );
+    }
+
+    let events = drain_events(&mut rx);
+    match events.as_slice() {
+        [ExecutionEvent::Report(ExecutionReport::Fill(report))] if is_fill => {
+            assert_eq!(report.client_order_id, None);
+            assert_eq!(report.venue_order_id, VenueOrderId::from("v-external"));
+        }
+        [ExecutionEvent::Report(ExecutionReport::Order(report))] if !is_fill => {
+            assert_eq!(report.client_order_id, None);
+            assert_eq!(report.venue_order_id, VenueOrderId::from("v-external"));
+        }
+        _ => panic!("expected a report of the external order, was {events:?}"),
+    }
+    assert!(state.lookup_identity(&cid).is_some());
+    assert!(state.pending_removal(&cid).is_some());
+    assert!(state.real_filled_qty(&cid).is_none());
 }

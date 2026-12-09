@@ -654,14 +654,25 @@ reconciliation establish the order's state and cumulative fills.
 #### Order-update feed
 
 The fills stream supplies terminal full fills, so the adapter skips `full_fill` removals. For other
-tracked cancellations, a full `is_cancel=true` delta closes the order once that stream has delivered
-the delta's cumulative filled quantity or the engine holds it, as when reconciliation applied a fill
-the stream missed. Until then the cancellation waits, so it cannot overtake a fill the engine has not
-applied. A stream fill that arrives after the order closed is sent as a fill report.
+tracked cancellations, a full `is_cancel=true` delta closes the order once the order's real fills cover
+the delta's cumulative filled quantity: the fills that stream delivered and the fills the engine holds
+from reconciliation, such as a fill the stream missed. A fill the engine inferred from a status report
+does not count, and a fill the engine voided counts only for the quantity it still holds. Until then the
+cancellation waits, so it cannot overtake a real fill.
+
+A waiting cancellation reads the account's last 100 fills
+([`GET /fills`](https://docs.kraken.com/api-reference/historical-data/get-your-fills)) up to three
+times, two seconds apart, and sends any of the order's fills the stream did not deliver. If they still
+do not cover it, the adapter logs an error and sends a canceled status report stating the cumulative
+filled quantity. The engine infers any part of that quantity it does not hold as a fill and then
+cancels the order. A stream fill that arrives after the order closed is sent as a fill report unless
+it was already sent.
 
 A delta identifies its order by the echoed client order ID or, when the echo is absent or not a valid ID,
-by its venue order ID if an earlier delta echoing a valid ID linked the two. Cancel-only messages and fills
-resolve the same way.
+by its venue order ID if an earlier delta echoing a valid ID linked the two while the adapter tracked
+that order. A link made while the ID named no tracked order, such as an echo of an order another tool
+placed, is not used, since a later order can reuse the ID. Cancel-only messages and fills resolve the
+same way.
 
 Untracked cancellations produce status reports, except for skipped `partial_fill` removals:
 
