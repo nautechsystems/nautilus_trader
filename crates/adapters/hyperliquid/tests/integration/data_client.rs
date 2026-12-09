@@ -141,6 +141,9 @@ struct TestServerState {
     hold_next_all_perp_metas: Arc<tokio::sync::Mutex<bool>>,
     all_perp_metas_held: Arc<tokio::sync::Notify>,
     all_perp_metas_release: Arc<tokio::sync::Notify>,
+    // When set, `candleSnapshot` waits until the server has a trades subscription,
+    // then responds with HTTP 422 to fail a request while it seeds that subscription.
+    fail_candles_after_trades_subscription: Arc<tokio::sync::Mutex<bool>>,
 }
 
 #[derive(Default)]
@@ -333,6 +336,26 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
                     .into_response();
             }
             Json(load_json("http_recent_trades_btc.json")).into_response()
+        }
+        "candleSnapshot" if *state.fail_candles_after_trades_subscription.lock().await => {
+            wait_until_async(
+                || {
+                    let state = state.clone();
+                    async move {
+                        state.subscriptions.lock().await.iter().any(|subscription| {
+                            subscription.get("type").and_then(|value| value.as_str())
+                                == Some("trades")
+                        })
+                    }
+                },
+                Duration::from_secs(5),
+            )
+            .await;
+            (
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"error": "candleSnapshot unavailable"})),
+            )
+                .into_response()
         }
         "candleSnapshot" => Json(json!([
             {
@@ -4870,9 +4893,8 @@ impl DataActor for BarRequestActor {
             "update_subscriptions": true,
         }))?;
 
-        // Hyperliquid has no 2-minute candles, so the HTTP fetch fails after submission
         let id = self.request_bars(
-            BarType::from("BTC-USD-PERP.HYPERLIQUID-2-MINUTE-LAST-EXTERNAL"),
+            BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL"),
             None,
             None,
             None,
@@ -4931,6 +4953,7 @@ impl DataActor for BarRequestActor {
 #[tokio::test]
 async fn test_bar_request_failure_completes_actor() {
     let state = TestServerState::default();
+    *state.fail_candles_after_trades_subscription.lock().await = true;
     let addr = start_mock_server(state.clone()).await;
     let request = Rc::new(RefCell::new(None));
     let responses = Rc::new(RefCell::new(Vec::new()));
