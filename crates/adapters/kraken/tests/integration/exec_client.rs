@@ -12156,6 +12156,39 @@ impl CommandAhead {
         }
     }
 
+    /// The command for `order`, with `command_id`.
+    fn command(self, order: &OrderAny, command_id: UUID4) -> TradingCommand {
+        match self {
+            Self::Cancel | Self::BatchCancel => TradingCommand::CancelOrder(CancelOrder::new(
+                test_trader_id(),
+                Some(*KRAKEN_CLIENT_ID),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                None,
+                command_id,
+                UnixNanos::default(),
+                None,
+                None,
+            )),
+            Self::Amend => TradingCommand::ModifyOrder(ModifyOrder::new(
+                test_trader_id(),
+                Some(*KRAKEN_CLIENT_ID),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                None,
+                Some(Quantity::from("0.80000000")),
+                Some(Price::from("26700.0")),
+                None,
+                command_id,
+                UnixNanos::default(),
+                None,
+                None,
+            )),
+        }
+    }
+
     /// Marks `order` pending and publishes the event, as a strategy does before its command
     /// reaches the client, and returns the command, still queued.
     fn queue(self, harness: &ExecutionHarness, order: &OrderAny) -> TradingCommand {
@@ -12165,9 +12198,9 @@ impl CommandAhead {
             .borrow()
             .order(&order.client_order_id())
             .and_then(|cached| cached.account_id());
-        let (pending, command) = match self {
+        let mut pending = match self {
             Self::Cancel | Self::BatchCancel => {
-                let mut pending = OrderPendingCancel::new(
+                OrderEventAny::PendingCancel(OrderPendingCancel::new(
                     order.trader_id(),
                     order.strategy_id(),
                     order.instrument_id(),
@@ -12178,61 +12211,30 @@ impl CommandAhead {
                     UnixNanos::default(),
                     false,
                     None,
-                );
-                pending.causation_id = Some(command_id);
-                (
-                    OrderEventAny::PendingCancel(pending),
-                    TradingCommand::CancelOrder(CancelOrder::new(
-                        test_trader_id(),
-                        Some(*KRAKEN_CLIENT_ID),
-                        order.strategy_id(),
-                        order.instrument_id(),
-                        order.client_order_id(),
-                        None,
-                        command_id,
-                        UnixNanos::default(),
-                        None,
-                        None,
-                    )),
-                )
+                ))
             }
-            Self::Amend => {
-                let mut pending = OrderPendingUpdate::new(
-                    order.trader_id(),
-                    order.strategy_id(),
-                    order.instrument_id(),
-                    order.client_order_id(),
-                    account_id,
-                    UUID4::new(),
-                    UnixNanos::default(),
-                    UnixNanos::default(),
-                    false,
-                    None,
-                );
-                pending.causation_id = Some(command_id);
-                (
-                    OrderEventAny::PendingUpdate(pending),
-                    TradingCommand::ModifyOrder(ModifyOrder::new(
-                        test_trader_id(),
-                        Some(*KRAKEN_CLIENT_ID),
-                        order.strategy_id(),
-                        order.instrument_id(),
-                        order.client_order_id(),
-                        None,
-                        Some(Quantity::from("0.80000000")),
-                        Some(Price::from("26700.0")),
-                        None,
-                        command_id,
-                        UnixNanos::default(),
-                        None,
-                        None,
-                    )),
-                )
-            }
+            Self::Amend => OrderEventAny::PendingUpdate(OrderPendingUpdate::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                account_id,
+                UUID4::new(),
+                UnixNanos::default(),
+                UnixNanos::default(),
+                false,
+                None,
+            )),
         };
+
+        match &mut pending {
+            OrderEventAny::PendingCancel(event) => event.causation_id = Some(command_id),
+            OrderEventAny::PendingUpdate(event) => event.causation_id = Some(command_id),
+            _ => unreachable!(),
+        }
         harness.cache().borrow_mut().update_order(&pending).unwrap();
         msgbus::publish_order_event(get_event_order_topic(order.strategy_id()), &pending);
-        command
+        self.command(order, command_id)
     }
 
     /// The frame confirming the command at the venue, naming the order by `SPOT_REST_TXID` alone:
@@ -12920,6 +12922,38 @@ async fn test_spot_rest_submit_response_holds_its_acceptance_while_a_queued_comm
             vec![VenueOrderId::from(SPOT_REST_TXID)],
             events,
         ),
+    );
+}
+
+/// A cancel or amend that reaches the client while the engine holds the order submitted rather
+/// than pending holds back no acceptance: the response to the order's REST submit, which the
+/// command's own request waits behind, accepts it, as the acceptance ends no command the engine
+/// holds pending.
+#[rstest]
+#[case::cancel(CommandAhead::Cancel)]
+#[case::amend(CommandAhead::Amend)]
+#[tokio::test]
+async fn test_spot_rest_submit_response_accepts_an_order_its_unmarked_command_left_submitted(
+    #[case] command: CommandAhead,
+) {
+    let (mut harness, state, _addr, instrument) = rest_txid_node().await;
+    let order = rest_order(&harness, &instrument, false);
+    let release = submit_with_the_response_held(&mut harness, &state, &order).await;
+
+    harness
+        .exec_engine()
+        .borrow()
+        .execute(command.command(&order, UUID4::new()));
+    harness.pump_for(Duration::from_millis(100)).await;
+    release.send(()).expect("the response was not held");
+    wait_for_count(&state.submit_request_count, 1).await;
+    wait_for_count(command.requests(&state), 1).await;
+    harness.pump_for(Duration::from_millis(500)).await;
+
+    let txid = VenueOrderId::from(SPOT_REST_TXID);
+    assert_eq!(
+        held_state(&harness, &order),
+        (OrderStatus::Accepted, Some(txid), vec![txid]),
     );
 }
 
