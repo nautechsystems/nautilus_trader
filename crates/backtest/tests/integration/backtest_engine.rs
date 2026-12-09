@@ -5118,6 +5118,7 @@ fn test_streaming_shutdown_on_last_tick_finalizes_engine(
 }
 
 const SKIPPED_PRECISION_MISMATCH: &str = "execution.skipped_precision_mismatch";
+const REPEATED_END_MARKER: &str = "Calling end after streaming shutdown";
 
 fn engine_with_perpetual(instrument: CryptoPerpetual) -> BacktestEngine {
     let mut engine = create_engine();
@@ -5230,7 +5231,8 @@ fn test_skipped_precision_mismatch_post_run_warning() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let warnings: Vec<&str> = stdout
+    let (before_end, after_end) = stdout.split_once(REPEATED_END_MARKER).unwrap();
+    let warnings: Vec<&str> = before_end
         .lines()
         .filter(|line| line.contains(SKIPPED_PRECISION_MISMATCH))
         .collect();
@@ -5238,6 +5240,7 @@ fn test_skipped_precision_mismatch_post_run_warning() {
     assert!(warnings.iter().all(|line| line.contains("[WARN]")));
     assert!(warnings[0].contains("Skipped 4 market data events"));
     assert!(warnings[1].contains("Skipped 1 market data events"));
+    assert!(!after_end.contains(SKIPPED_PRECISION_MISMATCH));
 }
 
 #[rstest]
@@ -5266,6 +5269,7 @@ fn skipped_precision_mismatch_warning_child(crypto_perpetual_ethusdt: CryptoPerp
     engine.run(None, None, None, true).unwrap();
     assert!(engine.run_finished().is_some());
     engine.clear_data();
+    log::info!("{REPEATED_END_MARKER}");
     engine.end().unwrap();
     assert_eq!(skipped_precision_mismatch(&engine).as_deref(), Some("1"));
     assert_canonical_omits_skipped_precision_mismatch(&engine);

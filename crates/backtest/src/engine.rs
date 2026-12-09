@@ -127,9 +127,9 @@ pub struct BacktestEngine {
     end_ns: UnixNanos,
     run_started: Option<UnixNanos>,
     run_finished: Option<UnixNanos>,
-    precision_skip_warned: Cell<bool>,
     backtest_start: Option<UnixNanos>,
     backtest_end: Option<UnixNanos>,
+    precision_skip_warned: Cell<bool>,
     funding_error: Option<String>,
     liquidation_error: Option<String>,
 }
@@ -206,9 +206,9 @@ impl BacktestEngine {
             end_ns: UnixNanos::default(),
             run_started: None,
             run_finished: None,
-            precision_skip_warned: Cell::new(false),
             backtest_start: None,
             backtest_end: None,
+            precision_skip_warned: Cell::new(false),
             funding_error: None,
             liquidation_error: None,
         })
@@ -1521,9 +1521,9 @@ impl BacktestEngine {
         self.run_id = None;
         self.run_started = None;
         self.run_finished = None;
-        self.precision_skip_warned.set(false);
         self.backtest_start = None;
         self.backtest_end = None;
+        self.precision_skip_warned.set(false);
         self.funding_error = None;
         self.liquidation_error = None;
         self.iteration = 0;
