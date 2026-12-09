@@ -247,7 +247,7 @@ rand = { version = "0.10.4", default-features = false, features = [
   "thread_rng",
 ] }
 redb = { version = "5.0.1", default-features = false, features = ["std"] }
-redis = { version = "1.8.3", default-features = false, features = [
+redis = { version = "1.8.4", default-features = false, features = [
   "connection-manager",
   "sentinel",
   "streams",
@@ -272,7 +272,7 @@ rustls = { version = "0.23.48", default-features = false, features = [
   "tls12",
 ] }
 rustls-platform-verifier = "0.7.1"
-serde = { version = "1.0.229", default-features = false, features = [
+serde = { version = "1.0.228", default-features = false, features = [
   "derive",
   "std",
   "rc",

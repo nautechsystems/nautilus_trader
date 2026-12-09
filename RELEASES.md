@@ -119,6 +119,7 @@ Released on TBD (UTC).
 - Optimized Architect AX funding rate polling with one poller for all subscribed instruments
 - Improved Derive market orders to price from the cached quote without a REST request
 - Improved Derive single-instrument ticker requests to use `public/get_ticker`
+- Lowered the minimum `serde` crate version to v1.0.228 for published Cargo crates
 - Upgraded Rust (MSRV) to 1.100.1
 - Upgraded `cargo-binstall` tool to v1.29.0
 - Upgraded `cargo-deny` tool to v0.22.2
@@ -135,15 +136,17 @@ Released on TBD (UTC).
 - Upgraded `http` crate to v1.6.0
 - Upgraded `rcgen` crate to v0.14.11
 - Upgraded `redb` crate to v5.0.1
+- Upgraded `redis` crate to v1.8.4
 - Upgraded `rstest` crate to v0.29.1
 - Upgraded `rustls` crate to v0.23.48
 - Upgraded `serde_json` crate to v1.0.157
 - Upgraded `sockudo-ws` crate to v3.2.0
 - Upgraded `sysinfo` crate to v0.40.5
 - Upgraded `toml` crate to v1.2.3
+- Upgraded `pandas` package to v3.1.2
 - Upgraded `plotly` package to v7.2.0
 - Upgraded `polars` package (dev) to v2.2.0
-- Upgraded `ty` package (dev) to v0.0.113
+- Upgraded `ty` package (dev) to v0.0.115
 - Upgraded `uvicorn` package (test) to v0.55.0
 
 ### Documentation Updates

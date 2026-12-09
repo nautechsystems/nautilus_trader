@@ -5922,6 +5922,13 @@ delta = "1.8.2 -> 1.8.3"
 importable = false
 notes = "Reviewed the published connection and Sentinel changes. Failed synchronous writes close the connection, and Sentinel rejects client certificates without TLS. Cluster refresh and search changes are outside the enabled feature graph."
 
+[[audits.redis]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "1.8.3 -> 1.8.4"
+importable = false
+notes = "Reviewed the checksum-verified published delta. Empty DNS results return an I/O error, RESP3 subscriptions consume confirmations or server errors, and refused RESP2 AUTH keeps the server reply. Cluster retry, token authentication, and native certificate caching are outside the enabled feature graph. No new dependencies, build scripts, or unsafe code."
+
 [[audits.redox_syscall]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"

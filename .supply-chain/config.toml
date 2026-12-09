@@ -2005,24 +2005,12 @@ criteria = "safe-to-deploy"
 version = "0.3.6"
 criteria = "safe-to-deploy"
 
-[[exemptions.serde]]
-version = "1.0.229"
-criteria = "safe-to-deploy"
-
 [[exemptions.serde-xml-rs]]
 version = "0.5.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_bytes]]
 version = "0.11.19"
-criteria = "safe-to-deploy"
-
-[[exemptions.serde_core]]
-version = "1.0.229"
-criteria = "safe-to-deploy"
-
-[[exemptions.serde_derive]]
-version = "1.0.229"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_json]]
