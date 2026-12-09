@@ -6,7 +6,7 @@ assumptions about whether the same displayed liquidity can fill more than one si
 
 The engine provides two controls for those assumptions:
 
-- `liquidity_consumption=True` tracks displayed size consumed at each price level.
+- `liquidity_consumption=True` tracks displayed size consumed by simulated fills.
 - A fixed fill-model `random_seed` makes that model's probabilistic decisions repeatable.
   It does not configure randomness or execution ordering outside that model.
 
@@ -170,9 +170,23 @@ venue = BacktestVenueConfig(
 )
 ```
 
-With `liquidity_consumption=True`, the engine records the original and consumed size for each price
-level. Available size is `original_size - consumed`. A fresh book update at that level resets the
-record to the new displayed size.
+With `liquidity_consumption=True`, available size is the displayed size minus simulated consumption.
+For L1 and L2 books, a change in displayed size resets consumption at that price. In L2, a `Delete`
+with a specified side also resets consumption at that price, even if the level returns at the same size.
+
+For L3 books, the engine tracks simulated consumption by displayed order.
+
+- An add with a distinct order ID makes the new order available and preserves consumption for
+  existing orders at that price.
+- An incremental change to an order's displayed price or size resets its consumption.
+- An unchanged order deleted and re-added within one batch event keeps its consumption.
+  A completed deletion releases it.
+- A snapshot preserves consumption for orders it restates with the same ID, side, price, and size.
+- A snapshot carries consumption from orders it does not restate only while the total displayed size
+  at that price stays the same. The next snapshot, fill, or trade that sees a different size drops
+  the carry. A live clear resets L3 consumption.
+- During a snapshot delivered in parts, the engine waits for `F_LAST` or the next live book update
+  before filling against prices with outstanding consumption or orders that reuse a consumed ID.
 
 ### L1 passive fills
 
@@ -197,11 +211,12 @@ A trade can provide executable size at a price absent from the current book. Wit
 trade-driven fills share that size instead of letting each order consume the full trade.
 
 For L2 and L3 books, the triggering trade may already have consumed displayed depth. The engine
-accounts for that volume before triggered orders use the remaining level. It skips this adjustment
-when a newer book update already reflects the trade.
+reserves that volume by price level before triggered orders use the remaining depth. A change
+in the level's displayed size drops the reservation. The engine skips the reservation when a
+newer book update already reflects the trade.
 
-Synthetic books returned by a fill model do not use per-level consumption tracking. The model must
-represent its own liquidity assumptions.
+Engine liquidity consumption tracking applies to the recorded book. Synthetic books from built-in
+models have no consumption tracking. A custom model can track consumption for its own synthetic books.
 
 ### Limitations
 

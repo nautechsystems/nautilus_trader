@@ -55,6 +55,7 @@ Released on TBD (UTC).
 
 - Fixed missing `to_dict` and `from_dict` on Python `PositionOpened`, `PositionChanged`, and `PositionClosed`
 - Fixed backtest reset carrying order ID counters and runtime state across runs (#5806), thanks @costajohnt and @sronix
+- Fixed simulated fills reusing consumed L3 liquidity after same-price updates (#5877), thanks for reporting @emun02
 - Fixed simulated order liquidity reporting to match recorded fills, including sandbox orders restored on startup
 - Fixed `LiveNode` disposal hanging when Redis cache writes stall (#5737)
 - Fixed continuous order reconciliation stalling live dispatch and shutdown under sustained execution traffic

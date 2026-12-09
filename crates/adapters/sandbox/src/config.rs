@@ -135,7 +135,7 @@ pub struct SandboxExecutionClientConfig {
     /// If limit order queue position tracking is enabled during trade execution.
     #[builder(default)]
     pub queue_position: bool,
-    /// If order book liquidity consumption should be tracked per level.
+    /// If simulated fills should consume order book liquidity.
     #[builder(default)]
     pub liquidity_consumption: bool,
     /// If bar high/low processing order adapts to the bar's shape.
