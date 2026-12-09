@@ -772,18 +772,26 @@ impl WsDispatchState {
         true
     }
 
+    /// Returns the fills whose trades dispatch has not sent the engine, so a trade an in-flight
+    /// query recovers over REST reaches the engine once whichever path delivers it first.
+    pub(crate) fn unsent_fills(&self, fills: Vec<FillReport>) -> Vec<FillReport> {
+        let sent = self.emitted_trades.lock();
+        fills
+            .into_iter()
+            .filter(|fill| !sent.contains(&fill.trade_id))
+            .collect()
+    }
+
     /// Records fills of an order whose acceptance is held, which an in-flight query recovered
-    /// over REST, before they go to the engine: drops those the stream has sent, so a trade
-    /// reaches the engine once whichever path delivers it first, and counts the rest toward a
-    /// tracked order's filled quantity.
+    /// over REST and sent the engine: marks their trades sent and counts them toward a tracked
+    /// order's filled quantity.
     pub(crate) fn record_recovered_fills(
         &self,
         client_order_id: &ClientOrderId,
-        fills: &mut Vec<FillReport>,
+        fills: &[FillReport],
     ) {
-        fills.retain(|fill| !self.check_and_insert_trade(fill.trade_id));
-
-        for fill in fills.iter() {
+        for fill in fills {
+            self.check_and_insert_trade(fill.trade_id);
             self.record_held_fill(client_order_id, fill.venue_order_id);
 
             if let Some(identity) = self.lookup_identity(client_order_id) {

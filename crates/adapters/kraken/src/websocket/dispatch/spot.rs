@@ -1214,7 +1214,7 @@ fn fill_tracked(
         return;
     }
 
-    // A fill leaves a pending command pending, where the acceptance dispatch holds for it would end it
+    // A fill leaves a pending command pending, which the held acceptance would end
     if !state.record_held_fill(&client_order_id, report.venue_order_id) {
         ensure_accepted_emitted(
             client_order_id,

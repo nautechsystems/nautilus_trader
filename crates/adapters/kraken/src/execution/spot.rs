@@ -32,10 +32,13 @@ use nautilus_common::{
     cache::InstrumentLookupError,
     clients::ExecutionClient,
     live::runner::get_exec_event_sender,
-    messages::execution::{
-        BatchCancelOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
-        GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
-        ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
+    messages::{
+        ExecutionReport,
+        execution::{
+            BatchCancelOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
+            GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
+            ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
+        },
     },
     msgbus::{self, InstrumentSubscription, TypedHandler, switchboard::get_instruments_pattern},
 };
@@ -1255,7 +1258,7 @@ impl HeldOrderRecovery<'_> {
                 )
                 .await
                 .context("Failed to query fills")?;
-            let mut fills: Vec<FillReport> = fills
+            let fills: Vec<FillReport> = fills
                 .into_iter()
                 .filter(|fill| fill.venue_order_id == venue_order_id)
                 .map(|mut fill| {
@@ -1275,9 +1278,13 @@ impl HeldOrderRecovery<'_> {
             }
 
             let _dispatch = self.lock.lock();
-            self.state
-                .record_recovered_fills(&client_order_id, &mut fills);
-            self.emitter.send_order_with_fills(report, fills);
+            let fills = self.state.unsent_fills(fills);
+            let sent = ExecutionReport::OrderWithFills(Box::new(report), fills.clone());
+
+            match self.emitter.try_send_execution_report(sent) {
+                Ok(()) => self.state.record_recovered_fills(&client_order_id, &fills),
+                Err(e) => log::warn!("Failed to recover Kraken Spot order {client_order_id}: {e}"),
+            }
             return Ok(());
         }
 
@@ -1311,6 +1318,7 @@ impl HeldOrderRecovery<'_> {
                 report.ts_init,
             );
         }
+
         self.emitter.send_order_status_report(report);
         Ok(())
     }
@@ -1426,14 +1434,20 @@ impl Drop for HeldAcceptanceSubscription {
 }
 
 impl KrakenSpotExecutionClient {
-    /// Records a cancel or amend of an order the engine holds no venue order ID for, whose
-    /// acceptance dispatch then holds back until the command's outcome reaches the engine.
+    /// Records a cancel or amend of an order the engine holds pending without its venue order ID,
+    /// whose acceptance dispatch then holds back until the command's outcome reaches the engine.
     fn record_command_before_acceptance(&self, client_order_id: ClientOrderId) {
         let Some(order) = self
             .core
             .cache()
             .order(&client_order_id)
-            .filter(|order| order.venue_order_id().is_none())
+            .filter(|order| {
+                order.venue_order_id().is_none()
+                    && matches!(
+                        order.status(),
+                        OrderStatus::PendingCancel | OrderStatus::PendingUpdate
+                    )
+            })
             .map(|order| SubmittedOrder::from(&*order))
         else {
             return;
