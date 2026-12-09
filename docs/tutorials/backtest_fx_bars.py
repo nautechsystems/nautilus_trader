@@ -128,7 +128,7 @@ engine = BacktestEngine(config=config)
 # ## Simulation modules
 #
 # `FXRolloverInterestModule` charges or credits rollover interest on open
-# positions at a fixed 17:00 New York cutover, using the sample
+# positions at a fixed `17:00` New York cutover, using the sample
 # `short-term-interest.csv` rates from the OECD short-term interest series.
 # Without it a backtest spanning many sessions ignores carry.
 

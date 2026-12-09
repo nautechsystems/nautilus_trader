@@ -85,17 +85,17 @@ when the variable is unset.
 | -------------- | ----------------------------------------- | ----------------------------------------------------------------------------- |
 | `MARKET_ID`    | `BITCOIN-ABOVE-76K-ON-NOVEMBER-3-2026_NO` | FinFeed ID of the No outcome.                                                 |
 | Instrument ID  | `<MARKET_ID>.FINFEED_POLYMARKET`          | Nautilus instrument ID for FinFeed's Polymarket data.                         |
-| Start          | 2026-11-02 20:00:05 UTC                   | Window start. The book at this time seeds the replay.                         |
-| End            | 2026-11-02 20:02:00 UTC                   | Window end, inclusive.                                                        |
+| Start          | `2026-11-02 20:00:05` UTC                 | Window start. The book at this time seeds the replay.                         |
+| End            | `2026-11-02 20:02:00` UTC                 | Window end, inclusive.                                                        |
 | Book type      | `L2_MBP`                                  | Price-level book (market by price), the only book FinFeed supplies.           |
 | Order delay    | 0 ms                                      | Reference value of `ORDER_DELAY_MS`.                                          |
 | Data directory | `NAUTILUS_DATA_DIR/FinFeed`               | Storage root. The default is `~/Downloads/Data/FinFeed`.                      |
 | Catalog path   | `btc-above-76k-nov3-no-20261102-20`       | Catalog for this outcome and window. Rename it for another outcome or window. |
 
 **Window start**: The loader needs a book snapshot at or before the start in the same UTC hour. The
-window starts a few seconds after 20:00 for this reason.
+window starts a few seconds after `20:00` for this reason.
 
-**Window date**: The reference instrument definition from FinFeed sets expiry to 00:00 UTC on
+**Window date**: The reference instrument definition from FinFeed sets expiry to `00:00` UTC on
 November 3. Simulated trading stops at expiry, so the window falls on November 2.
 
 **Instrument ID**: `finfeed_instrument_id` in Python and `to_instrument_id` in Rust build the ID from
@@ -554,7 +554,7 @@ and figures below use a delay of 0 ms.
 | Result        | Reference value                                               |
 | ------------- | ------------------------------------------------------------- |
 | Deltas loaded | 13,901 in 13,777 batches; the 125-delta snapshot is one batch |
-| Window        | 2026-11-02, 20:00:05 to 20:02:00 UTC                          |
+| Window        | 2026-11-02, `20:00:05` to `20:02:00` UTC                      |
 | Orders        | 38, all filled                                                |
 | Order types   | 37 FOK limit orders: 36 buys and one sell; one market sell    |
 | Peak position | 35 shares                                                     |
@@ -562,9 +562,9 @@ and figures below use a delay of 0 ms.
 | Realized PnL  | -0.083000 pUSD, with zero fees                                |
 | Final balance | 999.917000 pUSD                                               |
 
-The FOK buys build the position one share at a time, and the FOK sell at 20:00:58 reduces it by one
-share. The final market sell closes 35 shares at 20:01:59.913902100 UTC and fills against two bid
-levels:
+The FOK buys build the position one share at a time, and the FOK sell at `20:00:58` reduces it by
+one share. The final market sell closes 35 shares at `20:01:59.913902100` UTC and fills against two
+bid levels:
 
 | Level | Shares    | Price (pUSD) |
 | ----- | --------- | ------------ |
@@ -590,9 +590,9 @@ breakdown.
 | FOK orders canceled | 0              | 1              |
 | Realized PnL        | -0.083000 pUSD | -0.079000 pUSD |
 
-At 20:01:04.413080500 UTC, the strategy submits a one-share FOK buy at the best ask of
+At `20:01:04.413080500` UTC, the strategy submits a one-share FOK buy at the best ask of
 0.2560 pUSD. At zero delay, it fills immediately. With 100 ms of delay, the replay processes the
-order at 20:01:04.521425600 UTC, when the best ask is 0.2580 pUSD. The ask exceeds the limit
+order at `20:01:04.521425600` UTC, when the best ask is 0.2580 pUSD. The ask exceeds the limit
 price, so the order cancels unfilled.
 
 Both runs close their position. The delay changes which orders fill and the position the strategy
@@ -622,10 +622,10 @@ size with the larger size.
 **Figure 3.** Position and PnL over the window:
 
 - **Position**: The top panel shows cumulative signed fill quantities. The position reaches 35
-  shares at 20:01:58, and the final market sell returns it to zero.
+  shares at `20:01:58`, and the final market sell returns it to zero.
 - **Marked PnL**: The bottom panel marks the open position at the midpoint, so it shows realized and
   unrealized PnL together. Each buy at the ask loses half the spread against the midpoint at once.
-  PnL falls to -0.2510 pUSD at 20:01:28, then rises to 0.0945 pUSD as the No price rises.
+  PnL falls to -0.2510 pUSD at `20:01:28`, then rises to 0.0945 pUSD as the No price rises.
 - **Closing cost**: Just before the close, the 35 shares are worth 9.0825 pUSD at the midpoint of
   0.2595. The two closing fills return 8.9050 pUSD, which is 0.1775 pUSD less.
 - **Realized PnL**: Once flat, PnL equals the account's balance change of -0.083000 pUSD.

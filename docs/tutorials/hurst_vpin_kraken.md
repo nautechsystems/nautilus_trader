@@ -252,7 +252,7 @@ in the quote pipeline when the position has been open longer than `max_holding_s
 
 ![Signal dashboard during an active trading window](./assets/hurst_vpin_kraken/panel_b_dashboard.png)
 
-**Figure 1.** *Signal dashboard for 2024-01-16 14:09-16:15 UTC: close, Hurst, VPIN. Markers show actual fill
+**Figure 1.** *Signal dashboard for `2024-01-16 14:09-16:15` UTC: close, Hurst, VPIN. Markers show actual fill
 price. The dotted connector shows slippage against the bar-close line.*
 
 ### Hurst estimator
@@ -396,7 +396,7 @@ from `/tmp/tardis_kraken/`. To read other files, edit the `TRADES_PATH` and
 
 ![Trade detail during the active window](./assets/hurst_vpin_kraken/panel_a_price_regime.png)
 
-**Figure 4.** *Close price for 2024-01-16 14:09-16:15 UTC. Teal bands mark `Hurst >= 0.55` bars. Gold bands
+**Figure 4.** *Close price for `2024-01-16 14:09-16:15` UTC. Teal bands mark `Hurst >= 0.55` bars. Gold bands
 mark periods with an open position. Markers sit at actual fill price; dotted connector shows slip against the
 bar-close line.*
 

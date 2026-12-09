@@ -270,8 +270,8 @@ that increase existing positions.
 
 ![GC.v.0 top of book around an active cycle](./assets/gold_book_imbalance_ax/panel_a_top_book.png)
 
-**Figure 1.** *GC.v.0 top of book around a short entry near 09:26 and exit near 09:31, then a long re-entry
-until 09:35. Triangles are entries from flat, crosses are returns to flat, open circles are incremental FOK
+**Figure 1.** *GC.v.0 top of book around a short entry near `09:26` and exit near `09:31`, then a long re-entry
+until `09:35`. Triangles are entries from flat, crosses are returns to flat, open circles are incremental FOK
 fills that grew the position.*
 
 ![Imbalance ratio distribution](./assets/gold_book_imbalance_ax/panel_b_imbalance_dist.png)

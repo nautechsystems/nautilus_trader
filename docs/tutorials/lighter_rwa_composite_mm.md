@@ -167,7 +167,7 @@ configured environment:
 ## Session constraint
 
 Lighter RWA markets trade continuously. `NVDA.EQUS` follows the US equity market data session. Run the first
-live test during the regular cash session ([13:30, 20:00] UTC, US daylight time), with special handling for
+live test during the regular cash session (`[13:30, 20:00]` UTC, US daylight time), with special handling for
 holidays and half-days.
 
 `CompositeMarketMaker` does not include a built-in session gate or signal-age guard. For production use, add

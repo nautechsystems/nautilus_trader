@@ -108,11 +108,11 @@ microseconds later moves the fast EMA back above the slow EMA and returns the si
 
 **Panel B.** The signed labels give the fast EMA minus the slow EMA in cents per contract.
 
-| Trade            | Timestamp (UTC)               | Legacy trade ID                      | Price (USD) | Contracts |
-| ---------------- | ----------------------------- | ------------------------------------ | ----------: | --------: |
-| 49 (flat signal) | 2026-10-19 00:46:30.758915900 | 2775a731-eb90-4330-bae3-ccc195523805 |        0.37 |     64.00 |
-| 50 (long signal) | 2026-10-19 00:46:30.758929000 | b0b93ff0-3eaa-42e0-bd72-bfbb8197fd0a |        0.41 |     43.00 |
-| 51               | 2026-10-19 00:46:30.758941700 | dbcd0a57-d2e4-48c1-a271-3522aa4a815c |        0.44 |     72.45 |
+| Trade            | Timestamp (UTC)                 | Legacy trade ID                      | Price (USD) | Contracts |
+| ---------------- | ------------------------------- | ------------------------------------ | ----------: | --------: |
+| 49 (flat signal) | `2026-10-19 00:46:30.758915900` | 2775a731-eb90-4330-bae3-ccc195523805 |        0.37 |     64.00 |
+| 50 (long signal) | `2026-10-19 00:46:30.758929000` | b0b93ff0-3eaa-42e0-bd72-bfbb8197fd0a |        0.41 |     43.00 |
+| 51               | `2026-10-19 00:46:30.758941700` | dbcd0a57-d2e4-48c1-a271-3522aa4a815c |        0.44 |     72.45 |
 
 All three prints fall within 26 microseconds. Evaluating an order after either signal would
 require bid and ask prices, available size, and an execution model.
