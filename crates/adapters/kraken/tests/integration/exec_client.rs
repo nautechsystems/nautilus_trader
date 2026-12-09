@@ -93,7 +93,7 @@ use nautilus_model::{
     },
     events::{
         AccountState, OrderAccepted, OrderDenied, OrderEventAny, OrderEventType, OrderFilled,
-        OrderPendingCancel, OrderRejected, OrderSubmitted, OrderTriggered,
+        OrderPendingCancel, OrderPendingUpdate, OrderRejected, OrderSubmitted, OrderTriggered,
     },
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
@@ -11864,10 +11864,8 @@ async fn submit_with_a_command_ahead_of_the_response(
 }
 
 /// An order canceled while the response to its REST submit is pending takes no acceptance from the
-/// response while the cancel is pending, and its `canceled` frame, naming the order by `txid`
-/// alone, accepts and closes it with one acceptance. When its `new` frame streams after the
-/// response, that frame accepts it instead, as the stream accepts an order whatever command is
-/// pending.
+/// response or from its `new` frame while the cancel is pending, and its `canceled` frame, naming
+/// the order by `txid` alone, accepts and closes it with one acceptance.
 #[rstest]
 #[case::new_frame_lost(false)]
 #[case::new_frame_streamed(true)]
@@ -11922,8 +11920,8 @@ async fn test_spot_rest_order_canceled_before_its_submit_response_closes_on_its_
 }
 
 /// An order modified while the response to its REST submit is pending takes no acceptance from the
-/// response while the amend is pending, and its `amended` frame, naming the order by `txid` alone,
-/// accepts it with the terms it states.
+/// response while the amend is pending: its `amended` frame, naming the order by `txid` alone,
+/// applies the terms it states, and the acceptance follows once the update ends the amend.
 #[rstest]
 #[tokio::test]
 async fn test_spot_rest_order_modified_before_its_submit_response_takes_its_amended_terms() {
@@ -11951,7 +11949,7 @@ async fn test_spot_rest_order_modified_before_its_submit_response_takes_its_amen
         |harness| harness.modify_via_risk(&order, Some(price), Some(quantity)),
         &state.modify_request_count,
         &frames,
-        OrderEventType::Updated,
+        OrderEventType::Accepted,
     )
     .await;
 
@@ -11976,16 +11974,17 @@ async fn test_spot_rest_order_modified_before_its_submit_response_takes_its_amen
                 OrderEventType::Initialized,
                 OrderEventType::Submitted,
                 OrderEventType::PendingUpdate,
-                OrderEventType::Accepted,
                 OrderEventType::Updated,
+                OrderEventType::Accepted,
             ],
         ),
     );
 }
 
-/// An `amended` frame of an order no acceptance has reached, sent while the response to its REST
-/// submit holds the acceptance for the amend, accepts the order with the frame's terms while it
-/// states the order open, and otherwise accepts it with the status it states.
+/// An `amended` frame of an order whose acceptance dispatch holds for a pending amend applies the
+/// frame's terms while it states the order open, and the acceptance follows once the update ends
+/// the amend. A frame stating the order triggered or closed accepts it first and applies the status
+/// it states, as the engine can neither trigger nor close an order it holds no acceptance of.
 #[rstest]
 #[case::partially_filled(OrderType::Limit, "partially_filled", OrderStatus::Accepted)]
 #[case::triggered(OrderType::StopLimit, "triggered", OrderStatus::Triggered)]
@@ -11999,7 +11998,11 @@ async fn test_spot_amended_frame_of_a_held_order_applies_the_status_it_states(
     let last_event = || match status {
         OrderStatus::Triggered => OrderEventType::Triggered,
         OrderStatus::Canceled => OrderEventType::Canceled,
-        _ => OrderEventType::Updated,
+        _ => OrderEventType::Accepted,
+    };
+    let applied = || match status {
+        OrderStatus::Accepted => OrderEventType::Updated,
+        _ => OrderEventType::Accepted,
     };
     let (mut harness, state, _addr, instrument) = rest_txid_node().await;
     let order = rest_sell_order(&instrument, "O-REST", order_type, false);
@@ -12043,11 +12046,7 @@ async fn test_spot_amended_frame_of_a_held_order_applies_the_status_it_states(
         (
             false,
             status,
-            vec![
-                OrderEventType::PendingUpdate,
-                OrderEventType::Accepted,
-                last_event(),
-            ],
+            vec![OrderEventType::PendingUpdate, applied(), last_event()],
         ),
     );
 }
@@ -12128,10 +12127,121 @@ impl CommandAhead {
         }
     }
 
+    fn pending_status(self) -> OrderStatus {
+        match self {
+            Self::Cancel | Self::BatchCancel => OrderStatus::PendingCancel,
+            Self::Amend => OrderStatus::PendingUpdate,
+        }
+    }
+
     fn refused(self) -> OrderEventType {
         match self {
             Self::Cancel | Self::BatchCancel => OrderEventType::CancelRejected,
             Self::Amend => OrderEventType::ModifyRejected,
+        }
+    }
+
+    /// Marks `order` pending and publishes the event, as a strategy does before its command
+    /// reaches the client, and returns the command, still queued.
+    fn queue(self, harness: &ExecutionHarness, order: &OrderAny) -> TradingCommand {
+        let command_id = UUID4::new();
+        let account_id = harness
+            .cache()
+            .borrow()
+            .order(&order.client_order_id())
+            .and_then(|cached| cached.account_id());
+        let (pending, command) = match self {
+            Self::Cancel | Self::BatchCancel => {
+                let mut pending = OrderPendingCancel::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    order.instrument_id(),
+                    order.client_order_id(),
+                    account_id,
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    UnixNanos::default(),
+                    false,
+                    None,
+                );
+                pending.causation_id = Some(command_id);
+                (
+                    OrderEventAny::PendingCancel(pending),
+                    TradingCommand::CancelOrder(CancelOrder::new(
+                        test_trader_id(),
+                        Some(*KRAKEN_CLIENT_ID),
+                        order.strategy_id(),
+                        order.instrument_id(),
+                        order.client_order_id(),
+                        None,
+                        command_id,
+                        UnixNanos::default(),
+                        None,
+                        None,
+                    )),
+                )
+            }
+            Self::Amend => {
+                let mut pending = OrderPendingUpdate::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    order.instrument_id(),
+                    order.client_order_id(),
+                    account_id,
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    UnixNanos::default(),
+                    false,
+                    None,
+                );
+                pending.causation_id = Some(command_id);
+                (
+                    OrderEventAny::PendingUpdate(pending),
+                    TradingCommand::ModifyOrder(ModifyOrder::new(
+                        test_trader_id(),
+                        Some(*KRAKEN_CLIENT_ID),
+                        order.strategy_id(),
+                        order.instrument_id(),
+                        order.client_order_id(),
+                        None,
+                        Some(Quantity::from("0.80000000")),
+                        Some(Price::from("26700.0")),
+                        None,
+                        command_id,
+                        UnixNanos::default(),
+                        None,
+                        None,
+                    )),
+                )
+            }
+        };
+        harness.cache().borrow_mut().update_order(&pending).unwrap();
+        msgbus::publish_order_event(get_event_order_topic(order.strategy_id()), &pending);
+        command
+    }
+
+    /// The frame confirming the command at the venue, naming the order by `SPOT_REST_TXID` alone:
+    /// Kraken's captured `canceled` frame, or its `amended` frame stating 0.8 at 26700.0.
+    fn confirmation(self) -> String {
+        match self {
+            Self::Cancel | Self::BatchCancel => {
+                naming_rest_txid(&captured_restored_order_frame(4, |_| {}))
+            }
+            Self::Amend => naming_rest_txid(&captured_restored_order_frame(2, |exec| {
+                exec["order_qty"] = json!(0.8);
+                exec["limit_price"] = json!(26700.0);
+            })),
+        }
+    }
+
+    /// The events an order submitted and then held for the command takes once the venue confirms
+    /// the command, after its pending event.
+    fn confirmed(self) -> Vec<OrderEventType> {
+        match self {
+            Self::Cancel | Self::BatchCancel => {
+                vec![OrderEventType::Accepted, OrderEventType::Canceled]
+            }
+            Self::Amend => vec![OrderEventType::Updated, OrderEventType::Accepted],
         }
     }
 }
@@ -12408,21 +12518,88 @@ async fn test_spot_rest_submit_response_accepts_an_order_whose_cancel_was_refuse
     );
 }
 
-/// The in-flight query of an order whose acceptance its REST submit response holds back for a
-/// pending cancel finds the order by the response's `txid` among open orders and those closed
-/// since a minute before the node created it: an order still open is accepted with it, and a
-/// trade after a further cancel sends no second acceptance, which would end that cancel, while an
-/// order canceled at the venue whose `canceled` frame was lost closes, as the engine closes a
-/// pending cancel, without an acceptance.
-#[rstest]
-#[case::open(false, OrderStatus::Accepted)]
-#[case::canceled(true, OrderStatus::Canceled)]
-#[tokio::test]
-async fn test_spot_held_order_is_found_by_its_inflight_query(
-    #[case] canceled: bool,
-    #[case] status: OrderStatus,
-) {
-    let (mut harness, state, _addr, instrument) = rest_txid_node().await;
+/// What the venue holds for an order whose acceptance dispatch holds for a pending cancel.
+#[derive(Clone, Copy, Debug)]
+enum HeldOrderRow {
+    /// Open on the order's terms.
+    OpenUnchanged,
+    /// Open at 26700.0, as after an amend the engine has not applied.
+    OpenAmended,
+    /// Canceled, among the orders closed since the node created it.
+    Canceled,
+    /// Open in the open-orders read and canceled in the closed-orders read, as when it closes
+    /// between them.
+    OpenThenCanceled,
+    /// Canceled with 0.4 filled, its trade among the trades read.
+    CanceledPartiallyFilled,
+    /// Canceled with 0.4 filled, its trade not yet among the trades read.
+    CanceledPartiallyFilledTradeUnread,
+}
+
+impl HeldOrderRow {
+    /// Whether the stream delivers a 0.4 trade of the order after the venue read: while it is
+    /// open, or the trade of its partial fill.
+    fn trades_after_the_read(self) -> bool {
+        matches!(
+            self,
+            Self::OpenUnchanged
+                | Self::CanceledPartiallyFilled
+                | Self::CanceledPartiallyFilledTradeUnread
+        )
+    }
+
+    /// Serves the order's rows, and its trade when read, from the mock venue.
+    async fn serve(self, state: &TestServerState) {
+        let now = now_secs();
+        let open = |price: &str| {
+            naming_rest_txid(&restored_order_rows_json(
+                "1.00000000",
+                "0.00000000",
+                false,
+                now,
+            ))
+            .replace("26599.9", price)
+        };
+        let canceled = |filled: &str| {
+            naming_rest_txid(&restored_order_rows_json("1.00000000", filled, true, now))
+                .replace(r#""status":"closed""#, r#""status":"canceled""#)
+        };
+        let (open_rows, closed_rows, trades) = match self {
+            Self::OpenUnchanged => (open("26599.9"), None, None),
+            Self::OpenAmended => (open("26700.0"), None, None),
+            Self::Canceled => (
+                EMPTY_SPOT_OPEN_ORDERS.to_string(),
+                Some(canceled("0.00000000")),
+                None,
+            ),
+            Self::OpenThenCanceled => (open("26599.9"), Some(canceled("0.00000000")), None),
+            Self::CanceledPartiallyFilled => (
+                EMPTY_SPOT_OPEN_ORDERS.to_string(),
+                Some(canceled("0.40000000")),
+                Some(naming_rest_txid(&restored_order_trades_json(
+                    &[(RESTORED_TRADE_ID, "0.40000000", 30)],
+                    now,
+                ))),
+            ),
+            Self::CanceledPartiallyFilledTradeUnread => (
+                EMPTY_SPOT_OPEN_ORDERS.to_string(),
+                Some(canceled("0.40000000")),
+                None,
+            ),
+        };
+        *state.spot_open_orders_json.lock().await = Some(open_rows);
+        *state.closed_orders_json.lock().await = closed_rows;
+        *state.trades_history_json.lock().await = trades;
+    }
+}
+
+/// `O-REST`, a SELL limit of 1.0 at 26599.9 created now, canceled while the response to its REST
+/// submit is pending and left pending cancel, as when the cancel's confirmation never arrives.
+async fn submit_held_for_an_unconfirmed_cancel(
+    harness: &mut ExecutionHarness,
+    state: &TestServerState,
+    instrument: &InstrumentAny,
+) -> (OrderAny, u64) {
     let created_secs = now_secs();
     let order = OrderTestBuilder::new(OrderType::Limit)
         .trader_id(test_trader_id())
@@ -12435,59 +12612,64 @@ async fn test_spot_held_order_is_found_by_its_inflight_query(
         .time_in_force(TimeInForce::Gtc)
         .ts_init(UnixNanos::from(created_secs * 1_000_000_000))
         .build();
-    let client_order_id = order.client_order_id();
     submit_with_an_unconfirmed_command_ahead_of_the_response(
-        &mut harness,
-        &state,
+        harness,
+        state,
         &order,
-        &instrument,
+        instrument,
         CommandAhead::Cancel,
     )
     .await;
-    let rows = restored_order_rows_json("1.00000000", "0.00000000", canceled, now_secs())
-        .replace(r#""status":"closed""#, r#""status":"canceled""#);
+    (order, created_secs)
+}
 
-    if canceled {
-        *state.spot_open_orders_json.lock().await = Some(EMPTY_SPOT_OPEN_ORDERS.to_string());
-        *state.closed_orders_json.lock().await = Some(naming_rest_txid(&rows));
-    } else {
-        *state.spot_open_orders_json.lock().await = Some(naming_rest_txid(&rows));
-    }
+/// Executes the engine's in-flight query of `order` and routes what follows.
+async fn query_inflight_order(harness: &mut ExecutionHarness, order: &OrderAny) {
     let query = TradingCommand::QueryOrder(QueryOrder::new(
         test_trader_id(),
         Some(*KRAKEN_CLIENT_ID),
-        test_strategy_id(),
-        instrument.id(),
-        client_order_id,
+        order.strategy_id(),
+        order.instrument_id(),
+        order.client_order_id(),
         None,
         UUID4::new(),
         UnixNanos::default(),
         None,
         None,
     ));
-
     harness.exec_engine().borrow().execute(query);
-    let found = harness
-        .pump_until(Duration::from_secs(5), |cache| {
-            cache
-                .order(&client_order_id)
-                .is_some_and(|order| order.status() == status)
-        })
-        .await;
-    assert!(found, "the query left the order: {:?}", harness.routed());
+    harness.pump_for(Duration::from_millis(500)).await;
+}
 
-    if !canceled {
-        harness.cancel_via_execution(&order);
+/// The in-flight query of an order whose acceptance dispatch holds for a pending cancel finds the
+/// order by its `txid` among open orders and those closed since a minute before the node created
+/// it, preferring the closed row when both reads return one. An order the venue holds open on its
+/// terms stays pending cancel without a report, as the engine leaves an order whose venue order ID
+/// it holds; one open on other terms goes to the engine, which accepts it as it accepts such an
+/// order. A canceled order takes the held acceptance before its close, so it keeps its `txid`,
+/// and one canceled after a partial fill closes with its trade once the trades read holds it, so
+/// the trade's frame arriving later counts nothing again.
+#[rstest]
+#[case::open_unchanged(HeldOrderRow::OpenUnchanged)]
+#[case::open_amended(HeldOrderRow::OpenAmended)]
+#[case::canceled(HeldOrderRow::Canceled)]
+#[case::open_then_canceled(HeldOrderRow::OpenThenCanceled)]
+#[case::canceled_partially_filled(HeldOrderRow::CanceledPartiallyFilled)]
+#[case::canceled_partially_filled_trade_unread(HeldOrderRow::CanceledPartiallyFilledTradeUnread)]
+#[tokio::test]
+async fn test_spot_held_order_is_found_by_its_inflight_query(#[case] row: HeldOrderRow) {
+    let (mut harness, state, _addr, instrument) = rest_txid_node().await;
+    let (order, created_secs) =
+        submit_held_for_an_unconfirmed_cancel(&mut harness, &state, &instrument).await;
+    let client_order_id = order.client_order_id();
+    row.serve(&state).await;
+
+    query_inflight_order(&mut harness, &order).await;
+
+    if row.trades_after_the_read() {
         let trade = restored_order_trade(&instrument, RESTORED_TRADE_ID, dec!(0.4), dec!(0.4));
         state.ws_message_tx.send(naming_rest_txid(&trade)).unwrap();
-        harness
-            .pump_until(Duration::from_secs(5), |cache| {
-                cache
-                    .order(&client_order_id)
-                    .is_some_and(|order| order.filled_qty().as_decimal() == dec!(0.4))
-            })
-            .await;
-        harness.pump_for(Duration::from_millis(300)).await;
+        harness.pump_for(Duration::from_millis(500)).await;
     }
 
     let closed_read = state.closed_orders_request_body.lock().await.clone();
@@ -12496,29 +12678,418 @@ async fn test_spot_held_order_is_found_by_its_inflight_query(
             .find_map(|param| param.strip_prefix("start="))
             .map(str::to_string)
     });
-    assert_eq!(closed_from, Some((created_secs - 60).to_string()));
+    let txid = || vec![VenueOrderId::from(SPOT_REST_TXID)];
+    let trade_ids = || vec![TradeId::from(RESTORED_TRADE_ID)];
+    let expected = match row {
+        HeldOrderRow::OpenUnchanged | HeldOrderRow::CanceledPartiallyFilledTradeUnread => (
+            OrderStatus::PendingCancel,
+            vec![],
+            vec![OrderEventType::Filled],
+            dec!(0.4),
+            trade_ids(),
+        ),
+        HeldOrderRow::OpenAmended => (
+            OrderStatus::Accepted,
+            txid(),
+            vec![OrderEventType::Accepted],
+            dec!(0),
+            vec![],
+        ),
+        HeldOrderRow::Canceled | HeldOrderRow::OpenThenCanceled => (
+            OrderStatus::Canceled,
+            txid(),
+            vec![OrderEventType::Accepted, OrderEventType::Canceled],
+            dec!(0),
+            vec![],
+        ),
+        HeldOrderRow::CanceledPartiallyFilled => (
+            OrderStatus::Canceled,
+            vec![],
+            vec![OrderEventType::Filled, OrderEventType::Canceled],
+            dec!(0.4),
+            trade_ids(),
+        ),
+    };
     let cache = harness.cache().borrow();
     let cached = cache.order(&client_order_id).unwrap();
-    let expected = if canceled {
-        (vec![], vec![OrderEventType::Canceled], dec!(0))
+    assert_eq!(closed_from, Some((created_secs - 60).to_string()));
+    assert_eq!(
+        (
+            cached.status(),
+            acceptances(&cached),
+            event_types(&cached).split_off(3),
+            cached.filled_qty().as_decimal(),
+            cached.trade_ids().into_iter().copied().collect::<Vec<_>>(),
+        ),
+        expected,
+        "{:?}",
+        harness.routed(),
+    );
+    assert_eq!(
+        signed_open_qty(&cache, instrument.id()),
+        -expected.3,
+        "the position counts each execution once",
+    );
+}
+
+/// An order canceled at the venue while its acceptance was held, which the in-flight query closed,
+/// reconciles at a restart onto the venue row of its `txid`: the restarted node imports no external
+/// order for the row.
+#[rstest]
+#[tokio::test]
+async fn test_spot_held_order_closed_by_its_inflight_query_reconciles_at_restart() {
+    let (mut harness, state, addr, instrument) = rest_txid_node().await;
+    let (order, _) = submit_held_for_an_unconfirmed_cancel(&mut harness, &state, &instrument).await;
+    let client_order_id = order.client_order_id();
+    HeldOrderRow::Canceled.serve(&state).await;
+    query_inflight_order(&mut harness, &order).await;
+
+    let restarted = spot_harness(&instrument);
+    restore_execution_state(
+        harness.cache(),
+        restarted.cache(),
+        PersistedPosition::Closed,
+    );
+    HeldOrderRow::Canceled.serve(&state).await;
+    connect_restarted_spot_client(&restarted, addr, false).await;
+    let mut manager = claiming_manager(&restarted, false, true, Some(60));
+    let mass_status = spot_mass_status(&restarted, Some(60)).await;
+    let reconciled = manager.reconcile_execution_mass_status(&mass_status, restarted.exec_engine());
+
+    let cache = restarted.cache().borrow();
+    let cached = cache.order(&client_order_id).unwrap();
+    assert_eq!(
+        (
+            reconciled.external_orders.len(),
+            cached.status(),
+            cached.venue_order_id(),
+            cache.orders(None, None, None, None, None).len(),
+        ),
+        (
+            0,
+            OrderStatus::Canceled,
+            Some(VenueOrderId::from(SPOT_REST_TXID)),
+            1,
+        ),
+    );
+}
+
+/// Submits `order` through the engine with its `AddOrder` response held, then returns once the
+/// engine holds it submitted.
+async fn submit_with_the_response_held(
+    harness: &mut ExecutionHarness,
+    state: &TestServerState,
+    order: &OrderAny,
+) -> tokio::sync::oneshot::Sender<()> {
+    let client_order_id = order.client_order_id();
+    let (release, released) = tokio::sync::oneshot::channel();
+    let heartbeat = r#"{"channel":"heartbeat"}"#.to_string();
+    hold_response_for_message(state, SPOT_ADD_ORDER_PATH, heartbeat, released).await;
+    harness.submit_via_risk(order);
+    let submitted = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.status() == OrderStatus::Submitted)
+        })
+        .await;
+    assert!(submitted, "order not submitted: {:?}", harness.routed());
+    release
+}
+
+/// The status, venue order ID and acceptances of the cached `order`.
+fn held_state(
+    harness: &ExecutionHarness,
+    order: &OrderAny,
+) -> (OrderStatus, Option<VenueOrderId>, Vec<VenueOrderId>) {
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&order.client_order_id()).unwrap();
+    (
+        cached.status(),
+        cached.venue_order_id(),
+        acceptances(&cached),
+    )
+}
+
+/// An order the engine holds pending cancel or pending update while the command is still queued
+/// for the client takes no acceptance from the response to its REST submit or from its placement
+/// frames, and keeps the command pending until the venue confirms it. As for any report of a
+/// quote-sized order, the engine applies the quantity a quote-sized order's close states before
+/// closing it.
+#[rstest]
+#[case::cancel(CommandAhead::Cancel, false)]
+#[case::amend(CommandAhead::Amend, false)]
+#[case::quote_market_buy_cancel(CommandAhead::Cancel, true)]
+#[tokio::test]
+async fn test_spot_rest_submit_response_holds_its_acceptance_while_a_queued_command_is_pending(
+    #[case] command: CommandAhead,
+    #[case] quote: bool,
+) {
+    let (mut harness, state, _addr, instrument) = rest_txid_node().await;
+    let order = rest_order(&harness, &instrument, quote);
+    let client_order_id = order.client_order_id();
+    let release = submit_with_the_response_held(&mut harness, &state, &order).await;
+    let queued = command.queue(&harness, &order);
+
+    release.send(()).expect("the response was not held");
+    wait_for_count(&state.submit_request_count, 1).await;
+    let placement = if quote {
+        quote_market_buy_placement_frames(&instrument, "O-REST", None).to_vec()
     } else {
+        streamed_first_frames(StreamedFirst::Placement, &instrument, client_order_id)
+    };
+
+    for frame in placement {
+        state.ws_message_tx.send(frame).unwrap();
+    }
+    harness.pump_for(Duration::from_millis(500)).await;
+    let held = held_state(&harness, &order);
+    harness.exec_engine().borrow().execute(queued);
+    wait_for_count(command.requests(&state), 1).await;
+    state.ws_message_tx.send(command.confirmation()).unwrap();
+    let last = command.confirmed().pop().unwrap();
+    let confirmed = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.last_event().event_type() == last)
+        })
+        .await;
+    assert!(confirmed, "no confirmation: {:?}", harness.routed());
+    harness.pump_for(Duration::from_millis(300)).await;
+
+    let mut events = vec![
+        OrderEventType::Initialized,
+        OrderEventType::Submitted,
+        command.pending(),
+    ];
+    events.extend(command.confirmed());
+
+    if quote {
+        events.insert(events.len() - 1, OrderEventType::Updated);
+    }
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&client_order_id).unwrap();
+    assert_eq!(
+        (held, acceptances(&cached), event_types(&cached)),
+        (
+            (command.pending_status(), None, vec![]),
+            vec![VenueOrderId::from(SPOT_REST_TXID)],
+            events,
+        ),
+    );
+}
+
+/// Sends `frame` and routes events until the cached `order`'s last event is a `last_event`, then
+/// briefly longer so that any later event lands too.
+async fn stream_until_last_event(
+    harness: &mut ExecutionHarness,
+    state: &TestServerState,
+    order: &OrderAny,
+    frame: String,
+    last_event: OrderEventType,
+) {
+    let client_order_id = order.client_order_id();
+    state.ws_message_tx.send(frame).unwrap();
+    let reached = harness
+        .pump_until(Duration::from_secs(5), |cache| {
+            cache
+                .order(&client_order_id)
+                .is_some_and(|order| order.last_event().event_type() == last_event)
+        })
+        .await;
+    assert!(
+        reached,
+        "the frame left no {last_event:?}: {:?}",
+        harness.routed()
+    );
+    harness.pump_for(Duration::from_millis(300)).await;
+}
+
+/// A cancel sent while the response to an order's REST submit is pending stays pending through the
+/// confirmation of an amend sent before it and through the order's first partial fill, and the
+/// order's `canceled` frame then closes it, taking the held acceptance first only while no fill
+/// has given the engine the order's `txid`.
+#[rstest]
+#[case::amend_confirmed(true)]
+#[case::partially_filled(false)]
+#[tokio::test]
+async fn test_spot_held_cancel_survives_an_amend_confirmation_or_a_partial_fill(
+    #[case] amended: bool,
+) {
+    let (mut harness, state, _addr, instrument) = rest_txid_node().await;
+    let order = rest_sell_order(&instrument, "O-REST", OrderType::Limit, false);
+    let release = submit_with_the_response_held(&mut harness, &state, &order).await;
+
+    if amended {
+        CommandAhead::Amend.send(&harness, &order, &instrument);
+    }
+    harness.cancel_via_execution(&order);
+    release.send(()).expect("the response was not held");
+    wait_for_count(&state.submit_request_count, 1).await;
+    let (outcome, outcome_event) = if amended {
+        (CommandAhead::Amend.confirmation(), OrderEventType::Updated)
+    } else {
+        let trade = restored_order_trade(&instrument, RESTORED_TRADE_ID, dec!(0.4), dec!(0.4));
+        (naming_rest_txid(&trade), OrderEventType::Filled)
+    };
+    stream_until_last_event(&mut harness, &state, &order, outcome, outcome_event).await;
+    let pending = held_state(&harness, &order).0;
+    stream_until_last_event(
+        &mut harness,
+        &state,
+        &order,
+        CommandAhead::Cancel.confirmation(),
+        OrderEventType::Canceled,
+    )
+    .await;
+
+    let expected = if amended {
         (
             vec![VenueOrderId::from(SPOT_REST_TXID)],
             vec![
+                OrderEventType::PendingUpdate,
+                OrderEventType::PendingCancel,
+                OrderEventType::Updated,
                 OrderEventType::Accepted,
+                OrderEventType::Canceled,
+            ],
+            dec!(0),
+        )
+    } else {
+        (
+            vec![],
+            vec![
                 OrderEventType::PendingCancel,
                 OrderEventType::Filled,
+                OrderEventType::Canceled,
             ],
             dec!(0.4),
         )
     };
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&order.client_order_id()).unwrap();
     assert_eq!(
         (
+            pending,
+            cached.venue_order_id(),
             acceptances(&cached),
-            event_types(&cached).split_off(3),
+            event_types(&cached).split_off(2),
             cached.filled_qty().as_decimal(),
         ),
-        expected,
+        (
+            OrderStatus::PendingCancel,
+            Some(VenueOrderId::from(SPOT_REST_TXID)),
+            expected.0,
+            expected.1,
+            expected.2,
+        ),
+    );
+}
+
+/// A quote-sized market buy keeps the `txid` its REST submit response returned for a frame naming
+/// the order by it alone, though the stream delivered none of its placement frames: Kraken's
+/// captured `canceled` frame, or that frame as an expiry, closes an order the response accepted,
+/// and closes one whose acceptance dispatch held for a cancel after taking that acceptance. As for
+/// any report of a quote-sized order, the engine applies the quantity the frame states first.
+#[rstest]
+#[case::canceled("canceled", false)]
+#[case::expired("expired", false)]
+#[case::held_for_a_cancel("canceled", true)]
+#[tokio::test]
+async fn test_spot_rest_quote_market_buy_closes_on_a_frame_naming_only_its_txid(
+    #[case] exec_type: &str,
+    #[case] held: bool,
+) {
+    let closing_event = || match exec_type {
+        "expired" => OrderEventType::Expired,
+        _ => OrderEventType::Canceled,
+    };
+    let (mut harness, state, _addr, instrument) = rest_txid_node().await;
+    let order = rest_order(&harness, &instrument, true);
+    let release = submit_with_the_response_held(&mut harness, &state, &order).await;
+
+    if held {
+        harness.cancel_via_execution(&order);
+    }
+    release.send(()).expect("the response was not held");
+    wait_for_count(&state.submit_request_count, 1).await;
+    harness.pump_for(Duration::from_millis(300)).await;
+    let frame = naming_rest_txid(&captured_restored_order_frame(4, |exec| {
+        assert!(exec.get("symbol").is_none() && exec.get("cl_ord_id").is_none());
+        exec["exec_type"] = json!(exec_type);
+        exec["order_status"] = json!(exec_type);
+    }));
+    stream_until_last_event(&mut harness, &state, &order, frame, closing_event()).await;
+
+    let mut events = vec![OrderEventType::Initialized, OrderEventType::Submitted];
+
+    if held {
+        events.push(OrderEventType::PendingCancel);
+    }
+    events.extend([
+        OrderEventType::Accepted,
+        OrderEventType::Updated,
+        closing_event(),
+    ]);
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&order.client_order_id()).unwrap();
+    assert_eq!(
+        (acceptances(&cached), event_types(&cached)),
+        (vec![VenueOrderId::from(SPOT_REST_TXID)], events),
+    );
+}
+
+/// A quote-sized market buy whose acceptance dispatch holds for a cancel keeps the `txid` its
+/// `pending_new` frame names, a frame that states no quantity, whether it streams before the
+/// response to the order's REST submit or after it: dispatch withholds the frame's report, which
+/// the engine would read as the cancel's failure, and the order's in-flight query then finds the
+/// order by its `txid` and closes it once the venue has canceled it, the engine applying the
+/// quantity the venue's row states first, as for any report of a quote-sized order.
+#[rstest]
+#[case::before_the_response(true)]
+#[case::after_the_response(false)]
+#[tokio::test]
+async fn test_spot_held_quote_market_buy_keeps_its_txid_through_its_placement(
+    #[case] before_the_response: bool,
+) {
+    let (mut harness, state, _addr, instrument) = rest_txid_node().await;
+    let order = rest_order(&harness, &instrument, true);
+    let release = submit_with_the_response_held(&mut harness, &state, &order).await;
+    harness.cancel_via_execution(&order);
+    let [pending_new, _] = quote_market_buy_placement_frames(&instrument, "O-REST", None);
+
+    if before_the_response {
+        state.ws_message_tx.send(pending_new.clone()).unwrap();
+        harness.pump_for(Duration::from_millis(300)).await;
+    }
+    release.send(()).expect("the response was not held");
+    wait_for_count(&state.submit_request_count, 1).await;
+
+    if !before_the_response {
+        state.ws_message_tx.send(pending_new).unwrap();
+    }
+    harness.pump_for(Duration::from_millis(500)).await;
+    let held = held_state(&harness, &order);
+    HeldOrderRow::Canceled.serve(&state).await;
+    query_inflight_order(&mut harness, &order).await;
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&order.client_order_id()).unwrap();
+    assert_eq!(
+        (held, acceptances(&cached), event_types(&cached)),
+        (
+            (OrderStatus::PendingCancel, None, vec![]),
+            vec![VenueOrderId::from(SPOT_REST_TXID)],
+            vec![
+                OrderEventType::Initialized,
+                OrderEventType::Submitted,
+                OrderEventType::PendingCancel,
+                OrderEventType::Accepted,
+                OrderEventType::Updated,
+                OrderEventType::Canceled,
+            ],
+        ),
     );
 }
 

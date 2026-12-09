@@ -141,6 +141,38 @@ pub struct OrderIdentity {
     pub quantity: Quantity,
 }
 
+/// An order the client submitted, as its acceptance names it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SubmittedOrder {
+    pub(crate) strategy_id: StrategyId,
+    pub(crate) instrument_id: InstrumentId,
+    pub(crate) client_order_id: ClientOrderId,
+    pub(crate) is_quote_quantity: bool,
+}
+
+impl From<&OrderAny> for SubmittedOrder {
+    fn from(order: &OrderAny) -> Self {
+        Self {
+            strategy_id: order.strategy_id(),
+            instrument_id: order.instrument_id(),
+            client_order_id: order.client_order_id(),
+            is_quote_quantity: order.is_quote_quantity(),
+        }
+    }
+}
+
+/// The acceptance dispatch holds back for an order with a cancel or amend pending since before its
+/// acceptance.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HeldAcceptance {
+    pub(crate) order: SubmittedOrder,
+    /// The venue order ID the acceptance names, once a response or frame has stated it.
+    pub(crate) venue_order_id: Option<VenueOrderId>,
+    /// Whether a fill of the order has reached the engine since, which takes the order past an
+    /// acceptance.
+    pub(crate) filled: bool,
+}
+
 /// The last prices dispatch sent the engine and whether Kraken still reports an absolute trigger.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct SentPrices {
@@ -238,8 +270,8 @@ pub struct WsDispatchState {
     /// entries of tracked orders from that snapshot (see `execution/spot.rs`);
     /// a subscription replayed after a reconnect always asks for it. An
     /// active order the Spot client restores with a venue order id the cache
-    /// holds is seeded with its symbol (`restore_order`), as is a tracked
-    /// order under the `txid` its REST submit response returns. For any other open
+    /// holds is seeded with its symbol (`restore_order`), as is an order
+    /// under the `txid` its REST submit response returns. For any other open
     /// order, until a reconnect restates it, a delta frame that omits
     /// `symbol` is dropped at symbol resolution and its state is recovered
     /// via REST reconciliation (`request_order_status_reports`).
@@ -259,8 +291,8 @@ pub struct WsDispatchState {
     /// issue #4051.
     ///
     /// Populated whenever a frame resolves a `cl_ord_id`, for a restored
-    /// order whose venue order id the cache holds, and for a tracked order
-    /// under the `txid` its REST submit response returns (first writer wins,
+    /// order whose venue order id the cache holds, and for an order under
+    /// the `txid` its REST submit response returns (first writer wins,
     /// keyed by venue `order_id`). Consulted before a frame's `cl_ord_id`, so a
     /// venue order keeps the client order ID it is bound to. Mirrors the
     /// `venue_client_map` used by the futures dispatch path.
@@ -268,12 +300,12 @@ pub struct WsDispatchState {
     /// Eviction policy matches `order_symbol_cache`: cleared on terminal
     /// exec types and bounded by `DEDUP_CAPACITY` as a safety net.
     pub order_client_id_cache: DashMap<String, ClientOrderId>,
-    /// Spot orders with a cancel or amend sent before the engine held their venue order ID, keyed
-    /// by client order ID, with the venue order ID of the acceptance a REST submit response held
-    /// back meanwhile. The engine reads an acceptance as the failure of a pending command, so the
-    /// acceptance waits until the command's outcome reaches the engine. Removed on release and at
-    /// terminal cleanup, and bounded by `DEDUP_CAPACITY` as a safety net.
-    commands_before_acceptance: DashMap<ClientOrderId, Option<VenueOrderId>>,
+    /// Spot orders with a cancel or amend pending since before the engine held their venue order
+    /// ID, keyed by client order ID, with the acceptance dispatch holds back meanwhile. The engine
+    /// reads an acceptance as the failure of a pending command, so the acceptance waits until the
+    /// command's outcome reaches the engine. Removed on release and at terminal cleanup, and
+    /// bounded by `DEDUP_CAPACITY` as a safety net.
+    commands_before_acceptance: DashMap<ClientOrderId, HeldAcceptance>,
     /// Venue order ID of each active order the Spot client restored with one, keyed by client
     /// order ID, so a frame of another venue order that echoes the order's `cl_ord_id` is told
     /// apart from the order's own. Bounded by `DEDUP_CAPACITY` as a safety net.
@@ -685,32 +717,86 @@ impl WsDispatchState {
         self.commands_before_acceptance.remove(client_order_id);
     }
 
-    /// Records a cancel or amend sent for an order the engine holds no venue order ID for, unless
-    /// dispatch has accepted it.
-    pub(crate) fn record_command_before_acceptance(&self, client_order_id: ClientOrderId) {
-        if self.emitted_accepted.contains(&client_order_id) {
+    /// Records a cancel or amend of an order the engine holds no venue order ID for, whose
+    /// acceptance dispatch then holds back until the command's outcome reaches the engine, unless
+    /// dispatch has accepted the order.
+    pub(crate) fn record_command_before_acceptance(&self, order: SubmittedOrder) {
+        if self.emitted_accepted.contains(&order.client_order_id) {
             return;
         }
         self.evict_map_if_full(&self.commands_before_acceptance);
         self.commands_before_acceptance
-            .entry(client_order_id)
-            .or_insert(None);
+            .entry(order.client_order_id)
+            .or_insert(HeldAcceptance {
+                order,
+                venue_order_id: None,
+                filled: false,
+            });
     }
 
-    /// Holds back the acceptance a REST submit response sends for an order with a command sent
-    /// before its acceptance, keeping the response's venue order ID for the release. Returns
-    /// whether the acceptance is held.
+    /// Holds back an acceptance of an order with a cancel or amend pending since before its
+    /// acceptance, keeping the venue order ID it names for the release and for the order's
+    /// in-flight query. Returns whether the acceptance is held.
     pub(crate) fn hold_acceptance(
         &self,
         client_order_id: &ClientOrderId,
         venue_order_id: VenueOrderId,
     ) -> bool {
-        match self.commands_before_acceptance.get_mut(client_order_id) {
-            Some(mut held) => {
-                *held = Some(venue_order_id);
-                true
+        let Some(mut held) = self.commands_before_acceptance.get_mut(client_order_id) else {
+            return false;
+        };
+
+        if held.venue_order_id.is_none() {
+            held.venue_order_id = Some(venue_order_id);
+            log::warn!(
+                "Holding the acceptance of Kraken Spot order {client_order_id} ({venue_order_id}) \
+                 until the outcome of the command sent before it"
+            );
+        }
+        true
+    }
+
+    /// Records a fill of an order whose acceptance is held reaching the engine, which takes the
+    /// order past an acceptance and gives the engine its venue order ID. Returns whether the
+    /// order's acceptance is held.
+    pub(crate) fn record_held_fill(
+        &self,
+        client_order_id: &ClientOrderId,
+        venue_order_id: VenueOrderId,
+    ) -> bool {
+        let Some(mut held) = self.commands_before_acceptance.get_mut(client_order_id) else {
+            return false;
+        };
+        held.venue_order_id.get_or_insert(venue_order_id);
+        held.filled = true;
+        true
+    }
+
+    /// Records fills of an order whose acceptance is held, which an in-flight query recovered
+    /// over REST, before they go to the engine: drops those the stream has sent, so a trade
+    /// reaches the engine once whichever path delivers it first, and counts the rest toward a
+    /// tracked order's filled quantity.
+    pub(crate) fn record_recovered_fills(
+        &self,
+        client_order_id: &ClientOrderId,
+        fills: &mut Vec<FillReport>,
+    ) {
+        fills.retain(|fill| !self.check_and_insert_trade(fill.trade_id));
+
+        for fill in fills.iter() {
+            self.record_held_fill(client_order_id, fill.venue_order_id);
+
+            if let Some(identity) = self.lookup_identity(client_order_id) {
+                let filled = self
+                    .previous_filled_qty(client_order_id)
+                    .map_or(fill.last_qty, |filled| filled + fill.last_qty);
+                self.record_filled_qty(*client_order_id, filled);
+
+                if filled >= identity.quantity {
+                    self.insert_filled(*client_order_id);
+                    self.cleanup_terminal(client_order_id);
+                }
             }
-            None => false,
         }
     }
 
@@ -719,25 +805,123 @@ impl WsDispatchState {
     pub(crate) fn held_acceptance(&self, client_order_id: &ClientOrderId) -> Option<VenueOrderId> {
         self.commands_before_acceptance
             .get(client_order_id)
-            .and_then(|held| *held)
+            .and_then(|held| held.venue_order_id)
     }
 
-    /// Returns whether an order has a command sent before its acceptance on record.
+    /// Returns whether an order's acceptance is held.
     #[must_use]
     pub(crate) fn has_command_before_acceptance(&self, client_order_id: &ClientOrderId) -> bool {
         self.commands_before_acceptance
             .contains_key(client_order_id)
     }
 
-    /// Ends an order's record of commands sent before its acceptance, returning the venue order ID
-    /// of the acceptance held back meanwhile, if any.
+    /// Ends the hold of an order's acceptance, returning what it held.
     pub(crate) fn release_acceptance(
         &self,
         client_order_id: &ClientOrderId,
-    ) -> Option<VenueOrderId> {
+    ) -> Option<HeldAcceptance> {
         self.commands_before_acceptance
             .remove(client_order_id)
-            .and_then(|(_, held)| held)
+            .map(|(_, held)| held)
+    }
+
+    /// Whether the executions stream has told the engine nothing of an order an acceptance names: a
+    /// tracked order dispatch has sent no acceptance for, or a quote-quantity order the stream has
+    /// sent no report of.
+    #[must_use]
+    pub(crate) fn acceptance_unreported(
+        &self,
+        order: &SubmittedOrder,
+        venue_order_id: VenueOrderId,
+    ) -> bool {
+        if order.is_quote_quantity {
+            self.untracked_spot_ack(venue_order_id.as_str()).is_none()
+        } else {
+            self.lookup_identity(&order.client_order_id).is_some()
+                && !self.emitted_accepted.contains(&order.client_order_id)
+        }
+    }
+
+    /// Whether dispatch has sent the engine an acceptance of an order.
+    fn acceptance_sent(&self, order: &SubmittedOrder, venue_order_id: VenueOrderId) -> bool {
+        if order.is_quote_quantity {
+            self.untracked_spot_ack(venue_order_id.as_str()) == Some(UntrackedSpotAck::RestSubmit)
+        } else {
+            self.emitted_accepted.contains(&order.client_order_id)
+        }
+    }
+
+    /// Sends the acceptance of an order with `venue_order_id`, and records it once sent.
+    pub(crate) fn send_acceptance(
+        &self,
+        emitter: &ExecutionEventEmitter,
+        order: &SubmittedOrder,
+        venue_order_id: VenueOrderId,
+        account_id: AccountId,
+        ts_event: UnixNanos,
+        ts_init: UnixNanos,
+    ) {
+        let client_order_id = order.client_order_id;
+        let accepted = OrderAccepted::new(
+            emitter.trader_id(),
+            order.strategy_id,
+            order.instrument_id,
+            client_order_id,
+            venue_order_id,
+            account_id,
+            UUID4::new(),
+            ts_event,
+            ts_init,
+            false,
+        );
+
+        match emitter.try_send_order_event(OrderEventAny::Accepted(accepted)) {
+            Ok(()) => {
+                if order.is_quote_quantity {
+                    self.record_untracked_spot_ack(
+                        venue_order_id.as_str(),
+                        UntrackedSpotAck::RestSubmit,
+                    );
+                } else {
+                    self.insert_accepted(client_order_id);
+                }
+            }
+            Err(e) => log::warn!("Failed to accept Kraken Spot order {client_order_id}: {e}"),
+        }
+    }
+
+    /// Sends the acceptance held back for an order ahead of its close, with the venue order ID the
+    /// close names, unless a fill or an acceptance of the order has reached the engine: the engine
+    /// takes a closed order's venue order ID from neither its close nor a report of it. Returns
+    /// whether the order's acceptance is held.
+    pub(crate) fn accept_held_order_before_close(
+        &self,
+        emitter: &ExecutionEventEmitter,
+        client_order_id: &ClientOrderId,
+        venue_order_id: VenueOrderId,
+        account_id: AccountId,
+        ts_event: UnixNanos,
+        ts_init: UnixNanos,
+    ) -> bool {
+        let Some(held) = self
+            .commands_before_acceptance
+            .get(client_order_id)
+            .map(|held| *held)
+        else {
+            return false;
+        };
+
+        if !held.filled && !self.acceptance_sent(&held.order, venue_order_id) {
+            self.send_acceptance(
+                emitter,
+                &held.order,
+                venue_order_id,
+                account_id,
+                ts_event,
+                ts_init,
+            );
+        }
+        true
     }
 
     /// Records cumulative filled quantity for a tracked order. Used by the

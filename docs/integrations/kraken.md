@@ -740,28 +740,46 @@ and any other result leaves the order in flight. A REST order list goes out as
 one request per pair, split at the batch limit, one request after another, and
 each request's results are sent to the engine before the next request goes out.
 
-The response's `txid` is linked to the order, so a later executions frame that
-names the order by `order_id` alone resolves it even when its `pending_new`
-frame was lost. Unless the order has a quote quantity, no acceptance is sent
-once the executions stream has accepted or closed it. For a quote-quantity
-order, whose frames reach the engine as reports, none is sent once a frame has
-reported it, open or closed. Once the response accepts a quote-quantity order,
-its placement frames are not reported, since one can state the quantity in base
-units, which the engine would apply as a change of terms.
+The response's `txid` is linked to the order, a quote-quantity order included
+while no frame has reported it, so a later executions frame that names the
+order by `order_id` alone resolves it even when its `pending_new` frame was
+lost. Unless the order has a quote quantity, no acceptance is sent once the
+executions stream has accepted or closed it. For a quote-quantity order, whose
+frames reach the engine as reports, none is sent once a frame has reported it,
+open or closed. Once the response accepts a quote-quantity order, its placement
+frames are not reported, since one can state the quantity in base units, which
+the engine would apply as a change of terms. A closing frame states that
+quantity in base units or not at all, and the engine applies it before the
+close.
 
-A cancel or amend sent before the engine holds the order's venue order ID, as
-while the `AddOrder` response is pending, holds back the response's acceptance
-until the command's outcome reaches the engine, since the engine reads an
-acceptance as the failure of a pending command. A `CancelAllOrders` command
-marks no order pending, so it holds no acceptance; a strategy-only cancel-all
-sends each order's cancel, which does. A refused command releases the
-acceptance, and a `canceled` or `amended` frame accepts the order before it
-closes or amends it. When the command's confirmation is lost, the order stays
-pending without a venue order ID, and the in-flight check's `query_order` finds
-it by the held `txid` among open orders and orders closed since a minute before
-the node created it. The hold covers the REST
-response only: the stream's `new` frame and a WebSocket `add_order` response
-still accept an order while a command is pending.
+While the engine holds a Spot order pending cancel or pending update without
+its venue order ID, as when the command was sent, or was still queued for the
+client, while the `AddOrder` response was pending, no acceptance of the order
+reaches the engine until the command's outcome does, since the engine reads an
+acceptance as the failure of a pending command. The adapter withholds the
+acceptance of the REST response, of a WebSocket `add_order` response and of
+the stream's `new` frame, and the placement reports of a quote-quantity order,
+keeping the `txid` they name. An acceptance already sent when the engine marks
+the order pending still ends the command. A `CancelAllOrders` command marks no
+order pending, so it holds no acceptance; a strategy-only cancel-all sends each
+order's cancel, which does. A refused command releases the acceptance. An
+`amended` frame applies its terms and leaves a later cancel pending, and a fill
+leaves the command pending while it gives the engine the `txid`. A `canceled`
+or `expired` frame accepts the order before closing it unless a fill has
+reached the engine, so the closed order keeps its `txid`. A trigger accepts the
+order and ends its pending command, since the engine cannot trigger an order
+pending cancel.
+
+When the command's confirmation is lost, the in-flight check's `query_order`
+finds the order by the held `txid` among open orders and orders closed since a
+minute before the node created it, and takes the closed row when both reads
+return one. An open row stating the order accepted on its terms is not
+reported, as the engine ignores such a report for an order whose venue order ID
+it holds, so the order stays pending and the check queries again. A closed row
+without fills is reported after the held acceptance. A row with fills is
+reported with the order's trades from `TradesHistory` once they account for its
+filled quantity, so the trade's executions frame arriving later counts nothing
+again; until then the row is not reported.
 
 The per-call `params={"use_ws_trade": False}` override forces a single
 command through REST regardless of the configured default. Set it on
