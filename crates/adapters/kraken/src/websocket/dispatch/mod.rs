@@ -77,8 +77,9 @@ const DEDUP_CAPACITY: usize = 10_000;
 /// hands the removal to reconciliation.
 #[derive(Clone, Debug)]
 pub struct PendingRemoval {
-    /// Venue order ID of the removed order.
-    pub venue_order_id: VenueOrderId,
+    /// Canceled status report of the removal delta, naming the order, which the futures client
+    /// sends for reconciliation when its lookups do not recover the order's fills.
+    pub report: OrderStatusReport,
     /// Cumulative filled quantity reported by the venue on the removal delta.
     pub venue_filled: Quantity,
     /// Venue reason carried by the removal delta.
@@ -304,8 +305,8 @@ pub struct WsDispatchState {
     real_fills: DashMap<ClientOrderId, AHashMap<TradeId, Quantity>>,
     /// Venue order ID of each futures order a frame echoing its `cli_ord_id` named while the
     /// order was tracked, so a frame without the echo applies to the order only under its own
-    /// venue order ID. Outlives terminal cleanup, like `filled_orders`, and is bounded by
-    /// `DEDUP_CAPACITY` as a safety net.
+    /// venue order ID. Outlives terminal cleanup, like `filled_orders`; beyond `DEDUP_CAPACITY`
+    /// the links of untracked orders are dropped.
     linked_venue_order_ids: DashMap<ClientOrderId, VenueOrderId>,
     /// Terminal cancellations waiting for their fills, populated by the futures delta side of
     /// dispatch and resolved by the fill side, by a fill the engine applies, or by the futures
@@ -759,7 +760,17 @@ impl WsDispatchState {
             return;
         }
 
-        self.evict_map_if_full(&self.linked_venue_order_ids);
+        if self.linked_venue_order_ids.len() >= DEDUP_CAPACITY
+            && self
+                .clearing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.linked_venue_order_ids
+                .retain(|cid, _| self.order_identities.contains_key(cid));
+            self.clearing.store(false, Ordering::Release);
+        }
+
         self.linked_venue_order_ids
             .insert(client_order_id, venue_order_id);
     }
@@ -1424,6 +1435,23 @@ mod tests {
         assert!(state.pending_removal(&first).is_some());
     }
 
+    /// Beyond capacity a link outlives only while its order is tracked.
+    #[rstest]
+    fn test_tracked_order_keeps_its_link_beyond_capacity() {
+        let state = WsDispatchState::new();
+        let tracked = ClientOrderId::new("uuid-tracked");
+        state.register_identity(tracked, make_identity());
+        state.link_venue_order_id(tracked, VenueOrderId::new("V-tracked"));
+
+        for i in 0..DEDUP_CAPACITY {
+            let cid = ClientOrderId::new(format!("uuid-{i}").as_str());
+            state.link_venue_order_id(cid, VenueOrderId::new(format!("V-{i}").as_str()));
+        }
+
+        assert!(state.is_linked_to(&tracked, "V-tracked"));
+        assert!(!state.is_linked_to(&ClientOrderId::new("uuid-0"), "V-0"));
+    }
+
     /// An order is linked only to the venue order ID the latest echoing frame named.
     #[rstest]
     fn test_link_venue_order_id_keeps_the_latest_link() {
@@ -1465,8 +1493,25 @@ mod tests {
     }
 
     fn removal(venue_order_id: &str, venue_filled: &str) -> PendingRemoval {
+        let identity = make_identity();
+        let report = OrderStatusReport::new(
+            AccountId::new("KRAKEN-001"),
+            identity.instrument_id,
+            None,
+            VenueOrderId::new(venue_order_id),
+            Some(identity.order_side),
+            identity.order_type,
+            TimeInForce::Gtc,
+            OrderStatus::Canceled,
+            identity.quantity,
+            Quantity::from(venue_filled),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        );
         PendingRemoval {
-            venue_order_id: VenueOrderId::new(venue_order_id),
+            report,
             venue_filled: Quantity::from(venue_filled),
             reason: Some("cancelled_by_user".to_string()),
             ts_event: UnixNanos::default(),

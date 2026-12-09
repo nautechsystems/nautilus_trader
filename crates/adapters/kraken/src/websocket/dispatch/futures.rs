@@ -335,10 +335,24 @@ fn cancel_tracked(
         .unwrap_or_else(|| Quantity::zero(instrument.size_precision()));
 
     if real_filled < venue_filled {
+        let report = match parse_futures_ws_order_status_report(
+            &delta.order,
+            delta.is_cancel,
+            delta.reason.as_deref(),
+            instrument,
+            account_id,
+            ts_init,
+        ) {
+            Ok(report) => report.with_client_order_id(client_order_id),
+            Err(e) => {
+                log::error!("Failed to parse futures order status report: {e}");
+                return None;
+            }
+        };
         let parked = state.insert_pending_removal(
             client_order_id,
             PendingRemoval {
-                venue_order_id,
+                report,
                 venue_filled,
                 reason: delta.reason.clone(),
                 ts_event,
@@ -415,7 +429,7 @@ fn release_removal(
         removal.ts_event,
         ts_init,
         false,
-        Some(removal.venue_order_id),
+        Some(removal.report.venue_order_id),
         Some(account_id),
         removal.reason.as_deref().map(Ustr::from),
     );
@@ -489,7 +503,7 @@ pub fn recovered_fills(
 
     for report in reports
         .iter()
-        .filter(|report| report.venue_order_id == removal.venue_order_id)
+        .filter(|report| report.venue_order_id == removal.report.venue_order_id)
     {
         let mut report = report.clone();
         report.client_order_id = Some(client_order_id);
@@ -510,8 +524,8 @@ pub fn recovered_fills(
     }
 }
 
-/// Hands a parked cancellation whose fill no venue lookup found to reconciliation, as a canceled
-/// status report stating the venue's cumulative filled quantity, and forgets the order.
+/// Hands a parked cancellation whose fill no venue lookup found to reconciliation, as the removal
+/// delta's canceled status report naming the order, and forgets the order.
 ///
 /// The engine infers the fill the report states beyond the fills it holds, as for a cancellation
 /// without a tracked order.
@@ -519,45 +533,22 @@ pub fn release_unrecovered_removal(
     client_order_id: ClientOrderId,
     state: &WsDispatchState,
     emitter: &ExecutionEventEmitter,
-    account_id: AccountId,
     ts_init: UnixNanos,
 ) {
     let Some(removal) = state.take_pending_removal(&client_order_id) else {
         return;
     };
 
-    let Some(identity) = state.lookup_identity(&client_order_id) else {
-        return;
-    };
-
     log::error!(
         "Kraken Futures fill recovery exhausted for {client_order_id}, venue_order_id={}, \
          venue_filled={}, real_filled={:?}; releasing the cancellation for reconciliation",
-        removal.venue_order_id,
+        removal.report.venue_order_id,
         removal.venue_filled,
         state.real_filled_qty(&client_order_id),
     );
 
-    let report = OrderStatusReport::new(
-        account_id,
-        identity.instrument_id,
-        Some(client_order_id),
-        removal.venue_order_id,
-        Some(identity.order_side),
-        identity.order_type,
-        TimeInForce::Gtc,
-        OrderStatus::Canceled,
-        identity.quantity,
-        removal.venue_filled,
-        removal.ts_event,
-        removal.ts_event,
-        ts_init,
-        None,
-    );
-    let report = match removal.reason {
-        Some(reason) if !reason.is_empty() => report.with_cancel_reason(reason),
-        _ => report,
-    };
+    let mut report = removal.report;
+    report.ts_init = ts_init;
     emitter.send_order_status_report(report);
     state.cleanup_terminal(&client_order_id);
 }

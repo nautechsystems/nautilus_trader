@@ -43,7 +43,9 @@ use nautilus_core::{
     AtomicMap, DurationNanos, Params, UUID4, UnixNanos,
     time::{AtomicTime, get_atomic_clock_realtime},
 };
-use nautilus_execution::reconciliation::inferred_reconciliation_trade_ids;
+use nautilus_execution::reconciliation::{
+    inferred_reconciliation_trade_ids, is_inferred_reconciliation_trade_id_format,
+};
 use nautilus_live::{
     ExecutionClientCore, ExecutionEventEmitter, SocketControl, execution::failure::CommandFailure,
     task::TaskGroup,
@@ -443,7 +445,7 @@ impl KrakenFuturesExecutionClient {
         let cancellation_token = self.cancellation_token.clone();
 
         let future = async move {
-            // Driven on this task, so recovered fills dispatch in order with the stream's
+            // Driven on this task, so recovered fills dispatch in order with the stream's frames
             let mut recoveries = FuturesUnordered::new();
             let recover = |recovery: RemovalRecovery| {
                 Self::look_up_removal_fills(
@@ -660,7 +662,6 @@ impl KrakenFuturesExecutionClient {
             client_order_id,
             dispatch_state,
             emitter,
-            account_id,
             ts_init,
         );
         None
@@ -784,7 +785,7 @@ impl RemovalRecovery {
 
 /// Returns the real fills the engine holds for an order, each with the quantity it holds after
 /// the engine's voids. An inferred reconciliation fill is not a real fill; when the replay that
-/// identifies one fails, only the fills the client sent count.
+/// identifies one fails, a reconciliation fill counts only if its trade ID cannot be inferred.
 fn held_real_fills(order: &OrderAny) -> Vec<(TradeId, Quantity)> {
     let inferred = inferred_reconciliation_trade_ids(order)
         .inspect_err(|e| {
@@ -813,7 +814,9 @@ fn held_real_fills(order: &OrderAny) -> Vec<(TradeId, Quantity)> {
         .into_values()
         .filter(|fill| match &inferred {
             Some(inferred) => !inferred.contains(&fill.trade_id),
-            None => !fill.reconciliation,
+            None => {
+                !(fill.reconciliation && is_inferred_reconciliation_trade_id_format(&fill.trade_id))
+            }
         })
         .map(|fill| {
             let held = voided.get(&fill.trade_id).map_or(fill.last_qty, |voided| {

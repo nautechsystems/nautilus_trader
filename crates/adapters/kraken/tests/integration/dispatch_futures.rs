@@ -3640,9 +3640,10 @@ fn test_futures_recovered_fills_reach_the_engine_ahead_of_a_parked_removal(
     assert_eq!(state.pending_removal(&cid).is_some(), !covers);
 }
 
-/// A parked cancellation whose fill recovery is exhausted reaches the engine as a canceled status
-/// report of the order stating the venue's cumulative filled quantity and the removal's reason,
-/// and the order leaves dispatch; a release after the cancellation left sends nothing.
+/// A parked cancellation whose fill recovery is exhausted reaches the engine as the removal delta's
+/// canceled status report naming the order, with the venue's cumulative filled quantity, the
+/// order's limit price and the removal's reason, and the order leaves dispatch; a release after
+/// the cancellation left sends nothing.
 #[rstest]
 fn test_futures_unrecovered_removal_is_released_to_reconciliation() {
     let (emitter, mut rx) = test_emitter();
@@ -3670,13 +3671,7 @@ fn test_futures_unrecovered_removal_is_released_to_reconciliation() {
     dispatch_delta(&removal, &state, &emitter, &instruments, &venue_client_map);
     assert!(drain_events(&mut rx).is_empty());
 
-    dispatch::futures::release_unrecovered_removal(
-        cid,
-        &state,
-        &emitter,
-        account_id(),
-        UnixNanos::default(),
-    );
+    dispatch::futures::release_unrecovered_removal(cid, &state, &emitter, UnixNanos::default());
 
     let events = drain_events(&mut rx);
     let [ExecutionEvent::Report(ExecutionReport::Order(report))] = events.as_slice() else {
@@ -3692,16 +3687,14 @@ fn test_futures_unrecovered_removal_is_released_to_reconciliation() {
     assert_eq!(report.quantity, Quantity::from("0.001"));
     assert_eq!(report.filled_qty, Quantity::from("0.0004"));
     assert_eq!(report.cancel_reason.as_deref(), Some("cancelled_by_user"));
+    assert_eq!(
+        report.price.map(|price| price.as_decimal()),
+        Some(dec!(70000))
+    );
     assert!(state.lookup_identity(&cid).is_none());
     assert!(state.pending_removal(&cid).is_none());
 
-    dispatch::futures::release_unrecovered_removal(
-        cid,
-        &state,
-        &emitter,
-        account_id(),
-        UnixNanos::default(),
-    );
+    dispatch::futures::release_unrecovered_removal(cid, &state, &emitter, UnixNanos::default());
     let events = drain_events(&mut rx);
     assert!(events.is_empty(), "expected no events, was {events:?}");
 }

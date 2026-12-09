@@ -662,11 +662,14 @@ cancellation waits, so it cannot overtake a real fill.
 
 A waiting cancellation reads the account's last 100 fills
 ([`GET /fills`](https://docs.kraken.com/api-reference/historical-data/get-your-fills)) up to three
-times, two seconds apart, and sends any of the order's fills the stream did not deliver. If they still
-do not cover it, the adapter logs an error and sends a canceled status report stating the cumulative
-filled quantity. The engine infers any part of that quantity it does not hold as a fill and then
-cancels the order. A stream fill that arrives after the order closed is sent as a fill report unless
-it was already sent.
+times, two seconds apart, and sends any of the order's fills the stream did not deliver. Kraken
+documents no fee in that response, so such a fill carries zero commission unless the response
+includes `fee_paid`, and the stream's later copy of the fill is dropped as a duplicate. If the fills
+still do not cover the cancellation, the adapter logs an error and sends the delta's canceled status
+report with the client order ID. The engine infers the part of the cumulative filled quantity it
+does not hold as a fill at the order's limit price, then cancels the order. An order with no limit
+price, such as a stop-market order, is canceled without that fill. A stream fill that arrives after
+the order closed is sent as a fill report unless it was already sent.
 
 A delta identifies its order by the echoed client order ID or, when the echo is absent or not a valid ID,
 by its venue order ID if an earlier delta echoing a valid ID linked the two while the adapter tracked
