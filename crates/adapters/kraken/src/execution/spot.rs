@@ -1450,21 +1450,12 @@ impl KrakenSpotExecutionClient {
         }
 
         let core = self.core.clone();
-        let instruments = Arc::clone(&self.instruments);
         let state = Arc::clone(&self.ws_dispatch_state);
         let emitter = self.emitter.clone();
         let lock = Arc::clone(&self.dispatch_lock);
         let clock = self.clock;
         let handler = TypedHandler::from(move |event: &OrderEventAny| {
-            Self::on_order_event(
-                &core,
-                &instruments,
-                &state,
-                &emitter,
-                &lock,
-                clock.get_time_ns(),
-                event,
-            );
+            Self::on_order_event(&core, &state, &emitter, &lock, clock.get_time_ns(), event);
         });
 
         msgbus::subscribe_order_events(ORDER_EVENTS_PATTERN.into(), handler.clone(), Some(10));
@@ -1481,7 +1472,6 @@ impl KrakenSpotExecutionClient {
     /// accepted otherwise, as reconciliation can, is marked accepted in dispatch.
     fn on_order_event(
         core: &ExecutionClientCore,
-        instruments: &AtomicMap<InstrumentId, InstrumentAny>,
         state: &WsDispatchState,
         emitter: &ExecutionEventEmitter,
         lock: &Mutex<()>,
@@ -1519,10 +1509,7 @@ impl KrakenSpotExecutionClient {
             status,
             OrderStatus::PendingCancel | OrderStatus::PendingUpdate
         ) {
-            if marks_pending
-                && venue_order_id.is_none()
-                && instruments.contains_key(&order.instrument_id)
-            {
+            if marks_pending && venue_order_id.is_none() {
                 state.record_command_before_acceptance(order);
             }
             return;

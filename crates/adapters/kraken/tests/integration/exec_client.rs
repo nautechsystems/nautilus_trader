@@ -238,6 +238,10 @@ struct TestServerState {
     ws_amend_requests: Arc<std::sync::Mutex<Vec<Value>>>,
     /// When set, the server refuses each `cancel_order`, which it otherwise leaves unanswered.
     ws_cancel_refused: Arc<AtomicBool>,
+    /// When set, the server leaves each `add_order` unanswered, recording it in
+    /// `ws_unanswered_add_orders` for the test to answer.
+    ws_add_order_unanswered: Arc<AtomicBool>,
+    ws_unanswered_add_orders: Arc<std::sync::Mutex<Vec<Value>>>,
     /// Pushes a message to each connected WebSocket; `WS_DROP` drops the connection instead.
     ws_message_tx: tokio::sync::broadcast::Sender<String>,
     /// Keyed by request path: the next request to that path pushes the message to each connected
@@ -311,6 +315,8 @@ impl Default for TestServerState {
             ws_executions_snapshot: Arc::new(tokio::sync::Mutex::new(None)),
             ws_amend_requests: Arc::new(std::sync::Mutex::new(Vec::new())),
             ws_cancel_refused: Arc::new(AtomicBool::new(false)),
+            ws_add_order_unanswered: Arc::new(AtomicBool::new(false)),
+            ws_unanswered_add_orders: Arc::new(std::sync::Mutex::new(Vec::new())),
             submit_request_count: Arc::new(AtomicUsize::new(0)),
             modify_request_count: Arc::new(AtomicUsize::new(0)),
             batch_submit_request_count: Arc::new(AtomicUsize::new(0)),
@@ -472,6 +478,15 @@ fn ws_reply(payload: &Value, state: &TestServerState) -> Option<Value> {
     }
 
     if payload.get("method").and_then(Value::as_str) == Some("add_order") {
+        if state.ws_add_order_unanswered.load(Ordering::Relaxed) {
+            state
+                .ws_unanswered_add_orders
+                .lock()
+                .unwrap()
+                .push(payload.clone());
+            return None;
+        }
+
         return Some(json!({
             "method": "add_order",
             "req_id": payload["req_id"],
@@ -12534,9 +12549,17 @@ enum HeldOrderRow {
     CanceledPartiallyFilled,
     /// Canceled with 0.4 filled, its trade not yet among the trades read.
     CanceledPartiallyFilledTradeUnread,
+    /// Canceled with 0.4 filled, its trade among the trades read and streamed before the read,
+    /// which gives the engine the order's `txid`.
+    CanceledPartiallyFilledTradeStreamed,
 }
 
 impl HeldOrderRow {
+    /// Whether the stream delivers the 0.4 trade of the order's partial fill before the venue read.
+    fn trades_before_the_read(self) -> bool {
+        matches!(self, Self::CanceledPartiallyFilledTradeStreamed)
+    }
+
     /// Whether the stream delivers a 0.4 trade of the order after the venue read: while it is
     /// open, or the trade of its partial fill.
     fn trades_after_the_read(self) -> bool {
@@ -12573,7 +12596,7 @@ impl HeldOrderRow {
                 None,
             ),
             Self::OpenThenCanceled => (open("26599.9"), Some(canceled("0.00000000")), None),
-            Self::CanceledPartiallyFilled => (
+            Self::CanceledPartiallyFilled | Self::CanceledPartiallyFilledTradeStreamed => (
                 EMPTY_SPOT_OPEN_ORDERS.to_string(),
                 Some(canceled("0.40000000")),
                 Some(naming_rest_txid(&restored_order_trades_json(
@@ -12656,6 +12679,9 @@ async fn query_inflight_order(harness: &mut ExecutionHarness, order: &OrderAny) 
 #[case::open_then_canceled(HeldOrderRow::OpenThenCanceled)]
 #[case::canceled_partially_filled(HeldOrderRow::CanceledPartiallyFilled)]
 #[case::canceled_partially_filled_trade_unread(HeldOrderRow::CanceledPartiallyFilledTradeUnread)]
+#[case::canceled_partially_filled_trade_streamed(
+    HeldOrderRow::CanceledPartiallyFilledTradeStreamed
+)]
 #[tokio::test]
 async fn test_spot_held_order_is_found_by_its_inflight_query(#[case] row: HeldOrderRow) {
     let (mut harness, state, _addr, instrument) = rest_txid_node().await;
@@ -12663,12 +12689,28 @@ async fn test_spot_held_order_is_found_by_its_inflight_query(#[case] row: HeldOr
         submit_held_for_an_unconfirmed_cancel(&mut harness, &state, &instrument).await;
     let client_order_id = order.client_order_id();
     row.serve(&state).await;
+    // Stamped now, as a trade of an order the node created now is
+    let trade = || {
+        let mut frame: Value = serde_json::from_str(&naming_rest_txid(&restored_order_trade(
+            &instrument,
+            RESTORED_TRADE_ID,
+            dec!(0.4),
+            dec!(0.4),
+        )))
+        .unwrap();
+        frame["data"][0]["timestamp"] =
+            json!(UnixNanos::from(now_secs() * 1_000_000_000).to_rfc3339());
+        frame.to_string()
+    };
 
+    if row.trades_before_the_read() {
+        state.ws_message_tx.send(trade()).unwrap();
+        harness.pump_for(Duration::from_millis(500)).await;
+    }
     query_inflight_order(&mut harness, &order).await;
 
     if row.trades_after_the_read() {
-        let trade = restored_order_trade(&instrument, RESTORED_TRADE_ID, dec!(0.4), dec!(0.4));
-        state.ws_message_tx.send(naming_rest_txid(&trade)).unwrap();
+        state.ws_message_tx.send(trade()).unwrap();
         harness.pump_for(Duration::from_millis(500)).await;
     }
 
@@ -12702,7 +12744,8 @@ async fn test_spot_held_order_is_found_by_its_inflight_query(#[case] row: HeldOr
             dec!(0),
             vec![],
         ),
-        HeldOrderRow::CanceledPartiallyFilled => (
+        HeldOrderRow::CanceledPartiallyFilled
+        | HeldOrderRow::CanceledPartiallyFilledTradeStreamed => (
             OrderStatus::Canceled,
             vec![],
             vec![OrderEventType::Filled, OrderEventType::Canceled],
@@ -13043,9 +13086,10 @@ async fn test_spot_rest_quote_market_buy_closes_on_a_frame_naming_only_its_txid(
 /// A quote-sized market buy whose acceptance dispatch holds for a cancel keeps the `txid` its
 /// `pending_new` frame names, a frame that states no quantity, whether it streams before the
 /// response to the order's REST submit or after it: dispatch withholds the frame's report, which
-/// the engine would read as the cancel's failure, and the order's in-flight query then finds the
-/// order by its `txid` and closes it once the venue has canceled it, the engine applying the
-/// quantity the venue's row states first, as for any report of a quote-sized order.
+/// the engine would read as the cancel's failure or ignore, leaving no venue order ID with the
+/// order. The order's in-flight query then finds the order by its `txid` and closes it once the
+/// venue has canceled it, the engine applying the quantity the venue's row states first, as for any
+/// report of a quote-sized order.
 #[rstest]
 #[case::before_the_response(true)]
 #[case::after_the_response(false)]
@@ -13087,6 +13131,77 @@ async fn test_spot_held_quote_market_buy_keeps_its_txid_through_its_placement(
                 OrderEventType::PendingCancel,
                 OrderEventType::Accepted,
                 OrderEventType::Updated,
+                OrderEventType::Canceled,
+            ],
+        ),
+    );
+}
+
+/// The response to a WebSocket `add_order` of an order canceled while the response was pending
+/// sends no acceptance while the cancel is pending, and the order's `canceled` frame, naming the
+/// order by the response's `order_id` alone, accepts and closes it.
+#[rstest]
+#[tokio::test]
+async fn test_spot_ws_order_response_holds_its_acceptance_while_a_cancel_is_pending() {
+    let (addr, state) = start_test_server().await.unwrap();
+    state.ws_add_order_unanswered.store(true, Ordering::Relaxed);
+    let instrument = btcusdt_spot_instrument();
+    let mut harness = spot_harness(&instrument);
+    connect_restarted_spot_client(&harness, addr, true).await;
+    let order = rest_sell_order(&instrument, "O-WS", OrderType::Limit, false);
+    let naming_ws_order_id =
+        |frame: &str| frame.replace(RESTORED_VENUE_ORDER_ID, SPOT_WS_VENUE_ORDER_ID);
+    let [pending_new, _] = restored_order_placement_frames(&instrument, "O-WS");
+
+    harness.submit_via_risk(&order);
+    wait_until_async(
+        || async { !state.ws_unanswered_add_orders.lock().unwrap().is_empty() },
+        Duration::from_secs(5),
+    )
+    .await;
+    harness.pump_for(Duration::from_millis(100)).await;
+    harness.cancel_via_execution(&order);
+    state
+        .ws_message_tx
+        .send(naming_ws_order_id(&pending_new))
+        .unwrap();
+    let request = state.ws_unanswered_add_orders.lock().unwrap()[0].clone();
+    let response = json!({
+        "method": "add_order",
+        "req_id": request["req_id"],
+        "success": true,
+        "result": {
+            "order_id": SPOT_WS_VENUE_ORDER_ID,
+            "cl_ord_id": request["params"]["cl_ord_id"],
+        },
+        "time_in": "2026-05-05T10:00:00.123Z",
+        "time_out": "2026-05-05T10:00:00.125Z",
+    });
+    state.ws_message_tx.send(response.to_string()).unwrap();
+    harness.pump_for(Duration::from_millis(500)).await;
+    let held = held_state(&harness, &order);
+    let canceled = naming_ws_order_id(&captured_restored_order_frame(4, |_| {}));
+    stream_until_last_event(
+        &mut harness,
+        &state,
+        &order,
+        canceled,
+        OrderEventType::Canceled,
+    )
+    .await;
+
+    let cache = harness.cache().borrow();
+    let cached = cache.order(&order.client_order_id()).unwrap();
+    assert_eq!(
+        (held, acceptances(&cached), event_types(&cached)),
+        (
+            (OrderStatus::PendingCancel, None, vec![]),
+            vec![VenueOrderId::from(SPOT_WS_VENUE_ORDER_ID)],
+            vec![
+                OrderEventType::Initialized,
+                OrderEventType::Submitted,
+                OrderEventType::PendingCancel,
+                OrderEventType::Accepted,
                 OrderEventType::Canceled,
             ],
         ),
