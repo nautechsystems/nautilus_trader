@@ -138,6 +138,7 @@ impl LighterSendTxRequest {
         if let Some(price_protection) = self.price_protection {
             fields.push(("price_protection", price_protection.to_string()));
         }
+
         fields
     }
 }
@@ -846,6 +847,7 @@ mod tests {
 
         let missing: LighterCandle = serde_json::from_value(missing).unwrap();
         let null: LighterCandle = serde_json::from_value(null).unwrap();
+
         let value_for = |candle: &LighterCandle| match field {
             "o" => candle.open,
             "h" => candle.high,

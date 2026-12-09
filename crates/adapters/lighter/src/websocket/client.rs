@@ -175,6 +175,7 @@ impl Drop for TaskRetentionGuard {
         let Some(client) = self.client.as_mut() else {
             return;
         };
+
         client.begin_shutdown();
         let slot = client.take_task_slot();
         if slot.is_some() && self.retained.0.try_insert_slot(slot).is_err() {
@@ -273,9 +274,11 @@ impl LighterWebSocketClient {
         proxy_url: Option<String>,
     ) -> Self {
         let url = url.unwrap_or_else(|| lighter_ws_url(environment).to_string());
+
         let connection_mode = Arc::new(ArcSwap::new(Arc::new(AtomicU8::new(
             ConnectionMode::Closed as u8,
         ))));
+
         let connection_epoch = Arc::new(ArcSwap::new(Arc::new(AtomicU64::new(0))));
 
         let (placeholder_tx, _) = tokio::sync::mpsc::unbounded_channel();
@@ -495,6 +498,7 @@ impl LighterWebSocketClient {
                     .or_else(|| self.socket_sink.clone()),
             )
             .connect();
+
         let client =
             match tokio::time::timeout(Duration::from_secs(self.ws_timeout_secs), connect).await {
                 Ok(result) => result?,
@@ -532,6 +536,7 @@ impl LighterWebSocketClient {
         }
 
         self.out_rx = Some(out_rx);
+
         {
             let mut sender = self.cmd_tx.write().await;
             self.subscriptions.clear();
@@ -570,6 +575,7 @@ impl LighterWebSocketClient {
                     log::debug!("No active Lighter subscriptions to restore after reconnect");
                     return;
                 }
+
                 log::debug!(
                     "Restoring {} Lighter subscriptions after reconnect",
                     subscription_args.len(),
@@ -604,6 +610,7 @@ impl LighterWebSocketClient {
                             } else {
                                 log::error!("Failed to forward Reconnected (receiver dropped)");
                             }
+
                             break;
                         }
                     }
@@ -614,6 +621,7 @@ impl LighterWebSocketClient {
                             } else {
                                 log::error!("Failed to send Lighter message (receiver dropped)");
                             }
+
                             break;
                         }
                     }
@@ -622,16 +630,19 @@ impl LighterWebSocketClient {
                             log::debug!("Lighter handler stop signal observed, exiting loop");
                             break;
                         }
+
                         log::warn!("Lighter WebSocket stream ended unexpectedly");
                         break;
                     }
                 }
             }
+
             log::debug!("Lighter handler task completed");
         }) {
             self.out_rx = None;
             anyhow::bail!("Failed to start Lighter WebSocket handler task: {e}");
         }
+
         Ok(())
     }
 
@@ -654,6 +665,7 @@ impl LighterWebSocketClient {
         if let Err(e) = self.cmd_tx.read().await.send(HandlerCommand::Disconnect) {
             log::debug!("Failed to send Lighter disconnect command: {e}");
         }
+
         self.signal.store(true, Ordering::Release);
 
         let task_result = match finish_task(
@@ -678,6 +690,7 @@ impl LighterWebSocketClient {
         if let Some(control) = &self.socket_control {
             control.deregister();
         }
+
         task_result
     }
 
@@ -749,6 +762,7 @@ impl LighterWebSocketClient {
                     &session,
                 )
                 .await;
+
             return Err(e);
         }
 
@@ -771,6 +785,7 @@ impl LighterWebSocketClient {
             subscribed: false,
         })
         .await?;
+
         self.unsubscribe_order_book_stream(market_index).await
     }
 
@@ -807,6 +822,7 @@ impl LighterWebSocketClient {
                     &session,
                 )
                 .await;
+
             return Err(e);
         }
 
@@ -833,6 +849,7 @@ impl LighterWebSocketClient {
             subscribed: false,
         })
         .await?;
+
         self.unsubscribe_order_book_stream(market_index).await
     }
 
@@ -914,6 +931,7 @@ impl LighterWebSocketClient {
                 "resolution {resolution:?} is not offered on the Lighter candle WebSocket stream",
             )));
         }
+
         let market_index = self.market_index_for(&instrument_id)?;
         self.send_subscribe(
             LighterWsChannel::Candle {
@@ -1174,6 +1192,7 @@ impl LighterWebSocketClient {
         let generation = self
             .next_subscription_generation
             .fetch_add(1, Ordering::Relaxed);
+
         let previous = self.subscription_args.insert(
             topic.clone(),
             SubscriptionArgs {
@@ -1182,6 +1201,7 @@ impl LighterWebSocketClient {
                 generation,
             },
         );
+
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
 
         if let Err(e) = send_command(
@@ -1212,7 +1232,6 @@ impl LighterWebSocketClient {
         };
 
         let sender = self.cmd_tx.read().await;
-
         if result.is_err() && sender.same_channel(&session) {
             self.remove_subscription_args(&channel, generation);
         }
@@ -1243,6 +1262,7 @@ impl LighterWebSocketClient {
 
     fn remove_subscription_args(&self, channel: &LighterWsChannel, generation: u64) {
         let topic = channel.topic_key();
+
         // Remove the failed caller before deciding whether another book consumer needs replay.
         if matches!(channel, LighterWsChannel::OrderBook(_))
             && !self.subscriptions.remove_reference(&topic)
@@ -1283,7 +1303,6 @@ impl LighterWebSocketClient {
     async fn unsubscribe_order_book_stream(&self, market_index: i64) -> Result<(), LighterWsError> {
         let channel = LighterWsChannel::OrderBook(market_index);
         let topic = channel.topic_key();
-
         if !self.subscriptions.remove_reference(topic.as_str()) {
             return Ok(());
         }
@@ -1444,6 +1463,7 @@ mod tests {
             Duration::from_secs(DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS),
             None,
         );
+
         ws_client
             .connection_epoch
             .store(Arc::new(AtomicU64::new(99)));
@@ -1527,6 +1547,7 @@ mod tests {
             Duration::from_secs(DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS),
             None,
         );
+
         let debug = format!("{client:?}");
         assert!(debug.contains(&format!("url: {origin:?}")));
         assert!(!debug.contains("SYN-"));
@@ -1551,6 +1572,7 @@ mod tests {
             Duration::from_secs(DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS),
             None,
         );
+
         let topic = "order_book:0";
         for _ in 0..references {
             client.subscriptions.add_reference(topic);
@@ -1593,6 +1615,7 @@ mod tests {
             Duration::from_secs(DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS),
             Some("http://user:proxy-secret@localhost".to_string()),
         );
+
         client.subscription_args.insert(
             "account_all:7".to_string(),
             SubscriptionArgs {
@@ -1622,6 +1645,7 @@ mod tests {
             Duration::from_secs(DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS),
             None,
         );
+
         let id = InstrumentId::new(Symbol::from_str_unchecked("UNKNOWN-PERP"), *LIGHTER_VENUE);
 
         let error = ws_client.subscribe_trades(id).await.unwrap_err();
@@ -1639,6 +1663,7 @@ mod tests {
     #[rstest]
     fn cache_instrument_populates_lookup() {
         let registry = registry_with(0, "ETH", LighterProductType::Perp);
+
         let client = LighterWebSocketClient::new(
             Some("wss://example/test".to_string()),
             LighterEnvironment::Testnet,
@@ -1648,6 +1673,7 @@ mod tests {
             Duration::from_secs(DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS),
             None,
         );
+
         let id = registry.instrument_id(0).expect("registered");
         let instrument = stub_instrument(id);
         client.cache_instrument(0, instrument.clone());
@@ -1704,6 +1730,7 @@ mod tests {
             Duration::from_secs(DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS),
             None,
         );
+
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (drop_tx, mut drop_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -1755,6 +1782,7 @@ mod tests {
             Duration::from_secs(DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS),
             None,
         );
+
         client
             .task_handle
             .insert(get_runtime().spawn(std::future::pending()));
@@ -1783,13 +1811,13 @@ mod tests {
             Duration::from_secs(DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS),
             None,
         );
+
         client
             .task_handle
             .insert(get_runtime().spawn(std::future::pending()));
         let signal = Arc::clone(&client.signal);
         let retained = Arc::new(RetainedTaskSlot::new());
         let disconnect_future = client.disconnect_with_task_retention(Arc::clone(&retained));
-
         let disconnect = get_runtime().spawn(disconnect_future);
 
         wait_until_async(
@@ -1817,6 +1845,7 @@ mod tests {
             Duration::from_secs(DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS),
             None,
         );
+
         client.drop_next_send_tx_result_for_test().await;
         let tx_info = serde_json::value::RawValue::from_string("{}".to_string()).unwrap();
 
@@ -1839,6 +1868,7 @@ mod tests {
             Duration::from_secs(DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS),
             None,
         );
+
         let mut publication = client.cmd_tx.write().await;
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut subscribe =
@@ -1898,6 +1928,7 @@ mod tests {
             Duration::from_secs(DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS),
             None,
         );
+
         let market_index = 7;
         let generation = 42;
         let channel = LighterWsChannel::OrderBook(market_index);
@@ -2017,6 +2048,7 @@ mod tests {
             Duration::from_secs(DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS),
             None,
         );
+
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         *client.cmd_tx.write().await = cmd_tx;
 
@@ -2028,6 +2060,7 @@ mod tests {
         });
 
         let command = cmd_rx.recv().await.expect("subscribe command");
+
         let HandlerCommand::Subscribe {
             response_tx: Some(response_tx),
             ..
@@ -2062,6 +2095,7 @@ mod tests {
             Duration::from_secs(DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS),
             None,
         );
+
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         *client.cmd_tx.write().await = cmd_tx;
 
@@ -2071,6 +2105,7 @@ mod tests {
                 .subscribe_market_stats(LighterMarketSelection::Market(0))
                 .await
         });
+
         let HandlerCommand::Subscribe {
             response_tx: Some(older_response),
             ..
@@ -2085,6 +2120,7 @@ mod tests {
                 .subscribe_market_stats(LighterMarketSelection::Market(0))
                 .await
         });
+
         let HandlerCommand::Subscribe {
             response_tx: Some(newer_response),
             ..

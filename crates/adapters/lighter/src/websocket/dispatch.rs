@@ -490,6 +490,7 @@ impl OrderIdentity {
         if binding.create_resolution == CreateResolution::Rejected {
             return false;
         }
+
         binding.create_resolution = CreateResolution::Confirmed;
         drop(binding);
         !self.accepted_emitted.swap(true, Ordering::AcqRel)
@@ -516,6 +517,7 @@ impl OrderIdentity {
         {
             return false;
         }
+
         binding.create_resolution = CreateResolution::Confirmed;
         true
     }
@@ -536,14 +538,15 @@ impl OrderIdentity {
         {
             return false;
         }
-        binding.create_resolution = CreateResolution::Rejected;
 
+        binding.create_resolution = CreateResolution::Rejected;
         if connection_epoch
             .is_some_and(|(current, expected)| current.load(Ordering::Acquire) != expected)
         {
             binding.create_resolution = CreateResolution::Pending;
             return false;
         }
+
         true
     }
 }
@@ -704,7 +707,6 @@ impl RetiredOrderCache {
 
         let seq = inner.next_seq;
         inner.next_seq = inner.next_seq.wrapping_add(1);
-
         if let Some((old_index, old_venue_order_id)) = inner.by_cloid.get(&cloid).copied()
             && (old_index, old_venue_order_id) != binding
         {
@@ -729,9 +731,9 @@ impl RetiredOrderCache {
             inner.by_cloid.remove(&old.cloid);
             inner.publications.remove(&old.cloid);
         }
+
         inner.by_cloid.insert(cloid, binding);
         inner.queue.push_back((index, venue_order_id, seq));
-
         while inner.queue.len() > self.capacity
             && let Some((old_index, old_venue_order_id, old_seq)) = inner.queue.pop_front()
         {
@@ -739,6 +741,7 @@ impl RetiredOrderCache {
                 if bindings.get(&old_venue_order_id).map(|(_, seq)| *seq) != Some(old_seq) {
                     return None;
                 }
+
                 let (old, _) = bindings.remove(&old_venue_order_id)?;
                 Some((old.cloid, bindings.is_empty()))
             });
@@ -1019,6 +1022,7 @@ impl TradeDedupCache {
                 );
             }
         }
+
         None
     }
 }
@@ -1352,6 +1356,7 @@ impl WsDispatchState {
         if pending.batch_id.is_some() || matches.next().is_some() {
             return None;
         }
+
         queue.remove(position)
     }
 
@@ -1374,6 +1379,7 @@ impl WsDispatchState {
         if pending.batch_id.is_some() || matches.next().is_some() || !fresh {
             return None;
         }
+
         queue.remove(position)
     }
 
@@ -1404,6 +1410,7 @@ impl WsDispatchState {
         let pos = q.iter().position(|p| {
             p.connection_epoch == connection_epoch && tx_hash_matches(&p.tx_hash, tx_hash)
         })?;
+
         q.remove(pos)
     }
 
@@ -1990,6 +1997,7 @@ impl WsDispatchState {
         venue_order_id: VenueOrderId,
     ) -> bool {
         let _guard = self.create_registry.lock();
+
         let Some(identity) = self
             .order_identities
             .get(cloid)
@@ -2003,6 +2011,7 @@ impl WsDispatchState {
         {
             return false;
         }
+
         self.venue_id_map.insert(*cloid, venue_order_id);
         true
     }
@@ -2016,6 +2025,7 @@ impl WsDispatchState {
         connection_epoch: Option<(&AtomicU64, u64)>,
     ) -> bool {
         let _guard = self.create_registry.lock();
+
         let Some(identity) = self
             .order_identities
             .get(cloid)
@@ -2304,6 +2314,7 @@ impl WsDispatchState {
                     if self.retired_orders.contains_index(candidate) {
                         continue;
                     }
+
                     entry.insert(cloid);
 
                     if attempt > 0 {
@@ -2312,6 +2323,7 @@ impl WsDispatchState {
                              cloid {cloid} re-derived to {candidate} after {attempt} probe(s)",
                         );
                     }
+
                     return Ok(candidate);
                 }
                 Entry::Occupied(entry) => {
@@ -2321,6 +2333,7 @@ impl WsDispatchState {
                 }
             }
         }
+
         anyhow::bail!(
             "Lighter client_order_index probe exhausted after {} attempts for cloid {cloid}",
             CLOID_INDEX_PROBE_LIMIT + 1,
@@ -2497,6 +2510,7 @@ impl WsDispatchState {
             } else if order.is_triggered() == Some(true) {
                 self.mark_triggered_emitted(cloid);
             }
+
             return Ok(());
         }
 
@@ -2551,6 +2565,7 @@ impl WsDispatchState {
                 }
             }
         }
+
         Ok(())
     }
 
@@ -2581,7 +2596,6 @@ impl WsDispatchState {
         }
 
         let index = raw_client_id.parse::<i64>().ok()?;
-
         if let Some(cloid) = self.cloid_map.get(&index).map(|entry| *entry.value())
             && let Some(identity) = self.order_identity(&cloid)
         {
@@ -2756,6 +2770,7 @@ impl WsDispatchState {
             Some(PendingOrderAction::Cancel) => OrderStatus::PendingCancel,
             Some(PendingOrderAction::CancelUnmarked) | None => return report,
         };
+
         report
     }
 
@@ -2769,6 +2784,7 @@ impl WsDispatchState {
                     .unwrap_or_else(|| ClientOrderId::new(report.venue_order_id.as_str())),
             );
         }
+
         report
     }
 
@@ -2852,8 +2868,10 @@ impl WsDispatchState {
             for market_id in covered_market_ids {
                 skipped.remove(market_id);
             }
+
             skipped.extend(skipped_market_ids.iter().copied());
         }
+
         removed
     }
 
@@ -2862,6 +2880,7 @@ impl WsDispatchState {
         &self,
     ) -> (Vec<PositionStatusReport>, Option<AHashSet<i64>>) {
         let snapshot = self.position_snapshot.lock();
+
         (
             snapshot.reports.values().cloned().collect(),
             snapshot.skipped_market_ids.clone(),
@@ -2886,6 +2905,7 @@ fn replace_position_reports(
     for report in snapshot {
         current.insert(report.instrument_id, report.clone());
     }
+
     removed
 }
 
@@ -2902,6 +2922,7 @@ fn update_position_reports(
     for report in updates {
         current.insert(report.instrument_id, report.clone());
     }
+
     removed
 }
 
@@ -3008,12 +3029,14 @@ pub(crate) async fn lookup_create_order_status_report(
         .market_index(&instrument_id)
         .ok_or_else(|| anyhow::anyhow!("no Lighter market_index for instrument {instrument_id}"))?;
     let auth = mint_auth_token(credential)?;
+
     let query = Zeroizing::new(LighterAccountActiveOrdersQuery {
         authorization: None,
         auth: Some(auth.clone()),
         account_index: credential.account_index(),
         market_id: market_index,
     });
+
     let active = http_client
         .get_account_active_orders(&query)
         .await
@@ -3023,9 +3046,11 @@ pub(crate) async fn lookup_create_order_status_report(
         .orders
         .iter()
         .filter(|order| order.client_order_index == client_order_index && order.nonce == nonce);
+
     let Some(order) = matches.next() else {
         return Ok(None);
     };
+
     anyhow::ensure!(
         matches.next().is_none(),
         "ambiguous Lighter active-order lookup for client_order_index {client_order_index} and nonce {nonce}",
@@ -3166,7 +3191,6 @@ impl OrderReportLookup {
         (report, supplied): (OrderStatusReport, Option<ClientOrderId>),
     ) -> OrderStatusReport {
         let mut report = dispatch.translate_order_cloid(report);
-
         if let Some(cloid) = supplied {
             report = report.with_client_order_id(cloid);
         }
@@ -3260,6 +3284,7 @@ pub(crate) async fn collect_order_while_pending(
             pages <= MAX_RECONCILIATION_PAGES,
             "Lighter inactive-order lookup exceeded {MAX_RECONCILIATION_PAGES} pages",
         );
+
         let query = Zeroizing::new(LighterAccountInactiveOrdersQuery {
             authorization: None,
             auth: Some(auth.clone()),
@@ -3270,6 +3295,7 @@ pub(crate) async fn collect_order_while_pending(
             cursor: cursor.clone(),
             limit: LIGHTER_REST_PAGE_SIZE,
         });
+
         let inactive = http_client
             .get_account_inactive_orders(&query)
             .await
@@ -3659,6 +3685,7 @@ pub(crate) fn derive_market_order_price_ticks(
     } else {
         scaled.floor()
     };
+
     let value = decimal_trunc_to_i64(rounded).with_context(|| {
         format!("derived market price `{widened}` overflows i64 at precision {price_precision}",)
     })?;
@@ -3996,6 +4023,7 @@ mod tests {
         );
 
         assert!(removed.is_empty());
+
         let mut actual: Vec<(String, String)> = state
             .snapshot_positions_with_coverage()
             .0
@@ -4007,6 +4035,7 @@ mod tests {
                 )
             })
             .collect();
+
         actual.sort();
         assert_eq!(
             actual,
@@ -4141,6 +4170,7 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(state.cloid_map.len(), existing.len());
+
         for (index, cid) in existing {
             assert_eq!(
                 state.cloid_map.get(&index).map(|entry| *entry.value()),
@@ -4156,6 +4186,7 @@ mod tests {
         // twice must surface no diff.
         let state = WsDispatchState::new();
         let cid = cloid("SNAPSHOT-CLOID");
+
         let shape = OrderShapeSnapshot {
             quantity: Quantity::from("0.01"),
             price: Some(Price::from("2352.74")),
@@ -4171,11 +4202,13 @@ mod tests {
     fn store_snapshot_replaces_on_modify() {
         let state = WsDispatchState::new();
         let cid = cloid("SNAPSHOT-CLOID-2");
+
         let first = OrderShapeSnapshot {
             quantity: Quantity::from("0.01"),
             price: Some(Price::from("2352.74")),
             trigger_price: None,
         };
+
         let second = OrderShapeSnapshot {
             quantity: Quantity::from("0.02"),
             price: Some(Price::from("2400.00")),
@@ -4220,6 +4253,7 @@ mod tests {
     #[rstest]
     fn retired_order_cache_evicts_oldest_identity_and_index() {
         let cache = RetiredOrderCache::new(2);
+
         let identities = [
             (cloid("RETIRED-1"), 1),
             (cloid("RETIRED-2"), 2),
@@ -4569,6 +4603,7 @@ mod tests {
         // their identity and accepted marker.
         let state = WsDispatchState::new();
         let cid = cloid("TERMINAL-CLEANUP");
+
         let identity = OrderIdentity::new(
             InstrumentId::from("ETH-PERP.LIGHTER"),
             StrategyId::new("S-T"),
@@ -4612,6 +4647,7 @@ mod tests {
     fn order_identity_lifecycle_register_then_forget() {
         let state = WsDispatchState::new();
         let cid = cloid("ORDER-LIFECYCLE");
+
         let identity = OrderIdentity::new(
             InstrumentId::from("ETH-PERP.LIGHTER"),
             StrategyId::new("S-T"),
@@ -5430,6 +5466,7 @@ mod tests {
             .client_order_id(ClientOrderId::new(client_order_id))
             .quantity(Quantity::from("0.01"))
             .build();
+
         PendingSendTx {
             batch_id: None,
             connection_epoch: 0,
@@ -5501,7 +5538,6 @@ mod tests {
         let mut pending = stub_pending_other(17, 1_000_000_000);
         pending.batch_id = Some("cancel-batch:member".to_string());
         state.enqueue_pending_sendtx(pending);
-
         let popped = if within_window {
             state.pop_pending_sendtx_if_only_within(0, UnixNanos::from(1_500_000_000), 1_000)
         } else {
@@ -5865,6 +5901,7 @@ mod tests {
         // from satisfying `query_account` after the new session's initial
         // assets frame failed to parse.
         let state = WsDispatchState::new();
+
         let account_state = AccountState::new(
             AccountId::from("LIGHTER-TEST"),
             AccountType::Margin,
@@ -5876,6 +5913,7 @@ mod tests {
             UnixNanos::from(2),
             None,
         );
+
         state.cache_account_state(account_state);
         assert!(state.snapshot_account_state().is_some());
 
@@ -5904,6 +5942,7 @@ mod tests {
             vec!["orders", "trades", "positions", "assets", "user_stats"]
         );
     }
+
     #[rstest]
     #[case(PendingOrderAction::Cancel, true)]
     #[case(PendingOrderAction::CancelUnmarked, false)]
@@ -6005,6 +6044,7 @@ mod tests {
             None,
             None,
         );
+
         state.register_cancel_command(id, first, marked);
         state.promote_pending_cancel(&id, first, 3, 41, marked);
         let token = state.pending_cancel_token(&id, 3, 41).unwrap();
@@ -6061,11 +6101,13 @@ mod tests {
         #[case] emit_rejected: bool,
     ) {
         let state = WsDispatchState::new();
+
         let ids = [
             ClientOrderId::from("CANCEL-OLD"),
             ClientOrderId::from("CANCEL-CURRENT"),
             ClientOrderId::from("CANCEL-NEWER"),
         ];
+
         let mut tokens = Vec::new();
 
         for (i, id) in ids.iter().enumerate() {
@@ -6126,6 +6168,7 @@ mod tests {
             None,
             None,
         );
+
         assert!(state.set_pending_modify_action(&command));
         state.set_pending_modify_nonce(&id, command.command_id, 1, 40);
         state.set_pending_order_action(id, PendingOrderAction::Cancel);

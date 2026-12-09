@@ -167,11 +167,13 @@ pub fn parse_trade_tick(
     let price = price_from_decimal(trade.price, instrument.price_precision())?;
     let size = quantity_from_decimal(trade.size, instrument.size_precision())?;
     let aggressor_side = aggressor_side_from_is_maker_ask(trade.is_maker_ask);
+
     let trade_id = match trade.trade_id_str.as_deref() {
         Some(s) => TradeId::new_checked(s),
         None => TradeId::new_checked(trade.trade_id.to_string()),
     }
     .context("invalid Lighter trade identifier")?;
+
     let timestamp_ms =
         u64::try_from(trade.timestamp).context("negative Lighter trade timestamp")?;
     let ts_event = parse_millis_to_nanos(timestamp_ms)?;
@@ -296,10 +298,10 @@ pub fn parse_order_book_snapshot(
     let total_levels = snapshot.bids.len() + snapshot.asks.len();
     let mut deltas = Vec::with_capacity(total_levels + 1);
     let mut clear = OrderBookDelta::clear(instrument_id, 0, ts_event, ts_init);
-
     if total_levels == 0 {
         clear.flags |= RecordFlag::F_LAST as u8;
     }
+
     deltas.push(clear);
 
     let mut processed = 0_usize;
@@ -378,7 +380,6 @@ pub fn parse_l2_order_book_snapshot(
 
     sequence += 1;
     book.clear(sequence, ts_event);
-
     for (price, size) in bid_levels {
         sequence += 1;
         let order = BookOrder::new(OrderSide::Buy, price, size, 0);
@@ -408,6 +409,7 @@ fn aggregate_order_levels(
         {
             continue;
         }
+
         *levels.entry(order.price).or_insert(Decimal::ZERO) += order.remaining_base_amount;
     }
 
@@ -421,6 +423,7 @@ fn aggregate_order_levels(
                     return None;
                 }
             };
+
             let size = match Quantity::from_decimal_dp(size, size_precision) {
                 Ok(q) => q,
                 Err(e) => {
@@ -428,6 +431,7 @@ fn aggregate_order_levels(
                     return None;
                 }
             };
+
             Some((price, size))
         })
         .collect()
@@ -446,6 +450,7 @@ fn snapshot_flags(processed: usize, total_levels: usize) -> u8 {
     if processed == total_levels {
         flags |= RecordFlag::F_LAST as u8;
     }
+
     flags
 }
 
@@ -645,6 +650,7 @@ fn spot_symbol_currencies(symbol: &str) -> anyhow::Result<(Currency, Currency)> 
 
 fn symbol_currencies(symbol: &str, default_quote: &str) -> (Currency, Currency) {
     let (base, quote) = symbol.split_once('/').unwrap_or((symbol, default_quote));
+
     (
         Currency::get_or_create_crypto(base),
         Currency::get_or_create_crypto(quote),
@@ -929,12 +935,14 @@ mod tests {
     fn test_parse_funding_rate_update_maps_direction_to_signed_rate() {
         let instrument = create_test_instrument();
         let ts_init = UnixNanos::from(1);
+
         let long_pays = LighterFunding {
             timestamp: 1_778_702_400,
             value: Decimal::ZERO,
             rate: Decimal::new(12, 4),
             direction: LighterFundingDirection::Long,
         };
+
         let short_pays = LighterFunding {
             direction: LighterFundingDirection::Short,
             ..long_pays
@@ -958,6 +966,7 @@ mod tests {
     #[rstest]
     fn test_parse_funding_rate_update_rejects_negative_timestamp() {
         let instrument = create_test_instrument();
+
         let funding = LighterFunding {
             timestamp: -1,
             value: Decimal::ZERO,
@@ -1076,6 +1085,7 @@ mod tests {
     #[rstest]
     fn test_parse_order_book_snapshot_includes_clear_and_last_flag() {
         let instrument = create_test_instrument();
+
         let snapshot = LighterOrderBookOrders {
             code: 200,
             message: None,
@@ -1102,6 +1112,7 @@ mod tests {
                 transaction_time: 0,
             }],
         };
+
         let ts_event = UnixNanos::from(10);
         let ts_init = UnixNanos::from(20);
 
@@ -1136,6 +1147,7 @@ mod tests {
     #[rstest]
     fn test_parse_order_book_snapshot_marks_empty_clear_as_last() {
         let instrument = create_test_instrument();
+
         let snapshot = LighterOrderBookOrders {
             code: 200,
             message: None,
@@ -1166,6 +1178,7 @@ mod tests {
     #[rstest]
     fn test_parse_order_book_snapshot_rejects_negative_order_index() {
         let instrument = create_test_instrument();
+
         let snapshot = LighterOrderBookOrders {
             code: 200,
             message: None,
@@ -1200,6 +1213,7 @@ mod tests {
     #[rstest]
     fn test_parse_order_book_snapshot_rejects_zero_size_level() {
         let instrument = create_test_instrument();
+
         let snapshot = LighterOrderBookOrders {
             code: 200,
             message: None,
@@ -1237,6 +1251,7 @@ mod tests {
     fn stub_simple_order(price: &str, remaining_base_amount: &str) -> LighterSimpleOrder {
         let amount = Decimal::from_str(remaining_base_amount).unwrap();
         let price = Decimal::from_str(price).unwrap();
+
         LighterSimpleOrder {
             order_index: 0,
             order_id: "0".to_string(),
@@ -1252,6 +1267,7 @@ mod tests {
     #[rstest]
     fn test_parse_l2_order_book_snapshot_two_sided_aggregates_per_price() {
         let instrument = create_test_instrument();
+
         let snapshot = LighterOrderBookOrders {
             code: 200,
             message: None,
@@ -1291,6 +1307,7 @@ mod tests {
     #[rstest]
     fn test_parse_l2_order_book_snapshot_one_sided_only_populates_asks() {
         let instrument = create_test_instrument();
+
         let snapshot = LighterOrderBookOrders {
             code: 200,
             message: None,
@@ -1315,6 +1332,7 @@ mod tests {
     #[rstest]
     fn test_parse_l2_order_book_snapshot_empty_book_yields_empty_book() {
         let instrument = create_test_instrument();
+
         let snapshot = LighterOrderBookOrders {
             code: 200,
             message: None,
@@ -1349,6 +1367,7 @@ mod tests {
         // chose typed correctness over per-order resilience to garbage from
         // the venue.
         let instrument = create_test_instrument();
+
         let snapshot = LighterOrderBookOrders {
             code: 200,
             message: None,
@@ -1625,6 +1644,7 @@ mod tests {
                 .unwrap();
 
         assert_eq!(instruments.len(), 1);
+
         match &instruments[0] {
             InstrumentAny::CryptoPerpetual(perp) => {
                 assert_eq!(perp.id.venue, venue);

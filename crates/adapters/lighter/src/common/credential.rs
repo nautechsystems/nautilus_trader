@@ -128,11 +128,13 @@ impl Credential {
         let api_key_index = ensure_api_key_index(api_key_index)?;
         let account_index = i64::try_from(account_index)
             .context("Lighter account index exceeds signed 64-bit range")?;
+
         let credential = Self {
             api_key_index,
             account_index,
             api_secret: api_secret.into().into_bytes().into_boxed_slice(),
         };
+
         credential.private_key()?;
         Ok(credential)
     }
@@ -247,12 +249,14 @@ pub(crate) fn scrub_auth(text: &str) -> String {
             if abs_start < end {
                 out.push_str(REDACTED);
             }
+
             idx = end;
         } else {
             out.push_str(&text[idx..]);
             break;
         }
     }
+
     out
 }
 

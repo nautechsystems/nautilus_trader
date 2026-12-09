@@ -44,6 +44,7 @@ async fn test_lighter_connection_logging(#[case] backend: TransportBackend) {
         Duration::from_secs(5),
         None,
     );
+
     let debug = format!("{client:?}");
     tokio::time::timeout(Duration::from_secs(5), async {
         client.connect().await.unwrap();

@@ -52,6 +52,7 @@ fn bench_sign(c: &mut Criterion) {
             black_box(sig)
         });
     });
+
     group.finish();
 }
 
@@ -64,6 +65,7 @@ fn bench_verify(c: &mut Criterion) {
     group.bench_function("PublicKey::verify", |b| {
         b.iter(|| black_box(pk.verify(black_box(msg), black_box(&sig))));
     });
+
     group.finish();
 }
 
@@ -74,6 +76,7 @@ fn bench_public_key(c: &mut Criterion) {
     group.bench_function("PrivateKey::public_key", |b| {
         b.iter(|| black_box(black_box(&sk).public_key()));
     });
+
     group.finish();
 }
 
@@ -89,6 +92,7 @@ fn bench_compute_tx_hash_create_order(c: &mut Criterion) {
             )
         });
     });
+
     group.finish();
 }
 
@@ -104,6 +108,7 @@ fn bench_compute_tx_hash_cancel_order(c: &mut Criterion) {
             )
         });
     });
+
     group.finish();
 }
 
@@ -126,6 +131,7 @@ fn bench_sign_tx_create_order(c: &mut Criterion) {
             )
         });
     });
+
     group.finish();
 }
 
@@ -148,6 +154,7 @@ fn bench_sign_tx_cancel_order(c: &mut Criterion) {
             )
         });
     });
+
     group.finish();
 }
 
@@ -195,6 +202,7 @@ fn bench_build_auth_token(c: &mut Criterion) {
             )
         });
     });
+
     group.finish();
 }
 

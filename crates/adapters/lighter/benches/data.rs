@@ -48,15 +48,18 @@ fn bench_trades(c: &mut Criterion) {
         b.iter(|| {
             let frame: LighterWsFrame =
                 serde_json::from_str(black_box(fixtures::TRADE_UPDATE)).unwrap();
+
             let LighterWsFrame::Trade { trades, .. } = frame else {
                 unreachable!()
             };
+
             let trade = &trades[0];
             let instrument = instruments.get(&trade.market_id).unwrap();
             let tick = parse_ws_trade_tick(trade, instrument, ts_init).unwrap();
             black_box(tick);
         });
     });
+
     group.finish();
 }
 
@@ -70,6 +73,7 @@ fn bench_book_deltas(c: &mut Criterion) {
         b.iter(|| {
             let frame: LighterWsFrame =
                 serde_json::from_str(black_box(fixtures::BOOK_UPDATE)).unwrap();
+
             let LighterWsFrame::OrderBook {
                 order_book,
                 timestamp,
@@ -78,6 +82,7 @@ fn bench_book_deltas(c: &mut Criterion) {
             else {
                 unreachable!()
             };
+
             let instrument = instruments.get(&ETH_MARKET_INDEX).unwrap();
             let deltas =
                 parse_ws_order_book_deltas(&order_book, instrument, timestamp, false, ts_init)
@@ -85,6 +90,7 @@ fn bench_book_deltas(c: &mut Criterion) {
             black_box(deltas);
         });
     });
+
     group.finish();
 }
 
@@ -98,6 +104,7 @@ fn bench_book_depth(c: &mut Criterion) {
         b.iter(|| {
             let frame: LighterWsFrame =
                 serde_json::from_str(black_box(fixtures::BOOK_SNAPSHOT)).unwrap();
+
             let LighterWsFrame::OrderBookSnapshot {
                 order_book,
                 timestamp,
@@ -106,12 +113,14 @@ fn bench_book_depth(c: &mut Criterion) {
             else {
                 unreachable!()
             };
+
             let instrument = instruments.get(&ETH_MARKET_INDEX).unwrap();
             let depth =
                 parse_ws_order_book_depth(&order_book, instrument, timestamp, ts_init).unwrap();
             black_box(depth);
         });
     });
+
     group.finish();
 }
 
@@ -125,12 +134,14 @@ fn bench_quotes(c: &mut Criterion) {
         b.iter(|| {
             let frame: LighterWsFrame =
                 serde_json::from_str(black_box(fixtures::TICKER_UPDATE)).unwrap();
+
             let LighterWsFrame::Ticker {
                 ticker, timestamp, ..
             } = frame
             else {
                 unreachable!()
             };
+
             let instrument = instruments.get(&ETH_MARKET_INDEX).unwrap();
             let quote = parse_ws_quote_tick(&ticker, instrument, timestamp, ts_init)
                 .unwrap()
@@ -138,6 +149,7 @@ fn bench_quotes(c: &mut Criterion) {
             black_box(quote);
         });
     });
+
     group.finish();
 }
 
@@ -151,9 +163,11 @@ fn bench_bars(c: &mut Criterion) {
         b.iter(|| {
             let frame: LighterWsFrame =
                 serde_json::from_str(black_box(fixtures::CANDLE_UPDATE)).unwrap();
+
             let LighterWsFrame::Candle { candles, .. } = frame else {
                 unreachable!()
             };
+
             let bar = parse_ws_bar(
                 &instrument,
                 &candles[0],
@@ -164,6 +178,7 @@ fn bench_bars(c: &mut Criterion) {
             black_box(bar);
         });
     });
+
     group.finish();
 }
 
@@ -177,6 +192,7 @@ fn bench_mark_price(c: &mut Criterion) {
         b.iter(|| {
             let frame: LighterWsFrame =
                 serde_json::from_str(black_box(fixtures::MARKET_STATS_SINGLE)).unwrap();
+
             let LighterWsFrame::MarketStats {
                 market_stats,
                 timestamp,
@@ -185,16 +201,19 @@ fn bench_mark_price(c: &mut Criterion) {
             else {
                 unreachable!()
             };
+
             let stats = match market_stats {
                 LighterMarketStatsPayload::One(s) => s,
                 _ => unreachable!(),
             };
+
             let instrument = instruments.get(&stats.market_id).unwrap();
             let update =
                 parse_ws_mark_price_update(&stats, instrument, timestamp, ts_init).unwrap();
             black_box(update);
         });
     });
+
     group.finish();
 }
 
@@ -208,6 +227,7 @@ fn bench_index_price(c: &mut Criterion) {
         b.iter(|| {
             let frame: LighterWsFrame =
                 serde_json::from_str(black_box(fixtures::MARKET_STATS_SINGLE)).unwrap();
+
             let LighterWsFrame::MarketStats {
                 market_stats,
                 timestamp,
@@ -216,16 +236,19 @@ fn bench_index_price(c: &mut Criterion) {
             else {
                 unreachable!()
             };
+
             let stats = match market_stats {
                 LighterMarketStatsPayload::One(s) => s,
                 _ => unreachable!(),
             };
+
             let instrument = instruments.get(&stats.market_id).unwrap();
             let update =
                 parse_ws_index_price_update(&stats, instrument, timestamp, ts_init).unwrap();
             black_box(update);
         });
     });
+
     group.finish();
 }
 
@@ -239,6 +262,7 @@ fn bench_funding_rate(c: &mut Criterion) {
         b.iter(|| {
             let frame: LighterWsFrame =
                 serde_json::from_str(black_box(fixtures::MARKET_STATS_SINGLE)).unwrap();
+
             let LighterWsFrame::MarketStats {
                 market_stats,
                 timestamp,
@@ -247,16 +271,19 @@ fn bench_funding_rate(c: &mut Criterion) {
             else {
                 unreachable!()
             };
+
             let stats = match market_stats {
                 LighterMarketStatsPayload::One(s) => s,
                 _ => unreachable!(),
             };
+
             let instrument = instruments.get(&stats.market_id).unwrap();
             let update =
                 parse_ws_funding_rate_update(&stats, instrument, timestamp, ts_init).unwrap();
             black_box(update);
         });
     });
+
     group.finish();
 }
 
@@ -271,9 +298,11 @@ fn bench_fill_report(c: &mut Criterion) {
         b.iter(|| {
             let frame: LighterWsFrame =
                 serde_json::from_str(black_box(fixtures::ACCOUNT_ALL_TRADES_UPDATE)).unwrap();
+
             let LighterWsFrame::AccountAllTrades { trades, .. } = frame else {
                 unreachable!()
             };
+
             // The account_all_trades payload is keyed by market id; this
             // bench measures one market entry, matching the per-frame work
             // the handler does in the consumption loop.
@@ -287,6 +316,7 @@ fn bench_fill_report(c: &mut Criterion) {
             black_box(report);
         });
     });
+
     group.finish();
 }
 
@@ -301,9 +331,11 @@ fn bench_order_status(c: &mut Criterion) {
         b.iter(|| {
             let frame: LighterWsFrame =
                 serde_json::from_str(black_box(fixtures::ACCOUNT_ORDERS_UPDATE)).unwrap();
+
             let LighterWsFrame::AccountOrders { orders, .. } = frame else {
                 unreachable!()
             };
+
             let market_orders = orders.values().next().unwrap();
             let order = &market_orders[0];
             let instrument = instruments.get(&order.market_index).unwrap();
@@ -312,6 +344,7 @@ fn bench_order_status(c: &mut Criterion) {
             black_box(report);
         });
     });
+
     group.finish();
 }
 

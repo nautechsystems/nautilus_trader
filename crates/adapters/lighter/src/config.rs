@@ -201,11 +201,13 @@ fn ensure_readonly_ws_url(url: String) -> String {
         .collect::<Vec<_>>();
 
     parsed.set_query(None);
+
     {
         let mut query = parsed.query_pairs_mut();
         for (key, value) in pairs {
             query.append_pair(&key, &value);
         }
+
         query.append_pair(WS_READONLY_QUERY_PARAM, "true");
     }
 
@@ -835,6 +837,7 @@ mod tests {
     #[allow(clippy::unreadable_literal, reason = "chain IDs")]
     fn configs_preserve_custom_venue() {
         let venue = Venue::from("LIGHTER_CUSTOM");
+
         let data = LighterDataClientConfig {
             deployment: LighterDeployment::Robinhood,
             venue: Some(venue),

@@ -244,6 +244,7 @@ impl LighterCandleResolution {
             Self::OneDay => (1, BarAggregation::Day),
             Self::OneWeek => (1, BarAggregation::Week),
         };
+
         BarSpecification::new(step, aggregation, PriceType::Last)
     }
 

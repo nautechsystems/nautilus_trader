@@ -134,6 +134,7 @@ pub(super) fn emit_ws_message(
             if let Err(e) = sender.send(DataEvent::Data(Data::MarkPrice(*mark_price))) {
                 log::error!("Failed to send mark price: {e}");
             }
+
             true
         }
         NautilusWsMessage::IndexPrice(index_price) => {
@@ -148,6 +149,7 @@ pub(super) fn emit_ws_message(
             if let Err(e) = sender.send(DataEvent::Data(Data::IndexPrice(*index_price))) {
                 log::error!("Failed to send index price: {e}");
             }
+
             true
         }
         NautilusWsMessage::FundingRate(funding_rate) => {
@@ -162,6 +164,7 @@ pub(super) fn emit_ws_message(
             if let Err(e) = sender.send(DataEvent::Data(Data::FundingRate(*funding_rate))) {
                 log::error!("Failed to send funding rate: {e}");
             }
+
             true
         }
         _ => false,

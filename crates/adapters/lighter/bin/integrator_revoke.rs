@@ -106,6 +106,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     log::info!("Bootstrapped venue next_nonce={next_nonce}");
 
     let now_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64;
+
     let tx = ApproveIntegratorTxInfo {
         context: TxContext {
             account_index: credential.account_index(),

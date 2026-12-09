@@ -120,6 +120,7 @@ impl LighterAccountStateReconciler {
         for (key, asset) in assets {
             inner.assets.insert(*key, asset.clone());
         }
+
         inner.assets_seen = true;
     }
 
@@ -441,6 +442,7 @@ mod tests {
                 margin_mode: Ustr::default(),
             },
         );
+
         let r = LighterAccountStateReconciler::new();
         r.update_assets(&first_frame);
         r.update_user_stats(&user_stats("40.0", "40.0", "0.0"));

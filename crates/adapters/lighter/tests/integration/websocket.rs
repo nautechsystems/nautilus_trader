@@ -187,7 +187,6 @@ async fn handle_ws_upgrade(
     State(state): State<Arc<TestServerState>>,
 ) -> Response {
     state.upgrade_attempts.fetch_add(1, Ordering::SeqCst);
-
     if state.reject_upgrade.load(Ordering::SeqCst) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -227,6 +226,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
                 let Ok(value) = serde_json::from_str::<Value>(&text) else {
                     continue;
                 };
+
                 let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
                 match kind {
                     "subscribe" => {
@@ -332,6 +332,7 @@ async fn start_ws_server(state: Arc<TestServerState>) -> SocketAddr {
     tokio::spawn(async move {
         axum::serve(listener, router).await.expect("ws server");
     });
+
     wait_until_async(
         || async { tokio::net::TcpStream::connect(addr).await.is_ok() },
         Duration::from_secs(2),
@@ -365,10 +366,12 @@ impl ClientHarness {
             Duration::from_secs(DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS),
             None,
         );
+
         let mut client = match state_sink {
             Some(sink) => client.with_state_sink(sink),
             None => client,
         };
+
         client.cache_instruments(vec![
             (PERP_MARKET_INDEX, perp),
             (SECOND_MARKET_INDEX, second),
@@ -537,6 +540,7 @@ async fn test_websocket_connection_lifecycle() {
         Duration::from_secs(2),
     )
     .await;
+
     assert!(harness.client.is_active());
 
     harness.client.disconnect().await.expect("disconnect");
@@ -555,6 +559,7 @@ async fn test_initial_connect_retries_transient_upgrade_rejection() {
     let state = Arc::new(TestServerState::default());
     state.transient_upgrade_failures.store(1, Ordering::SeqCst);
     let addr = start_ws_server(state.clone()).await;
+
     let mut client = LighterWebSocketClient::new(
         Some(format!("ws://{addr}/stream")),
         LighterEnvironment::Testnet,
@@ -578,6 +583,7 @@ async fn test_initial_connect_does_not_retry_permanent_upgrade_rejection() {
     let state = Arc::new(TestServerState::default());
     state.reject_upgrade.store(true, Ordering::SeqCst);
     let addr = start_ws_server(state.clone()).await;
+
     let mut client = LighterWebSocketClient::new(
         Some(format!("ws://{addr}/stream")),
         LighterEnvironment::Testnet,
@@ -605,6 +611,7 @@ async fn test_initial_connect_retries_share_configured_timeout_budget() {
     let state = Arc::new(TestServerState::default());
     state.transient_upgrade_failures.store(10, Ordering::SeqCst);
     let addr = start_ws_server(state.clone()).await;
+
     let mut client = LighterWebSocketClient::new(
         Some(format!("ws://{addr}/stream")),
         LighterEnvironment::Testnet,
@@ -634,6 +641,7 @@ async fn test_disconnect_cancels_initial_connect_and_allows_retry() {
     let state = Arc::new(TestServerState::default());
     state.transient_upgrade_failures.store(10, Ordering::SeqCst);
     let addr = start_ws_server(state.clone()).await;
+
     let client = LighterWebSocketClient::new(
         Some(format!("ws://{addr}/stream")),
         LighterEnvironment::Testnet,
@@ -643,6 +651,7 @@ async fn test_disconnect_cancels_initial_connect_and_allows_retry() {
         Duration::from_secs(DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS),
         None,
     );
+
     let mut connecting_client = client.clone();
     let mut disconnecting_client = client;
 
@@ -650,6 +659,7 @@ async fn test_disconnect_cancels_initial_connect_and_allows_retry() {
         let result = connecting_client.connect().await;
         (connecting_client, result)
     });
+
     await_upgrade_attempts(&state, 1).await;
 
     disconnecting_client
@@ -666,9 +676,11 @@ async fn test_disconnect_cancels_initial_connect_and_allows_retry() {
     let transport_error = error
         .downcast_ref::<TransportError>()
         .expect("transport cancellation error");
+
     let TransportError::Io(io_error) = transport_error else {
         panic!("expected I/O cancellation error, was {transport_error:?}");
     };
+
     assert_eq!(io_error.kind(), std::io::ErrorKind::Interrupted);
 
     state.transient_upgrade_failures.store(0, Ordering::SeqCst);
@@ -935,6 +947,7 @@ async fn test_send_tx_sends_outbound_payload() {
 #[tokio::test]
 async fn test_send_tx_errors_when_handler_unavailable() {
     let registry = Arc::new(MarketRegistry::new());
+
     let client = LighterWebSocketClient::new(
         Some("ws://127.0.0.1:9/stream".to_string()),
         LighterEnvironment::Testnet,
@@ -985,9 +998,11 @@ async fn test_order_book_update_before_snapshot_is_dropped() {
     let event = next_event_within(&mut harness.client, Duration::from_secs(2))
         .await
         .expect("expected snapshot after dropped update");
+
     let NautilusWsMessage::Deltas(deltas) = event else {
         panic!("expected Deltas, was {event:?}");
     };
+
     assert_eq!(deltas.instrument_id, id);
     let first = deltas.deltas.first().expect("at least one delta");
     assert_eq!(first.action, BookAction::Clear);
@@ -1257,7 +1272,6 @@ async fn book_rejected_replacement_answers_waiting_subscriber() {
     let mut harness = ClientHarness::build(addr).await;
     let id = harness.instrument(PERP_MARKET_INDEX);
     let subscriber = harness.client.clone();
-
     let subscription = tokio::spawn(async move { subscriber.subscribe_book(id).await });
     await_subscribe_count(&state, 1).await;
     state.book_ack_mode.store(3, Ordering::SeqCst);
@@ -1314,9 +1328,11 @@ async fn test_order_book_nonce_gap_drops_update_and_resubscribes() {
     let snapshot_event = next_event_within(&mut harness.client, Duration::from_secs(2))
         .await
         .expect("snapshot deltas");
+
     let NautilusWsMessage::Deltas(deltas) = snapshot_event else {
         panic!("expected snapshot Deltas, was {snapshot_event:?}");
     };
+
     assert!(
         deltas
             .deltas
@@ -1343,9 +1359,11 @@ async fn test_order_book_nonce_gap_drops_update_and_resubscribes() {
     let event = next_event_within(&mut harness.client, Duration::from_secs(2))
         .await
         .expect("resync snapshot");
+
     let NautilusWsMessage::Deltas(deltas) = event else {
         panic!("expected resync snapshot Deltas, was {event:?}");
     };
+
     let first = deltas.deltas.first().expect("at least one delta");
 
     assert_eq!(first.action, BookAction::Clear);
@@ -1399,9 +1417,11 @@ async fn test_order_book_depth_nonce_gap_drops_update_and_resubscribes() {
     let snapshot_event = next_event_within(&mut harness.client, Duration::from_secs(2))
         .await
         .expect("snapshot depth");
+
     let NautilusWsMessage::Depth(depth) = snapshot_event else {
         panic!("expected snapshot Depth, was {snapshot_event:?}");
     };
+
     assert_eq!(depth.instrument_id, id);
     assert_eq!(depth.sequence, 904_845);
 
@@ -1423,6 +1443,7 @@ async fn test_order_book_depth_nonce_gap_drops_update_and_resubscribes() {
     let event = next_event_within(&mut harness.client, Duration::from_secs(2))
         .await
         .expect("resync depth");
+
     let NautilusWsMessage::Depth(depth) = event else {
         panic!("expected resync Depth, was {event:?}");
     };
@@ -1499,6 +1520,7 @@ async fn test_order_book_second_frame_is_incremental_no_depth() {
     let NautilusWsMessage::Deltas(deltas) = second else {
         panic!("expected Deltas, was {second:?}");
     };
+
     assert!(
         !deltas
             .deltas
@@ -1593,6 +1615,7 @@ async fn test_order_book_depth_emits_on_incremental_update() {
     let event = next_event_within(&mut harness.client, Duration::from_secs(2))
         .await
         .expect("updated depth");
+
     let NautilusWsMessage::Depth(depth) = event else {
         panic!("expected updated Depth, was {event:?}");
     };
@@ -1646,9 +1669,11 @@ async fn test_order_book_incremental_emits_deltas_and_depth_when_both_subscribed
     let event = next_event_within(&mut harness.client, Duration::from_secs(2))
         .await
         .expect("incremental deltas");
+
     let NautilusWsMessage::Deltas(deltas) = event else {
         panic!("expected Deltas, was {event:?}");
     };
+
     assert!(
         !deltas
             .deltas
@@ -1660,6 +1685,7 @@ async fn test_order_book_incremental_emits_deltas_and_depth_when_both_subscribed
     let event = next_event_within(&mut harness.client, Duration::from_secs(2))
         .await
         .expect("updated depth");
+
     let NautilusWsMessage::Depth(depth) = event else {
         panic!("expected updated Depth, was {event:?}");
     };
@@ -1756,9 +1782,11 @@ async fn test_trade_frame_includes_liquidation_trades() {
     let event = next_event_within(&mut harness.client, Duration::from_secs(2))
         .await
         .expect("trades event");
+
     let NautilusWsMessage::Trades(ticks) = event else {
         panic!("expected Trades, was {event:?}");
     };
+
     assert_eq!(ticks.len(), 2, "must merge `trades` + `liquidation_trades`");
     assert!(ticks.iter().all(|t| t.instrument_id == id));
 
@@ -1788,9 +1816,11 @@ async fn test_ticker_frame_resolves_via_channel_index() {
     let event = next_event_within(&mut harness.client, Duration::from_secs(2))
         .await
         .expect("quote event");
+
     let NautilusWsMessage::Quote(quote) = event else {
         panic!("expected Quote, was {event:?}");
     };
+
     assert_eq!(quote.instrument_id, id);
 
     harness.client.disconnect().await.expect("disconnect");
@@ -1879,9 +1909,11 @@ async fn test_spot_market_stats_frame_emits_index_update() {
     let event = next_event_within(&mut harness.client, Duration::from_secs(2))
         .await
         .expect("spot index price");
+
     let NautilusWsMessage::IndexPrice(update) = event else {
         panic!("expected IndexPrice, was {event:?}");
     };
+
     assert_eq!(update.instrument_id, harness.instrument(SPOT_MARKET_INDEX));
     assert_eq!(update.value, Price::from("1.00"));
 
@@ -1941,9 +1973,11 @@ async fn test_typed_snapshot_then_update_marks_only_first_with_f_snapshot() {
     let snapshot_event = next_event_within(&mut harness.client, Duration::from_secs(2))
         .await
         .expect("snapshot deltas");
+
     let NautilusWsMessage::Deltas(deltas) = snapshot_event else {
         panic!("expected Deltas on snapshot, was {snapshot_event:?}");
     };
+
     assert_eq!(deltas.instrument_id, id);
     let first = deltas.deltas.first().expect("at least one delta");
     assert_eq!(first.action, BookAction::Clear);
@@ -1971,9 +2005,11 @@ async fn test_typed_snapshot_then_update_marks_only_first_with_f_snapshot() {
     let incremental_event = next_event_within(&mut harness.client, Duration::from_secs(2))
         .await
         .expect("incremental deltas");
+
     let NautilusWsMessage::Deltas(deltas) = incremental_event else {
         panic!("expected Deltas on incremental, was {incremental_event:?}");
     };
+
     assert!(
         !deltas
             .deltas
@@ -2050,6 +2086,7 @@ async fn test_unsubscribe_trade_does_not_clear_book_snapshot_state() {
             break;
         }
     }
+
     assert!(saw_book, "expected a Deltas message after the second push");
 
     harness.client.disconnect().await.expect("disconnect");
@@ -2123,6 +2160,7 @@ async fn test_unsubscribe_book_ack_resets_snapshot_state() {
             break;
         }
     }
+
     assert!(
         saw_snapshot,
         "fresh subscribe after unsubscribe must yield snapshot deltas"
@@ -2184,6 +2222,7 @@ async fn test_height_subscription_routes_original_frame_through_raw(#[case] fram
     let event = next_event_within(&mut harness.client, Duration::from_secs(2))
         .await
         .expect("height frame routed");
+
     let NautilusWsMessage::Raw(value) = event else {
         panic!("expected Raw, was {event:?}");
     };
@@ -2259,9 +2298,11 @@ async fn test_multi_market_book_state_isolation() {
     let market0_event = next_event_within(&mut harness.client, Duration::from_secs(2))
         .await
         .expect("market 0 deltas");
+
     let NautilusWsMessage::Deltas(deltas0) = market0_event else {
         panic!("expected Deltas for market 0, was {market0_event:?}");
     };
+
     assert_eq!(deltas0.instrument_id, id0);
     assert!(
         deltas0
@@ -2279,9 +2320,11 @@ async fn test_multi_market_book_state_isolation() {
     let market1_event = next_event_within(&mut harness.client, Duration::from_secs(2))
         .await
         .expect("market 1 deltas");
+
     let NautilusWsMessage::Deltas(deltas1) = market1_event else {
         panic!("expected Deltas for market 1, was {market1_event:?}");
     };
+
     assert_eq!(
         deltas1.instrument_id, id1,
         "market 1 frame must resolve to market 1 instrument, not market 0",
@@ -2327,6 +2370,7 @@ async fn test_multi_market_book_state_isolation() {
             break;
         }
     }
+
     assert!(
         saw_incremental_market1,
         "expected an incremental market 1 frame after the snapshot",
@@ -2538,6 +2582,7 @@ async fn test_reconnect_replays_authenticated_and_public_subscriptions() {
             break;
         }
     }
+
     assert_eq!(
         reconnect_epoch,
         Some(1),
@@ -2588,6 +2633,7 @@ async fn shutdown_mainnet_public_book_reconnect() {
         let injected = Arc::clone(&injected);
         let connections = Arc::clone(&connections);
         let observations = Arc::clone(&observations);
+
         async move {
             upgrade.on_upgrade(move |mut downstream| async move {
                 let url = nautilus_lighter::common::urls::lighter_ws_url(LighterEnvironment::Mainnet);

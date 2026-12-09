@@ -67,6 +67,7 @@ fn absorb(input: &[Fp]) -> [Fp; WIDTH] {
         for (j, &val) in input[i..chunk_end].iter().enumerate() {
             state[j] = val;
         }
+
         permute(&mut state);
         i += RATE;
     }
@@ -95,8 +96,10 @@ pub fn hash_n_to_m_no_pad(input: &[Fp], num_outputs: usize) -> Vec<Fp> {
                 return out;
             }
         }
+
         permute(&mut state);
     }
+
     out
 }
 
@@ -146,6 +149,7 @@ pub fn hash_n_to_one(inputs: &[[Fp; HASH_OUT]]) -> [Fp; HASH_OUT] {
     for next in &inputs[2..] {
         acc = hash_two_to_one(acc, *next);
     }
+
     acc
 }
 
@@ -218,7 +222,6 @@ fn external_linear_layer(state: &mut [Fp; WIDTH]) {
 
     for k in 0..4 {
         let mut j = 0;
-
         while j < WIDTH {
             sums[k] += state[j + k];
             j += 4;
@@ -234,7 +237,6 @@ fn external_linear_layer(state: &mut [Fp; WIDTH]) {
 /// where `J` is the all-ones matrix.
 fn internal_linear_layer(state: &mut [Fp; WIDTH]) {
     let mut sum = state[0];
-
     for slot in &state[1..] {
         sum += *slot;
     }
@@ -249,6 +251,7 @@ fn full_rounds(state: &mut [Fp; WIDTH], start: usize) {
         for (slot, rc) in state.iter_mut().zip(round_consts.iter()) {
             *slot += *rc;
         }
+
         sbox_full(state);
         external_linear_layer(state);
     }
@@ -338,6 +341,7 @@ mod tests {
         for f in fs {
             bytes.extend_from_slice(&f.to_le_bytes());
         }
+
         bytes_to_hex(&bytes)
     }
 
@@ -400,12 +404,14 @@ mod tests {
             Fp::from_u64_reduce(3),
             Fp::from_u64_reduce(4),
         ];
+
         let b = [
             Fp::from_u64_reduce(5),
             Fp::from_u64_reduce(6),
             Fp::from_u64_reduce(7),
             Fp::from_u64_reduce(8),
         ];
+
         let buf = [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]];
         assert_eq!(hash_two_to_one(a, b), hash_n_to_hash_no_pad(&buf));
     }
@@ -418,6 +424,7 @@ mod tests {
             Fp::from_u64_reduce(33),
             Fp::from_u64_reduce(44),
         ];
+
         assert_eq!(hash_n_to_one(&[a]), a);
     }
 
@@ -474,6 +481,7 @@ mod tests {
     fn empty_input_squeezes_zeros_up_to_rate(#[case] num_outputs: usize) {
         let out = hash_n_to_m_no_pad(&[], num_outputs);
         assert_eq!(out.len(), num_outputs, "output length mismatch");
+
         for (i, fp) in out.iter().enumerate() {
             assert!(fp.is_zero(), "slot {i} must be zero, was {fp:?}");
         }

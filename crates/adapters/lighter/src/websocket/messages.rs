@@ -920,6 +920,7 @@ where
             while let Some(trade) = seq.next_element::<LighterTrade>()? {
                 trades.push(trade);
             }
+
             Ok(trades)
         }
 
@@ -930,6 +931,7 @@ where
             {
                 trades.append(&mut market_trades);
             }
+
             Ok(trades)
         }
     }
@@ -1102,6 +1104,7 @@ mod tests {
             account_index: 1234,
         }
         .subscription_channel();
+
         let request = LighterWsRequest::subscribe_auth(channel, "token");
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1169,7 +1172,6 @@ mod tests {
     #[rstest]
     fn test_order_book_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_ORDER_BOOK_UPDATE).unwrap();
-
         match frame {
             LighterWsFrame::OrderBook {
                 channel,
@@ -1192,7 +1194,6 @@ mod tests {
     #[rstest]
     fn test_trade_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_TRADE_UPDATE).unwrap();
-
         match frame {
             LighterWsFrame::Trade { trades, nonce, .. } => {
                 assert_eq!(nonce, 8_630_448_841);
@@ -1214,7 +1215,6 @@ mod tests {
         });
 
         let frame: LighterWsFrame = serde_json::from_value(payload).unwrap();
-
         match frame {
             LighterWsFrame::Trade {
                 liquidation_trades,
@@ -1235,7 +1235,6 @@ mod tests {
         payload["trades"] = serde_json::json!({ "0": trades });
 
         let frame: LighterWsFrame = serde_json::from_value(payload).unwrap();
-
         match frame {
             LighterWsFrame::Trade { trades, .. } => {
                 assert_eq!(trades.len(), 1);
@@ -1248,7 +1247,6 @@ mod tests {
     #[rstest]
     fn test_ticker_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_TICKER_UPDATE).unwrap();
-
         match frame {
             LighterWsFrame::Ticker {
                 channel,
@@ -1275,7 +1273,6 @@ mod tests {
     #[rstest]
     fn test_order_book_snapshot_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_ORDER_BOOK_SUBSCRIBED).unwrap();
-
         match frame {
             LighterWsFrame::OrderBookSnapshot {
                 channel,
@@ -1304,7 +1301,6 @@ mod tests {
     #[rstest]
     fn test_empty_order_book_snapshot_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_ORDER_BOOK_SUBSCRIBED_EMPTY).unwrap();
-
         match frame {
             LighterWsFrame::OrderBookSnapshot {
                 channel,
@@ -1328,7 +1324,6 @@ mod tests {
     #[rstest]
     fn test_ticker_snapshot_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_TICKER_SUBSCRIBED).unwrap();
-
         match frame {
             LighterWsFrame::TickerSnapshot {
                 channel,
@@ -1351,7 +1346,6 @@ mod tests {
     #[rstest]
     fn test_empty_ticker_snapshot_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_TICKER_SUBSCRIBED_EMPTY).unwrap();
-
         match frame {
             LighterWsFrame::TickerSnapshot {
                 channel,
@@ -1378,7 +1372,6 @@ mod tests {
     #[rstest]
     fn test_trade_snapshot_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_TRADE_SUBSCRIBED).unwrap();
-
         match frame {
             LighterWsFrame::TradeSnapshot {
                 channel,
@@ -1398,7 +1391,6 @@ mod tests {
     #[rstest]
     fn test_market_stats_frame_deserializes_single_payload() {
         let frame: LighterWsFrame = serde_json::from_str(WS_MARKET_STATS_UPDATE_SINGLE).unwrap();
-
         match frame {
             LighterWsFrame::MarketStats {
                 channel,
@@ -1443,7 +1435,6 @@ mod tests {
     #[rstest]
     fn test_market_stats_frame_deserializes_all_payload() {
         let frame: LighterWsFrame = serde_json::from_str(WS_MARKET_STATS_UPDATE_ALL).unwrap();
-
         match frame {
             LighterWsFrame::MarketStats {
                 market_stats: LighterMarketStatsPayload::All(stats),
@@ -1571,7 +1562,6 @@ mod tests {
     #[rstest]
     fn test_spot_market_stats_frame_deserializes_all_payload() {
         let frame: LighterWsFrame = serde_json::from_str(WS_SPOT_MARKET_STATS_UPDATE_ALL).unwrap();
-
         match frame {
             LighterWsFrame::SpotMarketStats {
                 spot_market_stats: LighterSpotMarketStatsPayload::All(stats),
@@ -1595,7 +1585,6 @@ mod tests {
         // sits at asset_id=3, balance=10 on spot, margin_balance=40 on
         // perp, margin_mode="disabled", no spot-order reservation.
         let frame: LighterWsFrame = serde_json::from_str(WS_ACCOUNT_ALL_ASSETS_UPDATE).unwrap();
-
         match frame {
             LighterWsFrame::AccountAllAssets {
                 assets,
@@ -1640,7 +1629,6 @@ mod tests {
         });
 
         let frame: LighterWsFrame = serde_json::from_value(payload).unwrap();
-
         match frame {
             LighterWsFrame::AccountAllAssets { assets, .. } => {
                 assert_eq!(
@@ -1655,7 +1643,6 @@ mod tests {
     #[rstest]
     fn test_account_orders_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_ACCOUNT_ORDERS_UPDATE).unwrap();
-
         match frame {
             LighterWsFrame::AccountOrders {
                 account,
@@ -1753,7 +1740,6 @@ mod tests {
     #[rstest]
     fn test_account_all_trades_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_ACCOUNT_ALL_TRADES_UPDATE).unwrap();
-
         match frame {
             LighterWsFrame::AccountAllTrades { channel, trades } => {
                 assert_eq!(channel, Ustr::from("account_all_trades:1234"));
@@ -1769,7 +1755,6 @@ mod tests {
     #[rstest]
     fn test_account_all_positions_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_ACCOUNT_ALL_POSITIONS_UPDATE).unwrap();
-
         match frame {
             LighterWsFrame::AccountAllPositions {
                 channel, positions, ..
@@ -1790,7 +1775,6 @@ mod tests {
             serde_json::from_str(WS_ACCOUNT_ALL_POSITIONS_UPDATE).unwrap();
         value["type"] = serde_json::json!("subscribed/account_all_positions");
         let frame: LighterWsFrame = serde_json::from_value(value).unwrap();
-
         match frame {
             LighterWsFrame::AccountAllPositionsSnapshot {
                 channel, positions, ..
@@ -1875,7 +1859,6 @@ mod tests {
     #[rstest]
     fn test_height_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_HEIGHT_UPDATE).unwrap();
-
         match frame {
             LighterWsFrame::Height {
                 channel,
@@ -1933,7 +1916,6 @@ mod tests {
     #[rstest]
     fn test_candle_snapshot_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_CANDLE_SUBSCRIBED).unwrap();
-
         match frame {
             LighterWsFrame::CandleSnapshot {
                 channel,
@@ -1975,7 +1957,6 @@ mod tests {
     #[rstest]
     fn test_candle_update_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_CANDLE_UPDATE).unwrap();
-
         match frame {
             LighterWsFrame::Candle {
                 channel,

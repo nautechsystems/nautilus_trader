@@ -118,6 +118,7 @@ const MAX_FUNDING_REQUEST_PAGES: usize = 500;
 
 trait LighterResponseCheck {
     fn response_code(&self) -> i32;
+
     fn response_message(&self) -> Option<&str>;
 }
 
@@ -677,6 +678,7 @@ impl LighterRawHttpClient {
                 if let Ok(result) = serde_json::from_slice::<LighterResultCode>(&response.body) {
                     Self::check_response(&result, retry_after)?;
                 }
+
                 return Err(payload_error.into());
             }
         };
@@ -768,6 +770,7 @@ fn multipart_form_bytes(fields: &[(&str, String)]) -> Vec<u8> {
         body.push_str(value);
         body.push_str("\r\n");
     }
+
     body.push_str("--");
     body.push_str(MULTIPART_BOUNDARY);
     body.push_str("--\r\n");
@@ -960,6 +963,7 @@ impl LighterHttpClient {
             by: LighterAccountLookup::Index,
             value: account_index.to_string(),
         };
+
         self.inner
             .get_account(&query)
             .await?
@@ -1021,6 +1025,7 @@ impl LighterHttpClient {
             account_index,
             api_key_index,
         };
+
         self.inner.get_next_nonce(&query).await
     }
 
@@ -1056,6 +1061,7 @@ impl LighterHttpClient {
             auth: None,
             account_index,
         });
+
         self.inner.get_maker_only_api_keys(&query).await
     }
 
@@ -1133,6 +1139,7 @@ impl LighterHttpClient {
         if query.market_id.is_none() {
             query.market_id = Some(self.market_index(instrument)?);
         }
+
         let response = self.inner.get_trades(&query).await?;
         self.parse_trades(&response.trades, instrument)
     }
@@ -1223,6 +1230,7 @@ impl LighterHttpClient {
                 count_back: i64::from(LIGHTER_CANDLES_MAX_LIMIT),
                 set_timestamp_to_end: Some(false),
             };
+
             let response = self.get_candles(&query).await?;
             let mut page = self.parse_bars(&response.candles, instrument, bar_type)?;
 
@@ -1244,6 +1252,7 @@ impl LighterHttpClient {
                 {
                     continue;
                 }
+
                 bars.push(bar);
 
                 if !start_was_unspecified
@@ -1325,7 +1334,6 @@ impl LighterHttpClient {
         let target_limit = requested_limit.unwrap_or(DEFAULT_FUNDING_RATES_LIMIT);
         let start_was_unspecified = start.is_none();
         let end_ms = end.as_millisecond().max(0);
-
         if end_ms == 0 {
             return Ok(Vec::new());
         }
@@ -1374,6 +1382,7 @@ impl LighterHttpClient {
                 end_timestamp: window_end_ms,
                 count_back: i64::from(LIGHTER_FUNDINGS_MAX_LIMIT),
             };
+
             let response = self.get_fundings(&query).await?;
 
             let mut page = Vec::with_capacity(response.fundings.len());
@@ -1386,6 +1395,7 @@ impl LighterHttpClient {
                 if timestamp_ms < cursor_ms || timestamp_ms > end_ms {
                     continue;
                 }
+
                 page.push(update);
             }
 
@@ -1397,6 +1407,7 @@ impl LighterHttpClient {
                 {
                     continue;
                 }
+
                 funding_rates.push(update);
 
                 if !start_was_unspecified
@@ -1535,6 +1546,7 @@ impl LighterHttpClient {
             market_id: self.market_index(instrument)?,
             limit,
         };
+
         let snapshot = self.inner.get_order_book_orders(&query).await?;
         let ts_init = self.generate_ts_init();
 

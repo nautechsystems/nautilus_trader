@@ -49,6 +49,7 @@ pub(crate) fn bytes_to_hex(bytes: &[u8]) -> String {
     for b in bytes {
         write!(&mut s, "{b:02x}").expect("writing into String never fails");
     }
+
     s
 }
 
@@ -115,6 +116,7 @@ pub(crate) fn arb_scalar() -> impl Strategy<Value = Scalar> {
         for (i, limb) in limbs.iter().enumerate() {
             bytes[i * 8..(i + 1) * 8].copy_from_slice(&limb.to_le_bytes());
         }
+
         Scalar::from_le_bytes_reduce(bytes)
     })
 }

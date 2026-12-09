@@ -222,7 +222,6 @@ pub fn build_auth_token_at(
 
     let ttl_secs = deadline_unix_secs - now_unix_secs;
     let max_ttl_secs = i64::try_from(LIGHTER_AUTH_TOKEN_MAX_TTL.as_secs()).unwrap_or(i64::MAX);
-
     if ttl_secs > max_ttl_secs {
         return Err(AuthTokenError::TtlTooLarge {
             deadline: deadline_unix_secs,
@@ -304,7 +303,6 @@ fn sign_message(
 fn ascii_to_fp_limbs(bytes: &[u8]) -> Result<Vec<Fp>, AuthTokenError> {
     let mut out = Vec::with_capacity(bytes.len().div_ceil(8));
     let mut i = 0;
-
     while i < bytes.len() {
         let end = core::cmp::min(i + 8, bytes.len());
         let mut limb = [0_u8; 8];
@@ -324,9 +322,11 @@ fn format_token(message: &str, sig: &[u8; SIG_BYTES]) -> SecretString {
     let mut out = String::with_capacity(message.len() + 1 + SIG_BYTES * 2);
     out.push_str(message);
     out.push(':');
+
     for b in sig {
         write!(&mut out, "{b:02x}").expect("writing into String never fails");
     }
+
     out.into()
 }
 
@@ -351,6 +351,7 @@ mod tests {
             0x4b, 0x73, 0xc4, 0xa8, 0xd2, 0xbb, 0x8b, 0x16, 0xdc, 0x4f, 0xa9, 0xd7, 0xc2, 0xe1,
             0xd3, 0xa8, 0xb1, 0xf0, 0xe8, 0xd3, 0xa4, 0xc5, 0xb6, 0xe7, 0xf0, 0x01,
         ];
+
         PrivateKey::from_le_bytes_reduce(bytes)
     }
 
@@ -566,6 +567,7 @@ mod tests {
         for (i, slot) in buf.iter_mut().enumerate() {
             *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap();
         }
+
         Signature::from_le_bytes_reduce(buf)
     }
 

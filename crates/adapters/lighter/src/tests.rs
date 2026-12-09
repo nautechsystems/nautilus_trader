@@ -387,6 +387,7 @@ fn credential_environment_child() {
                 account_index: None,
                 ..Default::default()
             };
+
             assert!(!create_data_client(config).has_credentials());
         }
         Ok("data_config") => {
@@ -396,6 +397,7 @@ fn credential_environment_child() {
                 private_key: Some(PRIVATE_KEY_HEX.into()),
                 ..Default::default()
             };
+
             assert!(create_data_client(config).has_credentials());
         }
         Ok("data_invalid_environment") => {
@@ -414,6 +416,7 @@ fn credential_environment_child() {
                 private_key: Some("   ".into()),
                 ..Default::default()
             };
+
             assert!(create_data_client(config).has_credentials());
         }
         Ok("data_robinhood_mainnet") => {
@@ -421,6 +424,7 @@ fn credential_environment_child() {
                 deployment: LighterDeployment::Robinhood,
                 ..Default::default()
             };
+
             assert!(create_data_client(config).has_credentials());
         }
         Ok("data_robinhood_testnet") => {
@@ -429,6 +433,7 @@ fn credential_environment_child() {
                 deployment: LighterDeployment::Robinhood,
                 ..Default::default()
             };
+
             assert!(create_data_client(config).has_credentials());
         }
         _ => panic!("unknown isolated credential environment case"),
@@ -459,6 +464,7 @@ fn credential_environment_restore_leaf() {
             let result = std::panic::catch_unwind(|| {
                 panic!("intentional isolated credential test panic");
             });
+
             assert!(result.is_err(), "isolated credential test did not unwind");
             assert_environment(&ENV_PRESENT_ALT);
         }
@@ -585,6 +591,7 @@ fn test_command(test_name: &str, environment: [Option<&str>; 12]) -> Command {
             }
         }
     }
+
     command
 }
 

@@ -175,6 +175,7 @@ impl Fp {
         for _ in 0..n {
             x = x.square();
         }
+
         x
     }
 
@@ -208,9 +209,11 @@ impl Fp {
             if exp & 1 == 1 {
                 result *= base;
             }
+
             base = base.square();
             exp >>= 1;
         }
+
         result
     }
 
@@ -236,6 +239,7 @@ impl Fp {
         if qr == Self::MINUS_ONE {
             return None;
         }
+
         debug_assert_eq!(qr, Self::ONE);
 
         let t: u64 = (1_u64 << (64 - TWO_ADICITY)) - 1;
@@ -248,7 +252,6 @@ impl Fp {
         while b != Self::ONE {
             let mut k = 0_u32;
             let mut b2k = b;
-
             while b2k != Self::ONE {
                 b2k = b2k.square();
                 k += 1;
@@ -275,6 +278,7 @@ impl Default for Fp {
 
 impl Add for Fp {
     type Output = Self;
+
     #[inline(always)]
     fn add(self, rhs: Self) -> Self {
         self.add_inner(rhs)
@@ -290,6 +294,7 @@ impl AddAssign for Fp {
 
 impl Sub for Fp {
     type Output = Self;
+
     #[inline(always)]
     fn sub(self, rhs: Self) -> Self {
         self.sub_inner(rhs)
@@ -305,6 +310,7 @@ impl SubAssign for Fp {
 
 impl Neg for Fp {
     type Output = Self;
+
     #[inline(always)]
     fn neg(self) -> Self {
         self.neg_inner()
@@ -313,6 +319,7 @@ impl Neg for Fp {
 
 impl Mul for Fp {
     type Output = Self;
+
     #[inline(always)]
     fn mul(self, rhs: Self) -> Self {
         self.mul_inner(rhs)
@@ -430,6 +437,7 @@ mod tests {
                 assert_eq!(x.sqrt(), None);
                 break;
             }
+
             v += 1;
         }
     }

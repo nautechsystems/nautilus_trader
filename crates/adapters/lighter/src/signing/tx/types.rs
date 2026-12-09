@@ -152,12 +152,14 @@ impl L2TxAttributes {
         self.validate()?;
         let mut filled = [(0_u8, 0_u64); NB_ATTRIBUTES_PER_TX];
         let mut i = 0;
+
         let mut push = |ty: u8, val: u64| {
             if val != 0 {
                 filled[i] = (ty, val);
                 i += 1;
             }
         };
+
         push(
             ATTR_TYPE_INTEGRATOR_ACCOUNT_INDEX,
             self.integrator_account_index,
@@ -652,6 +654,7 @@ mod tests {
             },
             attributes: L2TxAttributes::default(),
         };
+
         let elems = tx.hash_elements(300);
 
         // The full 16-element preimage is asserted explicitly so a body-order
@@ -674,6 +677,7 @@ mod tests {
             field_from_u32(0),                 // trigger_price
             field_from_i64(1_735_689_600_000), // order_expiry
         ];
+
         assert_eq!(elems.as_slice(), expected.as_slice());
     }
 
@@ -710,6 +714,7 @@ mod tests {
             index: 123,
             skip_nonce: 0,
         };
+
         let elems = tx.hash_elements(300);
 
         let expected = [
@@ -722,6 +727,7 @@ mod tests {
             field_from_i64(0),                 // market_index
             field_from_i64(123),               // index
         ];
+
         assert_eq!(elems.as_slice(), expected.as_slice());
     }
 
@@ -736,6 +742,7 @@ mod tests {
             trigger_price: 0,
             attributes: L2TxAttributes::default(),
         };
+
         let elems = tx.hash_elements(300);
 
         let expected = [
@@ -751,6 +758,7 @@ mod tests {
             field_from_u32(410_000),           // price
             field_from_u32(0),                 // trigger_price
         ];
+
         assert_eq!(elems.as_slice(), expected.as_slice());
     }
 
@@ -766,6 +774,7 @@ mod tests {
             approval_expiry: 1_780_000_000_000,
             skip_nonce: 0,
         };
+
         let elems = tx.hash_elements(300);
 
         let expected = [
@@ -782,6 +791,7 @@ mod tests {
             field_from_u32(300),               // max_spot_maker_fee
             field_from_i64(1_780_000_000_000), // approval_expiry
         ];
+
         assert_eq!(elems.as_slice(), expected.as_slice());
     }
 
@@ -799,6 +809,7 @@ mod tests {
             scheduled_time_ms,
             skip_nonce: 0,
         };
+
         let elems = tx.hash_elements(300);
 
         let expected = [
@@ -811,6 +822,7 @@ mod tests {
             field_from_u8(time_in_force),      // time_in_force
             field_from_i64(scheduled_time_ms), // scheduled_time_ms
         ];
+
         assert_eq!(elems.as_slice(), expected.as_slice());
     }
 
@@ -825,6 +837,7 @@ mod tests {
             margin_mode,
             skip_nonce: 0,
         };
+
         let elems = tx.hash_elements(300);
 
         let expected = [
@@ -838,6 +851,7 @@ mod tests {
             field_from_u16(500),               // initial_margin_fraction
             field_from_u8(margin_mode),        // margin_mode
         ];
+
         assert_eq!(elems.as_slice(), expected.as_slice());
     }
 

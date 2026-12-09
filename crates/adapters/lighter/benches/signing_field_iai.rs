@@ -65,10 +65,12 @@ fn bench_point_add() {
 fn bench_point_add_affine() {
     let g = Point::GENERATOR;
     let g2 = g.double();
+
     let g2_affine = AffinePoint {
         x: g2.x * g2.z.invert(),
         u: g2.u * g2.t.invert(),
     };
+
     black_box(black_box(g).add_affine(black_box(g2_affine)));
 }
 

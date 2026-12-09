@@ -50,8 +50,6 @@ use nautilus_model::{
     types::{Currency, Price, Quantity},
 };
 
-// ----- Signing fixtures ---------------------------------------------------
-
 /// Lighter L2 mainnet chain id, used by every `compute_tx_hash` / `sign_tx`
 /// fixture so the bench numbers reflect the production hash domain.
 pub(crate) const CHAIN_ID: u32 = 304;
@@ -62,6 +60,7 @@ pub(crate) fn fixed_sk() -> PrivateKey {
         0x73, 0xc4, 0xa8, 0xd2, 0xbb, 0x8b, 0x16, 0xdc, 0x4f, 0xa9, 0xd7, 0xc2, 0xe1, 0xd3, 0xa8,
         0xb1, 0xf0, 0xe8, 0xd3, 0xa4, 0xc5, 0xb6, 0xe7, 0xf0, 0x01,
     ];
+
     PrivateKey::from_le_bytes_reduce(bytes)
 }
 
@@ -162,8 +161,6 @@ pub(crate) fn fixed_signed_tx() -> SignedTx {
     sign_tx(&create_order_tx(), CHAIN_ID, &fixed_sk(), fixed_k())
         .expect("benchmark transaction attributes are valid")
 }
-
-// ----- Data / exec pipeline fixtures --------------------------------------
 
 pub(crate) const TRADER_ID: &str = "BENCH-001";
 pub(crate) const ACCOUNT_ID: &str = "LIGHTER-001";

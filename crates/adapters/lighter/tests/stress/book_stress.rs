@@ -163,7 +163,6 @@ async fn churn(args: &StressArgs, ids: &[InstrumentId]) -> String {
                 session.observe(Duration::from_secs(2)).await;
                 reconnect(&mut session);
                 session.observe(Duration::from_secs(4)).await;
-
                 for id in ids {
                     session.fault(id).hold = false;
                 }
@@ -251,7 +250,6 @@ async fn initial(args: &StressArgs, ids: &[InstrumentId]) -> String {
 
     for round in 0..args.rounds() {
         let mut session = LighterSession::connect(args).await;
-
         for id in ids {
             let mut fault = session.fault(id);
             fault.drop_snapshots = 1;
@@ -279,7 +277,6 @@ async fn initial(args: &StressArgs, ids: &[InstrumentId]) -> String {
         }
 
         session.healthy(ids).await;
-
         for id in ids {
             let fault = session.fault(id).clone();
             assert_eq!(fault.corrupted, 0);
@@ -408,6 +405,7 @@ async fn recover_without_reconnect(
             let mut fault = session.fault(id);
             fault.corrupt = 1;
             fault.drop_snapshots = drops;
+
             (
                 *id,
                 fault.corrupted,
@@ -421,7 +419,6 @@ async fn recover_without_reconnect(
     session.expect_all();
     session.healthy(ids).await;
     session.observe(Duration::from_secs(5)).await;
-
     for (id, corrupted, dropped, unsubscribes, snapshots) in before {
         let fault = session.fault(&id).clone();
         assert_eq!(fault.corrupted, corrupted + 1);
@@ -687,7 +684,6 @@ fn book_command(message: &Message, kind: &str) -> Option<String> {
     };
 
     let frame = serde_json::from_str::<Value>(text).ok()?;
-
     if frame["type"] != kind {
         return None;
     }

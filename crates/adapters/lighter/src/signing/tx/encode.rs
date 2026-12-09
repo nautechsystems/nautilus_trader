@@ -90,6 +90,7 @@ fn hash_attributes(pairs: &[(u8, u64); NB_ATTRIBUTES_PER_TX]) -> Fp5 {
         elems[i * 2] = Fp::from_u64_reduce(u64::from(*ty));
         elems[i * 2 + 1] = Fp::from_u64_reduce(*val);
     }
+
     hash_to_quintic_extension(&elems)
 }
 
@@ -138,9 +139,11 @@ impl SignedTx {
     #[must_use]
     pub fn tx_hash_hex(&self) -> String {
         let mut s = String::with_capacity(TX_HASH_BYTES * 2);
+
         for b in &self.tx_hash {
             write!(&mut s, "{b:02x}").expect("writing into String never fails");
         }
+
         s
     }
 }
@@ -405,6 +408,7 @@ fn write_attributes_skip_nonce_only(out: &mut String, attrs: &L2TxAttributes) {
         out.push_str("\"L2TxAttributes\":null");
         return;
     }
+
     out.push_str("\"L2TxAttributes\":{\"4\":");
     write_u64(out, u64::from(attrs.skip_nonce));
     out.push('}');
@@ -414,6 +418,7 @@ fn write_attr_pair(out: &mut String, first: &mut bool, key: &str, value: u64) {
     if !*first {
         out.push(',');
     }
+
     *first = false;
     out.push('"');
     out.push_str(key);
@@ -669,6 +674,7 @@ mod tests {
 
     fn expect_create_order(v: &OracleVector) -> CreateOrderTxInfo {
         let f = &v.fields;
+
         CreateOrderTxInfo {
             context: ctx_for(v),
             order: OrderInfo {
@@ -689,6 +695,7 @@ mod tests {
 
     fn expect_cancel_order(v: &OracleVector) -> CancelOrderTxInfo {
         let f = &v.fields;
+
         CancelOrderTxInfo {
             context: ctx_for(v),
             market_index: f["market_index"].as_i64().unwrap(),
@@ -699,6 +706,7 @@ mod tests {
 
     fn expect_modify_order(v: &OracleVector) -> ModifyOrderTxInfo {
         let f = &v.fields;
+
         ModifyOrderTxInfo {
             context: ctx_for(v),
             market_index: f["market_index"].as_i64().unwrap(),
@@ -712,6 +720,7 @@ mod tests {
 
     fn expect_cancel_all_orders(v: &OracleVector) -> CancelAllOrdersTxInfo {
         let f = &v.fields;
+
         CancelAllOrdersTxInfo {
             context: ctx_for(v),
             time_in_force: f["time_in_force"].as_u64().unwrap() as u8,
@@ -722,6 +731,7 @@ mod tests {
 
     fn expect_update_leverage(v: &OracleVector) -> UpdateLeverageTxInfo {
         let f = &v.fields;
+
         UpdateLeverageTxInfo {
             context: ctx_for(v),
             market_index: f["market_index"].as_i64().unwrap(),
@@ -733,6 +743,7 @@ mod tests {
 
     fn expect_approve_integrator(v: &OracleVector) -> ApproveIntegratorTxInfo {
         let f = &v.fields;
+
         ApproveIntegratorTxInfo {
             context: ctx_for(v),
             integrator_account_index: f["integrator_account_index"].as_i64().unwrap(),
@@ -1201,6 +1212,7 @@ mod tests {
             scheduled_time_ms: 1_800_000_000_000,
             skip_nonce: 1,
         };
+
         let json = TxInfoJson::cancel_all_orders(&tx, &stub_signed());
         let expected = concat!(
             r#"{"AccountIndex":12345,"ApiKeyIndex":5,"#,
@@ -1389,9 +1401,11 @@ mod tests {
                 elems[i * 2] = Fp::from_u64_reduce(u64::from(*ty));
                 elems[i * 2 + 1] = Fp::from_u64_reduce(*val);
             }
+
             let attr_digest = hash_to_quintic_extension(&elems);
             hash_two_to_quintic(body_digest, attr_digest)
         };
+
         result.to_le_bytes()
     }
 
@@ -1507,6 +1521,7 @@ mod tests {
                 alt.attributes.skip_nonce = alt.attributes.skip_nonce.wrapping_add(1);
             }
         }
+
         (alt, chain)
     }
 
@@ -1586,6 +1601,7 @@ mod tests {
             index: 1,
             skip_nonce: 1,
         };
+
         let sk = PrivateKey::from_le_bytes_reduce([0x42; SCALAR_BYTES]);
         let signed = sign_tx(&tx, 300, &sk, Scalar::ONE).unwrap();
         let json = TxInfoJson::cancel_order(&tx, &signed);

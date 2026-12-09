@@ -87,6 +87,7 @@ impl Fp5 {
             chunk.copy_from_slice(&bytes[i * 8..(i + 1) * 8]);
             *limb = u64::from_le_bytes(chunk);
         }
+
         Self::from_u64s_canonical(limbs)
     }
 
@@ -96,6 +97,7 @@ impl Fp5 {
         for i in 0..5 {
             out[i * 8..(i + 1) * 8].copy_from_slice(&self.0[i].to_le_bytes());
         }
+
         out
     }
 
@@ -329,6 +331,7 @@ impl Fp5 {
         for _ in 0..n {
             x = x.square();
         }
+
         x
     }
 
@@ -393,6 +396,7 @@ impl Fp5 {
             sign = sign || (zero && sign_i);
             zero = zero && zero_i;
         }
+
         sign
     }
 
@@ -485,9 +489,11 @@ impl Fp5 {
             if exp & 1 == 1 {
                 result *= base;
             }
+
             base = base.square();
             exp >>= 1;
         }
+
         result
     }
 }
@@ -501,6 +507,7 @@ impl Default for Fp5 {
 
 impl Add for Fp5 {
     type Output = Self;
+
     #[inline]
     fn add(self, rhs: Self) -> Self {
         self.add_inner(rhs)
@@ -516,6 +523,7 @@ impl AddAssign for Fp5 {
 
 impl Sub for Fp5 {
     type Output = Self;
+
     #[inline]
     fn sub(self, rhs: Self) -> Self {
         self.sub_inner(rhs)
@@ -531,6 +539,7 @@ impl SubAssign for Fp5 {
 
 impl Neg for Fp5 {
     type Output = Self;
+
     #[inline]
     fn neg(self) -> Self {
         self.neg_inner()
@@ -539,6 +548,7 @@ impl Neg for Fp5 {
 
 impl Mul for Fp5 {
     type Output = Self;
+
     #[inline]
     fn mul(self, rhs: Self) -> Self {
         self.mul_inner(rhs)

@@ -124,6 +124,7 @@ fn bench_submit_market(c: &mut Criterion) {
             black_box(json);
         });
     });
+
     group.finish();
 }
 
@@ -142,6 +143,7 @@ fn bench_submit_limit(c: &mut Criterion) {
             black_box(json);
         });
     });
+
     group.finish();
 }
 
@@ -160,6 +162,7 @@ fn bench_submit_stop_market(c: &mut Criterion) {
             black_box(json);
         });
     });
+
     group.finish();
 }
 
@@ -178,6 +181,7 @@ fn bench_cancel(c: &mut Criterion) {
             black_box(json);
         });
     });
+
     group.finish();
 }
 
@@ -196,6 +200,7 @@ fn bench_modify(c: &mut Criterion) {
             black_box(json);
         });
     });
+
     group.finish();
 }
 

@@ -131,6 +131,7 @@ async fn main() -> anyhow::Result<()> {
         .request_instruments()
         .await
         .context("failed to bootstrap Lighter instruments")?;
+
     let ws_cache: Vec<_> = instruments
         .iter()
         .filter_map(|i| {
@@ -138,6 +139,7 @@ async fn main() -> anyhow::Result<()> {
             registry.market_index(&id).map(|idx| (idx, i.clone()))
         })
         .collect();
+
     ws.cache_instruments(ws_cache);
     log::info!("Bootstrapped {} markets", registry.len());
 
@@ -178,11 +180,13 @@ async fn main() -> anyhow::Result<()> {
     if !matches!(&snapshot, PositionSnapshotOutcome::Complete(_)) {
         record_failure(&mut summary, snapshot.description());
     }
+
     let positions = snapshot.reports();
     if positions.is_empty() {
         log::info!("No open positions in the account snapshot");
     } else {
         log::info!("Closing {} position(s)", positions.len());
+
         let command = FlattenCommand {
             http: &http,
             ws: &mut ws,
@@ -309,6 +313,7 @@ impl FlattenCommand<'_> {
             .ok_or_else(|| {
                 anyhow::anyhow!("no market_index for position {}", position.instrument_id)
             })?;
+
         let instrument = self
             .instruments
             .iter()
@@ -316,6 +321,7 @@ impl FlattenCommand<'_> {
             .ok_or_else(|| {
                 anyhow::anyhow!("no instrument for position {}", position.instrument_id)
             })?;
+
         let quantity = position.quantity.as_decimal();
         if quantity.is_zero() {
             return Ok(());
@@ -328,6 +334,7 @@ impl FlattenCommand<'_> {
                 quantity
             )
         })?;
+
         let is_ask = matches!(position.position_side, PositionSide::Long);
         let crossing_price =
             fetch_crossing_price(self.http, market_id, instrument.price_precision(), is_ask)
@@ -410,6 +417,7 @@ async fn fetch_crossing_price(
         market_id: Some(market_id),
         filter: None,
     };
+
     let details = http
         .get_order_book_details(&query)
         .await
@@ -419,11 +427,13 @@ async fn fetch_crossing_price(
         .first()
         .ok_or_else(|| anyhow::anyhow!("order book was empty for market_id={market_id}"))?;
     let last = ob.last_trade_price;
+
     let slip = if is_ask {
         Decimal::new(99, 2) // 0.99 (SELL 1% below)
     } else {
         Decimal::new(101, 2) // 1.01 (BUY 1% above)
     };
+
     let crossing = last * slip;
     let scaled = crossing * Decimal::from(10_i64.pow(u32::from(price_decimals)));
     let int_str = scaled.trunc().to_string();
