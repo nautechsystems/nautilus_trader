@@ -412,6 +412,8 @@ and end range.
 
 The IB data client returns historical data and instrument definitions without writing them back to the catalog.
 When a request fails, `DataRequestFailed` carries the usable rows received.
+The client fails `request_trades` for a currency pair and `request_bars` for bars other than time bars with
+`DataRequestFailed`, without sending a request to IB.
 
 Trades without size, trades with zero size, and ticks that exceed the instrument's size precision are skipped.
 If ibapi reports a subscription buffer overflow (`SUBSCRIPTION_LAG_CODE`), the data client stops paging
