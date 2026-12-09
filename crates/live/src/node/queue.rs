@@ -84,16 +84,6 @@ pub(crate) const SYSTEM_CHANNELS: [SystemChannel; 5] = [
     SystemChannel::DataCommands,
 ];
 
-pub(crate) const fn system_channel_index(channel: SystemChannel) -> usize {
-    match channel {
-        SystemChannel::TimeEvents => 0,
-        SystemChannel::ExecEvents => 1,
-        SystemChannel::ExecCommands => 2,
-        SystemChannel::DataEvents => 3,
-        SystemChannel::DataCommands => 4,
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct QueueStateTransition {
     pub channel: SystemChannel,
@@ -130,10 +120,9 @@ impl QueueMonitor {
         self.previous_snapshot = snapshot;
         let mut transitions = Vec::new();
 
-        for channel in SYSTEM_CHANNELS {
+        for (channel, state) in SYSTEM_CHANNELS.into_iter().zip(&mut self.states) {
             let queue_depth = channel_queue_depth(snapshot, channel);
             let (dispatched, mean_dispatch_ns) = delta.channel_dispatch_stats(channel);
-            let state = &mut self.states[system_channel_index(channel)];
 
             if let Some(queue_state) = condition_transition(
                 &mut state.backlogged,

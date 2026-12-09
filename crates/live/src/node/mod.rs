@@ -226,7 +226,7 @@ impl LiveNode {
         clippy::too_many_arguments,
         reason = "builder components have distinct lifecycle roles"
     )]
-    fn new_from_builder(
+    fn from_parts(
         kernel: NautilusKernel,
         runner: AsyncRunner,
         config: LiveNodeConfig,
@@ -234,7 +234,6 @@ impl LiveNode {
         mut exec_manager: ExecutionManager,
         exec_clients: Vec<LiveExecutionClient>,
         socket_registry: SocketReconnectRegistry,
-        cache_database_factory: Option<Box<dyn CacheDatabaseFactory>>,
         external_msgbus: Option<ExternalMessageBusIngress>,
         process_owner: Rc<ProcessOwner>,
     ) -> Self {
@@ -251,7 +250,7 @@ impl LiveNode {
             exec_manager,
             exec_clients,
             socket_registry,
-            cache_database_factory,
+            cache_database_factory: None,
             external_msgbus,
             stream_processors: Vec::new(),
             shutdown_deadline: None,
@@ -301,18 +300,7 @@ impl LiveNode {
         runner.bind_senders_for_node(handle.clone());
 
         let kernel = NautilusKernel::new(name, config.clone())?;
-        #[cfg(feature = "python")]
-        if let Some(controller) = config.controller.as_ref() {
-            Trader::add_controller_from_importable_config(&kernel.trader, controller)?;
-        }
-
-        #[cfg(not(feature = "python"))]
-        if let Some(controller) = config.controller.as_ref() {
-            anyhow::bail!(
-                "LiveNodeConfig.controller for importable controller '{}' requires the python feature",
-                controller.controller_path
-            );
-        }
+        Self::register_configured_controller(&kernel, &config)?;
 
         let exec_manager_config =
             ExecutionManagerConfig::from(&config.exec_engine).with_trader_id(config.trader_id);
@@ -323,29 +311,47 @@ impl LiveNode {
             exec_manager_config,
         )?;
 
-        let node = Self {
+        let node = Self::from_parts(
             kernel,
-            runner: Some(runner),
-            deferred_exec_events: VecDeque::new(),
+            runner,
             config,
             handle,
             exec_manager,
-            exec_clients: Vec::new(),
-            socket_registry: SocketReconnectRegistry::default(),
-            cache_database_factory: None,
-            external_msgbus: None,
-            stream_processors: Vec::new(),
-            shutdown_deadline: None,
-            #[cfg(feature = "plugin")]
-            plugins: plugin::NodePlugins,
-            _process_owner: process_owner,
-        };
+            Vec::new(),
+            SocketReconnectRegistry::default(),
+            None,
+            process_owner,
+        );
 
         node.load_configured_plugins()?;
 
         log::info!("LiveNode built successfully with kernel config");
 
         Ok(node)
+    }
+
+    fn register_configured_controller(
+        kernel: &NautilusKernel,
+        config: &LiveNodeConfig,
+    ) -> anyhow::Result<()> {
+        let Some(controller) = config.controller.as_ref() else {
+            return Ok(());
+        };
+
+        #[cfg(feature = "python")]
+        {
+            Trader::add_controller_from_importable_config(&kernel.trader, controller)?;
+            Ok(())
+        }
+
+        #[cfg(not(feature = "python"))]
+        {
+            let _ = kernel;
+            anyhow::bail!(
+                "LiveNodeConfig.controller for importable controller '{}' requires the python feature",
+                controller.controller_path
+            );
+        }
     }
 
     pub(crate) fn acquire_process() -> anyhow::Result<Rc<ProcessOwner>> {
@@ -1247,7 +1253,6 @@ impl LiveNode {
             }
         };
 
-        let stop_handle = self.handle.clone();
         let mut pending = PendingEvents::from_exec_events(deferred_exec_events);
         let mut startup_system_events = Vec::new();
         let mut startup_system_commands = Vec::new();
@@ -1409,6 +1414,23 @@ impl LiveNode {
             }
         }
 
+        self.run_until_shutdown(
+            stop_signal.as_mut(),
+            &mut receivers,
+            external_msgbus_rx,
+            pending_external,
+        )
+        .await
+    }
+
+    async fn run_until_shutdown(
+        &mut self,
+        mut stop_signal: Pin<&mut impl Future<Output = ()>>,
+        receivers: &mut RunnerReceivers<'_>,
+        mut external_msgbus_rx: Option<tokio::sync::mpsc::Receiver<BusMessage>>,
+        mut pending_external: VecDeque<BusMessage>,
+    ) -> anyhow::Result<()> {
+        let metrics = receivers.metrics;
         let exec_config = &self.config.exec_engine;
         let inflight_interval =
             Duration::from_millis(u64::from(exec_config.inflight_check_interval_ms));
@@ -1433,32 +1455,11 @@ impl LiveNode {
             .borrow()
             .get_all_clients()
             .is_empty();
-        let recon_enabled = has_clients
-            && (!inflight_interval.is_zero()
-                || !open_interval.is_zero()
-                || !position_interval.is_zero());
-
-        let recon_min_interval = if recon_enabled {
-            let mut intervals = Vec::new();
-            if !inflight_interval.is_zero() {
-                intervals.push(inflight_interval);
-            }
-
-            if !open_interval.is_zero() {
-                intervals.push(open_interval);
-            }
-
-            if !position_interval.is_zero() {
-                intervals.push(position_interval);
-            }
-
-            intervals
-                .into_iter()
-                .min()
-                .unwrap_or(Duration::from_secs(1))
-        } else {
-            Duration::from_secs(1) // Unused, timer won't fire
-        };
+        let recon_min_interval = [inflight_interval, open_interval, position_interval]
+            .into_iter()
+            .filter(|interval| !interval.is_zero())
+            .min()
+            .filter(|_| has_clients);
 
         // `reconciliation_startup_delay_secs` is a post-reconciliation grace period:
         // startup reconciliation has already completed above, and this delay offsets
@@ -1484,11 +1485,7 @@ impl LiveNode {
             (dur, recon_start + dur)
         };
 
-        let (recon_interval, mut recon_next) = make_schedule(if recon_enabled {
-            Some(recon_min_interval)
-        } else {
-            None
-        });
+        let (recon_interval, mut recon_next) = make_schedule(recon_min_interval);
 
         let (purge_orders_interval, mut purge_orders_next) = make_schedule(
             exec_config
@@ -1548,7 +1545,7 @@ impl LiveNode {
         let mut skip_data = false;
 
         let dispatch_result = loop {
-            let callbacks_pending = match drain_runner_callbacks(&metrics, metrics_start).await {
+            let callbacks_pending = match drain_runner_callbacks(metrics, metrics_start).await {
                 Ok(pending) => pending,
                 Err(e) => {
                     if self.state() == NodeState::Running {
@@ -1577,7 +1574,7 @@ impl LiveNode {
                     self.initiate_shutdown();
                 }
                 _ = stop_check_timer.tick(), if is_running => {
-                    if stop_handle.should_stop() {
+                    if self.handle.should_stop() {
                         log::info!("Received stop signal from handle");
                         self.initiate_shutdown();
                     } else if self.kernel.is_shutdown_requested() {
@@ -1603,7 +1600,7 @@ impl LiveNode {
                     if let Some(OrderReportTask::Pending { result, .. }) = order_report_task.take() {
                         order_report_task = self.apply_order_report_result(result, is_shutting_down);
                     }
-                    record_runner_maintenance(&metrics, maintenance_start, metrics_start);
+                    record_runner_maintenance(metrics, maintenance_start, metrics_start);
                 }
                 (result, maintenance_start) = OrderReportTask::collect(
                     &mut order_report_task,
@@ -1617,7 +1614,7 @@ impl LiveNode {
                         result,
                         exec_events_remaining: receivers.exec_evt.len(),
                     });
-                    record_runner_maintenance(&metrics, maintenance_start, metrics_start);
+                    record_runner_maintenance(metrics, maintenance_start, metrics_start);
                 }
                 result = async {
                     match position_report_task.as_mut() {
@@ -1650,7 +1647,7 @@ impl LiveNode {
                             );
                         }
                     }
-                    record_runner_maintenance(&metrics, maintenance_start, metrics_start);
+                    record_runner_maintenance(metrics, maintenance_start, metrics_start);
                 }
 
                 // Maintenance dispatcher (before event processing to avoid
@@ -1675,7 +1672,7 @@ impl LiveNode {
 
                     let mut now = dst::time::Instant::now();
 
-                    if recon_enabled && now >= recon_next {
+                    if recon_min_interval.is_some() && now >= recon_next {
                         let recon_intervals = ReconciliationCheckIntervals {
                             inflight: inflight_interval,
                             open: open_interval,
@@ -1726,7 +1723,7 @@ impl LiveNode {
                         prune_fills_next = now + prune_fills_interval;
                     }
 
-                    record_runner_maintenance(&metrics, maintenance_start, metrics_start);
+                    record_runner_maintenance(metrics, maintenance_start, metrics_start);
                 }
 
                 // Event processing branches. Exec commands and events are
@@ -1745,7 +1742,7 @@ impl LiveNode {
 
                     if dispatched {
                         record_runner_dispatch(
-                            &metrics,
+                            metrics,
                             SystemChannel::TimeEvents,
                             dispatch_start,
                             metrics_start,
@@ -1786,7 +1783,7 @@ impl LiveNode {
                         *exec_events_remaining -= 1;
                     }
                     record_runner_dispatch(
-                        &metrics,
+                        metrics,
                         SystemChannel::ExecEvents,
                         dispatch_start,
                         metrics_start,
@@ -1803,7 +1800,7 @@ impl LiveNode {
 
                     self.process_exec_command(cmd);
                     record_runner_dispatch(
-                        &metrics,
+                        metrics,
                         SystemChannel::ExecCommands,
                         dispatch_start,
                         metrics_start,
@@ -1829,7 +1826,7 @@ impl LiveNode {
                     }
 
                     record_runner_external_msgbus(
-                        &metrics,
+                        metrics,
                         external_msgbus_start,
                         metrics_start,
                     );
@@ -1845,7 +1842,7 @@ impl LiveNode {
                     }
                     AsyncRunner::dispatch_data_event(evt);
                     record_runner_dispatch(
-                        &metrics,
+                        metrics,
                         SystemChannel::DataEvents,
                         dispatch_start,
                         metrics_start,
@@ -1862,7 +1859,7 @@ impl LiveNode {
                     }
                     AsyncRunner::handle_data_command(cmd);
                     record_runner_dispatch(
-                        &metrics,
+                        metrics,
                         SystemChannel::DataCommands,
                         dispatch_start,
                         metrics_start,
@@ -1897,8 +1894,7 @@ impl LiveNode {
 
         let stop_result = self.finalize_stop().await;
 
-        let final_dispatch =
-            dispatch_result.and_then(|()| Self::drain_final_channels(&mut receivers));
+        let final_dispatch = dispatch_result.and_then(|()| Self::drain_final_channels(receivers));
 
         // Disconnection and the final pass can latch a failure after the clients disconnect
         self.stop_strategies_after_dispatch_failure();
