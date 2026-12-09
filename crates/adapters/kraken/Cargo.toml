@@ -22,6 +22,7 @@ crate-type = ["rlib"]
 [features]
 default = ["high-precision"]
 examples = [
+  "dep:nautilus-execution",
   "nautilus-live/node",
   "nautilus-network/transport-sockudo",
   "nautilus-trading/examples",
@@ -57,7 +58,6 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dependencies]
 nautilus-common = { workspace = true, features = ["live"] }
 nautilus-core = { workspace = true }
-nautilus-execution = { workspace = true }
 nautilus-live = { workspace = true }
 nautilus-model = { workspace = true }
 nautilus-network = { workspace = true, features = ["transport-sockudo"] }
@@ -90,6 +90,8 @@ tokio-tungstenite = { workspace = true }
 tokio-util = { workspace = true }
 ustr = { workspace = true }
 zeroize = { workspace = true }
+
+nautilus-execution = { workspace = true, optional = true }
 
 pyo3 = { workspace = true, optional = true }
 pyo3-async-runtimes = { workspace = true, optional = true }

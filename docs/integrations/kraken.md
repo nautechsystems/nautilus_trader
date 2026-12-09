@@ -653,29 +653,14 @@ reconciliation establish the order's state and cumulative fills.
 
 #### Order-update feed
 
+A working-order delta without a valid client order ID can match an earlier tracked delta by venue
+order ID. This lets a resting partial-fill update wait for the actual execution on the fills stream.
+After a terminal update or size reduction without a client order ID, later deltas without an ID
+for that order continue through reconciliation.
+
 The fills stream supplies terminal full fills, so the adapter skips `full_fill` removals. For other
-tracked cancellations, a full `is_cancel=true` delta closes the order once the order's real fills cover
-the delta's cumulative filled quantity: the fills that stream delivered and the fills the engine holds
-from reconciliation, such as a fill the stream missed. A fill the engine inferred from a status report
-does not count, and a fill the engine voided counts only for the quantity it still holds. Until then the
-cancellation waits, so it cannot overtake a real fill.
-
-A waiting cancellation reads the account's last 100 fills
-([`GET /fills`](https://docs.kraken.com/api-reference/historical-data/get-your-fills)) up to three
-times, two seconds apart, and sends any of the order's fills the stream did not deliver. Kraken
-documents no fee in that response, so such a fill carries zero commission unless the response
-includes `fee_paid`, and the stream's later copy of the fill is dropped as a duplicate. If the fills
-still do not cover the cancellation, the adapter logs an error and sends the delta's canceled status
-report with the client order ID. The engine infers the part of the cumulative filled quantity it
-does not hold as a fill at the order's limit price, then cancels the order. An order with no limit
-price, such as a stop-market order, is canceled without that fill. A stream fill that arrives after
-the order closed is sent as a fill report unless it was already sent.
-
-A delta identifies its order by the echoed client order ID or, when the echo is absent or not a valid ID,
-by its venue order ID if an earlier delta echoing a valid ID linked the two while the adapter tracked
-that order. A link made while the ID named no tracked order, such as an echo of an order another tool
-placed, is not used, since a later order can reuse the ID. Cancel-only messages and fills resolve the
-same way.
+tracked cancellations, a full `is_cancel=true` delta closes the order only after that stream accounts
+for the delta's cumulative filled quantity. Cancellation cannot overtake those fills.
 
 Untracked cancellations produce status reports, except for skipped `partial_fill` removals:
 

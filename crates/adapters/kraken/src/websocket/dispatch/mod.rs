@@ -71,15 +71,11 @@ const DEDUP_CAPACITY: usize = 10_000;
 
 /// A terminal open-orders removal whose fills have not all arrived yet.
 ///
-/// The venue's cumulative filled quantity on an `is_cancel=true` order delta is parked here until
-/// the order's real fills cover it, so cancellation of the remainder cannot overtake a real fill.
-/// The futures client looks up a fill that never arrives and, after a bounded number of lookups,
-/// hands the removal to reconciliation.
+/// The venue's cumulative filled quantity on an `is_cancel=true` order delta
+/// is parked here until the fills feed accounts it, so cancellation of the remainder
+/// cannot overtake its fills.
 #[derive(Clone, Debug)]
 pub struct PendingRemoval {
-    /// Canceled status report of the removal delta, naming the order, which the futures client
-    /// sends for reconciliation when its lookups do not recover the order's fills.
-    pub report: OrderStatusReport,
     /// Cumulative filled quantity reported by the venue on the removal delta.
     pub venue_filled: Quantity,
     /// Venue reason carried by the removal delta.
@@ -95,6 +91,7 @@ pub struct PendingRemoval {
 /// and no-op deltas (nothing changed) when a follow-up delta arrives.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeltaSnapshot {
+    pub venue_order_id: Option<VenueOrderId>,
     pub qty: Quantity,
     pub filled: Quantity,
     pub limit_price: Option<Decimal>,
@@ -103,12 +100,14 @@ pub struct DeltaSnapshot {
 
 impl DeltaSnapshot {
     pub(crate) fn new(
+        venue_order_id: VenueOrderId,
         qty: Quantity,
         filled: Quantity,
         limit_price: Option<Decimal>,
         stop_price: Option<Decimal>,
     ) -> Self {
         Self {
+            venue_order_id: Some(venue_order_id),
             qty,
             filled,
             limit_price,
@@ -296,22 +295,9 @@ pub struct WsDispatchState {
     /// Compared against `OrderIdentity::quantity` to decide when to clean up
     /// tracked state on a terminal fill.
     pub order_filled_qty: DashMap<ClientOrderId, Quantity>,
-    /// Real fills of each tracked futures order by trade ID, each with the quantity it holds: the
-    /// fills this stream sent and the fills the engine holds from any other source except an
-    /// inferred reconciliation fill, net of the fills the engine voided.
-    ///
-    /// Kept apart from `order_filled_qty`, which counts only the fills this stream sent. Not
-    /// evicted: an entry lives only while its order is tracked, and `cleanup_terminal` removes it.
-    real_fills: DashMap<ClientOrderId, AHashMap<TradeId, Quantity>>,
-    /// Venue order ID of each futures order a frame echoing its `cli_ord_id` named while the
-    /// order was tracked, so a frame without the echo applies to the order only under its own
-    /// venue order ID. Outlives terminal cleanup, like `filled_orders`; beyond `DEDUP_CAPACITY`
-    /// the links of untracked orders are dropped.
-    linked_venue_order_ids: DashMap<ClientOrderId, VenueOrderId>,
-    /// Terminal cancellations waiting for their fills, populated by the futures delta side of
-    /// dispatch and resolved by the fill side, by a fill the engine applies, or by the futures
-    /// client's fill recovery. Not evicted: each entry belongs to a tracked order and leaves at the
-    /// latest when the recovery ends.
+    /// Terminal cancellations waiting for their fills to be accounted,
+    /// populated by the futures delta side of dispatch and resolved by the
+    /// fill side.
     pub pending_removals: DashMap<ClientOrderId, PendingRemoval>,
     /// Trade IDs for which an `OrderFilled` event has been emitted.
     ///
@@ -378,8 +364,6 @@ impl Default for WsDispatchState {
             sent_prices: DashMap::new(),
             delta_snapshots: DashMap::new(),
             order_filled_qty: DashMap::new(),
-            real_fills: DashMap::new(),
-            linked_venue_order_ids: DashMap::new(),
             pending_removals: DashMap::new(),
             emitted_trades: Mutex::new(IndexSet::with_capacity(DEDUP_CAPACITY)),
             spot_order_shapes: Mutex::new(FifoCacheMap::new()),
@@ -401,6 +385,7 @@ impl WsDispatchState {
     /// Registers an order identity. Called by the execution client at order
     /// submission time, before any WebSocket events for the order can arrive.
     pub fn register_identity(&self, client_order_id: ClientOrderId, identity: OrderIdentity) {
+        self.delta_snapshots.remove(&client_order_id);
         self.order_identities.insert(client_order_id, identity);
     }
 
@@ -693,7 +678,6 @@ impl WsDispatchState {
         self.emitted_accepted.remove(client_order_id);
         self.emitted_triggered.remove(client_order_id);
         self.order_filled_qty.remove(client_order_id);
-        self.real_fills.remove(client_order_id);
         self.delta_snapshots.remove(client_order_id);
         self.pending_removals.remove(client_order_id);
         self.restored_orders.remove(client_order_id);
@@ -712,103 +696,10 @@ impl WsDispatchState {
         self.order_filled_qty.get(client_order_id).map(|r| *r)
     }
 
-    /// Records a fill this stream sent for a tracked order, unless the engine already reported the
-    /// quantity the trade holds.
-    pub fn record_sent_fill(
-        &self,
-        client_order_id: ClientOrderId,
-        trade_id: TradeId,
-        qty: Quantity,
-    ) {
-        self.real_fills
-            .entry(client_order_id)
-            .or_default()
-            .entry(trade_id)
-            .or_insert(qty);
-        self.forget_if_untracked(&self.real_fills, &client_order_id);
-    }
-
-    /// Records the real fills the engine holds for a tracked order, each with the quantity it
-    /// holds after the engine's voids.
-    pub fn record_held_fills(&self, client_order_id: ClientOrderId, fills: &[(TradeId, Quantity)]) {
-        if !self.order_identities.contains_key(&client_order_id) {
-            return;
-        }
-
-        self.real_fills
-            .entry(client_order_id)
-            .or_default()
-            .extend(fills.iter().copied());
-        self.forget_if_untracked(&self.real_fills, &client_order_id);
-    }
-
-    /// Returns the quantity the order's real fills hold, if it has any.
-    #[must_use]
-    pub fn real_filled_qty(&self, client_order_id: &ClientOrderId) -> Option<Quantity> {
-        self.real_fills
-            .get(client_order_id)
-            .and_then(|fills| fills.values().copied().reduce(|total, qty| total + qty))
-    }
-
-    /// Links a tracked futures order to the venue order ID a frame echoing its `cli_ord_id` names.
-    pub fn link_venue_order_id(
-        &self,
-        client_order_id: ClientOrderId,
-        venue_order_id: VenueOrderId,
-    ) {
-        if self.linked_venue_order_ids.get(&client_order_id).as_deref() == Some(&venue_order_id) {
-            return;
-        }
-
-        if self.linked_venue_order_ids.len() >= DEDUP_CAPACITY
-            && self
-                .clearing
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
-            self.linked_venue_order_ids
-                .retain(|cid, _| self.order_identities.contains_key(cid));
-            self.clearing.store(false, Ordering::Release);
-        }
-
-        self.linked_venue_order_ids
-            .insert(client_order_id, venue_order_id);
-    }
-
-    /// Returns whether a frame echoing the order's `cli_ord_id` last linked it to `order_id`.
-    #[must_use]
-    pub fn is_linked_to(&self, client_order_id: &ClientOrderId, order_id: &str) -> bool {
-        self.linked_venue_order_ids
-            .get(client_order_id)
-            .is_some_and(|venue_order_id| venue_order_id.as_str() == order_id)
-    }
-
-    /// Parks a terminal cancellation until the order's real fills cover its cumulative filled
-    /// quantity, returning whether the order had none parked.
-    pub fn insert_pending_removal(
-        &self,
-        client_order_id: ClientOrderId,
-        removal: PendingRemoval,
-    ) -> bool {
-        let parked = self
-            .pending_removals
-            .insert(client_order_id, removal)
-            .is_none();
-        self.forget_if_untracked(&self.pending_removals, &client_order_id);
-        parked
-    }
-
-    /// Returns the client order IDs of the parked removals.
-    #[must_use]
-    pub fn parked_removal_ids(&self) -> Vec<ClientOrderId> {
-        self.pending_removals.iter().map(|r| *r.key()).collect()
-    }
-
-    /// Takes the order's parked removal, covered or not.
-    pub fn take_pending_removal(&self, client_order_id: &ClientOrderId) -> Option<PendingRemoval> {
-        self.pending_removals
-            .remove(client_order_id)
-            .map(|(_, removal)| removal)
+    /// Parks a terminal cancellation until the fills feed accounts its cumulative filled quantity.
+    pub fn insert_pending_removal(&self, client_order_id: ClientOrderId, removal: PendingRemoval) {
+        self.evict_map_if_full(&self.pending_removals);
+        self.pending_removals.insert(client_order_id, removal);
     }
 
     /// Returns a clone of the parked removal for the order, if any.
@@ -819,18 +710,9 @@ impl WsDispatchState {
             .map(|r| r.clone())
     }
 
-    /// Takes the order's parked removal when its real fills cover the removal's cumulative filled
-    /// quantity.
-    ///
-    /// The fills feed and the engine's applied fills release removals from different threads, so
-    /// only the caller that takes the removal closes the order.
-    pub fn take_covered_removal(&self, client_order_id: &ClientOrderId) -> Option<PendingRemoval> {
-        self.pending_removals
-            .remove_if(client_order_id, |_, removal| {
-                self.real_filled_qty(client_order_id)
-                    .is_some_and(|filled| filled >= removal.venue_filled)
-            })
-            .map(|(_, removal)| removal)
+    /// Removes the parked removal for the order, if any.
+    pub fn remove_pending_removal(&self, client_order_id: &ClientOrderId) {
+        self.pending_removals.remove(client_order_id);
     }
 
     /// Records the latest delta snapshot for a tracked order. Used by the
@@ -976,18 +858,6 @@ impl WsDispatchState {
         {
             set.clear();
             self.clearing.store(false, Ordering::Release);
-        }
-    }
-
-    /// Drops the order's entry from `map` when the order left dispatch while the caller recorded
-    /// it, as `cleanup_terminal` on another thread can.
-    fn forget_if_untracked<V>(
-        &self,
-        map: &DashMap<ClientOrderId, V>,
-        client_order_id: &ClientOrderId,
-    ) {
-        if !self.order_identities.contains_key(client_order_id) {
-            map.remove(client_order_id);
         }
     }
 
@@ -1357,13 +1227,17 @@ mod tests {
         state.register_identity(cid, make_identity());
         state.insert_accepted(cid);
         state.record_filled_qty(cid, Quantity::from("0.0001"));
-        state.record_sent_fill(cid, TradeId::new("T-1"), Quantity::from("0.0001"));
-        state.link_venue_order_id(cid, VenueOrderId::new("V-1"));
-        state.insert_pending_removal(cid, removal("V-1", "0.0002"));
+        state.insert_pending_removal(
+            cid,
+            PendingRemoval {
+                venue_filled: Quantity::from("0.0001"),
+                reason: Some("partial_fill".to_string()),
+                ts_event: UnixNanos::default(),
+            },
+        );
 
         assert!(state.lookup_identity(&cid).is_some());
         assert!(state.emitted_accepted.contains(&cid));
-        assert!(state.real_filled_qty(&cid).is_some());
         assert!(state.pending_removal(&cid).is_some());
 
         state.cleanup_terminal(&cid);
@@ -1371,151 +1245,7 @@ mod tests {
         assert!(state.lookup_identity(&cid).is_none());
         assert!(!state.emitted_accepted.contains(&cid));
         assert!(state.previous_filled_qty(&cid).is_none());
-        assert!(state.real_filled_qty(&cid).is_none());
         assert!(state.pending_removal(&cid).is_none());
-        assert!(state.is_linked_to(&cid, "V-1"));
-    }
-
-    /// An order's real fills hold one quantity per trade: the engine's quantity for a trade
-    /// replaces the one this stream sent, as when the engine voids the fill, and a fill sent for a
-    /// trade the engine already reported keeps the engine's quantity.
-    #[rstest]
-    fn test_real_fills_hold_the_engine_quantity_of_each_trade() {
-        let state = WsDispatchState::new();
-        let cid = ClientOrderId::new("uuid-real");
-        state.register_identity(cid, make_identity());
-
-        state.record_sent_fill(cid, TradeId::new("T-1"), Quantity::from("0.0002"));
-        state.record_held_fills(
-            cid,
-            &[
-                (TradeId::new("T-1"), Quantity::from("0.0002")),
-                (TradeId::new("T-2"), Quantity::from("0.0001")),
-            ],
-        );
-        assert_eq!(state.real_filled_qty(&cid), Some(Quantity::from("0.0003")));
-
-        state.record_held_fills(cid, &[(TradeId::new("T-1"), Quantity::from("0.0000"))]);
-        state.record_sent_fill(cid, TradeId::new("T-1"), Quantity::from("0.0002"));
-        assert_eq!(state.real_filled_qty(&cid), Some(Quantity::from("0.0001")));
-    }
-
-    /// Real fills and a parked removal are recorded only for a tracked order.
-    #[rstest]
-    fn test_untracked_order_records_no_real_fills_or_removal() {
-        let state = WsDispatchState::new();
-        let cid = ClientOrderId::new("uuid-untracked");
-
-        state.record_sent_fill(cid, TradeId::new("T-1"), Quantity::from("0.0001"));
-        state.record_held_fills(cid, &[(TradeId::new("T-2"), Quantity::from("0.0001"))]);
-        state.insert_pending_removal(cid, removal("V-1", "0.0002"));
-
-        assert!(state.real_filled_qty(&cid).is_none());
-        assert!(state.pending_removal(&cid).is_none());
-    }
-
-    /// A tracked order keeps its real fills and its parked removal however many other tracked
-    /// orders hold them.
-    #[rstest]
-    fn test_tracked_order_keeps_real_fills_and_removal_beyond_capacity() {
-        let state = WsDispatchState::new();
-        let first = ClientOrderId::new("uuid-0");
-
-        for i in 0..=DEDUP_CAPACITY {
-            let cid = ClientOrderId::new(format!("uuid-{i}").as_str());
-            state.register_identity(cid, make_identity());
-            state.record_sent_fill(cid, TradeId::new("T-1"), Quantity::from("0.0001"));
-            state.insert_pending_removal(cid, removal("V-1", "0.0002"));
-        }
-
-        assert_eq!(
-            state.real_filled_qty(&first),
-            Some(Quantity::from("0.0001"))
-        );
-        assert!(state.pending_removal(&first).is_some());
-    }
-
-    /// Beyond capacity a link outlives only while its order is tracked.
-    #[rstest]
-    fn test_tracked_order_keeps_its_link_beyond_capacity() {
-        let state = WsDispatchState::new();
-        let tracked = ClientOrderId::new("uuid-tracked");
-        state.register_identity(tracked, make_identity());
-        state.link_venue_order_id(tracked, VenueOrderId::new("V-tracked"));
-
-        for i in 0..DEDUP_CAPACITY {
-            let cid = ClientOrderId::new(format!("uuid-{i}").as_str());
-            state.link_venue_order_id(cid, VenueOrderId::new(format!("V-{i}").as_str()));
-        }
-
-        assert!(state.is_linked_to(&tracked, "V-tracked"));
-        assert!(!state.is_linked_to(&ClientOrderId::new("uuid-0"), "V-0"));
-    }
-
-    /// An order is linked only to the venue order ID the latest echoing frame named.
-    #[rstest]
-    fn test_link_venue_order_id_keeps_the_latest_link() {
-        let state = WsDispatchState::new();
-        let cid = ClientOrderId::new("uuid-linked");
-
-        assert!(!state.is_linked_to(&cid, "V-1"));
-
-        state.link_venue_order_id(cid, VenueOrderId::new("V-1"));
-        assert!(state.is_linked_to(&cid, "V-1"));
-
-        state.link_venue_order_id(cid, VenueOrderId::new("V-2"));
-        assert!(!state.is_linked_to(&cid, "V-1"));
-        assert!(state.is_linked_to(&cid, "V-2"));
-    }
-
-    /// A parked removal is taken only once the order's real fills cover the venue's cumulative
-    /// filled quantity, and only once.
-    #[rstest]
-    #[case::below("0.0003", false)]
-    #[case::equal("0.0004", true)]
-    #[case::above("0.0005", true)]
-    fn test_take_covered_removal_takes_only_a_covered_removal(
-        #[case] filled: &str,
-        #[case] taken: bool,
-    ) {
-        let state = WsDispatchState::new();
-        let cid = ClientOrderId::new("uuid-covered");
-        state.register_identity(cid, make_identity());
-        state.insert_pending_removal(cid, removal("V-1", "0.0004"));
-        state.record_held_fills(cid, &[(TradeId::new("T-1"), Quantity::from(filled))]);
-
-        let first = state.take_covered_removal(&cid);
-        let second = state.take_covered_removal(&cid);
-
-        assert_eq!(first.is_some(), taken);
-        assert!(second.is_none());
-        assert_eq!(state.pending_removal(&cid).is_some(), !taken);
-    }
-
-    fn removal(venue_order_id: &str, venue_filled: &str) -> PendingRemoval {
-        let identity = make_identity();
-        let report = OrderStatusReport::new(
-            AccountId::new("KRAKEN-001"),
-            identity.instrument_id,
-            None,
-            VenueOrderId::new(venue_order_id),
-            Some(identity.order_side),
-            identity.order_type,
-            TimeInForce::Gtc,
-            OrderStatus::Canceled,
-            identity.quantity,
-            Quantity::from(venue_filled),
-            UnixNanos::default(),
-            UnixNanos::default(),
-            UnixNanos::default(),
-            None,
-        );
-        PendingRemoval {
-            report,
-            venue_filled: Quantity::from(venue_filled),
-            reason: Some("cancelled_by_user".to_string()),
-            ts_event: UnixNanos::default(),
-        }
     }
 
     fn btc_usdt() -> InstrumentAny {
