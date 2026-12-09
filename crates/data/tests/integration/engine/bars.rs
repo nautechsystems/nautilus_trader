@@ -1430,3 +1430,57 @@ fn test_request_time_bar_boundary_replays_warmup_before_final_close(
     assert_eq!(bars, vec![expected, historical]);
     assert_eq!(saver.get_messages(), vec![expected]);
 }
+
+#[rstest]
+fn test_self_referencing_composite_subscription_after_stop(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let instrument_id = audusd_sim.id;
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+
+    let mut engine = DataEngine::new(
+        Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+        Rc::clone(&cache),
+        None,
+    );
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::clone(&clock),
+        Rc::clone(&cache),
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut engine,
+    );
+    let bar_type =
+        BarType::from(format!("{instrument_id}-1-MINUTE-LAST-INTERNAL@1-MINUTE-INTERNAL").as_str());
+
+    engine.stop();
+    engine.execute(DataCommand::Subscribe(SubscribeCommand::Bars(
+        SubscribeBars::new(
+            bar_type,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ),
+    )));
+
+    assert_eq!(clock.borrow().timer_count(), 0);
+
+    engine.start();
+
+    assert_eq!(clock.borrow().timer_count(), 1);
+}

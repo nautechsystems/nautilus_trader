@@ -989,9 +989,17 @@ impl DataEngine {
                 aggregator.borrow_mut().set_aggregator_weak(aggregator_weak);
             } else {
                 aggregator.borrow_mut().set_clock(Rc::clone(&self.clock));
-                aggregator
-                    .borrow_mut()
-                    .start_timer(Some(Rc::clone(aggregator)));
+
+                // A stopped engine re-arms live timers in `start`, but time bar source cycle
+                // detection still needs the self-reference that starting the timer would set
+                if self.is_stopped {
+                    let aggregator_weak = Rc::downgrade(aggregator);
+                    aggregator.borrow_mut().set_aggregator_weak(aggregator_weak);
+                } else {
+                    aggregator
+                        .borrow_mut()
+                        .start_timer(Some(Rc::clone(aggregator)));
+                }
             }
         }
 
