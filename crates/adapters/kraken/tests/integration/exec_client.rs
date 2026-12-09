@@ -13176,13 +13176,16 @@ async fn test_spot_held_cancel_survives_an_amend_confirmation_or_a_partial_fill(
 /// it pending cancel until its `canceled` frame closes it. When no frame states its quantity, the
 /// trade goes with its frame's report, from which alone the engine, holding no venue order ID for
 /// the order, would infer the fill again; the engine then applies the quantity the report states,
-/// as for any report of a quote-sized order, which closes the order as filled.
+/// as for any report of a quote-sized order, which closes the order as filled. A trade frame that
+/// fails to parse leaves the engine to infer the fill from the report alone, once.
 #[rstest]
-#[case::quantity_stated(Some(dec!(1.0)))]
-#[case::quantity_unstated(None)]
+#[case::quantity_stated(Some(dec!(1.0)), true)]
+#[case::quantity_unstated(None, true)]
+#[case::trade_unparsed(None, false)]
 #[tokio::test]
 async fn test_spot_held_quote_market_buy_counts_its_trade_once_without_its_acceptance(
     #[case] order_qty: Option<Decimal>,
+    #[case] trade_parsed: bool,
 ) {
     let (mut harness, state, _addr, instrument) = rest_txid_node().await;
     let order = rest_order(&harness, &instrument, true);
@@ -13193,8 +13196,14 @@ async fn test_spot_held_quote_market_buy_counts_its_trade_once_without_its_accep
     let [pending_new, _] = quote_market_buy_placement_frames(&instrument, "O-REST", order_qty);
     state.ws_message_tx.send(pending_new).unwrap();
     harness.pump_for(Duration::from_millis(300)).await;
-    let trade = quote_market_buy_trade(&instrument, dec!(0.4), dec!(0.4));
-    state.ws_message_tx.send(trade).unwrap();
+    let mut trade: Value =
+        serde_json::from_str(&quote_market_buy_trade(&instrument, dec!(0.4), dec!(0.4))).unwrap();
+
+    if !trade_parsed {
+        let exec = trade["data"][0].as_object_mut().unwrap();
+        assert!(exec.remove("last_price").is_some());
+    }
+    state.ws_message_tx.send(trade.to_string()).unwrap();
     harness.pump_for(Duration::from_millis(500)).await;
     let canceled = naming_rest_txid(&captured_restored_order_frame(4, |exec| {
         exec["cum_qty"] = json!(0.4);
@@ -13221,15 +13230,12 @@ async fn test_spot_held_quote_market_buy_counts_its_trade_once_without_its_accep
             acceptances(&cached),
             event_types(&cached).split_off(2),
             cached.filled_qty().as_decimal(),
-            cached.trade_ids().into_iter().copied().collect::<Vec<_>>(),
+            cached.trade_ids().len(),
+            cached
+                .trade_ids()
+                .contains(&&TradeId::from(RESTORED_TRADE_ID)),
         ),
-        (
-            status,
-            vec![],
-            events,
-            dec!(0.4),
-            vec![TradeId::from(RESTORED_TRADE_ID)],
-        ),
+        (status, vec![], events, dec!(0.4), 1, trade_parsed,),
         "{:?}",
         harness.routed(),
     );

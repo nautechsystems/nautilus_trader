@@ -339,7 +339,8 @@ fn execution_inner(
 /// Sends the engine the trade of an untracked order whose acceptance dispatch holds together with
 /// the frame's report of the order. The engine holds such an order pending a command without its
 /// venue order ID, so from the report alone it would infer the fill, which the trade's own report
-/// would then add again.
+/// would then add again. A trade that fails to parse leaves the report to go alone, from which the
+/// engine infers the fill once.
 fn route_held_fill(
     exec: &KrakenWsExecutionData,
     report: OrderStatusReport,
@@ -353,6 +354,8 @@ fn route_held_fill(
         Ok(fill) => fill,
         Err(e) => {
             log::error!("Failed to parse fill report: {e}");
+            emitter.send_order_status_report(report);
+            state.record_untracked_spot_ack(&exec.order_id, UntrackedSpotAck::Stream);
             return;
         }
     };
