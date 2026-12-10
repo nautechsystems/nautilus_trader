@@ -30,7 +30,7 @@ use nautilus_model::{
     events::{
         OrderAccepted, OrderCanceled, OrderEventAny, OrderExpired, OrderTriggered, OrderUpdated,
     },
-    identifiers::{AccountId, ClientOrderId, InstrumentId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     reports::{FillReport, OrderStatusReport},
     types::{Price, Quantity},
@@ -39,7 +39,7 @@ use rust_decimal::Decimal;
 use ustr::Ustr;
 
 use super::{
-    OrderIdentity, StartupReadFill, WsDispatchState, ensure_accepted_emitted,
+    OrderIdentity, StartupReadFill, UnlinkedCloses, WsDispatchState, ensure_accepted_emitted,
     fill_report_to_order_filled, resolve_client_order_id,
 };
 use crate::{
@@ -71,6 +71,8 @@ pub fn execution(
     account_id: AccountId,
     ts_init: UnixNanos,
 ) {
+    let mut unlinked_closes = state.unlinked_closes.lock();
+
     if let Some(order_type) = exec.order_type {
         state.record_venue_order_type(&exec.order_id, order_type);
     }
@@ -78,6 +80,7 @@ pub fn execution(
     execution_inner(
         exec,
         state,
+        &mut unlinked_closes,
         emitter,
         instruments,
         truncated_id_map,
@@ -95,6 +98,40 @@ pub fn execution(
         state.forget_order_client_id(&exec.order_id);
         state.forget_spot_order_shape(&exec.order_id);
         state.forget_venue_order_type(&exec.order_id);
+    }
+}
+
+/// Links a venue order to the submitted order its REST reply names, and dispatches the venue
+/// order's terminal frame if the stream delivered that first.
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn link_submitted_order(
+    venue_order_id: VenueOrderId,
+    client_order_id: ClientOrderId,
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    instruments: &Arc<AtomicMap<InstrumentId, InstrumentAny>>,
+    truncated_id_map: &Arc<AtomicMap<String, ClientOrderId>>,
+    order_qty_cache: &Arc<AtomicMap<String, Decimal>>,
+    account_id: AccountId,
+    ts_init: UnixNanos,
+) {
+    let close = {
+        let mut unlinked_closes = state.unlinked_closes.lock();
+        state.cache_submitted_order(venue_order_id, client_order_id);
+        unlinked_closes.remove(&venue_order_id.to_string())
+    };
+
+    if let Some(exec) = close {
+        execution(
+            &exec,
+            state,
+            emitter,
+            instruments,
+            truncated_id_map,
+            order_qty_cache,
+            account_id,
+            ts_init,
+        );
     }
 }
 
@@ -120,6 +157,7 @@ pub(crate) fn resolves_to_tracked_order(
 fn execution_inner(
     exec: &KrakenWsExecutionData,
     state: &WsDispatchState,
+    unlinked_closes: &mut UnlinkedCloses,
     emitter: &ExecutionEventEmitter,
     instruments: &Arc<AtomicMap<InstrumentId, InstrumentAny>>,
     truncated_id_map: &Arc<AtomicMap<String, ClientOrderId>>,
@@ -154,6 +192,13 @@ fn execution_inner(
                     exec.exec_type,
                     exec.order_id
                 );
+
+                // Only a close waits for the REST reply: an acceptance dispatched that late would
+                // end a cancel or amend sent since
+                if is_terminal_exec_type(exec.exec_type) {
+                    unlinked_closes.insert(exec.order_id.clone(), Box::new(exec.clone()));
+                }
+
                 return;
             }
         },
@@ -1142,6 +1187,8 @@ pub fn is_terminal_exec_type(exec_type: KrakenExecType) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
+
     use ahash::AHashMap;
     use nautilus_common::messages::ExecutionEvent;
     use nautilus_core::time::get_atomic_clock_realtime;
@@ -2154,6 +2201,207 @@ mod tests {
             state.lookup_identity(&cid).unwrap().quantity,
             Quantity::from("2.0")
         );
+    }
+
+    /// Dispatch state tracking `cid`, a SELL of 1.0 submitted over REST and not yet accepted.
+    fn submitted_state(cid: ClientOrderId) -> WsDispatchState {
+        let state = WsDispatchState::new();
+        register_submitted(&state, cid);
+        state
+    }
+
+    fn register_submitted(state: &WsDispatchState, cid: ClientOrderId) {
+        state.register_identity(
+            cid,
+            OrderIdentity {
+                strategy_id: StrategyId::new("S-001"),
+                instrument_id: InstrumentId::from("BTC/USDT.KRAKEN"),
+                order_side: OrderSide::Sell,
+                order_type: OrderType::Limit,
+                quantity: Quantity::from("1.0"),
+            },
+        );
+    }
+
+    /// Links `order_id` to `cid`, as the REST reply of its submission does.
+    fn reply(
+        order_id: &str,
+        cid: ClientOrderId,
+        state: &WsDispatchState,
+        emitter: &ExecutionEventEmitter,
+    ) {
+        link_submitted_order(
+            VenueOrderId::new(order_id),
+            cid,
+            state,
+            emitter,
+            &instruments(),
+            &Arc::new(AtomicMap::new()),
+            &Arc::new(AtomicMap::new()),
+            AccountId::from("KRAKEN-001"),
+            UnixNanos::default(),
+        );
+    }
+
+    /// A frame of `order_id` stating neither its symbol nor its client order ID.
+    fn sparse_frame(order_id: &str, exec_type: &str, cum_qty: f64) -> KrakenWsExecutionData {
+        serde_json::from_value(json!({
+            "order_id": order_id,
+            "exec_type": exec_type,
+            "order_status": exec_type,
+            "cum_qty": cum_qty,
+            "cum_cost": cum_qty * 26599.9,
+            "timestamp": "2026-01-01T00:00:03.000000Z",
+        }))
+        .unwrap()
+    }
+
+    /// The status `event` carries for `cid` under `order_id`, with any filled quantity.
+    fn outcome(
+        event: &ExecutionEvent,
+        cid: ClientOrderId,
+        order_id: &str,
+    ) -> (OrderStatus, Option<Quantity>) {
+        match event {
+            ExecutionEvent::Order(event) => {
+                assert_eq!(event.client_order_id(), cid);
+                assert_eq!(event.venue_order_id(), Some(VenueOrderId::new(order_id)));
+                let status = match event {
+                    OrderEventAny::Accepted(_) => OrderStatus::Accepted,
+                    OrderEventAny::Canceled(_) => OrderStatus::Canceled,
+                    OrderEventAny::Expired(_) => OrderStatus::Expired,
+                    _ => panic!("unexpected event: {event:?}"),
+                };
+                (status, None)
+            }
+            ExecutionEvent::Report(ExecutionReport::Order(report)) => {
+                assert_eq!(report.client_order_id, Some(cid));
+                assert_eq!(report.venue_order_id, VenueOrderId::new(order_id));
+                (report.order_status, Some(report.filled_qty))
+            }
+            _ => panic!("unexpected event: {event:?}"),
+        }
+    }
+
+    /// A submitted order whose only frame is a sparse close closes the same whether the frame or the
+    /// REST reply comes first, and leaves no link behind.
+    #[rstest]
+    #[case::canceled("canceled", 0.0, &[(OrderStatus::Accepted, None), (OrderStatus::Canceled, None)])]
+    #[case::expired("expired", 0.0, &[(OrderStatus::Accepted, None), (OrderStatus::Expired, None)])]
+    #[case::canceled_after_a_fill("canceled", 0.4, &[(OrderStatus::Canceled, Some(Quantity::from("0.4")))])]
+    #[case::filled("filled", 1.0, &[(OrderStatus::Filled, Some(Quantity::from("1.0")))])]
+    fn test_sparse_close_and_rest_reply_settle_in_either_order(
+        #[case] exec_type: &str,
+        #[case] cum_qty: f64,
+        #[case] expected: &[(OrderStatus, Option<Quantity>)],
+        #[values(false, true)] reply_first: bool,
+    ) {
+        let (emitter, mut rx) = emitter(true);
+        let cid = ClientOrderId::new("O-SUBMITTED");
+        let state = submitted_state(cid);
+        let close = sparse_frame(VENUE_ORDER_ID, exec_type, cum_qty);
+
+        if reply_first {
+            reply(VENUE_ORDER_ID, cid, &state, &emitter);
+            assert!(drain(&mut rx).is_empty());
+            dispatch(&close, &state, &emitter);
+        } else {
+            dispatch(&close, &state, &emitter);
+            assert!(drain(&mut rx).is_empty());
+            reply(VENUE_ORDER_ID, cid, &state, &emitter);
+        }
+
+        let outcomes: Vec<_> = drain(&mut rx)
+            .iter()
+            .map(|event| outcome(event, cid, VENUE_ORDER_ID))
+            .collect();
+        assert_eq!(outcomes, expected);
+        assert_eq!(state.lookup_order_client_id(VENUE_ORDER_ID), None);
+        assert!(state.lookup_identity(&cid).is_none());
+        assert!(state.unlinked_closes.lock().is_empty());
+    }
+
+    /// The order takes no acceptance from a sparse frame that preceded its REST reply, which could
+    /// end a cancel or amend sent since.
+    #[rstest]
+    fn test_rest_reply_dispatches_no_sparse_frame_of_an_open_order() {
+        let (emitter, mut rx) = emitter(true);
+        let cid = ClientOrderId::new("O-SUBMITTED");
+        let state = submitted_state(cid);
+
+        dispatch(&sparse_frame(VENUE_ORDER_ID, "new", 0.0), &state, &emitter);
+        reply(VENUE_ORDER_ID, cid, &state, &emitter);
+
+        assert!(drain(&mut rx).is_empty());
+        assert_eq!(state.lookup_order_client_id(VENUE_ORDER_ID), Some(cid));
+    }
+
+    #[rstest]
+    fn test_rest_reply_takes_only_the_sparse_close_of_its_order() {
+        let (emitter, mut rx) = emitter(true);
+        let state = WsDispatchState::new();
+        let orders = [("V-1", "O-1"), ("V-2", "O-2")].map(|(vid, cid)| {
+            let cid = ClientOrderId::new(cid);
+            register_submitted(&state, cid);
+            dispatch(&sparse_frame(vid, "canceled", 0.0), &state, &emitter);
+            (vid, cid)
+        });
+
+        for (vid, cid) in orders {
+            reply(vid, cid, &state, &emitter);
+            let outcomes: Vec<_> = drain(&mut rx)
+                .iter()
+                .map(|event| outcome(event, cid, vid))
+                .collect();
+            assert_eq!(
+                outcomes,
+                [(OrderStatus::Accepted, None), (OrderStatus::Canceled, None)]
+            );
+        }
+    }
+
+    /// The stream task and the REST task run in parallel, so neither may act between the other's
+    /// lookup and its cleanup or link.
+    #[rstest]
+    fn test_sparse_close_and_rest_reply_settle_when_concurrent() {
+        const ORDERS: usize = 2_000;
+
+        let (emitter, mut rx) = emitter(true);
+        let state = WsDispatchState::new();
+        let cids: Vec<_> = (0..ORDERS)
+            .map(|i| ClientOrderId::new(format!("O-{i}")))
+            .collect();
+
+        for cid in &cids {
+            register_submitted(&state, *cid);
+        }
+
+        let closes: Vec<_> = (0..ORDERS)
+            .map(|i| sparse_frame(&format!("V-{i}"), "canceled", 0.0))
+            .collect();
+        let turn = Barrier::new(2);
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for close in &closes {
+                    turn.wait();
+                    dispatch(close, &state, &emitter);
+                }
+            });
+
+            for (i, cid) in cids.iter().enumerate() {
+                turn.wait();
+                reply(&format!("V-{i}"), *cid, &state, &emitter);
+            }
+        });
+
+        let canceled = drain(&mut rx)
+            .iter()
+            .filter(|event| matches!(event, ExecutionEvent::Order(OrderEventAny::Canceled(_))))
+            .count();
+        assert_eq!(canceled, ORDERS);
+        assert!(state.order_client_id_cache.is_empty());
+        assert!(state.order_identities.is_empty());
     }
 
     #[rstest]

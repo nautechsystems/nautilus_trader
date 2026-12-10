@@ -65,9 +65,12 @@ use parking_lot::Mutex;
 use rust_decimal::Decimal;
 use spot::SpotOrderShape;
 
-use crate::common::enums::KrakenOrderType;
+use crate::{common::enums::KrakenOrderType, websocket::spot_v2::messages::KrakenWsExecutionData};
 
 const DEDUP_CAPACITY: usize = 10_000;
+
+/// Terminal spot frames whose symbol is unknown, keyed by venue `order_id`.
+type UnlinkedCloses = FifoCacheMap<String, Box<KrakenWsExecutionData>, DEDUP_CAPACITY>;
 
 /// A terminal open-orders removal whose fills have not all arrived yet.
 ///
@@ -313,6 +316,12 @@ pub struct WsDispatchState {
     /// its `filled`, `canceled` or `expired` frame. Beyond `DEDUP_CAPACITY` the oldest entry is evicted, and that order's later
     /// frames are reported from what they state.
     spot_order_shapes: Mutex<FifoCacheMap<String, SpotOrderShape, DEDUP_CAPACITY>>,
+    /// Terminal spot frames whose symbol dispatch could not resolve, kept for the REST reply that
+    /// links their order.
+    ///
+    /// Spot dispatch holds this lock through each frame, and a REST reply while it links its order,
+    /// so such a frame either resolves through the link or is kept for it.
+    unlinked_closes: Mutex<UnlinkedCloses>,
     /// The client's startup read, open from connect until the client's startup mass status takes
     /// it, or a failed mass status or a trading command, which the trader sends only after startup
     /// reconciliation, ends it. The node holds the stream's events back while it reconciles, so a
@@ -367,6 +376,7 @@ impl Default for WsDispatchState {
             pending_removals: DashMap::new(),
             emitted_trades: Mutex::new(IndexSet::with_capacity(DEDUP_CAPACITY)),
             spot_order_shapes: Mutex::new(FifoCacheMap::new()),
+            unlinked_closes: Mutex::new(FifoCacheMap::new()),
             startup_read: Mutex::new(StartupReadState::default()),
             connect_snapshot: AtomicBool::new(false),
             venue_order_types: DashMap::new(),
