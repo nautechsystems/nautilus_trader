@@ -1073,10 +1073,13 @@ impl ExecutionEngine {
     /// authoritative fills accept submitted orders but defer fill-dependent status transitions when
     /// the report has missing executions.
     ///
-    /// When the order is not found in cache, creates an external order from the report.
-    /// Orders requiring authoritative fills are created and accepted while their fills and dependent
-    /// status transitions remain pending. This handles exchange-generated orders (liquidation, ADL,
-    /// settlement) that were not submitted locally.
+    /// Restores recently purged orders with their original state and trades. Defers reports
+    /// for orders identified by position fills alone.
+    ///
+    /// Creates an external order when neither the cache nor retained history identifies the order.
+    /// When the client requires authoritative fills, accepts the order and defers its fills and
+    /// dependent status transitions. This includes exchange-generated orders such as
+    /// liquidations, ADL, and settlements.
     pub fn reconcile_order_status_report(&mut self, report: &OrderStatusReport) {
         self.handle_order_status_report(report, false);
     }
@@ -1087,20 +1090,15 @@ impl ExecutionEngine {
             report,
         );
 
-        let cache = self.cache.borrow();
-
-        let order = report
-            .client_order_id
-            .and_then(|id| cache.order(&id).map(|o| o.clone()))
-            .or_else(|| {
-                cache
-                    .client_order_id(&report.venue_order_id)
-                    .and_then(|cid| cache.order(cid).map(|o| o.clone()))
-            });
-
-        let instrument = cache.instrument(&report.instrument_id).cloned();
-
-        drop(cache);
+        let Ok((order, instrument)) = self.resolve_order_for_report(
+            report.client_order_id,
+            report.venue_order_id,
+            report.account_id,
+            report.instrument_id,
+            is_snapshot,
+        ) else {
+            return;
+        };
 
         if let Some(order) = order {
             self.reconcile_cached_order_status(&order, report, instrument.as_ref(), is_snapshot);
@@ -1109,6 +1107,41 @@ impl ExecutionEngine {
         } else {
             self.create_external_order(report, instrument.as_ref());
         }
+    }
+
+    fn resolve_order_for_report(
+        &self,
+        client_order_id: Option<ClientOrderId>,
+        venue_order_id: VenueOrderId,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        is_snapshot: bool,
+    ) -> Result<(Option<OrderAny>, Option<InstrumentAny>), ()> {
+        let mut cache = self.cache.borrow_mut();
+
+        let order = if is_snapshot {
+            client_order_id
+                .and_then(|id| cache.order_owned(&id))
+                .or_else(|| {
+                    cache
+                        .client_order_id(&venue_order_id)
+                        .and_then(|id| cache.order_owned(id))
+                })
+        } else {
+            cache
+                .order_for_runtime_report(
+                    client_order_id,
+                    venue_order_id,
+                    account_id,
+                    instrument_id,
+                )
+                .map_err(|e| {
+                    log::warn!("Deferring runtime reconciliation for {venue_order_id}: {e}");
+                })?
+        };
+
+        let instrument = cache.instrument(&instrument_id).cloned();
+        Ok((order, instrument))
     }
 
     fn reconcile_cached_order_status(
@@ -1592,15 +1625,21 @@ impl ExecutionEngine {
     /// if the fill is not a duplicate and won't cause an overfill. When `allow_overfills` is
     /// disabled and the execution client allows a reconciliation overfill, the engine raises
     /// the order quantity to the filled quantity plus this fill before applying it. An already
-    /// filled order is not raised by this policy. When the order is not in cache, an external order is
-    /// bootstrapped from the fill so that venue-initiated closures (e.g. Hyperliquid
-    /// liquidations) that arrive without a companion order status report still update the
-    /// local position. The bootstrapped order's quantity can grow with each distinct fill,
-    /// even after it is filled.
+    /// filled order is not raised by this policy.
+    ///
+    /// Restores recently purged orders with their original state and trades. Defers the fill
+    /// when only position fills identify the order or the report conflicts with a known order.
+    /// Creates an external order from an unidentified fill so venue-initiated closures
+    /// such as Hyperliquid liquidations can update the local position without a status report.
+    /// The external order's quantity can grow with each distinct fill, even after it is filled.
     ///
     /// Replayed fills update their orders only when a cached synthetic correction already covers
     /// them. Standalone reports check all strategies for the instrument and account.
     pub fn reconcile_fill_report(&mut self, report: &FillReport) {
+        self.handle_fill_report(report, false);
+    }
+
+    fn handle_fill_report(&mut self, report: &FillReport, is_snapshot: bool) {
         msgbus::publish_any(
             MessagingSwitchboard::reconciliation_raw_fill_report_topic(),
             report,
@@ -1611,20 +1650,15 @@ impl ExecutionEngine {
             return;
         }
 
-        let cache = self.cache.borrow();
-
-        let order = report
-            .client_order_id
-            .and_then(|id| cache.order(&id).map(|o| o.clone()))
-            .or_else(|| {
-                cache
-                    .client_order_id(&report.venue_order_id)
-                    .and_then(|cid| cache.order(cid).map(|o| o.clone()))
-            });
-
-        let instrument = cache.instrument(&report.instrument_id).cloned();
-
-        drop(cache);
+        let Ok((order, instrument)) = self.resolve_order_for_report(
+            report.client_order_id,
+            report.venue_order_id,
+            report.account_id,
+            report.instrument_id,
+            is_snapshot,
+        ) else {
+            return;
+        };
 
         let Some(instrument) = instrument else {
             log::debug!(
@@ -1755,6 +1789,8 @@ impl ExecutionEngine {
     /// Adapters use this to emit ADL / liquidation / settlement events without
     /// losing real fill metadata.
     ///
+    /// Uses the same purged-order restoration rules as [`Self::reconcile_order_status_report`].
+    ///
     /// A decrease in cumulative filled quantity voids retained fills only for
     /// [`OrderStatus::Voided`] reports. Authoritative snapshot corrections use
     /// [`Self::reconcile_execution_mass_status`].
@@ -1778,17 +1814,15 @@ impl ExecutionEngine {
             msgbus::publish_any(fill_report_topic, fill);
         }
 
-        let cache = self.cache.borrow();
-        let order = report
-            .client_order_id
-            .and_then(|id| cache.order(&id).map(|o| o.clone()))
-            .or_else(|| {
-                cache
-                    .client_order_id(&report.venue_order_id)
-                    .and_then(|cid| cache.order(cid).map(|o| o.clone()))
-            });
-        let instrument = cache.instrument(&report.instrument_id).cloned();
-        drop(cache);
+        let Ok((order, instrument)) = self.resolve_order_for_report(
+            report.client_order_id,
+            report.venue_order_id,
+            report.account_id,
+            report.instrument_id,
+            is_snapshot,
+        ) else {
+            return;
+        };
 
         if order.is_none()
             && needs_external_order_price_placeholder(report)
@@ -1862,15 +1896,11 @@ impl ExecutionEngine {
                 self.handle_event(&event);
             }
 
-            // Refresh order after fill to keep filled_qty accurate for the next iteration.
-            if let Some(refreshed) = self
+            order = self
                 .cache
                 .borrow()
-                .order(&client_order_id)
-                .map(|o| o.clone())
-            {
-                order = refreshed;
-            }
+                .order_owned(&client_order_id)
+                .unwrap_or(order);
         }
 
         self.reconcile_cached_order_status(&order, report, Some(&instrument), is_snapshot);
@@ -2059,7 +2089,7 @@ impl ExecutionEngine {
                     continue;
                 }
 
-                self.reconcile_fill_report(fill_report);
+                self.handle_fill_report(fill_report, true);
             }
         }
 

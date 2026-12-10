@@ -409,10 +409,21 @@ impl LiveNode {
                     break;
                 }
 
+                let reported_client_order_id = report.client_order_id;
+
                 match self
                     .exec_manager
                     .prepare_position_fill_report(&mut report, key_venue_reports)
                 {
+                    _ if self
+                        .exec_manager
+                        .position_contains_reattributed_fill_report(
+                            &report,
+                            reported_client_order_id,
+                        ) =>
+                    {
+                        continue;
+                    }
                     Ok(PositionFillReportPreparation::Ready) => {}
                     Ok(PositionFillReportPreparation::InferredOverlap) => {
                         log::debug!(

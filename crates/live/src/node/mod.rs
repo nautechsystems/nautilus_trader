@@ -6265,6 +6265,145 @@ mod tests {
     }
 
     #[rstest]
+    #[case::cached(false)]
+    #[case::purged(true)]
+    fn test_position_fill_report_placeholder_duplicate_does_not_block_next_fill(
+        #[case] purged: bool,
+    ) {
+        let (mut node, venue_report, first) =
+            position_fill_test_fixture("PositionPlaceholderNode", Quantity::from("0.5"));
+        let key = (first.instrument_id, first.account_id);
+        let mut halfway = venue_report.clone();
+        halfway.quantity = Quantity::from("1.5");
+        halfway.signed_decimal_qty = dec!(1.5);
+        let halfway_qty =
+            position_quantity_after_check(&mut node, &halfway, std::slice::from_ref(&first));
+        assert_eq!(halfway_qty, Quantity::from("1.5"));
+
+        if purged {
+            node.exec_manager.mark_fill_processed(
+                first.account_id,
+                first.instrument_id,
+                first.trade_id,
+            );
+            let client_order_id = first.client_order_id.unwrap();
+            let order = node
+                .kernel
+                .cache
+                .borrow()
+                .order_owned(&client_order_id)
+                .unwrap();
+            let canceled =
+                TestOrderEventStubs::canceled(&order, first.account_id, Some(first.venue_order_id));
+            node.process_reconciliation_events(&[canceled]);
+            let mut cache = node.kernel.cache.borrow_mut();
+            cache.purge_order(client_order_id, false).unwrap();
+            assert!(!cache.order_exists(&client_order_id));
+            assert_eq!(cache.client_order_id(&first.venue_order_id), None);
+            assert!(node.exec_manager.is_fill_recently_processed(
+                first.account_id,
+                first.instrument_id,
+                first.trade_id,
+            ));
+        }
+
+        let mut duplicate = first.clone();
+        duplicate.client_order_id = Some(ClientOrderId::from(first.venue_order_id.as_str()));
+        let mut second = first;
+        second.trade_id = TradeId::from("T-POSITION-AFTER-PLACEHOLDER");
+        second.ts_event = UnixNanos::from(1_001);
+        let revision = node.exec_manager.position_activity_revision(&key);
+        let quantity =
+            position_quantity_after_check(&mut node, &venue_report, &[duplicate, second.clone()]);
+
+        assert_eq!(quantity, Quantity::from("2.0"));
+        assert!(node.exec_manager.position_contains_fill_report(&second));
+        assert_eq!(
+            node.exec_manager.position_activity_revision(&key),
+            revision + 1
+        );
+    }
+
+    #[rstest]
+    fn test_position_fill_report_applies_historical_venue_fill_after_purge() {
+        let (mut node, venue_report, mut historical_fill) =
+            position_fill_test_fixture("PositionHistoricalFillNode", Quantity::from("0.5"));
+        let client_order_id = historical_fill.client_order_id.unwrap();
+        let historical_venue_order_id = historical_fill.venue_order_id;
+        let current_venue_order_id = VenueOrderId::from("V-POSITION-FILLS-REPLACED");
+        let key = (historical_fill.instrument_id, historical_fill.account_id);
+
+        let order = node
+            .kernel
+            .cache
+            .borrow()
+            .order_owned(&client_order_id)
+            .unwrap();
+        let updated = OrderUpdatedSpec::builder()
+            .trader_id(order.trader_id())
+            .strategy_id(order.strategy_id())
+            .instrument_id(order.instrument_id())
+            .client_order_id(client_order_id)
+            .quantity(order.quantity())
+            .venue_order_id(current_venue_order_id)
+            .account_id(historical_fill.account_id)
+            .build();
+        let canceled = TestOrderEventStubs::canceled(
+            &order,
+            historical_fill.account_id,
+            Some(current_venue_order_id),
+        );
+        node.process_reconciliation_events(&[OrderEventAny::Updated(updated), canceled]);
+
+        {
+            let mut cache = node.kernel.cache.borrow_mut();
+            assert_eq!(
+                cache.order(&client_order_id).unwrap().status(),
+                OrderStatus::Canceled
+            );
+            assert_eq!(
+                cache.client_order_id(&historical_venue_order_id),
+                Some(&client_order_id)
+            );
+            cache.purge_order(client_order_id, false).unwrap();
+            assert!(!cache.order_exists(&client_order_id));
+            assert_eq!(cache.client_order_id(&historical_venue_order_id), None);
+        }
+
+        historical_fill.client_order_id = None;
+        let mut current_fill = historical_fill.clone();
+        current_fill.venue_order_id = current_venue_order_id;
+        current_fill.trade_id = TradeId::from("T-POSITION-REPLACEMENT");
+        current_fill.ts_event = UnixNanos::from(1_001);
+        let revision = node.exec_manager.position_activity_revision(&key);
+        let quantity = position_quantity_after_check(
+            &mut node,
+            &venue_report,
+            &[historical_fill.clone(), current_fill.clone()],
+        );
+
+        assert_eq!(quantity, Quantity::from("2.0"));
+        assert!(
+            node.exec_manager
+                .position_contains_fill_report(&historical_fill)
+        );
+        assert!(
+            node.exec_manager
+                .position_contains_fill_report(&current_fill)
+        );
+        assert_eq!(
+            node.exec_manager.position_activity_revision(&key),
+            revision + 2
+        );
+        let cache = node.kernel.cache.borrow();
+        let order = cache.order(&client_order_id).unwrap();
+        assert_eq!(order.status(), OrderStatus::Canceled);
+        assert_eq!(order.venue_order_id(), Some(current_venue_order_id));
+        assert_eq!(order.filled_qty(), Quantity::from("2.0"));
+        assert_eq!(cache.orders_total_count(None, None, None, None, None), 1);
+    }
+
+    #[rstest]
     fn test_position_fill_prefix_rechecks_history_after_dispatch_callback() {
         let (mut node, venue_report, mut first) =
             position_fill_test_fixture("PositionPrefixCallbackNode", Quantity::from("0.5"));
@@ -15432,7 +15571,7 @@ mod tests {
         }
 
         #[rstest]
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn test_submission_shutdown_late_fill_completes_managed_exit(
             #[values(false, true)] hosted: bool,
         ) {
@@ -15452,7 +15591,7 @@ mod tests {
                 true,
             );
 
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            tokio::time::advance(Duration::from_millis(1)).await;
             let exhausted = node.exec_manager.check_inflight_orders();
             assert!(exhausted.events.is_empty());
             assert!(exhausted.queries.is_empty());
@@ -15477,23 +15616,38 @@ mod tests {
             }
 
             let sender = get_exec_event_sender();
+            let strategy_id = order.strategy_id().inner();
 
             let late_fill = tokio::spawn(async move {
-                if hosted {
-                    while !handle.is_running() {
-                        tokio::task::yield_now().await;
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    if hosted {
+                        while !handle.is_running() {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+
+                        handle.stop();
                     }
 
-                    handle.stop();
-                }
+                    while handle.state() != NodeState::ShuttingDown {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("node should begin shutdown");
 
-                while handle.state() != NodeState::ShuttingDown {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-
-                tokio::time::sleep(Duration::from_millis(2)).await;
-                assert_eq!(handle.state(), NodeState::ShuttingDown);
                 sender.send(ExecutionEvent::Order(fill)).unwrap();
+
+                // The exit timer runs on the shared runtime. Keep the test clock from advancing
+                // to the shutdown deadline while its callbacks are still in flight.
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+
+                while component_state(&strategy_id).unwrap() != ComponentState::Stopped {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "managed exit timed out"
+                    );
+                    tokio::task::yield_now().await;
+                }
             });
 
             if hosted {

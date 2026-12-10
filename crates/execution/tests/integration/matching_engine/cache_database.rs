@@ -52,6 +52,7 @@ struct FailNthAddOrderState {
     instruments: AHashMap<InstrumentId, InstrumentAny>,
     instrument_loads: Vec<InstrumentId>,
     orders: AHashMap<ClientOrderId, OrderAny>,
+    positions: AHashMap<PositionId, Position>,
     order_events: Vec<OrderEventAny>,
     deleted_orders: Vec<ClientOrderId>,
     deleted_positions: Vec<PositionId>,
@@ -92,6 +93,16 @@ impl FailNthAddOrderDatabaseControl {
             .into_iter()
             .map(|order| (order.client_order_id(), order))
             .collect();
+    }
+
+    #[allow(dead_code, reason = "used by the sibling exec_engine test module")]
+    pub(super) fn set_positions(&self, positions: impl IntoIterator<Item = Position>) {
+        self.state.lock().positions = positions.into_iter().map(|pos| (pos.id, pos)).collect();
+    }
+
+    #[allow(dead_code, reason = "used by the sibling exec_engine test module")]
+    pub(super) fn add_order_calls(&self) -> usize {
+        self.state.lock().add_order_calls
     }
 
     pub(super) fn order_events(&self) -> Vec<OrderEventAny> {
@@ -204,7 +215,7 @@ impl CacheDatabaseAdapter for FailNthAddOrderDatabase {
     }
 
     async fn load_positions(&self) -> anyhow::Result<AHashMap<PositionId, Position>> {
-        Ok(AHashMap::new())
+        Ok(self.control.state.lock().positions.clone())
     }
 
     fn load_index_order_position(&self) -> anyhow::Result<AHashMap<ClientOrderId, PositionId>> {

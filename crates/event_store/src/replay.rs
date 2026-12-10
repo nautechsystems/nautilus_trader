@@ -3311,6 +3311,15 @@ mod tests {
             &[PAYLOAD_TYPE_ACCOUNT_STATE],
         ),
         cache_mutation(
+            "order_for_runtime_report",
+            CacheMutationRecoveryClass::ForensicOnly,
+            &[
+                PAYLOAD_TYPE_ORDER_STATUS_REPORT,
+                PAYLOAD_TYPE_FILL_REPORT,
+                PAYLOAD_TYPE_ORDER_WITH_FILLS,
+            ],
+        ),
+        cache_mutation(
             "replace_order",
             CacheMutationRecoveryClass::ForensicOnly,
             &[
@@ -3515,6 +3524,7 @@ mod tests {
     const CACHE_IMPL_SOURCES: &[&str] = &[
         include_str!("../../common/src/cache/mod.rs"),
         include_str!("../../common/src/cache/position.rs"),
+        include_str!("../../common/src/cache/purge.rs"),
     ];
 
     fn collect_cache_public_methods(require_mut_self: bool) -> AHashSet<&'static str> {

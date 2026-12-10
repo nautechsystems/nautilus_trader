@@ -10981,7 +10981,7 @@ fn test_purge_reversal_order_preserves_position_history(
     assert!(!cache.order_exists(&reversal_id));
     assert_eq!(cache.position_id(&reversal_id), None);
 
-    let expected_source_orders = if bulk {
+    let mut expected_source_orders = if bulk {
         AHashSet::new()
     } else {
         AHashSet::from([entry_id])
@@ -10996,6 +10996,29 @@ fn test_purge_reversal_order_preserves_position_history(
         [source_id, destination_id]
             .map(|id| serde_json::to_value(&*cache.position_ref(&id).unwrap()).unwrap()),
         positions_before,
+    );
+    assert!(cache.check_integrity());
+
+    let account_id = cache.position_ref(&source_id).unwrap().account_id;
+    let restored = cache
+        .order_for_runtime_report(
+            Some(reversal_id),
+            VenueOrderId::new("V-PURGE-REVERSAL"),
+            account_id,
+            instrument.id(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.position_id(), Some(destination_id));
+    assert_eq!(cache.position_id(&reversal_id), Some(&destination_id));
+    expected_source_orders.insert(reversal_id);
+    assert_eq!(
+        order_id_set(&cache.orders_for_position(&source_id)),
+        expected_source_orders,
+    );
+    assert_eq!(
+        order_id_set(&cache.orders_for_position(&destination_id)),
+        AHashSet::from([reversal_id]),
     );
     assert!(cache.check_integrity());
 }
