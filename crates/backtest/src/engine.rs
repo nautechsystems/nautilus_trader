@@ -17,7 +17,7 @@
 
 use std::{
     any::Any,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fmt::Debug,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     rc::{Rc, Weak},
@@ -84,6 +84,7 @@ use crate::{
 };
 
 const CALLBACK_DRAIN_BUDGET: usize = 1024;
+const SKIPPED_PRECISION_MISMATCH: &str = "execution.skipped_precision_mismatch";
 
 /// Core backtesting engine for running event-driven strategy backtests on historical data.
 ///
@@ -128,6 +129,7 @@ pub struct BacktestEngine {
     run_finished: Option<UnixNanos>,
     backtest_start: Option<UnixNanos>,
     backtest_end: Option<UnixNanos>,
+    precision_skip_warned: Cell<bool>,
     funding_error: Option<String>,
     liquidation_error: Option<String>,
 }
@@ -206,6 +208,7 @@ impl BacktestEngine {
             run_finished: None,
             backtest_start: None,
             backtest_end: None,
+            precision_skip_warned: Cell::new(false),
             funding_error: None,
             liquidation_error: None,
         })
@@ -1520,6 +1523,7 @@ impl BacktestEngine {
         self.run_finished = None;
         self.backtest_start = None;
         self.backtest_end = None;
+        self.precision_skip_warned.set(false);
         self.funding_error = None;
         self.liquidation_error = None;
         self.iteration = 0;
@@ -1789,7 +1793,10 @@ impl BacktestEngine {
             anyhow::bail!("{error}");
         }
 
-        let result = self.try_get_result()?;
+        let mut result = self.try_get_result()?;
+
+        // Keep the execution diagnostic out of the canonical v1 projection
+        result.summary.remove(SKIPPED_PRECISION_MISMATCH);
         let cache = self.kernel.cache.borrow();
         let orders = cache
             .orders(None, None, None, None, None)
@@ -1887,6 +1894,13 @@ impl BacktestEngine {
         }
     }
 
+    fn skipped_precision_mismatch(&self) -> u64 {
+        self.venues
+            .values()
+            .map(|exchange| exchange.borrow().skipped_precision_mismatch())
+            .sum()
+    }
+
     fn build_result_summary(
         &self,
         cache: &Cache,
@@ -1941,6 +1955,11 @@ impl BacktestEngine {
             "positions.total_with_snapshots".to_string(),
             (counts.positions + counts.position_snapshots).to_string(),
         );
+
+        let skipped = self.skipped_precision_mismatch();
+        if skipped > 0 {
+            summary.insert(SKIPPED_PRECISION_MISMATCH.to_string(), skipped.to_string());
+        }
 
         let mut venues: Vec<Venue> = self.venues.keys().copied().collect();
         venues.sort_by_key(ToString::to_string);
@@ -2792,6 +2811,14 @@ impl BacktestEngine {
         log::info!("Total events: {events}");
         log::info!("Total orders: {num_orders}");
         log::info!("Total positions: {num_positions}");
+
+        let skipped = self.skipped_precision_mismatch();
+        if skipped > 0 && !self.precision_skip_warned.replace(true) {
+            log::warn!(
+                "Skipped {skipped} market data events due to precision mismatches; \
+                 see BacktestResult.summary[\"{SKIPPED_PRECISION_MISMATCH}\"]"
+            );
+        }
 
         if self.config.run_analysis {
             let analyzer = self.kernel.portfolio.borrow().try_analyzer().map_err(|e| {

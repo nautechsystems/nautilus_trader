@@ -259,6 +259,10 @@ The engine logs an error after **20 consecutive market-data precision mismatches
 `shutdown_on_error=True`, that error can request a normal backtest shutdown. A valid quote, trade,
 or executable bar resets the consecutive-mismatch count.
 
+`BacktestResult.summary["execution.skipped_precision_mismatch"]` records the total number of quotes,
+trades, and bars skipped for precision mismatches as a decimal string. Resetting the engine clears
+the total, and the summary omits the key when the count is zero.
+
 **Bar volume**: `Bar.volume` must use the instrument's quantity units and size precision. Convert
 provider-specific quote-volume fields before creating the bar.
 
