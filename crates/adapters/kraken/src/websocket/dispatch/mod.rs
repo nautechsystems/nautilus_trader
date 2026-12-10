@@ -730,6 +730,13 @@ impl WsDispatchState {
         self.delta_snapshots.get(client_order_id).map(|r| *r)
     }
 
+    pub(crate) fn invalidate_delta_links(&self) {
+        // Keep the last terms for amendments that still echo a client order ID
+        for mut snapshot in self.delta_snapshots.iter_mut() {
+            snapshot.venue_order_id = None;
+        }
+    }
+
     /// Returns the shape kept for an untracked spot order, if any.
     pub(crate) fn spot_order_shape(&self, order_id: &str) -> Option<SpotOrderShape> {
         self.spot_order_shapes

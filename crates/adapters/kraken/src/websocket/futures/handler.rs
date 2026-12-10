@@ -79,6 +79,7 @@ pub struct FuturesFeedHandler {
     raw_rx: Incoming,
     subscriptions: SubscriptionState,
     pending_messages: VecDeque<KrakenFuturesWsMessage>,
+    fills_ready: bool,
     book_channels: Option<BookChannels>,
     books: BookSubscriptions,
 }
@@ -121,6 +122,7 @@ impl FuturesFeedHandler {
             raw_rx,
             subscriptions,
             pending_messages: VecDeque::new(),
+            fills_ready: false,
             book_channels: None,
             books: BookSubscriptions::default(),
         }
@@ -136,6 +138,10 @@ impl FuturesFeedHandler {
 
     pub(super) fn book_stream(&self, msg: &KrakenFuturesWsMessage) -> Option<BookStream> {
         self.books.stream(msg).cloned()
+    }
+
+    pub(super) const fn fills_ready(&self) -> bool {
+        self.fills_ready
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -257,6 +263,8 @@ impl FuturesFeedHandler {
                     };
 
                     if text == RECONNECTED {
+                        self.fills_ready = false;
+
                         log::debug!("Received WebSocket reconnected signal");
                         if let Some(epoch) = epoch {
                             self.books.reconnect(epoch, self.inner.as_ref());
@@ -264,9 +272,8 @@ impl FuturesFeedHandler {
                         return Some(KrakenFuturesWsMessage::Reconnected);
                     }
 
-                    let current_book_epoch =
-                        self.book_channels.is_none() || epoch == Some(self.books.epoch());
-                    self.parse_message(text, current_book_epoch);
+                    let current_epoch = epoch.is_none_or(|epoch| epoch == self.books.epoch());
+                    self.parse_message(text, current_epoch);
 
                     if let Some(msg) = self.pending_messages.pop_front() {
                         return Some(msg);
@@ -308,7 +315,7 @@ impl FuturesFeedHandler {
         }
     }
 
-    fn parse_message(&mut self, text: &str, current_book_epoch: bool) {
+    fn parse_message(&mut self, text: &str, current_epoch: bool) {
         let value: Value = match serde_json::from_str(text) {
             Ok(v) => v,
             Err(e) => {
@@ -319,6 +326,7 @@ impl FuturesFeedHandler {
 
         let kind = classify_futures_message(&value);
 
+        let current_book_epoch = self.book_channels.is_none() || current_epoch;
         if !current_book_epoch
             && (value["feed"] == "book" || matches!(kind, KrakenFuturesMessageType::BookSnapshot))
         {
@@ -337,9 +345,14 @@ impl FuturesFeedHandler {
             KrakenFuturesMessageType::OpenOrdersDelta => {
                 self.handle_open_orders_delta_text(text);
             }
-            KrakenFuturesMessageType::FillsSnapshot => {
+            KrakenFuturesMessageType::FillsSnapshot
+                if current_epoch && value["fills"].is_array() =>
+            {
+                self.fills_ready = true;
+
                 log::debug!("Skipping fills_snapshot (REST reconciliation handles initial state)");
             }
+            KrakenFuturesMessageType::FillsSnapshot => {}
             KrakenFuturesMessageType::FillsDelta => {
                 self.handle_fills_delta_text(text);
             }

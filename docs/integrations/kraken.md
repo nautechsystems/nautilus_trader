@@ -653,10 +653,16 @@ reconciliation establish the order's state and cumulative fills.
 
 #### Order-update feed
 
-A working-order delta without a valid client order ID can match an earlier tracked delta by venue
-order ID. This lets a resting partial-fill update wait for the actual execution on the fills stream.
-After a terminal update or size reduction without a client order ID, later deltas without an ID
-for that order continue through reconciliation.
+A working-order delta without a valid client order ID can match an earlier tracked delta from the
+same WebSocket connection by venue order ID. This lets a resting partial-fill update wait for the
+actual execution on the fills stream. The link starts with a placement that arrives after the
+fills snapshot, matches the tracked size, and reports no fills. Updates without a client order ID
+go through reconciliation if the venue order ID changes or the adapter cannot parse a fill for
+the linked order.
+
+Orders linked before a reconnect also reconcile updates without a client order ID so that
+reconciliation can account for missed fills. This also applies after a working update without
+a client order ID that reduces the order size or leaves no open quantity.
 
 The fills stream supplies terminal full fills, so the adapter skips `full_fill` removals. For other
 tracked cancellations, a full `is_cancel=true` delta closes the order only after that stream accounts
