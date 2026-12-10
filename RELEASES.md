@@ -121,6 +121,7 @@ Released on TBD (UTC).
 - Optimized Architect AX funding rate polling with one poller for all subscribed instruments
 - Improved Derive market orders to price from the cached quote without a REST request
 - Improved Derive single-instrument ticker requests to use `public/get_ticker`
+- Refined Polymarket market discovery, order reconciliation, and resolution subscriptions
 - Lowered the minimum `serde` crate version to v1.0.228 for published Cargo crates
 - Upgraded Rust (MSRV) to 1.100.1
 - Upgraded `cargo-binstall` tool to v1.29.0

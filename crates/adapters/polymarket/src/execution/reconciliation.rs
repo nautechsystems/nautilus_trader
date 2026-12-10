@@ -540,11 +540,6 @@ fn validate_client_bound_order_row(
     Ok(())
 }
 
-struct OrderRowResult {
-    report: Option<OrderStatusReport>,
-    counted_filtered: bool,
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct TargetOrderReportScope<'a> {
     instrument_id: InstrumentId,
@@ -570,185 +565,6 @@ impl<'a> TargetOrderReportScope<'a> {
             expected_quantity,
         }
     }
-}
-
-#[derive(Clone, Copy)]
-enum OrderEvidenceScope<'a> {
-    Collection {
-        instrument_filter: Option<InstrumentId>,
-    },
-    Target {
-        instrument_id: InstrumentId,
-        venue_order_id: VenueOrderId,
-        client_order_id: Option<ClientOrderId>,
-        cached_order: Option<&'a OrderAny>,
-        expected_quantity: Option<Quantity>,
-    },
-}
-
-fn build_order_report_from_order(
-    order: &PolymarketOpenOrder,
-    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
-    ctx: &FillContext<'_>,
-    scope: OrderEvidenceScope<'_>,
-    ts_init: UnixNanos,
-    load_ids: Option<&[InstrumentId]>,
-) -> anyhow::Result<OrderRowResult> {
-    let collection_load_ids = match scope {
-        OrderEvidenceScope::Collection {
-            instrument_filter: None,
-        } => load_ids,
-        _ => None,
-    };
-
-    if let OrderEvidenceScope::Target { venue_order_id, .. } = scope {
-        anyhow::ensure!(
-            order.id == venue_order_id.as_str(),
-            "provider venue order {} does not match requested venue order {venue_order_id}",
-            order.id,
-        );
-    }
-
-    if !is_owned_by_account(
-        &order.maker_address,
-        &order.owner,
-        ctx.user_address,
-        ctx.api_key,
-        ctx.signer_type,
-    ) {
-        return match scope {
-            OrderEvidenceScope::Collection { .. } => {
-                log::debug!("Dropping open order {} not owned by the account", order.id);
-                Ok(OrderRowResult {
-                    report: None,
-                    counted_filtered: true,
-                })
-            }
-            OrderEvidenceScope::Target { .. } => {
-                anyhow::bail!(
-                    "provider venue order {} is not owned by the account",
-                    order.id
-                )
-            }
-        };
-    }
-
-    let instrument = match scope {
-        OrderEvidenceScope::Target { instrument_id, .. } => resolve_target_instrument(
-            instruments,
-            order.asset_id,
-            Some(instrument_id),
-            &format!("provider venue order {}", order.id),
-        )?,
-        OrderEvidenceScope::Collection { instrument_filter } => match instruments
-            .get_cloned(&order.asset_id)
-            .map(Arc::unwrap_or_clone)
-        {
-            Some(instrument) => instrument,
-            None => {
-                let instrument_id =
-                    instrument_id_from_market_token(order.market.as_str(), order.asset_id.as_str());
-
-                if instrument_filter.is_some_and(|filter_id| {
-                    !polymarket_instrument_ids_equivalent(filter_id, instrument_id)
-                }) {
-                    return Ok(OrderRowResult {
-                        report: None,
-                        counted_filtered: false,
-                    });
-                }
-
-                if instrument_in_load_ids_scope(instrument_id, collection_load_ids) {
-                    anyhow::bail!(unmapped_in_scope_message(
-                        "open order",
-                        instrument_id,
-                        Some(&format!("token {}", order.asset_id)),
-                        collection_load_ids,
-                    ));
-                }
-
-                log::debug!("Dropping out-of-scope unmapped open order instrument {instrument_id}");
-                return Ok(OrderRowResult {
-                    report: None,
-                    counted_filtered: true,
-                });
-            }
-        },
-    };
-
-    let instrument_id = instrument.id();
-
-    if let OrderEvidenceScope::Collection {
-        instrument_filter: Some(filter_id),
-    } = scope
-        && !polymarket_instrument_ids_equivalent(filter_id, instrument_id)
-    {
-        return Ok(OrderRowResult {
-            report: None,
-            counted_filtered: false,
-        });
-    }
-
-    if matches!(
-        scope,
-        OrderEvidenceScope::Collection {
-            instrument_filter: None
-        }
-    ) && !instrument_in_load_ids_scope(instrument_id, collection_load_ids)
-    {
-        log::debug!("Dropping loaded out-of-scope open order instrument {instrument_id}");
-        return Ok(OrderRowResult {
-            report: None,
-            counted_filtered: true,
-        });
-    }
-
-    validate_instrument_binding(&instrument, order.market.as_str(), order.outcome)?;
-    let validated = validate_order_row_values(
-        order,
-        instrument.price_precision(),
-        instrument.size_precision(),
-    )?;
-
-    let (client_order_id, cached_order, expected_quantity) = match scope {
-        OrderEvidenceScope::Collection { .. } => (None, None, None),
-        OrderEvidenceScope::Target {
-            client_order_id,
-            cached_order,
-            expected_quantity,
-            ..
-        } => (client_order_id, cached_order, expected_quantity),
-    };
-
-    if let Some(cached_order) = cached_order {
-        let expected_quantity = expected_quantity.unwrap_or_else(|| cached_order.quantity());
-        validate_client_bound_order_row(
-            order,
-            cached_order,
-            expected_quantity,
-            validated.expire_time,
-        )?;
-    }
-
-    let report = parse_validated_order_status_report(
-        order,
-        OrderReportParseContext {
-            instrument_id,
-            account_id: ctx.account_id,
-            client_order_id,
-            venue_order_id: validated.venue_order_id,
-            price_precision: instrument.price_precision(),
-            size_precision: instrument.size_precision(),
-            ts_accepted: validated.ts_accepted,
-            expire_time: validated.expire_time,
-            ts_init,
-        },
-    )?;
-
-    Ok(OrderRowResult {
-        report: Some(report),
-        counted_filtered: false,
-    })
 }
 
 pub(crate) fn build_target_order_report(
@@ -780,22 +596,32 @@ pub(crate) fn build_target_order_report(
         .expected_quantity
         .or_else(|| logical_fill_offset.map(|(_, _, leg_quantity)| leg_quantity));
 
-    let mut report = build_order_report_from_order(
-        order,
+    let venue_order_id = scope.venue_order_id;
+    anyhow::ensure!(
+        order.id == venue_order_id.as_str(),
+        "provider venue order {} does not match requested venue order {venue_order_id}",
+        order.id,
+    );
+    anyhow::ensure!(
+        order_owned_by_account(order, ctx),
+        "provider venue order {} is not owned by the account",
+        order.id,
+    );
+    let instrument = resolve_target_instrument(
         instruments,
-        ctx,
-        OrderEvidenceScope::Target {
-            instrument_id: scope.instrument_id,
-            venue_order_id: scope.venue_order_id,
-            client_order_id: scope.client_order_id,
-            cached_order: scope.cached_order,
-            expected_quantity,
-        },
+        order.asset_id,
+        Some(scope.instrument_id),
+        &format!("provider venue order {}", order.id),
+    )?;
+    let mut report = parse_open_order_report(
+        order,
+        &instrument,
+        ctx.account_id,
+        scope.client_order_id,
+        scope.cached_order,
+        expected_quantity,
         ts_init,
-        None,
-    )?
-    .report
-    .context("target order evidence was unexpectedly ignored")?;
+    )?;
 
     if let Some((logical_quantity, filled_before, _)) = logical_fill_offset {
         report.quantity = logical_quantity;
@@ -1237,38 +1063,136 @@ pub(crate) fn build_order_reports_from_orders(
     ts_init: UnixNanos,
     load_ids: Option<&[InstrumentId]>,
 ) -> anyhow::Result<(Vec<OrderStatusReport>, usize)> {
+    let load_ids = if instrument_filter.is_none() {
+        load_ids
+    } else {
+        None
+    };
+
     let mut reports = Vec::new();
     let mut filtered = 0_usize;
     let mut selected_orders = AHashMap::new();
 
     for order in orders {
-        let result = build_order_report_from_order(
-            order,
-            instruments,
-            ctx,
-            OrderEvidenceScope::Collection { instrument_filter },
-            ts_init,
-            load_ids,
-        )?;
+        if !order_owned_by_account(order, ctx) {
+            log::debug!("Dropping open order {} not owned by the account", order.id);
+            filtered += 1;
+            continue;
+        }
 
-        if let Some(report) = result.report {
-            if let Some(previous) = selected_orders.get(&report.venue_order_id) {
-                anyhow::ensure!(
-                    *previous == order,
-                    "provider venue order {} repeats with contradictory evidence",
-                    report.venue_order_id,
-                );
-                continue;
+        let instrument = instruments
+            .get_cloned(&order.asset_id)
+            .map(Arc::unwrap_or_clone);
+        let instrument_id = instrument.as_ref().map_or_else(
+            || instrument_id_from_market_token(order.market.as_str(), order.asset_id.as_str()),
+            Instrument::id,
+        );
+
+        if instrument_filter.is_some_and(|filter_id| {
+            !polymarket_instrument_ids_equivalent(filter_id, instrument_id)
+        }) {
+            continue;
+        }
+
+        let in_scope = instrument_in_load_ids_scope(instrument_id, load_ids);
+
+        let Some(instrument) = instrument else {
+            if in_scope {
+                anyhow::bail!(unmapped_in_scope_message(
+                    "open order",
+                    instrument_id,
+                    Some(&format!("token {}", order.asset_id)),
+                    load_ids,
+                ));
             }
 
-            selected_orders.insert(report.venue_order_id, order);
-            reports.push(report);
-        } else {
-            filtered += usize::from(result.counted_filtered);
+            log::debug!("Dropping out-of-scope unmapped open order instrument {instrument_id}");
+            filtered += 1;
+            continue;
+        };
+
+        if !in_scope {
+            log::debug!("Dropping loaded out-of-scope open order instrument {instrument_id}");
+            filtered += 1;
+            continue;
         }
+
+        let report = parse_open_order_report(
+            order,
+            &instrument,
+            ctx.account_id,
+            None,
+            None,
+            None,
+            ts_init,
+        )?;
+
+        if let Some(previous) = selected_orders.get(&report.venue_order_id) {
+            anyhow::ensure!(
+                *previous == order,
+                "provider venue order {} repeats with contradictory evidence",
+                report.venue_order_id,
+            );
+            continue;
+        }
+
+        selected_orders.insert(report.venue_order_id, order);
+        reports.push(report);
     }
 
     Ok((reports, filtered))
+}
+
+fn order_owned_by_account(order: &PolymarketOpenOrder, ctx: &FillContext<'_>) -> bool {
+    is_owned_by_account(
+        &order.maker_address,
+        &order.owner,
+        ctx.user_address,
+        ctx.api_key,
+        ctx.signer_type,
+    )
+}
+
+fn parse_open_order_report(
+    order: &PolymarketOpenOrder,
+    instrument: &InstrumentAny,
+    account_id: AccountId,
+    client_order_id: Option<ClientOrderId>,
+    cached_order: Option<&OrderAny>,
+    expected_quantity: Option<Quantity>,
+    ts_init: UnixNanos,
+) -> anyhow::Result<OrderStatusReport> {
+    validate_instrument_binding(instrument, order.market.as_str(), order.outcome)?;
+    let validated = validate_order_row_values(
+        order,
+        instrument.price_precision(),
+        instrument.size_precision(),
+    )?;
+
+    if let Some(cached_order) = cached_order {
+        let expected_quantity = expected_quantity.unwrap_or_else(|| cached_order.quantity());
+        validate_client_bound_order_row(
+            order,
+            cached_order,
+            expected_quantity,
+            validated.expire_time,
+        )?;
+    }
+
+    parse_validated_order_status_report(
+        order,
+        OrderReportParseContext {
+            instrument_id: instrument.id(),
+            account_id,
+            client_order_id,
+            venue_order_id: validated.venue_order_id,
+            price_precision: instrument.price_precision(),
+            size_precision: instrument.size_precision(),
+            ts_accepted: validated.ts_accepted,
+            expire_time: validated.expire_time,
+            ts_init,
+        },
+    )
 }
 
 /// Applies time-range filters to fill reports.

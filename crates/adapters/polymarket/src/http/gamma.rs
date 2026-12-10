@@ -330,16 +330,10 @@ fn gamma_markets_query_params(
     let market_maker_address = scalar_params.market_maker_address.take();
     let tag_id = scalar_params.tag_id.take();
     let sports_market_types = scalar_params.sports_market_types.take();
-    let value = serde_json::to_value(&scalar_params).map_err(Error::Serde)?;
-    let fields = value
-        .as_object()
-        .ok_or_else(|| Error::decode("Gamma markets params must encode to an object"))?;
-    let mut params = HashMap::with_capacity(fields.len());
-    for (key, value) in fields {
-        if let Some(value) = gamma_query_value(value)? {
-            params.insert(key.clone(), vec![value]);
-        }
-    }
+    let mut params = gamma_scalar_query_params(
+        &scalar_params,
+        "Gamma markets params must encode to an object",
+    )?;
 
     insert_repeated_param(&mut params, "id", id);
     insert_repeated_param(&mut params, "slug", slug);
@@ -362,16 +356,10 @@ fn gamma_events_query_params(params: GetGammaEventsParams) -> Result<HashMap<Str
     let series_id = scalar_params.series_id.take();
     let game_id = scalar_params.game_id.take();
     let created_by = scalar_params.created_by.take();
-    let value = serde_json::to_value(&scalar_params).map_err(Error::Serde)?;
-    let fields = value
-        .as_object()
-        .ok_or_else(|| Error::decode("Gamma events params must encode to an object"))?;
-    let mut params = HashMap::with_capacity(fields.len());
-    for (key, value) in fields {
-        if let Some(value) = gamma_query_value(value)? {
-            params.insert(key.clone(), vec![value]);
-        }
-    }
+    let mut params = gamma_scalar_query_params(
+        &scalar_params,
+        "Gamma events params must encode to an object",
+    )?;
 
     insert_repeated_param(&mut params, "id", id);
     insert_repeated_param(&mut params, "slug", slug);
@@ -380,6 +368,24 @@ fn gamma_events_query_params(params: GetGammaEventsParams) -> Result<HashMap<Str
     insert_repeated_param(&mut params, "series_id", series_id);
     insert_repeated_param(&mut params, "game_id", game_id);
     insert_repeated_param(&mut params, "created_by", created_by);
+
+    Ok(params)
+}
+
+fn gamma_scalar_query_params(
+    params: &impl Serialize,
+    invalid_object_message: &'static str,
+) -> Result<HashMap<String, Vec<String>>> {
+    let value = serde_json::to_value(params).map_err(Error::Serde)?;
+    let fields = value
+        .as_object()
+        .ok_or_else(|| Error::decode(invalid_object_message))?;
+    let mut params = HashMap::with_capacity(fields.len());
+    for (key, value) in fields {
+        if let Some(value) = gamma_query_value(value)? {
+            params.insert(key.clone(), vec![value]);
+        }
+    }
 
     Ok(params)
 }

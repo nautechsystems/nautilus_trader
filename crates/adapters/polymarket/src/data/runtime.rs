@@ -108,8 +108,7 @@ impl DataSubscriptions {
         };
 
         let token_id = Ustr::from(token_id);
-        let resolution_owned = self.active_instrument_status_subs.contains(&instrument_id)
-            || self.active_instrument_close_subs.contains(&instrument_id);
+        let resolution_owned = self.has_resolution_intent(instrument_id);
         self.token_meta.contains_key(&token_id)
             || (self.ws_open_tokens.contains(&token_id) && !resolution_owned)
     }

@@ -226,6 +226,11 @@ impl DataSubscriptions {
             .any(|set| set.contains(&instrument_id))
     }
 
+    pub(super) fn has_resolution_intent(&self, instrument_id: InstrumentId) -> bool {
+        self.active_instrument_status_subs.contains(&instrument_id)
+            || self.active_instrument_close_subs.contains(&instrument_id)
+    }
+
     pub(crate) fn status_subscriptions(&self) -> &Arc<DashSet<InstrumentId>> {
         &self.active_instrument_status_subs
     }
@@ -329,10 +334,8 @@ impl DataSubscriptions {
 
         // Only the enabled venue feed can carry resolution events, and a paused
         // watch retains manual recovery ownership rather than a wire subscription.
-        let wants_resolution = self.subscribe_new_markets
-            && (self.active_instrument_status_subs.contains(&instrument_id)
-                || self.active_instrument_close_subs.contains(&instrument_id))
-            && {
+        let wants_resolution =
+            self.subscribe_new_markets && self.has_resolution_intent(instrument_id) && {
                 let watchlist = self.watchlist.read();
 
                 let has_active_data_owner = |entry: &ResolveWatchEntry| {
@@ -452,8 +455,7 @@ impl DataSubscriptions {
             });
 
         subscriptions.remove(&instrument_id);
-        let has_data_subscription = self.active_instrument_status_subs.contains(&instrument_id)
-            || self.active_instrument_close_subs.contains(&instrument_id);
+        let has_data_subscription = self.has_resolution_intent(instrument_id);
         if !has_data_subscription {
             self.deferred_resolutions.remove(&instrument_id);
         }

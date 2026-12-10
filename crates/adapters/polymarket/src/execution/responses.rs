@@ -316,13 +316,8 @@ pub(super) fn confirm_modify_replacement(
         return false;
     };
 
-    for report in activity.reports.iter().filter(|report| {
-        matches!(
-            report.order_status,
-            OrderStatus::Canceled | OrderStatus::Expired
-        )
-    }) {
-        state.record_terminal_cancel_report(report.clone());
+    for report in &activity.reports {
+        state.record_terminal_cancel_report(report);
     }
 
     emit_drained_activity(

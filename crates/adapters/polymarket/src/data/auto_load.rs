@@ -117,15 +117,7 @@ impl PolymarketDataClient {
             let needs_load = {
                 let _guard = self.resolve_watch_apply_mutex.lock();
 
-                if !self
-                    .subscriptions
-                    .active_instrument_status_subs
-                    .contains(&instrument_id)
-                    && !self
-                        .subscriptions
-                        .active_instrument_close_subs
-                        .contains(&instrument_id)
-                {
+                if !self.subscriptions.has_resolution_intent(instrument_id) {
                     continue;
                 }
 
@@ -137,19 +129,17 @@ impl PolymarketDataClient {
                     });
 
                     let loaded = self.instruments.load();
-                    if let Some(instrument) = loaded.get(&instrument_id) {
-                        if !closed {
+                    match (closed, loaded.get(&instrument_id)) {
+                        (false, Some(instrument)) => {
                             upsert_data_resolve_watch_entry_from_instrument(
                                 &self.resolve_poll_watchlist,
                                 instrument,
                             );
+                            false
                         }
-
-                        false
-                    } else if closed {
-                        continue;
-                    } else {
-                        true
+                        (true, Some(_)) => false,
+                        (true, None) => continue,
+                        (false, None) => true,
                     }
                 }
             };
@@ -201,9 +191,6 @@ impl PolymarketDataClient {
         let instruments = self.instruments.clone();
         let instrument_update_state = self.instrument_update_state.clone();
         let token_meta = self.subscriptions.token_meta.clone();
-        let active_instrument_status_subs =
-            self.subscriptions.active_instrument_status_subs.clone();
-        let active_instrument_close_subs = self.subscriptions.active_instrument_close_subs.clone();
         let data_sender = self.data_sender.clone();
         let cancellation = self.cancellation_token.clone();
         let scheduled_guard = AutoLoadScheduledGuard::new(scheduled);
@@ -382,10 +369,7 @@ impl PolymarketDataClient {
 
                 let resolution_condition_ids: AHashSet<String> = batch
                     .iter()
-                    .filter(|id| {
-                        active_instrument_status_subs.contains(id)
-                            || active_instrument_close_subs.contains(id)
-                    })
+                    .filter(|&&id| subscriptions.has_resolution_intent(id))
                     .filter_map(|id| extract_condition_id(id).ok())
                     .collect();
 
@@ -444,8 +428,7 @@ impl PolymarketDataClient {
                         let instrument_id = instrument.id();
 
                         if matches!(outcome, AutoLoadOutcome::Closed { .. })
-                            && !active_instrument_status_subs.contains(&instrument_id)
-                            && !active_instrument_close_subs.contains(&instrument_id)
+                            && !subscriptions.has_resolution_intent(instrument_id)
                         {
                             continue;
                         }

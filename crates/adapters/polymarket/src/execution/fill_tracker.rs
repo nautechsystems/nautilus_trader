@@ -153,9 +153,9 @@ impl OrderFillTrackerMap {
     /// Returns the report to emit when the order is registered, or `None` when it was buffered.
     pub(crate) fn accept_or_buffer_report(
         &self,
-        venue_order_id: VenueOrderId,
         report: OrderStatusReport,
     ) -> Option<OrderStatusReport> {
+        let venue_order_id = report.venue_order_id;
         let mut guard = self.inner.lock();
         if guard.orders.get(&venue_order_id).is_some() {
             Some(report)

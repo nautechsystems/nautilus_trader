@@ -473,9 +473,17 @@ impl WsDispatchState {
         self.inflight_cancel_markets.remove(&instrument_id);
     }
 
-    pub(crate) fn record_terminal_cancel_report(&mut self, report: OrderStatusReport) {
+    pub(crate) fn record_terminal_cancel_report(&mut self, report: &OrderStatusReport) -> bool {
+        if !matches!(
+            report.order_status,
+            OrderStatus::Canceled | OrderStatus::Expired
+        ) {
+            return false;
+        }
+
         self.terminal_cancel_reports
-            .insert(report.venue_order_id, report);
+            .insert(report.venue_order_id, report.clone());
+        true
     }
 
     pub(crate) fn record_reconciled_fill(
@@ -737,19 +745,8 @@ fn dispatch_order_update(
     // Track cancel reports so we can re-emit them after late-arriving fills.
     // Saved regardless of acceptance state so that cancels arriving during
     // the HTTP round-trip are available once the order is later accepted.
-    if matches!(
-        report.order_status,
-        OrderStatus::Canceled | OrderStatus::Expired
-    ) {
-        state
-            .terminal_cancel_reports
-            .insert(venue_order_id, report.clone());
-    }
-
-    let suppress_cancel = matches!(
-        report.order_status,
-        OrderStatus::Canceled | OrderStatus::Expired
-    ) && state.suppress_modify_cancel(venue_order_id);
+    let suppress_cancel = state.record_terminal_cancel_report(&report)
+        && state.suppress_modify_cancel(venue_order_id);
 
     // Tracked own orders route through order events; externally-managed orders
     // (no captured context) buffer until accepted or fall back to reports.
@@ -766,15 +763,7 @@ fn dispatch_order_update(
     }
 
     for buffered in promoted_reports {
-        if matches!(
-            buffered.order_status,
-            OrderStatus::Canceled | OrderStatus::Expired
-        ) {
-            state
-                .terminal_cancel_reports
-                .insert(venue_order_id, buffered.clone());
-        }
-
+        state.record_terminal_cancel_report(&buffered);
         if let Some(context) = context {
             emit_tracked_order_status(&buffered, &context, buffered.ts_last, ctx);
         }
@@ -790,10 +779,7 @@ fn dispatch_order_update(
             Some(context) => emit_tracked_order_status(&report, &context, ts_event, ctx),
             None => ctx.emitter.send_order_status_report(report),
         }
-    } else if let Some(report) = ctx
-        .fill_tracker
-        .accept_or_buffer_report(venue_order_id, report)
-    {
+    } else if let Some(report) = ctx.fill_tracker.accept_or_buffer_report(report) {
         // Registered between the early accepted-check and here: emit rather than buffer
         match ctx.order_contexts.get(&venue_order_id) {
             Some(context) => emit_tracked_order_status(&report, &context, ts_event, ctx),
@@ -1533,13 +1519,7 @@ fn emit_promoted_ws_reports(
     let context = ctx.order_contexts.get(&venue_order_id);
 
     for report in buffered_reports {
-        if matches!(
-            report.order_status,
-            OrderStatus::Canceled | OrderStatus::Expired
-        ) {
-            state.record_terminal_cancel_report(report.clone());
-        }
-
+        state.record_terminal_cancel_report(&report);
         match context {
             Some(context) => emit_tracked_order_status(&report, &context, report.ts_last, ctx),
             None => ctx.emitter.send_order_status_report(report),
@@ -2958,7 +2938,7 @@ mod tests {
         .unwrap();
         let venue_order_id = report.venue_order_id;
         let mut state = WsDispatchState::default();
-        state.record_terminal_cancel_report(report);
+        state.record_terminal_cancel_report(&report);
 
         let token_instruments = AtomicMap::new();
         let fill_tracker = OrderFillTrackerMap::new();
@@ -6584,7 +6564,7 @@ mod tests {
         .unwrap();
         assert!(
             fill_tracker
-                .accept_or_buffer_report(replacement_venue_order_id, cancellation_report)
+                .accept_or_buffer_report(cancellation_report)
                 .is_none()
         );
 
